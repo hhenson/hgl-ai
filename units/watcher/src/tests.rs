@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use crate::checks::idle::IdleSnapshot;
 use crate::checks::{
-    FirstSeen, check_forge_aside, check_not_run_wait, check_ready_stalled,
-    check_restart_and_reboot, check_scheduler_stale, check_schedules_missed, check_unread_inbox,
-    check_workers_scoped, next_slot_after,
+    FirstSeen, check_forge_aside, check_ready_stalled, check_restart_and_reboot,
+    check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_workers_scoped,
+    next_slot_after,
 };
 use crate::disk::{
     self, DiskLevel, HostDisk, HostTree, host_disks, human_bytes, largest, level, over_budget,
@@ -37,7 +37,7 @@ use hgl_ai_kit::clock::{ScriptedClock, parse_stamp, utc_stamp};
 use hgl_ai_kit::hub::Place;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
-use hgl_ai_kit::{Check, Clock, Draft, Hub, HubError, Revision, command};
+use hgl_ai_kit::{About, Check, Clock, Draft, Hub, HubError, Revision, command};
 use serde_json::{Value, json};
 
 fn t(stamp: &str) -> DateTime<Utc> {
@@ -883,7 +883,6 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
             "stuck_bridge": "30m",
             "ready_stalled": "15m",
             "operator_silent": "20m",
-            "not_run_wait": "10m",
             "scheduler_stale": "2m",
             "schedule_missed": "10m",
             "restart_hold": "15m",
@@ -941,7 +940,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(ready.iter().any(|s| s.summary.contains("the landing gate")));
     assert!(ready.iter().any(|s| s.body.get("on").is_none()));
 
-    // 2. not_run_wait: build, run (v2 seat + v3 parts), and gate (ignores gate_held)
+    // 2. The seats of the checks below.
     let seats = vec![
         json!({
             "seat": "impl-1", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "model-a",
@@ -973,20 +972,6 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
             "folded": { "place": 4, "id": "s4" }
         }),
     ];
-    let not_run = check_not_run_wait(&seats, &prs, &limits, now);
-    assert_eq!(not_run.len(), 3);
-    for s in &not_run {
-        assert!(
-            schema::accepts("evt.watcher.stall.v10", &s.body),
-            "{}",
-            s.body
-        );
-    }
-    let gate_stall = not_run.iter().find(|s| s.body["target"] == "gate").unwrap();
-    assert_eq!(gate_stall.gate_ids, vec!["20261220-110000-0a0b0c"]);
-    assert!(gate_stall.body.get("seat").is_none());
-    assert!(gate_stall.body.get("parts").is_none());
-
     // 3. scheduler_stale (stale & missing) and schedule_missed
     let mut fs = FirstSeen::new();
     let stale_hb = json!({
@@ -1096,7 +1081,6 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     for k in [
         "ready_stalled",
         "operator_silent",
-        "not_run_wait",
         "scheduler_stale",
         "schedule_missed",
         "restart_hold",
@@ -1112,7 +1096,6 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     }
     let raised = Rules::from_value(&rules_val).unwrap().limits();
     assert!(check_ready_stalled(&prs, &[], &rules, &raised, now, &mut FirstSeen::new()).is_empty());
-    assert!(check_not_run_wait(&seats, &prs, &raised, now).is_empty());
     assert!(check_scheduler_stale(Some(&stale_hb), &raised, now, &mut fs).is_none());
     assert!(check_schedules_missed(&rules, &raised, &BTreeMap::new(), now).is_empty());
     assert!(check_restart_and_reboot(&rules, &hosts, &raised, now, &mut fs).is_empty());
@@ -1459,118 +1442,6 @@ async fn landing_wait_is_reported_at_the_live_limit() {
 
     assert_eq!(stalls[0].body["on"], "landing");
     assert!(schema::accepts("evt.watcher.stall.v10", &stalls[0].body));
-}
-
-/// The stalls of a pull request whose gate waits for the build work `ids`.
-fn gate_stalls(ids: &[&str], now: DateTime<Utc>) -> Vec<Stall> {
-    let platforms: Vec<Value> = ids
-        .iter()
-        .map(|id| {
-            json!({
-                "work": "build", "platform": "linux-arm64", "id": id,
-                "reason": "no builder", "cause": "no-builder"
-            })
-        })
-        .collect();
-    let pr = json!({
-        "repo": "demo", "number": 42, "draft": false,
-        "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-        "waits": {
-            "on": "gate", "since": "20261220T110000Z", "result": "not-run",
-            "main": "dd89230b3cad6c215c3fa63ace259db25906413a", "platforms": platforms
-        },
-        "folded": { "place": 1, "id": "p1" }
-    });
-    let limits = Limits {
-        not_run_wait: Some(TimeDelta::minutes(5)),
-        ..Limits::default()
-    };
-    check_not_run_wait(&[], &[pr], &limits, now)
-}
-
-/// Gate `not_run_wait` ledger rule: deduplicates same ids, reopens when a new work id
-/// appears on the same `(repo, pr, head, main)` without the wait ending, and drops when gone.
-#[tokio::test]
-async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
-    let clock = ScriptedClock::new(t("20261220T120000Z"));
-    let mem = MemoryHub::new(Arc::new(clock.clone()));
-    let hub = mem.connect("watcher");
-    let mut sub = mem
-        .connect("state")
-        .consume("gate-check", &["evt.watcher.stall".to_owned()])
-        .await
-        .unwrap();
-
-    // Tick 1: work A -> publishes once.
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    let s1 = gate_stalls(&["20261220-110000-aaaaaa"], clock.now());
-    assert_eq!(
-        publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
-            .await
-            .unwrap(),
-        1
-    );
-    let d1 = sub.next().await.unwrap().unwrap();
-    d1.ack().await.unwrap();
-    let id1 = d1.message.unwrap().env.id;
-
-    // Tick 2: same work A -> silent.
-    clock.advance(TimeDelta::minutes(5));
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(
-        publish_stalls(&hub, &mut l, rev, &s1, clock.now(), false)
-            .await
-            .unwrap(),
-        0
-    );
-
-    // Tick 3: new work B joins without wait ending -> reopens with a new event id.
-    clock.advance(TimeDelta::minutes(5));
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    let s3 = gate_stalls(
-        &["20261220-110000-aaaaaa", "20261220-111000-bbbbbb"],
-        clock.now(),
-    );
-    assert_eq!(
-        publish_stalls(&hub, &mut l, rev, &s3, clock.now(), false)
-            .await
-            .unwrap(),
-        1
-    );
-    let d2 = sub.next().await.unwrap().unwrap();
-    d2.ack().await.unwrap();
-    let id2 = d2.message.unwrap().env.id;
-    assert_ne!(id2, id1);
-    assert!(published_cleared(&mem).is_empty());
-
-    // Tick 4: only work B remains (A settled) -> already named, silent!
-    clock.advance(TimeDelta::minutes(5));
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    let s4 = gate_stalls(&["20261220-111000-bbbbbb"], clock.now());
-    assert_eq!(
-        publish_stalls(&hub, &mut l, rev, &s4, clock.now(), false)
-            .await
-            .unwrap(),
-        0
-    );
-
-    // Tick 5: wait clears -> ledger drops key and publishes evt.watcher.cleared for the last stall.
-    clock.advance(TimeDelta::minutes(5));
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(
-        publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
-            .await
-            .unwrap(),
-        1
-    );
-    let (saved, _) = ledger::load(&hub).await.unwrap();
-    assert!(saved.active.is_empty());
-    let cleared = published_cleared(&mem);
-    assert_eq!(cleared.len(), 1);
-    assert_eq!(cleared[0].body["key"], s1[0].key);
-    assert_eq!(cleared[0].body["event"], id2);
-    assert_eq!(cleared[0].body["at"], utc_stamp(clock.now()));
-    assert_eq!(cleared[0].env.about, s1[0].about);
 }
 
 /// Multi-part `doc.state.unit.forge` assembly and `withdrawn: true` handling.
@@ -2276,49 +2147,41 @@ fn owed_by_write(mem: &MemoryHub) -> Vec<usize> {
 }
 
 /// A crash after the hub took an event and before the ledger says so: the next round
-/// sends that event as it was, also where its condition has another level or other work
-/// by then, and the change is an event of its own. No write holds both.
+/// sends that event as it was, also where its condition has another level by then,
+/// and the change is an event of its own. No write holds both.
 #[tokio::test]
 async fn an_unconfirmed_event_keeps_its_id_and_body_when_the_condition_changes() {
     let now = t("20261220T120000Z");
-    let gate = |id: &str| gate_stalls(&[id], now).remove(0);
-    for (old, new) in [
-        (disk_stall(300, now), disk_stall(50, now)),
-        (
-            gate("20261220-110000-aaaaaa"),
-            gate("20261220-111000-bbbbbb"),
-        ),
-    ] {
-        assert_eq!(old.key, new.key);
-        assert_ne!(old.body, new.body);
-        let clock = ScriptedClock::new(now);
-        let mem = MemoryHub::new(Arc::new(clock.clone()));
-        let hub = mem.connect("watcher");
-        // The write before the publication passes, and the one after it does not.
-        mem.cut(LEDGER_KEY, 1);
-        let (mut l, rev) = failed_round(&hub, &old).await;
-        let sent = published(&mem);
-        assert_eq!(sent, [(l.outbox[0].event_id.clone(), old.body.clone())]);
+    let (old, new) = (disk_stall(300, now), disk_stall(50, now));
+    assert_eq!(old.key, new.key);
+    assert_ne!(old.body, new.body);
+    let clock = ScriptedClock::new(now);
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let hub = mem.connect("watcher");
+    // The write before the publication passes, and the one after it does not.
+    mem.cut(LEDGER_KEY, 1);
+    let (mut l, rev) = failed_round(&hub, &old).await;
+    let sent = published(&mem);
+    assert_eq!(sent, [(l.outbox[0].event_id.clone(), old.body.clone())]);
 
-        clock.advance(TimeDelta::minutes(5));
-        let one = std::slice::from_ref(&new);
-        publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
-            .await
-            .unwrap();
-        // The hub had the first already, so its second sending stored nothing.
-        let calls = mem.sent_calls();
-        let resent = calls.iter().filter(|(_, id)| *id == sent[0].0);
-        assert_eq!(resent.count(), 2);
-        let events = published(&mem);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0], sent[0]);
-        assert_eq!(events[1].1, new.body);
-        let (saved, _) = ledger::load(&hub).await.unwrap();
-        assert!(saved.outbox.is_empty());
-        assert!(saved.active[&new.key].notified);
-        assert_eq!(saved.active[&new.key].event_id, events[1].0);
-        assert!(owed_by_write(&mem).iter().all(|owed| *owed <= 1));
-    }
+    clock.advance(TimeDelta::minutes(5));
+    let one = std::slice::from_ref(&new);
+    publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        .await
+        .unwrap();
+    // The hub had the first already, so its second sending stored nothing.
+    let calls = mem.sent_calls();
+    let resent = calls.iter().filter(|(_, id)| *id == sent[0].0);
+    assert_eq!(resent.count(), 2);
+    let events = published(&mem);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], sent[0]);
+    assert_eq!(events[1].1, new.body);
+    let (saved, _) = ledger::load(&hub).await.unwrap();
+    assert!(saved.outbox.is_empty());
+    assert!(saved.active[&new.key].notified);
+    assert_eq!(saved.active[&new.key].event_id, events[1].0);
+    assert!(owed_by_write(&mem).iter().all(|owed| *owed <= 1));
 }
 
 /// An event that the hub did not take is still owed when its condition has cleared.
@@ -3123,7 +2986,13 @@ async fn cleared_event_survives_publish_failure_and_precedes_recurrence() {
     let clock = ScriptedClock::new(t("20261220T120000Z"));
     let mem = MemoryHub::new(Arc::new(clock.clone()));
     let hub = mem.connect("watcher");
-    let stall = gate_stalls(&["20261220-110000-aaaaaa"], clock.now()).remove(0);
+    let stall = Stall {
+        about: Some(About {
+            repo: Some("demo".into()),
+            ..About::default()
+        }),
+        ..disk_stall(300, clock.now())
+    };
     let one = std::slice::from_ref(&stall);
 
     // Round 1: stall opens and is published.
@@ -3266,7 +3135,6 @@ fn ledger_reconcile_handles_disk_level_changes_and_repeat_cadence() {
     let t0 = t("20261220T120000Z");
     let low = Stall {
         key: "disk:host-a".into(),
-        gate_ids: Vec::new(),
         repeat_every: Some(TimeDelta::hours(1)),
         level_tag: Some("low".into()),
         about: None,
@@ -3986,13 +3854,13 @@ async fn partial_implicit_task_join_keeps_the_gate_until_repair() {
 }
 
 #[tokio::test]
-async fn partial_siblings_do_not_freeze_review_timers_or_build_waits() {
+async fn partial_siblings_do_not_freeze_review_timers_or_waits() {
     let pair = Pair::new().await;
     pair.mem
         .connect("rules")
         .doc_update(
             "doc.rules.rules",
-            json!({"stall_limits":{"ready_stalled":"15m","not_run_wait":"5m"}}),
+            json!({"stall_limits":{"ready_stalled":"15m"}}),
             pair.rules,
         )
         .await
@@ -4012,9 +3880,14 @@ async fn partial_siblings_do_not_freeze_review_timers_or_build_waits() {
         "folded":{"place":2,"id":"t42"}
     });
     let task_rev = state.doc_create(task, row.clone()).await.unwrap();
-    let seat = "doc.state.seat.impl-1";
-    let wait = state_example("state/doc.state.seat.v2.examples/ok/waits-build-not-run.json");
-    let seat_rev = state.doc_create(seat, wait.clone()).await.unwrap();
+    let coordinator = pair.mem.connect("coordinator");
+    let record = "doc.coordinator.wait.task.demo.42";
+    let wait = json!({
+        "item":{"task":{"repo":"demo","issue":42}},"on":"run","says":"It was not run.",
+        "owed_by":{"operator":{}},"since":"20261220T110000Z","until":"20261220T115900Z",
+        "then":"retry","tries":0
+    });
+    let wait_rev = coordinator.doc_create(record, wait.clone()).await.unwrap();
     let mut running = pair.start().await;
     let gated = pair.checked_tick(&mut running, "gated").await;
     assert!(gated.first_seen.values().any(|v| v == "gate"));
@@ -4043,7 +3916,7 @@ async fn partial_siblings_do_not_freeze_review_timers_or_build_waits() {
         .doc_update(&pr.name, pr.value.clone(), rev)
         .await
         .unwrap();
-    state.doc_delete(seat, seat_rev).await.unwrap();
+    coordinator.doc_delete(record, wait_rev).await.unwrap();
     let cleared = pair.checked_tick(&mut running, "cleared").await;
     assert!(cleared.active.is_empty());
     assert!(
@@ -4054,7 +3927,7 @@ async fn partial_siblings_do_not_freeze_review_timers_or_build_waits() {
     );
     pr.value["draft"] = json!(false);
     state.doc_update(&pr.name, pr.value, rev).await.unwrap();
-    state.doc_create(seat, wait).await.unwrap();
+    coordinator.doc_create(record, wait).await.unwrap();
     let again = pair.checked_tick(&mut running, "again").await;
     for (key, old) in first.active {
         assert_ne!(again.active[&key].event_id, old.event_id);
@@ -4189,7 +4062,7 @@ async fn seat_wait_survives_repair(suffix: &str, row: Value, kind: &str) {
         .doc_update(
             "doc.rules.rules",
             json!({
-                "stall_limits":{"controller_inbox_overdue":"15m","not_run_wait":"15m"}
+                "stall_limits":{"controller_inbox_overdue":"15m"}
             }),
             pair.rules,
         )
@@ -4222,11 +4095,13 @@ async fn unread_control_inbox_survives_corruption_and_repair() {
 }
 
 #[tokio::test]
-async fn both_legacy_seat_spellings_preserve_build_waits() {
+async fn both_legacy_seat_spellings_preserve_an_unread_inbox() {
     let mut row = state_example("state/doc.state.seat.v2.examples/ok/waits-build-not-run.json");
     row["seat"] = json!("impl_a");
+    row["state"] = json!("waiting");
+    row["waits"] = json!({"on":"seat","since":"20261220T110000Z"});
     for suffix in ["impl_5fa", "impl_a"] {
-        seat_wait_survives_repair(suffix, row.clone(), "not_run_wait").await;
+        seat_wait_survives_repair(suffix, row.clone(), "unread_inbox").await;
     }
 }
 

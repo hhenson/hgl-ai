@@ -9,8 +9,6 @@
 //! cleared or changed since. What is owed goes out before anything new is written, and a
 //! whole round is written before any of it goes out.
 //! A ledger too large for one document is kept in several ([`save`]). Absent keys clear.
-//! Gate `not_run_wait` keys keep the work `ids` already named, so new work not run on the
-//! same `(repo, pr, head, main)` reopens reporting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,8 +71,6 @@ pub(crate) struct Fault {
     pub notified_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub gate_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
 }
@@ -223,15 +219,12 @@ impl Ledger {
                             notified: false,
                             notified_at: None,
                             level: stall.level_tag.clone(),
-                            gate_ids: stall.gate_ids.iter().cloned().collect(),
                             about: stall.about.clone(),
                         },
                     );
                     changed = true;
                 }
                 Some(fault) => {
-                    let new_gate_work =
-                        stall.gate_ids.iter().any(|id| !fault.gate_ids.contains(id));
                     let level_changed = stall.level_tag.is_some() && fault.level != stall.level_tag;
                     let repeat_due = stall.repeat_every.is_some_and(|every| {
                         fault.notified
@@ -241,14 +234,13 @@ impl Ledger {
                                 .and_then(parse_stamp)
                                 .is_some_and(|at| now - at >= every)
                     });
-                    if new_gate_work || level_changed || repeat_due {
+                    if level_changed || repeat_due {
                         let event_id = format!("stall-{since}-{}", self.next);
                         self.next += 1;
                         self.outbox.push(Pending::stall(&event_id, stall));
                         fault.event_id = event_id;
                         fault.notified = false;
                         fault.level = stall.level_tag.clone();
-                        fault.gate_ids.extend(stall.gate_ids.iter().cloned());
                         fault.about = stall.about.clone();
                         changed = true;
                     } else if !fault.notified
