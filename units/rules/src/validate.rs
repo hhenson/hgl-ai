@@ -482,6 +482,30 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The order of the hub store's two shares, which the schema cannot hold (hgl-ai#8418). A
+/// row that is absent has the watcher's default. As with [`changed_rows`], a stored pair in
+/// another order blocks no other change: the pair is checked when either row changes.
+fn hub_store_shares(doc: &Value, old: &Value) -> Result<()> {
+    const FIRST: &str = "hub_store_percent";
+    const CRITICAL: &str = "hub_store_critical_percent";
+    let (limits, stored) = (&doc["stall_limits"], &old["stall_limits"]);
+    if limits[FIRST] == stored[FIRST] && limits[CRITICAL] == stored[CRITICAL] {
+        return Ok(());
+    }
+    let share = |row: &str, default: u64| match limits[row].as_u64() {
+        Some(set) => (set, ""),
+        None => (default, ", the default"),
+    };
+    let (first, first_is) = share(FIRST, 70);
+    let (critical, critical_is) = share(CRITICAL, 90);
+    ensure!(
+        critical > first,
+        "stall_limits.{CRITICAL} ({critical}{critical_is}) must be above \
+         stall_limits.{FIRST} ({first}{first_is})"
+    );
+    Ok(())
+}
+
 /// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
     crate::flow::check(doc)?;
@@ -668,6 +692,7 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
         &doc["hosts"]["order"],
         &old["hosts"]["order"],
     )?;
+    hub_store_shares(doc, old)?;
     no_new_fault("deputy", deputy_faults, doc, old)?;
     standing::check(doc, old)?;
     turn_programs::check(doc, old)?;

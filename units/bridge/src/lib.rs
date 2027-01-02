@@ -35,12 +35,15 @@ mod place;
 mod prepared;
 mod program;
 mod recovery;
+mod refusals;
 mod replies;
 mod repositories;
 mod requests;
 mod resume;
 mod role_service;
 mod routing;
+#[cfg(test)]
+mod scripted;
 mod seat;
 mod service;
 mod standby;

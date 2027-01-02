@@ -150,6 +150,11 @@ that breaks one of these blocks no other edit, hold expiry or recovery.
 `hosts.order` has no class twice. Edits and reverts check it when it changes, and a
 stored one that breaks this blocks no other edit, hold expiry or recovery.
 
+`stall_limits.hub_store_critical_percent` is above `stall_limits.hub_store_percent`. A
+row that is absent counts with its default, 90 and 70. Edits and reverts check the pair
+when either row changes. A stored pair in another order blocks no other edit, hold
+expiry or recovery.
+
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
