@@ -24,7 +24,7 @@ async fn check_pair(
     });
     let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
         "host":"build-a","root":dir.join("service"),"tree":"unused","checks":"unused",
-        "toolchain":"fixture"
+        "toolchain":"fixture","judge_repository":HOME
     }))
     .unwrap();
     cfg.script = Some(script.clone());

@@ -455,7 +455,8 @@ async fn a_builder_tells_which_units_it_has() {
 #[tokio::test(start_paused = true)]
 async fn a_reserved_name_counts_over_all_offered_pairs() {
     let (memory, _) = setup();
-    let a = Site::new(&memory, LINUX).await;
+    let mut a = Site::new(&memory, LINUX).await;
+    a.set_judge(Some("hgl-ai")).await;
     let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'")
         + "[[step]]\nname='checks-units'\narch=['x86_64']\nrun='true'\n";
     let dir = a.worker.lane.cfg.installed_recipes("hgl-ai");
@@ -474,6 +475,46 @@ async fn a_reserved_name_counts_over_all_offered_pairs() {
         .unwrap()
         .remove("ready_alternatives");
     assert_eq!(pairs(&a, &ask, For::Ask).await, [LINUX]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configured_second_judge_repository_screens_reserved_names_in_ready_placement() {
+    let (memory, _) = setup();
+    let mut a = Site::new(&memory, LINUX).await;
+    a.set_judge(Some("second")).await;
+    let make_recipe = |repo: &str| {
+        RECIPE.replace("repo='demo'", &format!("repo='{repo}'"))
+            + "[[step]]\nname='checks-units'\narch=['x86_64']\nrun='true'\n"
+    };
+    let second_recipe = make_recipe("second");
+    let home_recipe = make_recipe("hgl-ai");
+    for (repo, text) in [("second", &second_recipe), ("hgl-ai", &home_recipe)] {
+        let dir = a.worker.lane.cfg.installed_recipes(repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("demo"), text).unwrap();
+    }
+    for host in [LINUX, MAC] {
+        offer(&memory, host, json!(["second", "hgl-ai"]), 0).await;
+        installs(
+            &memory,
+            host,
+            &json!({"second":{"demo":second_recipe},"hgl-ai":{"demo":home_recipe}}),
+        )
+        .await;
+    }
+    let ask_for = |repo: &str| {
+        let mut ask = either();
+        ask.body["repo"] = repo.into();
+        ask.env.about.as_mut().unwrap().repo = Some(repo.into());
+        ask
+    };
+    // The configured judge screens out LINUX's reserved checks-units step.
+    assert_eq!(pairs(&a, &ask_for("second"), For::Ask).await, [MAC]);
+    // Unjudged hgl-ai keeps both hosts.
+    assert_eq!(pairs(&a, &ask_for("hgl-ai"), For::Ask).await, [LINUX, MAC]);
+    // Clearing judge_repository leaves both hosts available for second as well.
+    a.set_judge(None).await;
+    assert_eq!(pairs(&a, &ask_for("second"), For::Ask).await, [LINUX, MAC]);
 }
 
 /// Two builders look at one request, and see its pairs at different times.

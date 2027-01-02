@@ -2,7 +2,8 @@
 
 ## The target of a change
 
-A gate or Ready build of `hgl-ai` is of the unit that the change is one of
+A gate or Ready build of the repository configured in `[builder].judge_repository`
+is of the unit that the change is one of
 (#2688). The builder asks `checks change`, of the program that judges the build (The
 rules of main), for the areas before it reads a recipe or reuses work of the tree. It sends the changed paths itself,
 from immutable Git objects: a gate's merged tree against its base, Ready's tree
@@ -40,7 +41,7 @@ answer no gate.
 
 ## The rules of main
 
-The built-in checks of a build of `hgl-ai` are those of its own main (#4453): of the base of
+The built-in checks of a build of `[builder].judge_repository` are those of its own main (#4453): of the base of
 a gate, of the fetched main for a role's build, and of the landed commit itself. The
 installed `checks` knows the rules of its last update only.
 
@@ -72,7 +73,7 @@ entry after the repair has landed: it only names that version. The builder never
 a program by itself, since it cannot tell a fault of the program from one of the change.
 
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
-Each build of `hgl-ai` has it, also a compile-only gate without a built-in check (#8424).
+Each build of `[builder].judge_repository` has it, also a compile-only gate without a built-in check (#8424).
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
 something, the builder runs the same program on the commit that the change starts from. If

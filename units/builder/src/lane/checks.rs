@@ -1,10 +1,10 @@
-//! Which `checks` program judges a build of hgl-ai (hgl-ai#4453): that of the main which
-//! the build is on. Not the installed one, which knows the rules of its last update only.
+//! Which `checks` program judges a build of the configured judge repository (hgl-ai#4453):
+//! that of the main which the build is on. Not the installed one, which knows the rules of its
+//! last update only.
 use super::Lane;
 use crate::{
     driver::known::Main,
     exec::{JUDGE_DIR, Workspace},
-    unit::HOME,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,11 @@ impl Lane {
     /// `row` as a program that can judge, if it is one.
     pub(crate) fn landed_checks(&self, row: &Value, work: &str) -> Option<Landed> {
         let version = row["version"].as_str().unwrap_or_default();
-        let ours = row["repo"] == HOME && row["unit"] == UNIT && !self.skips_checks(version);
+        let ours = row["repo"]
+            .as_str()
+            .is_some_and(|repo| self.cfg.is_judge(repo))
+            && row["unit"] == UNIT
+            && !self.skips_checks(version);
         (ours && crate::build::check_build_id(work).is_ok() && self.packed_checks(work).is_file())
             .then(|| {
             Some(Landed {
@@ -120,7 +124,7 @@ impl Lane {
     /// The installed program, by its content too: an update keeps its path. None for a
     /// repository that no such program judges.
     pub(crate) fn installed_checks(&self, repo: &str) -> Result<Option<Installed>> {
-        if repo != HOME {
+        if !self.cfg.is_judge(repo) {
             return Ok(None);
         }
         let path = self.checks()?;

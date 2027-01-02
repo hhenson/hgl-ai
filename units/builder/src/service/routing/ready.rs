@@ -137,7 +137,7 @@ impl Worker {
         let (rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
-        let checks = repo == crate::unit::HOME;
+        let checks = self.lane.cfg.is_judge(repo);
         let tests = match b["purpose"] == "iterate" {
             true => Some(self.tests(h, repo).await?),
             false => None,

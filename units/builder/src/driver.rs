@@ -105,6 +105,8 @@ pub struct Options {
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
     /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
     pub gate: bool,
+    /// This build targets the configured judge repository (`[builder].judge_repository`).
+    pub judge: bool,
     /// Compile the checks package without running its proof commands.
     pub compile_only: bool,
     /// A build run retrying a failed gate needs each selected step's whole suite.
@@ -190,8 +192,8 @@ pub(crate) fn comparison_base<'a>(
     base.filter(|s| crate::check_head(s).is_ok())
 }
 
-pub(crate) fn checks_unit(repo: &str, unit: Option<&str>) -> bool {
-    repo == crate::unit::HOME && unit == Some("checks")
+pub(crate) fn checks_unit(judge: bool, unit: Option<&str>) -> bool {
+    judge && unit == Some("checks")
 }
 
 pub(crate) fn checks_proof_base<'a>(
@@ -203,7 +205,7 @@ pub(crate) fn checks_proof_base<'a>(
     if builder_job
         && !opts.compile_only
         && (opts.gate || opts.ready || opts.gate_rerun)
-        && checks_unit(&recipe.repo, recipe.unit.as_deref())
+        && checks_unit(opts.judge, recipe.unit.as_deref())
     {
         ws.base_sha
             .as_deref()

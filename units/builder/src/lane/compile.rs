@@ -198,14 +198,15 @@ pub(crate) fn select(
     b: &Value,
     platform: Platform,
     release_cut: Option<bool>,
+    judge: bool,
 ) -> Result<Option<Recipe>> {
     if !kept_repository(b) {
-        select_for(recipe, b, platform, None)?;
+        select_for(recipe, b, platform, None, judge)?;
         return Ok(None);
     }
     let candidate = |trigger| -> Result<Recipe> {
         let mut copy = recipe.clone();
-        select_steps(&mut copy, b, platform, None, &trigger)?;
+        select_steps(&mut copy, b, platform, None, &trigger, judge)?;
         // Selection already applied this trigger. Do not filter a nightly
         // step again by the request's PR trigger during SDK placement.
         for step in &mut copy.steps {
@@ -234,8 +235,9 @@ pub(super) fn select_for(
     b: &Value,
     platform: Platform,
     whole: Option<&whole::Whole>,
+    judge: bool,
 ) -> Result<()> {
-    select_steps(recipe, b, platform, whole, &request::trigger(b))
+    select_steps(recipe, b, platform, whole, &request::trigger(b), judge)
 }
 
 pub(super) fn invalid(reason: impl Into<String>) -> InvalidSteps {
@@ -248,6 +250,7 @@ fn select_steps(
     platform: Platform,
     whole: Option<&whole::Whole>,
     trigger: &crate::build::Trigger,
+    judge: bool,
 ) -> Result<()> {
     ensure!(
         !recipe
@@ -263,7 +266,7 @@ fn select_steps(
             .unwrap_or_else(|| json!([])),
     )
     .map_err(|e| invalid(e.to_string()))?;
-    if b["repo"] == crate::unit::HOME {
+    if judge {
         quick.retain(|name| {
             !generated_checks("gate").any(|check| name.strip_prefix("checks-") == Some(check))
         });
@@ -296,7 +299,7 @@ fn select_steps(
     ensure!(suites, invalid("no test executable producer"));
     // The reviewed repository guards run the checks CLI, including the
     // structure guard's base setup. Match the entire command, never a prefix.
-    let guards = if kept_repository(b) && b["repo"] == crate::unit::HOME {
+    let guards = if kept_repository(b) && judge {
         Some(Recipe::parse(include_str!("../../../../recipe.toml"))?)
     } else {
         None
@@ -403,21 +406,22 @@ mod tests {
     use super::*;
 
     fn select(recipe: &mut Recipe, b: &Value, platform: Platform) -> Result<()> {
-        super::select(recipe, b, platform, None).map(drop)
+        super::select(recipe, b, platform, None, false).map(drop)
     }
 
     #[test]
-    fn quick_checks_are_generated_only_for_the_ordinary_judge() {
+    fn quick_checks_are_generated_only_for_the_configured_judge() {
         let mut r = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
-        let mut b = json!({"purpose":"gate","repo":crate::unit::HOME,"compile_only":{"quick_steps":["checks-change","checks-units"]}});
-        select(&mut r, &b, Platform::Linux).unwrap();
+        let b = json!({"purpose":"gate","repo":"second","compile_only":{"quick_steps":["checks-change","checks-units"]}});
+        super::select(&mut r, &b, Platform::Linux, None, true).unwrap();
         add_quick_checks(&mut r, &b, "main").unwrap();
         assert_eq!(
             r.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["checks-change", "checks-units", "compile"]
         );
-        b["repo"] = "demo".into();
-        assert!(select(&mut r, &b, Platform::Linux).is_err());
+        let mut unjudged = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
+        let home = json!({"purpose":"gate","repo":crate::unit::HOME,"compile_only":{"quick_steps":["checks-change","checks-units"]}});
+        assert!(super::select(&mut unjudged, &home, Platform::Linux, None, false).is_err());
     }
 
     #[test]
