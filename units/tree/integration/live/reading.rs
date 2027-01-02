@@ -173,6 +173,15 @@ fn a_reviewer_of_another_task_is_no_second_turn_of_the_seat() {
     ask["user"]["seat"]["issue"] = 13.into();
     let other = dir(&f.ok(&["make"], ask.clone()));
     assert_ne!(first, other);
+    // Another turn of the first seat is told of that seat's reader, and both stay (hgl-ai#8485).
+    let mut next = turn("review");
+    next["turn"] = json!("20261219T104500Z-review");
+    let (_, said) = f.call(&["free"], json!({"key":KEY,"user":next}));
+    assert_eq!(
+        (&said["code"], &said["holder"]),
+        (&json!("in-use"), &turn("review"))
+    );
+    assert!(first.join("user.json").is_file() && other.join("user.json").is_file());
     assert_eq!(f.free(KEY, ask["user"].clone()), true);
     assert_eq!(f.free(KEY, turn("review")), true);
 }

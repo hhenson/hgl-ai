@@ -59,15 +59,15 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
 }
 
 /// Since when the pull request waits for its review. State names each wait of a task in
-/// `open_waits`. A pull request without an open task has only its own wait.
+/// `open_waits`, and an empty list means that none is open. A document without the list has
+/// only the summary `waits`, which names one wait, so the pull request's own counts too.
 fn review_since(pr: &Value, task: &Value) -> Option<DateTime<Utc>> {
-    task["open_waits"]
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(&pr["waits"]), Vec::as_slice)
-        .iter()
-        .find(|wait| wait["on"] == "review")?["since"]
-        .as_str()
-        .and_then(parse_stamp)
+    let on_review = |wait: &&Value| wait["on"] == "review";
+    let wait = match task["open_waits"].as_array() {
+        Some(open) => open.iter().find(on_review),
+        None => [&task["waits"], &pr["waits"]].into_iter().find(on_review),
+    };
+    wait?["since"].as_str().and_then(parse_stamp)
 }
 
 fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {

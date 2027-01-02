@@ -28,6 +28,7 @@ pub(crate) mod gates;
 pub(crate) mod named;
 pub(crate) mod pins;
 mod placement;
+pub(crate) mod programs;
 pub(crate) mod ready;
 mod releases;
 mod reviewed;

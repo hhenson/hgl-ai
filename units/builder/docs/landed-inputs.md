@@ -137,4 +137,4 @@ It needs `landed` only when a unit here declares one.
 - **Wait for the artifact of a new pin:** a build would hang on the queue of another repository.
 - **A pin by version number or "newest":** the work key would no longer say what was built.
 - **A table of its own beside `[[resource]]`:** steps, tests, the store and the record would each need a second way.
-- **A landed program in an author's turn:** hgl-ai#7877. It picks the newest landed build and not a pin, and can share the choice of a build in slice 4.
+- **A landed program in an author's turn:** hgl-ai#7877. It is built by itself and shares no build ([Programs of landed main](programs.md)).
