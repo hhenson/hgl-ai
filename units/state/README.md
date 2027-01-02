@@ -607,10 +607,11 @@ it has. The writer gives it up after two hours in which that was no further than
 
 - Within a round, a later step is further, and so is a higher count in the same step.
 - A later round is further if it has fewer events to read than each one before.
-- The whole history read again, as after a `skip`, is further in each step once its count is
-  past the highest that such a read had there, in the unit of the step: events, or parts of
-  the picture. So what came since counts, and work done again does not. The first change
-  from the later events to the whole history counts as further.
+- Restoring a saved picture, and reading the whole history again as after a `skip`, is
+  further in each step once its count is past the highest that such a read had there, in
+  the unit of the step: events, or parts of the picture. So what came since counts, and
+  work done again does not. The first change from the later events to the whole history
+  counts as further.
 
 So rounds of later events that never catch up end the wait too. Each `skip`, `unskip` or
 rebuild on a growing history can extend it. It also ends two hours after the stop for a
