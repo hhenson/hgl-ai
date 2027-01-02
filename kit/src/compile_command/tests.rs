@@ -7,6 +7,7 @@ fn step(run: &str) -> Step<'_> {
         unit: "demo",
         name: "step",
         run,
+        shell: Shell::Sh,
         cwd: ".",
         mark: None,
         cargo_parser: false,
@@ -30,6 +31,50 @@ fn parsed(run: &str) -> Step<'_> {
 
 fn kind(step: Step<'_>) -> Result<Option<Kind>, Refused> {
     Ok(step.classify()?.map(|command| command.kind))
+}
+
+#[test]
+fn a_backslash_continues_only_sh_lines() {
+    for run in ["cargo build \\\n  --locked", "cargo build \\\r\n  --locked"] {
+        assert_eq!(
+            kind(marked(run, Kind::Build)),
+            Ok(Some(Kind::Build)),
+            "{run}"
+        );
+        let windows = Step {
+            shell: Shell::for_platform("windows"),
+            ..marked(run, Kind::Build)
+        };
+        assert_eq!(
+            kind(windows),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+    }
+
+    for run in ["echo C:\\out\\\ncargo test", "echo C:\\out\\\r\ncargo test"] {
+        assert_eq!(kind(marked(run, Kind::Build)), Ok(Some(Kind::Build)));
+        let windows = Step {
+            shell: Shell::for_platform("windows-x86_64"),
+            ..marked(run, Kind::Build)
+        };
+        assert_eq!(
+            kind(windows),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+        assert_eq!(
+            windows.prerequisite(),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+    }
+
+    let nested = "pwsh -Command 'echo C:\\out\\\ncargo test'";
+    assert_eq!(
+        kind(marked(nested, Kind::Build)),
+        Err(Refused::Unreadable("step".into()))
+    );
 }
 
 #[test]

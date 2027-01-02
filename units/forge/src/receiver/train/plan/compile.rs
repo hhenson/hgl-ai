@@ -1,7 +1,7 @@
 //! Derive compile rows only from the activated build recipe.
 use super::*;
 use crate::receiver::{Config, train::scope::Objects};
-use hgl_ai_kit::compile_command::{self, Kind};
+use hgl_ai_kit::compile_command::{self, Kind, Shell};
 
 pub(in crate::receiver::train) fn check(
     cfg: &Config,
@@ -107,6 +107,7 @@ fn verify(
                 unit,
                 name: &step.name,
                 run: step.command(os).context("missing compile command")?,
+                shell: Shell::for_platform(os),
                 cwd: &step.cwd,
                 mark: step
                     .compile

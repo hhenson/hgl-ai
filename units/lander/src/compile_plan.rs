@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 use hgl_ai_kit::{
-    compile_command::{self, Kind, Script, Selected},
+    compile_command::{self, Kind, Script, Selected, Shell},
     kept_gate::trigger_skip,
 };
 use serde_json::Value;
@@ -173,11 +173,17 @@ fn running<'a>(recipe: &'a Value, platform: &str, trigger: &str) -> Result<Vec<S
 
 /// The steps of a compilation by the kit. `quick`: also the quick steps of a kept
 /// compilation, with all they need.
-fn select(steps: &[Step<'_>], quick: bool, unit: &str) -> Result<Vec<Selected>, Fault> {
+fn select(
+    steps: &[Step<'_>],
+    quick: bool,
+    unit: &str,
+    shell: Shell,
+) -> Result<Vec<Selected>, Fault> {
     let given = steps.iter().map(|step| compile_command::Step {
         unit,
         name: step.name,
         run: step.command,
+        shell,
         cwd: step.cwd,
         mark: step.mark,
         cargo_parser: step.cargo,
@@ -194,6 +200,7 @@ fn select(steps: &[Step<'_>], quick: bool, unit: &str) -> Result<Vec<Selected>, 
             unit,
             name: "",
             run: "cargo build",
+            shell,
             cwd: ".",
             mark: None,
             cargo_parser: false,
@@ -314,6 +321,7 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
         release_unread: release.err(),
         ..Draft::default()
     };
+    let shell = Shell::for_platform(target.platform);
     for trigger in triggers {
         let steps = match running(&recipe, target.platform, trigger) {
             Ok(steps) => steps,
@@ -324,7 +332,7 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
             let step = &steps[one.index];
             one.command.kind == Kind::Suites && (step.mark.is_some() || step.cargo)
         };
-        let kept = match select(&steps, true, target.unit) {
+        let kept = match select(&steps, true, target.unit, shell) {
             Err(why) => Some(why),
             Ok(selected) => {
                 let script = match need_script(&steps, &selected) {
@@ -338,7 +346,7 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
                 first([script, (!suites).then_some(Fault::NoSuites)])
             }
         };
-        let group = match select(&steps, false, target.unit) {
+        let group = match select(&steps, false, target.unit, shell) {
             Err(why) => Some(why),
             Ok(selected) => match need_script(&steps, &selected) {
                 Ok(pack) => {

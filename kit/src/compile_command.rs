@@ -326,6 +326,23 @@ holds tar I F --to-c --ch --us --info --new-v --rsh --rmt
 unclear git start setsid coproc start-process saps start-job sajb
 ";
 
+/// The shell that runs a step's command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Sh,
+    PowerShell,
+}
+
+impl Shell {
+    /// Derive the shell from the platform whose `run` was selected.
+    pub fn for_platform(platform: &str) -> Self {
+        match platform.split('-').next() {
+            Some("windows") => Self::PowerShell,
+            _ => Self::Sh,
+        }
+    }
+}
+
 /// What a command does in a compile-only build: `compile` of a recipe's step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -403,6 +420,8 @@ pub struct Step<'a> {
     pub name: &'a str,
     /// The command for the platform.
     pub run: &'a str,
+    /// The shell that runs `run` on that platform.
+    pub shell: Shell,
     pub cwd: &'a str,
     /// The recipe's `compile`.
     pub mark: Option<Kind>,
@@ -525,7 +544,7 @@ impl Step<'_> {
         let name = || self.name.to_owned();
         let named = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");
         let candidate = named || self.mark.is_some();
-        let Ok((calls, seen)) = look(self.run) else {
+        let Ok((calls, seen)) = look(self.run, self.shell) else {
             let run = look::folded(self.run);
             let hint = run.contains("cargo") || scripts().any(|(_, s)| run.contains(s));
             return if candidate || hint {
@@ -570,7 +589,7 @@ impl Step<'_> {
     pub fn prerequisite(&self) -> Result<Command, Refused> {
         self.classify()?.ok_or_else(|| {
             let name = self.name.to_owned();
-            match look(self.run) {
+            match look(self.run, self.shell) {
                 Err(Unreadable) => Refused::Unreadable(name),
                 Ok((_, seen)) if seen.tests => Refused::RunsTests(name),
                 Ok((_, seen)) if seen.background => Refused::Background(name),
