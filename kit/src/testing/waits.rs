@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io::Write;
 use std::panic::Location;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -35,6 +35,9 @@ pub const REAL: Duration = Duration::from_secs(50);
 /// How long the test's thread may take to end after [`REAL`], before the test program exits.
 pub const GRACE: Duration = Duration::from_secs(5);
 
+/// How long the program's last words may take on one output: it can be locked or full.
+const WORDS: Duration = Duration::from_secs(1);
+
 /// The exit code of a test program that the harness ends with a failure.
 const FAILED: i32 = 101;
 
@@ -50,7 +53,11 @@ pub fn ends<F: Future>(what: &str, wait: F) -> impl Future<Output = F::Output> {
     let at = Location::caller();
     async move {
         let place = place(what, at);
-        match guarded(wait, real(REAL, GRACE, exit(&place))).await {
+        let end = exit({
+            let place = place.clone();
+            move || place
+        });
+        match guarded(wait, real(REAL, GRACE, end)).await {
             Ok(given) => given,
             Err(limit) => limit.fail(&place),
         }
@@ -68,7 +75,12 @@ pub fn until(
     let at = Location::caller();
     async move {
         let place = place(what, at);
-        until_or(rows, &place, is, real(REAL, GRACE, exit(&place))).await
+        let last = Last::default();
+        let end = exit({
+            let (place, last) = (place.clone(), last.clone());
+            move || last.after(&place)
+        });
+        until_or(rows, &place, is, &last, real(REAL, GRACE, end)).await
     }
 }
 
@@ -76,21 +88,25 @@ async fn until_or(
     rows: &mut Revisions,
     place: &str,
     is: impl Fn(&Value) -> bool,
+    last: &Last,
     alarm: impl Future<Output = ()>,
 ) -> Value {
-    let mut last = None;
     let wait = async {
         loop {
             match rows.next().await {
-                Some(Ok(doc)) if is(&doc.value) => return Ok(doc.value),
-                Some(Ok(doc)) => last = Some(doc),
+                Some(Ok(doc)) => {
+                    last.set(&doc);
+                    if is(&doc.value) {
+                        return Ok(doc.value);
+                    }
+                }
                 Some(Err(e)) => return Err(format!("the watch failed: {e:#}")),
                 None => return Err("the watch is over".to_owned()),
             }
         }
     };
     let seen = guarded(wait, alarm).await;
-    let place = format!("{place}\n{}", told(last.as_ref()));
+    let place = last.after(place);
     match seen {
         Ok(Ok(value)) => value,
         Ok(Err(why)) => panic!("{why}, in {place}"),
@@ -98,10 +114,20 @@ async fn until_or(
     }
 }
 
-fn told(last: Option<&Doc>) -> String {
-    match last {
-        Some(doc) => format!("last record, {}: {}", doc.name, doc.value),
-        None => "it saw no record".to_owned(),
+/// The last record that a wait saw, as text. The thread of [`real`] can read it also while the
+/// test's thread is blocked, as no lock is held beyond one of these calls.
+#[derive(Clone, Default)]
+struct Last(Arc<Mutex<Option<String>>>);
+
+impl Last {
+    fn set(&self, doc: &Doc) {
+        let told = format!("last record, {}: {}", doc.name, doc.value);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(told);
+    }
+
+    fn after(&self, place: &str) -> String {
+        let last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        format!("{place}\n{}", last.as_deref().unwrap_or("it saw no record"))
     }
 }
 
@@ -164,13 +190,29 @@ fn real(
     }
 }
 
-/// Ends the test program, for a test that its panic does not end.
-fn exit(place: &str) -> impl FnOnce() + Send + 'static {
-    let why = format!("the test did not end, so its program exits: {place}");
+/// Ends the test program, for a test that its panic does not end. `place` is asked as it ends.
+/// It tells on standard output where standard error does not take it in time.
+fn exit(place: impl FnOnce() -> String + Send + 'static) -> impl FnOnce() + Send + 'static {
     move || {
-        drop(writeln!(std::io::stderr(), "{why}"));
+        let why = format!("the test did not end, so its program exits: {}", place());
+        let again = why.clone();
+        if !within(WORDS, move || drop(writeln!(std::io::stderr(), "{why}"))) {
+            within(WORDS, move || drop(writeln!(std::io::stdout(), "{again}")));
+        }
         std::process::exit(FAILED);
     }
+}
+
+/// Does `work` on a thread of its own, and goes on without it after `limit`: then `false`.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, over) = mpsc::channel::<()>();
+    // Where no thread can start, the work is dropped and the wait ends at once.
+    drop(std::thread::Builder::new().spawn(move || {
+        let _done = done;
+        work();
+    }));
+    // test-sleeps: exception: hang guard around output that may block (hgl-ai#8576)
+    over.recv_timeout(limit) != Err(mpsc::RecvTimeoutError::Timeout)
 }
 
 /// The test harness names the thread of a test after it.
@@ -255,7 +297,14 @@ mod tests {
             Poll::Pending
         }));
         let alarm = alarm.map(Result::unwrap);
-        let said = failure(until_or(&mut rows, "the wait", |r| *r == 2, alarm)).await;
+        let said = failure(until_or(
+            &mut rows,
+            "the wait",
+            |r| *r == 2,
+            &Last::default(),
+            alarm,
+        ))
+        .await;
         assert!(said.starts_with("the limit on real time"), "{said}");
         assert!(said.ends_with(LAST), "{said}");
         busy.abort();
@@ -272,74 +321,114 @@ mod tests {
             held_by(&released);
         });
         let alarm = alarm.map(Result::unwrap);
-        let said = failure(until_or(&mut rows, "the wait", |r| *r == 2, alarm)).await;
+        let said = failure(until_or(
+            &mut rows,
+            "the wait",
+            |r| *r == 2,
+            &Last::default(),
+            alarm,
+        ))
+        .await;
         assert!(said.starts_with("the limit on real time"), "{said}");
         assert!(said.ends_with(LAST), "{said}");
         drop(release);
         blocking.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn the_limit_on_real_time_comes_from_a_thread() {
-        real(Duration::ZERO, HANG, || ()).await;
-    }
-
-    /// A test on a thread of its own whose wait comes to its limit on real time. `block` runs
-    /// as a blocking task, and `teardown` is dropped as the runtime's teardown begins.
+    /// A test on a thread of its own whose wait comes to its limit on real time. A blocking task
+    /// waits for `released`. `teardown` is dropped as the runtime's teardown begins, and `kept`
+    /// with the panic. Without an alarm the blocking task gives up, paused time moves, and the
+    /// wait ends at the other limit.
     fn over_its_limit(
         grace: Duration,
-        block: impl FnOnce() + Send + 'static,
-        end: impl FnOnce() + Send + 'static,
+        released: mpsc::Receiver<()>,
+        kept: Option<mpsc::Sender<()>>,
         teardown: mpsc::Sender<()>,
-    ) -> std::thread::Result<()> {
+        end: impl FnOnce() + Send + 'static,
+    ) {
         let test = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
                 .build()
                 .unwrap();
-            runtime.block_on(async {
-                tokio::task::spawn_blocking(block);
+            runtime.block_on(async move {
+                let _kept = kept;
+                tokio::task::spawn_blocking(move || held_by(&released));
                 tokio::spawn(async move {
                     let _teardown = teardown;
                     pending::<()>().await;
                 });
                 let alarm = real(Duration::ZERO, grace, end);
-                // No limit on paused time: it may move here once the blocking task is over.
-                alarm.await;
-                Limit::Real.fail("the wait");
+                if let Err(limit) = guarded(pending::<()>(), alarm).await {
+                    limit.fail("the wait");
+                }
             });
         });
-        test.join()
+        let said = *test.join().unwrap_err().downcast::<String>().unwrap();
+        assert!(said.starts_with("the limit on real time"), "{said}");
     }
 
     /// The panic is out and the runtime is being dropped, which waits for the blocking task.
     #[test]
     fn a_test_whose_runtime_cannot_end_is_ended_from_outside() {
-        let (release, released) = mpsc::channel::<()>();
-        let (teardown, torn) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel();
+        let (teardown, torn) = mpsc::channel();
         let (ended, end) = mpsc::channel();
-        let over = over_its_limit(
-            Duration::ZERO,
-            move || held_by(&released),
-            move || {
-                held_by(&torn);
-                ended.send(()).unwrap();
-                drop(release);
-            },
-            teardown,
-        );
-        assert!(over.is_err());
+        over_its_limit(Duration::ZERO, released, None, teardown, move || {
+            held_by(&torn);
+            ended.send(()).unwrap();
+            drop(release);
+        });
         end.try_recv().expect("the thread ended the test");
     }
 
     #[test]
     fn a_test_that_its_panic_ends_is_not_ended_from_outside() {
-        let (teardown, _torn) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel();
+        let (teardown, _torn) = mpsc::channel();
         let (ended, end) = mpsc::channel::<()>();
-        let over = over_its_limit(HANG, || (), move || ended.send(()).unwrap(), teardown);
-        assert!(over.is_err());
+        over_its_limit(HANG, released, Some(release), teardown, move || {
+            ended.send(()).unwrap();
+        });
         end.recv().expect_err("the thread let go of it");
+    }
+
+    /// The test's thread is blocked in its look at a record, so it cannot tell of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_record_is_told_from_outside_a_blocked_test() {
+        let (_hub, mut rows) = watched(json!(1)).await;
+        let (looks, looked) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel();
+        let (told, said) = mpsc::channel();
+        let last = Last::default();
+        let seen = last.clone();
+        let alarm = real(Duration::ZERO, Duration::ZERO, move || {
+            held_by(&looked);
+            told.send(seen.after("the wait")).unwrap();
+            drop(release);
+        });
+        let looks = Cell::new(Some(looks));
+        let is = |_: &Value| {
+            drop(looks.take());
+            held_by(&released);
+            true
+        };
+        until_or(&mut rows, "the wait", is, &last, alarm).await;
+        assert_eq!(said.try_recv().unwrap(), format!("the wait\n{LAST}"));
+    }
+
+    #[test]
+    fn output_that_blocks_does_not_keep_the_program() {
+        let (release, released) = mpsc::channel();
+        let (written, output) = mpsc::channel::<()>();
+        let done = within(Duration::ZERO, move || {
+            let _written = written;
+            held_by(&released);
+        });
+        assert!(!done);
+        assert_eq!(output.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(release);
     }
 
     #[tokio::test(start_paused = true)]
