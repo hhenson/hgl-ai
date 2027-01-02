@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "stall-hub-store-memory-critical-over-its-limit",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20270101T163900Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "hub_store",
+    "store": "memory",
+    "level": "critical",
+    "used_bytes": 5368709120,
+    "limit_bytes": 4294967296,
+    "since": "20270101T163900Z",
+    "growth_bytes_per_hour": 1073741824,
+    "hours_left": 0,
+    "largest": [
+      {
+        "stream": "KV_lease",
+        "bytes": 5368709120
+      }
+    ],
+    "limit": {
+      "name": "hub_store_critical_percent"
+    }
+  }
+}

@@ -27,7 +27,8 @@ pub use command::{in_place, launched, launcher};
 pub const ROOT: &str = "/opt/hgl-v3/units";
 pub const SLOTS: [&str; 2] = ["a", "b"];
 /// Their old process works on beside the new one, for as long as its work takes.
-pub const HANDS_OVER: [&str; 3] = ["bridge", "builder", "tester"];
+/// State serves on until its standby has read the history (hgl-ai#8528).
+pub const HANDS_OVER: [&str; 4] = ["bridge", "builder", "tester", "state"];
 /// It hands nothing over, but ends the push in work before it releases its lease (hgl-ai#7337).
 const LANDER: &str = "lander";
 /// Seconds that systemd gives the lander's stop. It reads `[kit] stop_for` again at the signal,

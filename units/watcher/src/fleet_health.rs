@@ -394,7 +394,7 @@ impl Finding {
         }
     }
 
-    /// Convert to an `evt.watcher.stall.v2` [`Stall`].
+    /// Convert to an `evt.watcher.stall` [`Stall`].
     pub fn to_stall(&self, limits: &HealthLimits, now: DateTime<Utc>) -> Stall {
         let key = self.incident_key();
         let summary = self.to_string();

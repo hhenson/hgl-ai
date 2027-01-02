@@ -33,7 +33,15 @@ The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,
 goes to `tree make` as it came, for a reviewer and a control seat too.
 An account-local task lock covers both commands so a concurrent retry
-cannot release the active turn's claim. Beside it is a second lock that
+cannot release the active turn's claim.
+A turn that only reads has locks of its own in place of the task's (#8157), also where tree gives it the task's tree:
+`HOST=REPO=ISSUE=read-ROLE` for a reviewer, `HOST=REPO=ISSUE=read-topic-NAME` for a control seat's topic.
+So it and the author's turn run at once on one host, and two turns of one seat do not.
+Before `tree make` it puts its turn's ID alone into its claim lock, for the bridge (units/bridge/README.md, `claims.rs`).
+It ends what is left of its own run before it checks that the checkout is as it was, and keeps the tree if it cannot.
+A writer that needs the tree which a reader has waits by tree's claim.
+A reviewer's close takes the task's locks and its own.
+Beside the claim lock is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,

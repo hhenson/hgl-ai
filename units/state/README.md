@@ -84,7 +84,10 @@ of `units/README.md` keeps a unit and the contracts out of one change.
 A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). That holds also
 where another task asked the question. A later block on a question that is over
-starts no wait (hgl-ai#8338). Closing an unanswered native
+starts no wait (hgl-ai#8338). A question that its asker withdrew ends the wait at the
+coordinator's `wait-thread-over` decision, which rests on the owner unit's record
+(hgl-ai#8478). The withdrawal itself does not, since the owner unit can refuse it. That
+decision comes only for a question that a worker's `waits_for` names. Closing an unanswered native
 worker question sends the asking seat one `note.answer` with `closed=true`.
 The bridge starts a turn. There is no `evt.owner.answer`. Closing an answered
 question or a conversation sends no such note (hgl-ai#5240, hgl-ai#5359).
@@ -182,7 +185,7 @@ an owner's wait lists every entry too, a thread by its ID and an operator's acti
 ones as do, the shortest first, and then `and N more`. A list that fails a reader check,
 or from a seat that is no worker, does not count. An `escalate` of the event makes it a
 wait for the owner, with the escalation's reason or, under the label, the note's text.
-The answer or the close of a question takes that question off the list. The task then
+The answer, the close or an accepted withdrawal of a question takes that question off the list. The task then
 waits for what is left, so for `change` where that is issues. Where nothing is left it
 waits no longer for that event, also under the label `blocked`, and where the event or
 its `escalate` comes after the question ended. An event that starts no wait leaves an
@@ -246,8 +249,11 @@ on the issue: an older fold did not keep it. A full read fills it in. An edit
 without `about.pr` follows the comment's other events, in either order. So does a
 deletion without it. Until an event names the pull request, such an edit counts as one
 of an issue with that number. That event then folds again from before the edit, as a
-late link does ("Start", below), with the review that it names, and a task that only such edits had made is withdrawn
-(hgl-ai#8180). A deletion that comes before its comment leaves no mark in the thread.
+late link does ("Start", below), with the review that it names, and a task that only such
+edits had made is withdrawn (hgl-ai#8180). A comment and its edits are of the task that
+its review is of, also where the review comes last: state then folds again in the same
+way, so that all their rows are in one timeline (hgl-ai#8419). A deletion that comes
+before its comment leaves no mark in the thread.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -341,8 +347,9 @@ Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
-An `evt.watcher.stall.v6` that breaks one of its contract's reader checks is
-refused. v2 and v4 have none and stay readable for replay.
+An `evt.watcher.stall.v6` or `.v8` that breaks one of its contract's reader checks
+is refused. v2 and v4 have none and stay readable for replay. v8 takes v7 by
+reference, so the schema of v7 is at hand too and the same checks hold for it.
 
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
@@ -435,10 +442,12 @@ document. The comparison is due until a picture is saved after it.
 A new pull request can have events before the one that names its task: the forge
 states its reviews before its opening. That late link decides who owned those
 events (hgl-ai#4445). Before the first event of a pull request without a task,
-and before an edit or deletion that is the first event of its comment and names no pull
-request, state keeps a copy of the picture in memory, for the last 8 of them. It shares
-the tasks and documents that do not change. The link then folds again from there:
-the events of that pull request, and whatever came between. The result is that of
+before an edit or deletion that is the first event of its comment and names no pull
+request, and before the first event of a comment whose review is still to come, where
+the pull request has had several tasks (hgl-ai#8419), state keeps a copy of the picture
+in memory, for the last 8 of them. It shares the tasks and documents that do not change.
+The copy for a comment goes once its task is settled. The link then folds again from
+there: the events of that pull request, and whatever came between. The result is that of
 a full fold, and the saved picture stays. If the picture was saved in between, it
 is saved again. With no copy, such as after a restart, the saved picture serves in
 the same way if it is from before those events.
@@ -480,6 +489,8 @@ A full read of the index takes minutes. State does one when
   read everything since, and the saved picture has them already;
 - an event shows that a comment is on a pull request, and no copy is left from before
   the comment's first edit;
+- a review gives a comment that came before it to another task, and no copy is left from
+  before the comment's first event, or a start has both still to fold;
 - a late link of one head moves an event from one task to another, and state
   has not read everything since its start: the old task can have documents
   that only a full read finds;

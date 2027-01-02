@@ -652,6 +652,22 @@ impl Job {
     pub fn key(&self) -> String {
         format!("{}={}={}", self.binding.host, self.repo(), self.issue())
     }
+    /// The name of the turn's locks: a reader has its own, so the author can have a turn
+    /// meanwhile (hgl-ai#8157). The bridge knows the names too (units/bridge, `claims.rs`).
+    pub fn locks(&self) -> String {
+        let key = self.key();
+        if self.review.is_none() {
+            return key;
+        }
+        // Parsed: the seat is a reviewer's, or the topic of a control seat.
+        match self.seat["role"].as_str() {
+            Some(role) => format!("{key}=read-{role}"),
+            None => {
+                let name = self.seat["name"].as_str().unwrap_or_default();
+                format!("{key}=read-topic-{name}")
+            }
+        }
+    }
     /// The tree that the worker's turns use there: a test writer and a debugger have copies.
     pub fn tree_key(&self) -> String {
         if self.test_writer() {

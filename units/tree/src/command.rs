@@ -1948,16 +1948,23 @@ impl Trees {
         let place = Place::parse(self, key)?;
         let user = User::read(&request["user"])?;
         let _held = self.inspect_lock(&place.root)?;
-        // A reader's tree that another turn of the seat has, or whose claim cannot be read,
-        // answers too: the caller learns who is there.
+        // A reader's tree that another turn has, or whose claim cannot be read, answers too:
+        // the caller learns who is there. Its name has only the role, so a reader of another
+        // task can have it: a turn of the asking seat in the task's tree goes before that one
+        // (hgl-ai#8485).
         let place = match place.reader(&user) {
-            Some(own)
-                if !matches!(own.owner(), Ok(None))
-                    && !matches!(place.owner(), Ok(Some(owner)) if owner == user) =>
-            {
-                own
+            Some(own) => {
+                let reads = own.owner();
+                let in_own = matches!(&reads, Ok(Some(owner)) if *owner == user);
+                let in_task = matches!(place.owner(), Ok(Some(owner))
+                    if owner == user || (!in_own && owner.same_seat(&user)));
+                if in_task || matches!(reads, Ok(None)) {
+                    place
+                } else {
+                    own
+                }
             }
-            _ => place,
+            None => place,
         };
         let freed = place.check_user(Some(&user))?;
         if freed {
@@ -2361,6 +2368,44 @@ mod tests {
         assert_eq!(locked["code"], "in-use");
         assert!(locked.get("holder").is_none(), "{locked}");
         drop(lock_file);
+    }
+
+    /// Two reviewers of one role, each of another task, read in one place. The name of the
+    /// reader's tree has only the role (hgl-ai#8485).
+    #[test]
+    fn free_names_the_turn_of_the_asking_seat_before_another_tasks_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let host = host_file(&root);
+        let place = root.join("work/.tasks/demo#12");
+        let user = |issue: u64, at: &str| {
+            json!({
+                "kind": "turn",
+                "seat": {"kind": "worker", "role": "review", "repo": "demo", "issue": issue},
+                "turn": format!("20261219T{at}Z-review")
+            })
+        };
+        let (first, other) = (user(12, "090000"), user(13, "090500"));
+        let next = user(12, "091000");
+        let trees = [place.join("demo#12"), place.join("demo#12-read-review")];
+        // Whichever of the two has the task's tree, the turn of the asking seat is named.
+        for claims in [[&first, &other], [&other, &first]] {
+            for (dir, claim) in trees.iter().zip(claims) {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join("user.json"), claim.to_string()).unwrap();
+            }
+            let refused = run_err(
+                &host,
+                &["tree", "free"],
+                Some(json!({"key": "host-a=demo=12", "user": next})),
+            );
+            assert_eq!(refused["code"], "in-use");
+            assert_eq!(refused["holder"], first);
+            for (dir, claim) in trees.iter().zip(claims) {
+                let left = std::fs::read_to_string(dir.join("user.json")).unwrap();
+                assert_eq!(left, claim.to_string());
+            }
+        }
     }
 
     fn run_list(host: &Path, now: chrono::DateTime<chrono::Utc>, args: &[&str]) -> Value {
