@@ -40,6 +40,48 @@ pub(crate) struct Life {
     pub unknown: bool,
 }
 
+/// The arguments of `tree reopen`:
+/// `KEY --reason TEXT [--branch BRANCH]`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReopenAsk<'a> {
+    pub key: &'a str,
+    pub reason: &'a str,
+    pub branch: Option<&'a str>,
+}
+
+impl<'a> ReopenAsk<'a> {
+    /// Parse the words after `tree reopen`. `None` is a usage error.
+    pub fn read(args: &[&'a str]) -> Option<Self> {
+        let [key, flags @ ..] = args else {
+            return None;
+        };
+        if key.starts_with("--") {
+            return None;
+        }
+        let (mut reason, mut branch) = (None, None);
+        let mut it = flags.iter().copied();
+        while let Some(arg) = it.next() {
+            let (flag, value) = match arg.split_once('=') {
+                Some(pair) => pair,
+                None => (arg, it.next()?),
+            };
+            let given = match flag {
+                "--reason" => &mut reason,
+                "--branch" => &mut branch,
+                _ => return None,
+            };
+            if given.replace(value).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            key,
+            reason: reason?,
+            branch,
+        })
+    }
+}
+
 /// The operator's reason as a record has it: on one line, with secrets taken out.
 pub(crate) fn stated_reason(reason: &str) -> Result<String> {
     if reason.trim().is_empty() || reason.chars().count() > REASON_CHARS {
@@ -407,7 +449,7 @@ impl Place {
     }
 
     /// Open the removed place. Its cleanup is finished and its mark is on the disk.
-    fn open(&self, life: Option<u64>, mut why: Value) -> Result<Life> {
+    fn open(&self, life: Option<u64>, branch: Option<&str>, mut why: Value) -> Result<Life> {
         let mut now = self.life()?;
         let mark = read(&self.mark())?.unwrap_or_default();
         // As the mark has them: each alone can name what is left, and a reopening completes
@@ -418,6 +460,12 @@ impl Place {
             "saved":mark["saved"],"files":mark["files"],"kept":mark["kept"]});
         if let Some(ids) = mark.get("ids") {
             after["ids"] = ids.clone();
+        }
+        if let Some(branch) = branch {
+            now.branch = Some(branch.to_owned());
+        }
+        if why.get("reason").is_some() {
+            why["branch"] = json!(now.branch);
         }
         why["after"] = after;
         now.life = life.unwrap_or(now.life);
@@ -494,7 +542,7 @@ impl Trees {
                 return Err(removed(&p.key));
             }
             check(&ended)?;
-            p.open(Some(life), json!({"at":utc_now_stamp(),"life":life}))?;
+            p.open(Some(life), None, json!({"at":utc_now_stamp(),"life":life}))?;
             return Ok(());
         }
         let mut now = p.life()?;
@@ -522,17 +570,34 @@ impl Trees {
     }
 
     /// The way out by hand: open a removed place again, in the life that it ended with.
+    #[cfg(test)]
     pub(crate) fn reopen(&self, key: &str, reason: &str) -> Result<Value> {
+        self.reopen_with_branch(key, reason, None)
+    }
+
+    pub(crate) fn reopen_asked(&self, ask: &ReopenAsk<'_>) -> Result<Value> {
+        self.reopen_with_branch(ask.key, ask.reason, ask.branch)
+    }
+
+    pub(crate) fn reopen_with_branch(
+        &self,
+        key: &str,
+        reason: &str,
+        branch: Option<&str>,
+    ) -> Result<Value> {
         let p = Place::parse(self, key)?;
         if p.task.is_none() || p.suffix.is_some() {
             return Err(invalid("reopen takes a task's whole place"));
         }
-        self.past(&p, self.reopen_place(&p, reason))
+        self.past(&p, self.reopen_place(&p, reason, branch))
     }
 
-    fn reopen_place(&self, p: &Place, reason: &str) -> Result<Value> {
+    fn reopen_place(&self, p: &Place, reason: &str, branch: Option<&str>) -> Result<Value> {
         let key = &p.key;
         let reason = stated_reason(reason)?;
+        if let Some(branch) = branch {
+            check_branch(branch).map_err(|_| invalid("invalid branch name"))?;
+        }
         let _held = self.inspect_lock(&p.root)?;
         if !p.removed()? {
             return Err(TreeError::Refused(
@@ -546,7 +611,7 @@ impl Trees {
         }
         self.check_saved(p)?;
         let at = utc_now_stamp();
-        let life = p.open(None, json!({"at":at,"reason":reason}))?;
+        let life = p.open(None, branch, json!({"at":at,"reason":reason}))?;
         Ok(json!({"key":key,"opened_at":at,"reason":reason,"branch":life.branch,"life":life.life}))
     }
 
@@ -819,6 +884,60 @@ fn saved_files(record: &Value) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+#[test]
+fn reopen_ask_parses_reason_and_optional_branch() {
+    assert_eq!(
+        ReopenAsk::read(&["host-a=demo=12", "--reason", "again"]),
+        Some(ReopenAsk {
+            key: "host-a=demo=12",
+            reason: "again",
+            branch: None,
+        })
+    );
+    assert_eq!(
+        ReopenAsk::read(&[
+            "host-a=demo=12",
+            "--reason",
+            "again",
+            "--branch",
+            "v3/q12-task"
+        ]),
+        Some(ReopenAsk {
+            key: "host-a=demo=12",
+            reason: "again",
+            branch: Some("v3/q12-task"),
+        })
+    );
+    assert_eq!(
+        ReopenAsk::read(&["host-a=demo=12", "--branch=v3/q12-task", "--reason=a=b"]),
+        Some(ReopenAsk {
+            key: "host-a=demo=12",
+            reason: "a=b",
+            branch: Some("v3/q12-task"),
+        })
+    );
+    for bad in [
+        &[][..],
+        &["host-a=demo=12"][..],
+        &["--reason", "again"][..],
+        &["host-a=demo=12", "--branch", "v3/q12-task"][..],
+        &["host-a=demo=12", "--reason", "a", "--reason", "b"][..],
+        &[
+            "host-a=demo=12",
+            "--reason",
+            "a",
+            "--branch",
+            "b1",
+            "--branch",
+            "b2",
+        ][..],
+        &["host-a=demo=12", "--reason", "a", "--branch"][..],
+        &["host-a=demo=12", "--reason", "a", "--unknown", "x"][..],
+    ] {
+        assert_eq!(ReopenAsk::read(bad), None, "{bad:?}");
+    }
 }
 
 #[test]

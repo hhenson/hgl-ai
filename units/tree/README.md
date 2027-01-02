@@ -277,9 +277,10 @@ of the task with that name, that is, one that differs in anything from what tree
 moves to `opening.json.<n>` then, and a removal copies it as any other. Where `life.json`
 is lost, damaged or no regular file, no opening is on record.
 
-`reopen KEY --reason TEXT` is the way out by hand. It opens a removed place in
-the life that it ended with and records the time, the reason and what the mark
-said. It refuses with `not-on-forge` while the mark names unsaved work, of the
+`reopen KEY --reason TEXT [--branch BRANCH]` is the way out by hand. It opens a removed place in
+the life that it ended with and records the time, the reason, the selected branch and what the mark
+said. With `--branch`, it records the given claimed branch instead of the branch saved in the
+removal mark. It refuses with `not-on-forge` while the mark names unsaved work, of the
 last removal or of one before it: a salvage file that is still in `salvage/`, with
 each patch of an index, its bundle and its staged patch, or a branch tip that the
 forge lacks, also one that a later rebase replaced. Push that work,
@@ -294,9 +295,9 @@ on the host (hgl-ai#4780). An error that asking again may not end names the way.
 | Way | Command |
 | --- | --- |
 | `remove KEY --salvage` | `hgl-ai bridge override tree remove KEY --reason TEXT`, `hgl-ai build override tree-remove KEY --reason TEXT` |
-| `set-branch KEY BRANCH` | `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT` |
+| `set-branch KEY BRANCH` / `set-branch --request FILE` | `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT`; the request form may name the active `user` holding the tree |
 | a later `life` | close the issue and open it again |
-| `reopen KEY --reason TEXT` | on the host |
+| `reopen KEY --reason TEXT [--branch BRANCH]` | on the host |
 | `override release KEY --at ID --reason TEXT` | on the host |
 
 `remove KEY --salvage` refuses a place with a user (`in-use`), one whose user's

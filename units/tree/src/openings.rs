@@ -333,3 +333,56 @@ fn a_cut_short_removal_keeps_its_opening() {
     publish(&p.journal_path(&p.retired()), &journal).unwrap();
     assert_eq!(p.retired_opening(), None);
 }
+
+#[test]
+fn reopen_with_branch_records_claimed_branch_instead_of_stale_mark() {
+    let f = fixture();
+    let p = stands(&f);
+    std::fs::remove_dir_all(&p.root).unwrap();
+    let mark = json!({
+        "result": {"key": KEY, "branch": "q12-assign", "salvage": null, "opening": "op-1"},
+        "old": null,
+        "life": 120345,
+        "unknown": false,
+        "opened": [],
+        "saved": [],
+        "files": []
+    });
+    publish(&p.mark(), &mark).unwrap();
+    p.keep_number(120345).unwrap();
+
+    let opened = f
+        .trees
+        .reopen_with_branch(KEY, "claimed branch", Some("v3/q12-task"))
+        .unwrap();
+    assert_eq!(opened["branch"], "v3/q12-task");
+    assert_eq!(opened["life"], 120345);
+    let life = p.life().unwrap();
+    assert_eq!(life.branch.as_deref(), Some("v3/q12-task"));
+    assert_eq!(life.life, 120345);
+    assert_eq!(life.opened.len(), 1);
+    assert_eq!(life.opened[0]["branch"], "v3/q12-task");
+    assert_eq!(life.opened[0]["after"]["result"]["branch"], "q12-assign");
+
+    // Without --branch, reopen keeps the branch from the mark (including null when absent).
+    let f2 = fixture();
+    let p2 = stands(&f2);
+    std::fs::remove_dir_all(&p2.root).unwrap();
+    let mark2 = json!({
+        "result": {"key": KEY, "branch": null, "salvage": null},
+        "old": null,
+        "life": 7,
+        "unknown": false,
+        "opened": [],
+        "saved": [],
+        "files": []
+    });
+    publish(&p2.mark(), &mark2).unwrap();
+    p2.keep_number(7).unwrap();
+
+    let opened2 = f2.trees.reopen_with_branch(KEY, "plain", None).unwrap();
+    assert_eq!(opened2["branch"], Value::Null);
+    let life2 = p2.life().unwrap();
+    assert_eq!(life2.branch, None);
+    assert_eq!(life2.opened[0]["branch"], Value::Null);
+}

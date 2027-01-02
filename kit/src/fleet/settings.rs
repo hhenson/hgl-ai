@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::Class;
 use super::offer::Kind;
-use crate::hub::is_repo;
+use crate::hub::{is_host, is_repo};
 
 const DEFAULT_BUILD_PLACES: u32 = 2;
 const DEFAULT_TEST_PLACES: u32 = 2;
@@ -216,6 +216,9 @@ fn read_places(value: &Value) -> Result<(KindPlaces, BTreeMap<String, HostPlaces
             .as_object()
             .ok_or_else(|| "hosts.places.by_host is not an object".to_owned())?;
         for (host, entry) in obj {
+            if !is_host(host) {
+                return Err("hosts.places.by_host contains an invalid host name".to_owned());
+            }
             let entry = entry
                 .as_object()
                 .ok_or_else(|| "hosts.places.by_host.* is not an object".to_owned())?;
@@ -241,6 +244,9 @@ fn read_closed(value: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, Stri
         .ok_or_else(|| "hosts.closed is not an object".to_owned())?;
     let mut closed = BTreeMap::new();
     for (host, list) in obj {
+        if !is_host(host) {
+            return Err("hosts.closed contains an invalid host name".to_owned());
+        }
         let list = list
             .as_array()
             .ok_or_else(|| "hosts.closed.* is not a list".to_owned())?;
@@ -284,6 +290,9 @@ fn read_author(value: &Value) -> Result<BTreeMap<String, Author>, String> {
         .ok_or_else(|| "hosts.author is not an object".to_owned())?;
     let mut author = BTreeMap::new();
     for (repo, val) in obj {
+        if !is_repo(repo) {
+            return Err("hosts.author contains an invalid repository name".to_owned());
+        }
         let mode = match val.as_str() {
             Some("turn") => Author::Turn,
             Some("builder") => Author::Builder,
@@ -431,21 +440,29 @@ mod tests {
                 "hosts.places.by_host",
             ),
             (
-                json!({"hosts": {"places": {"by_host": {"SECRETMARK": "bad"}}}}),
+                json!({"hosts": {"places": {"by_host": {"SECRETMARK": {"build": 1}}}}}),
                 "hosts.places.by_host",
             ),
             (
-                json!({"hosts": {"places": {"by_host": {"SECRETMARK": {"test": "VALSECRET"}}}}}),
+                json!({"hosts": {"places": {"by_host": {"secretmark": "bad"}}}}),
+                "hosts.places.by_host.*",
+            ),
+            (
+                json!({"hosts": {"places": {"by_host": {"secretmark": {"test": "VALSECRET"}}}}}),
                 "hosts.places.by_host.*.test",
             ),
             (json!({"hosts": {"closed": "SECRETMARK"}}), "hosts.closed"),
             (
-                json!({"hosts": {"closed": {"SECRETMARK": "VALSECRET"}}}),
+                json!({"hosts": {"closed": {"SECRETMARK": ["demo"]}}}),
                 "hosts.closed",
             ),
             (
-                json!({"hosts": {"closed": {"SECRETMARK": ["bad/VALSECRET"]}}}),
-                "hosts.closed",
+                json!({"hosts": {"closed": {"secretmark": "VALSECRET"}}}),
+                "hosts.closed.*",
+            ),
+            (
+                json!({"hosts": {"closed": {"secretmark": ["bad/VALSECRET"]}}}),
+                "hosts.closed.*",
             ),
             (json!({"hosts": {"order": "SECRETMARK"}}), "hosts.order"),
             (json!({"hosts": {"order": ["SECRETMARK"]}}), "hosts.order"),
@@ -461,8 +478,12 @@ mod tests {
             ),
             (json!({"hosts": {"author": "SECRETMARK"}}), "hosts.author"),
             (
-                json!({"hosts": {"author": {"SECRETMARK": "VALSECRET"}}}),
+                json!({"hosts": {"author": {"owner/SECRETMARK": "turn"}}}),
                 "hosts.author",
+            ),
+            (
+                json!({"hosts": {"author": {"SECRETMARK": "VALSECRET"}}}),
+                "hosts.author.*",
             ),
             (
                 json!({"hosts": {"claim_wait_ms": "SECRETMARK"}}),
@@ -473,7 +494,35 @@ mod tests {
             let err = Hosts::read(&value).unwrap_err();
             assert!(err.contains(key), "{value}: {err}");
             assert!(!err.contains("SECRETMARK"), "{value}: {err}");
+            assert!(!err.contains("secretmark"), "{value}: {err}");
             assert!(!err.contains("VALSECRET"), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn refuses_invalid_host_and_repository_map_keys() {
+        for bad_host in ["", "Host-A", "host.a", "-host", "host_a", &"a".repeat(33)] {
+            let by_host = Hosts::read(&json!({
+                "hosts": {"places": {"by_host": {bad_host: {"build": 2}}}}
+            }))
+            .unwrap_err();
+            assert_eq!(
+                by_host,
+                "hosts.places.by_host contains an invalid host name"
+            );
+
+            let closed = Hosts::read(&json!({
+                "hosts": {"closed": {bad_host: ["demo"]}}
+            }))
+            .unwrap_err();
+            assert_eq!(closed, "hosts.closed contains an invalid host name");
+        }
+        for bad_repo in ["", ".demo", "owner/demo", "demo repo", &"r".repeat(101)] {
+            let author = Hosts::read(&json!({
+                "hosts": {"author": {bad_repo: "turn"}}
+            }))
+            .unwrap_err();
+            assert_eq!(author, "hosts.author contains an invalid repository name");
         }
     }
 
