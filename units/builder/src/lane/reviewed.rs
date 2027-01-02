@@ -5,6 +5,7 @@
 use super::{Lane, Told, checks::Judge};
 use crate::{
     Recipe,
+    driver::known::{FOUND, no_verdict},
     exec::{Cancel, Lines, Workspace},
     recipe::{Run, Step},
     unit::{self, CONTRACTS, KIT, REPOSITORY},
@@ -163,6 +164,14 @@ impl Lane {
         entries.collect()
     }
 
+    /// The raw bytes of a Git blob: [`Lane::git`] cuts the end of a text and decodes UTF-8.
+    pub(super) fn blob_bytes(&self, src: &str, object: &str) -> Result<Vec<u8>> {
+        let out = self.exec.git_bytes(src, &["cat-file", "blob", object]);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot read {object}");
+        Ok(out.stdout)
+    }
+
     /// A file as it is: [`Lane::git`] cuts the end of a text.
     pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
         let out = self.exec.git(src, &["cat-file", "blob", object]);
@@ -239,6 +248,14 @@ impl Lane {
             }
         }
         let answers = self.checks_changes(ws, &judge.path, &requests)?;
+        // No target all the same. It is asked for again, and the change is not blamed.
+        if let Some(newest) = &judge.outdated
+            && let Some((_, result)) = answers.iter().find(|(exit, _)| *exit == Some(FOUND))
+        {
+            let found = result["findings"][0]["message"].as_str();
+            let found = found.unwrap_or("no reason given");
+            anyhow::bail!("{}: {found}", no_verdict(&judge.name, newest));
+        }
         let units = answers.iter().map(|(exit, result)| {
             primary(*exit, result)
                 .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))

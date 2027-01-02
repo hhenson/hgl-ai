@@ -67,7 +67,7 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 20] = [
+const SETTERS: [(&str, &[Asker]); 22] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
@@ -88,6 +88,10 @@ const SETTERS: [(&str, &[Asker]); 20] = [
     // The same figures for the tester (hgl-ai#3117).
     ("tester", &[Owner, Operator]),
     ("roles", &[Owner, Operator]),
+    // What a turn may run (hgl-ai#7877).
+    ("turn_programs", &[Owner, Operator]),
+    // Places, closures and order (design/v3/hosts.md, hgl-ai#8599).
+    ("hosts", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
     ("accounts.*.user", &[Owner, Operator]),
     ("accounts.*.runtime", &[Owner, Operator]),
@@ -328,6 +332,27 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
+/// One figure of the lander's service, within the limits of the schema.
+fn lander_figure(doc: &mut Value, name: &str, value: &Value) -> Result<()> {
+    let figure = schema::sections()["lander"]["properties"]["figures"]["properties"]
+        .get(name)
+        .with_context(|| format!("unknown field in lander.figures: {name}"))?;
+    if value.is_null() {
+        if let Some(figures) = doc.pointer_mut("/lander/figures") {
+            replace(figures, name, value);
+        }
+        return Ok(());
+    }
+    ensure!(
+        schema::section("lander", &json!({"figures":{(name):value}})),
+        "lander.figures.{name} takes an integer from {} to {}",
+        figure["minimum"],
+        figure["maximum"]
+    );
+    replace(&mut doc["lander"]["figures"], name, value);
+    Ok(())
+}
+
 fn write(
     doc: &mut Value,
     key: &str,
@@ -354,10 +379,24 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
-        let repo = sub
-            .and_then(|s| s.strip_prefix("batch."))
-            .context("use lander.batch.REPO")?;
-        ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
+        let Some(sub) = sub else {
+            operating::check_fields(shape, value, key)?;
+            replace(doc, section, value);
+            return Ok(());
+        };
+        let (field, name) = sub
+            .split_once('.')
+            .filter(|(field, _)| {
+                matches!(
+                    *field,
+                    "batch" | "group_conflict" | "review_wait" | "figures"
+                )
+            })
+            .context("use lander.batch.REPO or lander.group_conflict.REPO, or lander.review_wait.REPO; figures use lander.figures.FIELD")?;
+        if field == "figures" {
+            return lander_figure(doc, name, value);
+        }
+        ensure!(hub::is_repo(name), "invalid repository in lander.{field}");
     }
     let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {
@@ -478,6 +517,8 @@ fn view(row: &str, doc: &Value, now: Time) -> Value {
     match row {
         // An empty reviewer group is a valid named selector. Never prune it.
         "review" => doc[row].clone(),
+        // An absent section has other defaults than an empty one (design/v3/hosts.md).
+        "hosts" => prune(&doc[row]),
         "waivers" => waiver::unexpired(&doc[row], now),
         "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
         "fleet.bridge_hosts" => {
@@ -542,6 +583,12 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
     if let Some(k) = key {
         write(&mut doc, k, &b["value"], m.env.sender == "deploy", name)?;
     }
+    ensure!(
+        ["train_repositories", "compile_ahead", "group_proof"]
+            .iter()
+            .all(|field| old["lander"][field] == doc["lander"][field]),
+        "changes to lander train membership or compile modes need the active lander's answer"
+    );
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
     if let Some(name) = name {
         event["by"] = json!(name);

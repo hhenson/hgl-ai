@@ -26,17 +26,23 @@ pub(crate) fn tries(p: &Player) -> Vec<String> {
 
 /// Handle this while the lander is silent: one wait for its reply at most.
 pub(crate) async fn unheard(p: &Player, ctx: &Ctx, m: &Message) {
+    unheard_by(p, ctx, m, 1).await;
+}
+/// The same with asks of this many repositories: one wait for each.
+async fn unheard_by(p: &Player, ctx: &Ctx, m: &Message, repos: usize) {
     let sent = tries(p).len();
     let d = lands();
     let mut turn = std::pin::pin!(d.handle(ctx, m));
-    tokio::select! {
-        biased;
-        end = &mut turn => panic!("{end:?}"),
-        _ = p.hub.until(|_| tries(p).len() > sent) => (),
+    for n in 0..repos {
+        tokio::select! {
+            biased;
+            end = &mut turn => panic!("{end:?}"),
+            _ = p.hub.until(|_| tries(p).len() > sent + n) => (),
+        }
+        p.clock.advance(chrono::Duration::seconds(30));
     }
-    p.clock.advance(chrono::Duration::seconds(30));
     assert_eq!(turn.await, Handled::Done);
-    assert_eq!(tries(p).len(), sent + 1);
+    assert_eq!(tries(p).len(), sent + repos);
 }
 /// Run the coordinator's watch until it has published this many wakes.
 pub(super) async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
@@ -51,14 +57,15 @@ pub(super) async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
 }
 
 #[tokio::test]
-async fn a_silent_lander_costs_one_wait_and_every_other_task_goes_on() {
+async fn a_silent_lander_costs_one_wait_per_repository_and_every_other_task_goes_on() {
     let (mut p, unit, ctx, answering) = eligible(None).await;
     drop(answering);
-    // One event makes three changes eligible. The lander is not running.
-    unheard(&p, &ctx, &changed(50)).await;
-    let first = asked(&p)[0].clone();
-    assert_eq!(on(&first).0, Some(13));
-    // All three are decided, and the two others wait without an ask.
+    // One event makes three changes of two repositories eligible. The lander is
+    // not running.
+    unheard_by(&p, &ctx, &changed(50), 2).await;
+    let first: Vec<_> = asked(&p).iter().map(|m| on(m).0.unwrap()).collect();
+    assert_eq!(first, [13, 14]);
+    // All three are decided, and the second of one repository waits without an ask.
     assert_eq!(decisions(&p, "land").len(), 3);
     assert_eq!(listed(&ctx).await["asks"].as_array().unwrap().len(), 3);
     let (level, detail) = health(&ctx).await;
@@ -68,17 +75,17 @@ async fn a_silent_lander_costs_one_wait_and_every_other_task_goes_on() {
     // Events of these and other tasks are handled with no further wait.
     labels(&p, &ctx, 51, "demo", 15, "ordinary").await;
     give(&ctx, &changed(52)).await;
-    assert_eq!(tries(&p).len(), 1);
+    assert_eq!(tries(&p).len(), 2);
 
-    // After a restart, at the time set, the first one probes for all.
+    // After a restart, at the time set, the first one probes for its repository.
     p.clock.advance(RETRY);
     let woken = watched(&p, &ctx, 3).await;
-    assert_eq!(woken.len(), 3);
+    let tasks: Vec<_> = woken.iter().map(|m| on(m).0.unwrap()).collect();
+    assert_eq!(tasks, [13, 12, 14]);
     unheard(&p, &ctx, &woken[0]).await;
-    for m in &woken[1..] {
-        give(&ctx, m).await;
-    }
-    assert_eq!(tries(&p).len(), 2);
+    give(&ctx, &woken[1]).await;
+    unheard(&p, &ctx, &woken[2]).await;
+    assert_eq!(tries(&p).len(), 4);
 
     // The lander is back: each ask goes out under its first id.
     let answering = p.answer_requests(&unit).await;
@@ -87,7 +94,7 @@ async fn a_silent_lander_costs_one_wait_and_every_other_task_goes_on() {
         give(&ctx, m).await;
     }
     let mut ids = tries(&p);
-    assert_eq!(ids.len(), 5);
+    assert_eq!(ids.len(), 7);
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), 3);
@@ -108,7 +115,7 @@ async fn an_ask_that_the_lander_took_late_needs_no_other_try() {
     said.env.about.as_mut().unwrap().pr = Some(34);
     said.body["pr"] = json!(34);
     give(&ctx, &said).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Queued");
     assert_eq!(listed(&ctx).await["asks"], json!([]));
     assert_eq!(asked(&p).len(), 1);
@@ -217,7 +224,7 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     p.fixtures = p.fixtures.reply("req.lander.land.v1", fault());
     let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Asking");
     // One is no news: a push that is under way refuses an ask as well.
     assert_eq!(health(&ctx).await.0, Level::Ok);
@@ -232,7 +239,7 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     let answering = p.answer_requests(&unit).await;
     p.clock.advance(RETRY);
     give(&ctx, &watched(&p, &ctx, 2).await[1]).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Queued");
     // The lander keeps its answer to an id, so each try has its own.
     let mut ids = tries(&p);
@@ -241,7 +248,7 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     ids.dedup();
     assert_eq!(ids.len(), 3);
     // The row keeps one entry for all of them.
-    let known = standing(&ctx).await["refusals"]["asked"].clone();
+    let known = row::saved(&ctx).await["refusals"]["asked"].clone();
     assert_eq!(known.as_object().unwrap().len(), 1, "{known}");
     assert_eq!(decisions(&p, "land").len(), 1);
     assert!(decisions(&p, "escalate").is_empty());

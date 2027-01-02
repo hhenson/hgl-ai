@@ -127,6 +127,44 @@ So a message that sends no new work asks for each prefix once, and each piece of
 adds at most two readings, however many tasks wait or have a request out. A question to
 the owner that opens between the last reading and the send can still be missed.
 
+An event looks at the tasks that wait for what it gives, and at no other (#8273):
+
+| Event | Reviews that it routes |
+|---|---|
+| An end, a helper's finished ask, or a rule whose keys are all of `tasks_in_hand`, `dispatch_hold` and `fleet.open_prs` | Those that wait for a place, those with a pick that is not out yet, and those that are due with nothing out. Where a hold changed, also those that wait for an allowance or were told to the controller. A rule also moves a pin update parked by the pause, a hold or a limit of zero, unless more than that holds it |
+| A landing | Those too, and each of its repository, whose main moved. For a train its first member alone does that. Each member routes the changes that waited for it in the landing group, but for one whose bind waits for its next try |
+| A refusal by the lander | Its own. Each of its repository only if it names a main that is new |
+| Any other rule, an allowance or a login that is back, and the regular round (`recheck-queue`, each `progress_seconds`) | Each open one, but for those that are out and unchanged (below) |
+
+A task that waits for the issue that ends, as its worker said, is routed by each end at once.
+
+A look at each open review passes over one whose request is out while nothing that its last
+route went by has changed (#8287, `src/dispatch/still.rs`): its row, its seats, state's
+document, the rules, main, what the lander's queue has of its pull request, the open
+questions and the settings. It is routed in any case while its reviewer's account is
+spent, signed out or held, while the lander's queue cannot be read, and while anything else
+of it is due or waits for a time. Once an account is back that a reviewer of the mix could
+not have at the last route, it is routed again: an earlier path of the policy can take it.
+A change of another task alone moves no request that is out. This is kept in memory, so a
+fresh process routes each review once.
+
+The places that the reviews of the other tasks in hand claim are kept from pick to pick
+(#8334, `src/dispatch/claims.rs`). Each pick compares what they go by with its own
+reading, and works out those alone whose row, labels, seats, rules, review policy, main
+or settings have changed. The policy is that of the pick's own revision of the rules. If
+they are written while an admission reads it, both are read again.
+
+What ends one after the other is one look (`src/dispatch/ends.rs`). Each end is folded as
+it comes, and the last of those that wait in EVT offers what all of them freed, at most
+100 places after the first. Until then it is owed in memory alone: a fresh process begins
+with the regular round. Other rules look at once, for what is owed too.
+
+A task in the queue whose last refusal still holds is judged from the reading, whatever
+it waits for, so it costs no call to the hub and no save. Tasks that are alike in all that
+a pick goes by (repository, class, risk, labels) share one. One that waits for an
+allowance is tried in any case once an allowance is back and at the regular round: only
+a new try asks for its next wake.
+
 Each save of `doc.coordinator.pool` commits the current task and the set of open
 archived tasks together. A cold reader or one that sees another writer's revision
 loads only those rows. It reads ended tasks by name. A legacy pool gets its set
@@ -180,6 +218,7 @@ override merge REPO#PR HEAD`.
 | --- | --- |
 | No worker: N, a limit, the repository cap, an allowance, a hold, `start_labels`, no place in the queue, or the review plan | `step assign`, with `--account` to choose. Under a hold the note waits for its end |
 | No worker: the issue has no class, or the mix has no model for it | the labels, or `hgl-ai rules set` |
+| The task waits for an issue, a thread or the operator, as its worker said | what it waits for, or `step assign` |
 | An open question to the owner holds the task | the answer, `hgl-ai thread close` for one that nothing will answer, or `step` for that one step |
 | The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
 | The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
@@ -238,6 +277,12 @@ also require bridge relay access; tracked separately in #5569). `--request`,
 duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
 with a usage error before reading files, standard input, or the hub.
 
+After these it lists each task that waits for something that its worker named, from `doc.coordinator.waiting.*` (#7240): since when, for what and who said it.
+`--json` has them in `waiting`.
+Where they cannot be listed, as through a relay without that right, a warning says so and the blocked tasks are still shown.
+`why` prints the same line for its task.
+See [What a task waits for](docs/waits.md).
+
 ## Pages
 
 One subject, one page. A change edits the page of its subject.
@@ -254,3 +299,4 @@ One subject, one page. A change edits the page of its subject.
 - [Send-backs, disputes and objections](docs/sendbacks.md)
 - [Why a task stands where it does](docs/standing.md)
 - [The end of a task](docs/task-end.md)
+- [What a task waits for](docs/waits.md)

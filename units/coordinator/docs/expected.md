@@ -34,6 +34,8 @@ Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
 the coordinator can ask the event consumer to reconsider waiting tasks.
+It asks also while a review is open and no task waits, since this round alone
+looks at each open review (#8273). It passes over one that is out and unchanged (#8287).
 It reads the current queue, bindings, questions and holds through ordinary
 admission. No wait expires a question or authorizes repeating a bind.
 Existing retry timers (#3908) continue to own outstanding requests.
@@ -51,7 +53,9 @@ bind does not end it.
 A seat with `seat_failure_threshold` failed or preparation-failed turns in a
 row raises one operator notice (default 3). The notice names the count, first
 failure time and latest reason. A clean turn ends the series and reports
-recovery if it was announced. Account allowance ends leave the series alone.
+recovery if it was announced. Account allowance ends leave the series alone, and
+so does a review that could not be prepared for a [superseded
+head](not-run.md#a-turn-that-failed).
 The threshold is in `[coordinator.tuning]`. The notices use the `escalate` action
 of `evt.coordinator.decision`, which the default urgent rules forward to the operator.
 

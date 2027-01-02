@@ -1,7 +1,7 @@
 //! One running coordinator while its figures change on disk and in the rules.
 use super::*;
 use hgl_ai_coordinator::Tuning;
-use hgl_ai_kit::way::Level;
+use hgl_ai_kit::{HubError, way::Level};
 
 async fn done(d: &Dispatch, ctx: &Ctx, m: &Message) {
     assert_eq!(d.handle(ctx, m).await, Handled::Done);
@@ -558,6 +558,24 @@ async fn ready_only_ranks_the_builders_current_candidates() {
     assert!(d.request(&ctx, &req).await.value.is_none());
 }
 
+/// A build record with a Ready placement for this issue of `demo`. Gives its name.
+async fn ready_build(p: &Player, n: usize, issue: u64) -> String {
+    let mut build = example("builder/doc.builder.build.v2.examples/ok/ready-placed.json");
+    let id = format!("20261228-051000-{n:06x}");
+    build["id"] = json!(id);
+    build["notify_parts"]["issue"] = json!(issue);
+    let request = &mut build["asked"]["request"];
+    request["env"]["id"] = json!(format!("ask-{n}"));
+    request["env"]["about"]["issue"] = json!(issue);
+    request["env"]["seat_parts"]["issue"] = json!(issue);
+    request["body"]["issue"] = json!(issue);
+    request["body"]["id"] = json!(id);
+    let name = format!("doc.builder.build.{id}");
+    let builder = p.connect("builder.host-b");
+    builder.doc_create(&name, build).await.unwrap();
+    name
+}
+
 #[tokio::test]
 async fn why_limits_build_reads_independently_of_event_history() {
     let (p, _, ctx, _) = setup().await;
@@ -566,21 +584,8 @@ async fn why_limits_build_reads_independently_of_event_history() {
         repo: "demo".into(),
         issue: 12,
     };
-    let builder = p.connect("builder.host-b");
-    let mut build = example("builder/doc.builder.build.v2.examples/ok/ready-placed.json");
-    build["notify_parts"]["issue"] = json!(task.issue);
-    build["asked"]["request"]["env"]["about"]["issue"] = json!(task.issue);
-    build["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(task.issue);
-    build["asked"]["request"]["body"]["issue"] = json!(task.issue);
     for n in 0..8 {
-        let id = format!("20261228-051000-{n:06x}");
-        build["id"] = json!(id);
-        build["asked"]["request"]["env"]["id"] = json!(format!("ask-{n}"));
-        build["asked"]["request"]["body"]["id"] = json!(id);
-        builder
-            .doc_create(&format!("doc.builder.build.{id}"), build.clone())
-            .await
-            .unwrap();
+        ready_build(&p, n, task.issue).await;
     }
     for (history_reads, document_reads) in [(64, 1), (1, 3)] {
         let tuning = Tuning {
@@ -595,4 +600,88 @@ async fn why_limits_build_reads_independently_of_event_history() {
         assert_eq!(done.value["ready_placements"].as_array().unwrap().len(), 8);
         assert_eq!(*hub.gets.lock().unwrap(), (0, document_reads));
     }
+}
+
+#[tokio::test]
+async fn why_finds_the_placements_of_a_task_in_a_long_history_of_others() {
+    let (p, _, ctx, _) = setup().await;
+    caught_up(&p, 1).await;
+    let task = hgl_ai_coordinator::Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let (first, bad, last) = (100, 150, 200);
+    let mut names = Vec::new();
+    for n in 0..300 {
+        let own = [first, bad, last].contains(&n);
+        names.push(ready_build(&p, n, if own { 12 } else { 13 }).await);
+    }
+    let id = |n: usize| json!(names[n].strip_prefix("doc.builder.build."));
+    let tuning = Tuning {
+        document_reads: 3,
+        ..Tuning::default()
+    };
+    let shown = async |hub: &Altered| {
+        let (done, beside) = hgl_ai_coordinator::why::why(hub, &task, &tuning)
+            .await
+            .unwrap();
+        let rows = done.value["ready_placements"].as_array().unwrap();
+        let builds: Vec<Value> = rows.iter().map(|r| r["build"].clone()).collect();
+        (builds, beside)
+    };
+
+    // A build that cannot be read is named, and hides none of the others. A denial ends
+    // the kit's listing, and an invalid value does not.
+    let invalid = HubError::Invalid("no JSON".into());
+    let denied = HubError::Denied {
+        subject: names[bad].clone(),
+        who: "coordinator".into(),
+    };
+    for (error, lists) in [(invalid, 1), (denied.clone(), 2)] {
+        let mut hub = Altered::new(&ctx);
+        hub.fail_document = Some((names[bad].clone(), error.clone()));
+        let (builds, beside) = shown(&hub).await;
+        assert_eq!(builds, [id(first), id(last)], "{error}");
+        let named = format!("cannot read Ready placement {}: {error}", names[bad]);
+        assert_eq!(beside, [named]);
+        assert_eq!(*hub.gets.lock().unwrap(), (0, 3));
+        let calls = hub.calls.lock().unwrap();
+        let listed = calls.iter().filter(|c| *c == "doc_keys doc.builder.build.");
+        assert_eq!(listed.count(), lists, "{error}");
+    }
+
+    // Where they cannot be listed again, a line says that these are not all, and why.
+    let mut hub = Altered::new(&ctx);
+    hub.fail_document = Some((names[bad].clone(), denied.clone()));
+    hub.fail_relist = Some("doc.builder.build.");
+    let (builds, beside) = shown(&hub).await;
+    assert_eq!(builds, [id(first)]);
+    let cut = format!(
+        "Ready placements under doc.builder.build. are incomplete: {denied}; \
+         listing them again: second listing failed"
+    );
+    assert_eq!(beside, [cut]);
+
+    // The builds change while they are read, and the listing ends. Only what the second
+    // one finds is shown: not the first build, which is gone, and the one now before it.
+    let builder = p.connect("builder.host-b");
+    let (now, was, gone) = (50, names[first].clone(), names[bad].clone());
+    let (name, build) = (names[now].clone(), id(now));
+    let hub = Altered::new(&ctx);
+    *hub.during.lock().unwrap() = Some((
+        |name, _| name == "doc.builder.build.20261228-051000-000096",
+        Box::pin(async move {
+            let read = async |name: &str| builder.doc_get(name).await.unwrap().unwrap();
+            let mut doc = read(&was).await;
+            doc.value["id"] = build;
+            let at = read(&name).await.revision;
+            builder.doc_update(&name, doc.value, at).await.unwrap();
+            builder.doc_delete(&was, doc.revision).await.unwrap();
+            let at = read(&gone).await.revision;
+            builder.doc_delete(&gone, at).await.unwrap();
+        }),
+    ));
+    let (builds, beside) = shown(&hub).await;
+    assert_eq!(builds, [id(now), id(last)]);
+    assert_eq!(beside, [""; 0]);
 }

@@ -1,0 +1,8 @@
+{
+  "vendor": [
+    {
+      "runtime": "claude",
+      "program": "seat-claude"
+    }
+  ]
+}

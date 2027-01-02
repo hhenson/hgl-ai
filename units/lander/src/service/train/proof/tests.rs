@@ -289,7 +289,7 @@ async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> 
     let mut cache = BTreeMap::new();
     let mut scan = Scan::new(&mut cache, &queued);
     let failures = scan
-        .paths(&mut merges, &async || Ok(()), async |merge: &Merges| {
+        .paths(&mut merges, &|| async { Ok(()) }, async |merge: &Merges| {
             if merge.head == oversized.head {
                 return Err(crate::standing::fails(
                     1,
@@ -311,8 +311,8 @@ async fn an_oversized_late_arrival_leaves_an_independent_green_gate_intact() -> 
         &scene.gate.members,
         &[],
         &mut scan,
-        async || Ok(()),
-        async |_, _, _| Ok(false),
+        || async { Ok(()) },
+        async |_: &str, _: &str, _: bool| Ok(false),
     )
     .await?;
     assert!(wait.excluded.contains_key(&later.request));
@@ -504,7 +504,7 @@ async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
     let mut pair = Pair::of(&gate.tip().tree, 7, &draft);
     let (hub, _) = MemoryHub::scripted();
     let builder = hub.connect("builder");
-    let lander = hub.connect("lander");
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
     let work = cancel::Work::default();
     let answers = plan::Asked::new();
     let build = format!("doc.builder.build.{}", pair.build["id"].as_str().unwrap());
@@ -531,6 +531,76 @@ async fn a_collision_drains_the_owning_job_and_its_release_run() -> Result<()> {
             .await?,
         Some(BTreeSet::new())
     );
+    Ok(())
+}
+
+/// Its first run has ended, and the tester repeats it by itself.
+#[tokio::test(start_paused = true)]
+async fn an_automatic_repeat_of_a_test_holds_the_gate_until_it_has_its_stop() -> Result<()> {
+    let (gate, draft) = repository_gate()?;
+    let mut saved = job(&draft);
+    saved.unit = None;
+    let jobs = TrainJobs::from([(draft.id.clone().unwrap(), saved)]);
+    let mut pair = Pair::of(&gate.tip().tree, 7, &draft);
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let build = pair.build["id"].as_str().unwrap().to_owned();
+    let key = format!("doc.builder.build.{build}");
+    hub.connect("builder").doc_create(&key, pair.build).await?;
+    pair.run["status"] = json!("not-run");
+    let mut again = pair.run.clone();
+    again["id"] = json!("20261218-235959-ffffff");
+    again["retry_of"] = pair.run["id"].clone();
+    again["automatic_retry"] = json!(true);
+    again["status"] = json!("running");
+    for run in [pair.run, again] {
+        let key = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+        hub.connect("tester").doc_create(&key, run).await?;
+    }
+    let work = cancel::Work::default();
+    let answers = plan::Asked::new();
+    let look = || work.train_ended(&lander, "demo", &gate, &jobs, &answers, None);
+    assert_eq!(look().await?, None);
+    let reason = format!("ended: replaced by {}", "e".repeat(40));
+    cancel::mark(lander.as_ref(), &build, &reason).await?;
+    assert_eq!(look().await?, Some(BTreeSet::new()));
+    Ok(())
+}
+
+/// hgl-ai#8493: no answer and no end of it is waited for, also at a later look.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_job_holds_no_gate_while_its_host_is_silent() -> Result<()> {
+    let (gate, draft) = repository_gate()?;
+    let mut saved = job(&draft);
+    saved.unit = None;
+    let jobs = TrainJobs::from([(draft.id.clone().unwrap(), saved)]);
+    let answers = plan::Asked::new();
+    for testing in [false, true] {
+        let mut pair = Pair::of(&gate.tip().tree, 7, &draft);
+        let (hub, _) = MemoryHub::scripted();
+        let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let build = pair.build["id"].as_str().unwrap().to_owned();
+        if testing {
+            pair.run["status"] = json!("running");
+            let run = format!("doc.tester.run.{}", pair.run["id"].as_str().unwrap());
+            hub.connect("tester").doc_create(&run, pair.run).await?;
+        } else {
+            pair.build["status"] = json!("running");
+        }
+        let key = format!("doc.builder.build.{build}");
+        hub.connect("builder").doc_create(&key, pair.build).await?;
+        let work = cancel::Work::default();
+        let look = async |stop| {
+            work.train_ended(&lander, "demo", &gate, &jobs, &answers, stop)
+                .await
+        };
+        assert_eq!(look(None).await?, None);
+        let reason = format!("ended: replaced by {}", "e".repeat(40));
+        let ended = Some(BTreeSet::new());
+        assert_eq!(look(Some((&reason, seconds(30)))).await?, ended);
+        assert!(cancel::is_stopped(lander.as_ref(), &build).await?);
+        assert_eq!(look(None).await?, ended);
+    }
     Ok(())
 }
 
@@ -933,9 +1003,11 @@ async fn an_exhausted_train_reports_the_hold_without_sending() -> Result<()> {
     assert!(
         why.contains("1 extra builds on main")
             && why.contains("next step takes 1 more")
-            && why.contains("figures.red_builds is 1"),
+            && why.contains("figures.red_builds is 1")
+            && why.contains("hgl-ai rules set lander.figures.red_builds 2 --reason TEXT"),
         "{why}"
     );
+    assert_eq!(train.held, Some(Held::new(1, 1, 1)));
     Ok(())
 }
 

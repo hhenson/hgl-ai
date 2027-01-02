@@ -143,12 +143,119 @@ async fn an_edit_that_leaves_out_the_pull_request_follows_its_comment() {
             assert_eq!(comments[0]["author"], "sam", "{name} {about}");
             assert_eq!(comments[0]["pr"], 18, "{name} {about}");
             for state in &states[2..] {
+                for kind in ["task", "timeline"] {
+                    let doc = state.get(&format!("doc.state.{kind}.demo.18"));
+                    assert!(
+                        doc.is_none_or(|doc| doc["withdrawn"] == true),
+                        "{name} {about} {kind}"
+                    );
+                }
+                let rows = state["doc.state.timeline.demo.17"]["rows"].as_array();
+                let places: Vec<_> = rows.unwrap().iter().map(|row| &row["place"]).collect();
+                assert_eq!(places[..3], [1, 2, 3], "{name} {about}");
                 if let Some(other) = state.get("doc.state.thread.demo.18") {
                     assert!(other.get("comments").is_none(), "{name} {about}");
                 }
             }
             let thread = &states[3]["doc.state.thread.demo.17"];
             assert!(thread.get("comments").is_none(), "{name} {about}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_moved_comment_leaves_the_history_of_the_others() {
+    let comment = |name: &str, id: u64, about: Value| {
+        let mut event = example("evt.forge.comment.v1", name);
+        event["env"]["about"] = about;
+        event["env"]["id"] = json!(format!("{name}-{id}"));
+        event["body"]["number"] = json!(18);
+        event["body"]["comment"] = json!(id);
+        event
+    };
+    let edit = |id| comment("edited-reply", id, json!({"repo":"demo"}));
+    let create = |id| comment("created-with-text", id, json!({"repo":"demo","pr":18}));
+    let link = ready_for(17, &"a".repeat(40));
+    let states = replay_steps(&[edit(501), edit(502), link, create(501), create(502)]).await;
+    let places = |state: &BTreeMap<String, Value>, issue: u64| -> Vec<u64> {
+        let rows = &state[&format!("doc.state.timeline.demo.{issue}")]["rows"];
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["place"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(places(&states[3], 18), [2]);
+    assert!(
+        states[3]["doc.state.task.demo.18"]
+            .get("withdrawn")
+            .is_none()
+    );
+    // Its wait began with its own first event, not with the moved one.
+    assert_eq!(states[3]["doc.state.task.demo.18"]["state"]["place"], 2);
+    assert_eq!(places(&states[3], 17), [1, 3, 4]);
+    assert_eq!(states[4]["doc.state.task.demo.18"]["withdrawn"], true);
+    assert_eq!(places(&states[4], 17), [1, 2, 3, 4, 5]);
+}
+
+#[tokio::test]
+async fn a_comment_moves_out_of_and_into_timelines_of_several_parts() {
+    // Two of these do not fit one part of a timeline.
+    let large = |issue: u64, n: u64| {
+        let mut note = whole::dropped_note(n);
+        for part in [
+            "/env/about",
+            "/body/seat",
+            "/body/task",
+            "/body/notify_parts",
+        ] {
+            if let Some(part) = note.pointer_mut(part).filter(|v| v["issue"] == 20) {
+                part["issue"] = json!(issue);
+            }
+        }
+        note["env"]["id"] = json!(format!("large-{issue}-{n}"));
+        note
+    };
+    let mut edit = example("evt.forge.comment.v1", "edited-reply");
+    edit["env"]["about"] = json!({"repo":"demo"});
+    edit["body"]["number"] = json!(18);
+    edit["body"]["comment"] = json!(501);
+    let mut created = example("evt.forge.comment.v1", "created-with-text");
+    created["env"]["about"] = json!({"repo":"demo","pr":18});
+    created["body"]["number"] = json!(18);
+    let mut events = vec![ready_for(17, &"a".repeat(40)), edit];
+    events.extend([large(17, 1), large(17, 2), large(18, 3), large(18, 4)]);
+    events.push(created);
+    let states = replay_steps(&events).await;
+    let places = |state: &BTreeMap<String, Value>, issue: u64| -> Vec<Vec<u64>> {
+        let first = format!("doc.state.timeline.demo.{issue}");
+        let count = state[&first]["parts"].as_u64().unwrap();
+        let later = (2..=count).map(|n| format!("{first}.{n}"));
+        let parts = std::iter::once(first.clone()).chain(later);
+        parts
+            .map(|key| {
+                let rows = state[&key]["rows"].as_array().unwrap().iter();
+                rows.map(|row| row["place"].as_u64().unwrap()).collect()
+            })
+            .collect()
+    };
+    assert_eq!(places(&states[5], 17), [vec![1, 3], vec![4]]);
+    assert_eq!(places(&states[5], 18), [vec![2, 5], vec![6]]);
+    assert_eq!(places(&states[6], 17), [vec![1, 2, 3], vec![4, 7]]);
+    assert_eq!(places(&states[6], 18), [vec![5], vec![6]]);
+}
+
+#[tokio::test]
+async fn an_edit_makes_no_task_for_a_pull_request_that_has_none() {
+    let mut edit = example("evt.forge.comment.v1", "edited-reply");
+    edit["env"]["about"] = json!({"repo":"demo"});
+    edit["body"]["number"] = json!(18);
+    edit["body"]["comment"] = json!(501);
+    let mut created = example("evt.forge.comment.v1", "created-with-text");
+    created["env"]["about"] = json!({"repo":"demo","pr":18});
+    created["body"]["number"] = json!(18);
+    for events in [[edit.clone(), created.clone()], [created, edit]] {
+        let states = replay_steps(&events).await;
+        for kind in ["task", "timeline", "thread"] {
+            let doc = states[1].get(&format!("doc.state.{kind}.demo.18"));
+            assert!(doc.is_none_or(|doc| doc["withdrawn"] == true), "{kind}");
         }
     }
 }
@@ -164,7 +271,11 @@ async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
     delete["body"]["number"] = json!(18);
     delete["body"]["comment"] = json!(503);
     for (pushed, delayed) in [(false, false), (true, false), (true, true)] {
-        for edit_first in [false, true] {
+        for (edit_first, named) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut edit = edit.clone();
+            if !named {
+                edit["env"]["about"] = json!({"repo":"demo"});
+            }
             let mut events = vec![ready_for(17, &a)];
             if pushed {
                 events.extend([
@@ -199,6 +310,23 @@ async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
             assert_eq!(findings[0]["author"], "alex");
             assert_eq!(findings[0]["thread"], "502");
             assert!(states[last][key]["reviews"][0].get("findings").is_none());
+            // All of them are in the history of the task that the review is of.
+            for (n, event) in events.iter().enumerate() {
+                let id = event["env"]["id"].as_str().unwrap();
+                if !id.starts_with("comment-") && !id.starts_with("review-") {
+                    continue;
+                }
+                let count = |issue: u64| {
+                    let timeline = states[last].get(&format!("doc.state.timeline.demo.{issue}"));
+                    let rows = timeline.and_then(|doc| doc["rows"].as_array());
+                    rows.into_iter()
+                        .flatten()
+                        .filter(|row| row["place"] == n + 1)
+                        .count()
+                };
+                let case = format!("{id} {pushed} {delayed} {edit_first} {named}");
+                assert_eq!([count(17), count(12), count(18)], [1, 0, 0], "{case}");
+            }
             for state in &states[last - 1..] {
                 let pr = &state["doc.state.pr.demo.18"];
                 assert_eq!(pr["task"]["issue"], 12);

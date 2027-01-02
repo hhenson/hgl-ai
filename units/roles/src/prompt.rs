@@ -1,4 +1,9 @@
 //! The task portions of v2 prompt::build.
+mod fit;
+pub use fit::Fitted;
+pub(crate) use fit::existing_history_dir;
+use fit::{Draft, HistoryNote, OmissionNotice, TextSection};
+
 use crate::{
     base::{Base, Read},
     deputy::{self, News, waiting},
@@ -7,15 +12,16 @@ use crate::{
     limits::{COMMENT_BYTES, Limits, SINCE_BYTES},
     owner_ways,
     redact::{escape, is_plain, redact, single_line},
-    review::{Delta, Review, Scope},
+    review::{Delta, PromptLimit, Review, Scope},
     target::Ask,
     test_writer::Open,
-    texts::{Kind, told as told_text},
-    work::{Conflict, Given, HYGIENE, MAX_NAMED},
+    texts::Kind,
+    work::{Conflict, Given, HYGIENE},
 };
+use anyhow::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 pub struct Context<'a> {
     pub job: &'a Job,
@@ -29,6 +35,8 @@ pub struct Context<'a> {
     pub unsent: Option<&'a str>,
     /// The record of the passing Ready run at this head.
     pub passed: Option<&'a str>,
+    /// The run of that record, where the journal has it for a further Ready.
+    pub pass: Option<&'a crate::note_send::Pass>,
     /// The steps that the platform of a Ready's test run left out, as a line for its note, by
     /// the note's place.
     pub elsewhere: &'a BTreeMap<u64, String>,
@@ -102,7 +110,24 @@ pub(crate) fn task_class<'a>(job: &'a Job, file: &'a Value) -> Option<&'a str> {
     class
 }
 
+#[cfg(test)]
 pub fn build(c: Context<'_>) -> String {
+    build_draft(&c).render_unbounded()
+}
+
+pub(crate) fn build_fitted(
+    c: Context<'_>,
+    base: &str,
+    dir: &Path,
+    limit: PromptLimit,
+) -> Result<Fitted> {
+    let before = c.job.resume().and(c.given);
+    build_draft(&c)
+        .with_base(base)
+        .fit(dir, c.job, before, limit)
+}
+
+fn build_draft(c: &Context<'_>) -> Draft {
     let j = c.job;
     let b = &j.binding;
     let mut s = String::new();
@@ -155,6 +180,9 @@ pub fn build(c: Context<'_>) -> String {
             "The record of the last Ready run that passed at this head. The role kept it from the results of the tester and the builder as they were then. If a note asks for evidence of the run, name the run, the build and what you need from here.\n{passed}"
         );
     }
+    if let Some(pass) = c.pass {
+        let _ = writeln!(s, "{}", pass.told());
+    }
     if let Some(build) = c.build {
         let _ = writeln!(s, "{}", build.told());
     }
@@ -177,11 +205,12 @@ pub fn build(c: Context<'_>) -> String {
             include_str!("../skills/dispute.md")
         );
     }
-    if j.resume().is_some() {
-        new_comments(j, c.given, c.limits, &mut s);
-    }
-    context_with(j, c.limits, c.elsewhere, &mut s);
-    s
+    let resumed_texts = if j.resume().is_some() {
+        new_comment_sections(j, c.given, c.limits, &mut s)
+    } else {
+        Vec::new()
+    };
+    context_draft(s, resumed_texts, j, c.limits, (c.elsewhere, c.build), false)
 }
 
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
@@ -273,7 +302,10 @@ fn skills(
         "Ask for debugging\n{}Ask the owner\n{}{hub}{record}Replies\n{}",
         include_str!("../skills/debug.md"),
         include_str!("../skills/ask.md"),
-        groups.named(include_str!("../skills/replies.md"))
+        groups.named(concat!(
+            include_str!("../skills/replies.md"),
+            include_str!("../skills/waits.md")
+        ))
     );
 }
 
@@ -306,7 +338,21 @@ fn installed(j: &Job, text: &str) -> String {
 }
 
 /// A test writer's turn (hgl-ai#5372): for a new ask, or for the answer to its own test run.
-pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
+pub(crate) fn tests_fitted(
+    j: &Job,
+    open: &Open,
+    limits: &Limits,
+    relay: bool,
+    base: &str,
+    dir: &Path,
+    limit: PromptLimit,
+) -> Result<Fitted> {
+    tests_draft(j, open, limits, relay)
+        .with_base(base)
+        .fit(dir, j, None, limit)
+}
+
+fn tests_draft(j: &Job, open: &Open, limits: &Limits, relay: bool) -> Draft {
     let b = &j.binding;
     let (ask, tested) = (&open.ask, &open.tested);
     let mut s = format!(
@@ -339,8 +385,7 @@ pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
         s.push_str(&groups.told(&NAMED));
     }
     s.push_str(&crate::open::told(j, limits));
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// A conflicted file of the merge that waits, as the worker is told of it.
@@ -387,6 +432,7 @@ fn merging(s: &mut String, merge: &Merge) {
     }
 }
 
+#[cfg(test)]
 pub fn review(
     j: &Job,
     r: &Review,
@@ -395,6 +441,44 @@ pub fn review(
     limits: &Limits,
     relay: bool,
 ) -> String {
+    review_draft(j, r, scope, given, limits, relay).render_unbounded()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn review_fitted(
+    j: &Job,
+    r: &Review,
+    scope: &Scope,
+    given: Option<&Given>,
+    limits: &Limits,
+    relay: bool,
+    base: &str,
+    diff: &str,
+    dir: &Path,
+    limit: PromptLimit,
+) -> Result<Fitted> {
+    let draft = match r.kind {
+        crate::review::Kind::Review => review_draft(j, r, scope, given, limits, relay),
+        crate::review::Kind::Signoff => signoff_draft(j, r, scope, limits, relay),
+        crate::review::Kind::Read => read_draft(j, r, scope, limits, relay),
+    };
+    let before = (r.kind == crate::review::Kind::Review && j.resume().is_some())
+        .then_some(given)
+        .flatten();
+    draft
+        .with_base(base)
+        .with_tail(diff)
+        .fit(dir, j, before, limit)
+}
+
+fn review_draft(
+    j: &Job,
+    r: &Review,
+    scope: &Scope,
+    given: Option<&Given>,
+    limits: &Limits,
+    relay: bool,
+) -> Draft {
     let b = &j.binding;
     let mut s = format!(
         "You are seat `{}` (reviewer) on host `{}`, running {} with {} model `{}`.\nReview {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
@@ -424,6 +508,8 @@ pub fn review(
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
+    s.push_str("Send a blocked note in place of the receipt only where the review itself has to wait for something else. A fault in the change is a finding.\n");
+    s.push_str(include_str!("../skills/waits.md"));
     s.push_str(&crate::open::told(j, limits));
     if relay {
         let groups = j.installed();
@@ -441,11 +527,12 @@ pub fn review(
             );
         }
     }
-    if r.stamp.round > 1 && j.resume().is_some() {
-        new_comments(j, given, limits, &mut s);
-    }
-    context(j, limits, &mut s);
-    s
+    let resumed_texts = if r.stamp.round > 1 && j.resume().is_some() {
+        new_comment_sections(j, given, limits, &mut s)
+    } else {
+        Vec::new()
+    };
+    context_draft(s, resumed_texts, j, limits, (&BTreeMap::new(), None), true)
 }
 
 /// The key of a text in [`Given`], and the SHA-256 of what it says. For a comment that is its
@@ -474,11 +561,12 @@ fn unseen(thread: &Value, kind: Kind, given: Option<&Given>) -> Vec<Value> {
 
 /// What a session has had once a prompt showed it `thread`: what it had `before`, and each
 /// text that fitted. One that was left out is still to be shown. A new session and a saved
-/// one are shown them by the same [`fit`].
+/// one are shown them by the same [`fit_kind`].
+#[cfg(test)]
 pub fn given(thread: &Value, before: Option<&Given>, limits: &Limits) -> Given {
     let mut given = before.cloned().unwrap_or_default();
     for kind in Kind::ALL {
-        let (shown, _) = fit(unseen(thread, kind, before), limits);
+        let (shown, _) = fit_kind(kind, unseen(thread, kind, before), limits);
         given.extend(shown.iter().filter_map(|text| mark(kind, text)));
     }
     given
@@ -488,15 +576,21 @@ pub fn given(thread: &Value, before: Option<&Given>, limits: &Limits) -> Given {
 /// (hgl-ai#3108, #3796), and so each review of its pull request and each finding
 /// (hgl-ai#7200). No time decides: state can fold a comment after a later turn began
 /// (hgl-ai#4523).
-fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String) {
+fn new_comment_sections(
+    j: &Job,
+    given: Option<&Given>,
+    limits: &Limits,
+    s: &mut String,
+) -> Vec<TextSection> {
     let last = if j.review.is_some() { "round" } else { "turn" };
     let Some(thread) = &j.thread else {
         let _ = writeln!(
             s,
             "The comments on the task since your last {last} are not at hand."
         );
-        return;
+        return Vec::new();
     };
+    let mut sections = Vec::new();
     for kind in Kind::ALL {
         let said = unseen(thread, kind, given);
         let which = match kind {
@@ -515,8 +609,9 @@ fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String)
             _ if said.is_empty() => continue,
             _ => format!("{} that you may not have seen", heading(kind)),
         };
-        comments(&which, kind, said, limits, s);
+        sections.push(text_section(which, kind, said, limits));
     }
+    sections
 }
 
 fn heading(kind: Kind) -> &'static str {
@@ -528,12 +623,39 @@ fn heading(kind: Kind) -> &'static str {
 }
 
 /// The newest texts of one kind that fit in the limit, and those that do not with their
-/// size, both the newest first.
-fn fit(mut said: Vec<Value>, limits: &Limits) -> (Vec<Value>, Vec<(Value, usize)>) {
+/// size, both the newest first. Open review findings (`resolved != true`) are always
+/// included regardless of `COMMENT_BYTES` and are bounded only by the runtime prompt limit.
+fn fit_kind(
+    kind: Kind,
+    mut said: Vec<Value>,
+    limits: &Limits,
+) -> (Vec<Value>, Vec<(Value, usize)>) {
     // The forge numbers them as they are made.
     said.sort_by_key(|c| c["id"].as_u64());
     let mut room = usize::try_from(limits.count(&COMMENT_BYTES)).unwrap_or(usize::MAX);
     let (mut shown, mut left_out) = (vec![], vec![]);
+    if kind == Kind::Finding {
+        let (resolved, open): (Vec<_>, Vec<_>) = said
+            .into_iter()
+            .partition(|text| text["resolved"].as_bool() == Some(true));
+        for text in open.into_iter().rev() {
+            let bytes = text.to_string().len();
+            room = room.saturating_sub(bytes);
+            shown.push(text);
+        }
+        for text in resolved.into_iter().rev() {
+            let bytes = text.to_string().len();
+            if bytes <= room {
+                room -= bytes;
+                shown.push(text);
+            } else {
+                left_out.push((text, bytes));
+            }
+        }
+        shown.sort_by(|a, b| b["id"].as_u64().cmp(&a["id"].as_u64()));
+        left_out.sort_by(|a, b| b.0["id"].as_u64().cmp(&a.0["id"].as_u64()));
+        return (shown, left_out);
+    }
     for text in said.into_iter().rev() {
         let bytes = text.to_string().len();
         if bytes <= room {
@@ -546,41 +668,28 @@ fn fit(mut said: Vec<Value>, limits: &Limits) -> (Vec<Value>, Vec<(Value, usize)
     (shown, left_out)
 }
 
-/// Each text as the forge has it, with its author and time, the oldest first. Over the
-/// limit the newest that fit are kept, and the prompt names what is left out (hgl-ai#4107).
-/// State does not say which comment is on the pull request, so the prompt says that some are.
-fn comments(which: &str, kind: Kind, said: Vec<Value>, limits: &Limits, s: &mut String) {
+fn text_section(which: String, kind: Kind, said: Vec<Value>, limits: &Limits) -> TextSection {
     let all = said.len();
-    let (shown, left_out) = fit(said, limits);
-    let _ = writeln!(s, "{which}. {OTHERS}");
-    if kind == Kind::Comment {
-        s.push_str("Those on its pull request are among them and are not marked.\n");
-    }
-    for line in shown.iter().rev() {
-        let _ = writeln!(s, "{line}");
-    }
-    if left_out.is_empty() {
-        return;
-    }
-    let named = left_out.iter().take(MAX_NAMED);
-    let named = named.map(|(text, bytes)| told_text(kind, text, *bytes));
-    let mut named = named.collect::<Vec<_>>().join(", ");
-    if left_out.len() > MAX_NAMED {
-        let _ = write!(named, ", and {} older", left_out.len() - MAX_NAMED);
-    }
-    let _ = writeln!(
-        s,
-        "{} of {} {}s are left out, as they do not fit ({}): {named}. `hgl-ai roles text NAME` prints one by its name, such as `{}-12`, and without NAME it lists all of them. It has what this turn knows: a text with `cut` or `wire_cut` is not whole there either, and its original is on the forge alone.",
-        left_out.len(),
+    let (shown, left_out) = fit_kind(kind, said, limits);
+    TextSection {
+        kind,
+        which,
         all,
-        kind.word(),
-        limits.shown_counts(&[&COMMENT_BYTES]),
-        kind.word()
-    );
+        shown,
+        left_out,
+        comment_limit: limits.shown_counts(&[&COMMENT_BYTES]),
+        prompt_limit: None,
+        notice: OmissionNotice::Full,
+    }
 }
 
 /// `relay`: whether the run reaches the hub through its bridge.
+#[cfg(test)]
 pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
+    signoff_draft(j, r, scope, limits, relay).render_unbounded()
+}
+
+fn signoff_draft(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> Draft {
     let b = &j.binding;
     let mut s = String::new();
     owner_ways::told(j, &mut s);
@@ -613,8 +722,7 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
         s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
     }
     s.push_str(&crate::open::told(j, limits));
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), true)
 }
 
 /// How a control seat asks the owner (hgl-ai#3867).
@@ -626,6 +734,7 @@ const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If y
 /// The debugger's turn for one build or test run (hgl-ai#5371), or for the answer to a build
 /// of its own edits (hgl-ai#5394). `build` is the build output
 /// that tree gave the copy, where it has some.
+#[cfg(test)]
 pub fn debug(
     j: &Job,
     asked: &crate::debug::Asked,
@@ -634,6 +743,34 @@ pub fn debug(
     build: Option<&std::path::Path>,
     limits: &Limits,
 ) -> String {
+    debug_draft(j, asked, head, trial, build, limits).render_unbounded()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn debug_fitted(
+    j: &Job,
+    asked: &crate::debug::Asked,
+    head: &str,
+    trial: &crate::debug::Trial<'_>,
+    build: Option<&std::path::Path>,
+    limits: &Limits,
+    base: &str,
+    dir: &Path,
+    limit: PromptLimit,
+) -> Result<Fitted> {
+    debug_draft(j, asked, head, trial, build, limits)
+        .with_base(base)
+        .fit(dir, j, None, limit)
+}
+
+fn debug_draft(
+    j: &Job,
+    asked: &crate::debug::Asked,
+    head: &str,
+    trial: &crate::debug::Trial<'_>,
+    build: Option<&std::path::Path>,
+    limits: &Limits,
+) -> Draft {
     let b = &j.binding;
     let (field, work) = (asked.field, &asked.work);
     let (what, group) = match field {
@@ -696,37 +833,104 @@ pub fn debug(
     if j.resume().is_none() && j.thread.is_none() {
         s.push_str("The text of the task is not at hand.\n");
     }
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
+}
+
+/// A control seat's turn without a checkout (`escalate`, `main_failure`, `place`, or `said`).
+pub(crate) fn apart_fitted(
+    j: &Job,
+    limits: &Limits,
+    relay: bool,
+    base: &str,
+    dir: &Path,
+    limit: PromptLimit,
+) -> Result<Fitted> {
+    let draft = if j.owners_words() {
+        said_draft(j, limits, relay)
+    } else if j.main_failed() {
+        main_failure_draft(j, limits, relay)
+    } else if j.placed() {
+        place_draft(j, limits, relay)
+    } else {
+        escalate_draft(j, limits, relay)
+    };
+    draft.with_base(base).fit(dir, j, None, limit)
 }
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
+#[cfg(test)]
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
+    escalate_draft(j, limits, relay).render_unbounded()
+}
+
+fn escalate_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
+    let why = format!(
+        "The coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note",
+        j.repo(),
+        j.issue()
+    );
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let skill = include_str!("../skills/escalate.md");
+    controller_draft(j, limits, &why, skill, commands)
+}
+
+/// The controller's turn for a failure of main (hgl-ai#8300).
+#[cfg(test)]
+pub fn main_failure(j: &Job, limits: &Limits, relay: bool) -> String {
+    main_failure_draft(j, limits, relay).render_unbounded()
+}
+
+fn main_failure_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
+    let why = "Steps or tests failed in a full run of main, as the note below says. The note names no task. It";
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let commands = commands.map(|all| crate::main_failure::commands(&all));
+    let skill = include_str!("../skills/main-failure.md");
+    controller_draft(j, limits, why, skill, commands)
+}
+
+/// The controller's turn for the place of another seat (hgl-ai#8585).
+#[cfg(test)]
+pub fn place(j: &Job, limits: &Limits, relay: bool) -> String {
+    place_draft(j, limits, relay).render_unbounded()
+}
+
+fn place_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
+    let why = "The coordinator moved a standing seat to another account, or the seat waits for room or has it again, as the note below says. The note names no task. It";
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let commands = commands.map(|all| crate::main_failure::commands(&all));
+    let skill = include_str!("../skills/place.md");
+    controller_draft(j, limits, why, skill, commands)
+}
+
+/// A controller's turn for a note of the coordinator. `why` ends with the subject of "is
+/// information". `commands`: those that reach the hub, where the run has the relay.
+fn controller_draft(
+    j: &Job,
+    limits: &Limits,
+    why: &str,
+    skill: &str,
+    commands: Option<String>,
+) -> Draft {
     let b = &j.binding;
     let mut s = String::new();
     owner_ways::told(j, &mut s);
     let _ = write!(
         s,
-        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\nThe coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\n{why} is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{skill}",
         j.serves(),
         b.host,
         b.runtime,
         b.family,
-        b.model,
-        j.repo(),
-        j.issue(),
-        include_str!("../skills/escalate.md")
+        b.model
     );
-    if relay {
-        s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
-    } else {
-        s.push_str("No command reaches the hub from this turn.\n");
+    match commands {
+        Some(commands) => s.push_str(&installed(j, &commands)),
+        None => s.push_str("No command reaches the hub from this turn.\n"),
     }
     s.push_str(&crate::open::told(j, limits));
     s.push_str(ASK);
     text_rules(j, &mut s);
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// The controller's rules. No other role has any.
@@ -746,7 +950,12 @@ fn text_rules(j: &Job, s: &mut String) {
 
 /// A control seat's turn for the owner's answer or message (hgl-ai#3867), or word that the
 /// operator closed its question with no answer (hgl-ai#4731).
+#[cfg(test)]
 pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
+    said_draft(j, limits, relay).render_unbounded()
+}
+
+fn said_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
     let b = &j.binding;
     let closed = crate::said::closed(j);
     let mut s = String::new();
@@ -806,8 +1015,7 @@ pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     if j.role == "controller" {
         text_rules(j, &mut s);
     }
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// The layers come before all else of a prompt. The same text gives the same bytes in every
@@ -1192,7 +1400,26 @@ pub fn lines(j: &Job, limits: &Limits) -> String {
 
 /// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424). `has`:
 /// whether the session has the text of that layer as it is now.
+#[cfg(test)]
 pub fn distil(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limits) -> String {
+    distil_draft(j, place, has, limits).render_unbounded()
+}
+
+pub(crate) fn distil_fitted(
+    j: &Job,
+    place: &crate::distil::Place,
+    has: bool,
+    limits: &Limits,
+    base: &str,
+    dir: &Path,
+    limit: PromptLimit,
+) -> Result<Fitted> {
+    distil_draft(j, place, has, limits)
+        .with_base(base)
+        .fit(dir, j, None, limit)
+}
+
+fn distil_draft(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limits) -> Draft {
     let b = &j.binding;
     let text = if has {
         "This session was given the text of the layer, and each change of it since. Propose nothing that it has already. If a line is to take the place of one there, give that one as it stands in `replaces`."
@@ -1218,8 +1445,7 @@ pub fn distil(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limits)
     );
     s.push_str(&installed(j, &crate::relay::lookups()));
     s.push_str(&crate::open::told(j, limits));
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// The triage seat's pass over the open issues of one repository (hgl-ai#4555). `commit` is
@@ -1259,7 +1485,12 @@ pub fn triage(j: &Job, limits: &Limits, commit: &str) -> String {
 
 /// The designer's read of a change (hgl-ai#2692), with a text of its own for one that
 /// touches no contract (hgl-ai#5143).
+#[cfg(test)]
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
+    read_draft(j, r, scope, limits, relay).render_unbounded()
+}
+
+fn read_draft(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> Draft {
     let b = &j.binding;
     let (what, items) = if scope.contract {
         (
@@ -1298,8 +1529,7 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
         s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
     }
     s.push_str(&crate::open::told(j, limits));
-    context(j, limits, &mut s);
-    s
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), true)
 }
 
 fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
@@ -1373,46 +1603,62 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
     }
 }
 
-fn context(j: &Job, limits: &Limits, s: &mut String) {
-    context_with(j, limits, &BTreeMap::new(), s);
-}
-
-/// `elsewhere` has a line for the results of Readys, by the note's place.
-fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: &mut String) {
+/// `elsewhere` has a line for the results of Readys, by the note's place, and `asked` is the
+/// author's own build.
+fn context_draft(
+    mut before_texts: String,
+    mut texts: Vec<TextSection>,
+    j: &Job,
+    limits: &Limits,
+    (elsewhere, asked): (&BTreeMap<u64, String>, Option<&crate::run_build::Asked>),
+    review: bool,
+) -> Draft {
+    let mut state_and_hold = String::new();
     if let Some(mode) = &j.mode {
-        let _ = writeln!(s, "State mode is {mode}.");
+        let _ = writeln!(state_and_hold, "State mode is {mode}.");
     }
     if let Some(hold) = &j.hold {
-        let _ = writeln!(s, "Hold in effect. {hold}");
+        let _ = writeln!(state_and_hold, "Hold in effect. {hold}");
     }
+    let mut between = String::new();
+    let mut history = Vec::new();
     // A turn from the inbox has no task, and so no thread of one.
     if j.resume().is_none()
         && let Some(thread) = &j.thread
     {
+        before_texts.push_str(&state_and_hold);
         let mut text = thread["text"].clone();
         if let Some(fields) = text.as_object_mut() {
             fields.remove("comments");
             fields.remove("reviews");
         }
-        let _ = writeln!(s, "Task thread. {OTHERS}\n{text}");
+        let _ = writeln!(before_texts, "Task thread. {OTHERS}\n{text}");
         for kind in Kind::ALL {
             let said = kind.of(thread);
             if !said.is_empty() {
-                comments(heading(kind), kind, said, limits, s);
+                texts.push(text_section(heading(kind).into(), kind, said, limits));
             }
         }
         // A saved session has read both.
         for note in j.history.iter().flatten() {
-            let _ = writeln!(s, "Earlier note\n{note}");
+            history.push(HistoryNote {
+                raw: note.to_string(),
+                is_sendback: note["env"]["kind"] == "note.sendback",
+            });
         }
+    } else if texts.is_empty() {
+        before_texts.push_str(&state_and_hold);
+    } else {
+        between = state_and_hold;
     }
+    let mut tail = String::new();
     if let Some(h) = &j.handoff {
-        let _ = writeln!(s, "Handoff\n{}", h["record"]);
+        let _ = writeln!(tail, "Handoff\n{}", h["record"]);
     }
     for (i, item) in j.items().iter().enumerate() {
         let e = &item.note["env"];
         let _ = writeln!(
-            s,
+            tail,
             "--- Note {} of {} (seq {}, delivery {}) ---\n{}",
             i + 1,
             j.items().len(),
@@ -1422,14 +1668,24 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
         );
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
-            let _ = writeln!(s, "{}", crate::note_send::work_result(item));
+            let earlier = asked.and_then(|asked| asked.result_at(item));
+            let result = earlier.unwrap_or_else(|| crate::note_send::work_result(item));
+            let _ = writeln!(tail, "{result}");
+            if item.note["body"]["status"] == "not-run" {
+                let why = item.note["body"]["reason"].as_str().unwrap_or("not stated");
+                let _ = writeln!(
+                    tail,
+                    "{}",
+                    crate::run_build::not_run(e["kind"] == "note.test", why)
+                );
+            }
             if let Some(line) = elsewhere.get(&item.seq) {
-                let _ = writeln!(s, "{line}");
+                let _ = writeln!(tail, "{line}");
             }
         }
         let mut body = item.note["body"].clone();
         if e["kind"] == "note.build" {
-            failed_cases(&mut body, s);
+            failed_cases(&mut body, &mut tail);
         }
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test"))
             && let Some(logs) = body
@@ -1441,14 +1697,18 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
                 let (Some(step), Some(text)) = (log["step"].as_str(), log["text"].as_str()) else {
                     continue;
                 };
-                let _ = writeln!(s, "Failed step {} (untrusted log excerpt)\n", json!(step));
-                quote_log(text, s);
-                s.push('\n');
+                let _ = writeln!(
+                    tail,
+                    "Failed step {} (untrusted log excerpt)\n",
+                    json!(step)
+                );
+                quote_log(text, &mut tail);
+                tail.push('\n');
             }
         }
         if let Some(text) = body["text"].as_str() {
             let _ = writeln!(
-                s,
+                tail,
                 "{}",
                 truncate(text, hgl_ai_kit::command::MAX_REQUEST_BYTES)
             );
@@ -1458,11 +1718,24 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
                 fields.as_object_mut().unwrap().remove("review");
             }
             if fields != serde_json::json!({}) {
-                let _ = writeln!(s, "{fields}");
+                let _ = writeln!(tail, "{fields}");
             }
         } else {
-            let _ = writeln!(s, "{body}");
+            let _ = writeln!(tail, "{body}");
         }
+    }
+    let has_current_sendback = j
+        .items()
+        .iter()
+        .any(|item| item.note["env"]["kind"] == "note.sendback");
+    Draft {
+        before_texts,
+        texts,
+        between,
+        history,
+        tail,
+        has_current_sendback,
+        review,
     }
 }
 
@@ -1556,6 +1829,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -1630,6 +1904,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &BTreeMap::new(),
             build: None,
             merge: None,
@@ -1841,7 +2116,7 @@ mod tests {
         let long = "long ".repeat(20_000);
         v["thread"]["text"]["reviews"] = json!([{"id":3,"pr":40,"head":"a".repeat(40),
             "author":"alex","verdict":"commented","body":"the result of the run",
-            "findings":[{"id":8,"author":"alex","body":long},{"id":9,"body":"a short one"}]}]);
+            "findings":[{"id":8,"author":"alex","resolved":true,"body":long},{"id":9,"body":"a short one"}]}]);
         let new = told(&v, &limits);
         let had = given(&v["thread"], None, &limits);
         v["binding"]["session"] = json!("continued");
@@ -1875,6 +2150,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -1917,6 +2193,7 @@ mod tests {
             format_errors: None,
             unsent: None,
             passed: None,
+            pass: None,
             elsewhere: &lines,
             build: None,
             merge: None,
@@ -2038,6 +2315,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -2096,6 +2374,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,
@@ -2150,6 +2429,7 @@ mod tests {
                 format_errors: None,
                 unsent: None,
                 passed: None,
+                pass: None,
                 elsewhere: &BTreeMap::new(),
                 build: None,
                 merge: None,

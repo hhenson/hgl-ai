@@ -87,10 +87,12 @@ pub struct Figures {
     pub recheck_seconds: u32,
     /// Independent pull reads in flight during train formation.
     pub train_reads: u32,
-    /// How long stale evidence may block a landing before health warns.
+    /// How long stale evidence or a tier shortfall may block a landing before health warns.
     pub not_ready_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
+    /// Maximum number of repository rounds running together.
+    pub repository_rounds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
     /// Maximum changes in a shared train. Zero pauses admission and drains shared trains.
@@ -186,6 +188,7 @@ impl Default for Figures {
             train_reads: 4,
             not_ready_seconds: 900,
             ask_seconds: 30,
+            repository_rounds: 4,
             gates_ahead: 6,
             batch: 16,
             trains: 4,
@@ -282,6 +285,7 @@ impl Figures {
             ("train_reads", self.train_reads),
             ("not_ready_seconds", self.not_ready_seconds),
             ("ask_seconds", self.ask_seconds),
+            ("repository_rounds", self.repository_rounds),
             ("gates_ahead", self.gates_ahead),
             ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
@@ -385,7 +389,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              refusal_retry_seconds {}, \
-             recheck_seconds {}, train_reads {}, not_ready_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
+             recheck_seconds {}, train_reads {}, not_ready_seconds {}, ask_seconds {}, repository_rounds {}, gates_ahead {}, batch {}, trains {}, red_builds {}, \
              recipe_min_others {}, recipe_max_trains {}, train_recheck_seconds {}, stack_ahead {}, \
              risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
@@ -406,6 +410,7 @@ impl Figures {
             self.train_reads,
             self.not_ready_seconds,
             self.ask_seconds,
+            self.repository_rounds,
             self.gates_ahead,
             self.batch,
             self.trains,
@@ -585,9 +590,24 @@ impl Default for CompileAhead {
     }
 }
 
+/// What a group of a repository needs before it lands, where no rule says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum GroupProof {
+    Full,
+    Compile,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// Read only by the check of landing rules. Each group has its full gate (#7597).
+    #[serde(default)]
+    pub(crate) group_proof: BTreeMap<String, GroupProof>,
+    /// Repository for which the builder generates the built-in `checks-*` steps itself.
+    /// setting: none | file | receiver: must match the builder's judge repository
+    #[serde(default)]
+    pub(crate) judge_repository: Option<String>,
     #[serde(default)]
     pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
@@ -595,6 +615,10 @@ pub struct Settings {
     /// Write `landing-attempt.v6` and v7. Only once every reader of them runs.
     #[serde(default)]
     pub write_scoped: bool,
+    /// Where `write_scoped` also writes `landing-attempt.v9`, for a repository train of
+    /// one. Only once every reader of it runs and the receiver lists the repository.
+    #[serde(default)]
+    pub write_v9_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub recipe_wait: BTreeMap<String, RecipeWait>,
     /// Opt-in for shared repository trains (sole `repository` target) or unit trains.
@@ -618,6 +642,10 @@ pub struct Settings {
     /// A pull request with one of these labels does not land. In whatever case.
     #[serde(default = "hold_labels")]
     pub hold_labels: Vec<String>,
+    /// One with any of these starts no gate, and lands all the same once it is tested. A
+    /// label that `hold_labels` has too is a hold.
+    #[serde(default)]
+    pub wait_labels: Vec<String>,
     #[serde(default)]
     pub wide: Wide,
     #[serde(default)]
@@ -652,6 +680,20 @@ impl Settings {
         );
         ensure!(
             settings
+                .group_proof
+                .keys()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in group_proof"
+        );
+        ensure!(
+            settings
+                .judge_repository
+                .as_deref()
+                .is_none_or(hgl_ai_kit::hub::is_repo),
+            "invalid name in judge_repository"
+        );
+        ensure!(
+            settings
                 .train_repositories
                 .iter()
                 .all(|r| hgl_ai_kit::hub::is_repo(r)),
@@ -676,6 +718,10 @@ impl Settings {
                 && settings.hold_labels.iter().all(|l| !l.trim().is_empty()),
             "hold_labels is empty or has an empty label"
         );
+        ensure!(
+            settings.wait_labels.iter().all(|l| !l.trim().is_empty()),
+            "wait_labels has an empty label"
+        );
         Ok(settings)
     }
 
@@ -697,6 +743,7 @@ impl Settings {
 }
 
 pub struct Live {
+    more_rounds: tokio::sync::Notify,
     path: PathBuf,
     state: Mutex<State>,
     refresh: tokio::sync::Mutex<()>,
@@ -716,6 +763,7 @@ impl Live {
         let host = Settings::read(path)?;
         Ok(Self {
             path: path.into(),
+            more_rounds: Default::default(),
             state: Mutex::new(State {
                 effective: host.clone(),
                 host,
@@ -725,6 +773,18 @@ impl Live {
             }),
             refresh: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Only the first waiter for round admission needs waking.
+    pub(crate) async fn more_rounds(&self) {
+        self.more_rounds.notified().await;
+    }
+
+    fn set_effective(&self, state: &mut State, settings: Settings) {
+        if settings.figures.repository_rounds > state.effective.figures.repository_rounds {
+            self.more_rounds.notify_one();
+        }
+        state.effective = settings;
     }
 
     /// Refresh from the same record used for batch and flow. A failed read or
@@ -744,7 +804,7 @@ impl Live {
             let file = Settings::read(&self.path);
             let host = file.as_ref().unwrap_or(&state.host);
             let effective = rules.effective(host.clone())?;
-            state.effective = effective;
+            self.set_effective(&mut state, effective);
             if let Ok(host) = file {
                 state.host = host;
                 state.file_error = None;
@@ -760,15 +820,24 @@ impl Live {
         self.snapshot(None)
     }
 
+    /// The service's own settings in force without the rules, which are its defaults, and
+    /// those with the rules. Both are of one reading of the file.
+    pub(crate) fn captured(&self) -> (Settings, Settings) {
+        let state = self.refreshed();
+        (state.host.clone(), state.effective.clone())
+    }
+
     pub(crate) fn for_repo(&self, repo: &str) -> Settings {
         self.snapshot(Some(repo))
     }
 
-    fn snapshot(&self, repo: Option<&str>) -> Settings {
+    /// The state after another look at the file.
+    fn refreshed(&self) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.state.lock().expect("settings");
         match Settings::read(&self.path).and_then(|host| {
             if host != state.host {
-                state.effective = state.rules.effective(host.clone())?;
+                let effective = state.rules.effective(host.clone())?;
+                self.set_effective(&mut state, effective);
                 state.host = host;
             }
             Ok(())
@@ -782,6 +851,11 @@ impl Live {
                 state.file_error = Some(why);
             }
         }
+        state
+    }
+
+    fn snapshot(&self, repo: Option<&str>) -> Settings {
+        let state = self.refreshed();
         let mut settings = state.effective.clone();
         if let Some(repo) = repo {
             state.rules.apply_repo(&mut settings, repo);
@@ -821,6 +895,20 @@ impl Live {
             settings.recipe_wait,
             settings.compile_ahead
         );
+        let line = if settings.group_proof.is_empty() {
+            line
+        } else {
+            format!("{line}, group_proof {:?}", settings.group_proof)
+        };
+        let line = match &settings.judge_repository {
+            None => line,
+            Some(repo) => format!("{line}, judge_repository {repo}"),
+        };
+        let line = if settings.wait_labels.is_empty() {
+            line
+        } else {
+            format!("{line}, wait_labels [{}]", settings.wait_labels.join(", "))
+        };
         let line = if settings.write_v5 {
             format!("{line}, write_v5 true")
         } else {
@@ -830,6 +918,12 @@ impl Live {
             format!("{line}, write_scoped true")
         } else {
             line
+        };
+        let line = if settings.write_v9_repositories.is_empty() {
+            line
+        } else {
+            let on = &settings.write_v9_repositories;
+            format!("{line}, write_v9_repositories {on:?}")
         };
         (
             line,
@@ -1042,6 +1136,7 @@ mod tests {
             "retry=5",
             "page_bytes=0",
             "risk_seconds=0",
+            "repository_rounds=0",
             "gates_ahead=0",
             "train_reads=0",
             "batch=-1",
@@ -1269,6 +1364,18 @@ mod tests {
         std::fs::write(file.path(), format!("{FILE}write_scoped=true\n"))?;
         assert!(live.current().write_scoped);
         assert!(live.shown().0.ends_with(", write_scoped true"));
+        // A host that has it on already writes no v9 before it says so.
+        assert!(live.current().write_v9_repositories.is_empty());
+        std::fs::write(
+            file.path(),
+            format!("{FILE}write_scoped=true\nwrite_v9_repositories=['demo']\n"),
+        )?;
+        assert!(live.for_repo("demo").write_v9_repositories.contains("demo"));
+        assert!(
+            live.shown()
+                .0
+                .ends_with(", write_v9_repositories {\"demo\"}")
+        );
         Ok(())
     }
 
@@ -1298,6 +1405,23 @@ mod tests {
             assert_eq!(live.current().hold_labels, ["wait"], "{bad}");
             assert!(live.shown().1.is_some(), "{bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_wait_labels_are_live_and_none_by_default() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |labels: &str| std::fs::write(file.path(), format!("{FILE}{labels}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert!(live.current().wait_labels.is_empty());
+        write("wait_labels=['later']\n")?;
+        assert_eq!(live.for_repo("demo").wait_labels, ["later"]);
+        assert_eq!(live.current().hold_labels, hold_labels());
+        assert!(live.shown().0.ends_with("wait_labels [later]"));
+        write("wait_labels=[' ']\n")?;
+        assert_eq!(live.current().wait_labels, ["later"]);
+        assert!(live.shown().1.unwrap().contains("wait_labels"));
         Ok(())
     }
 
@@ -1537,5 +1661,23 @@ mod tests {
             let got = w.next_open(t).map(hgl_ai_kit::clock::utc_stamp);
             assert_eq!(got.as_deref(), expected_next, "{hours} at {now}");
         }
+    }
+
+    #[test]
+    fn judge_repository_is_validated_and_live() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |more: &str| std::fs::write(file.path(), format!("{FILE}{more}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().judge_repository, None);
+        assert!(!live.shown().0.contains("judge_repository"));
+        write("judge_repository='demo'\n")?;
+        assert_eq!(live.current().judge_repository.as_deref(), Some("demo"));
+        assert!(live.shown().0.contains("judge_repository demo"));
+        assert!(live.shown().1.is_none());
+        write("judge_repository='bad/repo'\n")?;
+        assert_eq!(live.current().judge_repository.as_deref(), Some("demo"));
+        assert!(live.shown().1.unwrap().contains("judge_repository"));
+        Ok(())
     }
 }

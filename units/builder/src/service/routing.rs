@@ -2,6 +2,7 @@
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+mod own;
 pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},
@@ -33,7 +34,7 @@ enum Target<'a> {
 /// The kit keeps its pass marker private and off the wire. Only a passed
 /// copy keeps the shared request's reply binding when it names a host
 /// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
-fn passed_copy(request: &Message) -> Result<bool> {
+pub(super) fn passed_copy(request: &Message) -> Result<bool> {
     let mut copy = request.clone();
     // reply_target requires a subject, but Envelope::fixed omits it from
     // the binding. The placeholder stays on this local copy.
@@ -224,7 +225,7 @@ impl Worker {
     /// that is away or comes back later too, but no retired one.
     pub(super) async fn can_retry(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let (body, without) = (asked_body(&r["asked"]), r["without"].as_str());
-        let plan = self.select_plan(h, body, None, Target::Later, without, None);
+        let plan = self.select_plan(h, body, None, None, Target::Later, without, None);
         Ok(!matches!(plan.await?, Placement::Unsupported))
     }
 
@@ -237,7 +238,7 @@ impl Worker {
     ) -> Result<Option<String>> {
         Ok(
             match self
-                .select_plan(h, b, sender, Target::Request(destination), None, None)
+                .select_plan(h, b, sender, None, Target::Request(destination), None, None)
                 .await?
             {
                 Placement::InvalidSteps(..) => None,
@@ -270,7 +271,8 @@ impl Worker {
         here: Option<&str>,
     ) -> Result<Option<String>> {
         let mut b = asked_body(&r["asked"]).clone();
-        let sender = r["asked"]["request"]["env"]["sender"].as_str();
+        let env = &r["asked"]["request"]["env"];
+        let (sender, role) = (env["sender"].as_str(), env["role"].as_str());
         let own = self.own_builder(&b, sender);
         if own.is_none_or(|own| r["host"] != own) {
             for k in ["platform", "arch"] {
@@ -295,7 +297,7 @@ impl Worker {
         }
         let resolved = absent::resolved(r);
         let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
-        let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
+        let plan = self.select_plan(h, &b, sender, role, target, without, task_issue(r));
         Ok(match plan.await? {
             Placement::Run(host) => Some(host),
             _ => None,
@@ -328,14 +330,16 @@ impl Worker {
         owner: Option<&str>,
     ) -> Result<Placement> {
         let target = owner.map_or(Target::Request(None), Target::Claim);
-        self.select_plan(h, b, None, target, None, None).await
+        self.select_plan(h, b, None, None, target, None, None).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn select_plan(
         &self,
         h: &dyn Hub,
         b: &Value,
         sender: Option<&str>,
+        role: Option<&str>,
         target: Target<'_>,
         without: Option<&str>,
         task: Option<u64>,
@@ -420,7 +424,7 @@ impl Worker {
         }
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == crate::unit::HOME;
+        let checks = b["repo"] == crate::unit::HOME && b["purpose"] != "main";
         let mut generated_checks = Vec::new();
         let mut alternate = None;
         if let Some(recipe) = &mut recipe {
@@ -503,8 +507,39 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|r| sdk::can_serve(r, &plan, row))
         };
+        let needs_test_slot =
+            b["purpose"] == "iterate" && !request::debugger(sender.unwrap_or_default(), role);
+        let mut test_limits = HashMap::new();
+        if needs_test_slot
+            && !matches!(
+                target,
+                Target::Pair(..) | Target::Later | Target::Resumed(_)
+            )
+        {
+            let repo = field(b, "repo")?;
+            for row in &rows {
+                let limit = self.in_force_test_slots(h, &row.label, repo).await?;
+                test_limits.insert(row.label.clone(), limit);
+            }
+        }
+        let test_slots = |host: &str| {
+            test_limits
+                .get(host)
+                .copied()
+                .unwrap_or(own::TestSlots::InForce(0))
+        };
+        let has_test_slot = |row: &BuilderRecord| test_slots(&row.label).confirmed();
+        let may_have_test_slot = |row: &BuilderRecord| test_slots(&row.label).may_have_slot();
+        let keep_own = |own: &str| {
+            !needs_test_slot
+                || test_slots(own).confirmed()
+                || !rows
+                    .iter()
+                    .any(|r| r.label != own && can_serve(r) && may_have_test_slot(r))
+        };
         if let Some(own) = own
             && !defer_affinity
+            && keep_own(own)
             && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
@@ -547,6 +582,25 @@ impl Worker {
         let (mut rows, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(live);
         if rows.is_empty() {
             return Ok(Placement::away(&gone, &why));
+        }
+        // Do not trap an iterate build on a host with 0 TEST slots while
+        // another eligible host has one (or has not published its new epoch's
+        // figures yet), live or away.
+        if needs_test_slot && !matches!(target, Target::Pair(..)) {
+            if rows.iter().any(has_test_slot) {
+                rows.retain(has_test_slot);
+            } else if rows.iter().any(may_have_test_slot) {
+                rows.retain(may_have_test_slot);
+            } else {
+                let away: Vec<_> = gone
+                    .iter()
+                    .filter(|r| may_have_test_slot(r))
+                    .cloned()
+                    .collect();
+                if !away.is_empty() {
+                    return Ok(Placement::away(&away, &why));
+                }
+            }
         }
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
@@ -642,18 +696,14 @@ impl Worker {
             }
             // Prefer a host with room for this repository. The host rechecks
             // its live limit under the same lock that grants the checkout.
-            if rows.len() > 1
-                && b["purpose"] == "iterate"
-                && let Some(doc) = h.doc_get("doc.rules.rules").await?
-            {
-                let limits = &doc.value["builder"]["test_slots"];
+            if rows.len() > 1 && needs_test_slot {
                 let repo = field(b, "repo")?;
                 let rank = |row: &BuilderRecord| {
-                    let limit = limits[&row.label][repo].as_u64().unwrap_or(0);
+                    let limit = test_slots(&row.label).count();
                     let used = saved
                         .iter()
                         .filter(|r| {
-                            r["host"] == row.label
+                            own::host_of(r) == Some(row.label.as_str())
                                 && queue::test_repo(r) == Some(repo)
                                 && pending(r)
                         })
@@ -908,7 +958,7 @@ impl Worker {
         self.check_identity(h)?;
         if matches!(
             m.env.kind.as_str(),
-            "req.builder.release-pack" | "req.builder.gate"
+            "req.builder.release-pack" | "req.builder.gate" | "req.builder.program"
         ) {
             return Ok(m.env.host.clone());
         }
@@ -934,6 +984,7 @@ impl Worker {
                     h,
                     &m.body,
                     Some(&m.env.sender),
+                    m.env.role.as_deref(),
                     Target::Request(None),
                     None,
                     task,
@@ -962,6 +1013,7 @@ impl Worker {
                         h,
                         asked_body(ask),
                         ask["request"]["env"]["sender"].as_str(),
+                        ask["request"]["env"]["role"].as_str(),
                         Target::Request(None),
                         old["without"].as_str(),
                         task_issue(&old),
@@ -991,6 +1043,7 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
+                m.env.role.as_deref(),
                 Target::Delivery(here, &r["asked"]["request"], Some(m)),
                 None,
                 None,
@@ -1012,11 +1065,19 @@ impl Worker {
                 h,
                 &m.body,
                 Some(&m.env.sender),
+                m.env.role.as_deref(),
                 Target::Request(None),
                 None,
                 None,
             )
             .await?;
+        // A forwarded main retry carries a transport host. Admission has
+        // already restored the operator's original destination in the record.
+        let unaddressed = if m.body["purpose"] == "main" {
+            r["asked"]["request"]["env"]["host"].is_null()
+        } else {
+            m.env.host.is_none()
+        };
         match (local, global) {
             (Placement::MissingInputs(_), Placement::MissingInputs(_)) => {
                 not_run(h, r, MISSING_INPUT, None)
@@ -1024,12 +1085,8 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => {
-                self.end_unsupported(h, r).await?
-            }
-            (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
-                away(h, r, &builder, &reason)
-            }
+            (_, Placement::Unsupported) if unaddressed => self.end_unsupported(h, r).await?,
+            (_, Placement::Away(builder, reason)) if unaddressed => away(h, r, &builder, &reason),
             _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())
@@ -1051,7 +1108,8 @@ impl Worker {
             return Ok(None);
         }
         let sender = Some(m.env.sender.as_str());
-        let plan = self.select_plan(h, b, sender, Target::Passed(here), None, None);
+        let role = m.env.role.as_deref();
+        let plan = self.select_plan(h, b, sender, role, Target::Passed(here), None, None);
         Ok(plan.await?.host().filter(|host| host != here))
     }
 
@@ -1060,9 +1118,11 @@ impl Worker {
     pub(super) async fn end_unsupported(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
         let cfg = &self.lane.cfg;
         let asked = &r["asked"];
-        let (body, sender) = (
+        let env = &asked["request"]["env"];
+        let (body, sender, role) = (
             asked_body(asked),
-            asked["request"]["env"]["sender"].as_str(),
+            env["sender"].as_str(),
+            env["role"].as_str(),
         );
         let mut why = "no eligible builder".to_owned();
         for host in cfg.peers.keys().chain([&cfg.host]) {
@@ -1070,7 +1130,7 @@ impl Worker {
                 continue;
             }
             let (target, without) = (Target::Resumed(host), r["without"].as_str());
-            let plan = self.select_plan(h, body, sender, target, without, None);
+            let plan = self.select_plan(h, body, sender, role, target, without, None);
             if matches!(plan.await?, Placement::Run(_)) {
                 why.push_str(&format!(
                     "; {host} is retired: `hgl-ai build override resume {host} --reason TEXT`"
@@ -1098,6 +1158,7 @@ impl Worker {
                     h,
                     asked_body(asked),
                     asked["request"]["env"]["sender"].as_str(),
+                    asked["request"]["env"]["role"].as_str(),
                     Target::Delivery(here, request, retry),
                     without,
                     None,

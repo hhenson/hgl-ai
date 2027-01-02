@@ -1004,3 +1004,69 @@ async fn a_running_builder_takes_over_without_being_asked() {
     assert!(at - start >= patience(), "{}", at - start);
     stop(&peer).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_main_build_keeps_its_batch_ask_and_main_head_on_takeover() {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/builder/doc.builder.build.v5.examples/ok/main.json"
+    ))
+    .unwrap();
+    let id = field(&example, "id").unwrap().to_owned();
+    let examples = crate::examples::Examples::new();
+    let mut contracts = Contracts::open(&examples.roots()).unwrap();
+    for status in ["queued", "running"] {
+        let (memory, clock) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let (peer, _busy) = rescuer(&b).await;
+        let mut before = example.clone();
+        before["host"] = LINUX.into();
+        before["status"] = status.into();
+        before["main_place"] = json!({"line":"line-1","head":5,"main_head":5});
+        if status == "running" {
+            before["owner"] = 7.into();
+            before["phase"] = "steps".into();
+            before["taking_tree"] = true.into();
+            before["checked_base"] = before["head"].clone();
+            before["recipe_rev"] = 5.into();
+        }
+        a.h.doc_create(&key(&id), before.clone()).await.unwrap();
+        later(&clock, &b, patience()).await;
+        look(&peer, &b.h).await;
+        let doc = get(b.h.as_ref(), &id).await.unwrap();
+        let row = &doc.value;
+        assert_eq!(
+            (&row["host"], &row["status"], &row["moved"][0]["from"]),
+            (&json!(MAC), &json!("queued"), &json!(LINUX))
+        );
+        for k in ["batch", "main_head", "main_place", "ask"] {
+            assert_eq!(row[k], before[k], "{status} {k}: {row}");
+        }
+        fixed::check_record(row).unwrap();
+        assert_eq!(
+            contracts.check("doc.builder.build.v5", row),
+            Vec::<String>::new(),
+            "{row}"
+        );
+        // The peer can finish and publish the moved main build as not-run v2.
+        peer.finish(b.h.as_ref(), doc, Some("ended")).await.unwrap();
+        let ended = get(b.h.as_ref(), &id).await.unwrap().value;
+        assert_eq!(
+            (&ended["status"], &ended["published"]),
+            (&json!("not-run"), &json!(true))
+        );
+        let stored: Vec<_> = memory
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| m.env.kind == "evt.builder.not_run")
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].env.v, 2);
+        assert_eq!(stored[0].body["batch"], before["batch"]);
+        assert_eq!(stored[0].body["ask"], before["ask"]);
+        assert_eq!(stored[0].body["main_head"], before["main_head"]);
+        assert_eq!(stored[0].body["main_place"], before["main_place"]);
+        stop(&peer).await;
+    }
+}

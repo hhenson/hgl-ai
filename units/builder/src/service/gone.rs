@@ -26,6 +26,7 @@ fn end_as_gone(h: &dyn Hub, r: &mut Value, host: &str) {
     r["away"] = host.into();
     let why = format!("ended: the builder of {host} is retired or removed");
     not_run(h, r, &why, Some("ended"));
+    fixed::finish(r);
 }
 
 impl Worker {
@@ -50,7 +51,7 @@ impl Worker {
     pub(super) async fn placed_anew(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         Ok(place_retry(r)
             || (r["status"] == "not-run"
-                && r["purpose"] == "ready"
+                && (r["purpose"] == "ready" || superseded::by_author(r))
                 && self.lane.cfg.waits.get().ready_placement
                 && !routing::ready::pinned(h, &r["asked"]["request"]).await?)
             || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?)
@@ -67,13 +68,19 @@ impl Worker {
     }
 
     /// `end` of the build `id` of another builder, which is gone and so cannot do it. An
-    /// end that is written is never answered as refused, so this waits for the hub.
-    pub(super) async fn end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        self.insist(h, id, || Box::pin(self.try_end_of_gone(h, id)))
+    /// end that is written is never answered as refused, so this waits for the hub. `why`: the
+    /// operator's reason.
+    pub(super) async fn end_of_gone(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        why: Option<&str>,
+    ) -> Result<Doc> {
+        self.insist(h, id, || Box::pin(self.try_end_of_gone(h, id, why)))
             .await
     }
 
-    async fn try_end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    async fn try_end_of_gone(&self, h: &dyn Hub, id: &str, why: Option<&str>) -> Result<Doc> {
         loop {
             let d = get(h, id).await?;
             // Written by an earlier try, whose answer was lost. The builder may be back.
@@ -89,6 +96,9 @@ impl Worker {
             }
             let mut r = d.value;
             end_as_gone(h, &mut r, &host);
+            if let Some(why) = why {
+                self.end_for(h, &mut r, why);
+            }
             match h.doc_update(&d.name, r, d.revision).await {
                 Ok(_) => break,
                 Err(HubError::Conflict { .. }) => {}
@@ -106,7 +116,14 @@ impl Worker {
     }
 
     pub(super) async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        publish(h, &get(h, id).await?.value, &self.lane).await?;
+        let d = get(h, id).await?;
+        // A builder that answers tells of its own end.
+        if authors::owed_elsewhere(&d.value, &self.lane.cfg.host)
+            && !self.acts_for(h, &d.value).await?
+        {
+            return Ok(d);
+        }
+        tell(h, &d.value, &self.lane).await?;
         self.artifact_ended(h, id).await?;
         get(h, id).await
     }
@@ -138,7 +155,7 @@ impl Worker {
         let beside = self.held_beside(id);
         if beside {
             tokio::select! {
-                asked = self.insist(h, id, || self.ask_end(h, id)) => asked?,
+                asked = self.insist(h, id, || self.ask_end(h, id, None)) => asked?,
                 () = self.ended_running() => bail!(STOPS),
             }
         }
@@ -157,6 +174,10 @@ impl Worker {
             ensure!(self.leads(h).await?, "successor took over");
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
+                // Another builder that has taken the end since tells of it.
+                if d.value["host"] != self.lane.cfg.host {
+                    return Ok(());
+                }
                 self.keep(h, &d.value).await;
                 return publish(h, &d.value, &self.lane).await;
             }
@@ -249,4 +270,35 @@ impl Worker {
             return Ok(ended);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn gone_main_keeps_skip_and_stop_reasons() {
+    let (_, h) = super::tests::hub();
+    let mut r: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/doc.builder.build.v5.examples/ok/main.json"
+    ))
+    .unwrap();
+    r["status"] = "running".into();
+    r["steps"] = json!([{"name":"nightly","status":"skipped","trigger_skip":"trigger-mismatch"},
+                        {"name":"compile","status":"running"}]);
+    fixed::normalize(&mut r);
+    assert!(r["steps"][0]["reason"].is_string());
+    assert_eq!(r["steps"][1]["status"], "running");
+    let examples = crate::examples::Examples::new();
+    let mut contracts = Contracts::open(&examples.roots()).unwrap();
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &r),
+        Vec::<String>::new(),
+        "{r}"
+    );
+    end_as_gone(h.as_ref(), &mut r, "build-a");
+    assert_eq!(r["steps"][1]["status"], "stopped");
+    assert!(r["steps"][1]["reason"].is_string());
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &r),
+        Vec::<String>::new(),
+        "{r}"
+    );
 }

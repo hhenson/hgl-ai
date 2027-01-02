@@ -112,7 +112,7 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
         let landed = worker.record_landing(h.as_ref(), "demo", 12, landed);
         landed.await.unwrap();
         let beside = begin(&worker, &h).await;
-        let mut end = Box::pin(worker.end(h.as_ref(), FIRST));
+        let mut end = Box::pin(worker.end(h.as_ref(), FIRST, None));
         assert!(end.as_mut().now_or_never().is_none());
         let row = get(h.as_ref(), FIRST).await.unwrap().value;
         assert_eq!(row["status"], "running", "{row}");
@@ -231,7 +231,7 @@ async fn a_start_forgets_the_wish_to_end_a_build_that_has_ended() {
     assert!(old.take(THIRD).unwrap());
     for id in [FIRST, SECOND, THIRD] {
         save(&h, id, "running").await;
-        worker.ask_end(h.as_ref(), id).await.unwrap();
+        worker.ask_end(h.as_ref(), id, None).await.unwrap();
     }
     state(&h, SECOND, "pass").await;
     let _beside = begin(&worker, &h).await;
@@ -385,7 +385,7 @@ async fn once_the_others_are_not_followed_no_build_starts_and_no_end_waits() {
         // For the place that FIRST has, or for the end of the drain.
         let mut rows = h.doc_watch(&key(SECOND)).await.unwrap();
         while rows.next().await.unwrap().unwrap().value["queue_position"].is_null() {}
-        let mut end = Box::pin(worker.end(h.as_ref(), FIRST));
+        let mut end = Box::pin(worker.end(h.as_ref(), FIRST, None));
         assert!(end.as_mut().now_or_never().is_none());
         let mut follows = Box::pin(worker.follow_beside(&h, beside));
         assert!(follows.as_mut().now_or_never().is_none());

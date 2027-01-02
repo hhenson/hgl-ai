@@ -613,6 +613,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     // The row of `flow` it went by (hgl-ai#6694).
                     && b.get("rule").is_none_or(|row| {
                         crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/rule", row)
+                    })
+                    // The run that made it (hgl-ai#7206).
+                    && b.get("tested").is_none_or(|run| {
+                        crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/tested", run)
                     }),
                 "invalid Ready"
             );
@@ -896,7 +900,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::again::BIND.rule && b["state"] == "not-acted" {
                 Ok(Fact::BindAgain(task(about()?.issue)?))
-            } else if b["rule"] == crate::question::OVER && b["state"] == "not-acted" {
+            } else if (b["rule"] == crate::question::OVER
+                || b["rule"] == crate::waits_for::THREAD_OVER)
+                && b["state"] == "not-acted"
+            {
                 Ok(Fact::Answered(task(about()?.issue)?))
             } else if b["rule"] == crate::question::ASKED && b["state"] == "not-acted" {
                 Ok(Fact::Asked(task(about()?.issue)?))
@@ -1197,6 +1204,9 @@ pub(crate) struct AskedBy {
     /// so the step sends none of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeps: Option<String>,
+    /// Nobody asked: what the worker waited for is over, and `reason` says how.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait: bool,
 }
 
 impl AskedBy {
@@ -1207,6 +1217,7 @@ impl AskedBy {
         let digest = format!("{:x}", Sha256::digest(&self.request));
         let by = match self.seat {
             Some(_) => "asked",
+            None if self.wait => "wait",
             None => "override",
         };
         format!("{by}-{}", &digest[..32])
@@ -1215,6 +1226,7 @@ impl AskedBy {
     pub fn who(&self) -> &'static str {
         match self.seat {
             Some(_) => "the controller",
+            None if self.wait => "what it waited for is over",
             None => "the operator",
         }
     }
@@ -1226,6 +1238,7 @@ impl AskedBy {
                 body["rule"] = json!("asked");
                 body["asked"] = json!({"request":self.request,"seat":seat});
             }
+            None if self.wait => body["rule"] = json!(crate::waits_for::OVER),
             None => {
                 body["rule"] = json!("override");
                 body["override"] = json!({"request":self.request});
@@ -1253,6 +1266,13 @@ impl AskedBy {
                 );
                 let body = json!({"text":text,"conflict":{"base":c.base}});
                 ("note.sendback", body)
+            }
+            None if self.wait => {
+                let text = format!(
+                    "[coord] Assign {}#{}. What it waited for is over: {}",
+                    task.repo, task.issue, self.reason
+                );
+                ("note.assign", json!({"text":text}))
             }
             None => {
                 let text = format!(
@@ -1578,39 +1598,58 @@ mod tests {
     use super::*;
     use hgl_ai_kit::Place;
 
+    /// This good Ready is taken, and is refused with any of these values of the field.
+    /// Gives the good one back.
+    fn ready_refuses(good: &str, field: &str, bad: &[Value]) -> Value {
+        let good: Value = serde_json::from_str(good).unwrap();
+        assert!(matches!(ready_fact(&good), Ok(Fact::Ready(_))));
+        for value in bad {
+            let mut event = good.clone();
+            event["body"][field] = value.clone();
+            assert!(ready_fact(&event).is_err(), "accepted {field} {value}");
+        }
+        good
+    }
+
+    fn ready_fact(event: &Value) -> Result<Fact> {
+        let bytes = serde_json::to_vec(event).unwrap();
+        let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
+        fact(&message)
+    }
+
     #[test]
     fn ready_rule_is_checked_against_the_contract() {
-        let example: Value = serde_json::from_str(include_str!(
+        let good = include_str!(
             "../../../contracts/roles/evt.roles.ready.v1.examples/ok/rule-no-tests.json"
-        ))
-        .unwrap();
-        let decode = |event: &Value| {
-            let bytes = serde_json::to_vec(event).unwrap();
-            let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
-            fact(&message)
-        };
-
-        assert!(matches!(decode(&example), Ok(Fact::Ready(_))));
-        for (field, invalid) in [
-            ("id", json!("bad id")),
-            ("needs", json!([false])),
-            ("needs", json!(["tested-alone", "Bad"])),
-        ] {
-            let mut event = example.clone();
-            event["body"]["rule"][field] = invalid;
-            assert!(
-                decode(&event).is_err(),
-                "accepted {}",
-                event["body"]["rule"]
-            );
-        }
-
-        let mut event = example;
+        );
+        let bad = [
+            json!({"id":"bad id","rev":812,"needs":[]}),
+            json!({"id":"compiler","rev":812,"needs":[false]}),
+            json!({"id":"compiler","rev":812,"needs":["tested-alone","Bad"]}),
+        ];
+        let mut event = ready_refuses(good, "rule", &bad);
         event["body"]["rule"]["rev"] = json!(0);
         event["body"]["rule"]["needs"] = json!(["future-proof"]);
-        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
         event["body"].as_object_mut().unwrap().remove("rule");
-        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
+    }
+
+    #[test]
+    fn a_ready_with_a_malformed_tested_is_refused() {
+        let good = include_str!(
+            "../../../contracts/roles/evt.roles.ready.v1.examples/ok/names-its-run.json"
+        );
+        let (run, build) = ("20261219-085500-cd0012", "20261219-085000-4c2a19");
+        let bad = [
+            json!(null),
+            json!(run),
+            json!({"run":run}),
+            json!({"build":build}),
+            json!({"run":run,"build":null}),
+            json!({"run":"run-1","build":build}),
+        ];
+        ready_refuses(good, "tested", &bad);
     }
 
     fn assigned(at: At, mark: Option<String>) -> Step {

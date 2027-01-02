@@ -40,7 +40,7 @@ use crate::{
 
 pub(super) const TAP: &str = "tap";
 const PYPI: &str = "check-pypi";
-const FORGE_TAG: &str = "forge-tag";
+pub(super) const FORGE_TAG: &str = "forge-tag";
 const EVENT: &str = "event";
 const PUBLISHED: &str = "evt.release.published";
 
@@ -114,7 +114,7 @@ impl Out<'_> {
             let Some(held) = held.into_iter().next().flatten() else {
                 return Ok(Err(anyhow!("the cut has no {template}")));
             };
-            let sums = self.sums(&of.name, page);
+            let sums = page.sums(&of.name, &self.version);
             let rendered = match formula::render(&held, &page.slug, &self.version, &sums) {
                 Ok(rendered) => rendered,
                 Err(why) => return Ok(Err(why)),
@@ -134,17 +134,6 @@ impl Out<'_> {
             is_bottled |= text != rendered;
         }
         Ok(Ok(is_bottled))
-    }
-
-    /// The checksum of each archive of a formula, by its target.
-    fn sums(&self, formula: &str, page: &Page) -> BTreeMap<String, String> {
-        let before = format!("{formula}-{}-", self.version);
-        let names = page.files.iter().map(|file| file.asset.name.as_str());
-        let of = names.filter_map(|name| {
-            let target = name.strip_prefix(&before)?.strip_suffix(".tar.gz")?;
-            Some((target.to_owned(), page.digest(name)?.to_owned()))
-        });
-        of.collect()
     }
 }
 
@@ -470,6 +459,8 @@ impl Preparer {
         let (repo, tag, cut) = (out.r.repo.as_str(), &out.tag, &out.cut);
         let is_first = held.run.step(FORGE_TAG).is_none();
         if self.is_on_forge(out).await? {
+            self.keep_turn(repo);
+            self.begin(held, FORGE_TAG).await?;
             self.still_stands(out, held).await?;
             self.done(held, FORGE_TAG, is_first).await?;
             return Ok(Looked::On);
@@ -484,6 +475,7 @@ impl Preparer {
             at.as_ref() == Some(cut),
             "GitHub does not show the tag {tag} at the cut any more"
         );
+        self.keep_turn(repo);
         let pushed = self.forge.push_tag(repo, tag, cut).await;
         // As with any push: what counts is what is there.
         if !self.is_on_forge(out).await? {
@@ -506,12 +498,85 @@ impl Preparer {
         Ok(cut.tree)
     }
 
+    /// When `evt.release.published` with `event` was stored on the hub, if it was.
+    pub(super) async fn published_at(&self, repo: &str, event: &str) -> Result<Option<String>> {
+        let msg = self.hub.fetch(event).await?;
+        let published = msg.filter(|m| {
+            m.env.kind == PUBLISHED
+                && m.env
+                    .about
+                    .as_ref()
+                    .and_then(|a| a.repo.as_deref())
+                    .is_none_or(|of| of == repo)
+        });
+        Ok(published.map(|m| utc_stamp(m.env.time)))
+    }
+
+    /// Record that `evt.release.published` is out and the run is `published`.
+    async fn mark_published(&self, held: &mut Held, at: &str) -> Result<()> {
+        if let Some(obj) = held.value.as_object_mut() {
+            obj.remove("stop");
+        }
+        set_step(&mut held.value, EVENT, json!({ "state": "done", "at": at }));
+        held.value["state"] = json!("published");
+        held.value["ended_at"] = json!(at);
+        self.save(held).await
+    }
+
+    /// If `evt.release.published` for this run is already on the hub (by its saved event id in
+    /// `doc.release.waits.REPO`), write the run as `published` and return `true`. A saved
+    /// announcement alone does not prove delivery: only a stored event on the hub does.
+    pub(super) async fn reconcile_published(&self, held: &mut Held) -> Result<bool> {
+        if held.run.state != crate::run::State::Publishing {
+            return Ok(false);
+        }
+        let Some(event) =
+            waits::published_event(self.hub.as_ref(), &held.run.repo, &held.run.id).await?
+        else {
+            return Ok(false);
+        };
+        let Some(at) = self.published_at(&held.run.repo, &event).await? else {
+            return Ok(false);
+        };
+        self.keep_turn(&held.run.repo);
+        self.mark_published(held, &at).await?;
+        tracing::info!(
+            repo = %held.run.repo,
+            version = ?held.run.version,
+            %event,
+            "the release is out (reconciled)"
+        );
+        Ok(true)
+    }
+
+    /// Reconcile a loaded run document if its `evt.release.published` event is already on the hub.
+    pub(super) async fn reconcile_doc(&self, doc: &mut crate::run::Doc) -> Result<bool> {
+        let Ok(run) = &doc.run else {
+            return Ok(false);
+        };
+        if run.state != crate::run::State::Publishing {
+            return Ok(false);
+        }
+        let mut held = Held {
+            value: doc.value.clone(),
+            revision: doc.revision,
+            run: run.clone(),
+        };
+        if !self.reconcile_published(&mut held).await? {
+            return Ok(false);
+        }
+        doc.value = held.value;
+        doc.revision = held.revision;
+        doc.run = Ok(held.run);
+        Ok(true)
+    }
+
     /// Say that the release is out, and end the run.
     async fn announce(&self, out: &Out<'_>, held: &mut Held) -> Result<Looked> {
         let hub = self.hub.as_ref();
         let mut w = waits::of(hub, &held.run).await?;
-        let known = match w.waits.published.clone() {
-            Some(known) => known,
+        let (known, was_saved) = match w.waits.published.clone() {
+            Some(known) => (known, true),
             None => {
                 let new = Announced {
                     event: new_id(),
@@ -519,22 +584,28 @@ impl Preparer {
                 };
                 w.waits.published = Some(new.clone());
                 w.save(hub).await?;
-                new
+                (new, false)
             }
         };
-        let about = About {
-            repo: Some(out.r.repo.clone()),
-            ..About::default()
+        let existing = match was_saved {
+            true => self.published_at(&out.r.repo, &known.event).await?,
+            false => None,
         };
-        let event = Draft::new(PUBLISHED, known.body)
-            .id(&known.event)
-            .about(about);
-        hub.publish(event).await?;
-        let at = utc_stamp(self.now());
-        set_step(&mut held.value, EVENT, json!({ "state": "done", "at": at }));
-        held.value["state"] = json!("published");
-        held.value["ended_at"] = json!(at);
-        self.save(held).await?;
+        let at = match existing {
+            Some(at) => at,
+            None => {
+                let about = About {
+                    repo: Some(out.r.repo.clone()),
+                    ..About::default()
+                };
+                let event = Draft::new(PUBLISHED, known.body)
+                    .id(&known.event)
+                    .about(about);
+                hub.publish(event).await?;
+                utc_stamp(self.now())
+            }
+        };
+        self.mark_published(held, &at).await?;
         tracing::info!(repo = %out.r.repo, version = %out.version, "the release is out");
         Ok(Looked::On)
     }

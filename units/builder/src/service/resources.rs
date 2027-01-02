@@ -228,8 +228,12 @@ impl Following {
         let retry = cfg.waits.get().rules_retry.as_secs();
         let owner = *self.worker.shows.borrow();
         let (_, used, waiting) = self.worker.slots.counts();
-        json!({"used":used,"waiting":waiting,"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
-            "unknown":self.unknown,"retry":format!("{retry}s")})
+        let mut row = json!({"used":used,"waiting":waiting,"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
+            "unknown":self.unknown,"retry":format!("{retry}s")});
+        if let Some((at, _)) = self.worker.oldest_author() {
+            row["oldest_author_at"] = utc_stamp(at).into();
+        }
+        row
     }
 
     /// Write the row when it changed, so other changes to the rules write nothing.
@@ -307,6 +311,12 @@ impl Following {
                 (name, operating.peer_slots.get(name).copied().unwrap_or(peer.slots).max(1))
             }).collect();
             active["peer_slots"] = json!(peer_slots);
+            if !operating.cargo_incremental.is_empty() {
+                active["cargo_incremental"] = json!(operating.cargo_incremental);
+            }
+            if !operating.rust_seed_gib.is_empty() {
+                active["rust_seed_gib"] = json!(operating.rust_seed_gib);
+            }
             if let Some(remote) = &lane.cfg.remote {
                 active["probe_ms"] = json!(operating.probe_ms.unwrap_or(remote.lan.probe_ms));
             } else {

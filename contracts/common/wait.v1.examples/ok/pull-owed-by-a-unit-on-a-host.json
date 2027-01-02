@@ -1,0 +1,20 @@
+{
+  "item": {
+    "pull": {
+      "repo": "demo",
+      "pr": 40
+    }
+  },
+  "on": "landing",
+  "says": "demo PR 40 waits for its gate on host-b.",
+  "owed_by": {
+    "unit": {
+      "name": "builder",
+      "host": "host-b"
+    }
+  },
+  "since": "20270101T090000Z",
+  "until": "20270101T093000Z",
+  "then": "retry",
+  "tries": 2
+}

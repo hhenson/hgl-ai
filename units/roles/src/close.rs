@@ -25,6 +25,8 @@ pub struct Closing {
     host: String,
     handoff: Option<Value>,
     unpaid: bool,
+    /// The locks that the turns of a reviewer had ([`crate::job::Job::locks`]).
+    reader: Option<String>,
 }
 
 /// Whether the request carries a closing note for a worker. Such a request is
@@ -176,6 +178,7 @@ impl Closing {
             host: host.into(),
             handoff,
             unpaid,
+            reader: (role == "reviewer").then(|| format!("{host}={repo}={issue}=read-{worker}")),
         })
     }
 
@@ -370,8 +373,16 @@ pub async fn turn(
     let key = c.key();
     // Fence this account's own turns on the task, as a turn does. A
     // deferred turn comes again, with the same drafts.
-    let _claim = match crate::turn::claim_lock(env, &key) {
-        Ok(lock) => lock,
+    let locks: Vec<_> = [Some(&key), c.reader.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let claims: Result<Vec<_>> = locks
+        .iter()
+        .map(|name| crate::turn::claim_lock(env, name))
+        .collect();
+    let _claims = match claims {
+        Ok(claims) => claims,
         Err(e) if e.to_string() == "in-use" => {
             return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
         }
@@ -380,7 +391,9 @@ pub async fn turn(
     let mut ended = None;
     // First end a run that outlived its role: it could still write there.
     let settle = async {
-        crate::run_lock::RunLock::new(env, &key)?.settle().await?;
+        for name in &locks {
+            crate::run_lock::RunLock::new(env, name)?.settle().await?;
+        }
         anyhow::Ok(())
     };
     let settled = c.beside(settle, &mut replies, &mut ended).await;

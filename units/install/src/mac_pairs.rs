@@ -5,6 +5,9 @@
 //! `install mac-pairs --build` prints its part there. Nothing here changes the host or asks
 //! for a right.
 //!
+//! A command of the seat home gets such a directory too, without a pair (hgl-ai#7292). The login
+//! starts it from there once `install pair` has made its launchers, see `pair/command.rs`.
+//!
 //! The definitions and their place in the script come from v2's `write_plist_function` and
 //! `pair_config` (`crates/install/src/client/`).
 use crate::{
@@ -12,7 +15,7 @@ use crate::{
         Host, Policy, Role, SYSTEM_PATH, Settings, digest, installed_program, mac, service_path,
     },
     hub::{AGENT, DEPLOY},
-    pair::{arguments, is_release},
+    pair::{self, COMMANDS, arguments, is_release},
     requests::WORKERS,
 };
 use anyhow::{Context, Result, ensure};
@@ -49,6 +52,9 @@ pub struct Plan {
     bridge: Option<String>,
     builder: Option<String>,
     tester: Option<String>,
+    /// The same for each command of this home that deploy shall roll.
+    #[serde(default)]
+    commands: BTreeMap<String, String>,
     /// How long launchd lets each end its work, before it kills it.
     #[serde(default = "work_seconds")]
     bridge_exit_seconds: u32,
@@ -132,6 +138,8 @@ struct Facts {
     settings: String,
     /// The digests of the staged programs.
     programs: BTreeMap<String, String>,
+    /// By command, the files of the seat home that hold its program, from that home.
+    files: BTreeMap<String, Vec<String>>,
 }
 
 impl Facts {
@@ -165,20 +173,19 @@ fn text(path: &Path) -> Result<&str> {
     plain(path.to_str().context("invalid path")?)
 }
 
-/// The staged agent rolls deploy itself and services of this Mac, each from the place that the
-/// script makes. Its lock, and those services in the order of their names.
+/// The staged agent rolls deploy itself, and services and commands of this Mac, each from the
+/// place that the script makes. Its lock, and those units in the order of their names.
 fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String, Vec<String>)> {
     let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
     let agent = agent.context("the staged deploy has no agent settings")?;
     let named = agent.get("units").and_then(|u| u.as_table());
     let named = named.context("missing agent units")?;
+    let known = |name: &str| SERVICES.contains(&name) || COMMANDS.contains(&name);
     ensure!(
-        named.contains_key(DEPLOY)
-            && named
-                .keys()
-                .all(|name| name == DEPLOY || SERVICES.contains(&name.as_str())),
-        "agent.units of the staged agent must be {DEPLOY} and any of {}",
-        SERVICES.join(", ")
+        named.contains_key(DEPLOY) && named.keys().all(|name| name == DEPLOY || known(name)),
+        "agent.units of the staged agent must be {DEPLOY} and any of {}, {}",
+        SERVICES.join(", "),
+        COMMANDS.join(", ")
     );
     for (name, unit) in named {
         let dir = format!("{units}/{name}");
@@ -192,7 +199,7 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String
                 "agent.units.{name}.{key} of the staged agent must be {wanted}"
             );
         }
-        let service = name != DEPLOY;
+        let service = SERVICES.contains(&name.as_str());
         ensure!(
             unit.get("service").and_then(|v| v.as_bool()) == Some(service),
             "agent.units.{name}.service of the staged agent must be {service}"
@@ -204,9 +211,9 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String
         lock.strip_prefix(home).is_some_and(|l| l.starts_with('/')),
         "agent.lock of the staged agent belongs under this home"
     );
-    let mut services: Vec<_> = named.keys().filter(|n| *n != DEPLOY).cloned().collect();
-    services.sort();
-    Ok((lock.into(), services))
+    let mut units: Vec<_> = named.keys().filter(|n| *n != DEPLOY).cloned().collect();
+    units.sort();
+    Ok((lock.into(), units))
 }
 
 /// Where the script puts the helper of a planned restart.
@@ -227,7 +234,7 @@ pub(crate) fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
 }
 
 /// What root's step rests on in the settings of the agent in the seat home of `host`: its lock,
-/// and the services that it rolls.
+/// and the units that it rolls beside deploy.
 pub fn places(host: &Host, settings: &toml::Table) -> Result<(String, Vec<String>)> {
     let units = mac::units(&host.home)?;
     agent_lock(settings, text(&host.home)?, text(&units)?)
@@ -279,6 +286,45 @@ fn staged(host: &Host, name: &str) -> Result<String> {
     Ok(digest(&installed_program(&program)?))
 }
 
+/// What the login starts as the command `name`, and its files that hold it, from the home. Once
+/// they are launchers it is the program in the place, which deploy can have rolled since.
+fn command(host: &Host, settings: &Settings, units: &str, name: &str) -> Result<Staged> {
+    let files = settings.copies(host, name);
+    ensure!(!files.is_empty(), "stage {name} here first");
+    let program = if pair::launcher(host, settings, name)?.is_some() {
+        let program = Path::new(units).join(name).join("bin").join(name);
+        ensure!(
+            pair::in_place(host, settings, name, &program)?,
+            "the move of {name} is not over. First: install pair {name}"
+        );
+        // Root's file, not one that stage put into this home.
+        std::fs::read(&program).with_context(|| program.display().to_string())?
+    } else {
+        let program = installed_program(&files[0])?;
+        for file in &files[1..] {
+            ensure!(
+                installed_program(file)? == program,
+                "{name} has two programs here. Stage them from one build first"
+            );
+        }
+        program
+    };
+    let below = |file: &std::path::PathBuf| -> Result<String> {
+        text(file)?;
+        let file = file.strip_prefix(&host.home)?;
+        Ok(file.to_str().context("invalid path")?.to_owned())
+    };
+    Ok(Staged {
+        sha256: digest(&program),
+        files: files.iter().map(below).collect::<Result<_>>()?,
+    })
+}
+
+struct Staged {
+    sha256: String,
+    files: Vec<String>,
+}
+
 /// The part of the build role, for the input of [`script`].
 pub fn build_part(host: &Host) -> Result<String> {
     ensure!(
@@ -328,8 +374,15 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
     let units = mac::units(&host.home)?;
     let units = text(&units)?;
     let mut programs = BTreeMap::new();
+    let mut files = BTreeMap::new();
     for (name, _) in plan.units() {
         if WORKERS.contains(&name) {
+            continue;
+        }
+        if plan.commands.contains_key(name) {
+            let staged = command(host, &settings, units, name)?;
+            programs.insert(name.to_owned(), staged.sha256);
+            files.insert(name.to_owned(), staged.files);
             continue;
         }
         ensure!(
@@ -347,12 +400,13 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
     let table = toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid service file"))?;
     calls_reboot(&table, units)?;
     let seat = login(host, settings.user)?;
-    let (lock, services) = agent_lock(&table, &seat.home, units)?;
-    let mut named: Vec<_> = plan.services().into_iter().map(|(name, _)| name).collect();
+    let (lock, rolled) = agent_lock(&table, &seat.home, units)?;
+    let mut named: Vec<_> = plan.units().into_iter().map(|(name, _)| name).collect();
+    named.retain(|name| *name != DEPLOY);
     named.sort();
     ensure!(
-        named == services,
-        "the input names {named:?}, and agent.units of the staged agent {services:?}"
+        named == rolled,
+        "the input names {named:?}, and agent.units of the staged agent {rolled:?}"
     );
     plan.render(&Facts {
         lock,
@@ -361,6 +415,7 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
         seat,
         build: build.map(Part::login),
         programs,
+        files,
     })
 }
 
@@ -394,6 +449,7 @@ pub(crate) fn fresh(
         bridge: releases.get(BRIDGE).cloned(),
         builder: releases.get("builder").cloned(),
         tester: releases.get("tester").cloned(),
+        commands: BTreeMap::new(),
         deploy: releases
             .get(DEPLOY)
             .context("missing deploy release")?
@@ -423,6 +479,7 @@ pub(crate) fn fresh(
             lock,
             settings: digest(toml::to_string(agent)?.as_bytes()),
             programs,
+            files: BTreeMap::new(),
         },
         true,
     )
@@ -466,7 +523,7 @@ fn plist(role: &Login, label: &str, args: &[&str], more: &[(&str, &str)], exit: 
 }
 
 /// The words of the helpers that the agent uses. Each line is one whole command.
-fn rules(facts: &Facts, services: &[&str]) -> String {
+fn rules(facts: &Facts, services: &[&str], commands: &[&str]) -> String {
     let all = [
         "--supervised status",
         "--supervised check",
@@ -477,7 +534,8 @@ fn rules(facts: &Facts, services: &[&str]) -> String {
     let none: &[&str] = &[];
     let mut out = String::from("# Written by the script of hgl-ai install mac-pairs.\n");
     let services = services.iter().map(|name| (*name, &pair[..]));
-    for (name, more) in services.chain([(DEPLOY, none)]) {
+    let alone = commands.iter().copied().chain([DEPLOY]);
+    for (name, more) in services.chain(alone.map(|name| (name, none))) {
         for words in all.iter().chain(more) {
             writeln!(
                 out,
@@ -508,8 +566,11 @@ impl Plan {
             .collect()
     }
 
-    fn units(&self) -> Vec<(&'static str, &str)> {
-        let mut units = self.services();
+    /// In the order of root's work.
+    fn units(&self) -> Vec<(&str, &str)> {
+        let mut units: Vec<(&str, &str)> = self.services();
+        let commands = self.commands.iter();
+        units.extend(commands.map(|(name, release)| (name.as_str(), release.as_str())));
         units.push((DEPLOY, &self.deploy));
         units
     }
@@ -533,6 +594,13 @@ impl Plan {
     }
 
     fn check(&self, facts: &Facts) -> Result<()> {
+        for name in self.commands.keys() {
+            ensure!(
+                COMMANDS.contains(&name.as_str()),
+                "commands has {name}, and can have any of {}",
+                COMMANDS.join(", ")
+            );
+        }
         for (name, release) in self.units() {
             ensure!(
                 is_release(release),
@@ -631,7 +699,7 @@ impl Plan {
         };
         let mut staged = String::new();
         for (unit, release) in self.units() {
-            let service = unit != DEPLOY;
+            let service = SERVICES.contains(&unit);
             let dir = format!("{units}/{unit}");
             // The agent's login stages each program, whoever runs it.
             let mut profile = format!(
@@ -648,10 +716,20 @@ impl Plan {
             );
             text(&format!("{unit}/profile"), &profile)?;
             text(&format!("{unit}/digests"), &digests)?;
+            // Without a service the home has no fixed place for it.
+            let files = match self.commands.contains_key(unit) {
+                true => facts.files.get(unit).filter(|files| !files.is_empty()),
+                false => Some(&vec![format!("services/bin/{unit}")]),
+            };
+            let files = files.with_context(|| format!("stage {unit} first"))?;
+            for file in files {
+                plain(&format!("/{file}"))?;
+            }
             writeln!(
                 staged,
-                "    {unit}) sha={} release={release} ;;",
-                sha(unit)?
+                "    {unit}) sha={} release={release} held='{}' ;;",
+                sha(unit)?,
+                files.join(" ")
             )?;
             if !service {
                 continue;
@@ -686,7 +764,8 @@ impl Plan {
         };
         text("guard", &agent)?;
         let services: Vec<_> = self.services().into_iter().map(|(name, _)| name).collect();
-        text("rules", &rules(facts, &services))?;
+        let commands: Vec<_> = self.commands.keys().map(String::as_str).collect();
+        text("rules", &rules(facts, &services, &commands))?;
         let none = Login {
             user: String::new(),
             uid: 0,
@@ -696,6 +775,7 @@ impl Plan {
         Ok(include_str!("mac-pairs.sh")
             .replace("@FRESH@", if fresh { "yes" } else { "no" })
             .replace("@SERVICES@", &services.join(" "))
+            .replace("@COMMANDS@", &commands.join(" "))
             .replace("@USER@", &seat.user)
             .replace("@UID@", &seat.uid.to_string())
             .replace("@HOME@", &seat.home)
@@ -743,6 +823,7 @@ mod tests {
             lock: format!("{parent}/seat/work/agent.lock"),
             settings: digest(b"lock"),
             programs: [(BRIDGE, bridge), (DEPLOY, deploy)].map(of).into(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -758,6 +839,21 @@ mod tests {
         for name in WORKERS {
             let sha = digest(format!("{name} 1").as_bytes());
             facts.programs.insert(name.into(), sha);
+        }
+    }
+
+    /// Two commands of the seat home.
+    pub(super) fn with_commands(plan: &mut Plan, facts: &mut Facts) {
+        for (name, files) in [
+            ("roles", ["services/bin/roles", "units/roles"]),
+            ("tree", ["bin/tree", "units/tree"]),
+        ] {
+            plan.commands.insert(name.into(), ONE.into());
+            let sha = digest(format!("{name} 1").as_bytes());
+            facts.programs.insert(name.into(), sha);
+            facts
+                .files
+                .insert(name.into(), files.map(String::from).into());
         }
     }
 
@@ -953,6 +1049,47 @@ mod tests {
         }
     }
 
+    /// hgl-ai#7292
+    #[test]
+    fn a_command_gets_a_place_without_a_pair_and_the_words_for_one() {
+        let mut facts = facts("/srv/v3", "bridge 1", "deploy 1");
+        let mut plan = plan("/srv/reviewed/helper", &digest(b"helper"));
+        with_commands(&mut plan, &mut facts);
+        let script = plan.render(&facts).unwrap();
+        assert!(!script.contains("=@") && !script.contains(" @"), "{script}");
+        assert!(script.contains("services='bridge'\ncommands='roles tree'\n"));
+        let text = |name: &str| {
+            let from = format!("    {name}) printf %s '");
+            between(&script, &from, "'\n        ;;\n").to_owned()
+        };
+        let profile = "deploy_user _seat\nbinary /srv/v3/units/tree/bin/tree\n\
+                       stage /srv/v3/units/tree/stage\n";
+        assert_eq!(text("tree/profile"), profile);
+        for name in ["labels", "service-user", "manager_seconds", "a.plist"] {
+            assert!(!script.contains(&format!("    tree/{name})")), "{name}");
+        }
+        let held = "release=0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d \
+                    held='bin/tree units/tree' ;;";
+        assert!(script.contains(held), "{script}");
+        let rules = text("rules");
+        let of = |name: &str| {
+            let helper = format!("/{name}/hgl-ai-deploy ");
+            let words = rules.lines().filter_map(|l| Some(l.split_once(&helper)?.1));
+            words.map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(of("tree"), of(DEPLOY));
+        assert_eq!(of("tree").len(), 4);
+        assert_eq!(of(BRIDGE).len(), 9);
+
+        plan.commands.insert("usage".into(), ONE.into());
+        let why = plan.render(&facts).unwrap_err().to_string();
+        assert!(why.contains("commands has usage"), "{why}");
+        plan.commands.remove("usage");
+        facts.files.remove("tree");
+        let why = plan.render(&facts).unwrap_err().to_string();
+        assert!(why.contains("stage tree first"), "{why}");
+    }
+
     #[test]
     fn a_plan_with_a_wrong_figure_path_or_release_prints_nothing() {
         let facts = facts("/srv/v3", "", "");
@@ -999,14 +1136,20 @@ mod tests {
         assert_eq!(lock(&alone).unwrap().1, Vec::<String>::new());
         let all = format!("{good}{}{}", unit("builder", true), unit("tester", true));
         assert_eq!(lock(&all).unwrap().1, ["bridge", "builder", "tester"]);
+        let commands = format!("{good}{}{}", unit("tree", false), unit("seat-agy", false));
+        assert_eq!(lock(&commands).unwrap().1, ["bridge", "seat-agy", "tree"]);
         for (text, why) in [
             (
                 format!("{head}{}", unit("bridge", true)),
                 "must be deploy and any of",
             ),
             (
-                format!("{good}{}", unit("tree", false)),
+                format!("{good}{}", unit("usage", false)),
                 "must be deploy and any of",
+            ),
+            (
+                format!("{good}{}", unit("tree", true)),
+                "units.tree.service",
             ),
             (
                 format!("{good}{}", unit("builder", false)),

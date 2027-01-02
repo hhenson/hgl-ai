@@ -237,6 +237,14 @@ fn unsettled(path: &Path, why: &str) -> TreeError {
     TreeError::Refused("user-unknown", why)
 }
 
+/// A release of a tree that was stopped, and whether its claim had ended by then.
+pub(crate) struct Stopped {
+    number: u64,
+    ended: bool,
+    /// Where a claim that could not be read was to be kept.
+    kept: Option<PathBuf>,
+}
+
 impl Place {
     fn release_path(&self, number: u64, pending: bool) -> PathBuf {
         let kind = if pending { "pending" } else { "json" };
@@ -312,6 +320,24 @@ impl Place {
     /// change of the claim: after one, nothing tells which of the two it was. So a record
     /// that cannot be read or is not whole is an error, and the claim stays as it is.
     pub(crate) fn settle_releases(&self) -> Result<()> {
+        for stopped in self.stopped_releases()? {
+            if stopped.ended {
+                self.complete_release(stopped.number)?;
+                continue;
+            }
+            if let Some(dir) = stopped.kept.as_deref().and_then(Path::parent) {
+                // Only an empty directory goes.
+                let _ = std::fs::remove_dir(dir);
+            }
+            let path = self.release_path(stopped.number, true);
+            std::fs::remove_file(&path).map_err(|e| TreeError::io(&path, e))?;
+        }
+        Ok(())
+    }
+
+    /// What [`Place::settle_releases`] has to settle, with its errors. It changes nothing.
+    pub(crate) fn stopped_releases(&self) -> Result<Vec<Stopped>> {
+        let mut found = Vec::new();
         let listed = self
             .releases()
             .map_err(|e| unsettled(&self.root.join(RELEASED), &e.to_string()))?;
@@ -334,13 +360,13 @@ impl Place {
                 Some(user) => self.has_ended(user, &path)?,
                 None => self.has_moved(&record["kept"], &path)?,
             };
-            if ended {
-                self.complete_release(number)?;
-            } else {
-                std::fs::remove_file(&path).map_err(|e| TreeError::io(&path, e))?;
-            }
+            found.push(Stopped {
+                number,
+                ended,
+                kept: record["kept"].as_str().map(PathBuf::from),
+            });
         }
-        Ok(())
+        Ok(found)
     }
 
     /// The name of a reader's tree, which has the key of the task's.
@@ -394,8 +420,6 @@ impl Place {
             return Err(unsettled(path, "it names no file that keeps a claim"));
         };
         if !there(kept)? {
-            // Only an empty directory goes.
-            let _ = std::fs::remove_dir(kept.parent().unwrap());
             return Ok(false);
         }
         if there(&self.dir.join("user.json"))? {

@@ -7,7 +7,7 @@ use crate::{
     recipe::unit_ok,
     render::{self, SpeedRow},
     service::{
-        Builder, CLAIMS, PREFIX, Worker, check_identity, claim_doc, follow_waits,
+        Builder, CLAIMS, PREFIX, Worker, by_author, check_identity, claim_doc, follow_waits,
         left::{self, LEFT},
         records,
         resources::IN_FORCE,
@@ -112,6 +112,14 @@ impl Command for Build {
                     Ok(settings::load_from(&ctx.host_file()?, "hub")?)
                 })
                 .await?;
+                if cmd == "run" && args.windows(2).any(|p| p == ["--purpose", "main"]) {
+                    ensure!(
+                        ctx.request.is_none() && hub.identity() == "operator",
+                        "main requires the operator"
+                    );
+                    let cfg: Settings = settings::load_from(&ctx.host_file()?, "builder")?;
+                    return fixed_main(hub.as_ref(), cfg, args).await;
+                }
                 return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
             }
             let path = ctx.host_file()?;
@@ -156,6 +164,7 @@ pub(crate) fn end(runtime: tokio::runtime::Runtime, left: &AtomicBool) {
 const HELP: &str = "\
 hgl-ai build COMMAND
 run --request FILE                     ask for a build
+run --purpose main --repo REPO --head SHA [--unit UNIT]
 run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B
                                        TEST only the named build steps
 again BUILD                            ask again for a build that did not run
@@ -169,7 +178,11 @@ list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
      [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
 speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]
-                                       times of passed builds; with --limit the N newest
+                                       times of passed builds alone, and in total from the
+                                       ask: what of that total each waited, compiled and
+                                       ran; with --limit the N newest
+change REPO#N                          each build and test run of a change: what it waited,
+                                       compiled and ran, its steps, and a cold or warm tree
 log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
 artifact BUILD --step PATH [--bytes FROM-TO]  a part of an artifact
 resources [HOST]                       the step figures in force
@@ -567,6 +580,8 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
 const WAYS: &str = "\
 end BUILD [--host HOST]                end it as not run; HOST: a builder that acts for
                                        one that is no longer in the host file
+    or end --authors HOST|REPO#N       the same for each queued build that an author asked
+                                       for, of that host or that task, one by one
 fresh BUILD                            build it again and replace its result
 without BUILD STEP                     build a landed artifact again without one step
 recipe UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
@@ -817,9 +832,11 @@ impl Filter {
                 "--purpose" => {
                     if !matches!(
                         value.as_str(),
-                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact"
+                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact" | "main"
                     ) {
-                        return Err(bad("iterate, ready, gate, custom, release or artifact"));
+                        return Err(bad(
+                            "iterate, ready, gate, custom, release, artifact or main",
+                        ));
                     }
                     once(&mut filter.purpose, flag, value.clone())?;
                 }
@@ -1286,14 +1303,53 @@ async fn remove_one(h: &dyn Hub, host: &str, row: &Value, args: &[String]) -> Re
     let saved = journal.and_then(|d| d.value["answer"]["salvage"].as_str().map(str::to_owned));
     Ok(Removal::Removed(saved))
 }
+/// What came of each request of a command that asks for many.
+#[derive(Default)]
+struct Outcomes {
+    rows: Vec<Value>,
+    lines: String,
+    failed: usize,
+}
+impl Outcomes {
+    /// `done`: nothing is left to do for the `item`, which is of the kind `what`.
+    fn add(&mut self, what: &str, item: &str, state: &str, why: Option<String>, done: bool) {
+        self.failed += usize::from(!done);
+        self.lines.push_str(&format!("{state}  {item}"));
+        if let Some(why) = &why {
+            // A command to run again is told whole.
+            let whole = state == "not known";
+            let why = if whole {
+                why.clone()
+            } else {
+                render::cut(why, 400)
+            };
+            self.lines.push_str(&format!("  {why}"));
+        }
+        self.lines.push('\n');
+        self.rows.push(json!({what:item,"state":state,"why":why}));
+    }
+    /// `none`: what to say without any. `undone`: what the failed ones are.
+    fn finish(self, none: String, undone: &str) -> Result<Done> {
+        let Self {
+            rows,
+            lines,
+            failed,
+        } = self;
+        if rows.is_empty() {
+            return Ok(Done::new(rows.into(), none));
+        }
+        if failed > 0 {
+            let error = anyhow::anyhow!("{failed} of {} {undone}", rows.len());
+            let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
+            return Err(failure.text(lines).into());
+        }
+        Ok(Done::new(rows.into(), lines))
+    }
+}
 /// `override tree-remove --left HOST`: [`remove_one`] for each left place of the host, one
 /// after the other, and what came of each.
 async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
     not_in_turn(h, "override tree-remove --left")?;
-    ensure!(
-        !rest.iter().any(|arg| arg == "--id"),
-        "each place is a request of its own: with --id name the PLACE"
-    );
     let args = |place: &str| {
         let head = ["tree-remove".to_owned(), place.to_owned()];
         head.into_iter()
@@ -1301,10 +1357,13 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
             .collect::<Vec<_>>()
     };
     // Before anything is asked: the options are the same for each.
-    override_body(&args(&format!("{host}=place")))?;
+    let (_, asked) = override_body(&args(&format!("{host}=place")))?;
+    ensure!(
+        asked.id.is_none(),
+        "each place is a request of its own: with --id name the PLACE"
+    );
     let left = left_hosts(h, Some(host)).await?.remove(0);
-    let (mut rows, mut lines, mut failed) = (Vec::new(), String::new(), 0);
-    let mut silent = false;
+    let (mut outcomes, mut silent) = (Outcomes::default(), false);
     for row in left["places"].as_array().into_iter().flatten() {
         let place = row["place"]
             .as_str()
@@ -1325,30 +1384,86 @@ async fn remove_left(h: &dyn Hub, host: &str, rest: &[String]) -> Result<Done> {
                 }
             }
         };
-        failed += usize::from(!matches!(state, "removed" | "stays"));
-        lines.push_str(&format!("{state}  {place}"));
-        if let Some(why) = &why {
-            // A command to run again is told whole.
-            let whole = state == "not known";
-            let why = if whole {
-                why.clone()
-            } else {
-                render::cut(why, 400)
-            };
-            lines.push_str(&format!("  {why}"));
+        let done = matches!(state, "removed" | "stays");
+        outcomes.add("place", place, state, why, done);
+    }
+    outcomes.finish(
+        format!("no left places on {host}\n"),
+        "places were not removed",
+    )
+}
+/// `override end --authors OF`: an `end` for each queued build of an author, of the host or the
+/// task OF, one after the other, and what came of each.
+async fn end_authors(h: &dyn Hub, of: &str, rest: &[String]) -> Result<Done> {
+    not_in_turn(h, "override end --authors")?;
+    let task = match of.split_once('#') {
+        Some((repo, issue)) => {
+            check_repo(repo)?;
+            Some((repo, issue.parse::<u64>().context("name a task as REPO#N")?))
         }
-        lines.push('\n');
-        rows.push(json!({"place":place,"state":state,"why":why}));
+        None => {
+            ensure!(hgl_ai_kit::hub::is_host(of), "name a HOST or a task REPO#N");
+            None
+        }
+    };
+    let args = |id: &str| {
+        let head = ["end".to_owned(), id.to_owned()];
+        head.into_iter()
+            .chain(rest.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    // Before anything is asked: the options are the same for each.
+    let (_, asked) = override_body(&args("BUILD"))?;
+    ensure!(
+        asked.id.is_none() && asked.to.is_none(),
+        "each build is a request of its own: with --id or a destination name the BUILD"
+    );
+    let mut ids: Vec<String> = records(h)
+        .await?
+        .iter()
+        .filter(|r| r["status"] == "queued" && by_author(r))
+        .filter(|r| match task {
+            Some((repo, issue)) => r["repo"] == repo && crate::lane::task_issue(r) == Some(issue),
+            // The host of one that has no place yet only accepted it.
+            None => r["host"] == of && !is_unplaced(r),
+        })
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    // A builder that gave no answer is not asked again. The others are.
+    let (mut outcomes, mut silent) = (Outcomes::default(), BTreeSet::new());
+    for id in ids {
+        let (body, _) = override_body(&args(&id))?;
+        let (state, why) = match override_host(h, &body).await {
+            Err(error) => ("not asked", Some(error.to_string())),
+            Ok(Some(host)) if silent.contains(&host) => ("not asked", None),
+            Ok(host) => {
+                let request = override_id(host.as_deref());
+                let mut draft = Draft::new("req.builder.override", body).v(3).id(&request);
+                if let Some(host) = &host {
+                    draft = draft.host(host);
+                }
+                match ask(h, draft).await {
+                    Ok(Ok(reply)) if reply.state == State::Refused => ("refused", reply.reason),
+                    Ok(Ok(_)) => ("ended", None),
+                    unknown => {
+                        // Without a host any builder could have answered.
+                        silent.extend(host);
+                        let why = match unknown {
+                            Err(error) => error.to_string(),
+                            _ => unanswered("override", "end", &request, ""),
+                        };
+                        ("not known", Some(why))
+                    }
+                }
+            }
+        };
+        outcomes.add("build", &id, state, why, state == "ended");
     }
-    if rows.is_empty() {
-        lines = format!("no left places on {host}\n");
-    }
-    if failed > 0 {
-        let error = anyhow::anyhow!("{failed} of {} places were not removed", rows.len());
-        let failure = hgl_ai_kit::command::WithValue::new(error, rows.into());
-        return Err(failure.text(lines).into());
-    }
-    Ok(Done::new(rows.into(), lines))
+    outcomes.finish(
+        format!("no queued build of an author for {of}\n"),
+        "builds were not ended",
+    )
 }
 pub(crate) async fn client(
     h: &dyn Hub,
@@ -1365,6 +1480,16 @@ pub(crate) async fn client(
             bail!("override tree-remove --left HOST --reason TEXT")
         };
         return remove_left(h, host, rest).await;
+    }
+    if cmd == "override"
+        && let [way, flag, rest @ ..] = args
+        && way == "end"
+        && flag == "--authors"
+    {
+        let [of, rest @ ..] = rest else {
+            bail!("override end --authors HOST|REPO#N --reason TEXT")
+        };
+        return end_authors(h, of, rest).await;
     }
     let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {
@@ -1426,7 +1551,7 @@ pub(crate) async fn client(
         "speed" => {
             let filter = SpeedFilter::parse(args)?;
             let rows = filter.rows(h).await?;
-            let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
+            let mut groups: BTreeMap<String, Vec<(Summary, Split)>> = BTreeMap::new();
             for r in &rows {
                 let key = format!(
                     "{}/{}/{}-{}",
@@ -1435,11 +1560,11 @@ pub(crate) async fn client(
                 groups
                     .entry(key.replace('"', ""))
                     .or_default()
-                    .push(serde_json::from_value(r.clone())?);
+                    .push((serde_json::from_value(r.clone())?, times::split(r)));
             }
             let report: BTreeMap<&str, Stats> = groups
                 .iter()
-                .map(|(k, rows)| (k.as_str(), summarize(&rows.iter().collect::<Vec<_>>())))
+                .map(|(k, rows)| (k.as_str(), summarize(rows)))
                 .collect();
             let table_rows: Vec<_> = report
                 .iter()
@@ -1449,11 +1574,25 @@ pub(crate) async fn client(
                     median_ms: stats.median_ms,
                     p90_ms: stats.p90_ms,
                     max_ms: stats.max_ms,
+                    parts: [
+                        &stats.total,
+                        &stats.waited,
+                        &stats.compiled,
+                        &stats.ran,
+                        &stats.unknown,
+                    ]
+                    .map(|part| part.as_ref().map(|p| (p.median_ms, p.p90_ms, p.count))),
                     hosts: stats.hosts.clone(),
                 })
                 .collect();
             let value = serde_json::to_value(&report)?;
             Ok(Done::new(value, render::speed(&table_rows)))
+        }
+        "change" => {
+            let (repo, number) = times::parse(args)?;
+            let report = times::change(h, &repo, number).await?;
+            let text = render::change(&report);
+            Ok(Done::new(report, text))
         }
         // The step figures in force, by host: each builder writes its own.
         "resources" => {
@@ -1757,27 +1896,144 @@ struct Stats {
     p90_ms: Option<u64>,
     #[serde(skip)]
     max_ms: Option<u64>,
+    /// From the ask to the end, which the parts below split. The times above are of the
+    /// build alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waited: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compiled: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ran: Option<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown: Option<Part>,
     hosts: BTreeSet<String>,
 }
-fn summarize(runs: &[&Summary]) -> Stats {
-    let mut times: Vec<_> = runs.iter().map(|r| r.wall_ms).collect();
+/// The median, the 90th percentile and the longest of `times`, which it sorts.
+fn quantiles(times: &mut [u64]) -> Option<(f64, u64, u64)> {
     times.sort_unstable();
     let count = times.len();
+    let longest = *times.last()?;
+    let median = (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0;
+    // Nearest rank: ceil(0.9 * count), one-based.
+    Some((median, times[count - count / 10 - 1], longest))
+}
+fn summarize(runs: &[(Summary, Split)]) -> Stats {
+    let mut walls: Vec<_> = runs.iter().map(|(r, _)| r.wall_ms).collect();
+    let all = quantiles(&mut walls);
+    let part = |of: fn(&Split) -> Option<u64>| Part::of(runs.iter().map(|(_, split)| of(split)));
     Stats {
-        count,
-        median_ms: (count > 0)
-            .then(|| (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0),
-        // Nearest rank: ceil(0.9 * count), one-based.
-        p90_ms: (count > 0).then(|| times[count - count / 10 - 1]),
-        max_ms: times.last().copied(),
+        count: runs.len(),
+        median_ms: all.map(|(median, ..)| median),
+        p90_ms: all.map(|(_, p90, _)| p90),
+        max_ms: all.map(|(.., longest)| longest),
+        total: part(|s| s.total_ms),
+        waited: part(|s| s.waited_ms),
+        compiled: part(|s| s.compiled_ms),
+        ran: part(|s| s.ran_ms),
+        unknown: part(|s| s.unknown_ms),
         hosts: runs
             .iter()
-            .map(|r| &r.host)
+            .map(|(r, _)| &r.host)
             .filter(|h| hgl_ai_kit::hub::is_seat(h))
             .cloned()
             .collect(),
     }
 }
 
+mod times;
+use times::{Part, Split};
+
 #[cfg(test)]
 mod tests;
+
+async fn fixed_main(h: &dyn Hub, cfg: Settings, args: &[String]) -> Result<Done> {
+    let mut options = BTreeMap::new();
+    for pair in args.chunks(2) {
+        ensure!(
+            pair.len() == 2
+                && matches!(
+                    pair[0].as_str(),
+                    "--purpose" | "--repo" | "--head" | "--unit"
+                )
+                && options.insert(pair[0].as_str(), pair[1].as_str()).is_none(),
+            "invalid main option {}",
+            pair[0]
+        );
+    }
+    ensure!(
+        options.get("--purpose") == Some(&"main"),
+        "expected --purpose main"
+    );
+    let repo = *options.get("--repo").context("missing --repo")?;
+    let only = options.get("--unit").copied();
+    let head = *options.get("--head").context("missing --head")?;
+    check_repo(repo)?;
+    crate::check_head(head)?;
+    let targets = if let Some(unit) =
+        only.filter(|u| *u == crate::unit::REPOSITORY || crate::unit::is_area(u))
+    {
+        cfg.main_pairs(repo, unit)?
+            .into_iter()
+            .map(|(os, arch)| (unit.into(), os.into(), arch.into()))
+            .collect()
+    } else {
+        let lane = Lane::for_shell(cfg).await?;
+        let input = (repo.to_owned(), head.to_owned(), only.map(str::to_owned));
+        tokio::task::spawn_blocking(move || lane.fixed_main(&input.0, &input.1, input.2.as_deref()))
+            .await??
+            .1
+    };
+    send_main(h, repo, head, targets, only.is_none()).await
+}
+
+async fn send_main(
+    h: &dyn Hub,
+    repo: &str,
+    head: &str,
+    targets: crate::request::MainTargets,
+    full: bool,
+) -> Result<Done> {
+    let batch = new_build_id();
+    let mut ids = BTreeSet::new();
+    let matrix: Vec<_> = targets
+        .into_iter()
+        .map(|(unit, platform, arch)| {
+            let id = new_build_id();
+            ensure!(ids.insert(id.clone()), "duplicate main build ID");
+            Ok(json!({"unit":unit,"platform":platform,"arch":arch,"id":id}))
+        })
+        .collect::<Result<_>>()?;
+    let mut builds = Vec::new();
+    let mut errors = Vec::new();
+    for entry in &matrix {
+        let id = entry["id"].as_str().unwrap();
+        let mut body = entry.clone();
+        body["purpose"] = "main".into();
+        body["batch"] = batch.clone().into();
+        body["repo"] = repo.into();
+        body["head"] = head.into();
+        builds.push(body.clone());
+        if full {
+            body["matrix"] = json!(matrix);
+        }
+        match ask(h, Draft::new("req.builder.run", body).v(4)).await {
+            Ok(Ok(reply))
+                if reply.state == State::Accepted
+                    && reply.value.as_ref().is_some_and(|v| v["id"] == id) => {}
+            Ok(Ok(reply)) => errors.push(format!(
+                "{id}: {}",
+                reply.reason.unwrap_or_else(|| "unexpected reply".into())
+            )),
+            Ok(Err(ask)) => errors.push(format!("{id}: no answer to {ask}")),
+            Err(e) => errors.push(format!("{id}: {e}")),
+        }
+    }
+    ensure!(
+        errors.is_empty(),
+        "main batch {batch} {builds:?}: {}",
+        errors.join(", ")
+    );
+    display(json!({"batch":batch,"builds":builds}))
+}

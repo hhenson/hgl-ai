@@ -299,7 +299,7 @@ impl Preparer {
     /// each delivery of the request says the same. An error is the hub's, and the request is to
     /// come again: what became of it is not known.
     pub async fn base(&self, word: &Word<'_>) -> Result<Result<(), String>> {
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(word.repo).await;
         let (hub, repo) = (self.hub.as_ref(), word.repo);
         loop {
             // Before the run is read, and before what the kit recorded: a request leaves this
@@ -376,12 +376,7 @@ impl Preparer {
                 Ok(run) if run.state.over() => {
                     abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
                 }
-                _ => {
-                    let way = run::way_past(repo, &doc.value);
-                    return Ok(Err(format!(
-                        "{repo} has a run that is not over: `{way}` ends it first"
-                    )));
-                }
+                _ => return Ok(Err(self.open_run_refusal(repo, &doc).await?)),
             }
         }
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());

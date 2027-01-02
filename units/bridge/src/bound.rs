@@ -21,6 +21,8 @@ pub(super) struct Documents {
     open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
     /// The claims on trees that a recovery found, for the next pass of the loop to free.
     pub left: Mutex<Vec<claims::Claim>>,
+    /// Whose trees a start asks for while no listing has told.
+    pub holders: claims::Holders,
     /// Which seats, control seats too, this process may write for.
     pub locks: lock::SeatLocks,
     /// Held by a direct reader update until the hub answers, even
@@ -28,6 +30,8 @@ pub(super) struct Documents {
     pub retiring_reader: Arc<tokio::sync::Mutex<()>>,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
+    /// Why the replies that wait here are not proven.
+    pub refusals: refusals::Refusals,
     /// Refresh under the turn's tree reservation, including after restart.
     pub conflicts: tokio::sync::OnceCell<kit::Held>,
 }
@@ -142,13 +146,26 @@ impl Judgment {
         // Whether the work is over is the same for each of them, however many wait. The
         // admission asks for its own.
         let assign = messages.iter().find(|msg| dispatch::assigns(value, msg));
+        let refusals = &bus.bound.refusals;
+        for msg in messages {
+            refusals.forget_over(&msg.env.id, value);
+        }
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
             for msg in messages {
-                let proven = match replies::prove(bus, value, ask, msg).await {
-                    Ok(found) => found.is_some(),
+                let note = &msg.env.id;
+                let proven = match replies::weigh(bus, value, ask, msg).await {
+                    Ok(replies::Weighed::Proven(_)) => {
+                        refusals.clear(note);
+                        true
+                    }
+                    Ok(replies::Weighed::Unrelated) => false,
+                    Ok(replies::Weighed::Refused(why)) => {
+                        refusals.refuse(note, name, ask, &why);
+                        false
+                    }
                     Err(error) if error.is::<replies::Pending>() => false,
                     Err(error) => {
-                        tracing::warn!("a reply to {} is not proven: {error:#}", name);
+                        refusals.refuse(note, name, ask, &refusals::unread(&error));
                         false
                     }
                 };
@@ -518,6 +535,8 @@ pub(super) struct Admission {
     elsewhere: Vec<String>,
     host: String,
     task: Value,
+    /// The seat whose turn it is, for its user in the tree.
+    seat: Value,
     /// Has the lock of the tree. None where no loop serves (tests).
     data: Option<std::path::PathBuf>,
 }
@@ -526,8 +545,8 @@ pub(super) struct Admission {
 pub(super) struct Held {
     _records: Vec<Arc<Locked>>,
     /// For the turn to keep while its command runs: no bridge of this host frees a claim
-    /// there then, which takes the lock that roles needs.
-    pub tree: Option<Arc<SeatLock>>,
+    /// there then with a lock of roles that the turn can need.
+    pub tree: Option<Arc<TurnLock>>,
 }
 
 impl Admission {
@@ -589,8 +608,9 @@ impl Admission {
         if let Some(data) = &self.data
             && let Some(key) = seat::task_tree(&self.task, &self.host)
         {
-            match bus.bound.locks.share(data, &key) {
-                Ok(Some(lock)) => tree = Some(lock),
+            let user = claims::of(&key, &self.seat);
+            match bus.bound.locks.turn(data, &key, &user) {
+                Ok(Some(lock)) => tree = Some(Arc::new(lock)),
                 Ok(None) => return None,
                 Err(error) => {
                     tracing::warn!("the lock of {key} is not taken for an admission: {error}");
@@ -692,9 +712,10 @@ impl Trees {
             .fold(Tree::Free, |a, b| if b > a { b } else { a })
     }
 
-    /// The records where a wait on the tree of `task` is written, but for
-    /// those of `mine`, whose waits its own rules hold.
-    pub fn admission(&self, task: &Value, mine: &[&str]) -> Admission {
+    /// For a turn of `seat`: the records where a wait on the tree of its task is written,
+    /// but for those of `mine`, whose waits its own rules hold.
+    pub fn admission(&self, seat: &Seat, mine: &[&str]) -> Admission {
+        let task = &seat::task(seat);
         let other = |name: &String| !mine.contains(&name.as_str());
         let seats = self.seats.iter().filter(|(name, _)| other(name));
         let topics = self
@@ -708,6 +729,7 @@ impl Trees {
             elsewhere: self.elsewhere.clone(),
             host: self.host.clone(),
             task: task.clone(),
+            seat: json!(seat),
             data: self.data.clone(),
         }
     }
@@ -835,7 +857,7 @@ async fn sweep_reader(
 ) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
-    let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
+    let Some(_lock) = bus.bound.locks.sole(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
     let key = seat::document(&name);
@@ -923,7 +945,7 @@ async fn admitting(
 }
 
 impl Bound {
-    fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
+    pub(super) fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
         let seat = seat::parts(name).expect("a checked seat name");
         Self {
             name: name.into(),
@@ -1654,13 +1676,19 @@ impl Bound {
     }
 
     /// What health lists of this seat.
-    pub(super) fn list_waiting(&self, state: &RunState, now: Time) -> Vec<String> {
+    pub(super) fn list_waiting(
+        &self,
+        state: &RunState,
+        refusals: &refusals::Refusals,
+        now: Time,
+    ) -> Vec<String> {
         let task = seat::task(&self.seat);
         let cfg = work::config(&self.name, &self.seen, &state.rules, None);
         let held = cfg
             .ok()
             .and_then(|cfg| passed::held_back(state, &cfg, &task, now));
-        let mut rows = self.known.list(&self.name, &self.pending, |_| held.clone());
+        let (known, pending) = (&self.known, &self.pending);
+        let mut rows = known.list(&self.name, pending, refusals, |_| held.clone());
         if self.worker() && !self.over() {
             // The check of the seats' documents names one that cannot be read.
             let wrong = self.wrong.as_ref().filter(|_| self.unread.is_none());
@@ -1876,6 +1904,12 @@ impl Bound {
         // Under a hold a run alone waits too, also that of a turn cut short.
         let held = state.holding(&cfg, &seat::task(&self.seat)).is_some();
         if held && !passes {
+            return Ok(());
+        }
+        // A turn that no document names may have the tree: the loop asks tree for this one.
+        if let Some(key) = seat::tree(&self.seat, host)
+            && !bus.bound.holders.known(&key, &self.seat)
+        {
             return Ok(());
         }
         let rules = state.revision;
@@ -3079,7 +3113,7 @@ impl Bridge {
             let bound = self.bound.get_mut(&name).unwrap();
             let tree = seat::tree(&bound.seat, &host);
             let admission = match &tree {
-                Some(_) => trees.admission(&seat::task(&bound.seat), &[&name]),
+                Some(_) => trees.admission(&bound.seat, &[&name]),
                 None => Admission::default(),
             };
             let others = tree
@@ -3473,6 +3507,50 @@ mod tests {
         assert!(!worker.judge_until(&bus, Some(now)).await);
         assert!(worker.ended.is_empty() && worker.given_up.is_empty());
         assert!(worker.judge_until(&bus, Some(now + tuning::beat())).await);
+    }
+
+    /// Health names the kept reply and its reason until the records prove it, or its wait is
+    /// over.
+    #[tokio::test(start_paused = true)]
+    async fn health_says_why_a_reply_is_kept_until_it_is_proven() {
+        const BUILD: &str = "20261217-000000-aaaaaa";
+        let (bus, _, memory) = Bus::test_hub();
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let (row, summary, record) = scripted::build(&seat, "ask-a", BUILD);
+        let env = json!({"id":"reply-1","kind":"note.build","v":1,"time":"20261218T000000Z",
+            "sender":"builder","to_parts":seat,
+            "about":{"repo":"demo","issue":12,"ask":"ask-a"}});
+        let bytes = serde_json::to_vec(&json!({"env":env,"body":summary})).unwrap();
+        let reply = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+        let waits = json!({"seat":seat,"repo":"demo","issue":12,"asks":[row]});
+        let mut worker = Bound::open(&bus, "worker.impl.demo.12", waits.clone(), Revision(1));
+        worker.pending.push_back(Delivery::detached(reply));
+        let health = |worker: &Bound| {
+            let now = bus.hub.clock().now();
+            worker.list_waiting(&RunState::default(), &bus.bound.refusals, now)
+        };
+        let why = format!(
+            "worker.impl.demo.12: not proven to answer ask-a: the build has no valid record \
+             (build {BUILD}): reply-1 --at none"
+        );
+        assert!(worker.judge_until(&bus, None).await);
+        assert!(health(&worker).contains(&why), "{:?}", health(&worker));
+
+        // An operator ended the wait.
+        worker.seen["asks"] = json!([]);
+        assert!(worker.judge_until(&bus, None).await);
+        assert!(!health(&worker).contains(&why));
+
+        worker.seen = waits;
+        assert!(worker.judge_until(&bus, None).await);
+        assert!(health(&worker).contains(&why));
+
+        let builder = memory.connect("builder.build-a");
+        let name = format!("doc.builder.build.{BUILD}");
+        builder.doc_create(&name, record).await.unwrap();
+        assert!(worker.judge_until(&bus, None).await);
+        assert_eq!(worker.ended, [json!("ask-a")]);
+        assert!(!health(&worker).contains(&why));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4012,6 +4090,43 @@ mod tests {
         Ok(())
     }
 
+    /// A reader that was open before the live limit came keeps the one that it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_has_the_live_limit_of_when_it_was_opened() -> Result<()> {
+        let (mut bridge, p) = service::tests::maintenance().await;
+        let dir = tempfile::tempdir()?;
+        bridge.opts.data_dir = dir.path().into();
+        let host = bridge.opts.host.clone();
+        let hub = bridge.bus.hub.clone();
+        let (old, new) = ("worker.pin.demo.12", "worker.pin.demo.13");
+        for (name, issue) in [(old, 12), (new, 13)] {
+            let doc = json!({"seat":seat::parts(name)?,"repo":"demo","issue":issue,
+                "bindings":[{"number":1,"host":host,"proven":true,"step":"dec-pin"}]});
+            hub.doc_create(&seat::document(name), doc).await?;
+            bridge.beat_bound(hub.clock().now() + tuning::beat()).await;
+            assert!(bridge.bound[name].inbox.is_some(), "{name}");
+            let value = json!({"bridge":{"note_reader_idle_s":{&host:28 * 86_400}}});
+            let (name, revision, created) = (RULES.into(), Revision(issue), hub.clock().now());
+            let rules = Doc {
+                name,
+                value,
+                revision,
+                created,
+            };
+            bridge.reload(rules).await?;
+        }
+        // Nothing pulls from either any more.
+        bridge.bound.clear();
+        for (days, left) in [(13, vec![old, new]), (2, vec![new]), (14, vec![])] {
+            p.clock.advance(chrono::Duration::days(days));
+            let readers = hub.note_readers().await?;
+            let readers: std::collections::BTreeSet<_> =
+                readers.into_iter().map(|(name, _)| name).collect();
+            assert_eq!(readers, left.into_iter().map(durable).collect());
+        }
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reopening_keeps_the_same_debt_and_the_partial_read_across_beats() {
         use futures::FutureExt;
@@ -4173,8 +4288,20 @@ mod tests {
             .await
             .unwrap();
         assert!(trees.others(&tree, &[]) == Tree::Free);
-        assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
-        assert!(trees.admission(&task, &[name]).hold(&bus).await.is_some());
+        assert!(
+            trees
+                .admission(&seat::author(&task), &[])
+                .hold(&bus)
+                .await
+                .is_none()
+        );
+        assert!(
+            trees
+                .admission(&seat::author(&task), &[name])
+                .hold(&bus)
+                .await
+                .is_some()
+        );
         // Seen by the look, a use of the tree or of every tree.
         for used in [tree.clone(), format!("one={ANY_TREE}=0")] {
             let mut trees = Trees {
@@ -4233,9 +4360,21 @@ mod tests {
             } else {
                 trees.elsewhere.push(name.into());
             }
-            assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
+            assert!(
+                trees
+                    .admission(&seat::author(&task), &[])
+                    .hold(&bus)
+                    .await
+                    .is_none()
+            );
             let other = json!({"repo":task["repo"],"issue":13});
-            assert!(trees.admission(&other, &[]).hold(&bus).await.is_some());
+            assert!(
+                trees
+                    .admission(&seat::author(&other), &[])
+                    .hold(&bus)
+                    .await
+                    .is_some()
+            );
             assert_eq!(doc.lock().await.value, value);
         }
     }
@@ -4278,8 +4417,39 @@ mod tests {
                 elsewhere: vec!["desk".into()],
                 ..Default::default()
             };
-            let held = trees.admission(&task, &[]).hold(&bus).await;
+            let held = trees.admission(&seat::author(&task), &[]).hold(&bus).await;
             assert_eq!(held.is_some(), free);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_keeps_out_what_frees_a_claim_of_its_own_user() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let bus = bus_of(kit::testing::player::Player::new(&[contracts]).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let trees = Trees {
+            host: "one".into(),
+            data: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let tree = "one=demo=12";
+        let worker = |role: &str| json!({"kind":"worker","role":role,"repo":"demo","issue":12});
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+        let seats = [
+            worker("impl"),
+            worker("review"),
+            worker("review-final"),
+            topic,
+        ];
+        for seat in &seats {
+            let of: Seat = serde_json::from_value(seat.clone()).unwrap();
+            let held = trees.admission(&of, &[]).hold(&bus).await.unwrap();
+            for other in &seats {
+                let free = lock::free(dir.path(), tree, &claims::of(tree, other));
+                assert_eq!(free.unwrap().is_some(), other != seat, "{seat} {other}");
+            }
+            drop(held);
+            assert!(lock::alone(dir.path(), tree).unwrap().is_some());
         }
     }
 

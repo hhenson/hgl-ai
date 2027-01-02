@@ -92,6 +92,39 @@ async fn a_start_reads_only_the_events_after_the_saved_picture() {
 }
 
 #[tokio::test]
+async fn a_start_writes_the_hosts_again_in_the_version_of_the_setting() {
+    let (bus, c) = context();
+    let mut service = start_with(c.hub.clone(), Projector::default())
+        .await
+        .unwrap();
+    let last = give(&bus, &mut service, example("evt.bridge.host.v1", "host"), 0).await;
+    service.stop().await.unwrap();
+    // This start saves the picture, and the next ones begin from it.
+    let service = start_with(c.hub.clone(), Projector::default())
+        .await
+        .unwrap();
+    service.stop().await.unwrap();
+    let first = get(&c, "host.host-a").await;
+    let v2 = example("doc.state.host.v2", "from-bridge-host");
+    assert_ne!(first["trees"], v2["trees"]);
+    for version in [HostVersion::V2, HostVersion::V2, HostVersion::V1] {
+        let counted = rejection::RejectOnce::new(c.hub.clone());
+        let service = start_with(counted.clone(), Projector::stating_hosts(version))
+            .await
+            .unwrap();
+        assert!(!entries(&counted).contains(&last), "{version:?}");
+        service.stop().await.unwrap();
+        let doc = get(&c, "host.host-a").await;
+        if version == HostVersion::V2 {
+            assert_eq!(doc["trees"], v2["trees"]);
+            assert_eq!(doc["folded"], first["folded"]);
+        } else {
+            assert_eq!(doc, first);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_start_saves_the_prefix_before_finishing_the_pending_tail() {
     let (bus, c) = context();
     let mut service = start_with(c.hub.clone(), Projector::default())
@@ -757,11 +790,21 @@ pub(super) async fn assert_whole(c: &Ctx, fold: &str) {
     for section in head["sections"].as_array().unwrap() {
         for part in section["parts"].as_array().unwrap() {
             let name = part.as_str().unwrap();
-            let text = get(c, &format!("picture.{name}")).await["text"].clone();
+            let text = text_of(&get(c, &format!("picture.{name}")).await);
             let digest = head["digests"][name].as_str().unwrap_or(name);
-            assert_eq!(sha256(text.as_str().unwrap()), digest, "{fold}: {name}");
+            assert_eq!(sha256(&text), digest, "{fold}: {name}");
         }
     }
+}
+
+/// Of a stored part. One of an earlier build is not compressed.
+pub(super) fn text_of(part: &Value) -> String {
+    if let Some(text) = part["text"].as_str() {
+        return text.to_owned();
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let data = STANDARD.decode(part["zstd"].as_str().unwrap()).unwrap();
+    String::from_utf8(zstd::stream::decode_all(data.as_slice()).unwrap()).unwrap()
 }
 
 fn sha256(text: &str) -> String {
@@ -1085,6 +1128,375 @@ async fn a_thousand_saves_leave_no_more_keys_than_two() {
     let keys = keys_ever(&bus);
     println!("one fold: {after_two} keys after 2 saves, {keys} after 1,000");
     assert!(keys <= after_two, "{keys} and {after_two}");
+}
+
+/// The revisions of saved texts that the hub still has, and their bytes.
+async fn kept(bus: &MemoryHub, c: &Ctx) -> (usize, usize) {
+    let mut by_key: BTreeMap<String, Vec<hgl_ai_kit::Revision>> = BTreeMap::new();
+    for write in bus.writes() {
+        let part = write.name.strip_prefix(PARTS);
+        if part.is_some_and(|name| !name.starts_with("head.") && name != "folds") {
+            by_key.entry(write.name).or_default().push(write.revision);
+        }
+    }
+    let (mut revisions, mut bytes) = (0, 0);
+    for (key, written) in by_key {
+        // The hub keeps no more of a key.
+        for &at in written
+            .iter()
+            .rev()
+            .take(hgl_ai_kit::hub::nats::HISTORY as usize)
+        {
+            if let Some(doc) = c.hub.doc_get_at(&key, at).await.unwrap() {
+                // An empty slot has a document with no text.
+                let Some(text) = doc.value["zstd"].as_str() else {
+                    assert_eq!(doc.value, json!({}));
+                    continue;
+                };
+                revisions += 1;
+                bytes += text.len();
+            }
+        }
+    }
+    (revisions, bytes)
+}
+
+/// The slots that the head of `fold` names, and the bytes that it says are in them.
+async fn named(c: &Ctx, fold: &str) -> (usize, usize) {
+    let sizes = get(c, &format!("picture.head.{fold}")).await["sizes"].clone();
+    let sizes = sizes.as_object().unwrap();
+    let bytes = sizes.values().map(|n| n.as_u64().unwrap() as usize);
+    (sizes.len(), bytes.sum())
+}
+
+#[tokio::test]
+async fn many_saves_leave_each_kept_fold_one_picture_and_no_old_revision() {
+    let (bus, c) = context();
+    let both = ["a", "b"].map(|fold| Projector::saving_as(fold, 1));
+    for seq in 1..=200 {
+        let mut event = edit(seq);
+        event["body"]["number"] = json!(101 + seq % 7 * 40);
+        apply(&both[seq as usize / 50 % 2], &c, event, seq).await;
+        if seq % 20 == 0 {
+            let mut all = (0, 0);
+            for fold in saved_folds(&c).await {
+                let (slots, bytes) = named(&c, &fold).await;
+                all = (all.0 + slots, all.1 + bytes);
+            }
+            assert_eq!(kept(&bus, &c).await, all, "{seq}");
+        }
+    }
+    assert_eq!(saved_folds(&c).await, ["a", "b"]);
+}
+
+// The next save writes fewer parts than the one that was cut short.
+#[tokio::test]
+async fn a_smaller_save_leaves_nothing_of_a_larger_one_that_was_cut_short() {
+    let (bus, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    apply(&Projector::saving_as("a", 1), &c, edit(1), 1).await;
+    let first = slots(&c, "a").await;
+    // Each issue has parts of its own.
+    let large = Projector::saving_as("a", 12);
+    for seq in 2..=12 {
+        apply(&large, &held, issue(seq * 50), seq).await;
+    }
+    let write = counted.hold_text(&format!("{PARTS}a.{}", first + 15));
+    let mut save = Box::pin(apply(&large, &held, issue(650), 13));
+    tokio::select! {
+        () = &mut save => panic!("it wrote too few parts"),
+        () = write.reached.notified() => {}
+    }
+    drop(save);
+    drop(large);
+    assert!(kept(&bus, &c).await.0 > named(&c, "a").await.0 + 10);
+    assert_whole(&c, "a").await;
+
+    // The tail is gone before a new part is written. The last slot is emptied last.
+    let next = Projector::saving_as("a", 1);
+    let last = slots(&c, "a").await - 1;
+    let emptied = counted.hold_write(&format!("{PARTS}a.{last}"));
+    let mut save = Box::pin(apply(&next, &held, edit(14), 14));
+    tokio::select! {
+        () = &mut save => panic!("it wrote no part"),
+        () = emptied.reached.notified() => {}
+    }
+    let write = counted.hold_text(&format!("{PARTS}a.{first}"));
+    emptied.open.notify_one();
+    tokio::select! {
+        () = &mut save => panic!("it wrote no part"),
+        () = write.reached.notified() => {}
+    }
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+    write.open.notify_one();
+    save.await;
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
+/// The slots of fold `a` that its head does not name, also ones that are not there yet.
+async fn free_slots(c: &Ctx) -> Vec<u64> {
+    let digests = get(c, "picture.head.a").await["digests"].clone();
+    let most = slots(c, "a").await + 100;
+    (0..most)
+        .filter(|n| digests.get(format!("a.{n}")).is_none())
+        .collect()
+}
+
+// The one before goes on once the next one has emptied the slots, and while that one writes.
+#[tokio::test]
+async fn a_save_that_was_overtaken_adds_nothing_to_the_next() {
+    // Its free slots are new, or were used before and are empty.
+    for used in [false, true] {
+        let (bus, c) = context();
+        let hubs = [(); 2].map(|()| rejection::RejectOnce::new(c.hub.clone()));
+        let [old, new] = [0, 1].map(|n| Ctx {
+            unit: "state".into(),
+            hub: hubs[n].clone(),
+        });
+        // Each issue has parts of its own.
+        let of = |seq: u64| {
+            let mut event = edit(seq);
+            event["body"]["number"] = json!((seq % 11 + 2) * 50);
+            event
+        };
+        let many = Projector::saving_as("a", 11);
+        let mut seq = 0;
+        for _ in 0..if used { 22 } else { 0 } {
+            seq += 1;
+            apply(&many, &c, of(seq), seq).await;
+        }
+        drop(many);
+        seq += 1;
+        apply(&Projector::saving_as("a", 1), &c, edit(seq), seq).await;
+        let (_, before) = named(&c, "a").await;
+        let free = free_slots(&c).await;
+        let slot = |n: u64| format!("{PARTS}a.{n}");
+        let there = c.hub.doc_get(&slot(free[12])).await.unwrap();
+        assert_eq!(there.map(|doc| doc.value), used.then(|| json!({})));
+
+        // Many small parts, of which five are written.
+        let many = Projector::saving_as("a", 11);
+        for _ in 0..10 {
+            seq += 1;
+            apply(&many, &old, of(seq), seq).await;
+        }
+        let held = hubs[0].hold_text(&slot(free[5]));
+        seq += 1;
+        let mut old_save = Box::pin(apply(&many, &old, of(seq), seq));
+        tokio::select! {
+            () = &mut old_save => panic!("it wrote too few parts"),
+            () = held.reached.notified() => {}
+        }
+
+        // Fewer parts, and a larger one among them.
+        seq += 1;
+        let mut large = edit(seq);
+        let text: String = (0..2_000).map(|n| sha256(&n.to_string())).collect();
+        large["body"]["body"] = json!(text);
+        let registered = slots(&c, "a").await;
+        let last = free.iter().rfind(|&&n| n < registered).unwrap();
+        let emptied = hubs[1].hold_write(&slot(*last));
+        let next = Projector::saving_as("a", 1);
+        let mut new_save = Box::pin(apply(&next, &new, large, seq));
+        tokio::select! {
+            () = &mut new_save => panic!("it emptied nothing"),
+            () = emptied.reached.notified() => {}
+        }
+        // Held at its second part.
+        let second = hubs[1].hold_text(&slot(free[1]));
+        emptied.open.notify_one();
+        tokio::select! {
+            () = &mut new_save => panic!("it wrote no second part"),
+            () = second.reached.notified() => {}
+        }
+        let staged = kept(&bus, &c).await;
+        held.open.notify_one();
+        old_save.await;
+        assert_eq!(kept(&bus, &c).await, staged, "{used}");
+        second.open.notify_one();
+        new_save.await;
+        let now = named(&c, "a").await;
+        assert_eq!(get(&c, "picture.head.a").await["through"], seq);
+        assert!(
+            staged.1 <= before + now.1,
+            "{staged:?}, {before} and {now:?}"
+        );
+        assert_eq!(kept(&bus, &c).await, now, "{used}");
+        assert_eq!(saved_folds(&c).await, ["a"]);
+    }
+}
+
+// The one before goes on where the next one has removed a text, and has not yet said that the
+// slot is empty. It is held as it makes the empty slot, or as it writes its text.
+#[tokio::test]
+async fn a_save_that_was_overtaken_writes_no_text_where_one_was_just_removed() {
+    for at_text in [false, true] {
+        let (bus, c) = context();
+        let hubs = [(); 2].map(|()| rejection::RejectOnce::new(c.hub.clone()));
+        let [old, new] = [0, 1].map(|n| Ctx {
+            unit: "state".into(),
+            hub: hubs[n].clone(),
+        });
+        apply(&Projector::saving_as("a", 1), &c, edit(1), 1).await;
+        let slot = format!("{PARTS}a.{}", slots(&c, "a").await);
+        assert!(c.hub.doc_get(&slot).await.unwrap().is_none());
+        let held = if at_text {
+            hubs[0].hold_text(&slot)
+        } else {
+            hubs[0].hold_write(&slot)
+        };
+        let p = Projector::saving_as("a", 1);
+        let mut old_save = Box::pin(apply(&p, &old, edit(2), 2));
+        tokio::select! {
+            () = &mut old_save => panic!("it wrote no part"),
+            () = held.reached.notified() => {}
+        }
+
+        let next = Projector::saving_as("a", 1);
+        apply(&next, &new, edit(3), 3).await;
+        assert!(get(&c, &slot["doc.state.".len()..]).await["zstd"].is_string());
+        let emptied = hubs[1].hold_write(&slot);
+        let mut new_save = Box::pin(apply(&next, &new, edit(4), 4));
+        tokio::select! {
+            () = &mut new_save => panic!("it emptied nothing"),
+            () = emptied.reached.notified() => {}
+        }
+        assert!(c.hub.doc_get(&slot).await.unwrap().is_none());
+        let before = kept(&bus, &c).await;
+        held.open.notify_one();
+        old_save.await;
+        assert_eq!(kept(&bus, &c).await, before, "{at_text}");
+        // It stays so where the cleanup ends here.
+        drop(new_save);
+        drop(next);
+        assert_eq!(get(&c, "picture.head.a").await["through"], 4);
+        apply(&Projector::saving_as("a", 1), &c, edit(5), 5).await;
+        assert_eq!(kept(&bus, &c).await, named(&c, "a").await, "{at_text}");
+    }
+}
+
+#[tokio::test]
+async fn a_save_replaces_a_head_that_is_no_object() {
+    for broken in [
+        json!([1]),
+        // The fields of a head, in their order.
+        json!(["epoch", 1, 1, false, false, {}, {}, []]),
+        json!("text"),
+        json!(null),
+        json!({"saving":1}),
+    ] {
+        let (bus, c) = context();
+        let p = Projector::saving_as("a", 1);
+        apply(&p, &c, edit(1), 1).await;
+        overwrite(&c, "picture.head.a", broken.clone()).await;
+        apply(&p, &c, edit(2), 2).await;
+        assert_eq!(get(&c, "picture.head.a").await["through"], 2, "{broken}");
+        assert_eq!(kept(&bus, &c).await, named(&c, "a").await, "{broken}");
+        // Another fold that writes asks for a comparison of a head that it did not read.
+        overwrite(&c, "picture.head.a", broken.clone()).await;
+        apply(&Projector::saving_as("b", 1), &c, edit(3), 3).await;
+        apply(&Projector::saving_as("a", 1), &c, edit(4), 4).await;
+        assert_eq!(get(&c, "picture.head.a").await["through"], 4, "{broken}");
+    }
+}
+
+#[tokio::test]
+async fn a_save_goes_on_with_a_cleanup_that_was_cut_short() {
+    let (bus, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    let p = Projector::saving_as("a", 1);
+    apply(&p, &held, edit(1), 1).await;
+    let removal = counted.hold_removal(&format!("{PARTS}a.0"));
+    let mut save = Box::pin(apply(&p, &held, edit(2), 2));
+    tokio::select! {
+        () = &mut save => panic!("it removed nothing"),
+        () = removal.reached.notified() => {}
+    }
+    drop(save);
+    drop(p);
+    assert_eq!(get(&c, "picture.head.a").await["through"], 2);
+    assert!(kept(&bus, &c).await.0 > named(&c, "a").await.0);
+    apply(&Projector::saving_as("a", 1), &c, edit(3), 3).await;
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
+#[tokio::test]
+async fn the_parts_of_a_discarded_picture_go_with_the_next_save() {
+    let (bus, c) = context();
+    let p = Projector::saving_as("a", 1);
+    for seq in 1..=3 {
+        apply(&p, &c, edit(seq), seq).await;
+    }
+    overwrite(&c, "picture.head.a", json!({"discarded":true})).await;
+    // This one reads everything, and its picture takes the first slots.
+    apply(&Projector::saving_as("a", 1), &c, edit(4), 4).await;
+    let (parts, bytes) = named(&c, "a").await;
+    assert!(slots(&c, "a").await > parts as u64);
+    assert_eq!(kept(&bus, &c).await, (parts, bytes));
+}
+
+// While a save is under way, the picture before it is whole and the new parts are beside it.
+#[tokio::test]
+async fn a_save_that_is_cut_short_leaves_at_most_two_pictures() {
+    let (bus, c) = context();
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: counted.clone(),
+    };
+    apply(&Projector::saving_as("a", 1), &c, edit(1), 1).await;
+    let (_, before) = named(&c, "a").await;
+    let first = slots(&c, "a").await;
+    for seq in 2..=12 {
+        // All but the last of the new parts are written, each time.
+        let p = Projector::saving_as("a", 1);
+        let last = format!("{PARTS}a.{}", first + 1);
+        let write = counted.hold_text(&last);
+        let mut save = Box::pin(apply(&p, &held, edit(seq), seq));
+        tokio::select! {
+            () = &mut save => panic!("it wrote no second part"),
+            () = write.reached.notified() => {}
+        }
+        drop(save);
+        assert_whole(&c, "a").await;
+        let (_, bytes) = kept(&bus, &c).await;
+        assert!(bytes <= 2 * before + 2_000, "{seq}: {bytes} and {before}");
+    }
+    apply(&Projector::saving_as("a", 1), &c, edit(13), 13).await;
+    assert_eq!(kept(&bus, &c).await, named(&c, "a").await);
+}
+
+#[tokio::test]
+async fn two_saves_of_one_process_are_the_minutes_of_the_rules_apart() {
+    let (bus, c, clock) = timed();
+    let rules = json!({"state":{"save_events":2,"save_minutes":10}});
+    let writer = bus.connect("rules");
+    writer.doc_create("doc.rules.rules", rules).await.unwrap();
+    let p = Projector::default();
+    let through = async || get(&c, HEAD).await["through"].as_u64().unwrap();
+    for seq in 1..=8 {
+        apply(&p, &c, edit(seq), seq).await;
+        if seq >= 2 {
+            assert_eq!(through().await, 2, "{seq}");
+        }
+    }
+    clock.advance(chrono::Duration::minutes(10));
+    apply(&p, &c, edit(9), 9).await;
+    assert_eq!(through().await, 9);
+    // The time alone is no reason.
+    clock.advance(chrono::Duration::minutes(10));
+    apply(&p, &c, edit(10), 10).await;
+    assert_eq!(through().await, 9);
+    apply(&p, &c, edit(11), 11).await;
+    assert_eq!(through().await, 11);
 }
 
 #[tokio::test]

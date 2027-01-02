@@ -1074,6 +1074,16 @@ impl routing::Routing {
         }
     }
 
+    /// The member of the landing group that the refused step of this visit
+    /// waits for. No request of the operator renews the step before it leaves.
+    pub(super) fn group_wait(&self, now: Option<&Visit>) -> Option<&group::Wait> {
+        let Standing::Refused(r) = &self.step(now)?.state else {
+            return None;
+        };
+        let wait = self.group.as_deref()?;
+        (wait.at == r.at() && !wait.released).then_some(wait)
+    }
+
     /// Take back a request that made no step. True if it was open still.
     pub(super) fn unwanted(&mut self, request: &str, now: Option<&Visit>) -> bool {
         let begun = self.step(now).is_some();
@@ -1432,7 +1442,7 @@ impl Handling<'_> {
         if let Some(fault) = land.fault.as_ref().filter(|f| f.due > clock.now()) {
             return Ok(Asked::Later(fault.later()));
         }
-        if let Some(at) = crate::again::quiet(&crate::again::LAND, hub).await? {
+        if let Some(at) = crate::again::quiet(&crate::again::LAND, hub, Some(&task.repo)).await? {
             return Ok(Asked::Later(Later::Held(at)));
         }
         if !j.fresh() {
@@ -1704,6 +1714,15 @@ pub(super) fn in_force(e: Option<&Entry>, row: &Row, now: &Visit) -> Option<Stri
         .map(|e| e.request.clone())
 }
 
+/// Whether this queue of the lander can be gone by for the repository.
+pub(super) fn readable(queue: &Doc, repo: &str) -> Result<()> {
+    ensure!(
+        crate::schema::accepts("doc.lander.queue.v1", &queue.value) && queue.value["repo"] == repo,
+        "unreadable lander queue"
+    );
+    Ok(())
+}
+
 pub(super) async fn listed(
     hub: &dyn Hub,
     task: &Task,
@@ -1717,10 +1736,7 @@ pub(super) async fn listed(
     let Some(doc) = hub.doc_get(&key).await? else {
         return Ok(None);
     };
-    ensure!(
-        crate::schema::accepts("doc.lander.queue.v1", &doc.value) && doc.value["repo"] == task.repo,
-        "unreadable lander queue"
-    );
+    readable(&doc, &task.repo)?;
     let asks = doc.value["asks"].as_array().into_iter().flatten();
     let mut asks = asks.filter(|a| a["pr"] == pr && a["head"] == head);
     let Some(ask) = asks.next() else {

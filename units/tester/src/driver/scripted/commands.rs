@@ -1,6 +1,4 @@
 //! A step whose `run` no host can start fails the run before any step starts (hgl-ai#7140).
-use std::sync::Mutex;
-
 use super::*;
 use crate::recipe::Run;
 
@@ -18,15 +16,27 @@ fn build(steps: &[(&str, &[&str])], bad: &[&str]) -> Build {
     build
 }
 
-/// The result, and the steps that were started.
-fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<String>) {
-    let ran = Mutex::new(Vec::new());
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        ran.lock().unwrap().push(step.name.clone());
-        pass()
-    });
-    let s = build.run::<WIDTH>(&exec, cancel, |_| {}).summary;
-    (s, ran.into_inner().unwrap())
+#[test]
+fn a_fixed_main_runs_every_step_that_does_not_need_the_refused_one() {
+    use StepStatus::{Fail, Pass, Skipped};
+    let steps: [(&str, &[&str]); 3] = [("bad", &[]), ("after", &["bad"]), ("other", &[])];
+    let mut build = build(&steps, &["bad"]);
+    let rows: Vec<_> = steps
+        .iter()
+        .map(|(name, _)| serde_json::json!({"name":name,"status":"planned"}))
+        .collect();
+    build.opts.main = Some(serde_json::from_value(rows.into()).unwrap());
+    for (s, ran) in [
+        run::<1>(&build, &Cancel::default()),
+        run::<3>(&build, &Cancel::default()),
+    ] {
+        assert_eq!(ran, ["other"]);
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert_eq!(statuses(&s), [Fail, Skipped, Pass]);
+        assert_eq!(s.steps[0].reason.as_deref(), Some(WHY));
+        assert!(s.steps[1].reason.is_some());
+        assert_eq!((s.tests.failed, s.tests.failures.len()), (0, 1));
+    }
 }
 
 #[test]

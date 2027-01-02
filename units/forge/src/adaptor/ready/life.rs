@@ -61,6 +61,7 @@ impl<'a> Ready<'a> {
             writer_id: self.row.writer_id,
             marker: new_id(),
             closing_edit: None,
+            numbers: Default::default(),
             unsent: true,
             refused: BTreeSet::new(),
             reasons: BTreeMap::new(),

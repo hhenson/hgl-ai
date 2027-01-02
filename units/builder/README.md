@@ -49,7 +49,7 @@ first-parent commits per seed lookup page (1–65535, default 1024).
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`left [HOST]`, `list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
+`left [HOST]`, `list [UNIT]`, `log ID`, `speed`, `change REPO#N`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 `override fresh ID` builds again and replaces the result of `ID`. Other requests
@@ -80,15 +80,41 @@ for before an artifact counts as not taken.
 passed builds that were neither reused, replaced nor run with `without`, taking the N
 newest by the time in the ID when `--limit` is given; a bad value, a repeated flag or
 unit, or an unknown option is a usage error. Without `--json`, `speed` prints a table of
-group (`repo/unit/platform-arch`), count, p50, p90, max duration and hosts, and
+group (`repo/unit/platform-arch`), count, p50, p90, max duration, the split of their time
+(p50/p90 each) and hosts, and
 `resources [HOST]` shows each host's slots, slots in use, waiting builds (also the landed
 artifacts claimed for it that it has not taken yet), CPUs per
 step, one-minute load, memory pool, rules revision and status. `--json` includes
 the full figures and refusal details.
+`change REPO#N` reports each build of a task or its pull request, and each test run of
+those builds but the nightly ones: the split of its time, a `cold` or `warm` tree, and of
+each step the wall and processor time and the wait at the step pool (#8243). N is either
+number: `doc.state.pr` ties the two.
+`speed` names two times: *build* is the wall time of the build alone, without its queue
+(`median_ms`, `p90_ms`), and *total* is from the ask to the end. The split is of the total.
+`speed` and `change` read the records alone. Each moment from the ask to the end counts
+once, under the first that holds:
+- *compiled*: a step runs that passed, built a Cargo artifact or missed in the C++ cache,
+  and reported no test.
+- *unknown*: a step runs, and its record does not tell. It built and tested in one, or
+  built and failed, which leaves no count of tests. Or its C++ calls were only hits or
+  uncacheable, as a link is too. Or it reports neither artifacts nor tests, as a format
+  check.
+- *ran*: a step runs that tested, or found all its Cargo artifacts fresh.
+- *waited*: no step runs. That is the queue, and also the checkout, the fetch of artifacts
+  and the clean-up, which the record does not tell apart.
+
+A record gives no split, but its total, where it lacks the place of a step: an old one, one
+with a step of several attempts or that met a limit, a run with `times`, and one that the
+tester shortened to fit a message. Such figures
+are left out (`-`), and a sum or a percentile says how many records it is of. A reused
+result only waited. A gate of several pull requests is found under the one that it names.
+A run has no tree state.
 `status BUILD` prints a human-readable summary of the build (identity, commits, step
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.
 `status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them, for the operator alone, as a turn's relay does not give them ([Left places](docs/task-end.md#left-places)).
+The operator can [build a fixed main](docs/placement.md#one-fixed-main) with `build run --purpose main --repo REPO --head SHA`.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
@@ -114,31 +140,9 @@ size limit can reduce the available budget.
 
 ## Queue order
 
-Among builds able to start on a host, the default order is gate, ready,
-artifact (including release), iterate, then other purposes. Within a kind
-the issue's priority wins. The builder reads `priority` from
-`doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
-the issue saved in `landing`. A missing, failed or
-outstanding read counts as ordinary and never holds a start. Gate ties
-still favour a repository with fewer gates running, then arrival order.
-After 60 minutes from the saved `started_at`, eligible builds go first,
-oldest first, including after a restart.
-
-The running builder follows the `builder` section of the rules document.
-Use `rules set builder` with the full section, keeping its other settings.
-For example, these fields put Ready first and shorten the wait on one host.
-
-```json
-{
-  "queue_order": {"build-a": ["ready", "gate", "artifact", "iterate"]},
-  "queue_wait_minutes": {"build-a": 30}
-}
-```
-
-Give each kind once, or use `[]` for the previous gates-first order
-without label or age. Minutes are a nonnegative integer. An invalid setting
-leaves the last good settings in force. No change interrupts a running
-build or bypasses checkout, slot or memory limits.
+[Order](../../design/v3/hosts.md#order) says which waiting build starts first.
+[Until it is built](../../design/v3/hosts.md#until-it-is-built) has the defaults and settings of today.
+Two builder rules apply there too: a fixed `main` build never ages and always comes last (behind foreground builds), and with `queue_order` set to `[]` gates still go by fewer running gates of the repository before arrival (with no priority or age).
 
 `build list` shows the position and reason in QUEUE. `build status` shows
 them in the queue and reason lines. A blocked build names what it needs.
@@ -150,6 +154,7 @@ the repository's running gate count.
 
 `build status ID` names in `way_out` the command that gets past the build's state.
 
+- `override end --authors HOST` or `--authors REPO#N` ends the queued builds that authors asked for ([Shares](docs/shares.md#no-place-for-an-authors-build)).
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
 - The builds of a builder that is away move to a peer after `waits.absent_for`, where one
@@ -215,8 +220,8 @@ first back after the second, and reads each `up` and health. It runs on
 Linux only, as `usage` has no macOS build. It needs
 `nats-server` and the checkout, so it is a target of its own (`integration_stamp`)
 that `tests.toml` does not name. The same target builds the kit and the
-contracts of this tree by their plans and runs each suite from its pack, with
-the checkout gone.
+contracts of this tree by their plans, with the Rust that the tree pins, and
+runs each suite from its pack, with the checkout gone.
 `serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll and
 three for a second one, and stops it by real signals (#4090, #4955). It runs on Linux and
 macOS under a cap double, so it shows nothing of a Seatbelt profile.
@@ -231,14 +236,16 @@ One subject, one page. A change edits the page of its subject.
 - [Compile-only gates and kept packs](docs/compile-only.md)
 - [Grants and repository-built resources](docs/grants.md)
 - [Start, standby, handover and stop](docs/handover.md)
+- [Landed programs as inputs (proposal)](docs/landed-inputs.md)
 - [Test programs and packs](docs/packs.md)
 - [Placement: where a build runs](docs/placement.md)
+- [Programs of landed main](docs/programs.md)
 - [Ready builds and the comparison base](docs/ready.md)
 - [Target of a change, rules of main, reviewed plans, pins](docs/recipes.md)
 - [What a pending record states](docs/record.md)
 - [The SSH lane and records of remote commands](docs/remote.md)
 - [Shares of the processors, and gates first](docs/shares.md)
-- [Commit stamp and files of the landed commit](docs/stamp.md)
+- [Commit stamp, files and kit of the landed commit](docs/stamp.md)
 - [At task end](docs/task-end.md)
 - [Waits and their settings](docs/waits.md)
 - [Windows](docs/windows.md)

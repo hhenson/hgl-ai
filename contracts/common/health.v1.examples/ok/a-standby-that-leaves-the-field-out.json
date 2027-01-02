@@ -1,0 +1,12 @@
+{
+  "unit": "builder",
+  "version": "3.0.0",
+  "id": "builder-2",
+  "checks": [
+    {
+      "name": "standby",
+      "level": "ok",
+      "detail": "another builder has builder.lock"
+    }
+  ]
+}

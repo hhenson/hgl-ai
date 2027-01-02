@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     evidence::carry,
     follow,
-    history::{self, History, Remade},
+    history::{self, Published, Remade},
     queue::Readable,
     redact::redact,
     schema,
@@ -15,7 +15,6 @@ use crate::{
 };
 use hgl_ai_kit::{Claim, EventStep, Place};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 mod confirmation;
 mod forge;
@@ -54,7 +53,7 @@ pub(crate) struct Renewal<'a> {
     pub remotes: &'a Remotes,
     /// The landing settings.
     pub file: &'a Value,
-    pub history: &'a Mutex<History>,
+    pub history: &'a Published,
     pub mended: &'a Arc<Mended>,
     pub figures: &'a Figures,
     pub holder: &'a str,
@@ -744,7 +743,7 @@ impl Journal {
                 // Git was read between the fence and this, so it was that forge's.
                 self.while_held(r.holds()).await?;
                 // So were the events of one EVT, that of the lander's copy.
-                let made = r.history.lock().await.made();
+                let made = r.history.read().made();
                 history::same_evt(hub.as_ref(), made).await?;
                 self.lease.refresh().await?;
                 write_once(hub.as_ref(), &key, json!(plan)).await?;
@@ -870,7 +869,12 @@ fn saved_entry(
 }
 
 impl Sorter<'_> {
-    async fn plan(&self, raw: &Value) -> Result<Plan> {
+    #[inline(never)]
+    fn plan<'f>(&'f self, raw: &'f Value) -> futures::future::BoxFuture<'f, Result<Plan>> {
+        Box::pin(self.plan_inner(raw))
+    }
+
+    async fn plan_inner(&self, raw: &Value) -> Result<Plan> {
         let hub = self.hub.as_ref();
         let public = hub.doc_get(&queue::public_key(self.repo)?).await?;
         let public = public.map(|doc| doc.value).unwrap_or_default();
@@ -956,7 +960,16 @@ impl Sorter<'_> {
     /// State what landed and what is lost, and end the fences of the landing. A repeat finds
     /// what is done. A refusal that cannot be stated, as where its event's ID is taken, stays
     /// owed, and the landing loop tries it again.
-    async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
+    #[inline(never)]
+    fn carry_out<'f>(
+        &'f self,
+        plan: &'f Plan,
+        raw: &'f Value,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.carry_out_inner(plan, raw))
+    }
+
+    async fn carry_out_inner(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         self.keep_drops(raw).await?;
         plan.publish(hub, self.repo).await?;
@@ -1495,7 +1508,7 @@ impl Sorter<'_> {
                 None
             })
             .unwrap_or_default();
-        kept.train_red = part(raw, "train_red").unwrap_or_else(|e| {
+        kept.train_red = Red::saved(raw, &kept.train_jobs, &kept.ahead).unwrap_or_else(|e| {
             dropped.push(format!("train_red: {e:#}. The count begins anew"));
             None
         });
@@ -1664,8 +1677,7 @@ impl Sorter<'_> {
     /// place: a newer push can have left EVT before an older one that was told late.
     async fn kept_heads(&self, pr: u64) -> Result<BTreeMap<u64, Told>> {
         let facts = {
-            let mut history = self.r.history.lock().await;
-            history.configure(self.r.figures);
+            let mut history = self.r.history.read();
             history.of_pull(self.repo, pr).await
         };
         let facts = match facts {
@@ -1959,7 +1971,6 @@ impl Sorter<'_> {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
                 let bound = train.visit_bound()?;
-                r.history.lock().await.configure(r.figures);
                 let facts =
                     history::train_pulls(self.hub.as_ref(), r.history, repo, pr, bound).await?;
                 let heads: Vec<_> = facts
@@ -2243,7 +2254,6 @@ impl Sorter<'_> {
         if !marked && !stated {
             // The event is for good. So it has the task that Forge names now, and what was
             // saved only where that is not known.
-            r.history.lock().await.configure(r.figures);
             let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
             match task.await {
                 Err(e) if !e.is::<HubError>() && !e.is::<Remade>() => {

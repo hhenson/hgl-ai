@@ -18,7 +18,8 @@
 //! - that message is still at its place, with its time, or a later message of its key came;
 //!   retention only drops a revision after a later one of the same key;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
-//!   with no marker.
+//!   with no marker; or it names each that the copy knows but for some whose last message was
+//!   a marker, which a sweep takes out (`maintenance/sweep.rs`).
 //!
 //! A read is whole where the bucket stood still meanwhile and as many messages came as the
 //! hub counted. Only then is the state kept, as the copy's own. Where the bucket is written
@@ -117,6 +118,8 @@ struct Following<B> {
     owed: HashSet<String>,
     /// Each key that was given and has a message still, a deletion's marker too.
     keys: HashSet<String>,
+    /// Those of them whose last message was a marker.
+    dead: HashSet<String>,
 }
 
 /// A held set of the documents of `unit` whose keys begin with `under`.
@@ -127,15 +130,120 @@ pub(super) fn source(
     keys_only: bool,
 ) -> impl Source + 'static {
     let bucket = bucket(unit);
-    Following::new(Kept {
-        conn,
-        keys_only,
-        of: format!("doc.{unit}."),
-        stream: format!("KV_{bucket}"),
-        stem: format!("$KV.{bucket}."),
-        filter: format!("$KV.{bucket}.{under}>"),
-        reader: None,
-    })
+    Recovering::new(
+        conn.recovery,
+        conn.url.clone(),
+        Kept {
+            conn,
+            keys_only,
+            of: format!("doc.{unit}."),
+            stream: format!("KV_{bucket}"),
+            stem: format!("$KV.{bucket}."),
+            filter: format!("$KV.{bucket}.{under}>"),
+            reader: None,
+        },
+    )
+}
+
+// Resume from the verified anchor on a fresh consumer. Repeating a fetch
+// on the same ephemeral consumer could skip a batch whose answer was lost.
+struct Recovering<B> {
+    recovery: Recovery,
+    following: Following<Bounded<B>>,
+}
+
+impl<B: Bucket> Recovering<B> {
+    fn new(recovery: Recovery, url: String, bucket: B) -> Self {
+        Self {
+            recovery,
+            following: Following::new(Bounded {
+                bucket,
+                url,
+                backoff: recovery.begin(),
+                failed_pull: false,
+            }),
+        }
+    }
+}
+
+#[async_trait]
+impl<B: Bucket> Source for Recovering<B> {
+    async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
+        let following = &mut self.following;
+        following.bucket.backoff = self.recovery.begin();
+        loop {
+            following.bucket.failed_pull = false;
+            match following.catch_up(copy).await {
+                Err(e) if following.bucket.failed_pull => {
+                    following
+                        .bucket
+                        .backoff
+                        .wait("reading held documents", e)
+                        .await?
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+// After a failed pull, all work to resume it shares the remaining
+// deadline. A successful metadata request cannot reset the pull budget.
+struct Bounded<B> {
+    bucket: B,
+    url: String,
+    backoff: Backoff,
+    failed_pull: bool,
+}
+
+#[async_trait]
+impl<B: Bucket> Bucket for Bounded<B> {
+    async fn state(&mut self) -> Result<State> {
+        self.backoff
+            .attempt(&self.url, "reading held bucket state", self.bucket.state())
+            .await
+    }
+
+    async fn count(&mut self) -> Result<u64> {
+        self.backoff
+            .attempt(&self.url, "counting held subjects", self.bucket.count())
+            .await
+    }
+
+    async fn directory(&mut self) -> Result<Option<HashSet<String>>> {
+        self.backoff
+            .attempt(&self.url, "listing held subjects", self.bucket.directory())
+            .await
+    }
+
+    async fn open(&mut self, from: Option<u64>) -> Result<u64> {
+        self.backoff
+            .attempt(&self.url, "opening held documents", self.bucket.open(from))
+            .await
+    }
+
+    async fn pull(&mut self) -> Result<(Vec<Given>, End)> {
+        let what = "reading held documents";
+        let result = self
+            .backoff
+            .attempt(&self.url, what, self.bucket.pull())
+            .await;
+        self.failed_pull = result.is_err();
+        if result.is_ok() {
+            self.backoff.answered(what);
+        }
+        result
+    }
+
+    async fn last(&mut self) -> Result<Option<At>> {
+        self.backoff
+            .attempt(&self.url, "reading held tail", self.bucket.last())
+            .await
+    }
+
+    fn unended(&self, why: &str) -> HubError {
+        self.bucket.unended(why)
+    }
 }
 
 impl<B: Bucket> Following<B> {
@@ -150,6 +258,7 @@ impl<B: Bucket> Following<B> {
             last_key: String::new(),
             owed: HashSet::new(),
             keys: HashSet::new(),
+            dead: HashSet::new(),
         }
     }
 
@@ -162,11 +271,18 @@ impl<B: Bucket> Following<B> {
         self.last_key.clear();
         self.owed.clear();
         self.keys.clear();
+        self.dead.clear();
     }
 
     /// Into the copy as it comes: a read that ends early, or is dropped, is gone on with.
     fn take(&mut self, given: impl IntoIterator<Item = Given>, copy: &mut HeldCopy) {
         for g in given {
+            match &g.change {
+                Change::Key(false) | Change::Document(Ok(None)) => {
+                    self.dead.insert(g.name.clone());
+                }
+                _ => drop(self.dead.remove(&g.name)),
+            }
             match g.change {
                 Change::Key(live) => copy.set_key(&g.name, live),
                 Change::Document(doc) => copy.set(&g.name, doc),
@@ -225,12 +341,45 @@ impl<B: Bucket> Following<B> {
             self.forget(copy);
             return Ok(None);
         }
-        let known = self.keys.len() as u64;
+        if counted == self.keys.len() as u64 {
+            return Ok(Some(still));
+        }
+        if self.only_markers_went(copy).await? {
+            return Ok(Some(false));
+        }
         // Fewer than it knew: one was taken out. One that is new may have come since the count.
         if counted < knew {
             self.forget(copy);
         }
-        Ok((counted == known).then_some(still))
+        Ok(None)
+    }
+
+    /// Whether the hub has each key that the copy knows but for markers, and no other. A
+    /// sweep takes old markers out all through a read, and no document goes with them.
+    ///
+    /// A name can be of a document made since the copy was read, and the copy have an older
+    /// one of that name. So nothing may be written from before the last look for messages
+    /// that the copy lacks until the names are there.
+    async fn only_markers_went(&mut self, copy: &mut HeldCopy) -> Result<bool> {
+        let before = self.bucket.state().await?;
+        if self.life != Some(before.life) || !self.tail(copy).await? {
+            return Ok(false);
+        }
+        let Some(names) = self.bucket.directory().await? else {
+            return Ok(false);
+        };
+        let after = self.bucket.state().await?;
+        if (after.life, after.last) != (before.life, before.last) {
+            return Ok(false);
+        }
+        if !names.is_subset(&self.keys)
+            || self.keys.difference(&names).any(|k| !self.dead.contains(k))
+        {
+            return Ok(false);
+        }
+        self.dead.retain(|k| names.contains(k));
+        self.keys = names;
+        Ok(true)
     }
 
     /// A file restore can bring a purged key back before an intact anchor.
@@ -435,12 +584,12 @@ impl Bucket for Kept {
             "offset": i64::MAX / 2,
         });
         self.conn
-            .guarded(&subject, async {
+            .retry(&subject, || async {
                 let what = format!("counting {}", self.filter);
                 let response: Response<Count> = self
                     .conn
                     .js
-                    .request(api, &request)
+                    .request(api.clone(), &request)
                     .await
                     .map_err(|e| self.conn.failed(&what, e))?;
                 match response {
@@ -527,17 +676,11 @@ impl Bucket for Kept {
     }
 
     async fn last(&mut self) -> Result<Option<At>> {
-        let (conn, filter) = (&self.conn, &self.filter);
-        let subject = format!("{API_PREFIX}.DIRECT.GET.{}.{filter}", self.stream);
-        let stream = conn.stream(&self.stream).await?;
-        conn.guarded(&subject, async {
-            match stream.direct_get_last_for_subject(filter).await {
-                Ok(m) => Ok(Some((m.sequence, m.time))),
-                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
-                Err(e) => Err(conn.failed(&format!("reading the last of {filter}"), e)),
-            }
-        })
-        .await
+        Ok(self
+            .conn
+            .last_for_subject(&self.stream, &self.filter)
+            .await?
+            .map(|m| (m.sequence, m.time)))
     }
 
     fn unended(&self, why: &str) -> HubError {
@@ -573,7 +716,10 @@ mod tests {
         hooks: VecDeque<Hook>,
         /// Written at each pull.
         flood: bool,
+        silent_on_pull: bool,
         moving_directory: bool,
+        /// Done as the names are asked for.
+        at_directory: Option<Hook>,
         /// The delivery of this place does not come, and the reader has missed one.
         lost: Option<u64>,
         missed: bool,
@@ -675,6 +821,11 @@ mod tests {
     #[async_trait]
     impl Bucket for Fake {
         async fn state(&mut self) -> Result<State> {
+            if self.on(|s| s.silent_on_pull && s.missed) {
+                return Recovery::read(None)
+                    .run("fake", "stream info", std::future::pending)
+                    .await;
+            }
             Ok(self.on(|s| {
                 s.call();
                 State {
@@ -700,6 +851,9 @@ mod tests {
 
         async fn directory(&mut self) -> Result<Option<HashSet<String>>> {
             Ok(self.on(|s| {
+                if let Some(hook) = s.at_directory.take() {
+                    hook(s);
+                }
                 if s.moving_directory {
                     s.put("z", Some(json!(2)));
                     return None;
@@ -732,6 +886,11 @@ mod tests {
         }
 
         async fn pull(&mut self) -> Result<(Vec<Given>, End)> {
+            if self.on(|s| s.silent_on_pull) {
+                self.on(|s| s.missed = true);
+                tokio::time::advance(Duration::from_secs(5)).await;
+                return Err(away("no pull reply"));
+            }
             self.on(|s| {
                 s.call();
                 if s.flood {
@@ -798,6 +957,29 @@ mod tests {
         HubError::Unreachable {
             url: "fake".into(),
             reason: why.into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_state_read_cannot_extend_a_failed_held_pull() {
+        for keys_only in [false, true] {
+            let fake = Fake::default();
+            fake.put("a", 1);
+            fake.on(|s| s.silent_on_pull = true);
+            let mut policy = Recovery::read(None);
+            policy.limit = Duration::from_secs(7);
+            let source = Recovering::new(policy, "fake".into(), fake.clone());
+            let start = tokio::time::Instant::now();
+            let error = if keys_only {
+                crate::HeldKeys::new(source).newest().await.unwrap_err()
+            } else {
+                Held::new(source).newest().await.unwrap_err()
+            };
+            assert!(
+                matches!(error, HubError::Unreachable { reason, .. } if reason.contains("held bucket state"))
+            );
+            assert!(fake.on(|s| s.missed));
+            assert_eq!(start.elapsed(), policy.limit);
         }
     }
 
@@ -958,6 +1140,76 @@ mod tests {
                     assert_eq!(values(&docs), want, "{gone} {written} {other} {bad}");
                 }
             }
+        }
+    }
+
+    /// A sweep takes old markers out between the fill and each count after it: the read ends
+    /// all the same, and is not begun anew. A document that goes so is still missed.
+    #[tokio::test]
+    async fn markers_swept_during_a_read_do_not_hold_it_up() {
+        let fake = Fake::default();
+        let held = fake.held();
+        let keys = ["a", "b", "c", "e", "f", "g"];
+        for key in keys {
+            fake.put(key, 1);
+            fake.on(|s| s.put(key, None));
+        }
+        fake.put("d", 1);
+        fake.put("z", 1);
+        // The fill is calls 0 to 4. Then one goes before each call.
+        for (n, key) in keys.into_iter().enumerate() {
+            fake.at(if n == 0 { 5 } else { 0 }, move |s| s.purge(key));
+        }
+        assert_eq!(values(&held.newest().await.unwrap()), [("d", 1), ("z", 1)]);
+        let opens = fake.on(|s| std::mem::take(&mut s.opens));
+        assert_eq!(opens.iter().filter(|o| o.is_none()).count(), 1, "{opens:?}");
+
+        fake.on(|s| s.hooks.clear());
+        fake.on(|s| s.put("m", None));
+        held.newest().await.unwrap();
+        fake.on(|s| {
+            s.purge("m");
+            s.purge("d");
+        });
+        fake.put("z", 2);
+        assert_eq!(values(&held.newest().await.unwrap()), [("z", 2)]);
+    }
+
+    /// A document is deleted and its marker swept, and it is made again in the read, at
+    /// each point of it: the copy does not give the one that was gone as the read began.
+    #[tokio::test]
+    async fn a_name_made_again_is_not_the_document_that_was_swept() {
+        for n in 0..16 {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("a", 1);
+            fake.put("z", 1);
+            held.newest().await.unwrap();
+            fake.on(|s| {
+                s.put("a", None);
+                s.purge("a");
+            });
+            fake.put("z", 2);
+            let again = |s: &mut Stream| {
+                s.put("a", Some(json!(2)));
+            };
+            match n {
+                0 => fake.on(|s| s.at_directory = Some(Box::new(again))),
+                n => fake.at(n - 1, again),
+            }
+            let docs = held.newest().await.unwrap();
+            let is = values(&docs);
+            assert!(
+                is == [("a", 2), ("z", 2)] || is == [("z", 2)],
+                "{n}: {is:?}"
+            );
+            fake.on(|s| s.hooks.clear());
+            let want = if fake.on(|s| s.messages.values().any(|m| m.1 == "a")) {
+                vec![("a", 2), ("z", 2)]
+            } else {
+                vec![("z", 2)]
+            };
+            assert_eq!(values(&held.newest().await.unwrap()), want, "{n}");
         }
     }
 

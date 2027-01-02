@@ -30,6 +30,7 @@ use crate::{
     invalid, private_text,
 };
 mod closes;
+mod comments;
 mod decisions;
 pub use decisions::Figures as DecidedFigures;
 mod due;
@@ -211,6 +212,7 @@ struct Ingress {
     landings: landings::Landings,
     decisions: decisions::Decisions,
     receipts: receipts::Receipts,
+    comments: comments::Accepted,
     find: find::Texts,
     later: later::Later,
     writes: write::Writes,
@@ -354,6 +356,7 @@ impl Receiver {
             landings,
             decisions,
             receipts,
+            comments: Default::default(),
             find,
             later: Default::default(),
             writes,

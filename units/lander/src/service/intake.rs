@@ -88,8 +88,7 @@ impl Lander {
         };
         // The copy can be behind, so it alone refuses and ends nothing.
         let (task, made) = {
-            let mut history = self.history.lock().await;
-            history.configure(&s.figures);
+            let mut history = self.evidence.read();
             (history.task_of(repo, pr).await, history.made())
         };
         let task = task.context(NotNow("the lander cannot read its evidence"))?;
@@ -197,9 +196,7 @@ impl Lander {
 
     /// The task that Forge names for this pull request, read to the EVT tail.
     pub(super) async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
-        let figures = self.settings.current().figures;
-        self.history.lock().await.configure(&figures);
-        self.of_evt(history::task_now(self.hub.as_ref(), &self.history, repo, pr).await)
+        self.of_evt(history::task_now(self.hub.as_ref(), &self.evidence, repo, pr).await)
     }
 
     /// What was read of EVT. If that was made again, this run ends.
@@ -214,9 +211,7 @@ impl Lander {
     /// The asker can have read further than this lander has.
     pub(super) async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
         let (repo, pr, _) = change;
-        let figures = self.settings.current().figures;
-        self.history.lock().await.configure(&figures);
-        let pulls = history::pulls_now(self.hub.as_ref(), &self.history, repo, pr).await;
+        let pulls = history::pulls_now(self.hub.as_ref(), &self.evidence, repo, pr).await;
         let pulls = self.of_evt(pulls)?;
         Ok(visits::came_back(pulls.iter(), change, after))
     }

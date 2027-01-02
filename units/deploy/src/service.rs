@@ -1,4 +1,5 @@
 use super::*;
+use admit::{Candidate, Fleet, Next, Pick};
 use end::EndState;
 use hgl_ai_kit::{
     Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome,
@@ -668,22 +669,7 @@ impl Deploy {
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
-        // A signed order and an override pin exact builds. Once a retry
-        // was accepted for a replaced build, only a new order can name
-        // the successor. Keep the original pin out of scheduling.
-        let pinned = |id: &str, tests| !p.retried.contains_key(id) && !p.waiting_for(id, tests);
-        let mut waiting: Vec<_> = p
-            .asks
-            .iter()
-            .filter(|(_, r)| {
-                r.builds.values().all(|id| pinned(id, false))
-                    && r.signed
-                        .as_ref()
-                        .is_none_or(|s| pinned(&s.order.operation.build, true))
-            })
-            .collect();
-        // One that could not go lets the other overrides go first.
-        waiting.sort_by_key(|(_, r)| (r.force.is_none(), r.put_back));
+        let waiting = admit::requests(p);
         // An ordinary request has done its part once it has set the target. While
         // that has no proof it gives no order, so the next request goes first.
         let mut first = 0;
@@ -702,19 +688,13 @@ impl Deploy {
         let request = waiting
             .get(first)
             .map(|(id, r)| ((*id).clone(), (*r).clone()));
-        let override_roll = request
-            .as_ref()
-            .map(|(_, r)| r)
-            .filter(|r| r.force.is_some());
+        let request = request.as_ref().map(|(id, r)| (id, r));
+        let override_roll = request.map(|(_, r)| r).filter(|r| r.force.is_some());
         let forced = override_roll.is_some();
         // Look for the next order as ever, but ask nobody for anything and give none.
         let held = p.hold.held && !forced;
-        p.turn = request
-            .as_ref()
-            .filter(|_| forced)
-            .map(|(id, _)| id.clone());
+        p.turn = request.filter(|_| forced).map(|(id, _)| id.clone());
         let signed_target = request
-            .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
         if let Some(target) = override_roll
@@ -745,6 +725,13 @@ impl Deploy {
         }
         p.blocked = None;
         let rules = self.schemas.order_rules(h).await?.value;
+        let now = stamp(h);
+        let fleet = Fleet {
+            hosts: &hosts,
+            rules: &rules,
+            now: &now,
+            request,
+        };
         if let Some(roll) = override_roll {
             for host in hosts.values().filter(|h| h.units.contains_key(&roll.unit)) {
                 proof
@@ -752,61 +739,9 @@ impl Deploy {
                     .await?;
             }
         } else {
-            if let Some((id, r)) = &request {
-                ensure!(
-                    p.landed
-                        .get(&r.unit)
-                        .is_some_and(|v| v.contains_key(&r.version)),
-                    "waiting for landing {}",
-                    r.version
-                );
-                if let Some(op) = signed_target {
-                    let host = hosts
-                        .get(&op.host)
-                        .filter(|host| host.units.contains_key(&op.unit))
-                        .context("unknown signed host or unit")?;
-                    let (_, artifact) =
-                        p.artifact(&op.unit, &op.version, &host.platform, Some(&op.build))?;
-                    if !artifact.without.is_empty() {
-                        let reason = "marked build requires override";
-                        p.close(id, reason, &stamp(h));
-                        bail!(reason);
-                    }
-                    // The next tick would undo it for what the fleet wants.
-                    if p.wanted.get(&op.unit) != Some(&op.version)
-                        && hosts.iter().any(|(name, host)| {
-                            *name != op.host
-                                && host
-                                    .units
-                                    .get(&op.unit)
-                                    .is_some_and(|rec| rec.installed.as_ref() != Some(&op.version))
-                        })
-                        && pin(&rules, &op.unit, &stamp(h))
-                            .is_none_or(|pin| pin["version"] != op.version)
-                    {
-                        let reason = format!(
-                            "other hosts want another version, pin {} at {} first",
-                            op.unit, op.version
-                        );
-                        p.close(id, &reason, &stamp(h));
-                        bail!(reason);
-                    }
-                }
-                if hosts
-                    .iter()
-                    .filter(|(name, _)| signed_target.is_none_or(|op| op.host == **name))
-                    .any(|(_, host)| {
-                        host.units.get(&r.unit).is_some_and(|rec| {
-                            r.prior.as_ref().is_some_and(|prior| {
-                                rec.installed.as_ref() != Some(prior)
-                                    && (rec.installed.as_ref() != Some(&r.version)
-                                        || signed_target.is_some_and(|op| rec.build != op.build))
-                            })
-                        })
-                    })
-                {
-                    let reason = "wrong prior version";
-                    p.close(id, reason, &stamp(h));
+            if let Some((id, _)) = request {
+                if let Some(reason) = fleet.refusal(p)? {
+                    p.close(id, &reason, &now);
                     bail!(reason);
                 }
                 if signed_target.is_none() {
@@ -843,260 +778,153 @@ impl Deploy {
                         if let Some(r) = e.downcast_ref::<Replaced>() {
                             r.recover(p);
                         }
-                        // What is wrong with an older version matters only to the hosts
-                        // that can still get it.
-                        let wanted = p.wanted.get(&unit).filter(|_| signed_target.is_none());
-                        let stays = wanted.and_then(|v| p.all_stay(&hosts, &unit, v));
-                        let mut units = hosts.values().filter_map(|h| h.units.get(&unit));
-                        let lacks = units.any(|r| {
-                            let installed = r.installed.as_ref();
-                            wanted.is_some_and(|wanted| {
-                                installed != Some(wanted)
-                                    && !p.keeps(&unit, installed, &r.build, wanted)
-                            })
-                        });
-                        match stays {
-                            Some(why) if !lacks => {
-                                p.stalled.insert(unit, why);
-                            }
-                            Some(why) => {
-                                p.stalled
-                                    .insert(unit, format!("{e}. On other hosts, {why}"));
-                                stalled.get_or_insert(e);
-                            }
-                            None => {
-                                p.stalled.entry(unit).or_insert_with(|| e.to_string());
-                                stalled.get_or_insert(e);
-                            }
+                        let (why, holds) = fleet.unproven(p, &unit, &e.to_string());
+                        p.stalled.insert(unit, why);
+                        if holds {
+                            stalled.get_or_insert(e);
                         }
                     }
                 }
             }
             p.release = release;
         }
-        let targets = match override_roll {
-            Some(r) => Map::from([(r.unit.clone(), r.version.clone())]),
-            None => p
-                .release
-                .units
-                .iter()
-                .map(|(name, entry)| (name.clone(), entry.version.clone()))
-                .collect(),
-        };
         let orders = prune::next_order(p, &hosts)?;
-        // Finish a partially rolled unit before considering its successors.
-        // One whose order was cancelled lets every other unit go first.
-        let mut jobs = Vec::new();
-        for (unit, version) in targets {
-            let req = request.as_ref().filter(|(_, r)| r.unit == unit);
-            // The candidate already pins signed orders to the requested build.
-            // Overrides carry their own selection outside the release set.
-            let builds = match req {
-                Some((_, r)) if forced => r.builds.clone(),
-                _ => {
-                    let entry = p.release.units.get(&unit);
-                    entry.context("missing rollout target")?.builds.clone()
-                }
-            };
-            let done: Vec<_> = hosts
-                .iter()
-                .filter(|(name, _)| signed_target.is_none_or(|op| op.host == **name))
-                .filter_map(|(_, host)| {
-                    let r = host.units.get(&unit)?;
-                    let same = r.installed.as_ref() == Some(&version);
-                    Some(same && builds.get(&host.platform) == Some(&r.build))
-                })
-                .collect();
-            let started = done.contains(&true);
-            let mut cancelled = 0;
-            if let Some(last) = p.cancelled.get(&unit)
-                && done.contains(&false)
-                && builds.values().any(|build| *build == last.build)
-            {
-                cancelled = last.order;
-                p.stalled.insert(unit.clone(), last.reason.clone());
+        let picks = admit::next_orders(p, &fleet);
+        for pick in &picks {
+            if let Some(why) = &pick.cancelled {
+                p.stalled.insert(pick.unit.clone(), why.clone());
             }
-            jobs.push((cancelled, started, unit, version, req, builds));
         }
-        jobs.sort_by_key(|(cancelled, started, ..)| (*cancelled, !*started));
         p.would = held.then(Map::new);
-        for (_, started, unit, version, req, builds) in jobs {
-            let roll = req.map(|(_, r)| r);
-            let mut pending = false;
-            let (mut runs, mut away) = (false, None);
-            // Said beside what the round finds on the other hosts, whichever comes first.
-            let requested = forced || roll.is_some_and(|r| r.signed.is_some());
-            let stays = match requested {
-                true => None,
-                false => p.all_stay(&hosts, &unit, &version),
-            };
-            let beside = |why: &str| match &stays {
-                Some(stays) => format!("{why}. On other hosts, {stays}"),
-                None => why.to_owned(),
-            };
-            if let Some(stays) = &stays {
-                let cancelled = p.stalled.get(&unit).map(|why| beside(why));
-                let why = cancelled.unwrap_or_else(|| stays.clone());
+        for pick in picks {
+            let Pick {
+                unit,
+                request: asked,
+                started,
+                stays,
+                ..
+            } = pick;
+            let beside = |why: &str| admit::beside(stays.as_deref(), why);
+            if let Some(why) = pick.stalled {
                 p.stalled.insert(unit.clone(), why);
             }
-            for (name, host) in &hosts {
-                let Some(r) = host.units.get(&unit) else {
-                    continue;
-                };
-                let signed = roll.and_then(|r| r.signed.as_ref());
-                if signed.is_some_and(|s| s.order.operation.host != *name) {
-                    continue;
-                }
-                runs = true;
-                let target = builds
-                    .get(&host.platform)
-                    .with_context(|| format!("no build named for {}", host.platform))?;
-                let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
-                let (build, without) = (build.to_owned(), a.without.clone());
-                if r.build == build && r.installed.as_ref() == Some(&version) {
-                    continue;
-                }
-                // A host that has a later one waits for the next landing.
-                if !requested && p.stays(name, &unit, r, &version).is_some() {
-                    continue;
-                }
-                if let Some(why) = p.away(name) {
-                    if p.stalled
-                        .get(&unit)
-                        .is_none_or(|now| Some(now) == stays.as_ref())
-                    {
-                        p.stalled.insert(unit.clone(), beside(&why));
+            if pick.no_way {
+                p.no_way.insert(unit.clone());
+            }
+            if let Some(why) = pick.busy {
+                stalled.get_or_insert_with(|| anyhow::Error::msg(why));
+            }
+            let Candidate {
+                op,
+                platform,
+                prior_build,
+                without,
+                builds,
+                refused,
+            } = match pick.next {
+                Next::Order(candidate) => *candidate,
+                Next::Fault(e) => return Err(e),
+                Next::Nothing(why) => {
+                    // It would hold the other rolls until that host is back.
+                    match (asked, why) {
+                        (Some(id), Some(why)) => p.close(&id, &why, &stamp(h)),
+                        (Some(id), None) => {
+                            p.asks.remove(&id);
+                        }
+                        (None, _) => {}
                     }
-                    p.no_way.insert(unit.clone());
-                    away = Some(why);
                     continue;
                 }
-                // No order is under way, so nothing here ends this. It holds its own host.
-                if let Some(why) = host.busy(name) {
-                    p.stalled.insert(unit.clone(), beside(&why));
-                    p.no_way.insert(unit.clone());
-                    stalled.get_or_insert_with(|| anyhow::anyhow!(why.clone()));
-                    away = Some(why);
+            };
+            let judged = match refused {
+                Some(why) => Err(why),
+                None if forced => Ok(Set::new()),
+                None => proof.compatible(&op, &hosts, p).await,
+            };
+            let contracts = match judged {
+                Ok(contracts) => contracts,
+                Err(e) => {
+                    p.stalled.insert(unit, beside(&e.to_string()));
+                    if started && !p.has_next() {
+                        return Err(e);
+                    }
+                    stalled.get_or_insert(e);
                     continue;
                 }
-                pending = true;
-                let mut unprovided = Set::new();
-                let op = Operation {
-                    unit: unit.clone(),
-                    version: version.clone(),
-                    host: name.clone(),
-                    prior: r.installed.clone().context("unknown installed version")?,
-                    build,
-                };
+            };
+            ensure!(
+                build_id(&prior_build),
+                "unknown prior build for {unit} on {}",
+                op.host
+            );
+            proof.build(p, &op, &platform, &without).await?;
+            if forced && unit == "release" {
+                proof.check_together(&builds).await?;
+            }
+            // Last of all, so that only an order that is due changes the hub.
+            let given = match &self.installer {
+                Some(_) if held => Ok(()),
+                Some(installer) => proof.give_rights(installer.as_ref(), p, &hosts, &op).await,
+                None => Err(anyhow::anyhow!(
+                    "no `installer` in [deploy], so nobody can give {unit} its rights on the hub"
+                )),
+            };
+            let version = op.version.clone();
+            if let Err(e) = given {
+                p.stalled.insert(unit.clone(), beside(&e.to_string()));
                 if !forced {
-                    let judged = match allowed(&op, r, &rules, &stamp(h)) {
-                        Ok(()) => proof.compatible(&op, &hosts, p).await,
-                        Err(e) => Err(e),
-                    };
-                    match judged {
-                        Ok(contracts) => unprovided = contracts,
-                        Err(e) => {
-                            p.stalled.insert(unit.clone(), beside(&e.to_string()));
-                            if started && !p.has_next() {
-                                return Err(e);
-                            }
-                            stalled.get_or_insert(e);
-                            break;
-                        }
+                    if started && !p.has_next() {
+                        return Err(e);
                     }
+                    stalled.get_or_insert(e);
+                    continue;
                 }
-                ensure!(
-                    build_id(&r.build),
-                    "unknown prior build for {unit} on {name}"
-                );
-                proof.build(p, &op, &host.platform, &without).await?;
-                if forced && unit == "release" {
-                    proof.check_together(&builds).await?;
-                }
-                // Last of all, so that only an order that is due changes the hub.
-                let given = match &self.installer {
-                    Some(_) if held => Ok(()),
-                    Some(installer) => proof.give_rights(installer.as_ref(), p, &hosts, &op).await,
-                    None => Err(anyhow::anyhow!(
-                        "no `installer` in [deploy], so nobody can give {unit} its rights on the hub"
-                    )),
-                };
-                if let Err(e) = given {
-                    p.stalled.insert(unit.clone(), beside(&e.to_string()));
-                    if !forced {
-                        if started && !p.has_next() {
-                            return Err(e);
-                        }
-                        stalled.get_or_insert(e);
-                        break;
-                    }
-                    tracing::warn!(%unit, %version, error = %e, "an override goes on without");
-                }
-                if held {
-                    let next = !p.has_next();
-                    let Operation {
-                        version,
-                        host,
-                        build,
-                        ..
-                    } = op;
-                    let would = Would {
-                        version,
-                        host,
-                        build,
-                        next,
-                    };
-                    p.would.get_or_insert_default().insert(unit.clone(), would);
-                    break;
-                }
-                let fingerprint = if forced {
-                    None
-                } else {
-                    Some(proofs.remove(&unit).context("missing admission proof")?)
-                };
-                let signed = if let Some(s) = signed {
-                    ensure!(s.order.operation == op, "signed target changed");
-                    s.clone()
-                } else {
-                    Order {
-                        id: prune::order_id(orders, &digest((&p.tick, &op))),
-                        operation: op,
-                    }
-                    .sign(&self.signer)
-                    .map_err(anyhow::Error::msg)?
-                };
-                p.flight = Some(Flight {
-                    signed,
-                    platform: host.platform.clone(),
-                    prior_build: r.build.clone(),
-                    without,
-                    force: roll.and_then(|r| r.force.clone()),
-                    request: req.map(|(id, _)| id.clone()),
-                    proof: fingerprint,
-                });
-                p.orders = orders;
-                if !unprovided.is_empty() {
-                    let contracts = unprovided;
-                    p.unprovided.insert(unit, Unprovided { version, contracts });
-                }
-                if let Some(ask) = req.and_then(|(id, _)| p.asks.get_mut(id)) {
-                    ask.since = stamp(h);
-                }
-                return Ok(());
+                tracing::warn!(%unit, %version, error = %e, "an override goes on without");
             }
-            if !pending && let Some((id, _)) = req {
-                // An override does not change what is wanted before it moves a host.
-                if forced && !runs {
-                    away = Some(format!("no host runs {unit}"));
-                }
-                // It would hold the other rolls until that host is back.
-                match away {
-                    Some(why) => p.close(id, &why, &stamp(h)),
-                    None => {
-                        p.asks.remove(id);
-                    }
-                }
+            if held {
+                let would = Would {
+                    version,
+                    host: op.host,
+                    build: op.build,
+                    next: !p.has_next(),
+                };
+                p.would.get_or_insert_default().insert(unit, would);
+                continue;
             }
+            let fingerprint = if forced {
+                None
+            } else {
+                Some(proofs.remove(&unit).context("missing admission proof")?)
+            };
+            let roll = request.filter(|_| asked.is_some()).map(|(_, r)| r);
+            let signed = if let Some(s) = roll.and_then(|r| r.signed.as_ref()) {
+                ensure!(s.order.operation == op, "signed target changed");
+                s.clone()
+            } else {
+                Order {
+                    id: prune::order_id(orders, &digest((&p.tick, &op))),
+                    operation: op,
+                }
+                .sign(&self.signer)
+                .map_err(anyhow::Error::msg)?
+            };
+            if let Some(ask) = asked.as_ref().and_then(|id| p.asks.get_mut(id)) {
+                ask.since = stamp(h);
+            }
+            p.flight = Some(Flight {
+                signed,
+                platform,
+                prior_build,
+                without,
+                force: roll.and_then(|r| r.force.clone()),
+                request: asked,
+                proof: fingerprint,
+            });
+            p.orders = orders;
+            if !contracts.is_empty() {
+                p.unprovided.insert(unit, Unprovided { version, contracts });
+            }
+            return Ok(());
         }
         // With an order to give, the round would have ended there.
         if let Some(e) = stalled.filter(|_| !p.has_next()) {
@@ -1970,9 +1798,6 @@ fn skip_override_draft(way: &str, args: &[&str]) -> Result<Draft> {
         let [value, tail @ ..] = tail else {
             return Err(override_usage(format!("{flag} needs a value")));
         };
-        if value.starts_with("--") {
-            return Err(override_usage(format!("{flag} needs a value")));
-        }
         if slot.replace(*value).is_some() {
             return Err(override_usage(format!("{flag} is given twice")));
         }
@@ -2209,9 +2034,9 @@ mod tests {
             "deploy override skip msg-1 --reason a --id r1 --id r2",
             "deploy override skip msg-1 --build 20261218-021505-7f3a05 --reason a",
             "deploy override skip msg-1 --reason a --id bad.id",
+            "deploy override skip msg-1 --reason a --id --bad.id",
             "deploy override skip msg-1 --reason a --thread not-a-thread",
-            "deploy override skip msg-1 --reason --id",
-            "deploy override unskip msg-1 --reason --thread",
+            "deploy override skip msg-1 --reason a --thread --json",
             "deploy override skip msg-1 --reason --id r1",
             "deploy override skip msg-1 --thread --reason stuck",
             "deploy override skip msg-1 --id --reason stuck",
@@ -2244,68 +2069,222 @@ mod tests {
         assert!(msg.contains("unskip MESSAGE"), "{msg}");
     }
 
+    struct OverrideRig {
+        _mem: MemoryHub,
+        operator: hgl_ai_kit::hub::memory::MemoryClient,
+        deploy: hgl_ai_kit::hub::memory::MemoryClient,
+        reqs: hgl_ai_kit::hub::Deliveries,
+        schemas: Schemas,
+    }
+
+    impl OverrideRig {
+        async fn new() -> Self {
+            let (mem, _clock) = MemoryHub::scripted();
+            mem.only("req.deploy.override", &["operator"]);
+            let operator = mem.connect("operator");
+            let deploy = mem.connect("deploy");
+            let reqs = deploy.requests("deploy").await.unwrap();
+            let schemas = Schemas::built().unwrap();
+            Self {
+                _mem: mem,
+                operator,
+                deploy,
+                reqs,
+                schemas,
+            }
+        }
+
+        async fn send(&mut self, args: &[String], reply: Reply) -> (Result<Value>, Message) {
+            let (operator, deploy, reqs) = (&self.operator, &self.deploy, &mut self.reqs);
+            tokio::join!(command(operator, args), async {
+                let req = reqs.next().await.unwrap().unwrap();
+                let m = req.message.as_ref().unwrap().clone();
+                let body = reply.body(&m.env.id);
+                deploy.answer(&m, body).await.unwrap();
+                req.ack().await.unwrap();
+                m
+            })
+        }
+
+        async fn assert_ok(&mut self, args: &[String], want_id: Option<&str>, want_body: Value) {
+            let (res, seen) = self.send(args, Reply::done()).await;
+            assert_eq!(res.unwrap(), Value::Null, "{args:?}");
+            assert_eq!(seen.env.kind, "req.deploy.override", "{args:?}");
+            assert_eq!(seen.env.v, 1, "{args:?}");
+            if let Some(id) = want_id {
+                assert_eq!(seen.env.id, id, "{args:?}");
+            }
+            self.schemas
+                .check("override.deploy.v1", &seen.body)
+                .unwrap();
+            assert_eq!(seen.body, want_body, "{args:?}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn skip_and_unskip_send_validated_override_requests() {
-        let (mem, _clock) = MemoryHub::scripted();
-        mem.only("req.deploy.override", &["operator"]);
-        let operator = mem.connect("operator");
-        let deploy_hub = mem.connect("deploy");
-        let mut reqs = deploy_hub.requests("deploy").await.unwrap();
-        let schemas = Schemas::built().unwrap();
-
+        let mut rig = OverrideRig::new().await;
         let msg = "01JFH7000000000000000000E1";
+
         let skip_args = words(&["deploy", "override", "skip", msg, "--reason", "stuck"]);
-        let (res, seen) = tokio::join!(command(&operator, &skip_args), async {
-            let req = reqs.next().await.unwrap().unwrap();
-            let m = req.message.as_ref().unwrap().clone();
-            let reply = Reply::done().body(&m.env.id);
-            deploy_hub.answer(&m, reply).await.unwrap();
-            req.ack().await.unwrap();
-            m
-        });
-        assert_eq!(res.unwrap(), Value::Null);
-        assert_eq!(seen.env.kind, "req.deploy.override");
-        assert_eq!(seen.env.v, 1);
-        schemas.check("override.deploy.v1", &seen.body).unwrap();
         let want = json!({ "way": "skip", "item": { "id": msg }, "reason": "stuck" });
-        assert_eq!(seen.body, want);
+        rig.assert_ok(&skip_args, None, want).await;
 
         let mut unskip_args = words(&["deploy", "override", "unskip", msg, "--reason", "retry"]);
         unskip_args.extend(words(&["--thread", "q-0123abcd", "--id", "req-unskip-1"]));
-        let (res, seen) = tokio::join!(command(&operator, &unskip_args), async {
-            let req = reqs.next().await.unwrap().unwrap();
-            let m = req.message.as_ref().unwrap().clone();
-            let reply = Reply::done().body(&m.env.id);
-            deploy_hub.answer(&m, reply).await.unwrap();
-            req.ack().await.unwrap();
-            m
-        });
-        assert_eq!(res.unwrap(), Value::Null);
-        assert_eq!(seen.env.kind, "req.deploy.override");
-        assert_eq!(seen.env.v, 1);
-        assert_eq!(seen.env.id, "req-unskip-1");
-        schemas.check("override.deploy.v1", &seen.body).unwrap();
         let want = json!({
             "way": "unskip",
             "item": { "id": msg },
             "reason": "retry",
             "thread": "q-0123abcd",
         });
-        assert_eq!(seen.body, want);
+        rig.assert_ok(&unskip_args, Some("req-unskip-1"), want)
+            .await;
 
         let mut bare_args = words(&["override", "skip", "msg-2", "--reason", "bare form"]);
         bare_args.extend(words(&["--id", "req-bare-1"]));
-        let (res, seen) = tokio::join!(command(&operator, &bare_args), async {
-            let req = reqs.next().await.unwrap().unwrap();
-            let m = req.message.as_ref().unwrap().clone();
-            let reply = Reply::refused("not set aside");
-            let body = reply.body(&m.env.id);
-            deploy_hub.answer(&m, body).await.unwrap();
-            req.ack().await.unwrap();
-            m
-        });
+        let (res, seen) = rig.send(&bare_args, Reply::refused("not set aside")).await;
         assert_eq!(seen.env.id, "req-bare-1");
         let err = res.unwrap_err().to_string();
         assert!(err.contains("not set aside"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_and_unskip_keep_double_dash_request_id_and_reason() {
+        struct Case {
+            raw: &'static [&'static str],
+            way: &'static str,
+            reason: &'static str,
+            id: Option<&'static str>,
+            json: bool,
+        }
+
+        let mut rig = OverrideRig::new().await;
+        let cases = [
+            Case {
+                raw: &[
+                    "deploy", "override", "skip", "m-1", "--reason", "restore", "--id", "--json",
+                ],
+                way: SKIP,
+                reason: "restore",
+                id: Some("--json"),
+                json: false,
+            },
+            Case {
+                raw: &[
+                    "deploy", "override", "skip", "m-1", "--reason", "restore", "--id", "--json",
+                    "--json",
+                ],
+                way: SKIP,
+                reason: "restore",
+                id: Some("--json"),
+                json: true,
+            },
+            Case {
+                raw: &[
+                    "deploy",
+                    "override",
+                    "unskip",
+                    "m-1",
+                    "--reason",
+                    "restore",
+                    "--id",
+                    "--request",
+                    "--json",
+                ],
+                way: UNSKIP,
+                reason: "restore",
+                id: Some("--request"),
+                json: true,
+            },
+            Case {
+                raw: &[
+                    "override",
+                    "skip",
+                    "m-1",
+                    "--reason",
+                    "restore",
+                    "--id",
+                    "--host-file",
+                ],
+                way: SKIP,
+                reason: "restore",
+                id: Some("--host-file"),
+                json: false,
+            },
+            Case {
+                raw: &[
+                    "deploy", "override", "skip", "m-1", "--reason", "restore", "--id", "--thread",
+                    "--json",
+                ],
+                way: SKIP,
+                reason: "restore",
+                id: Some("--thread"),
+                json: true,
+            },
+            Case {
+                raw: &[
+                    "deploy",
+                    "override",
+                    "unskip",
+                    "m-1",
+                    "--reason",
+                    "--custom-reason",
+                    "--id",
+                    "--custom-id",
+                ],
+                way: UNSKIP,
+                reason: "--custom-reason",
+                id: Some("--custom-id"),
+                json: false,
+            },
+            Case {
+                raw: &[
+                    "deploy", "override", "skip", "m-1", "--reason", "--json", "--json",
+                ],
+                way: SKIP,
+                reason: "--json",
+                id: None,
+                json: true,
+            },
+            Case {
+                raw: &[
+                    "deploy", "override", "unskip", "m-1", "--reason", "--thread", "--json",
+                ],
+                way: UNSKIP,
+                reason: "--thread",
+                id: None,
+                json: true,
+            },
+            Case {
+                raw: &["deploy", "override", "skip", "m-1", "--reason", "--id"],
+                way: SKIP,
+                reason: "--id",
+                id: None,
+                json: false,
+            },
+            Case {
+                raw: &[
+                    "override",
+                    "unskip",
+                    "m-1",
+                    "--reason",
+                    "--request",
+                    "--json",
+                ],
+                way: UNSKIP,
+                reason: "--request",
+                id: None,
+                json: true,
+            },
+        ];
+
+        for case in cases {
+            let cli_args = words(case.raw);
+            let ctx = hgl_ai_kit::command::parse(&cli_args, &mut std::io::empty()).unwrap();
+            assert_eq!(ctx.json, case.json, "{:?}", case.raw);
+            let want = json!({ "way": case.way, "item": { "id": "m-1" }, "reason": case.reason });
+            rig.assert_ok(&ctx.args, case.id, want).await;
+        }
     }
 }

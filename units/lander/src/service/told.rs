@@ -34,6 +34,65 @@ impl Lander {
         Ok(())
     }
 
+    /// Leave out a minimum tier that no longer rests on what was judged, or for which that
+    /// cannot be read. What came since has the change judged again.
+    pub(super) async fn confirm_minimum(&self, judged: &mut Judged) {
+        let Some(minimum) = &judged.standing.minimum else {
+            return;
+        };
+        let stands = async {
+            let view = judged.onward.as_mut().context("no view of the change")?;
+            let tail = self.newest().await?;
+            minimum.stands(self.hub.as_ref(), view, tail).await
+        };
+        if !matches!(stands.await, Ok(true)) {
+            judged.standing.minimum = None;
+        }
+    }
+
+    /// A later train member is compared with the merge before it, whether it joins or not.
+    /// Take its minimum tier from a judgement on published `main`, and nothing else: the
+    /// train goes on with the one on its prefix. Without an answer there is no minimum.
+    pub(super) async fn minimum_on_main(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        judged: &mut Judged,
+        survey: &crate::journal::Survey,
+    ) {
+        let prefix = lane.train.replace(train::Train::default());
+        let alone = self.previewed(lane, s, ask, None, survey).await;
+        lane.train = prefix;
+        (judged.standing.minimum, judged.onward) = match alone {
+            Ok((_, _, alone)) if !lane.unread && alone.main == judged.main => {
+                (alone.standing.minimum, alone.onward)
+            }
+            _ => (None, None),
+        };
+    }
+
+    /// The status, with a minimum tier only where it still stands.
+    #[inline(never)]
+    pub(super) fn status_now<'f>(
+        &'f self,
+        ask: &'f LandAsk,
+        judged: &'f mut Judged,
+        place: (usize, usize),
+    ) -> futures::future::BoxFuture<'f, Result<Report>> {
+        Box::pin(self.build_status(ask, judged, place))
+    }
+
+    async fn build_status(
+        &self,
+        ask: &LandAsk,
+        judged: &mut Judged,
+        place: (usize, usize),
+    ) -> Result<Report> {
+        self.confirm_minimum(judged).await;
+        judged.status(ask, place)
+    }
+
     /// Each ask waits for the same reason, before any of it is judged. Line 1 has
     /// the command past that, so line 8 names no other.
     pub(super) async fn tell_all(
@@ -114,6 +173,7 @@ impl Lander {
             judged.standing.replace(7, unmet.clone().into());
         }
         judged.standing.gone |= lane.stuck.is_some();
+        Box::pin(self.confirm_minimum(judged)).await;
         let body = judged.unproven(ask, place, &why)?;
         if lane.told.get(&ask.request) != Some(&body) {
             self.tell(ask, &body).await?;
@@ -172,8 +232,8 @@ pub(super) fn rebuilt(lines: &[String]) -> Check {
 }
 
 impl Lane {
-    /// A repeat of the same evidence cannot cure a rejected request or
-    /// receipt. Ordinary waits for a turn, gate or train have no deadline here.
+    /// A rejected request, stale receipt or tier shortfall needs a change.
+    /// Ordinary waits for a turn, gate or train have no deadline here.
     pub(super) fn stale_evidence(&mut self, now: Time, limit: u32) -> BTreeMap<String, String> {
         let mut alarms = BTreeMap::new();
         if !self.served {
@@ -256,6 +316,45 @@ mod tests {
         assert!(lane.stale_evidence(at(200), 30).is_empty());
         lane.told.clear();
         assert!(lane.stale_evidence(at(300), 30).is_empty());
+        assert!(lane.stale.is_empty());
+    }
+
+    #[test]
+    fn a_tier_shortfall_uses_the_current_limit_until_the_label_is_raised() {
+        let mut lane = serving();
+        let gap = |actual| {
+            let error = crate::tier::Shortfall {
+                minimum: 3,
+                actual,
+                causes: vec!["tier-3 on task #7, until it is removed".into()],
+            };
+            report(12, 1, error.into())
+        };
+        lane.told.insert("ask".into(), gap(Some(2)));
+        assert!(lane.stale_evidence(at(0), 30).is_empty());
+        assert!(lane.stale_evidence(at(29), 30).is_empty());
+        let warnings = lane.stale_evidence(at(31), 30);
+        assert_eq!(
+            warnings["demo#12"],
+            "not_ready for at least 30s: PR tier 2 below minimum 3: add tier-3 to the PR, \
+             or clear each cause: tier-3 on task #7, until it is removed"
+        );
+        assert!(lane.stale_evidence(at(32), 60).is_empty());
+        assert!(lane.stale_evidence(at(60), 60).contains_key("demo#12"));
+
+        lane.told.insert("ask".into(), gap(None));
+        assert!(lane.stale_evidence(at(61), 30).is_empty());
+        assert!(lane.stale_evidence(at(70), 30).is_empty());
+        let warnings = lane.stale_evidence(at(71), 10);
+        assert!(warnings["demo#12"].contains("missing PR tier (minimum 3)"));
+
+        lane.told.insert("ask".into(), gap(Some(2)));
+        assert!(lane.stale_evidence(at(72), 30).is_empty());
+        // The raised label passes the tier check. Only the build is pending.
+        lane.told
+            .insert("ask".into(), report(12, 5, on(5, "waiting for the gate")));
+        assert!(lane.stale_evidence(at(80), 30).is_empty());
+        assert!(lane.stale_evidence(at(110), 30).is_empty());
         assert!(lane.stale.is_empty());
     }
 

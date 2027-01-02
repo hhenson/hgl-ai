@@ -1,7 +1,7 @@
 # Release
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350), R5
-(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356) and R12
+(hgl-ai#4352), R6 (hgl-ai#4353), R7 (hgl-ai#4354), R8 (hgl-ai#4355), R9 (hgl-ai#4356), R10 (hgl-ai#4357) and R12
 (hgl-ai#4359) of the
 design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release through its
 proofs, reviews, blockers, rehearsal, recheck, and where needed the question to the owner, the
@@ -21,7 +21,7 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `sync-REPO` (how its sync stands) and `intake-REPO` (how its intake stands),
   `evt.release.stopped.v1` (hgl-ai#4564), `evt.release.question.v1` (hgl-ai#4354),
   `evt.release.published.v1` (hgl-ai#4356), and
-  `override` v4 with `base`, `review-renew`, `skip` and `unskip`.
+  `override` v4 with `base`, `review-renew`, `publish`, `settle`, `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
@@ -32,11 +32,11 @@ starts or has run their failed jobs again, and the merge of the tap's pull reque
   `landing.revoked` of `file.lander.landing.v1`.
 - Commands: `hgl-ai release serve`, `status [REPO]`, `intake [REPO]`, `plan REPO`,
   `prepare REPO [VERSION]`, `sync REPO`, `again REPO`, `withdraw REPO`,
-  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`.
+  `abandon REPO VERSION`, `override`, `github-proof SCRATCH_REPO`, and for the workflow on GitHub
+  `hosted plan|verify|publish|formula|package|tap` ([docs/hosted.md](docs/hosted.md)).
 
-**Requests.** `req.release.run.v1` is served whole. `override.release.v4` is served in part:
-`publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
-test plays every example of what stands there, on a hub with no run and with no forge.
+**Requests.** The unit serves `req.release.run.v1` and `override.release.v4`. The contract
+player has no run and no forge for the request examples, so these stay outside `provides`.
 `skip` and `unskip` are read by `override.release.v2` and `v3` too, and `base` by `v3`: one that
 an earlier version left half done is finished under its own number.
 
@@ -94,6 +94,19 @@ service goes on from it. A read that fails is tried again every `retry_every` fo
 then the run stops with `hgl-ai release again REPO`. What trying again does not mend, such as a
 cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 
+A look at a run can take long: a fetch, the answer of another unit, a published file. A command on
+the repository, an override, the owner's answer to its question and a start do not wait for that
+(hgl-ai#7910). The look is given up where it is, as by a stop of the service, and is made anew once
+they are done. What is for another repository leaves it alone. An event of an issue gives up no
+look and waits for none (`doc.release.heard.REPO`, below).
+
+One thing still waits for a look at its own repository, and so does what comes after it: **a command
+from the push of the tag to the forge on,** or from where a look finds it there, to the end of that
+look. The tag says that the release is out, so no command ends the run before that is written down.
+The wait has the push itself, also one that hangs or is refused, the reads after it, and where the
+tag was there already the files and the tap once more: each up to its own limit (`fetch_wait`,
+`file_wait`).
+
 ### Past a stop
 
 | Command | On | What it does |
@@ -110,6 +123,11 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 - **A request that comes twice acts once,** also with others between: what it is for is in
   `doc.release.acted.ID` before it acts, and then what came of it, a refusal too, at the latest
   before another run begins. That stays, as the kit's own claim of each request does.
+- **A release that is out is never abandoned** (hgl-ai#7955): before acting, and on restart, the
+  unit checks the hub by the saved `evt.release.published` event id and records the run as
+  `published` if it was delivered. `abandon` is also refused once `forge-tag` is done, or on a
+  publishing run when refreshing the forge finds the tag at the cut (a tag at another commit still
+  allows `abandon`).
 - **A run that cannot be read** starts nothing and goes nowhere. The operator is told, also
   where `serves` does not name the repository, and `withdraw` ends it, or `abandon` where its
   tag may be there. Each part that the contract takes is kept, and each abandoned number that
@@ -121,7 +139,7 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 - **A row of a landing that cannot be read** (`doc.release.landing.REPO.ROW`) is refused whole:
   the landing does not pass, in this run or a later one. That does not mend by waiting, so the run
   stops at `reviews` at once. Its reason names each such row and the commands past it, below.
-- **No way yet:** a landing that no receipt can name waits for `override publish` (hgl-ai#4357).
+- A landing that no receipt can name waits for `override publish` (hgl-ai#4357).
 
 #### Which landing a tag stands for
 
@@ -302,7 +320,7 @@ asks nothing more. The recheck is made again right before the tag.
 | Step | What is done |
 | --- | --- |
 | `tag` | The tag is put on the cut, also where `main` went on since |
-| `rehearsal` | With `rehearsal = "tag"`: each workflow is started on the tag by hand (`workflow_dispatch`), without inputs, and has to pass. It has to publish nothing so, which the unit does not check |
+| `rehearsal` | With `rehearsal = "tag"`: each workflow is started on the tag by hand (`workflow_dispatch`), without inputs, and has to pass. It has to publish nothing so, which the unit does not check. A rehearsal on the branch does not count for it, passed or set aside |
 | `github-release` | With `github_release`: the release page, with the note. Its title is the tag |
 | `workflow` | Each workflow that the tag starts, or with `github_release` the page, ends well |
 
@@ -331,7 +349,8 @@ asks nothing more. The recheck is made again right before the tag.
   It changes nothing on GitHub: it reads and records each step, and stops at one that is missing or
   failed there. The owner's own command (hgl-ai#4340) does that step, and `again` goes on from it.
 - **What the workflow itself decides,** which files it builds, verifies and publishes, is in
-  `src/assets.rs` with its tests. The workflow still uses the scripts in `ci/` (hgl-ai#7203).
+  `src/assets.rs` with its tests, and the steps that go by it are `hosted` ([docs/hosted.md](docs/hosted.md)).
+  The workflow still uses the scripts in `ci/` (hgl-ai#7203).
 
 ### What came out
 
@@ -381,7 +400,8 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
 - **The event** has `approval`, the owner's answer where there was a yes, the release builds and
   their test runs, and in `links` the release page and the packages. Where the list has a release page, the event waits
   until GitHub shows it. It is written down with its id
-  before it goes out, so a restart sends the same one.
+  before it goes out, so a restart checks the hub by that id and reconciles the run as `published`
+  if it was delivered, or sends the same one.
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
@@ -394,7 +414,9 @@ repository that `serves` does not name. One that cannot be read stays, and is lo
   event waits for no look, and neither does what comes after it. One that cannot be read
   stays as it is and stops the run: a blocker that was closed since is in no list. The start of the
   next run takes it away. `run-REPO` says it meanwhile, also without a run. What was
-  said is taken off once the run that is there has it. A tag is let out by a write to this document
+  said is taken off once the run that is there has it. Where new events get in first three times,
+  the look ends and `run-REPO` says so. A retry is scheduled after `retry_every`, and the next
+  event of an issue or other wake can take it all again before that. A tag is let out by a write to this document
   too, over the revision that had nothing to take, and only where what the run waits for has not
   changed since the recheck began, whichever process changed it. So an issue event is either before
   the tag and decided on, or too late for this release.
@@ -706,8 +728,18 @@ has a run.
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 | The intake | `hgl-ai release sync REPO` |
 
-`override publish` comes with a later piece (hgl-ai#4357), and `status` says so. A run that
-cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
+`hgl-ai release override publish REPO COMMIT --reason REASON` sets aside unfinished proof,
+review, blocker and branch rehearsal steps at that cut. Sync and the final recheck still run.
+The question names what is missing. Only the owner's yes from the page lets it out, even
+with `approval` set to `none`.
+
+`hgl-ai release override settle REPO STEP [--run ID] --reason REASON` sets aside only the
+current stopped `check-` step after the tag and required approval. Status supplies the run id.
+A stop at `verify-tag` means the tag could not be confirmed before the check. It cannot be
+set aside. The override record and published event name the check. Both commands take `--id ID` for
+retries. The unit keeps the original revision and steps in `doc.release.waiver.ID`.
+
+A run that cannot be read is named, the others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
 `reason` and `command`, `run` is the document, and `sync` has `level` and `detail`.
 
 A message that the service cannot get past holds every later one, of all repositories. It is

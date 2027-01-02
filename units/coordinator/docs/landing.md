@@ -46,8 +46,9 @@ again (below).
 
 A lander that does not answer holds back only the asks (#3407). The step
 stays at `Asking` and the event is done, so other tasks go on. The next ask
-of any change goes out `land_retry_seconds` later: a lander that is down
-costs one wait for a reply in that time, not one per change.
+of any change of that repository goes out `land_retry_seconds` later: a lander
+that is down costs one wait for a reply for each repository in that time, not
+one per change. Another repository's asks go on.
 `doc.coordinator.asks` lists the changes that wait, each with the time of its
 next try. A watcher publishes a `land-again` decision at that time, which the
 coordinator consumes to route the change again. An event of the lander about

@@ -6,10 +6,13 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     About, Answer, Draft, Reply, Running, ScriptedClock, Service, State as Said,
     clock::{Clock, utc_stamp},
-    hub::nats::NatsHub,
+    hub::{
+        memory::{Ev, Gate},
+        nats::NatsHub,
+    },
 };
 use hgl_ai_lander::{
-    service::{Lander, RISK_RETRY, Site},
+    service::{Lander, RISK_RETRY, ROUND_REST, Site},
     settings::{Live, Settings, seconds},
 };
 use std::{collections::BTreeSet, sync::Mutex};
@@ -17,6 +20,7 @@ use std::{collections::BTreeSet, sync::Mutex};
 mod ahead;
 mod attempt;
 mod byhand;
+mod check_rules;
 mod follow;
 mod loss;
 mod matrix;
@@ -200,6 +204,8 @@ pub(super) enum Work {
     LateMacOnce,
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
+    /// Passes, and states the events of the gate before it answers the request.
+    EventsFirst,
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -252,14 +258,42 @@ impl Fleet {
 
     /// Its clock tells when a loop waits to try again after an error.
     pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>)> {
+        Self::watched_for(work, RETRY).await
+    }
+
+    /// Its clock tells when a loop waits for just this many seconds.
+    pub async fn watched_for(work: Work, wait: u32) -> Result<(Self, MemoryHub, Arc<Idle>)> {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(Idle::default());
-        let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+        let hub = memory(Watched(clock.clone(), seconds(wait), idle.clone()));
+        let (fleet, hub) = Self::with_watched(work, clock, hub).await?;
+        Ok((fleet, hub, idle))
+    }
+
+    /// Its clock tells of both an error retry wait and a quiet wait of [QUIET] seconds.
+    async fn watched_both(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>, Arc<Idle>)> {
+        let clock = ScriptedClock::at_epoch();
+        let retry = Arc::new(Idle::default());
+        let quiet = Arc::new(Idle::default());
+        let watched = Watched(
+            Watched(clock.clone(), seconds(RETRY), retry.clone()),
+            seconds(QUIET),
+            quiet.clone(),
+        );
+        let (fleet, hub) = Self::with_watched(work, clock, memory(watched)).await?;
+        Ok((fleet, hub, retry, quiet))
+    }
+
+    async fn with_watched(
+        work: Work,
+        clock: ScriptedClock,
+        hub: MemoryHub,
+    ) -> Result<(Self, MemoryHub)> {
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
         let fleet = Self::new(connect, clock, work).await?;
         fleet.figures(&format!("retry_seconds={RETRY}"))?;
-        Ok((fleet, hub, idle))
+        Ok((fleet, hub))
     }
 
     pub fn figures(&self, figures: &str) -> Result<()> {
@@ -272,9 +306,19 @@ impl Fleet {
 
     /// Have the lander write the marks that name each task.
     pub fn scoped(&self) -> Result<()> {
+        self.lander("write_scoped=true")
+    }
+
+    /// The same, and v9 for a repository train of one.
+    pub fn scoped_one(&self) -> Result<()> {
+        self.lander("write_scoped=true\nwrite_v9_repositories=['demo']")
+    }
+
+    /// Put these lines first in `[lander]`.
+    pub fn lander(&self, lines: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;
-        let text = text.replacen("[lander]\n", "[lander]\nwrite_scoped=true\n", 1);
+        let text = text.replacen("[lander]\n", &format!("[lander]\n{lines}\n"), 1);
         Ok(std::fs::write(&file, text)?)
     }
 
@@ -465,12 +509,62 @@ pub(super) fn saved(hub: &MemoryHub) -> bool {
 }
 
 /// Run the landing loops until `done`, then drop them as a crash would.
-pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
+pub(super) async fn until(
+    lander: &Arc<Lander>,
+    hub: &MemoryHub,
+    done: impl Fn(&MemoryHub) -> bool,
+) {
     tokio::select! {
         biased;
         () = hub.until(done) => {}
         ended = lander.work() => panic!("{ended:?}"),
     }
+}
+
+/// One read of the risk that the lander asked for: when the hub took the request, until when the
+/// lander waits for the answer, its ID, and each status stated from then to the next request.
+/// The first is the decision of its attempt.
+pub(super) struct Try {
+    pub at: Time,
+    pub until: Option<Time>,
+    pub id: String,
+    pub said: Vec<Message>,
+}
+
+pub(super) fn tries(hub: &MemoryHub) -> Vec<Try> {
+    let mut tries: Vec<Try> = Vec::new();
+    for stored in hub.stored() {
+        let Ok(m) = stored.decode() else { continue };
+        match (m.env.kind.as_str(), tries.last_mut()) {
+            ("req.forge.refresh-risk", _) => tries.push(Try {
+                at: stored.accepted_at,
+                until: m.env.until,
+                id: m.env.id,
+                said: Vec::new(),
+            }),
+            (STATUS, Some(last)) => last.said.push(m),
+            _ => {}
+        }
+    }
+    tries
+}
+
+/// With [Work::EventsFirst]: the gate is answered once the lander has read every event. So the
+/// next round begins after the last news, and none ends a later rest before its time.
+pub(super) async fn answer_after_the_news(hub: &MemoryHub) {
+    let verdict = hub.gate("publish:evt.tester.verdict");
+    verdict.reached().await;
+    // The request is there by now, and its answer comes after the verdict.
+    let to = stated(hub, GATE).pop().expect("a gate request").env.reply;
+    let answer = hub.gate(&format!("answer:{}", to.expect("a reply subject")));
+    verdict.open();
+    answer.reached().await;
+    let read = |hub: &MemoryHub| {
+        let last = stated(hub, "evt.tester.verdict").pop();
+        last.is_some_and(|m| hub.events(&m.place).contains(&Ev::Ack))
+    };
+    hub.until(read).await;
+    answer.open();
 }
 
 /// More waits than any of these tests has. None of them ends without this bound.
@@ -479,7 +573,7 @@ const WAITS: usize = 50;
 /// [until], where each wait after an error is over at once.
 async fn retried(
     fleet: &Fleet,
-    lander: &Lander,
+    lander: &Arc<Lander>,
     hub: &MemoryHub,
     idle: &Idle,
     done: impl Fn(&MemoryHub) -> bool,
@@ -705,6 +799,13 @@ async fn play_gate(
             Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
+        let (early, tree) = match work {
+            Work::EventsFirst => (tree, None),
+            _ => (None, tree),
+        };
+        if let Some(tree) = early {
+            answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        }
         builder.answer(&m, body).await?;
         delivery.ack().await?;
         if let Some(tree) = tree {
@@ -998,50 +1099,150 @@ fn emptied(hub: &MemoryHub) -> bool {
     last.is_some_and(|w| w.value["asks"] == json!([]))
 }
 
-/// The lander stops at each write of a landing in turn: the write fails and
-/// nothing follows it. At its gate request it stops with the answer unread.
-/// The next lander lands the change once.
+/// The wait of a landing loop after a look without trouble: a share of the lease. After an
+/// error it waits for [RETRY], and no other timer has this length.
+const QUIET: u32 = 40;
+
+/// Once the change has landed and the lander is at rest with nothing left to clean up. The
+/// outcome is stated and the queue is empty before the journal is saved for the last time.
+/// Each look deletes one staged ref, so a rest that still owes one is over at once.
+async fn settled(fleet: &Fleet, hub: &MemoryHub, quiet: &Idle) {
+    loop {
+        quiet.notified().await;
+        if !landed(hub) {
+            continue;
+        }
+        let owed = &queue_renew::last_of(hub, KEY)["unstage"];
+        if owed.as_array().is_none_or(Vec::is_empty) {
+            return;
+        }
+        fleet.clock.advance(seconds(QUIET));
+    }
+}
+
+/// How a write of the lander is interrupted.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// The lander is gone before it, and nothing follows.
+    Gone,
+    /// It fails, and the lander goes on until it rests or has settled.
+    Fails,
+}
+
+/// Once the lander is held before its write at `point` that has `after` others before it.
+/// `write`: the gate of the next such write, all the time.
+async fn held_before(hub: &MemoryHub, point: &str, after: usize, write: &mut Gate) {
+    for _ in 0..after {
+        write.reached().await;
+        // The next one is held too, before this one goes on.
+        let next = hub.gate(point);
+        std::mem::replace(write, next).open();
+    }
+    write.reached().await;
+}
+
+/// The lander stops at each write of a landing in turn, and the next lander lands the change
+/// once. At its gate request it stops with the answer unread. Gives how many writes it
+/// was stopped at.
 async fn stopped_at(point: &str) -> Result<usize> {
-    for after in 0.. {
-        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
-        fleet.publish(&fleet.facts().await?).await?;
-        let (lander, running) = fleet.start(fleet.site()).await?;
-        let reply = fleet.ask("coordinator", fleet.landing()).await?;
-        assert_eq!(reply.state, Said::Accepted);
-        if point != GATE {
-            hub.cut(point, after);
-        }
-        let done = tokio::select! {
-            biased;
-            () = hub.until(|h| point == GATE && !stated(h, GATE).is_empty()) => false,
-            () = idle.notified() => false,
-            () = hub.until(landed) => true,
-            ended = lander.work() => panic!("{ended:?}"),
-        };
-        running.stop().await?;
-        drop(lander);
-        if !done {
-            fleet.clock.advance(seconds(600));
-            let (lander, running) = fleet.start(fleet.site()).await?;
-            until(&lander, &hub, landed).await;
-            running.stop().await?;
-        }
-        let events = stated(&hub, LANDED);
-        assert_eq!(events.len(), 1, "{point} {after}");
-        assert!(stated(&hub, REFUSED).is_empty());
-        let merge = &events[0].body["merge"];
-        assert_eq!(fleet.on(MAIN).await?, merge["merge_commit"], "{after}");
-        assert_eq!(merge["previous_main"], fleet.rig.staged.main);
-        // Each push that reached the forge is counted, and only one landed.
-        let counted = attempt::counted(&hub);
-        assert_eq!(counted.last(), Some(&json!("landed")), "{point} {after}");
-        assert!(counted.len() >= attempts(&fleet.rig.primary).len());
-        assert_eq!(counted.iter().filter(|c| **c == "landed").count(), 1);
-        if done || point == GATE {
-            return Ok(after);
+    let mut cuts = 0;
+    // A lander that settled had no such write left.
+    while cut_at(point, cuts, Cut::Gone).await? {
+        cuts += 1;
+        if point == GATE {
+            return Ok(cuts);
         }
     }
-    unreachable!()
+    // It can try a failed write again at once, so a landing does not say that none failed.
+    for after in 0..cuts {
+        cut_at(point, after, Cut::Fails).await?;
+    }
+    Ok(cuts)
+}
+
+/// Whether the lander was interrupted before it was [settled]. A failing write that the first
+/// lander never reached can still fire on the next lander.
+async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
+    let (fleet, hub, retry, quiet) = Fleet::watched_both(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted);
+    if matches!(cut, Cut::Fails) {
+        hub.cut(point, after);
+    }
+    let call = if point.starts_with("doc.") {
+        "put"
+    } else {
+        "publish"
+    };
+    let held = format!("{call}:{point}");
+    let mut write = match cut {
+        Cut::Gone if point != GATE => Some(hub.gate(&held)),
+        _ => None,
+    };
+    let interrupted = async {
+        match (cut, &mut write) {
+            (Cut::Gone, Some(write)) => held_before(&hub, &held, after, write).await,
+            (Cut::Gone, None) => hub.until(|h| !stated(h, GATE).is_empty()).await,
+            (Cut::Fails, _) => retry.notified().await,
+        }
+    };
+    let stopped = tokio::select! {
+        biased;
+        () = interrupted => true,
+        () = settled(&fleet, &hub, &quiet) => false,
+        ended = lander.work() => panic!("{ended:?}"),
+    };
+    running.stop().await?;
+    drop(lander);
+    // Where no such write was left, its gate must not hold the next lander.
+    if let Some(write) = write {
+        write.open();
+    }
+    let at = format!("{point} {after} {cut:?}");
+    let taken = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
+    let before = taken(&hub);
+    fleet.clock.advance(seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    // It can have settled before the restart. So the next lander has a whole quiet round
+    // after that, with the journal in its hands, before anything is counted. If a failing
+    // write was never reached before the restart, it can trigger one retry first.
+    let restart = async {
+        let mut leftover = matches!(cut, Cut::Fails) && !stopped;
+        loop {
+            tokio::select! {
+                biased;
+                () = settled(&fleet, &hub, &quiet) => return,
+                () = retry.notified(), if leftover => {
+                    leftover = false;
+                    fleet.clock.advance(seconds(RETRY));
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = restart => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(taken(&hub) > before, "{at}: no round after the restart");
+    let health = attempt::health(&fleet, "landing").await?.to_string();
+    assert!(health.contains("no landing deferred"), "{at}: {health}");
+    running.stop().await?;
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1, "{at}");
+    assert!(stated(&hub, REFUSED).is_empty(), "{at}");
+    let merge = &events[0].body["merge"];
+    assert_eq!(fleet.on(MAIN).await?, merge["merge_commit"], "{at}");
+    assert_eq!(merge["previous_main"], fleet.rig.staged.main, "{at}");
+    // Each push that reached the forge is counted, and only one landed.
+    let counted = attempt::counted(&hub);
+    assert_eq!(counted.last(), Some(&json!("landed")), "{at}");
+    assert!(counted.len() >= attempts(&fleet.rig.primary).len(), "{at}");
+    let landings = counted.iter().filter(|c| **c == "landed");
+    assert_eq!(landings.count(), 1, "{at}");
+    Ok(stopped)
 }
 
 #[tokio::test]
@@ -1054,11 +1255,29 @@ async fn a_lander_stopped_at_a_journal_write_still_lands_once() -> Result<()> {
 
 #[tokio::test]
 async fn a_lander_stopped_at_any_other_write_still_lands_once() -> Result<()> {
-    for (point, least) in [(QUEUE, 3), (STATUS, 3), (LANDED, 1), (GATE, 0)] {
+    for (point, least) in [(QUEUE, 3), (STATUS, 3), (LANDED, 1), (GATE, 1)] {
         let cuts = stopped_at(point).await?;
         assert!(cuts >= least, "{point} {cuts}");
     }
     Ok(())
+}
+
+/// Hold the first dispatch document write after Git moved main. Arm
+/// the next barrier before resuming a worker on another runtime thread.
+async fn after_push(fleet: &Fleet, hub: &MemoryHub) -> Result<()> {
+    let point = format!("put:{KEY}");
+    let mut refresh = hub.gate(&point);
+    loop {
+        refresh.reached().await;
+        if saved(hub) && fleet.on(MAIN).await? != fleet.rig.staged.main {
+            let latest = fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            assert_eq!(latest.value["attempt"]["state"], "Dispatched");
+            return Ok(());
+        }
+        let next = hub.gate(&point);
+        refresh.open();
+        refresh = next;
+    }
 }
 
 /// The lander is gone after the push, before it saved that it landed, and
@@ -1071,18 +1290,7 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
     fleet.ask("coordinator", fleet.landing()).await?;
     tokio::select! {
         biased;
-        done = async {
-            hub.until(saved).await;
-            // The first lease refresh after the push.
-            loop {
-                let refresh = hub.gate(&format!("put:{KEY}"));
-                refresh.reached().await;
-                if fleet.on(MAIN).await? != fleet.rig.staged.main {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                refresh.open();
-            }
-        } => done?,
+        done = after_push(&fleet, &hub) => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
     let merge = fleet.on(MAIN).await?;
@@ -1120,10 +1328,10 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
 /// Tells when a loop waits for a time this far ahead, and takes that back once the wait ends:
 /// whoever hears of it finds the loop at rest. The timer of the risk rechecks does not count.
 #[derive(Clone)]
-struct Watched(ScriptedClock, chrono::Duration, Arc<Idle>);
+struct Watched<C>(C, chrono::Duration, Arc<Idle>);
 
 #[async_trait]
-impl Clock for Watched {
+impl<C: Clock> Clock for Watched<C> {
     fn now(&self) -> Time {
         self.0.now()
     }
@@ -1134,6 +1342,8 @@ impl Clock for Watched {
         // Service fixtures that advance on errors also cover refused pushes.
         let paused = wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3));
         let _rest = (paused && !beside).then(|| self.2.begin());
+        let round = ROUND_REST.try_with(|()| ()).is_ok();
+        let _round = round.then(|| self.2.begin_round(time));
         self.0.until(time).await;
     }
 }
@@ -1146,6 +1356,15 @@ pub(super) struct Idle(tokio::sync::watch::Sender<Rests>);
 struct Rests {
     begun: u64,
     unheard: BTreeSet<u64>,
+    /// The rest of the landing loop now, of any length. These tests have one loop.
+    round: Option<RoundRest>,
+}
+
+/// A rest of the landing loop between two rounds, and when it is to end.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoundRest {
+    pub id: u64,
+    pub end: Time,
 }
 
 impl Idle {
@@ -1158,6 +1377,23 @@ impl Idle {
         self.0.send_modify(|rests| rests.unheard.clear());
     }
 
+    /// Once the landing loop rests, whatever for and however long, in a rest after this one.
+    pub async fn round_after(&self, last: u64) -> RoundRest {
+        let mut rests = self.0.subscribe();
+        let newer = |rests: &Rests| rests.round.filter(|round| round.id > last);
+        let rest = rests.wait_for(|rests| newer(rests).is_some()).await;
+        newer(&rest.expect("its sender is here")).expect("a rest")
+    }
+
+    fn begin_round(&self, end: Time) -> RoundGuard<'_> {
+        self.0.send_modify(|rests| {
+            rests.begun += 1;
+            let id = rests.begun;
+            rests.round = Some(RoundRest { id, end });
+        });
+        RoundGuard(self)
+    }
+
     fn begin(&self) -> Rest<'_> {
         let mut id = 0;
         self.0.send_modify(|rests| {
@@ -1166,6 +1402,14 @@ impl Idle {
             rests.unheard.insert(id);
         });
         Rest(self, id)
+    }
+}
+
+struct RoundGuard<'a>(&'a Idle);
+
+impl Drop for RoundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|rests| rests.round = None);
     }
 }
 
@@ -1203,6 +1447,16 @@ async fn a_rest_that_ended_before_it_was_heard_is_none() {
     assert!(poll!(&mut heard).is_ready());
     // Each is heard once.
     assert!(poll!(pin!(idle.notified())).is_pending());
+    // A rest of the landing loop is told whatever its length, while it lasts.
+    let end = clock.now() + seconds(RETRY - 1);
+    {
+        let mut round = pin!(ROUND_REST.scope((), clock.until(end)));
+        assert!(poll!(&mut round).is_pending());
+        let rest = idle.round_after(0).await;
+        assert_eq!(rest.end, end);
+        assert!(poll!(pin!(idle.round_after(rest.id))).is_pending());
+    }
+    assert!(poll!(pin!(idle.round_after(0))).is_pending());
 }
 
 #[tokio::test]
@@ -3475,7 +3729,7 @@ async fn a_new_lease_length_acts_on_the_running_lander_and_is_shown() -> Result<
     Ok(())
 }
 
-async fn health(fleet: &Fleet) -> Result<String> {
+pub(super) async fn health(fleet: &Fleet) -> Result<String> {
     let health = Draft::new("req.lander.health", json!({}));
     let until = fleet.clock.now() + seconds(300);
     let answer = fleet.hub("operator").request(health, until).await?;
@@ -3743,5 +3997,134 @@ async fn an_atomic_push_to_a_missing_forge_reports_no_url() -> Result<()> {
         "{message}"
     );
     assert!(!message.contains("private-missing"));
+    Ok(())
+}
+
+/// The first repository needs a cold page for its visit. Keep that read
+/// suspended through the other repository's gate, dispatch and atomic push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_repository_does_not_delay_a_push_and_restart_settles_it_once() -> Result<()> {
+    use hgl_ai_lander::{history::History, settings::Figures};
+
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    Fleet::rows(
+        fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n[github.gate.cold]\ntier3_paths=[]\n",
+    )?;
+    fleet.figures("repository_rounds=2")?;
+    let own = fleet.hub("lander");
+    let figures = Figures {
+        page_bytes: 1,
+        evidence_head_pages: 1,
+        evidence_batch: 1,
+        ..Figures::default()
+    };
+    let mut history = History::open(own.clone(), &figures).await?;
+    let forge = fleet.hub("forge");
+    let open = Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"})).about(About {
+        repo: Some("cold".into()),
+        pr: Some(34),
+        ..Default::default()
+    });
+    let place = forge.publish(open).await?.place;
+    history
+        .take(&own.read_at(&place).await?.unwrap(), &figures)
+        .await?;
+    let head = own.doc_get(EVIDENCE).await?.unwrap().value;
+    let id = head["pages"][0].as_str().unwrap();
+    let next = forge
+        .publish(Draft::new("evt.forge.comment", json!({})).about(About {
+            repo: Some("cold".into()),
+            issue: Some(12),
+            ..Default::default()
+        }))
+        .await?
+        .place;
+    history
+        .take(&own.read_at(&next).await?.unwrap(), &figures)
+        .await?;
+    drop(history);
+
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let cold = hub.gate(&format!("get:doc.lander.evidence.page.{id}"));
+    let act = async {
+        cold.reached().await;
+        // Arm the first barrier before the request can trigger dispatch.
+        let ((), reply) = tokio::try_join!(biased;
+            after_push(&fleet, &hub),
+            fleet.ask("coordinator", fleet.landing()),
+        )?;
+        assert_eq!(reply.state, Said::Accepted);
+        assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+        assert!(stated(&hub, LANDED).is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = act => result?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, landed).await;
+    running.stop().await?;
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        fleet.on(MAIN).await?,
+        events[0].body["merge"]["merge_commit"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_lease_leaves_the_only_round_free_for_another_repository() -> Result<()> {
+    let clock = ScriptedClock::at_epoch();
+    let waiting = Arc::new(Idle::default());
+    // Only the other holder's lease expires at this instant.
+    let ttl = seconds(197);
+    let hub = memory(Watched(clock.clone(), ttl, waiting.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::new(connect, clock, Work::Pass).await?;
+    Fleet::rows(
+        fleet.dir.path(),
+        "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n[github.gate.busy]\ntier3_paths=[]\n",
+    )?;
+    fleet.figures("repository_rounds=1")?;
+    let held = hgl_ai_kit::lock_acquire(
+        fleet.hub("lander"),
+        "doc.lander.dispatch.busy",
+        "other",
+        ttl,
+    )
+    .await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        waiting.notified().await;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted);
+        hub.until(landed).await;
+        assert!(held.release().await?);
+        hub.until(|h| {
+            h.writes().iter().any(|w| {
+                w.name == "doc.lander.dispatch.busy"
+                    && w.value["_lease"]["holder"]
+                        .as_str()
+                        .is_some_and(|holder| holder != "other")
+            })
+        })
+        .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = act => result?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
     Ok(())
 }

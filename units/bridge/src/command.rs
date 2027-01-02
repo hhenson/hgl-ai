@@ -180,8 +180,8 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
     Ok(Order { body, id, v, host })
 }
 
-/// Ask a bridge as `hub`'s identity, and wait for the answer as long as `[bridge.tuning]
-/// override_wait_s` says. The id that it was asked under, and the answer.
+/// Ask a bridge as `hub`'s identity, and wait for the answer as long as `override_wait_s`
+/// says. The id that it was asked under, and the answer.
 pub(super) async fn answer(
     hub: &dyn Hub,
     draft: Draft,
@@ -194,7 +194,7 @@ pub(super) async fn answer(
         Answer::NoAnswer { id } => {
             let wrong = wrong.as_ref().map(|why| format!(", the default: {why}"));
             let why = format!(
-                "no answer to {id} in {} s ([bridge.tuning] override_wait_s{}), so its \
+                "no answer to {id} in {} s ([bridge.tuning] or rules override_wait_s{}), so its \
                  outcome is not known: ask again with --id {id}",
                 tuning.override_wait_s,
                 wrong.unwrap_or_default()
@@ -251,7 +251,8 @@ impl Order {
         }
         let mut text = format!("{way} {item} done ({id})\n");
         if way == SEAT_RENEW {
-            // The kit's reply says only that it is done. The record says what was lost.
+            // The reply of an older bridge lacks `set_aside`, and none has the renewal's row.
+            // The record has both.
             let record = format!("doc.bridge.override.{id}");
             match hub.doc_get(&record).await {
                 Ok(Some(doc)) => {

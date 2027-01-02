@@ -1,8 +1,8 @@
 //! Form a train, send its gate and land it. A repository with units has one gate for the
 //! units of all members, and a decision of its own (`landing-attempt.v4`,
-//! or v7 where scoped marks are written).
+//! or v7 and v9 where scoped marks are written).
 use super::*;
-use crate::journal::{Admission, Cost, MemberCheck, TrainGate, TrainJobs, TrainWork};
+use crate::journal::{Admission, Cost, Held, MemberCheck, TrainGate, TrainJobs, TrainWork};
 
 mod dispatch;
 mod form;
@@ -20,6 +20,7 @@ mod formation;
 mod isolate;
 mod passed;
 mod proof;
+mod recheck;
 mod review;
 mod solo;
 use formation::{Tip, UnitPair};
@@ -106,9 +107,13 @@ pub(super) struct Train {
     pub(super) passed: bool,
     pub(super) again: bool,
     draining: Option<String>,
+    /// That gate has finished, and stays until the forge has read labels again: its pulls.
+    rereads: BTreeSet<u64>,
     isolating: Option<String>,
     /// Why the train waits for a person, for the health check.
     pub(super) alarm: Option<String>,
+    /// The same where `figures.red_builds` is the reason, for the log and `land status`.
+    pub(super) held: Option<Held>,
     /// What the gate waits for, where that is more than running work.
     refused: Option<String>,
 }

@@ -6,6 +6,8 @@ mod forge;
 #[cfg(target_os = "linux")]
 #[path = "live/kept.rs"]
 mod kept;
+#[path = "live/mac_bootstrap.rs"]
+mod mac_bootstrap;
 #[path = "live/mac_host.rs"]
 mod mac_host;
 #[cfg(target_os = "linux")]
@@ -66,6 +68,106 @@ fn ok(out: &Output) {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_helper_of_a_further_user_says_in_one_line_why_it_refuses() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let dir = OwnedDir::new("helper").unwrap();
+    let helper = dir.path().join("hgl-v3-seat");
+    // By a child: a sibling test's fork could hold a copy that this process writes open.
+    let copied = Command::new("/bin/cp").arg(binary()).arg(&helper).output();
+    ok(&copied.unwrap());
+    let said = |last: &[u8]| {
+        let out = Command::new(&helper)
+            .env_clear()
+            .args(["other", "places"])
+            .arg(OsStr::from_bytes(last))
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    // Whatever the home of this login is like, a call with no such runtime is refused.
+    let line = said(b"s3cret");
+    assert!(line.starts_with("hgl-v3-seat: refused "), "{line}");
+    assert!(line.ends_with('\n') && line.lines().count() == 1, "{line}");
+    assert!(!line.contains('/') && !line.contains("s3cret"), "{line}");
+    let expected = if unsafe { libc::geteuid() } == 0 {
+        "hgl-v3-seat: refused call root: the call: root may not make it\n"
+    } else {
+        "hgl-v3-seat: refused call encoding: the call: it has a word that is not UTF-8\n"
+    };
+    assert_eq!(said(b"s3cret\xff"), expected);
+}
+
+/// The faults are there before doctor starts.
+#[test]
+#[cfg(target_os = "macos")]
+fn doctor_starts_with_a_refused_queue_and_names_it() {
+    let row = |home: &Path, name: &str| -> String {
+        let out = run(home, &["doctor", "--json"], "");
+        assert_eq!(out.status.code(), Some(1));
+        for text in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(text).contains("s3cret"));
+        }
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = rows.as_array().unwrap().iter().find(|r| r["name"] == name);
+        let detail = row.unwrap_or_else(|| panic!("no {name}: {rows}"))["detail"].as_str();
+        detail.unwrap().to_owned()
+    };
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let wrong = "state unsure: queue-bridge is refused: unsafe queue: its mode is 0750, not 0700";
+
+    let f = Fixture::new();
+    let queue = f.home.join("queue-bridge");
+    chmod(&queue, 0o750);
+    assert_eq!(row(&f.home, "bridge queue"), wrong);
+    chmod(&queue, 0o700);
+    let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    chmod(&queue, 0o750);
+    assert_eq!(row(&f.home, "bridge service"), wrong);
+    // A present but invalid queue-scheduler still shows on a staged seat with no scheduler.
+    let scheduler = f.home.join("queue-scheduler");
+    private_dir(&scheduler).unwrap();
+    chmod(&scheduler, 0o750);
+    assert_eq!(
+        row(&f.home, "scheduler queue"),
+        "state unsure: queue-scheduler is refused: unsafe queue: its mode is 0750, not 0700"
+    );
+    fs::remove_dir(&scheduler).unwrap();
+    // A command that changes the home is refused as before.
+    let out = run(&f.home, &["install", "stage"], &stage);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("unsafe queue"),
+        "{said}"
+    );
+
+    let dir = OwnedDir::new("build-home").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    chmod(&home, 0o700);
+    for name in [
+        "bin",
+        "work",
+        "logs",
+        "cache",
+        "credentials",
+        "cargo",
+        "toolchain",
+        "queue-builder",
+        "queue-tester",
+    ] {
+        private_dir(&home.join(name)).unwrap();
+    }
+    write(&home.join("queue-tester/s3cret"), "");
+    assert_eq!(
+        row(&home, "tester queue"),
+        "state unsure: queue-tester is refused: it has an entry that is no request"
     );
 }
 
@@ -1576,17 +1678,26 @@ esac
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && stderr.contains(why), "{stderr}");
     };
-    let before = fs::read(&f.file).unwrap();
+    // A Mac's home has no host file before its first stage.
+    let host_file = || match fs::read(&f.file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("cannot read the host file: {e}"),
+    };
+    let before = host_file();
+    assert_eq!(before.is_none(), cfg!(target_os = "macos"));
     // A manifest that declares nothing, then one that declares these two.
     refused(stage(settings), "unexpected program settings");
+    assert_eq!(host_file(), before);
     write(&manifest, &format!("{bare}settings=['account','usage']\n"));
     refused(
         stage("[program.seat-kimi.settings]\nprogram='/bin/sh'\n"),
         "declares no setting \"program\"",
     );
-    assert_eq!(fs::read(&f.file).unwrap(), before);
+    assert_eq!(host_file(), before);
 
     ok(&stage(settings));
+    assert_ne!(host_file(), before);
     let own = || f.host_tables()["seat-kimi"].clone();
     let staged = own();
     assert_eq!(staged["account"].as_str(), Some("kimi-1"));
