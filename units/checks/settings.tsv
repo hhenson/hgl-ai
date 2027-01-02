@@ -2146,7 +2146,6 @@ slack	timezone	UTC	service	no	move: service policy #7627	slack/settings:Slack
 slack	user	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7627	slack/way:WAIT
 slack	web.TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7627	slack/web:TIMEOUT
-state	beside_reads_per_second	250	service	no	move: service policy #7628	state/program:Settings
 state	days.BYTES	512 * 1024	constant	no	move: operating limit #7628	state/days:BYTES
 state	days.HEAD	1024	constant	no	move: operating limit #7628	state/days:HEAD
 state	days.KEPT_DAYS	14	constant	no	move: operating limit #7628	state/days:KEPT_DAYS

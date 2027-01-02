@@ -296,7 +296,6 @@ impl Worker {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
                 let reason = error.to_string();
-                self.note_record_refusal(id, &reason);
                 self.finish(h, d, Some(&reason)).await
             } else {
                 self.finish(h, d, Some("builder restarted")).await

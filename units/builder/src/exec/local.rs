@@ -2654,6 +2654,14 @@ cargo fetch --offline --locked --target "$host""#;
         .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn settle_for(&self, dir: Option<&str>, key: Option<&str>) -> Result<(), HostError> {
+        match dir {
+            Some(dir) => self.launcher.settle(Some(dir)),
+            None => self.launcher.settle_outside_for(&[], key),
+        }
+        .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn sweep_commands(&self) -> Result<(), HostError> {
         self.launcher
             .settle(None)

@@ -1,0 +1,12 @@
+{
+  "args": ["--unit", "demo", "--tests", "unit", "--at", "4f1c0b9", "--json"],
+  "exit": 0,
+  "result": {
+    "unit": "demo",
+    "platform": "linux",
+    "arch": "x86_64",
+    "test": {"steps": ["unit"], "times": 1},
+    "at": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "deferred": true
+  }
+}

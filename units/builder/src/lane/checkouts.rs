@@ -95,14 +95,17 @@ impl Lane {
     // Called under the release lock. On either side of cleanup and before
     // joining, a failed proof invalidates every outstanding reader grant.
     pub(super) fn settled_for_use(&self, key: &str, id: &str, dir: Option<&str>) -> bool {
-        self.exec.settle(dir).inspect_err(|error| {
-            self.gates.withdraw(key);
-            tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
-        }).is_ok()
+        self.exec
+            .settle_for(dir, Some(key))
+            .inspect_err(|error| {
+                self.gates.withdraw(key);
+                tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+            })
+            .is_ok()
     }
 
     // Without a workspace the build failed while it took the tree, or before a restart.
-    // If `dir` is not known either, a command in any checkout counts.
+    // If `dir` is not known either, `settle_for` scopes the fallback by `key`.
     pub(super) fn free_at(
         &self,
         key: &str,

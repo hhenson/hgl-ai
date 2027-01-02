@@ -1620,6 +1620,19 @@ async fn a_record_of_another_repository_does_not_stop_a_gate_before_or_after_an_
             .before_change("host-a=hgl-compiler=5252", None)
             .is_err()
     );
+    // Releasing without a workspace or gate dir still scopes the None fallback by key.
+    assert_eq!(
+        exchanged
+            .release("host-a=hgl-ai=12=gate", "build-gate")
+            .unwrap(),
+        Outcome::Freed
+    );
+    assert_eq!(
+        exchanged
+            .release("host-a=hgl-compiler=5252", "build-other")
+            .unwrap(),
+        Outcome::Kept
+    );
 
     // Once its roots are all gone, an exchange settles the record itself.
     fs::remove_dir_all(&other_root).unwrap();
@@ -1665,7 +1678,32 @@ async fn a_kept_record_alerts_once_on_a_second_refused_build_and_clears_on_settl
     assert!(worker.note_record_refusal(FIRST, &full_reason).is_none());
     assert!(kept_check(&builder.checks(&ctx).await).is_none());
 
-    // Second distinct build refused by the same record: alert once with record and command.
+    // A cancelled build finishing through recover does not count toward the host alert.
+    let cancelled = "20260409-120004-ca0001";
+    let mut cancelled_doc = site.ask(cancelled);
+    cancelled_doc["status"] = "running".into();
+    cancelled_doc["purpose"] = "gate".into();
+    cancelled_doc["asked"]["request"]["env"]["sender"] = "lander".into();
+    site.h
+        .doc_create(&key(cancelled), cancelled_doc)
+        .await
+        .unwrap();
+    site.memory
+        .connect("lander")
+        .doc_create(
+            &format!("doc.lander.cancel.{cancelled}"),
+            json!({"id": cancelled, "reason": format!("ended: replaced by {}", "a".repeat(40))}),
+        )
+        .await
+        .unwrap();
+    worker
+        .recover(site.h.as_ref(), cancelled, Some(&err))
+        .await
+        .unwrap();
+    assert!(kept_check(&builder.checks(&ctx).await).is_none());
+
+    // Second distinct build refused by the same record: alert once with full untruncated
+    // record path and settle command even when the stored build reason was truncated.
     let mut second = site.ask(SECOND);
     second["status"] = "running".into();
     site.h.doc_create(&key(SECOND), second).await.unwrap();
@@ -1673,13 +1711,26 @@ async fn a_kept_record_alerts_once_on_a_second_refused_build_and_clears_on_settl
         .recover(site.h.as_ref(), SECOND, Some(&err))
         .await
         .unwrap();
+    let expected_path = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join(format!("records/{nonce}.json"))
+        .display()
+        .to_string();
     let check = kept_check(&builder.checks(&ctx).await).expect("host alert after 2nd refusal");
     assert_eq!(check.level, Level::Warn);
     assert!(check.detail.contains("host-a"), "{}", check.detail);
     assert!(check.detail.contains(&nonce), "{}", check.detail);
+    assert!(
+        check.detail.contains(&expected_path) && !check.detail.contains('…'),
+        "expected full record path {expected_path}, got: {}",
+        check.detail
+    );
     let fix = check.fix.expect("settle command");
     assert!(
-        fix.contains(&format!("hgl-ai build override settle {nonce}")),
+        fix.contains(&format!("hgl-ai build override settle {nonce}")) && !fix.contains('…'),
         "{fix}"
     );
 

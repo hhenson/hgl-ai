@@ -726,25 +726,29 @@ impl Launcher {
 pub(crate) const SETTLE: &str = "hgl-ai build override settle ";
 
 /// If `reason` says that a kept command record refused a checkout, return its
-/// `(nonce, command, record_path)`.
+/// `(nonce, command, record_path)`. Requires closing delimiters so truncated strings
+/// never produce a half-command or half-path.
 pub(crate) fn refused_record(reason: &str) -> Option<(String, String, Option<String>)> {
-    let command = reason
-        .split('`')
-        .find(|part| part.starts_with(SETTLE))?
-        .to_owned();
+    let mut rest = reason;
+    let command = loop {
+        let (_, after_open) = rest.split_once('`')?;
+        let (inside, after_close) = after_open.split_once('`')?;
+        if inside.starts_with(SETTLE) {
+            break inside.to_owned();
+        }
+        rest = after_close;
+    };
     let nonce = command
         .strip_prefix(SETTLE)?
         .split_whitespace()
         .next()
         .filter(|n| crate::container::valid_nonce(n))?
         .to_owned();
-    let path = reason
-        .split("(record ")
-        .nth(1)
-        .and_then(|rest| rest.split([';', ')']).next())
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned);
+    let path = reason.split_once("(record ").and_then(|(_, rest)| {
+        let end = rest.find([';', ')'])?;
+        let p = rest[..end].trim();
+        (!p.is_empty()).then(|| p.to_owned())
+    });
     Some((nonce, command, path))
 }
 
@@ -3099,6 +3103,19 @@ mod tests {
             found_path.as_deref(),
             Some("/var/lib/builder/records/5e2cbc7332a284e3877b20187e715733.json")
         );
+        // Truncation before the closing `;`/`)` drops the partial path while keeping the command.
+        let truncated_path = format!(
+            "the checkout is not free: a former command may still write there. First make sure \
+             that it is gone, then `{command}` (record /var/lib/builder/rec…"
+        );
+        assert_eq!(
+            refused_record(&truncated_path),
+            Some((nonce.into(), command.clone(), None))
+        );
+        // Truncation inside the command (no closing backtick) is ignored.
+        let truncated_cmd =
+            format!("the checkout is not free: then `{SETTLE}{nonce} --host host-a --rea…");
+        assert!(refused_record(&truncated_cmd).is_none());
         assert!(refused_record("unrelated failure").is_none());
     }
 

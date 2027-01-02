@@ -141,6 +141,9 @@ impl Executor for FailGit {
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
         self.inner.settle(dir)
     }
+    fn settle_for(&self, dir: Option<&str>, key: Option<&str>) -> Result<(), HostError> {
+        self.inner.settle_for(dir, key)
+    }
     fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
         self.inner.settle_outside(others)
     }

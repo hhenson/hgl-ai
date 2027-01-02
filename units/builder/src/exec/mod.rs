@@ -1130,6 +1130,10 @@ pub trait Executor: Send + Sync {
     fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for checkout `key` when `dir` could not be resolved on disk.
+    fn settle_for(&self, dir: Option<&str>, _key: Option<&str>) -> Result<(), HostError> {
+        self.settle(dir)
+    }
     /// Retry every former command, including those with no writable roots.
     fn sweep_commands(&self) -> Result<(), HostError> {
         self.settle(None)
