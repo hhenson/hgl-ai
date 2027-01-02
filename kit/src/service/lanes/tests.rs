@@ -11,7 +11,9 @@ use crate::hub::{Answer, Draft, Hub, Message};
 use crate::journal::{self, Cause, Effect, Lane};
 use crate::way::{Level, Reply, State};
 
+mod edge;
 mod order;
+mod review;
 
 async fn ask(hub: &MemoryHub, to: &str, body: Value) -> Reply {
     let op = hub.connect("operator");

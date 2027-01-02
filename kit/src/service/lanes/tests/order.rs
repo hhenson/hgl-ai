@@ -103,7 +103,7 @@ impl Unit for Reactive {
                 });
                 out.push(Effect::Ask {
                     request: Draft::new("req.other.work", Value::Null),
-                    until: now + chrono::Duration::hours(1),
+                    until: now + chrono::Duration::minutes(5),
                 });
                 out.push(Effect::Watch {
                     tag: "c".into(),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::{RwLockReadGuard, watch};
 
 use super::super::{Fence, Handled, Status, Unit, cost};
-use super::{Lanes, StepDone, Steps, Waits};
+use super::{Lanes, Slot, StepDone, Steps};
 use crate::hub::{Hub, Message, Result};
 use crate::journal::{Cause, Lane};
 use crate::way::{Check, short_refusal};
@@ -37,6 +37,10 @@ impl Lanes {
         }));
     }
 
+    pub(in crate::service) fn skipped_by(&self, request: &str) -> Option<Option<String>> {
+        self.slots.values().find_map(|s| s.lane.skipped_by(request))
+    }
+
     pub(in crate::service) async fn find_held(
         &self,
         id: &str,
@@ -44,7 +48,8 @@ impl Lanes {
     ) -> Result<SkipTarget> {
         let mut by_key = None;
         for (key, slot) in self.slots.iter().filter(|(_, s)| s.lane.held().is_some()) {
-            match slot.lane.cause().await? {
+            let cause = slot.lane.cause().await?;
+            match cause {
                 Some(Cause::Message(msg)) if is_msg_id && msg.env.id == id => {
                     return Ok(if slot.running {
                         SkipTarget::Busy
@@ -57,28 +62,46 @@ impl Lanes {
                         }
                     });
                 }
-                Some(_) if key == id => by_key = Some((key.clone(), slot)),
+                Some(Cause::Message(msg)) if key == id => {
+                    by_key = Some((key.clone(), slot, Some(msg)));
+                }
+                Some(_) if key == id => by_key = Some((key.clone(), slot, None)),
                 _ => {}
             }
         }
         Ok(match by_key {
-            Some((_, slot)) if slot.running => SkipTarget::Busy,
-            Some((key, slot)) if slot.lane.doubt().is_some() => SkipTarget::Doubt(key),
-            Some((key, _)) => SkipTarget::Entry { key },
+            Some((_, slot, _)) if slot.running => SkipTarget::Busy,
+            Some((key, slot, _)) if slot.lane.doubt().is_some() => SkipTarget::Doubt(key),
+            Some((key, _, Some(msg))) => SkipTarget::Message {
+                key,
+                msg: Box::new(msg),
+            },
+            Some((key, _, None)) => SkipTarget::Entry { key },
             None => SkipTarget::None,
         })
     }
 
+    /// Pop the held entry for `request`. Returns `Ok(false)` if an unsent effect entered
+    /// doubt during flush, holding the lane instead of terminating the service.
     pub(in crate::service) async fn skip_done(
         &mut self,
         key: &str,
+        request: &str,
         msg: Option<&Message>,
-        waits: &mut Waits,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(lane) = self.slots.get(key).map(|s| s.lane.clone()) else {
-            return Ok(());
+            return Ok(true);
         };
-        lane.done().await?;
+        if let Err(err) = lane
+            .skip_done(request, msg.map(|m| m.env.id.as_str()))
+            .await
+        {
+            if lane.doubt().is_some() {
+                self.sync_hold(key, &lane);
+                return Ok(false);
+            }
+            return Err(err);
+        }
         if let Some(slot) = self.slots.get_mut(key) {
             slot.again = None;
         }
@@ -97,11 +120,16 @@ impl Lanes {
                 s.trim(history);
             }
         });
-        self.settle_lane(key, lane.take_handed_to(), waits).await
+        self.settle_lane(key, lane.take_handed_to()).await?;
+        Ok(true)
     }
 
     pub(in crate::service) fn check(&mut self) -> Option<Check> {
-        let refused = self.warn.reread();
+        let refused = self
+            .warn_override
+            .is_none()
+            .then(|| self.warn.reread())
+            .flatten();
         if !self.used && refused.is_none() {
             return None;
         }
@@ -137,9 +165,30 @@ impl Lanes {
             Check::ok("lanes", detail)
         })
     }
+
+    pub(in crate::service) async fn sweep_closed(&mut self) -> Result<()> {
+        let closed: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.unswept())
+            .map(|(k, s)| (k.clone(), s.lane.clone()))
+            .collect();
+        for (key, lane) in closed {
+            lane.sweep().await?;
+            self.sync_wait(&key);
+        }
+        self.schedule_sweep();
+        Ok(())
+    }
+
+    pub(super) fn schedule_sweep(&mut self) {
+        let any = self.slots.values().any(Slot::unswept);
+        let delay = self.retry.max(chrono::Duration::seconds(1));
+        self.next_sweep = any.then(|| self.hub.clock().now() + delay);
+    }
 }
 
-pub(super) async fn run_step<U: Unit>(
+async fn run_step<U: Unit>(
     unit_name: &str,
     hub: Arc<dyn Hub>,
     unit: Arc<U>,
@@ -170,7 +219,14 @@ pub(super) async fn run_step<U: Unit>(
             if let Handled::Refused(why) = &handled {
                 tracing::warn!(unit = %unit_name, lane = %key, %why, "refused");
             }
-            lane.done().await?;
+            if let Err(err) = lane.done().await {
+                if let Some(why) = lane.doubt().and_then(|_| lane.held()) {
+                    tracing::warn!(unit = %unit_name, lane = %key, %why, "lane held by effect in doubt");
+                    status.send_modify(|s| _ = s.held_lanes.insert(key.to_owned(), why));
+                    return Ok(());
+                }
+                return Err(err);
+            }
             let record = match cause {
                 Cause::Message(m) => Some((m.place, m.env.id, handled)),
                 _ => None,

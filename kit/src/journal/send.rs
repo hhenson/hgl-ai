@@ -105,7 +105,7 @@ impl Lane {
         self.send().await?;
         let _one = self.writing.lock().await;
         loop {
-            let (revision, taken, handed) = {
+            let (revision, taken, handed, skipped) = {
                 let Kept {
                     record,
                     revision,
@@ -121,8 +121,19 @@ impl Lane {
                 if busy || owing || record.hold.is_some() {
                     return Ok(false);
                 }
-                (revision, record.taken.clone(), record.handed.clone())
+                (
+                    revision,
+                    record.taken.clone(),
+                    record.handed.clone(),
+                    record.skipped.clone(),
+                )
             };
+            if let Some((req, _)) = &skipped {
+                let rec = format!("doc.{}.override.{req}", self.unit);
+                if self.hub.doc_get(&rec).await?.is_none() {
+                    return Ok(false);
+                }
+            }
             for mark in taken.values() {
                 let (who, durable) = (self.hub.identity(), &self.unit);
                 if !self.hub.settled(who, durable, &mark.place).await? {

@@ -55,6 +55,13 @@ impl Slot {
         !self.running && self.lane.closed() && !self.lane.gone() && !self.lane.has_entry()
     }
 
+    fn can_retry(&self) -> bool {
+        !self.running
+            && self.lane.has_entry()
+            && self.lane.held().is_some()
+            && self.lane.doubt().is_none()
+    }
+
     fn order(&self) -> (bool, (u64, u64)) {
         let pos = match self.lane.head_evt_seq() {
             Some(seq) => (seq, 0),
@@ -79,6 +86,7 @@ pub(super) struct Lanes {
     next_ticket: u64,
     next_sweep: Option<Time>,
     slots: BTreeMap<String, Slot>,
+    pending_waits: Vec<(String, Arc<Lane>, oneshot::Receiver<()>)>,
 }
 
 impl Lanes {
@@ -100,7 +108,9 @@ impl Lanes {
             tracing::warn!(%why, "starting");
         }
         let mut lane_warn = Count::new(file, "lane_warn", DEFAULT_WARN, WARN);
-        lane_warn.reread();
+        if warn.is_none() {
+            lane_warn.reread();
+        }
         Self {
             hub,
             unit,
@@ -116,6 +126,7 @@ impl Lanes {
             next_ticket: 0,
             next_sweep: None,
             slots: BTreeMap::new(),
+            pending_waits: Vec::new(),
         }
     }
 
@@ -127,8 +138,22 @@ impl Lanes {
         self.at_once
     }
 
-    pub(super) fn is_running(&self, key: &str) -> bool {
-        self.slots.get(key).is_some_and(|s| s.running)
+    pub(super) fn is_busy_or_held(&self, key: &str) -> bool {
+        self.slots
+            .get(key)
+            .is_some_and(|s| s.running || s.lane.held().is_some())
+    }
+
+    pub(super) fn drain_waits(&mut self, waits: &mut Waits) {
+        for (key, lane, rx) in self.pending_waits.drain(..) {
+            waits.push(Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = rx => WaitDone { key, result: None },
+                    res = lane.wait() => WaitDone { key, result: Some(res) },
+                }
+            }));
+        }
     }
 
     fn assign_ticket(&mut self, key: &str) {
@@ -144,54 +169,56 @@ impl Lanes {
         }
     }
 
-    fn insert_lane(&mut self, key: &str, lane: Arc<Lane>, sync: bool, waits: &mut Waits) {
+    fn sync_hold(&mut self, key: &str, lane: &Lane) {
+        let held = lane.held();
+        let again = (held.is_some() && lane.has_entry() && lane.doubt().is_none())
+            .then(|| self.hub.clock().now() + self.retry);
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.again = again;
+        }
+        self.status.send_modify(|s| match held {
+            Some(why) => _ = s.held_lanes.insert(key.to_owned(), why),
+            None => _ = s.held_lanes.remove(key),
+        });
+    }
+
+    fn insert_lane(&mut self, key: &str, lane: Arc<Lane>, sync: bool) {
         self.used = true;
         if let Some(seq) = lane.head_evt_seq() {
             self.last_evt_seq = self.last_evt_seq.max(seq);
         }
-        let held = lane.held();
-        let again =
-            (held.is_some() && lane.doubt().is_none()).then(|| self.hub.clock().now() + self.retry);
-        if let Some(why) = held {
-            self.status
-                .send_modify(|s| _ = s.held_lanes.insert(key.to_owned(), why));
-        }
         self.slots.insert(
             key.to_owned(),
             Slot {
-                lane,
+                lane: lane.clone(),
                 running: false,
                 dirty: false,
-                again,
+                again: None,
                 ticket: None,
                 cancel_wait: None,
             },
         );
+        self.sync_hold(key, &lane);
         self.assign_ticket(key);
         if sync {
-            self.sync_wait(key, waits);
+            self.sync_wait(key);
         }
     }
 
     /// List `doc.<unit>.lane.` once at start, open each lane, send unsent effects and sweep
     /// closed ones.
-    pub(super) async fn start(&mut self, waits: &mut Waits) -> Result<()> {
+    pub(super) async fn start(&mut self) -> Result<()> {
         if self.started {
             return Ok(());
         }
         self.started = true;
         for key in journal::lanes(&*self.hub, &self.unit).await? {
-            self.open_slot(&key, false, waits).await?;
+            self.open_slot(&key, false).await?;
         }
-        self.sweep_closed(waits).await
+        self.sweep_closed().await
     }
 
-    async fn open_slot(
-        &mut self,
-        key: &str,
-        keep_empty: bool,
-        waits: &mut Waits,
-    ) -> Result<Option<Arc<Lane>>> {
+    async fn open_slot(&mut self, key: &str, keep_empty: bool) -> Result<Option<Arc<Lane>>> {
         if let Some(slot) = self.slots.get(key) {
             return Ok(Some(slot.lane.clone()));
         }
@@ -200,23 +227,23 @@ impl Lanes {
         let ret = if !keep_empty && lane.gone() && !lane.has_entry() {
             None
         } else {
-            self.insert_lane(key, lane.clone(), !keep_empty, waits);
+            self.insert_lane(key, lane.clone(), !keep_empty);
             Some(lane)
         };
-        self.poke_handed(handed, waits).await?;
+        self.poke_handed(handed).await?;
         Ok(ret)
     }
 
-    pub(super) async fn take(&mut self, key: &str, msg: &Message, waits: &mut Waits) -> Result<()> {
+    pub(super) async fn take(&mut self, key: &str, msg: &Message) -> Result<()> {
         if msg.place.stream == EVENTS {
             self.last_evt_seq = self.last_evt_seq.max(msg.place.seq);
         }
-        let lane = self.open_slot(key, true, waits).await?.expect("kept open");
+        let lane = self.open_slot(key, true).await?.expect("kept open");
         lane.take(msg).await?;
         Ok(())
     }
 
-    pub(super) async fn after_ack(&mut self, key: &str, waits: &mut Waits) -> Result<()> {
+    pub(super) async fn after_ack(&mut self, key: &str) -> Result<()> {
         if let Some(slot) = self.slots.get(key)
             && !slot.running
             && slot.lane.closed()
@@ -225,24 +252,21 @@ impl Lanes {
             slot.lane.clone().sweep().await?;
         }
         self.assign_ticket(key);
-        self.sync_wait(key, waits);
+        self.sync_wait(key);
         self.schedule_sweep();
         Ok(())
     }
 
-    pub(super) async fn open_for_unskip(
-        &mut self,
-        key: &str,
-        waits: &mut Waits,
-    ) -> Result<Arc<Lane>> {
-        Ok(self.open_slot(key, true, waits).await?.expect("kept open"))
+    pub(super) async fn open_for_unskip(&mut self, key: &str) -> Result<Arc<Lane>> {
+        Ok(self.open_slot(key, true).await?.expect("kept open"))
     }
 
-    pub(super) async fn after_unskip(&mut self, key: &str, waits: &mut Waits) -> Result<()> {
+    pub(super) async fn after_unskip(&mut self, key: &str) -> Result<()> {
         let Some(lane) = self.slots.get(key).map(|s| s.lane.clone()) else {
             return Ok(());
         };
-        self.settle_lane(key, lane.take_handed_to(), waits).await
+        self.sync_hold(key, &lane);
+        self.settle_lane(key, lane.take_handed_to()).await
     }
 
     /// Next lane eligible to start a step: unheld before held retries, in EVT order.
@@ -264,16 +288,23 @@ impl Lanes {
             .map(|(k, _)| k.clone())
     }
 
-    pub(super) fn next_retry(&self) -> Option<Time> {
-        self.slots
-            .values()
-            .filter(|s| !s.running && s.lane.held().is_some() && s.lane.doubt().is_none())
-            .filter_map(|s| s.again)
-            .chain(self.next_sweep)
-            .min()
+    /// Earliest wake for a held-lane retry (only when a step can start) or a deferred sweep.
+    pub(super) fn next_wake(&self, can_start: bool) -> Option<Time> {
+        let retry = can_start.then(|| {
+            self.slots
+                .values()
+                .filter(|s| s.can_retry())
+                .filter_map(|s| s.again)
+                .min()
+        });
+        retry.flatten().into_iter().chain(self.next_sweep).min()
     }
 
-    pub(super) async fn finish_step(&mut self, done: StepDone, waits: &mut Waits) -> Result<()> {
+    pub(super) fn sweep_due(&self, now: Time) -> bool {
+        self.next_sweep.is_some_and(|at| now >= at)
+    }
+
+    pub(super) async fn finish_step(&mut self, done: StepDone) -> Result<()> {
         let Some(slot) = self.slots.get_mut(&done.key) else {
             return done.result;
         };
@@ -283,33 +314,18 @@ impl Lanes {
         if dirty {
             lane.refresh().await?;
         }
-        let held = lane.held();
-        let again =
-            (held.is_some() && lane.doubt().is_none()).then(|| self.hub.clock().now() + self.retry);
-        if let Some(slot) = self.slots.get_mut(&done.key) {
-            slot.again = again;
-        }
-        self.status.send_modify(|s| match held {
-            Some(why) => _ = s.held_lanes.insert(done.key.clone(), why),
-            None => _ = s.held_lanes.remove(&done.key),
-        });
-        self.settle_lane(&done.key, lane.take_handed_to(), waits)
-            .await
+        self.sync_hold(&done.key, &lane);
+        self.settle_lane(&done.key, lane.take_handed_to()).await
     }
 
-    async fn settle_lane(
-        &mut self,
-        key: &str,
-        handed: Vec<String>,
-        waits: &mut Waits,
-    ) -> Result<()> {
+    async fn settle_lane(&mut self, key: &str, handed: Vec<String>) -> Result<()> {
         self.assign_ticket(key);
-        self.sync_wait(key, waits);
-        self.poke_handed(handed, waits).await?;
-        self.sweep_closed(waits).await
+        self.sync_wait(key);
+        self.poke_handed(handed).await?;
+        self.sweep_closed().await
     }
 
-    pub(super) async fn finish_wait(&mut self, done: WaitDone, waits: &mut Waits) -> Result<()> {
+    pub(super) async fn finish_wait(&mut self, done: WaitDone) -> Result<()> {
         let Some(res) = done.result else {
             return Ok(());
         };
@@ -318,11 +334,11 @@ impl Lanes {
         }
         res?;
         self.assign_ticket(&done.key);
-        self.sync_wait(&done.key, waits);
+        self.sync_wait(&done.key);
         Ok(())
     }
 
-    fn sync_wait(&mut self, key: &str, waits: &mut Waits) {
+    fn sync_wait(&mut self, key: &str) {
         let Some(slot) = self.slots.get_mut(key) else {
             return;
         };
@@ -330,25 +346,22 @@ impl Lanes {
             self.slots.remove(key);
             return;
         }
+        if slot.again.is_none() && slot.can_retry() {
+            slot.again = Some(self.hub.clock().now() + self.retry);
+        }
         if slot.lane.has_waits() && !slot.lane.closed() {
             if slot.cancel_wait.is_none() {
                 let (tx, rx) = oneshot::channel();
                 slot.cancel_wait = Some(tx);
-                let (lane, key) = (slot.lane.clone(), key.to_owned());
-                waits.push(Box::pin(async move {
-                    tokio::select! {
-                        biased;
-                        _ = rx => WaitDone { key, result: None },
-                        res = lane.wait() => WaitDone { key, result: Some(res) },
-                    }
-                }));
+                self.pending_waits
+                    .push((key.to_owned(), slot.lane.clone(), rx));
             }
         } else {
             slot.cancel_wait = None;
         }
     }
 
-    async fn poke_handed(&mut self, targets: Vec<String>, waits: &mut Waits) -> Result<()> {
+    async fn poke_handed(&mut self, targets: Vec<String>) -> Result<()> {
         let mut queue: VecDeque<String> = targets.into();
         while let Some(target) = queue.pop_front() {
             if let Some(slot) = self.slots.get_mut(&target) {
@@ -357,36 +370,16 @@ impl Lanes {
                 } else {
                     slot.lane.clone().refresh().await?;
                     self.assign_ticket(&target);
-                    self.sync_wait(&target, waits);
+                    self.sync_wait(&target);
                 }
             } else {
                 let lane = Arc::new(Lane::open(self.hub.clone(), &self.unit, &target).await?);
                 queue.extend(lane.take_handed_to());
                 if !lane.gone() || lane.has_entry() {
-                    self.insert_lane(&target, lane, true, waits);
+                    self.insert_lane(&target, lane, true);
                 }
             }
         }
         Ok(())
-    }
-
-    pub(super) async fn sweep_closed(&mut self, waits: &mut Waits) -> Result<()> {
-        let closed: Vec<_> = self
-            .slots
-            .iter()
-            .filter(|(_, s)| s.unswept())
-            .map(|(k, s)| (k.clone(), s.lane.clone()))
-            .collect();
-        for (key, lane) in closed {
-            lane.sweep().await?;
-            self.sync_wait(&key, waits);
-        }
-        self.schedule_sweep();
-        Ok(())
-    }
-
-    fn schedule_sweep(&mut self) {
-        let any = self.slots.values().any(Slot::unswept);
-        self.next_sweep = any.then(|| self.hub.clock().now() + self.retry);
     }
 }
