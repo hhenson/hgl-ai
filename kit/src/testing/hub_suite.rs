@@ -34,10 +34,16 @@ pub trait Fixture: Send + Sync {
     async fn inject_note(&self, subject: &str, note: &Message);
     /// Store `bytes` as they are, under no id that the hub knows a repeat by.
     async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
+    /// Store `reply` on `subject` as an older program does: with the binding of its
+    /// request and without the sequence.
+    async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message);
     /// Drop the record at `place`, as its age or a purge does.
     async fn remove(&self, place: &Place);
     /// Delete `stream` with all that it holds, and make it again as it was made.
     async fn remake(&self, stream: &str);
+    /// End the duplicate window of a request stored at the given fixture
+    /// time, keeping sequence order and later replies.
+    async fn expire_requests(&self, stored: crate::Time);
     /// How long an id is admitted once in `stream`.
     async fn window(&self, stream: &str) -> Duration;
     /// Check the first delivery against the hub before advancing the clock.
@@ -58,6 +64,7 @@ pub struct Memory {
 impl Default for Memory {
     fn default() -> Self {
         let (hub, clock) = MemoryHub::scripted();
+        hub.keep_receipts();
         hub.grant("noter", "note.>");
         hub.reads("seat-host", &["note.>".into()]);
         hub.only("req.answerer.add", &["asker"]);
@@ -89,12 +96,20 @@ impl Fixture for Memory {
         self.hub.inject(subject, bytes)
     }
 
+    async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
+        self.hub.inject_reply(subject, binding, reply.clone());
+    }
+
     async fn remove(&self, place: &Place) {
         self.hub.remove(place);
     }
 
     async fn remake(&self, stream: &str) {
         self.hub.remake_stream(stream);
+    }
+
+    async fn expire_requests(&self, stored: crate::Time) {
+        self.clock.set(stored + DUPLICATE_WINDOW);
     }
 
     /// Of every stream: the hub in memory shows it by its clock (`hub/memory.rs`).
@@ -171,6 +186,10 @@ pub async fn run(f: &dyn Fixture) {
     refuses_what_no_reader_reads(f).await;
     keeps_a_deadline_in_whole_seconds(f).await;
     Box::pin(crate::lease::suite::run(f)).await;
+    // Last, since this resets the request stream on JetStream.
+    Box::pin(answers_once_per_record(f)).await;
+    Box::pin(forwards_each_request_record(f)).await;
+    Box::pin(hears_older_programs(f)).await;
 }
 
 async fn next(d: &mut Deliveries) -> Delivery {
@@ -1557,6 +1576,246 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
     }
+}
+
+pub async fn answers_once_per_record(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let until = || f.clock().now() + chrono::Duration::minutes(1);
+    for id in ["old-refusal", "slow-first"] {
+        let ask = || Draft::new("req.answerer.add", json!({"a": 7})).id(id);
+        let value = |v: &str| Reply::value(json!(v)).body(id);
+        let mut requests = unit.requests("answerer").await.unwrap();
+        let stored = f.clock().now();
+        let expired = asker.request(ask(), stored).await.unwrap();
+        assert_eq!(expired, Answer::NoAnswer { id: id.into() });
+        let delivery = next(&mut requests).await;
+        let first = delivery.message.as_ref().unwrap().clone();
+        f.clock().advance(chrono::Duration::seconds(1));
+        if id == "old-refusal" {
+            let late = Reply::refused(crate::way::LATE).body(id);
+            unit.answer(&first, late.clone()).await.unwrap();
+            unit.answer_once(&first, value("duplicate")).await.unwrap();
+            assert_eq!(reply(asker.request(ask(), until()).await).body, late);
+        }
+        delivery.ack().await.unwrap();
+        drop(requests);
+        f.expire_requests(stored).await;
+
+        let mut requests = unit.requests("answerer").await.unwrap();
+        let serve = async {
+            let delivery = next(&mut requests).await;
+            let second = delivery.message.as_ref().unwrap();
+            assert!(second.place.seq > first.place.seq);
+            assert_eq!(second.env.reply, first.env.reply);
+            if id == "old-refusal" {
+                // Even on a newer record a late refusal must leave the subject alone.
+                unit.answer_once(second, Reply::refused(crate::way::LATE).body(id))
+                    .await
+                    .unwrap();
+            }
+            unit.answer_once(second, value("second")).await.unwrap();
+            unit.answer_once(second, value("duplicate")).await.unwrap();
+            unit.answer_once(&first, value("delayed")).await.unwrap();
+            delivery
+        };
+        let (answer, delivery) = tokio::join!(asker.request(ask(), until()), serve);
+        assert_eq!(reply(answer).body, value("second"));
+        assert_eq!(
+            reply(asker.request(ask(), until()).await).body,
+            value("second")
+        );
+        delivery.ack().await.unwrap();
+        // An acknowledgement removes the work, but the duplicate receipt
+        // still points at the same reply. No reader handles this retry.
+        drop(requests);
+        assert_eq!(
+            reply(asker.request(ask(), until()).await).body,
+            value("second")
+        );
+        let second = delivery.message.as_ref().unwrap();
+        unit.replace_reply(&second.reply_target().unwrap(), value("replacement"))
+            .await
+            .unwrap();
+        unit.answer_once(second, value("duplicate")).await.unwrap();
+        assert_eq!(
+            reply(asker.request(ask(), until()).await).body,
+            value("replacement")
+        );
+    }
+}
+
+/// A pass of the first record delayed until the original id expires
+/// must not consume the pass of the second record under the same id.
+async fn forwards_each_request_record(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let router = f.connect("per-host.host-a").await;
+    let host = f.connect("per-host.host-b").await;
+    let id = "delayed-pass";
+    let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
+    let stored = f.clock().now();
+    let mut shared = router.requests("per-host").await.unwrap();
+    assert!(matches!(
+        asker.request(ask(), stored).await.unwrap(),
+        Answer::NoAnswer { .. }
+    ));
+    let delivery = next(&mut shared).await;
+    let first = delivery.message.as_ref().unwrap().clone();
+    delivery.ack().await.unwrap();
+    drop(shared);
+    f.expire_requests(stored).await;
+
+    let mut copies = host.addressed_requests("per-host").await.unwrap();
+    let delayed = router.pass(&first, "host-b").await.unwrap();
+    let copy = next(&mut copies).await;
+    assert_eq!(copy.place(), &delayed.place);
+    host.answer_once(
+        copy.message.as_ref().unwrap(),
+        Reply::value(json!("first")).body(id),
+    )
+    .await
+    .unwrap();
+    copy.ack().await.unwrap();
+
+    let mut shared = router.requests("per-host").await.unwrap();
+    let until = f.clock().now() + chrono::Duration::minutes(1);
+    let serve = async {
+        let original = next(&mut shared).await;
+        let second = original.message.as_ref().unwrap();
+        assert!(second.place.seq > first.place.seq);
+        let sent = router.pass(second, "host-b").await.unwrap();
+        assert!(!sent.duplicate);
+        assert_ne!(sent.place, delayed.place);
+        let retry = router.pass(second, "host-b").await.unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.place, sent.place);
+        original.ack().await.unwrap();
+        let copy = next(&mut copies).await;
+        assert_eq!(copy.place(), &sent.place);
+        let passed = copy.message.as_ref().unwrap();
+        assert_eq!(passed.env.origin, Some(second.place.seq));
+        host.answer_once(passed, Reply::value(json!("second")).body(id))
+            .await
+            .unwrap();
+        copy.ack().await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(asker.request(ask(), until), serve);
+    assert_eq!(reply(answer).body["value"], "second");
+    assert_eq!(
+        reply(asker.request(ask(), until).await).body["value"],
+        "second"
+    );
+}
+
+/// Hosts are upgraded one after the other, so an older program answers, passes and has
+/// saved targets beside this one. It writes no request sequence.
+async fn hears_older_programs(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let until = || f.clock().now() + chrono::Duration::minutes(1);
+    let value = |id: &str, v: &str| Reply::value(json!(v)).body(id);
+    let answer = async |target: &ReplyTarget, body: Value| {
+        let (env, body) = Draft::new("reply.answerer.add", body).stamp("answerer", f.clock());
+        let place = Place::new("", 0);
+        let reply = Message { env, body, place };
+        f.inject_reply(target.subject(), &target.binding, &reply)
+            .await;
+    };
+
+    // Its reply, and one to a target that it saved.
+    for id in ["older-reply", "older-target"] {
+        let ask = || Draft::new("req.answerer.add", json!({"a": 7})).id(id);
+        let mut requests = unit.requests("answerer").await.unwrap();
+        let serve = async {
+            let delivery = next(&mut requests).await;
+            let request = delivery.message.as_ref().unwrap();
+            let target = request.reply_target().unwrap();
+            if id == "older-reply" {
+                answer(&target, value(id, "older")).await;
+                // Given again to this program, the record has its answer.
+                unit.answer_once(request, value(id, "newer")).await.unwrap();
+            } else {
+                let mut saved = serde_json::to_value(&target).unwrap();
+                assert!(saved.as_object_mut().unwrap().remove("origin").is_some());
+                let saved: ReplyTarget = serde_json::from_value(saved).unwrap();
+                unit.replace_reply(&saved, value(id, "older"))
+                    .await
+                    .unwrap();
+            }
+            delivery.ack().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(asker.request(ask(), until()), serve);
+        assert_eq!(reply(answer).body, value(id, "older"));
+        let again = asker.request(ask(), until()).await;
+        assert_eq!(reply(again).body, value(id, "older"));
+    }
+
+    // Its late reply to a record is not one to other content under the id.
+    let id = "older-content";
+    let stored = f.clock().now();
+    let mut requests = unit.requests("answerer").await.unwrap();
+    let ask = |n: u32| Draft::new("req.answerer.add", json!({"a": n})).id(id);
+    let expired = asker.request(ask(7), stored).await.unwrap();
+    assert_eq!(expired, Answer::NoAnswer { id: id.into() });
+    let delivery = next(&mut requests).await;
+    let target = delivery.message.as_ref().unwrap().reply_target().unwrap();
+    delivery.ack().await.unwrap();
+    drop(requests);
+    f.clock().advance(chrono::Duration::seconds(1));
+    answer(&target, value(id, "older")).await;
+    f.expire_requests(stored).await;
+    let other = asker.request(ask(8), until()).await;
+    assert!(matches!(other, Err(HubError::Invalid(_))), "{other:?}");
+    // The second record is done with: no later test is given it.
+    let mut requests = unit.requests("answerer").await.unwrap();
+    next(&mut requests).await.ack().await.unwrap();
+    drop(requests);
+
+    // Its pass, under an id whose earlier record has a reply with its sequence.
+    let id = "older-pass";
+    let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
+    let router = f.connect("per-host.host-a").await;
+    let host = f.connect("per-host.host-b").await;
+    let stored = f.clock().now();
+    let mut shared = router.requests("per-host").await.unwrap();
+    let expired = asker.request(ask(), stored).await.unwrap();
+    assert_eq!(expired, Answer::NoAnswer { id: id.into() });
+    let first = next(&mut shared).await;
+    f.clock().advance(chrono::Duration::seconds(1));
+    let request = first.message.as_ref().unwrap();
+    router.answer(request, value(id, "first")).await.unwrap();
+    first.ack().await.unwrap();
+    drop(shared);
+    f.expire_requests(stored).await;
+
+    let mut shared = router.requests("per-host").await.unwrap();
+    let mut copies = host.addressed_requests("per-host").await.unwrap();
+    f.clock().advance(chrono::Duration::milliseconds(1));
+    let serve = async {
+        let original = next(&mut shared).await;
+        let pass = original.message.as_ref().unwrap().to_host("host-b");
+        let pass = pass.unwrap();
+        let place = f.inject(&pass.env.request_subject(), pass.encode()).await;
+        original.ack().await.unwrap();
+        let copy = next(&mut copies).await;
+        assert_eq!(copy.place(), &place);
+        let passed = copy.message.as_ref().unwrap();
+        assert_eq!(passed.env.origin, None);
+        // The first record's reply does not count as one to this pass. Its own does.
+        for v in ["second", "duplicate"] {
+            host.answer_once(passed, value(id, v)).await.unwrap();
+        }
+        copy.ack().await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(asker.request(ask(), until()), serve);
+    assert_eq!(reply(answer).body, value(id, "second"));
+    // The first record given again does not undo the later reply, which has no sequence.
+    router
+        .answer_once(request, value(id, "delayed"))
+        .await
+        .unwrap();
+    let again = asker.request(ask(), until()).await;
+    assert_eq!(reply(again).body, value(id, "second"));
 }
 
 pub async fn rejects_malformed_binding_without_replacing_reply(f: &dyn Fixture) {

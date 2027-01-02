@@ -168,3 +168,43 @@ async fn a_document_that_comes_after_the_next_owner_is_refused() {
     new.done().await.unwrap();
     assert_eq!(inputs(&worker).await, [""; 0]);
 }
+
+/// Its handler keeps the message in a lane, and is past it only then.
+struct Keeping;
+
+#[async_trait::async_trait]
+impl crate::Unit for Keeping {
+    async fn handle(&self, ctx: &crate::Ctx, m: &Message) -> crate::Handled {
+        let take = async {
+            Lane::open(ctx.hub.clone(), "worker", "a")
+                .await?
+                .take(m)
+                .await
+        };
+        match take.await {
+            Ok(_) => crate::Handled::Done,
+            Err(e) => crate::Handled::Stuck(e.to_string()),
+        }
+    }
+}
+
+/// The hub that a handler has passes on what the journal needs.
+#[tokio::test]
+async fn a_handler_keeps_a_large_message_in_its_lane() {
+    let (hub, clock) = MemoryHub::scripted();
+    let worker = Arc::new(hub.connect("worker"));
+    let mut running = crate::Service::new("worker", "v1", worker.clone())
+        .boot(clock.now(), None)
+        .consume(&["evt.feed.go"])
+        .start(Keeping)
+        .await
+        .unwrap();
+    let go = Draft::new("evt.feed.go", large("go"));
+    hub.connect("feed").publish(go).await.unwrap();
+    let status = running
+        .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+        .await;
+    assert_eq!(status.stuck, None);
+    assert_eq!(inputs(&worker).await.len(), 1);
+    running.stop().await.unwrap();
+}

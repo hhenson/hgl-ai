@@ -51,7 +51,7 @@ use async_nats::jetstream::{
 };
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
 use sha2::Digest;
 
@@ -60,15 +60,14 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, DocWrite, Draft, EVENTS, EventStep,
     EventsFence, ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES,
-    NoteInbox, NoteTarget, Place, ReplyTarget, Result, Revision, Revisions, Seat, SendReceipt,
-    StreamState, UnreadDoc, ack_wait, binding, bucket_made_again, check_durable,
-    check_event_filters, check_inbox_filters, check_kv_key, check_limit, check_message_stream,
-    check_name, control_inbox_filters, covers, event_step, expiring_control_filters,
-    expiring_note_filters, first_after, gap_before, is_host, is_sender, is_token, matches,
-    needs_host, reply_kind, returns, stream_and_subject, unit_of,
+    NoteInbox, NoteTarget, Place, ReplyTarget, ReplyWrite, Result, Revision, Revisions, Seat,
+    SendReceipt, StreamState, UnreadDoc, ack_wait, another_request, binding, bucket_made_again,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
+    check_message_stream, check_name, control_inbox_filters, covers, event_step,
+    expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_reply_to,
+    is_sender, is_token, matches, needs_host, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
-use crate::way::is_late;
 
 mod direct;
 mod held;
@@ -115,6 +114,20 @@ pub const USER_INFO: &str = "$SYS.REQ.USER.INFO";
 /// The header of a reply that binds it to what its request fixed: the hex SHA-256 of
 /// the request's fixed envelope and body ([`binding`]).
 pub const REQUEST_HEADER: &str = "Hgl-Request";
+/// Original REQ sequence on passes and replies, independent of the content binding. An
+/// older program writes none.
+const REQUEST_SEQ: &str = "Hgl-Request-Sequence";
+
+/// The request sequence that `headers` give, `None` without the header. One that cannot be
+/// read is an error: only a missing one is an older program's.
+fn request_seq(headers: Option<&async_nats::HeaderMap>) -> Result<Option<u64>, String> {
+    let Some(seq) = headers.and_then(|h| h.get(REQUEST_SEQ)) else {
+        return Ok(None);
+    };
+    let seq = seq.as_str();
+    let read = seq.parse().map(Some);
+    read.map_err(|e| format!("{REQUEST_SEQ} {seq:?}: {e}"))
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest single pull; a longer wait is a pull again, so a reconnect is noticed.
@@ -636,6 +649,19 @@ impl Conn {
     async fn stream(&self, name: &str) -> Result<jetstream::stream::Stream<()>> {
         let stream = self.js.get_stream_no_info(name).await;
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
+    }
+
+    async fn last_for_subject(&self, stream: &str, filter: &str) -> Result<Option<StreamMessage>> {
+        let subject = format!("{API_PREFIX}.DIRECT.GET.{stream}.{filter}");
+        let stream = self.stream(stream).await?;
+        self.retry(&subject, || async {
+            match stream.direct_get_last_for_subject(filter).await {
+                Ok(m) => Ok(Some(m)),
+                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
+                Err(e) => Err(self.failed(&format!("reading the last of {filter}"), e)),
+            }
+        })
+        .await
     }
 
     /// What the hub says of stream `name` now: a request at each call.
@@ -1301,7 +1327,7 @@ impl NatsHub {
             return self.put_once(&subject, &msg.env.id, &msg).await;
         }
         let sent = self
-            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .put_where(&subject, &msg.env.id, &msg, None, None, expected)
             .await?;
         Ok(sent.expect("an event publish returns a receipt or a conflict"))
     }
@@ -1328,21 +1354,20 @@ impl NatsHub {
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
         let sent = self
-            .put_where(subject, msg_id, msg, headers, false, None)
+            .put_where(subject, msg_id, msg, headers, None, None)
             .await?;
         Ok(sent.expect("a put on no condition is stored"))
     }
 
-    /// [`Self::put_with`]; `first` stores it only where `subject` holds no message yet, by
-    /// the stream's own check of the last sequence of the subject in the step that stores
-    /// it. `None`: it held one.
+    /// As [`Self::put_with`], optionally checking the last subject sequence
+    /// atomically with storage. A mismatch returns `None`.
     async fn put_where(
         &self,
         subject: &str,
         msg_id: &str,
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
-        first: bool,
+        expected_subject: Option<u64>,
         expected_events_tail: Option<ExpectedTail>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
@@ -1368,9 +1393,9 @@ impl NatsHub {
             }
             None => publish,
         };
-        let publish = match first {
-            true => publish.expected_last_subject_sequence(0),
-            false => publish,
+        let publish = match expected_subject {
+            Some(seq) => publish.expected_last_subject_sequence(seq),
+            None => publish,
         };
         let what = format!("publishing {subject}");
         let conn = &self.conn;
@@ -1398,10 +1423,12 @@ impl NatsHub {
                 }
             }
             ack.map_err(|e| match e.kind() {
-                PublishErrorKind::WrongLastSequence if first => HubError::Conflict {
-                    key: subject.to_owned(),
-                    expected: 0,
-                },
+                PublishErrorKind::WrongLastSequence if expected_subject.is_some() => {
+                    HubError::Conflict {
+                        key: subject.to_owned(),
+                        expected: expected_subject.unwrap_or_default(),
+                    }
+                }
                 _ => conn.failed(&what, e),
             })
         };
@@ -1416,7 +1443,7 @@ impl NatsHub {
             conn.retry_operation(subject, send).await
         };
         let ack = match ack {
-            Err(HubError::Conflict { .. }) if first => return Ok(None),
+            Err(HubError::Conflict { .. }) if expected_subject.is_some() => return Ok(None),
             ack => ack?,
         };
         Ok(Some(SendReceipt {
@@ -1467,13 +1494,19 @@ impl NatsHub {
         }
     }
 
-    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+    async fn answer_to(&self, request: &Message, body: Value, write: ReplyWrite) -> Result<()> {
+        let write = write.for_body(&body);
         let mut target = request.reply_target()?;
         target.about.clone_from(&request.env.about);
-        self.answer_target(&target, body, first).await
+        self.answer_target(&target, body, write).await
     }
 
-    async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+    async fn answer_target(
+        &self,
+        target: &ReplyTarget,
+        body: Value,
+        write: ReplyWrite,
+    ) -> Result<()> {
         target.check()?;
         let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
@@ -1499,9 +1532,40 @@ impl NatsHub {
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_HEADER, target.binding.as_str());
-        self.put_where(subject, &reply.env.id, &reply, Some(headers), first, None)
-            .await
-            .map(drop)
+        if let Some(seq) = target.origin {
+            headers.insert(REQUEST_SEQ, seq.to_string().as_str());
+        }
+        loop {
+            let expected = match write {
+                ReplyWrite::Replace => None,
+                ReplyWrite::IfEmpty => Some(0),
+                ReplyWrite::Once => match self.conn.last_for_subject(REPLIES, subject).await? {
+                    None => Some(0),
+                    Some(last) => {
+                        let at = stored_place(REPLIES, last.sequence, last.time)?.accepted_at;
+                        match request_seq(Some(&last.headers)) {
+                            Ok(seq) if target.answered_by(seq, at) => return Ok(()),
+                            // No asker takes one whose sequence cannot be read.
+                            _ => Some(last.sequence),
+                        }
+                    }
+                },
+            };
+            let stored = self
+                .put_where(
+                    subject,
+                    &reply.env.id,
+                    &reply,
+                    Some(headers.clone()),
+                    expected,
+                    None,
+                )
+                .await?;
+            if stored.is_some() || !matches!(write, ReplyWrite::Once) {
+                return Ok(());
+            }
+            // Another writer won. Compare its request before trying again.
+        }
     }
 
     /// The store of `bucket`, opened once.
@@ -2529,6 +2593,32 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
     Ok((place, delivered))
 }
 
+/// The first of `replies`, those on the reply subject of the request `kind` of `id`, that is
+/// to its record `seq`. One to another record is passed over, as the last on the subject can
+/// be an older record's, and so is one that cannot be read.
+async fn first_reply(
+    mut replies: impl Stream<Item = Result<(async_nats::Message, Place)>> + Unpin,
+    kind: &str,
+    id: &str,
+    bound: &str,
+    seq: u64,
+) -> Result<Answer> {
+    while let Some(next) = replies.next().await {
+        let (m, place) = next?;
+        let headers = m.headers.as_ref();
+        let read = match request_seq(headers) {
+            Ok(tag) if !is_reply_to(tag, seq) => continue,
+            Ok(_) => Message::decode(&m.payload, place),
+            Err(why) => Err(why),
+        };
+        match read {
+            Ok(r) => return check_reply(r, headers, kind, id, bound),
+            Err(why) => tracing::warn!("a reply to {kind} {id} that is not read: {why}"),
+        }
+    }
+    Ok(Answer::NoAnswer { id: id.to_owned() })
+}
+
 /// The deadline covers publication (including retries) and the reply.
 async fn request_before(
     clock: &dyn Clock,
@@ -2563,7 +2653,7 @@ fn check_reply(
         .and_then(|h| h.get(REQUEST_HEADER))
         .map(|v| v.as_str());
     if of != Some(bound) {
-        return invalid(format!("{id} names another request to {kind}"));
+        return Err(another_request(id, kind));
     }
     Ok(Answer::Reply(Box::new(r)))
 }
@@ -2575,8 +2665,14 @@ fn delivery(
 ) -> Result<Delivery> {
     let subject = msg.subject.to_string();
     let (place, delivered) = place_of(&msg)?;
-    let message =
-        Message::decode_on(&subject, &msg.payload, place.clone()).map_err(|reason| Malformed {
+    let message = Message::decode_on(&subject, &msg.payload, place.clone())
+        .and_then(|mut m| {
+            if m.env.passed {
+                m.env.origin = request_seq(msg.headers.as_ref())?;
+            }
+            Ok(m)
+        })
+        .map_err(|reason| Malformed {
             subject: subject.clone(),
             place,
             bytes: msg.payload.to_vec(),
@@ -3356,21 +3452,19 @@ impl Hub for NatsHub {
         // The reply, there already for an ask again, or to come; the reader is made
         // within the wait, so its making does not outlast `until`.
         let wait = async {
-            publish.await?;
+            let sent = publish.await?;
             let config = pull::Config {
                 deliver_policy: DeliverPolicy::LastPerSubject,
                 filter_subject: reply.clone(),
                 ..Default::default()
             };
-            let mut replies = pulled(self.reader(REPLIES, config).await?);
-            while let Some(m) = replies.next().await {
+            let replies = pulled(self.reader(REPLIES, config).await?).map(|m| {
                 let m = m?;
-                match Message::decode(&m.payload, place_of(&m)?.0) {
-                    Ok(r) => return check_reply(r, m.headers.as_ref(), &subject, &id, &bound),
-                    Err(why) => tracing::warn!("a reply on {reply} that is not read: {why}"),
-                }
-            }
-            Ok(Answer::NoAnswer { id: id.clone() })
+                let place = place_of(&m)?.0;
+                Ok((m.message, place))
+            });
+            let seq = sent.place.seq;
+            first_reply(std::pin::pin!(replies), &subject, &id, &bound, seq).await
         };
         request_before(self.clock.as_ref(), until, &id, Box::pin(wait)).await
     }
@@ -3393,25 +3487,27 @@ impl Hub for NatsHub {
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         let msg = request.to_host(host)?;
-        // The first pass has the key that an earlier kit gives it.
-        let key = match msg.env.moves {
-            0 => format!("pass:{}:{}", msg.env.kind, msg.env.id),
-            n => format!("pass-{n}:{}:{}", msg.env.kind, msg.env.id),
-        };
-        self.put_once(&msg.env.request_subject(), &key, &msg).await
+        let key = request.pass_id();
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(REQUEST_SEQ, request.place.seq.to_string().as_str());
+        self.put_with(&msg.env.request_subject(), &key, &msg, Some(headers))
+            .await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        self.answer_to(request, body, first).await
+        self.answer_to(request, body, ReplyWrite::Replace).await
+    }
+
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, ReplyWrite::Once).await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body, true).await
+        self.answer_to(request, body, ReplyWrite::IfEmpty).await
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
-        self.answer_target(target, body, false).await
+        self.answer_target(target, body, ReplyWrite::Replace).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -3936,6 +4032,12 @@ impl Hub for NatsHub {
         self.consumer_keys(prefix, &query).await
     }
 
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
+        let query = direct::Prefix::new(prefix)?;
+        let listing = || KeyListing::part(self.key_listing_bytes, from);
+        self.consumer_listing(prefix, &query, listing).await
+    }
+
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         let query = direct::Prefix::new(prefix)?;
         let decode = |name: String, reply| {
@@ -4035,6 +4137,17 @@ impl NatsHub {
     }
 
     async fn consumer_keys(&self, prefix: &str, query: &direct::Prefix<'_>) -> Result<Vec<String>> {
+        let listing = || KeyListing::new(self.key_listing_bytes);
+        let all = self.consumer_listing(prefix, query, listing).await?;
+        Ok(all.names)
+    }
+
+    async fn consumer_listing(
+        &self,
+        prefix: &str,
+        query: &direct::Prefix<'_>,
+        listing: impl Fn() -> KeyListing,
+    ) -> Result<crate::KeyPart> {
         let (unit, keys) = (query.unit, query.keys);
         let config = pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
@@ -4059,7 +4172,7 @@ impl NatsHub {
                 )
                 .await?;
             // A key can come again, as what was done to it since.
-            let mut out = KeyListing::new(self.key_listing_bytes);
+            let mut out = listing();
             let whole = self.read_to_end(&reader, stream, &what, &mut backoff, |m| {
                 #[cfg(feature = "integration")]
                 self.key_reads[0].fetch_add(1, Ordering::Relaxed);
@@ -4076,7 +4189,7 @@ impl NatsHub {
                 Ok(false)
             });
             match whole.await {
-                Ok(true) => return Ok(out.names.into_iter().collect()),
+                Ok(true) => return out.finish(),
                 Ok(false) => incomplete += 1,
                 Err(e) => backoff.wait(&what, e).await?,
             }
@@ -4088,6 +4201,14 @@ impl NatsHub {
 struct KeyListing {
     names: BTreeSet<String>,
     remaining: usize,
+    /// Keep the first names that there is room for, and do not fail on more.
+    in_parts: bool,
+    from: Option<String>,
+    /// The first name known to have no room, or right after it where it was deleted. None at
+    /// or after this is retained.
+    next: Option<String>,
+    /// `next` is there and alone is over the budget, with nothing retained before it.
+    too_large: bool,
 }
 
 impl KeyListing {
@@ -4095,6 +4216,18 @@ impl KeyListing {
         Self {
             names: BTreeSet::new(),
             remaining: bytes,
+            in_parts: false,
+            from: None,
+            next: None,
+            too_large: false,
+        }
+    }
+
+    fn part(bytes: usize, from: Option<&str>) -> Self {
+        Self {
+            in_parts: true,
+            from: from.map(str::to_owned),
+            ..Self::new(bytes)
         }
     }
 
@@ -4108,17 +4241,53 @@ impl KeyListing {
         if !put {
             if let Some(old) = self.names.take(&name) {
                 self.remaining += Self::charge(old.capacity());
+            } else if self.next.as_ref() == Some(&name) {
+                // The next part begins after it, so that it is not asked for again. Written
+                // once more, it is in range and is judged anew.
+                self.next = Some(name + "\0");
+                self.too_large = false;
             }
-        } else if !self.names.contains(&name) {
-            self.remaining = self
-                .remaining
-                .checked_sub(Self::charge(name.capacity()))
-                .ok_or_else(|| {
-                    HubError::Invalid("document key listing exceeds memory limit".into())
-                })?;
+        } else if self.in_range(&name) && !self.names.contains(&name) {
+            let charge = Self::charge(name.capacity());
+            while self.remaining < charge {
+                if !self.in_parts {
+                    return Err(Self::over_limit());
+                }
+                // The last name makes room, whatever the order in which the hub gives them.
+                if self.names.last().is_none_or(|last| *last < name) {
+                    self.too_large = self.names.is_empty();
+                    self.next = Some(name);
+                    return Ok(());
+                }
+                let last = self.names.pop_last().expect("there is a last name");
+                self.remaining += Self::charge(last.capacity());
+                self.next = Some(last);
+                self.too_large = false;
+            }
+            self.remaining -= charge;
             self.names.insert(name);
         }
         Ok(())
+    }
+
+    fn over_limit() -> HubError {
+        HubError::Invalid("document key listing exceeds memory limit".into())
+    }
+
+    /// Fails where the first name in range alone is over the budget: no part can have it.
+    fn finish(self) -> Result<crate::KeyPart> {
+        if self.names.is_empty() && self.too_large {
+            return Err(Self::over_limit());
+        }
+        Ok(crate::KeyPart {
+            names: self.names.into_iter().collect(),
+            next: self.next,
+        })
+    }
+
+    fn in_range(&self, name: &str) -> bool {
+        self.from.as_deref().is_none_or(|from| name >= from)
+            && self.next.as_deref().is_none_or(|next| name < next)
     }
 }
 
@@ -4137,6 +4306,106 @@ mod tests {
         keys.update(name.clone(), false).unwrap();
         keys.update(name, true).unwrap();
         assert_eq!(keys.remaining, 0);
+    }
+
+    #[test]
+    fn a_listing_over_its_budget_gives_each_key_once_in_parts() {
+        let name = |i: usize| format!("doc.state.event.{i}");
+        let budget = 2 * KeyListing::charge(name(0).capacity());
+        // In whatever order the hub gives them.
+        for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 4, 0, 3, 1]] {
+            let (mut parts, mut from) = (Vec::new(), None::<String>);
+            loop {
+                let mut part = KeyListing::part(budget, from.as_deref());
+                for i in order {
+                    part.update(name(i), true).unwrap();
+                }
+                parts.push(part.names.into_iter().collect::<Vec<_>>());
+                from = part.next;
+                if from.is_none() {
+                    break;
+                }
+            }
+            let all = [
+                vec![name(0), name(1)],
+                vec![name(2), name(3)],
+                vec![name(4)],
+            ];
+            assert_eq!(parts, all, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_whose_keys_were_deleted_still_says_where_the_next_begins() {
+        let (a, b) = (String::from("doc.state.a"), String::from("doc.state.b"));
+        let budget = KeyListing::charge(a.capacity());
+        let mut part = KeyListing::part(budget, None);
+        part.update(a.clone(), true).unwrap();
+        part.update(b.clone(), true).unwrap();
+        part.update(a.clone(), false).unwrap();
+        let part = part.finish().unwrap();
+        assert!(part.names.is_empty());
+        assert_eq!(part.next, Some(b));
+    }
+
+    #[test]
+    fn a_name_over_the_budget_fails_only_the_part_that_it_begins() {
+        let [a, b, z] = ["doc.state.a", "doc.state.b", "doc.state.zzzzzz"].map(String::from);
+        let budget = 2 * KeyListing::charge(a.capacity());
+        let large = "z".repeat(budget);
+        let z = z + &large;
+        for order in [[&a, &b, &z], [&z, &b, &a], [&b, &z, &a], [&z, &a, &b]] {
+            let read = |from: Option<&str>| {
+                let mut part = KeyListing::part(budget, from);
+                for name in order {
+                    part.update(name.clone(), true).unwrap();
+                }
+                part
+            };
+            let first = read(None).finish().unwrap();
+            assert_eq!(first.names, [a.clone(), b.clone()]);
+            assert_eq!(first.next.as_ref(), Some(&z));
+            assert!(matches!(read(Some(&z)).finish(), Err(HubError::Invalid(_))));
+            // It went before the end of the read: the next part begins after it.
+            let mut gone = read(Some(&z));
+            gone.update(z.clone(), false).unwrap();
+            let gone = gone.finish().unwrap();
+            assert!(gone.names.is_empty());
+            assert!(gone.next.unwrap() > z);
+            // It went and came back.
+            let mut back = read(Some(&z));
+            for put in [false, true, false, true] {
+                back.update(z.clone(), put).unwrap();
+            }
+            assert!(matches!(back.finish(), Err(HubError::Invalid(_))));
+            let mut back = read(None);
+            back.update(z.clone(), false).unwrap();
+            back.update(z.clone(), true).unwrap();
+            let back = back.finish().unwrap();
+            assert_eq!((back.names, back.next), (first.names, first.next));
+        }
+    }
+
+    #[test]
+    fn names_of_unequal_size_make_the_same_part_in_any_order() {
+        let [a, b, c] = ["doc.state.a", "doc.state.bbbbbbbb", "doc.state.c"].map(String::from);
+        // Room for the first and the last, and not for the first two.
+        let budget = 2 * KeyListing::charge(a.capacity());
+        for order in [
+            [&a, &b, &c],
+            [&a, &c, &b],
+            [&b, &a, &c],
+            [&b, &c, &a],
+            [&c, &a, &b],
+            [&c, &b, &a],
+        ] {
+            let mut part = KeyListing::part(budget, None);
+            for name in order {
+                part.update(name.clone(), true).unwrap();
+            }
+            let part = part.finish().unwrap();
+            assert_eq!((part.names, part.next), (vec![a.clone()], Some(b.clone())));
+        }
     }
 
     #[cfg(feature = "integration")]
@@ -5828,6 +6097,60 @@ mod tests {
         for r in refused {
             assert!(matches!(r, Err(HubError::Invalid(_))), "{r:?}");
         }
+    }
+
+    #[test]
+    fn only_a_missing_request_sequence_is_an_older_programs() {
+        assert_eq!(request_seq(None), Ok(None));
+        let mut h = async_nats::HeaderMap::new();
+        assert_eq!(request_seq(Some(&h)), Ok(None));
+        h.insert(REQUEST_SEQ, "7");
+        assert_eq!(request_seq(Some(&h)), Ok(Some(7)));
+        for bad in ["", "x", "-1", "18446744073709551616"] {
+            h.insert(REQUEST_SEQ, bad);
+            assert!(request_seq(Some(&h)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Each has the binding of the ask, so only its sequence tells it from the answer.
+    #[tokio::test]
+    async fn an_asker_passes_over_replies_with_another_or_an_unreadable_sequence() {
+        let clock = crate::clock::ScriptedClock::at_epoch();
+        let reply = |seq: Option<&str>, value: &str| {
+            let body = crate::Reply::value(value.into()).body("r1");
+            let (env, body) = Draft::new("reply.a.x", body).stamp("a", &clock);
+            let place = Place::new(REPLIES, 1);
+            let payload = Message { env, body, place }.encode();
+            let mut h = async_nats::HeaderMap::new();
+            h.insert(REQUEST_HEADER, "bound");
+            if let Some(seq) = seq {
+                h.insert(REQUEST_SEQ, seq);
+            }
+            let m = async_nats::Message {
+                subject: "_reply.a.op.r1".into(),
+                reply: None,
+                length: payload.len(),
+                payload: payload.into(),
+                headers: Some(h),
+                status: None,
+                description: None,
+            };
+            Ok((m, Place::new(REPLIES, 1)))
+        };
+        let spoilt = ["x", "18446744073709551616", "6", "8"];
+        for good in [Some("7"), None] {
+            let stale = spoilt.map(|seq| reply(Some(seq), "stale"));
+            let all = stale.into_iter().chain([reply(good, "good")]);
+            let replies = futures::stream::iter(all);
+            let answer = first_reply(replies, "req.a.x", "r1", "bound", 7).await;
+            let Ok(Answer::Reply(r)) = answer else {
+                panic!("{good:?}: {answer:?}")
+            };
+            assert_eq!(r.body["value"], "good", "{good:?}");
+        }
+        let stale = futures::stream::iter(spoilt.map(|seq| reply(Some(seq), "stale")));
+        let none = first_reply(stale, "req.a.x", "r1", "bound", 7).await;
+        assert!(matches!(none, Ok(Answer::NoAnswer { .. })), "{none:?}");
     }
 
     #[test]

@@ -127,6 +127,91 @@ async fn a_pass_on_top_of_another_lands_without_a_new_gate() -> Result<()> {
     Ok(())
 }
 
+/// The label `later` only delays a start here, and this pull request has it.
+async fn starts_later(run: &Run, pr: u64) -> Result<()> {
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    let list = "[lander]\nwait_labels=['later']\n";
+    std::fs::write(file, text.replacen("[lander]\n", list, 1))?;
+    let facts = run.fleet.facts().await?;
+    let wait = crate::risk::pull_labelled(&facts, "label-on", &["tier-2", "later"]);
+    let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    let wait = for_other(&[wait], &run.fleet.rig.staged.head, &head, pr - 34);
+    run.fleet.publish(&wait).await
+}
+
+/// #8492: without a train. No gate starts under the label, and one that has begun lands.
+#[tokio::test]
+async fn a_label_that_only_delays_a_start_holds_back_no_gate_that_has_begun() -> Result<()> {
+    for begins in [false, true] {
+        let run = begun(&SAME[..1], (6, 0), "").await?;
+        if begins {
+            run.until(|hub| gates(hub).len() == 1).await?;
+        }
+        starts_later(&run, 34).await?;
+        if !begins {
+            let held = ("fails", "no new gate under the label later");
+            run.until(|hub| told(hub, 34).pop().is_some_and(|m| row(&m, 7) == held))
+                .await?;
+            assert!(gates(&run.hub).is_empty());
+        } else {
+            end(&run, 34, Work::Pass).await?;
+            run.until(|hub| landings(hub) == [34]).await?;
+            assert_eq!(gates(&run.hub).len(), 1);
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The gate of the second covers both, whichever of them has the label.
+#[tokio::test]
+async fn a_passed_stack_lands_under_a_label_that_only_delays_a_start() -> Result<()> {
+    for pr in [34, 35] {
+        let run = begun(&SAME[..2], (6, 3), "").await?;
+        run.until(|hub| gates(hub).len() == 2).await?;
+        end(&run, 35, Work::Pass).await?;
+        starts_later(&run, pr).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 2 || gates(hub).len() > 2)
+            .await?;
+        assert_eq!(landings(&run.hub), [34, 35], "{pr}");
+        assert_eq!(gates(&run.hub).len(), 2);
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The gate of the second has passed on one platform, and the build on the other counts no more.
+#[tokio::test]
+async fn a_stacked_gate_with_one_pass_goes_on_under_a_label_that_only_delays_a_start() -> Result<()>
+{
+    let rig = rig_with(&CHECKS, &[(SAME[0], "2\n")]).await?;
+    let set = set_up(rig, Work::Slow("demo"), 6).await?;
+    figures(&set.0, 6, 3)?;
+    let rows = units().replacen(
+        "units.demo]\nverdicts=['linux-x86_64']",
+        "units.demo]\nverdicts=['linux-x86_64','macos-arm64']",
+        1,
+    );
+    Fleet::rows(set.0.dir.path(), &rows)?;
+    let run = asked_of(set, &SAME[..2], "").await?;
+    run.until(|hub| gates(hub).len() == 4).await?;
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    let all = stated(&run.hub, GATE);
+    for m in all.iter().filter(|m| m.body["issue"] == 35) {
+        let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+        let tree = run.fleet.rig.primary.merge_tree(base, head).await?;
+        let (tree, work) = (tree.unwrap(), Work::Pass);
+        answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &tree).await?;
+    }
+    replace(&run, 35).await?;
+    starts_later(&run, 35).await?;
+    run.until_or_refused(|hub| gates(hub).len() == 5).await?;
+    assert_eq!(asked_for(&run.hub)[4], 35);
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_hold_below_the_passing_tip_prevents_the_whole_landing() -> Result<()> {
     let run = begun(&SAME[..2], (6, 3), "").await?;

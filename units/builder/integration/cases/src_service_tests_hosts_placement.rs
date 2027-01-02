@@ -307,7 +307,7 @@ mod git_cases {
         let id = next_id(&evt, "release-linux-x86_64");
         first.handle(a.h.clone(), &evt).await.unwrap();
         assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
-        producer.end(b.h.as_ref(), FIRST).await.unwrap();
+        producer.end(b.h.as_ref(), FIRST, None).await.unwrap();
         producer.drained().await;
         first.resume_artifacts(a.h.clone(), false).await.unwrap();
         first.drained().await;

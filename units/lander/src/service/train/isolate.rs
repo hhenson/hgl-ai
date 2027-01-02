@@ -139,7 +139,7 @@ impl Lander {
         enabled()?;
         let settled = self
             .cancellations
-            .train_ended(h, repo, gate, &jobs, &replies, stop)
+            .train_ended(&self.hub, repo, gate, &jobs, &replies, stop)
             .await?;
         // The decision retires these requests, and nothing says later what they cost.
         let replies = self.mended(s, r, repo, gate).await?;

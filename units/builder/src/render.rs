@@ -2199,6 +2199,8 @@ alive_for            2m
 artifact_cache       16
 artifact_copy        1m
 artifact_retry       5s
+author_late          30m
+author_wait          0s
 build_limit          0s
 cap_grace            25s
 claim_late           1h

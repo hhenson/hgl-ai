@@ -10,7 +10,7 @@ fn from_author(env: &Value) -> bool {
 }
 
 /// Whether an implementor asked for the `iterate` build `r`.
-pub(super) fn by_author(r: &Value) -> bool {
+pub(crate) fn by_author(r: &Value) -> bool {
     r["purpose"] == "iterate" && from_author(&r["asked"]["request"]["env"])
 }
 

@@ -692,6 +692,10 @@ impl Layout {
         }
         // A per-host key's second consumer is added when the layout knows the key.
         if let Some(u) = unit {
+            // Only the answering unit can compare and set its own replies.
+            out.insert(api_stream(&format!(
+                "DIRECT.GET.{REPLIES}.{REPLY_PREFIX}.{account}.>"
+            )));
             let c = request_consumer(account);
             out.insert(api(&format!(
                 "CONSUMER.CREATE.{REQUESTS}.{c}.req.{account}.>"
@@ -852,6 +856,7 @@ impl Layout {
             ..stream(REQUESTS, vec!["req.>".into(), format!("{HOST_PREFIX}.>")])
         });
         streams.push(stream::Config {
+            allow_direct: true,
             max_messages_per_subject: 1,
             max_age: DUPLICATE_WINDOW,
             ..stream(REPLIES, vec![format!("{REPLY_PREFIX}.>")])
@@ -1152,6 +1157,7 @@ mod tests {
         for want in [
             "evt.lander.>",
             "_reply.lander.>",
+            "JS.HUB.API.DIRECT.GET.REPLY._reply.lander.>",
             "JS.HUB.API.$KV.doc_lander.>",
             "JS.HUB.API.CONSUMER.CREATE.REQ.req_lander.req.lander.>",
             "$JS.ACK.REQ.req_lander.>",
@@ -1162,6 +1168,7 @@ mod tests {
         }
         for never in [
             "req.lander.land",
+            "JS.HUB.API.DIRECT.GET.REPLY._reply.coordinator.>",
             "JS.HUB.API.$KV.doc_coordinator.>",
             "JS.HUB.API.STREAM.PURGE.KV_doc_coordinator",
             "JS.HUB.API.STREAM.PURGE.KV_doc_lander",
