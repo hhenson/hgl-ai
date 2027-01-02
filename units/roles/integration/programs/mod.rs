@@ -55,8 +55,11 @@ fn ran(f: &Fixture) {
         .iter()
         .filter(|path| **path != program && **path != *client && !path.exists())
         .collect();
-    assert_eq!(entries.len(), 1, "{args:?}");
-    assert!(!entries[0].exists(), "the entry folder goes with the turn");
+    assert_eq!(
+        entries.len(),
+        1,
+        "the entry folder goes with the turn: {args:?}"
+    );
 }
 
 #[test]

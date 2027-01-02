@@ -47,6 +47,7 @@ pub(crate) enum OmissionNotice {
     None,
 }
 
+#[derive(Clone)]
 pub(crate) struct TextSection {
     pub(crate) kind: Kind,
     pub(crate) which: String,
@@ -291,95 +292,99 @@ impl Draft {
             }
         }
 
-        // Step 2: still over limit; keep all spillable notes spilled if doing so saves space
-        // in every dimension the runtime bounds, then drop oldest comments, reviews, and
-        // resolved findings (never open findings). Otherwise retry with the notes inline.
-        let (spilled, notice) = if !spillable.is_empty() {
-            let all_notice = spill_notice(spillable.len(), &file_path, limit);
-            let notice_size = PromptSize::of(&all_notice);
-            if spilled_sum.bytes > notice_size.bytes
-                && limit
-                    .chars
-                    .is_none_or(|_| spilled_sum.chars > notice_size.chars)
-            {
-                (spillable.clone(), Some(all_notice))
-            } else {
-                (Vec::new(), None)
-            }
-        } else {
-            (Vec::new(), None)
-        };
-        let spilled_set: BTreeSet<usize> = spilled.iter().copied().collect();
-        let mut section_sizes: Vec<PromptSize> = self
-            .texts
-            .iter()
-            .map(|section| PromptSize::of(&section.render()))
-            .collect();
-        let mut current = PromptSize::of(&self.render(notice.as_deref(), &spilled_set));
+        // Step 2: still over limit; first keep all spillable notes spilled if doing so saves
+        // space in a dimension the runtime bounds, and drop oldest comments, reviews, and
+        // resolved findings (never open findings). If that still fails, retry from the
+        // untrimmed texts with the notes inline.
+        let all_notice =
+            (!spillable.is_empty()).then(|| spill_notice(spillable.len(), &file_path, limit));
+        let spill_first = all_notice.as_ref().is_some_and(|notice| {
+            let size = PromptSize::of(notice);
+            spilled_sum.bytes > size.bytes
+                || limit.chars.is_some_and(|_| spilled_sum.chars > size.chars)
+        });
+        let mut attempts = Vec::new();
+        if spill_first {
+            attempts.push((spillable.clone(), all_notice));
+        }
+        attempts.push((Vec::new(), None));
+        let original_texts = self.texts.clone();
+        let mut current = full_size;
         let mut trimmed_any = false;
 
-        for kind in [Kind::Comment, Kind::Review, Kind::Finding] {
-            for (idx, section) in self.texts.iter_mut().enumerate() {
-                if section.kind != kind {
-                    continue;
-                }
-                while !limit.accepts(current) && section.drop_oldest(limit) {
-                    trimmed_any = true;
-                    let mut next = PromptSize::of(&section.render());
-                    if section.notice == OmissionNotice::Full
-                        && next.bytes >= section_sizes[idx].bytes
-                        && next.chars >= section_sizes[idx].chars
-                    {
-                        section.notice = OmissionNotice::Compact;
-                        next = PromptSize::of(&section.render());
-                    }
-                    current = current.sub(section_sizes[idx]).add(next);
-                    section_sizes[idx] = next;
-                }
-            }
-        }
+        for (spilled, notice) in attempts {
+            self.texts = original_texts.clone();
+            let spilled_set: BTreeSet<usize> = spilled.iter().copied().collect();
+            let mut section_sizes: Vec<PromptSize> = self
+                .texts
+                .iter()
+                .map(|section| PromptSize::of(&section.render()))
+                .collect();
+            current = PromptSize::of(&self.render(notice.as_deref(), &spilled_set));
 
-        // Shrink inline notices for omitted optional texts when space is tight:
-        // first to a compact notice, then yielding them altogether so mandatory content
-        // and any required spill notice still fit.
-        for mode in [OmissionNotice::Compact, OmissionNotice::None] {
-            if limit.accepts(current) {
-                break;
-            }
-            for (idx, section) in self.texts.iter_mut().enumerate() {
-                if section.notice == mode || section.left_out.is_empty() {
-                    continue;
+            for kind in [Kind::Comment, Kind::Review, Kind::Finding] {
+                for (idx, section) in self.texts.iter_mut().enumerate() {
+                    if section.kind != kind {
+                        continue;
+                    }
+                    while !limit.accepts(current) && section.drop_oldest(limit) {
+                        trimmed_any = true;
+                        let mut next = PromptSize::of(&section.render());
+                        if section.notice == OmissionNotice::Full
+                            && next.bytes >= section_sizes[idx].bytes
+                            && next.chars >= section_sizes[idx].chars
+                        {
+                            section.notice = OmissionNotice::Compact;
+                            next = PromptSize::of(&section.render());
+                        }
+                        current = current.sub(section_sizes[idx]).add(next);
+                        section_sizes[idx] = next;
+                    }
                 }
-                section.notice = mode;
-                let next = PromptSize::of(&section.render());
-                current = current.sub(section_sizes[idx]).add(next);
-                section_sizes[idx] = next;
+            }
+
+            // Shrink inline notices for omitted optional texts when space is tight:
+            // first to a compact notice, then yielding them altogether so mandatory content
+            // and any required spill notice still fit.
+            for mode in [OmissionNotice::Compact, OmissionNotice::None] {
                 if limit.accepts(current) {
                     break;
                 }
+                for (idx, section) in self.texts.iter_mut().enumerate() {
+                    if section.notice == mode || section.left_out.is_empty() {
+                        continue;
+                    }
+                    section.notice = mode;
+                    let next = PromptSize::of(&section.render());
+                    current = current.sub(section_sizes[idx]).add(next);
+                    section_sizes[idx] = next;
+                    if limit.accepts(current) {
+                        break;
+                    }
+                }
+            }
+
+            if limit.accepts(current) {
+                let final_notice = if !spilled.is_empty() {
+                    let written =
+                        write_spilled_notes(dir, &j.seat, &j.turn_id, &spilled, &self.history)?;
+                    Some(spill_notice(spilled.len(), &written, limit))
+                } else {
+                    None
+                };
+                let prompt = self.render(final_notice.as_deref(), &spilled_set);
+                let size = PromptSize::of(&prompt);
+                ensure!(
+                    limit.accepts(size),
+                    "{}",
+                    too_large(self.review, &j.binding.runtime, size, limit, true)
+                );
+                let given = self.collect_given(before_given);
+                return Ok(Fitted { prompt, given });
             }
         }
 
-        if limit.accepts(current) {
-            let final_notice = if !spilled.is_empty() {
-                let written =
-                    write_spilled_notes(dir, &j.seat, &j.turn_id, &spilled, &self.history)?;
-                Some(spill_notice(spilled.len(), &written, limit))
-            } else {
-                None
-            };
-            let prompt = self.render(final_notice.as_deref(), &spilled_set);
-            let size = PromptSize::of(&prompt);
-            ensure!(
-                limit.accepts(size),
-                "{}",
-                too_large(self.review, &j.binding.runtime, size, limit, true)
-            );
-            let given = self.collect_given(before_given);
-            return Ok(Fitted { prompt, given });
-        }
-
-        // Step 3: cannot fit even after shedding all optional history and texts.
+        // Step 3: neither form fits even after shedding all optional history and texts.
         // Do not write any spilled-notes file.
         bail!(
             "{}",
@@ -565,6 +570,37 @@ mod tests {
             "env": {"v": 1, "id": id, "kind": kind, "sender": "coordinator"},
             "body": {"text": text}
         })
+    }
+
+    fn draft_with_comment_and_history() -> Draft {
+        Draft {
+            before_texts: "required\n".into(),
+            texts: vec![TextSection {
+                kind: Kind::Comment,
+                which: "Comments on the task".into(),
+                all: 1,
+                shown: vec![json!({"id":1,"author":"a","body":"x".repeat(1000)})],
+                left_out: vec![],
+                comment_limit: "unbounded".into(),
+                prompt_limit: None,
+                notice: OmissionNotice::Full,
+            }],
+            between: String::new(),
+            history: vec![HistoryNote {
+                raw: format!("note-old-{}", "é".repeat(200)),
+                is_sendback: false,
+            }],
+            tail: String::new(),
+            has_current_sendback: true,
+            review: false,
+        }
+    }
+
+    fn without_comment(mut draft: Draft, notice: OmissionNotice) -> Draft {
+        let removed = draft.texts[0].shown.pop().unwrap();
+        draft.texts[0].left_out.push((removed, 0));
+        draft.texts[0].notice = notice;
+        draft
     }
 
     #[test]
@@ -978,33 +1014,7 @@ mod tests {
         let mut v = example("history-new-session");
         v["binding"]["runtime"] = json!("codex");
         let job = Job::parse(&v).unwrap();
-        let draft = || Draft {
-            before_texts: "required\n".into(),
-            texts: vec![TextSection {
-                kind: Kind::Comment,
-                which: "Comments on the task".into(),
-                all: 1,
-                shown: vec![json!({"id":1,"author":"a","body":"x".repeat(1000)})],
-                left_out: vec![],
-                comment_limit: "unbounded".into(),
-                prompt_limit: None,
-                notice: OmissionNotice::Full,
-            }],
-            between: String::new(),
-            history: vec![HistoryNote {
-                raw: format!("note-old-{}", "é".repeat(200)),
-                is_sendback: false,
-            }],
-            tail: String::new(),
-            has_current_sendback: true,
-            review: false,
-        };
-        let without_comment = |mut draft: Draft, notice| {
-            let removed = draft.texts[0].shown.pop().unwrap();
-            draft.texts[0].left_out.push((removed, 0));
-            draft.texts[0].notice = notice;
-            draft
-        };
+        let draft = draft_with_comment_and_history;
         let inline =
             without_comment(draft(), OmissionNotice::Compact).render(None, &BTreeSet::new());
         let inline_size = PromptSize::of(&inline);
@@ -1027,6 +1037,43 @@ mod tests {
         assert!(fitted.prompt.contains("1 comment omitted (prompt limit)"));
         assert!(limit.accepts(PromptSize::of(&fitted.prompt)));
         assert!(existing_history_dir(dir.path(), &job.seat).is_none());
+    }
+
+    #[test]
+    fn fitting_keeps_a_byte_saving_spill_with_a_character_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = example("history-new-session");
+        v["binding"]["runtime"] = json!("codex");
+        let job = Job::parse(&v).unwrap();
+        let draft = draft_with_comment_and_history;
+        let inline = without_comment(draft(), OmissionNotice::None).render(None, &BTreeSet::new());
+        let inline_size = PromptSize::of(&inline);
+        let full_size = PromptSize::of(&draft().render_unbounded());
+        let limit = PromptLimit {
+            bytes: inline_size.bytes - 1,
+            chars: Some(full_size.chars),
+        };
+        let file = history_file_path(dir.path(), &job.seat, &job.turn_id);
+        let notice = spill_notice(1, &file, limit);
+        let notice_size = PromptSize::of(&notice);
+        let entry = history_entry_size(&draft().history[0].raw);
+        assert!(entry.bytes > notice_size.bytes && entry.chars < notice_size.chars);
+        let spilled = without_comment(draft(), OmissionNotice::None)
+            .render(Some(&notice), &BTreeSet::from([0]));
+        assert!(!limit.accepts(inline_size));
+        assert!(limit.accepts(PromptSize::of(&spilled)));
+
+        let fitted = draft().fit(dir.path(), &job, None, limit).unwrap();
+        assert!(!fitted.prompt.contains("note-old-"));
+        assert!(limit.accepts(PromptSize::of(&fitted.prompt)));
+        let saved = existing_history_dir(dir.path(), &job.seat)
+            .unwrap()
+            .join(format!("earlier-notes-{}.jsonl", job.turn_id));
+        assert!(
+            std::fs::read_to_string(saved)
+                .unwrap()
+                .contains("note-old-")
+        );
     }
 
     #[test]
