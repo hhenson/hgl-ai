@@ -949,102 +949,10 @@ mod tests {
         unreachable_on: std::sync::Mutex<VecDeque<bool>>,
     }
 
-    #[async_trait::async_trait]
-    impl Hub for PagedHub {
-        fn identity(&self) -> &str {
-            self.hub.identity()
-        }
-        fn host(&self) -> Option<&str> {
-            self.hub.host()
-        }
-        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
-            self.hub.clock()
-        }
-        async fn publish(
-            &self,
-            event: hgl_ai_kit::Draft,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-            self.hub.publish(event).await
-        }
-        async fn send_note(
-            &self,
-            seat: &str,
-            note: hgl_ai_kit::Draft,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-            self.hub.send_note(seat, note).await
-        }
-        async fn send_note_to(
-            &self,
-            seat: &hgl_ai_kit::Seat,
-            note: hgl_ai_kit::Draft,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-            self.hub.send_note_to(seat, note).await
-        }
-        async fn request(
-            &self,
-            request: hgl_ai_kit::Draft,
-            until: hgl_ai_kit::Time,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
-            self.hub.request(request, until).await
-        }
-        async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-            self.hub.requests(unit).await
-        }
-        async fn pass(
-            &self,
-            request: &Message,
-            host: &str,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-            self.hub.pass(request, host).await
-        }
+    crate::forward::forward_hub! {
+        PagedHub,
         async fn answer(&self, request: &Message, body: Value) -> hgl_ai_kit::hub::Result<()> {
             self.hub.answer(request, body).await
-        }
-        async fn consume(
-            &self,
-            durable: &str,
-            filters: &[String],
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-            self.hub.consume(durable, filters).await
-        }
-        async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
-            self.hub.fetch(id).await
-        }
-        async fn settled(
-            &self,
-            identity: &str,
-            durable: &str,
-            place: &hgl_ai_kit::Place,
-        ) -> hgl_ai_kit::hub::Result<bool> {
-            self.hub.settled(identity, durable, place).await
-        }
-        async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<Doc>> {
-            self.hub.doc_get(name).await
-        }
-        async fn doc_get_at(
-            &self,
-            name: &str,
-            revision: hgl_ai_kit::Revision,
-        ) -> hgl_ai_kit::hub::Result<Option<Doc>> {
-            self.hub.doc_get_at(name, revision).await
-        }
-        async fn doc_create(
-            &self,
-            name: &str,
-            value: Value,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-            self.hub.doc_create(name, value).await
-        }
-        async fn doc_update(
-            &self,
-            name: &str,
-            value: Value,
-            revision: hgl_ai_kit::Revision,
-        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-            self.hub.doc_update(name, value, revision).await
-        }
-        async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
-            self.hub.doc_watch(name).await
         }
         async fn doc_keys(&self, _prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
             Err(HubError::Invalid("doc_keys must not be called".into()))

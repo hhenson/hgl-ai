@@ -882,109 +882,14 @@ mod tests {
         running.stop().await.unwrap();
     }
 
-    struct ForwardSpy {
-        hub: Arc<dyn Hub>,
-        key_calls: Mutex<Vec<(String, Option<String>)>>,
-        answer_once_calls: Mutex<usize>,
-        part: KeyPart,
-    }
-
-    #[async_trait]
-    impl Hub for ForwardSpy {
-        fn identity(&self) -> &str {
-            self.hub.identity()
-        }
-        fn host(&self) -> Option<&str> {
-            self.hub.host()
-        }
-        fn clock(&self) -> Arc<dyn Clock> {
-            self.hub.clock()
-        }
-        async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-            self.hub.publish(event).await
-        }
-        async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-            self.hub.send_note(seat, note).await
-        }
-        async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-            self.hub.send_note_to(seat, note).await
-        }
-        async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
-            self.hub.request(request, until).await
-        }
-        async fn requests(&self, unit: &str) -> Result<Deliveries> {
-            self.hub.requests(unit).await
-        }
-        async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-            self.hub.pass(request, host).await
-        }
-        async fn answer(&self, _request: &Message, _body: Value) -> Result<()> {
-            Err(hgl_ai_kit::HubError::Invalid(
-                "answer called instead of answer_once".into(),
-            ))
-        }
-        async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
-            *self.answer_once_calls.lock().unwrap() += 1;
-            self.hub.answer_once(request, body).await
-        }
-        async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-            self.hub.consume(durable, filters).await
-        }
-        async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-            self.hub.fetch(id).await
-        }
-        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-            self.hub.settled(identity, durable, place).await
-        }
-        async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-            self.hub.doc_get(name).await
-        }
-        async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-            self.hub.doc_get_at(name, revision).await
-        }
-        async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-            self.hub.doc_create(name, value).await
-        }
-        async fn doc_update(
-            &self,
-            name: &str,
-            value: Value,
-            revision: Revision,
-        ) -> Result<Revision> {
-            self.hub.doc_update(name, value, revision).await
-        }
-        async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-            self.hub.doc_watch(name).await
-        }
-        async fn doc_keys(&self, _prefix: &str) -> Result<Vec<String>> {
-            Err(hgl_ai_kit::HubError::Invalid(
-                "doc_keys called instead of doc_keys_from".into(),
-            ))
-        }
-        async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
-            self.key_calls
-                .lock()
-                .unwrap()
-                .push((prefix.into(), from.map(str::to_owned)));
-            Ok(self.part.clone())
-        }
-    }
-
     #[tokio::test]
     async fn gated_forwards_doc_keys_from_and_answer_once() {
-        let (bus, clock) = MemoryHub::scripted();
-        bus.only("req.state.>", &["asker"]);
-        let asker = bus.connect("asker");
+        let (bus, _) = MemoryHub::scripted();
         let part = KeyPart {
             names: vec!["doc.state.event.00000000000000000002".into()],
             next: Some("doc.state.event.00000000000000000003".into()),
         };
-        let spy = Arc::new(ForwardSpy {
-            hub: Arc::new(bus.connect("state")),
-            key_calls: Mutex::default(),
-            answer_once_calls: Mutex::default(),
-            part: part.clone(),
-        });
+        let spy = crate::forward::ForwardSpy::new(Arc::new(bus.connect("state")), part.clone());
         let (gated, _gate) = gate(spy.clone(), Projector::default(), false);
 
         let got = gated
@@ -996,34 +901,24 @@ mod tests {
             .unwrap();
         assert_eq!(got, part);
         assert_eq!(
-            *spy.key_calls.lock().unwrap(),
+            spy.key_calls(),
             vec![(
                 "doc.state.event.".into(),
                 Some("doc.state.event.00000000000000000002".into())
             )]
         );
 
-        let mut requests = gated.requests("state").await.unwrap();
         let id = "req-1";
         let first = hgl_ai_kit::Reply::value(json!("first")).body(id);
         let second = hgl_ai_kit::Reply::value(json!("second")).body(id);
-        let until = clock.now() + Duration::minutes(1);
-        let (answer, delivery) = tokio::try_join!(
-            asker.request(Draft::new("req.state.ping", json!({})).id(id), until),
-            async {
-                let delivery = requests.next().await.unwrap()?;
-                let req = delivery.message.as_ref().unwrap();
-                gated.answer_once(req, first.clone()).await?;
-                gated.answer_once(req, second).await?;
-                Ok(delivery)
-            }
+        crate::forward::assert_answer_once_keeps_first(
+            &bus,
+            gated.as_ref(),
+            Draft::new("req.state.ping", json!({})).id(id),
+            first,
+            second,
         )
-        .unwrap();
-        delivery.ack().await.unwrap();
-        assert_eq!(*spy.answer_once_calls.lock().unwrap(), 2);
-        match answer {
-            Answer::Reply(reply) => assert_eq!(reply.body, first),
-            other => panic!("expected reply, got {other:?}"),
-        }
+        .await;
+        assert_eq!(spy.answer_once_calls(), 2);
     }
 }
