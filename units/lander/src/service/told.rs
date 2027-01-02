@@ -633,6 +633,33 @@ mod tests {
         judged.status(ask, (1, 1))
     }
 
+    const DOC: &str = "doc.lander.judgement.demo.40";
+    const STATUS: &str = "evt.lander.status";
+
+    fn host_settings() -> Result<tempfile::NamedTempFile> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
+             hub={url='nats://hub',credential='seed'}\n\
+             forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
+        )?;
+        Ok(file)
+    }
+
+    fn demo_ask() -> LandAsk {
+        LandAsk {
+            repo: "demo".into(),
+            pr: 40,
+            issue: Some(12),
+            head: "a".repeat(40),
+            asked_at: Time::UNIX_EPOCH,
+            request: "land-40-1".into(),
+            revision: 1,
+            under_way: false,
+        }
+    }
+
     async fn open_lander(
         memory: &MemoryHub,
         log: Arc<std::sync::Mutex<Vec<Order>>>,
@@ -645,26 +672,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cut_after_every_write_keeps_one_revision_per_change_and_doc_before_event() -> Result<()>
     {
-        const DOC: &str = "doc.lander.judgement.demo.40";
-        const STATUS: &str = "evt.lander.status";
-
-        let file = tempfile::NamedTempFile::new()?;
-        std::fs::write(
-            file.path(),
-            "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
-             hub={url='nats://hub',credential='seed'}\n\
-             forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
-        )?;
-        let ask = LandAsk {
-            repo: "demo".into(),
-            pr: 40,
-            issue: Some(12),
-            head: "a".repeat(40),
-            asked_at: Time::UNIX_EPOCH,
-            request: "land-40-1".into(),
-            revision: 1,
-            under_way: false,
-        };
+        let file = host_settings()?;
+        let ask = demo_ask();
         // Three distinct changes: waiting at EVT 10, new fact at EVT 11 (same lines/answer),
         // and ready to land at EVT 12.
         let changes = [
@@ -722,7 +731,7 @@ mod tests {
                         lander.tell(&mut lane, &r, &s, &ask, report.clone()).await?;
                     }
                 }
-                // Repeating the exact same judgement (and after a restart) writes nothing.
+                // Repeating the exact same judgement writes nothing.
                 assert!(!lander.tell(&mut lane, &r, &s, &ask, report).await?);
             }
             if cut.is_some() {
@@ -796,29 +805,26 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn unpublished_status_is_retried_without_rewriting_judgement_and_across_restart()
-    -> Result<()> {
-        const DOC: &str = "doc.lander.judgement.demo.40";
-        const STATUS: &str = "evt.lander.status";
+    async fn publish_once(
+        lander: &Lander,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        report: &Report,
+        via_tell: bool,
+    ) -> Result<bool> {
+        if via_tell {
+            return lander.tell(lane, r, s, ask, report.clone()).await;
+        }
+        let mut slot = r.slot.lock().await;
+        let journal = lander.journal(&mut slot, "demo", &s.figures).await?;
+        lander.publish_with(journal, ask, report).await
+    }
 
-        let file = tempfile::NamedTempFile::new()?;
-        std::fs::write(
-            file.path(),
-            "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
-             hub={url='nats://hub',credential='seed'}\n\
-             forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
-        )?;
-        let ask = LandAsk {
-            repo: "demo".into(),
-            pr: 40,
-            issue: Some(12),
-            head: "a".repeat(40),
-            asked_at: Time::UNIX_EPOCH,
-            request: "land-40-1".into(),
-            revision: 1,
-            under_way: false,
-        };
+    async fn check_status_retry_after_cut(via_tell: bool) -> Result<()> {
+        let file = host_settings()?;
+        let ask = demo_ask();
         let report = make_report(&ask, 10, Some("waiting for review"))?;
 
         for restart in [false, true] {
@@ -832,8 +838,7 @@ mod tests {
 
             memory.cut(STATUS, 0);
             assert!(
-                lander
-                    .tell(&mut lane, &r, &s, &ask, report.clone())
+                publish_once(&lander, &mut lane, &r, &s, &ask, &report, via_tell)
                     .await
                     .is_err()
             );
@@ -848,34 +853,41 @@ mod tests {
             }
 
             // Next round makes the lost status good without rewriting the judgement doc.
-            assert!(lander.tell(&mut lane, &r, &s, &ask, report.clone()).await?);
+            assert!(publish_once(&lander, &mut lane, &r, &s, &ask, &report, via_tell).await?);
             assert_eq!(
                 log.lock().unwrap().as_slice(),
                 [Order::Doc(1, 10), Order::Event("not_ready".into())],
-                "restart={restart}"
+                "via_tell={via_tell} restart={restart}"
             );
             assert_eq!(
                 memory.writes().iter().filter(|w| w.name == DOC).count(),
                 1,
-                "restart={restart}"
+                "via_tell={via_tell} restart={restart}"
             );
 
             // Once published, neither the next round nor a restart repeats the status.
-            assert!(!lander.tell(&mut lane, &r, &s, &ask, report.clone()).await?);
+            assert!(!publish_once(&lander, &mut lane, &r, &s, &ask, &report, via_tell).await?);
             lander.give_back().await;
             let fresh = open_lander(&memory, log.clone(), file.path()).await?;
             let s_fresh = fresh.settings.current();
             let mut lane_fresh = Lane::new("demo".into());
             let r_fresh = fresh.repo("demo");
             assert!(
-                !fresh
-                    .tell(&mut lane_fresh, &r_fresh, &s_fresh, &ask, report.clone())
-                    .await?
+                !publish_once(
+                    &fresh,
+                    &mut lane_fresh,
+                    &r_fresh,
+                    &s_fresh,
+                    &ask,
+                    &report,
+                    via_tell,
+                )
+                .await?
             );
             assert_eq!(
                 log.lock().unwrap().as_slice(),
                 [Order::Doc(1, 10), Order::Event("not_ready".into())],
-                "restart={restart}"
+                "via_tell={via_tell} restart={restart}"
             );
             fresh.give_back().await;
         }
@@ -883,85 +895,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unpublished_status_is_retried_without_rewriting_judgement_and_across_restart()
+    -> Result<()> {
+        check_status_retry_after_cut(true).await
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn publish_with_retries_unpublished_status_and_does_not_repeat_published() -> Result<()> {
-        const DOC: &str = "doc.lander.judgement.demo.40";
-        const STATUS: &str = "evt.lander.status";
-
-        let file = tempfile::NamedTempFile::new()?;
-        std::fs::write(
-            file.path(),
-            "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
-             hub={url='nats://hub',credential='seed'}\n\
-             forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
-        )?;
-        let ask = LandAsk {
-            repo: "demo".into(),
-            pr: 40,
-            issue: Some(12),
-            head: "a".repeat(40),
-            asked_at: Time::UNIX_EPOCH,
-            request: "land-40-1".into(),
-            revision: 1,
-            under_way: false,
-        };
-        let report = make_report(&ask, 10, Some("waiting for review"))?;
-
-        for restart in [false, true] {
-            let (memory, _) = MemoryHub::scripted();
-            let log = Arc::new(std::sync::Mutex::new(Vec::<Order>::new()));
-            let mut lander = open_lander(&memory, log.clone(), file.path()).await?;
-            let mut s = lander.settings.current();
-            let mut r = lander.repo("demo");
-            drop(lander.free_slot(&r, "demo", &s.figures).await?);
-
-            memory.cut(STATUS, 0);
-            {
-                let mut slot = r.slot.lock().await;
-                let journal = lander.journal(&mut slot, "demo", &s.figures).await?;
-                assert!(lander.publish_with(journal, &ask, &report).await.is_err());
-            }
-            assert_eq!(log.lock().unwrap().as_slice(), [Order::Doc(1, 10)]);
-
-            if restart {
-                lander.give_back().await;
-                lander = open_lander(&memory, log.clone(), file.path()).await?;
-                s = lander.settings.current();
-                r = lander.repo("demo");
-            }
-
-            {
-                let mut slot = r.slot.lock().await;
-                let journal = lander.journal(&mut slot, "demo", &s.figures).await?;
-                assert!(lander.publish_with(journal, &ask, &report).await?);
-                assert!(!lander.publish_with(journal, &ask, &report).await?);
-            }
-            assert_eq!(
-                log.lock().unwrap().as_slice(),
-                [Order::Doc(1, 10), Order::Event("not_ready".into())],
-                "restart={restart}"
-            );
-            assert_eq!(
-                memory.writes().iter().filter(|w| w.name == DOC).count(),
-                1,
-                "restart={restart}"
-            );
-
-            lander.give_back().await;
-            let fresh = open_lander(&memory, log.clone(), file.path()).await?;
-            let s_fresh = fresh.settings.current();
-            let r_fresh = fresh.repo("demo");
-            {
-                let mut slot = r_fresh.slot.lock().await;
-                let journal = fresh.journal(&mut slot, "demo", &s_fresh.figures).await?;
-                assert!(!fresh.publish_with(journal, &ask, &report).await?);
-            }
-            assert_eq!(
-                log.lock().unwrap().as_slice(),
-                [Order::Doc(1, 10), Order::Event("not_ready".into())],
-                "restart={restart}"
-            );
-            fresh.give_back().await;
-        }
-        Ok(())
+        check_status_retry_after_cut(false).await
     }
 }
