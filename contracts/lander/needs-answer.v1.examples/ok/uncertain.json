@@ -1,0 +1,10 @@
+{
+  "id": "needs-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "state": "done",
+  "value": {
+    "rules": 42,
+    "open": [
+      {"rule": "sensitive", "certain": false, "paths": []}
+    ]
+  }
+}

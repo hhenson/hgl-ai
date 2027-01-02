@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reply.v1 body for req.lander.needs. A part; each example is the body alone. Echo the request id. A done value repeats the rules revision actually used and gives each rule that can apply to the forecast. certain is false where an unknown label or risk leaves the match uncertain. paths contains the alternative paths in policy preference order, each from its first missing stage through its last; an empty inner path means that review holds. An empty paths list means nothing can be asked for on that rule's account: the match is not proven, the rows are invalid, or a search reached its limit. Read only, even on redelivery.",
+  "$ref": "../common/reply.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {"enum": []}
+      }
+    },
+    {
+      "required": ["value"],
+      "properties": {
+        "state": {"const": "done"},
+        "value": {
+          "type": "object",
+          "required": ["rules", "open"],
+          "properties": {
+            "rules": {"type": "integer", "minimum": 1},
+            "open": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["rule", "certain", "paths"],
+                "properties": {
+                  "rule": {"$ref": "review-need.v1.schema.json#/properties/rule"},
+                  "certain": {"type": "boolean"},
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {"$ref": "review-need.v1.schema.json"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
