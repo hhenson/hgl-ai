@@ -685,7 +685,7 @@ impl Gate<'_> {
         let needed = if self.unit == plan::CONTRACTS {
             Ok(Some(ReadPath::Contract))
         } else {
-            Box::pin(read_needed(remote, target, staged, &file, stage, flow)).await
+            read_needed(remote, target, staged, &file, stage, flow).await
         };
         let read = needed.and_then(|needed| {
             let Some(path) = needed else {
@@ -854,7 +854,7 @@ impl Gate<'_> {
             }
             Stage::Member { .. } => match train {
                 work if !st.needs(5) && work.is_none_or(|w| w.passes.is_empty()) => {
-                    Box::pin(ungated_target(remote, staged))
+                    ungated_target(remote, staged)
                         .await
                         .map(|unit| (vec![unit], Vec::new(), Vec::new()))
                         .map_err(|e| on(1, format!("cannot record deployment: {e:#}")))
@@ -1035,8 +1035,27 @@ impl Gate<'_> {
     /// A review by a family that wrote the change causes a Git read only if a stage of
     /// the rule for this change could use it: what it names could stop a landing that
     /// needs nothing of it (#3512). Without `names` no rule is judged.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn facts<'a>(
+    fn facts<'f, 'a: 'f>(
+        &'f self,
+        remote: &'f Remotes,
+        target: Target<'a>,
+        names: Option<&'f [String]>,
+        originals: &'f [&'f Message],
+        cutoff: VisitCutoff,
+        file: &'f Value,
+        policy: Result<&'f PolicyDoc, &'f str>,
+        stage: Stage<'f>,
+        read: Option<(&'f contract_read::Read, contract_read::Present)>,
+    ) -> futures::future::BoxFuture<'f, Result<Checked<'a>>> {
+        Box::pin(self.facts_inner(
+            remote, target, names, originals, cutoff, file, policy, stage, read,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn facts_inner<'a>(
         &self,
         remote: &Remotes,
         target: Target<'a>,
@@ -1180,7 +1199,20 @@ impl Gate<'_> {
     }
 
     /// Work out again what this member has to prove, and take it from the shared gate.
-    async fn member_passes(
+    #[inline(never)]
+    fn member_passes<'f>(
+        &'f self,
+        remote: &'f Remotes,
+        target: Target<'f>,
+        staged: &'f Staged,
+        file: &'f Value,
+        stage: Stage<'f>,
+        work: &'f super::TrainWork,
+    ) -> futures::future::BoxFuture<'f, Result<GatePasses>> {
+        Box::pin(self.member_passes_inner(remote, target, staged, file, stage, work))
+    }
+
+    async fn member_passes_inner(
         &self,
         remote: &Remotes,
         target: Target<'_>,
@@ -1188,7 +1220,7 @@ impl Gate<'_> {
         file: &Value,
         stage: Stage<'_>,
         work: &super::TrainWork,
-    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
+    ) -> Result<GatePasses> {
         let source = Source {
             ws: &remote.ws,
             file,
@@ -1208,8 +1240,23 @@ impl Gate<'_> {
         Ok((targets, passes, bases))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn passes(
+    fn passes<'f>(
+        &'f self,
+        hub: &'f dyn Hub,
+        remote: &'f Remotes,
+        target: Target<'f>,
+        staged: &'f Staged,
+        originals: &'f [&'f Message],
+        cutoff: VisitCutoff,
+        file: &'f Value,
+    ) -> futures::future::BoxFuture<'f, Result<GatePasses>> {
+        Box::pin(self.passes_inner(hub, remote, target, staged, originals, cutoff, file))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn passes_inner(
         &self,
         hub: &dyn Hub,
         remote: &Remotes,
@@ -1218,7 +1265,7 @@ impl Gate<'_> {
         originals: &[&Message],
         cutoff: VisitCutoff,
         file: &Value,
-    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
+    ) -> Result<GatePasses> {
         let source = Source {
             ws: &remote.ws,
             file,
@@ -1297,7 +1344,15 @@ pub(crate) fn unmet_tier(st: &mut Standing, e: &anyhow::Error) {
     }
 }
 
-async fn ungated_target(remote: &Remotes, staged: &Staged) -> Result<GateUnit> {
+#[inline(never)]
+fn ungated_target<'f>(
+    remote: &'f Remotes,
+    staged: &'f Staged,
+) -> futures::future::BoxFuture<'f, Result<GateUnit>> {
+    Box::pin(ungated_target_inner(remote, staged))
+}
+
+async fn ungated_target_inner(remote: &Remotes, staged: &Staged) -> Result<GateUnit> {
     let ws = &remote.ws;
     let files = crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;
     let names = super::landed::deployable(ws, &staged.merge, &files).await?;
@@ -1325,13 +1380,27 @@ pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<Stri
     Ok(platforms)
 }
 
+type GatePasses = (Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>);
+
 enum ReadPath {
     Contract,
     Listed,
 }
 
 /// Classify a designer read from the merge and the owner's current read paths.
-async fn read_needed(
+#[inline(never)]
+fn read_needed<'f>(
+    remote: &'f Remotes,
+    target: Target<'f>,
+    staged: &'f Staged,
+    file: &'f Value,
+    stage: Stage<'f>,
+    flow: bool,
+) -> futures::future::BoxFuture<'f, Result<Option<ReadPath>>> {
+    Box::pin(read_needed_inner(remote, target, staged, file, stage, flow))
+}
+
+async fn read_needed_inner(
     remote: &Remotes,
     target: Target<'_>,
     staged: &Staged,
