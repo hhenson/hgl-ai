@@ -1559,6 +1559,13 @@ names the repository and no task, so there is no topic, no binding number and no
 saved session. Any other note or sender is refused, as is a request with a
 topic, a session or a debt.
 
+Before starting the model, the role prepares the pass from the forge copy (`req.forge.find` v2) and `doc.state.task` (#8826).
+It runs mechanical cleanups that need no judgement: commenting on open bundles for closed members (or closing an open bundle whose every member is closed when no work is active), closing open landed bundles and still-open members of landed bundles whose pull request left none out, and removing `blocked` with a comment when every structured `Waits for:` dependency has closed.
+It hands the model ready-made material bounded to the runtime prompt limit: new and changed issues with their text, closed bundles whose open members need judgement, and one line per remaining open issue (number, title, labels, bundle, last change).
+After a clean pass, it persists per-repository memory under the host's roles state directory (`triage/<repo>.json`) recording each seen issue's `updated_at` and whether it was left alone.
+Unchanged issues previously looked at and left alone are omitted from later passes until their `updated_at` changes.
+When preparation succeeds and no new, changed or unbundled-after-landing issue remains, the role emits `evt.roles.done` directly without launching a model.
+
 It takes no tree, and has no round end and no handoff. The run starts in a
 private directory with the files of the forge's `main`, without Git's data and
 without submodules, and the prompt names their commit. They come by the host's

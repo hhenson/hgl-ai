@@ -1,7 +1,17 @@
-//! The triage seat's turn for one `note.triage` (hgl-ai#4555): a pass over the open issues
-//! of one repository. It has no task, so no tree, no topic and no round end. What it settles
-//! goes out through the relay while it runs, and its count goes out after it. It reads the
-//! code of `main` in its private directory.
+//! The triage seat's turn for one `note.triage` (hgl-ai#4555, hgl-ai#8826): a pass over the
+//! open issues of one repository. It has no task, so no tree, no topic and no round end.
+//! Before the model starts, code fetches the issue list, runs mechanical cleanups (closed
+//! bundle members, landed bundles, closed `Waits for:` dependencies), remembers issues left
+//! alone across passes, and hands the model ready-made material so it does not re-read the
+//! whole list on every pass. What it settles goes out through the relay while it runs, and its
+//! count goes out after it. It reads the code of `main` in its private directory.
+mod memory;
+mod parse;
+mod prepare;
+
+pub use memory::{Memory, TurnWrites};
+pub use prepare::{Prepared, render_material};
+
 use crate::{
     Env, Git,
     bare::run_apart,
@@ -12,6 +22,7 @@ use crate::{
     limits::{Limits, host_table},
     prompt, record,
     redact::single_line,
+    review::{PromptLimit, PromptSize, prompt_limit},
     run_lock::RunLock,
     soft_limit::Control,
     turn::{claim_lock, fail},
@@ -19,11 +30,13 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::Permissions,
     io::Write,
     os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 /// Why another `note send`, and `ask`, are refused.
@@ -41,6 +54,8 @@ pub struct Pass {
     pub since: Option<String>,
     /// The issues that were opened since then and are still open.
     pub opened: Option<u64>,
+    /// Forge writes performed by the model during this turn through the relay.
+    writes: Mutex<TurnWrites>,
 }
 
 impl Pass {
@@ -98,7 +113,68 @@ impl Pass {
             cause: cause.into(),
             since: since.map(Into::into),
             opened: opened.flatten(),
+            writes: Mutex::new(TurnWrites::default()),
         })
+    }
+
+    fn take_writes(&self) -> TurnWrites {
+        std::mem::take(&mut *self.writes.lock().unwrap())
+    }
+}
+
+/// Record a successful `req.forge.write` performed by the model during a triage turn so
+/// clean-pass memory knows which issues were acted on vs left alone.
+pub fn record_model_write(j: &Job, body: &Value, reply_line: &[u8]) {
+    let Some(pass) = &j.triage else {
+        return;
+    };
+    let Ok(reply) = serde_json::from_slice::<Value>(reply_line) else {
+        return;
+    };
+    let ok = &reply["ok"];
+    if ok["state"] != "done" {
+        return;
+    }
+    let Some(op) = body["op"].as_str() else {
+        return;
+    };
+    let mut writes = pass.writes.lock().unwrap();
+    match op {
+        "close_issue" => {
+            if let Some(n) = body["number"].as_u64().filter(|n| *n > 0) {
+                writes.closed.insert(n);
+            }
+        }
+        "post_comment" => {
+            if let Some(n) = body["number"].as_u64().filter(|n| *n > 0) {
+                writes.touched.insert(n);
+                if let Some(at) = ok["value"]["created_at"]
+                    .as_str()
+                    .and_then(parse::compact_stamp)
+                {
+                    writes
+                        .comment_at
+                        .entry(n)
+                        .and_modify(|prev| {
+                            if at > *prev {
+                                *prev = at.clone();
+                            }
+                        })
+                        .or_insert(at);
+                }
+            }
+        }
+        "add_label" | "remove_label" => {
+            if let Some(n) = body["number"].as_u64().filter(|n| *n > 0) {
+                writes.touched.insert(n);
+            }
+        }
+        "create_issue" => {
+            if let Some(n) = ok["value"]["number"].as_u64().filter(|n| *n > 0) {
+                writes.created.insert(n);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -150,7 +226,97 @@ pub async fn turn(
     };
 
     let base = base::start(env, j, control).await;
-    let prompt = prompt::start(&base) + &prompt::triage(j, &Limits::read(env), &commit);
+    if let Some((why, ending)) = control.ended() {
+        let mut result = json!({"messages":[]});
+        fail(j, &mut result, &why, Some(ending));
+        draft.finish(j, &mut result, "", &cwd, None);
+        return Ok(result);
+    }
+
+    let mut memory = Memory::load(env, j.repo());
+    let since = j.triage.as_ref().and_then(|p| p.since.clone());
+    let prepared = if let Some(bridge) = control.bridge.clone() {
+        let mut backend = prepare::BridgeBackend::new(&bridge, control);
+        prepare::prepare(&mut backend, j.repo(), since.as_deref(), &mut memory).await
+    } else {
+        Prepared {
+            unavailable: Some("this turn has no bridge".into()),
+            ..Prepared::default()
+        }
+    };
+    if let Some((why, ending)) = control.ended() {
+        if !prepared.actions.is_empty()
+            && let Err(e) = memory.save(env, j.repo())
+        {
+            tracing::warn!("could not save triage memory after automatic actions: {e:#}");
+        }
+        let mut result = json!({"messages":[]});
+        fail(j, &mut result, &why, Some(ending));
+        draft.finish(j, &mut result, "", &cwd, None);
+        return Ok(result);
+    }
+
+    // Persist mechanical progress before starting the model so a failed model run does not
+    // re-run completed mechanical notifications.
+    if !prepared.actions.is_empty()
+        && let Err(e) = memory.save(env, j.repo())
+    {
+        tracing::warn!("could not save triage memory after automatic actions: {e:#}");
+    }
+
+    // If preparation succeeded and nothing needs judgement, finish cleanly without a model turn.
+    if prepared.nothing_for_model() {
+        let mut auto_writes = TurnWrites::default();
+        auto_writes.touched.extend(&prepared.auto_touched);
+        let refreshed = if let Some(bridge) = control.bridge.clone()
+            && !prepared.auto_touched.is_empty()
+        {
+            let mut backend = prepare::BridgeBackend::new(&bridge, control);
+            prepare::refresh_updated_at(
+                &mut backend,
+                j.repo(),
+                &prepared.auto_touched,
+                prepared.as_of.as_deref(),
+            )
+            .await
+        } else {
+            BTreeMap::new()
+        };
+        memory.record_clean_pass(
+            &prepared.open_updated_map(),
+            &prepared.bundle_members_set(),
+            &prepared.open_bundles,
+            &BTreeSet::new(),
+            &auto_writes,
+            &refreshed,
+            prepared.as_of.as_deref(),
+        );
+        if let Err(e) = memory.save(env, j.repo()) {
+            tracing::warn!("could not save triage memory: {e:#}");
+        }
+        let done = j.told(json!({
+            "kind": "evt.roles.done",
+            "body": {"text": prepared.auto_done_text()}
+        }));
+        let mut result = json!({"outcome": "clean", "messages": [done]});
+        draft.finish(j, &mut result, "", &cwd, None);
+        result["record"]["summary"] =
+            json!("No new or changed issues; completed automatically without running a model.");
+        return Ok(result);
+    }
+
+    let limit = prompt_limit(env, &j.binding.runtime)
+        .unwrap_or_else(|_| PromptLimit::default_for(&j.binding.runtime));
+    let base_text = prompt::start(&base);
+    let (triage_prompt, shown_in_full) = prompt::triage(
+        j,
+        &Limits::read(env),
+        &commit,
+        &prepared,
+        limit,
+        PromptSize::of(&base_text),
+    );
+    let prompt = base_text + &triage_prompt;
     let (mut result, run, sent) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
     base.state(env, j, &mut result, &run);
     let forgotten = control.step(forget(env, j, &stop)).await;
@@ -162,8 +328,41 @@ pub async fn turn(
             fail(j, &mut result, &why, None);
         } else if sent.is_empty() {
             fail(j, &mut result, NO_COUNT, None);
-        } else if let Some(messages) = result["messages"].as_array_mut() {
-            messages.extend(sent);
+        } else {
+            if prepared.unavailable.is_none() {
+                let mut writes = j.triage.as_ref().map(Pass::take_writes).unwrap_or_default();
+                writes.touched.extend(&prepared.auto_touched);
+                let open_written = writes.open_written();
+                let refreshed = if let Some(bridge) = control.bridge.clone()
+                    && !open_written.is_empty()
+                {
+                    let mut backend = prepare::BridgeBackend::new(&bridge, control);
+                    prepare::refresh_updated_at(
+                        &mut backend,
+                        j.repo(),
+                        &open_written,
+                        prepared.as_of.as_deref(),
+                    )
+                    .await
+                } else {
+                    BTreeMap::new()
+                };
+                memory.record_clean_pass(
+                    &prepared.open_updated_map(),
+                    &prepared.bundle_members_set(),
+                    &prepared.open_bundles,
+                    &shown_in_full,
+                    &writes,
+                    &refreshed,
+                    prepared.as_of.as_deref(),
+                );
+                if let Err(e) = memory.save(env, j.repo()) {
+                    tracing::warn!("could not save triage memory: {e:#}");
+                }
+            }
+            if let Some(messages) = result["messages"].as_array_mut() {
+                messages.extend(sent);
+            }
         }
     } else if let Err(e) = forgotten {
         // The result says already why the pass is not clean.
@@ -279,7 +478,16 @@ mod tests {
     }
 
     fn told(v: &Value) -> String {
-        prompt::triage(&Job::parse(v).unwrap(), &Limits::default(), &"a".repeat(40))
+        let j = Job::parse(v).unwrap();
+        let (text, _) = prompt::triage(
+            &j,
+            &Limits::default(),
+            &"a".repeat(40),
+            &Prepared::default(),
+            PromptLimit::default_for("claude"),
+            PromptSize::default(),
+        );
+        text
     }
 
     /// The adaptors' own parser: the played one takes any binding (hgl-ai#4801).
@@ -388,6 +596,7 @@ mod tests {
             "hgl-ai issues close",
             "--kind done",
             "bundle_least is 4, bundle_most is 8",
+            "already gathered from the forge copy",
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }
@@ -396,6 +605,48 @@ mod tests {
         assert!(
             first.contains("repository `example-repo`") && first.contains("There was no pass"),
             "{first}"
+        );
+    }
+
+    #[test]
+    fn record_model_write_tracks_touched_closed_and_created_issues() {
+        let j = Job::parse(&pass("daily")).unwrap();
+        let done = |value: Value| json!({"ok":{"state":"done","value":value}}).to_string();
+        record_model_write(
+            &j,
+            &json!({"op":"add_label","repo":"demo","number":10,"label":"ready"}),
+            done(json!({"op":"add_label","key":"k1"})).as_bytes(),
+        );
+        record_model_write(
+            &j,
+            &json!({"op":"post_comment","repo":"demo","number":11,"body":"hi"}),
+            done(json!({"op":"post_comment","key":"k2","outcome":"posted","created_at":"2027-01-02T09:10:00Z"})).as_bytes(),
+        );
+        record_model_write(
+            &j,
+            &json!({"op":"close_issue","repo":"demo","number":12,"comment":"dup"}),
+            done(json!({"op":"close_issue","key":"k3","closed":true})).as_bytes(),
+        );
+        record_model_write(
+            &j,
+            &json!({"op":"create_issue","repo":"demo","title":"Bundle","body":"- #10"}),
+            done(json!({"op":"create_issue","key":"k4","number":99,"created":true})).as_bytes(),
+        );
+        // Refused writes are not recorded.
+        record_model_write(
+            &j,
+            &json!({"op":"close_issue","repo":"demo","number":13,"comment":"bad"}),
+            json!({"ok":{"state":"refused","reason":"no"}})
+                .to_string()
+                .as_bytes(),
+        );
+        let w = j.triage.as_ref().unwrap().take_writes();
+        assert_eq!(w.touched, BTreeSet::from([10, 11]));
+        assert_eq!(w.closed, BTreeSet::from([12]));
+        assert_eq!(w.created, BTreeSet::from([99]));
+        assert_eq!(
+            w.comment_at.get(&11).map(String::as_str),
+            Some("20270102T091000Z")
         );
     }
 
