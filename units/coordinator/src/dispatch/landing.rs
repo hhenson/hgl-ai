@@ -2,7 +2,6 @@
 //! queue holds the asks and only its typed answers end one. Save the step
 //! and its request before asking. A retry asks again under the same id,
 //! whatever the reply to an earlier try was.
-use super::routing::published;
 use super::*;
 use crate::{
     Bar, Candidate,
@@ -1164,10 +1163,10 @@ impl Handling<'_> {
         if let Some(land) = &row.routing.land
             && matches!(land.state, Standing::Dropped)
         {
-            let shown = hub.fetch(&land.id).await?.is_some();
+            let shown = self.kept.has_record(hub, &land.id).await?;
             let event = land.withdrawn(&row.task, shown);
-            if published(hub, &event, None).await?.is_none() {
-                hub.publish(event).await?;
+            if self.kept.on_record(hub, &event).await?.is_none() {
+                self.kept.publish(hub, event).await?;
             }
         }
         Ok(())
@@ -1239,7 +1238,7 @@ impl Handling<'_> {
     ) -> Result<Box<Land>> {
         let c = ask.change;
         let supersedes = match &row.routing.land {
-            Some(l) if hub.fetch(&l.id).await?.is_some() => Some(l.id.clone()),
+            Some(l) if self.kept.has_record(hub, &l.id).await? => Some(l.id.clone()),
             Some(l) => l.supersedes.clone(),
             None => None,
         };
@@ -1398,7 +1397,12 @@ impl Handling<'_> {
             }
             return Box::pin(self.unrun(hub, j, land, rev, ask)).await;
         }
-        if published(hub, &land.decision(&task), None).await?.is_none() {
+        if self
+            .kept
+            .on_record(hub, &land.decision(&task))
+            .await?
+            .is_none()
+        {
             if !j.fresh() {
                 self.reading.end();
                 return Ok(Asked::Changed);
@@ -1422,8 +1426,8 @@ impl Handling<'_> {
                 land.without_hold = !ask.join.hold;
                 rev = put(hub, j, &land, rev).await?;
             }
-            unchanged(hub, &task, ask.rules, rev).await?;
-            hub.publish(land.decision(&task)).await?;
+            unchanged(hub, &self.reading, &task, ask.rules, rev).await?;
+            self.kept.publish(hub, land.decision(&task)).await?;
         }
         if !matches!(land.state, Standing::Asking) {
             return Ok(Asked::told(changed));
@@ -1450,7 +1454,7 @@ impl Handling<'_> {
             return Ok(Asked::Changed);
         }
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
-        unchanged(hub, &task, ask.rules, rev).await?;
+        unchanged(hub, &self.reading, &task, ask.rules, rev).await?;
         let sent = clock.now();
         if ask.join.until.is_some_and(|end| sent >= end) {
             return Ok(Asked::Changed);
@@ -1668,8 +1672,22 @@ fn again(reply: &Reply) -> bool {
 }
 
 /// Every request rests on the rules and the row that were judged.
-async fn unchanged(hub: &dyn Hub, task: &Task, rules: Revision, rev: Revision) -> Result<()> {
-    routing::inputs::check(hub, task, rules, None, &routing::inputs::Step::Landing).await?;
+async fn unchanged(
+    hub: &dyn Hub,
+    reading: &Reading,
+    task: &Task,
+    rules: Revision,
+    rev: Revision,
+) -> Result<()> {
+    routing::inputs::check(
+        hub,
+        reading,
+        task,
+        rules,
+        None,
+        &routing::inputs::Step::Landing,
+    )
+    .await?;
     ensure!(
         hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
         "landing inputs changed"

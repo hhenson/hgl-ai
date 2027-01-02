@@ -565,8 +565,10 @@ impl Handling<'_> {
         let Some(current) = history.and_then(|h| h.current.clone()) else {
             return Ok(());
         };
-        let rules = self.reading.rules(hub).await?;
-        let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+        let rules = self.reading.pick_rules(hub).await?;
+        let accounts = self
+            .accounts(hub, rules.rules.clone(), &j.row, &mut s)
+            .await?;
         let Accounts {
             rules,
             usage,
@@ -695,7 +697,7 @@ impl Handling<'_> {
         };
         let to = row.task.worker("impl").seat();
         let note = spent.request.note(&row.task);
-        let Some(seq) = published(hub, &note, Some(&to)).await? else {
+        let Some(seq) = self.kept.on_record_to(hub, &note, Some(&to)).await? else {
             return Ok(false);
         };
         self.repeated(hub, row, seq).await?;
@@ -744,8 +746,8 @@ impl Handling<'_> {
                 head: request.head.clone().filter(|_| request.refused),
                 ..About::default()
             });
-        if published(hub, &decision, None).await?.is_none() {
-            hub.publish(decision).await?;
+        if self.kept.on_record(hub, &decision).await?.is_none() {
+            self.kept.publish(hub, decision).await?;
         }
         row.last_note = request.note(task).id;
         row.spent = None;
