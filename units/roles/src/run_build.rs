@@ -374,19 +374,14 @@ pub fn commit_of(
 /// Where a build of an earlier commit runs. The task's own tree stands at the head on this host,
 /// so the builder here takes the task's test tree, which the bridge lets an implementor name
 /// (hgl-ai#8524). That name ties the build to this host. So there is none where the build is for
-/// another platform, or where the rules give this host no place for it: then the builders choose
-/// among the others, which have no writer's tree.
+/// another platform, or where the rules give this host no place for it: then the builders place
+/// it as any other build of the author, among the hosts with a TEST slot, which have no writer's
+/// tree of the task.
 fn place(j: &Job, body: &mut Value) {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let here = |key: &str, own: &str| body[key].as_str().is_none_or(|asked| asked == own);
-    if !here("platform", os) || !here("arch", arch) {
-        return;
-    }
-    if j.own_places.get() != Some(&false) {
+    if here("platform", os) && here("arch", arch) && j.own_places.get() != Some(&false) {
         body["tree"] = json!(format!("{}=test", j.key()));
-    } else if body["platform"].is_null() {
-        // Without a platform the builders prefer the host of the asker.
-        body["platform"] = json!(os);
     }
 }
 
@@ -703,13 +698,13 @@ mod tests {
             assert_eq!(json!(asked).get("at").is_some(), at);
         }
 
-        // Without a place on this host it is tied to none, and the platform keeps the builders
-        // from taking this host first.
-        for (own, platform, tree, sent) in [
-            (true, None, Some(&tree), None),
-            (false, None, None, Some(os)),
-            (false, Some(os), None, Some(os)),
-            (false, Some(other), None, Some(other)),
+        // Without a place on this host it is tied to none, and its platform stays as asked so any
+        // eligible host with a TEST slot (same platform or another) can take it.
+        for (own, platform, tree) in [
+            (true, None, Some(&tree)),
+            (false, None, None),
+            (false, Some(os), None),
+            (false, Some(other), None),
         ] {
             let j = Job::parse(&example("assign")).unwrap();
             j.own_places.set(own).unwrap();
@@ -725,7 +720,7 @@ mod tests {
             let made = request(&j, None, &wanted, of, ID.into(), target).unwrap();
             let body = made.unwrap().0["body"].take();
             assert_eq!(body["tree"].as_str(), tree.map(String::as_str), "{body}");
-            assert_eq!(body["platform"].as_str(), sent, "{body}");
+            assert_eq!(body["platform"].as_str(), platform, "{body}");
         }
     }
 
