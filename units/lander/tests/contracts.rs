@@ -19,8 +19,7 @@ fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
         assert_eq!(step["name"], name);
         assert_eq!(step["run"], run, "{name}");
         assert_eq!(step["needs"].as_array().cloned().unwrap_or_default(), needs);
-        // Each suite runs on every change (hgl-ai#9098).
-        assert!(step.get("on").is_none(), "{name}");
+        assert_eq!(step.get("on"), None, "{name} runs on every change");
     }
 }
 
