@@ -88,7 +88,7 @@ fn failure(json: bool, code: i32, mut result: Value, message: String) -> Reply {
 }
 
 fn shared_json(words: &[OsString]) -> bool {
-    let mut args = words.iter().take_while(|arg| *arg != "--");
+    let mut args = words.iter();
     let mut word_count = 0;
     let mut after_override = false;
     let mut message_way = false;
@@ -100,6 +100,9 @@ fn shared_json(words: &[OsString]) -> bool {
         if std::mem::take(&mut needs_message) || is_value {
             value_of = None;
             continue;
+        }
+        if arg == "--" {
+            break;
         }
         let (flag, inline) = arg
             .to_str()

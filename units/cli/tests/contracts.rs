@@ -202,6 +202,15 @@ fn a_literal_json_reason_does_not_change_front_diagnostics() {
     assert_eq!(reply.code, 1);
     let result: Value = serde_json::from_str(&reply.stdout).unwrap();
     assert_eq!(result["error"], "unknown group");
+
+    let args = [
+        "missing", "override", "skip", "m-1", "--reason", "--", "--json",
+    ]
+    .map(OsString::from);
+    let reply = dispatch(root.path(), &args, |_| panic!("unknown group ran")).unwrap();
+    assert_eq!(reply.code, 1);
+    let result: Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(result["error"], "unknown group");
 }
 
 #[test]
