@@ -1,6 +1,6 @@
 //! One fresh checkout per request. Git and each PowerShell step run under
 //! the same cancellation and job cleanup rules as prepared work.
-use super::{BuilderRoot, Checkout, Directory, End, Inspect, Limits, Outcome, execute};
+use super::{BuilderRoot, Checkout, Directory, End, Expected, Inspect, Limits, Outcome, execute};
 use crate::{
     Need, Recipe, Step,
     build::{BuildStatus, Platform},
@@ -91,19 +91,20 @@ impl Build<'_> {
         checkout: &mut Checkout,
         remote: &OsStr,
         stop: &OwnedHandle,
-        expected: Option<(&str, &str)>,
+        expected: Option<Expected<'_>>,
         width: &mut super::hub::LiveStepWidth,
     ) -> Result<Outcome> {
+        let interval = expected.map(|expected| expected.interval);
         let mut fetch = self.worker("__fetch-revision")?;
         fetch.arg(remote).arg(self.head);
-        if let Some((_, unit)) = expected {
+        if let Some(Expected { unit, .. }) = expected {
             fetch.arg(unit).arg(self.output.path().join("unit-version"));
         }
         let limits = Limits {
             bytes: crate::recipe::DEFAULT_MEMCAP_GB << 30,
             time: crate::config::parse_duration(DEFAULT_TIME).expect("valid"),
         };
-        let (end, result) = execute(&mut fetch, limits, checkout, stop, || Ok(()))?;
+        let (end, result) = execute(&mut fetch, limits, checkout, stop, interval, || Ok(()))?;
         if result.status == BuildStatus::Stopped {
             return Ok(result);
         }
@@ -136,7 +137,7 @@ impl Build<'_> {
         let rev = crate::digest(text.as_bytes());
         self.recipe = json!({"repo":recipe.repo, "unit":recipe.unit,
             "rev":rev});
-        if let Some((repo, unit)) = expected {
+        if let Some(Expected { repo, unit, .. }) = expected {
             ensure!(
                 recipe.repo == repo && recipe.unit.as_deref() == Some(unit),
                 "recipe belongs to another unit"
@@ -174,7 +175,8 @@ impl Build<'_> {
                     self.output.path().join("intermediates"),
                 );
             let limits = Limits::of(step);
-            let (end, mut result) = execute(&mut worker, limits, checkout, stop, || Ok(()))?;
+            let (end, mut result) =
+                execute(&mut worker, limits, checkout, stop, interval, || Ok(()))?;
             if result.status == BuildStatus::Stopped {
                 return Ok(result);
             }
@@ -401,20 +403,14 @@ pub(super) fn build(
     head: &str,
     stop: &OwnedHandle,
     admit: impl FnOnce(&[u8]) -> Result<()>,
-    expected: Option<(&str, &str, usize)>,
+    expected: Option<Expected<'_>>,
 ) -> Result<usize> {
-    let mut width = expected.map_or_else(super::hub::LiveStepWidth::new, |(_, _, jobs)| {
-        super::hub::LiveStepWidth::seeded(jobs)
+    let mut width = expected.map_or_else(super::hub::LiveStepWidth::new, |expected| {
+        super::hub::LiveStepWidth::seeded(expected.jobs)
     });
     width.reread();
     publish(root, id, head, admit, |build, checkout| {
-        build.run(
-            checkout,
-            remote,
-            stop,
-            expected.map(|(repo, unit, _)| (repo, unit)),
-            &mut width,
-        )
+        build.run(checkout, remote, stop, expected, &mut width)
     })?;
     Ok(width.jobs())
 }

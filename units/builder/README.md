@@ -146,7 +146,8 @@ the issue's priority wins. The builder reads `priority` from
 `doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
 the issue saved in `landing`. A missing, failed or
 outstanding read counts as ordinary and never holds a start. Gate ties
-still favour a repository with fewer gates running, then arrival order.
+still favour a repository with fewer gates running. Among equals the earliest
+`started_at` goes first, whatever the order in which they reached the host.
 After 60 minutes from the saved `started_at`, eligible builds go first,
 oldest first, including after a restart.
 
@@ -162,7 +163,7 @@ For example, these fields put Ready first and shorten the wait on one host.
 ```
 
 Give each kind once, or use `[]` for the previous gates-first order
-without label or age. Minutes are a nonnegative integer. An invalid setting
+without label or age, and with ties in order of arrival. Minutes are a nonnegative integer. An invalid setting
 leaves the last good settings in force. No change interrupts a running
 build or bypasses checkout, slot or memory limits.
 

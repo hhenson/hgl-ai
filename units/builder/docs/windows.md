@@ -145,6 +145,9 @@ against health to identify the active builder. Stop or preshutdown drains
 like Ctrl+Break. The old builder holds `builder.lock` through drain. Set
 `[kit] scm_stop_hint` to cover the longest build left to finish.
 
+The service passes `[kit] job_look_again`, or its override in the rules, to the owner of
+each build as it starts. A change holds from the next build on, without a restart.
+
 ### Roll back the Windows hub service
 
 Before running a release without the pending index, stop both instances.

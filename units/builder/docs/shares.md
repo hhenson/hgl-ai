@@ -121,7 +121,7 @@ The debugger's `roles run-build` keeps its usual host slot with or without
 A build gets its checkout and its place on the host together, so a waiting build holds
 neither. Among builds that can start, gates go before ordinary builds. Each free place
 goes to the gate whose repository has the fewest gates running on this host.
-Ties and ordinary builds follow arrival order.
+Ties and ordinary builds follow the [queue order](../README.md#queue-order).
 A gate whose checkout is in use changes the order of no other build.
 Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.

@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
         std::fs::File::create_new(version)?.write_all(value.as_bytes())?;
         return Ok(());
     }
-    if let [command, root, source, id, head, repo, unit, jobs] = args.as_slice()
+    if let [command, root, source, id, head, repo, unit, jobs, interval] = args.as_slice()
         && command == "__fetch-owner"
     {
         let name = |s: &std::ffi::OsString| {
@@ -70,7 +70,12 @@ fn main() -> anyhow::Result<()> {
             id,
             head,
             true,
-            Some((&name(repo)?, &name(unit)?, jobs.get() as usize)),
+            Some(prepared::Expected {
+                repo: &name(repo)?,
+                unit: &name(unit)?,
+                jobs: jobs.get() as usize,
+                interval: name(interval)?.parse()?,
+            }),
         );
     }
     if let [command, tree, source, head] = args.as_slice()

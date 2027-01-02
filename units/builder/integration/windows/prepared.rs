@@ -458,6 +458,65 @@ run.windows = "& $env:JOB_PROBE --exact windows::prepared::step_job_memory_limit
     }
 }
 
+/// The owner is a script that keeps its arguments: the live rules are known to this process
+/// alone, so what the owner is to use has to be among them.
+#[tokio::test]
+async fn the_hub_service_passes_its_live_job_interval_to_the_owner() {
+    use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
+    use hgl_ai_kit::{
+        Hub,
+        hub::{Answer, Draft, memory::MemoryHub},
+        service::{Service, Unit},
+    };
+    use std::sync::Arc;
+
+    struct Idle;
+    #[async_trait::async_trait]
+    impl Unit for Idle {}
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    fs::write(&file, "").unwrap();
+    let (memory, clock) = MemoryHub::scripted();
+    memory.only("req.worker.health", &["operator"]);
+    let rules = json!({"kit": {"job_look_again": {"test-host": 30}}});
+    memory
+        .connect("rules")
+        .doc_create("doc.rules.rules", rules)
+        .await
+        .unwrap();
+    let hub = Arc::new(memory.connect("worker"));
+    let running = Service::new("worker", "test", hub)
+        .boot(hgl_ai_kit::Clock::now(&clock), Some("test-host"))
+        .host_file(&file)
+        .start(Idle)
+        .await
+        .unwrap();
+    // The service reads the rules before it answers.
+    let until = hgl_ai_kit::Clock::now(&clock) + chrono::Duration::minutes(1);
+    let health = Draft::new("req.worker.health", json!({}));
+    let answer = memory.connect("operator").request(health, until).await;
+    assert!(matches!(answer.unwrap(), Answer::Reply(_)));
+
+    let owner = dir.path().join("owner.cmd");
+    let script = [
+        "@echo off",
+        r#">"%~dp0args" echo %*"#,
+        r#"echo {"status":"running"}"#,
+        "echo 8",
+        "",
+    ];
+    fs::write(&owner, script.join("\r\n")).unwrap();
+    let root = Arc::new(BuilderRoot::open(&dir.path().join("builder")).unwrap());
+    let backend = Native::new(owner, root, dir.path().as_os_str()).unwrap();
+    // The script publishes nothing, so the build itself has no result.
+    let _ = backend.build(FIRST, &"a".repeat(40), "demo", "sample");
+    let args = fs::read_to_string(dir.path().join("args")).unwrap();
+    let last = args.split_whitespace().last().unwrap();
+    assert_eq!(last.trim_matches('"'), "30", "{args}");
+    running.stop().await.unwrap();
+}
+
 #[test]
 fn native_hub_owner_serves_the_published_pack_and_individual_step_log_on_replay() {
     use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
