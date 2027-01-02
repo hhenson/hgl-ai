@@ -3005,14 +3005,8 @@ mod tests {
     /// none with its mark, is settled by the builder itself.
     #[test]
     fn a_record_whose_roots_are_all_gone_is_settled_by_the_builder_itself() {
-        for kind in 0..2 {
-            let dir = tempfile::tempdir().unwrap();
-            let first_root = dir.path().join("place/build");
-            let second_root = dir.path().join("place/scratch");
-            std::fs::create_dir_all(&first_root).unwrap();
-            std::fs::create_dir_all(&second_root).unwrap();
+        let write_session = |records: &Records, leader: u64, roots: Vec<String>| -> String {
             let nonce = new_nonce().unwrap();
-            let records = Records::new(dir.path().join("records"));
             drop(
                 records
                     .create(Record {
@@ -3021,16 +3015,31 @@ mod tests {
                         owner: 1,
                         container: Container::Session {
                             sid: Some(std::process::id()),
-                            leader: Some(1),
+                            leader: Some(leader),
                         },
-                        roots: vec![
-                            first_root.display().to_string(),
-                            second_root.display().to_string(),
-                        ],
+                        roots,
                         boot: crate::procs::boot_id(),
                         slice: Some(SLICE.into()),
                     })
                     .unwrap(),
+            );
+            nonce
+        };
+
+        for kind in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let first_root = dir.path().join("place/build");
+            let second_root = dir.path().join("place/scratch");
+            std::fs::create_dir_all(&first_root).unwrap();
+            std::fs::create_dir_all(&second_root).unwrap();
+            let records = Records::new(dir.path().join("records"));
+            let nonce = write_session(
+                &records,
+                1,
+                vec![
+                    first_root.display().to_string(),
+                    second_root.display().to_string(),
+                ],
             );
             let record_path = dir.path().join(format!("records/{nonce}.json"));
             let launcher = &launchers(dir.path())[kind];
@@ -3050,24 +3059,8 @@ mod tests {
         // After an exchange (take_over) when the roots are already gone, it settles at once.
         let dir = tempfile::tempdir().unwrap();
         let gone_root = dir.path().join("gone/build");
-        let nonce = new_nonce().unwrap();
         let records = Records::new(dir.path().join("records"));
-        drop(
-            records
-                .create(Record {
-                    nonce: nonce.clone(),
-                    what: "step".into(),
-                    owner: 1,
-                    container: Container::Session {
-                        sid: Some(std::process::id()),
-                        leader: Some(1),
-                    },
-                    roots: vec![gone_root.display().to_string()],
-                    boot: crate::procs::boot_id(),
-                    slice: Some(SLICE.into()),
-                })
-                .unwrap(),
-        );
+        let nonce = write_session(&records, 1, vec![gone_root.display().to_string()]);
         let beside = Launcher::observing(dir.path().join("records"));
         assert!(!beside.unsettled());
         let [next, _] = launchers(dir.path());
@@ -3080,23 +3073,7 @@ mod tests {
             .unwrap()
             .start_token()
             .unwrap();
-        let live_nonce = new_nonce().unwrap();
-        drop(
-            records
-                .create(Record {
-                    nonce: live_nonce.clone(),
-                    what: "step".into(),
-                    owner: 1,
-                    container: Container::Session {
-                        sid: Some(std::process::id()),
-                        leader: Some(live_token),
-                    },
-                    roots: vec![gone_root.display().to_string()],
-                    boot: crate::procs::boot_id(),
-                    slice: Some(SLICE.into()),
-                })
-                .unwrap(),
-        );
+        let live_nonce = write_session(&records, live_token, vec![gone_root.display().to_string()]);
         let live_record = dir.path().join(format!("records/{live_nonce}.json"));
         let [launcher, _] = launchers(dir.path());
         let listed = records.dead().unwrap().pop().unwrap();
