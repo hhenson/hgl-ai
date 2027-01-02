@@ -158,7 +158,8 @@ impl Memory {
         said
     }
 
-    /// The settings that can let the step start, as commands for `host`.
+    /// The settings that can let the step start, as commands for `host`, or what it waits
+    /// for where none can.
     fn fix(&self, stuck: &Blocked, host: &str) -> String {
         let set = |verb: &str, figure: &str, now: u64, unit: &str| {
             format!(
@@ -172,7 +173,7 @@ impl Memory {
         };
         let mut ways = Vec::new();
         match stuck.lever {
-            Lever::Percent => ways.push(percent()),
+            Lever::Percent if rules.count_percent > 1 => ways.push(percent()),
             Lever::Jobs => ways.push(format!(
                 "give step {} fewer jobs in tester.jobs_by_step.{host}, as each reserves \
                  memory_per_job_mib until a run is measured",
@@ -182,7 +183,7 @@ impl Memory {
                 let now = rules.unmeasured >> 30;
                 ways.push(set("lower", "step_unmeasured_gib", now, "GIB"));
             }
-            Lever::Unmeasured | Lever::None => {}
+            Lever::Percent | Lever::Unmeasured | Lever::None => {}
         }
         // What bounds the step's start. Where two do, one alone changes nothing.
         let mut bounds = Vec::new();
@@ -209,9 +210,16 @@ impl Memory {
             ));
         }
         if ways.is_empty() {
-            ways.push(format!(
-                "run fewer tests at a time: lower tester.slots.{host}"
-            ));
+            ways.push(match rules.slots {
+                // Steps of one run compete too.
+                ..=1 => format!(
+                    "wait: step {} can start once running steps end and enough memory is free",
+                    stuck.waiter.name
+                ),
+                now => {
+                    format!("run fewer tests at a time: lower tester.slots.{host} (now {now})")
+                }
+            });
         }
         ways.join(", or ")
     }
@@ -415,8 +423,21 @@ mod tests {
         assert!(said.starts_with("give step run-c/suite fewer jobs") && said.contains(later));
         assert!(!with(Lever::Percent).contains("start later"));
         // Nothing can be less, and no percentage changes what is held.
-        let said = fix(&fixed());
-        assert!(said.contains("tester.slots") && !said.contains("step_count_percent"));
+        let mut memory = fixed();
+        memory.rules.slots = 2;
+        let said = fix(&memory);
+        assert!(said.contains("lower tester.slots.test-a (now 2)"), "{said}");
+        assert!(!said.contains("step_count_percent"));
+        // hgl-ai#8149: there is no lower number of slots than one.
+        memory.rules.slots = 1;
+        assert_eq!(
+            fix(&memory),
+            "wait: step run-c/suite can start once running steps end and enough memory is free"
+        );
+        // Another tester may have measured its step under a higher percentage.
+        let mut memory = busy();
+        memory.rules.count_percent = 1;
+        assert!(!fix(&memory).contains("step_count_percent"));
         // A hard limit is never named.
         for lever in [Lever::Percent, Lever::Jobs, Lever::Unmeasured, Lever::None] {
             assert!(!with(lever).contains("memcap"));
