@@ -817,8 +817,11 @@ impl Feed {
 
     async fn watch(&self, hub: &dyn Hub, source: &Source, live: &Live) -> Result<(), HubError> {
         let (names, mut watch) = if source.of.ends_with('.') {
+            // Open the watch before listing so a key deleted and swept between the two
+            // cannot stay in `unread` or keep its cached document.
+            let watch = hub.doc_watch_all(source.of).await?;
             let names = hub.doc_keys(source.of).await?;
-            (names, hub.doc_watch_all(source.of).await?)
+            (names, watch)
         } else {
             let watch = hub.doc_watch(source.of).await?;
             let doc = hub.doc_get(source.of).await?;
