@@ -2136,7 +2136,10 @@ fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
         .iter()
         .map(|unit| format!("{unit} service"))
         .collect();
-    assert_eq!(services, expected);
+    // A user manager that answers adds the stopped sweep after the applications.
+    let mut swept = expected.clone();
+    swept.push("sweep service".to_owned());
+    assert!(services == expected || services == swept, "{services:?}");
     assert_eq!(fs::read(&f.file).unwrap(), before);
     // Only the stub that apply wrote is read.
     write(&f.file, "[bridge]\nhost = 'one'\n");
