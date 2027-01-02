@@ -69,7 +69,7 @@ async fn an_overdue_record_is_one_stall_until_it_is_gone() {
         repo: "my.repo".into(),
         issue: 12,
     };
-    let late = wait(&clock, task.clone(), -1);
+    let late = wait(&clock, task, -1);
     wait::put(&coordinator, "coordinator", &late).await.unwrap();
     let pull = Item::Pull {
         repo: "demo".into(),
@@ -120,19 +120,26 @@ async fn an_overdue_record_is_one_stall_until_it_is_gone() {
     assert_eq!(of("cause"), ["old", "old"]);
     assert_eq!(found[1]["limit"]["name"], "wait.oldest.landing");
 
-    // A record that cannot be read ends no incident of its unit, and holds no other unit.
-    let bad = "doc.coordinator.wait.task.demo.13";
-    let broken = coordinator.doc_create(bad, json!({})).await.unwrap();
-    wait::clear(&coordinator, "coordinator", &task)
-        .await
-        .unwrap();
+    // A record that cannot be read ends not its own incident and holds no other one. Those
+    // of a kind that is not known here go by their names, however long their values are.
+    let name = "doc.coordinator.wait.task.my_2erepo.12";
+    let record = coordinator.doc_get(name).await.unwrap().unwrap();
+    let broken = coordinator.doc_update(name, json!({}), record.revision);
+    let broken = broken.await.unwrap();
+    for n in ["1", "2"] {
+        let mut other = record.value.clone();
+        other["item"] = json!({"release": {"unit": "kit".repeat(200), "version": n}});
+        let name = format!("doc.coordinator.wait.release.kit.{n}");
+        coordinator.doc_create(&name, other).await.unwrap();
+    }
     tick(&mem, &clock, &mut running, "unread").await;
     assert!(sent(&mem, "evt.watcher.cleared").is_empty());
     let stalls = sent(&mem, "evt.watcher.stall");
-    assert_eq!(stalls.len(), 2);
-    assert_eq!(stalls[1].body["key"], OLD);
+    let keys: Vec<_> = stalls[1..].iter().map(|m| &m.body["key"]).collect();
+    let others = ["1", "2"].map(|n| format!("wait:coordinator:release.kit.{n}"));
+    assert_eq!(keys, [&others[0], &others[1], OLD]);
 
-    coordinator.doc_delete(bad, broken).await.unwrap();
+    coordinator.doc_delete(name, broken).await.unwrap();
     tick(&mem, &clock, &mut running, "gone").await;
     let over = sent(&mem, "evt.watcher.cleared");
     assert_eq!(over.len(), 1);

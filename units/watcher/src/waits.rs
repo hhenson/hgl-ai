@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use hgl_ai_kit::wait::{self, Debtor, Item, Limits, Overdue, Wait};
-use hgl_ai_kit::{About, Hub, key_token};
+use hgl_ai_kit::{About, Hub};
 use serde_json::json;
 
 use crate::buckets::LAYOUT;
@@ -15,26 +15,35 @@ use crate::stall::{Stall, limit_secs, single_line};
 /// How many records of one unit are read at once, where the hub gives no batch.
 const READS: usize = 32;
 
-/// The records by the unit that holds them.
-pub(crate) type Records = BTreeMap<String, Vec<Wait>>;
+/// The records by the unit that holds them, each with the item's part of its document's name.
+pub(crate) type Records = BTreeMap<String, Vec<(String, Wait)>>;
 
 pub(crate) fn prefix(unit: &str) -> String {
     format!("doc.{unit}.wait.")
 }
 
-/// The records of every unit that has a bucket. A unit whose records cannot be listed is a
-/// fault under its prefix, and its incidents stay as they are.
+/// The records of every unit that has a bucket. The kit's own list gives no names, and a
+/// record of an unknown kind has its key from there alone. A unit that cannot be listed is a
+/// fault under its prefix, and a record that cannot be read one under its name: their
+/// incidents stay as they are.
 pub(crate) async fn read(hub: &dyn Hub, faults: &mut BTreeMap<String, String>) -> Records {
     let units = LAYOUT.iter().filter(|(_, bucket)| **bucket);
-    let lists = units.map(|(unit, _)| async move { (unit, wait::list(hub, unit, READS).await) });
+    let lists =
+        units.map(|(unit, _)| async move { (unit, hub.doc_list(&prefix(unit), READS).await) });
     let mut records = Records::new();
     for (unit, list) in join_all(lists).await {
-        match list {
-            Ok(waits) => {
-                records.insert(unit.clone(), waits);
-            }
-            Err(e) => {
-                faults.insert(prefix(unit), e.to_string());
+        let prefix = prefix(unit);
+        let docs = list.unwrap_or_else(|e| {
+            faults.insert(prefix.clone(), e.to_string());
+            Vec::new()
+        });
+        for doc in docs {
+            match doc.read() {
+                Ok(wait) => {
+                    let item = doc.name[prefix.len()..].to_owned();
+                    records.entry(unit.clone()).or_default().push((item, wait));
+                }
+                Err(e) => drop(faults.insert(doc.name, e.to_string())),
             }
         }
     }
@@ -44,8 +53,12 @@ pub(crate) async fn read(hub: &dyn Hub, faults: &mut BTreeMap<String, String>) -
 /// The watcher does not know a unit's open items, so it gives none and finds no `Unnamed`.
 pub(crate) fn evaluate(records: &Records, limits: &Limits, now: DateTime<Utc>) -> Vec<Stall> {
     let mut stalls = Vec::new();
-    for (unit, waits) in records {
-        for due in wait::overdue(&[], waits, limits, now) {
+    let rows = records
+        .iter()
+        .flat_map(|(unit, waits)| waits.iter().map(move |w| (unit, w)));
+    for (unit, (item, wait)) in rows {
+        // One at a time, as the kit's answer does not name the record.
+        for due in wait::overdue(&[], std::slice::from_ref(wait), limits, now) {
             let (cause, wait, limit) = match due {
                 Overdue::Unnamed(_) => continue,
                 Overdue::Late(wait) => ("late", wait, limit_secs("wait.grace", limits.grace)),
@@ -58,14 +71,13 @@ pub(crate) fn evaluate(records: &Records, limits: &Limits, now: DateTime<Utc>) -
                     ("old", wait, limit)
                 }
             };
-            stalls.push(stall(unit, cause, &wait, limit));
+            stalls.push(stall(unit, item, cause, &wait, limit));
         }
     }
     stalls
 }
 
-fn stall(unit: &str, cause: &str, wait: &Wait, limit: serde_json::Value) -> Stall {
-    let item = item_key(&wait.item);
+fn stall(unit: &str, item: &str, cause: &str, wait: &Wait, limit: serde_json::Value) -> Stall {
     let mut body = json!(wait);
     if let Some(fields) = body.as_object_mut() {
         fields.retain(|name, _| name != "then" && name != "tries");
@@ -92,19 +104,6 @@ fn stall(unit: &str, cause: &str, wait: &Wait, limit: serde_json::Value) -> Stal
         body,
         summary,
     )
-}
-
-/// The item's part of its document's name, as the kit writes it. One of a kind that this
-/// program does not know has its whole value as the token.
-fn item_key(item: &Item) -> String {
-    let token = |part: &str| key_token(part).unwrap_or_else(|_| "other".to_owned());
-    match item {
-        Item::Task { repo, issue } => format!("task.{}.{issue}", token(repo)),
-        Item::Pull { repo, pr } => format!("pull.{}.{pr}", token(repo)),
-        Item::Message { id } => format!("message.{}", token(id)),
-        Item::Pass { repo } => format!("pass.{}", token(repo)),
-        Item::Other(value) => token(&value.to_string()),
-    }
 }
 
 fn about(item: &Item) -> Option<About> {

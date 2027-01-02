@@ -146,8 +146,8 @@ clears its incidents, and they are reported again after the upgrade.
 
 Each tick lists the `wait.v1` records of every unit that has a bucket (`src/waits.rs`). One
 past `stall_limits.wait` is a `wait_overdue`, over when its record is gone or in time again.
-Without that row the kit's defaults hold. An open item without a record is not seen. Where a
-unit's records cannot be listed, its incidents stay and the check is incomplete.
+Without that row the kit's defaults hold. An open item without a record is not seen. Where
+records cannot be listed or read, their incidents stay and the check is incomplete.
 Apply the hub's layout with `wait.v1` in this unit's `consumes` before this version runs.
 
 `unbound_work` and `bound_after_task` stay: the coordinator's `bind` record is there only

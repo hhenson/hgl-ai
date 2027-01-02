@@ -248,7 +248,7 @@ impl Unknown {
             }
             "wait" => tail
                 .split_once(':')
-                .is_some_and(|(unit, _)| !self.any(&waits::prefix(unit))),
+                .is_some_and(|(unit, item)| !self.row(&waits::prefix(unit), item)),
             "forge-aside" => !self.any("doc.state.unit.forge"),
             "unread-inbox" => {
                 self.seat_known(tail)
