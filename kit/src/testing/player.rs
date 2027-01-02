@@ -520,6 +520,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
             _ if id == ALIVE => Some("doc.*.alive.>".to_owned()),
             // Per-tick work records belong to the unit that ran the job.
             _ if id == "work-pass.v1" => Some("doc.*.pass.>".to_owned()),
+            // Open-item wait records belong to the unit that holds the next step.
+            _ if id == "wait.v1" => Some("doc.*.wait.>".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
             _ if id == ENVELOPE => Some("note.>".to_owned()),
@@ -1658,6 +1660,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn wait_reads_are_scoped_to_wait_documents_and_version_one() {
+        let player = Player::new(&crate::testing::data::sample_contracts()).unwrap();
+        let unit = UnitToml {
+            name: "reader".into(),
+            consumes: vec!["wait.v1".into()],
+            ..UnitToml::default()
+        };
+        assert_eq!(reads_of(&unit), ["doc.*.wait.>"]);
+        player.limit_reads(&unit);
+        let reader = player.connect("reader");
+        for producer in ["coordinator", "lander"] {
+            let key = format!("doc.{producer}.wait.task.hgl-ai.9016");
+            let value = json!({"on": "landing"});
+            player
+                .connect(producer)
+                .doc_create(&key, value.clone())
+                .await
+                .unwrap();
+            assert_eq!(reader.doc_get(&key).await.unwrap().unwrap().value, value);
+            assert!(
+                reader
+                    .doc_get(&format!("doc.{producer}.private.task.1"))
+                    .await
+                    .is_err()
+            );
+        }
+        for id in ["wait.v2", "other-wait.v1"] {
+            let other = UnitToml {
+                consumes: vec![id.into()],
+                ..UnitToml::default()
+            };
+            assert!(reads_of(&other).is_empty());
+        }
+    }
+
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents
     /// by their contract's names, notes of any seat; what it asks, or reads as a file, is
     /// not a read of the hub.
@@ -1674,6 +1712,7 @@ mod tests {
                 "note.review.v1",
                 "up.v1",
                 "alive.v1",
+                "wait.v1",
                 "override-record.v1",
                 "req.keeper.count.v1",
                 "file.u.limits.v1",
@@ -1687,6 +1726,7 @@ mod tests {
             reads_of(&unit),
             [
                 "doc.*.alive.>",
+                "doc.*.wait.>",
                 "doc.deploy.set",
                 "doc.deploy.set.>",
                 "doc.rules.>",
