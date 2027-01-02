@@ -476,6 +476,8 @@ fn summary(value: &Value) -> Value {
 struct State {
     at: u64,
     docs: BTreeMap<String, Entry>,
+    /// The latest ended record evicted for each source and host, restored if a shown one goes.
+    reserve: BTreeMap<(&'static str, String), (String, Entry)>,
     changes: VecDeque<(u64, String)>,
     /// Readers before this change must start again.
     discarded: u64,
@@ -542,16 +544,11 @@ impl State {
         self.trim();
     }
 
-    fn trim_activity(&mut self, at: u64, source: &Source, current: &str) {
+    fn trim_activity(&mut self, at: u64, source: &Source, host: Option<&str>) {
         if !source.until_ended {
             return;
         }
-        let Some(host) = self
-            .docs
-            .get(current)
-            .and_then(|entry| entry.value["host"].as_str())
-            .map(str::to_owned)
-        else {
+        let Some(host) = host else {
             return;
         };
         let live = ["queued", "paused", "running"];
@@ -574,8 +571,17 @@ impl State {
             .collect();
         ended.sort();
         let excess = ended.len().saturating_sub(RECENT_ACTIVITY);
+        let left = ended.len() - excess;
+        let reserve = (source.of, host.to_owned());
         for (_, name) in ended.into_iter().take(excess) {
-            self.record(at, name, None);
+            let entry = self.docs.remove(&name).expect("an ended record");
+            self.record(at, name.clone(), None);
+            self.reserve.insert(reserve.clone(), (name, entry));
+        }
+        if left < RECENT_ACTIVITY
+            && let Some((name, entry)) = self.reserve.remove(&reserve)
+        {
+            self.record(at, name, Some(entry));
         }
     }
 
@@ -782,6 +788,7 @@ impl Feed {
         let accepted = |value: &Value| schema::accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
         let console = (doc.name == RULES).then(|| doc.value["console"].clone());
+        let activity_host = doc.value["host"].as_str().map(str::to_owned);
         let read = if console.is_some()
             && !doc.is_deleted()
             && (!doc.value.is_object() || doc.value["withdrawn"] == true)
@@ -816,14 +823,21 @@ impl Feed {
                 Err(_) if doc.name == RULES => return refused || found,
                 Err(_) => None,
             };
+            state.reserve.retain(|_, (name, _)| name != &doc.name);
             // Nothing that a page was told of has changed: it does not hear of a comment
             // on an issue, or of fields that the page does not show.
             let told = state.docs.get(&doc.name).map(|e| &e.value);
             if told == value.as_ref().map(|e| &e.value) {
                 return refused || found || settings_changed;
             }
+            let host = state
+                .docs
+                .get(&doc.name)
+                .and_then(|entry| entry.value["host"].as_str())
+                .map(str::to_owned)
+                .or(activity_host);
             state.record(at, doc.name.clone(), value);
-            state.trim_activity(at, source, &doc.name);
+            state.trim_activity(at, source, host.as_deref());
             true
         });
     }
@@ -880,6 +894,9 @@ impl Feed {
         self.change(|state, at| {
             state.tests.keep(source.of, &unread);
             state.mains.keep(source.of, &unread);
+            state
+                .reserve
+                .retain(|(of, _), (name, _)| *of != source.of || unread.contains(name));
             let gone: Vec<_> = state
                 .docs
                 .keys()
@@ -1385,6 +1402,30 @@ mod tests {
                 .map(|n| format!("{}20261223-090000-{n:06}", source.of))
                 .collect::<Vec<_>>()
         );
+
+        let (at, _) = feed.since(0, Time::UNIX_EPOCH);
+        feed.put(
+            &source,
+            Doc {
+                name: format!("{}20261223-090000-000007", source.of),
+                value: json!({"withdrawn": true}),
+                revision: hgl_ai_kit::Revision(2),
+                created: Time::UNIX_EPOCH,
+            },
+            &live,
+        );
+        let update = feed.since(at, Time::UNIX_EPOCH).1;
+        assert!(update["docs"][format!("{}20261223-090000-000002", source.of)].is_object());
+        assert!(update["docs"][format!("{}20261223-090000-000007", source.of)].is_null());
+
+        let fresh = feed.since(0, Time::UNIX_EPOCH).1;
+        let names: Vec<_> = fresh["docs"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            names,
+            (2..=6)
+                .map(|n| format!("{}20261223-090000-{n:06}", source.of))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1418,7 +1459,7 @@ mod tests {
         assert_eq!(feed.since(at, now).1["docs"][&name]["status"], "pass");
         assert_eq!(feed.state().docs.len(), 1);
 
-        // Only the latest name fits. A reader that missed the deletion starts over.
+        // Only the latest name fits. A reader that missed the pass starts over.
         feed.state().shown.tuning.feed_changes = 1;
         let after = feed.since(at, now).0;
         put(serde_json::from_str(running).unwrap());
