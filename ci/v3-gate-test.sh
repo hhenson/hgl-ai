@@ -42,7 +42,7 @@ echo /target/ >.gitignore
 git config user.name fixture
 git config user.email fixture@example.invalid
 mkdir ci units
-cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-pack.rs" "$root/ci/v3-silence.rs" ci/
+cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-pack.rs" "$root/ci/v3-silence.rs" "$root/ci/unit-platforms.sh" ci/
 ln -s "$root/kit" kit
 ln -s "$root/units/checks" units/checks
 # The runner checks repository identity. Reuse the checks unit's declaration.
@@ -174,6 +174,28 @@ kit: cargo test --locked --no-fail-fast --features integration
 first: cargo test --locked --no-fail-fast --features integration
 other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
+# For one platform it leaves out the units that do not list it, in either group (#8238), and a
+# list that cannot be read is no pass. The servers of --hub are for tests that are Linux only.
+echo 'platforms = ["linux-x86_64", "macos-arm64"]' >units/first/unit.toml
+cp units/first/unit.toml units/rules/unit.toml
+echo 'platforms = ["linux-x86_64"]' >units/other/unit.toml
+commit
+rm "$work/bin/forgejo" "$work/bin/node" "$work/bin/npm"
+(HGL_AI_V3_AT_ONCE=1 HGL_AI_V3_PLATFORM=macos-arm64
+  export HGL_AI_V3_AT_ONCE HGL_AI_V3_PLATFORM
+  gate --integration >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+  grep -x 'v3-gate: units/other: not for macos-arm64' "$work/out"
+  grep -x 'v3-gate: pass: kit units/first' "$work/out"
+  diff - "$LOG" <<'EXPECTED'
+kit: cargo test --locked --no-fail-fast --features integration
+first: cargo test --locked --no-fail-fast --features integration
+EXPECTED
+  gate --integration --hub >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+  grep -x 'v3-gate: pass: units/rules' "$work/out"
+  echo 'platforms = "macos-arm64"' >units/other/unit.toml
+  reject 'units/other: cannot read the platforms of its unit.toml' --integration)
+for tool in forgejo node npm; do ln -s cargo "$work/bin/$tool"; done
+git reset -q --hard HEAD^
 # With a configured target Cargo puts the runner elsewhere: one left in `debug/` never runs
 # (#3554). The target directory is this case's own, and the build directory the caller's.
 mkdir -p "$work/hosted/debug"

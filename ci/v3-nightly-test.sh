@@ -16,7 +16,7 @@ git config user.name fixture
 git config user.email fixture@example.invalid
 # The stub says what the file of its options holds, and ends with that file's last line.
 cat >ci/v3-gate.sh <<'STUB'
-echo "$* debug=$CARGO_PROFILE_TEST_DEBUG target=${CARGO_TARGET_DIR##*/} id=${HGL_AI_BUILD_ID:-none}" >>"$GATE_LOG"
+echo "$*${HGL_AI_V3_PLATFORM:+ for $HGL_AI_V3_PLATFORM} debug=$CARGO_PROFILE_TEST_DEBUG target=${CARGO_TARGET_DIR##*/} id=${HGL_AI_BUILD_ID:-none}" >>"$GATE_LOG"
 file=$GATE/$(echo "$*" | tr -d ' ')
 sed '$d' "$file"
 status=$(tail -n 1 "$file")
@@ -57,6 +57,21 @@ cat >"$work/bin/rustup" <<'STUB'
 echo "rustup $*" >>"$MUSL_LOG"
 [ -z "${NO_TARGET:-}" ]
 STUB
+# A host of either kind. lockf is that of macOS, with the lock of this host.
+cat >"$work/bin/uname" <<'STUB'
+#!/bin/sh
+case $1 in
+  -s) echo "${HOST_OS:-Linux}" ;;
+  -m) echo "${HOST_ARCH:-x86_64}" ;;
+  *) echo fixture-host ;;
+esac
+STUB
+cat >"$work/bin/lockf" <<'STUB'
+#!/bin/sh
+[ "$*" = "-s -t 0 9" ] || exit 64
+exec flock -n 9
+STUB
+chmod +x "$work/bin/uname" "$work/bin/lockf"
 printf '#!/bin/sh\n' >"$work/bin/musl-gcc"
 printf '#!/bin/sh\n' >"$work/bin/claude"
 chmod +x "$work/bin/claude"
@@ -87,6 +102,7 @@ passes
 night 0
 has 'v3 nightly: passed'
 has "commit:  $commit (main)"
+has 'host:    Linux x86_64'
 grep -Ex 'minutes: [0-9]+, musl [0-9]+, integration [0-9]+, hub [0-9]+, landing [0-9]+, controller [0-9]+, claude [0-9]+, pack [0-9]+' "$work/dir/result"
 printf 'kit/Cargo.toml\nunits/a/Cargo.toml\n' | cmp - "$FETCH_LOG"
 for target in units/a units/b units/hub landing integration/controller units/seat-claude; do has "pass  $target"; done
@@ -254,6 +270,42 @@ wait "$night" || status=$?
 test "$status" -eq 1
 wait "$reader"
 has 'the run was stopped'
+
+# A Mac runs the integration tier of its units, and nothing else. No release test is missed.
+mac() {
+  (HOST_OS=Darwin HOST_ARCH=arm64 && export HOST_OS HOST_ARCH && "$@")
+}
+passes
+mac night 0
+has 'v3 nightly: passed'
+has 'host:    Darwin arm64'
+grep -Ex 'minutes: [0-9]+, integration [0-9]+, hub [0-9]+' "$work/dir/result"
+for target in units/a units/b units/hub; do has "pass  $target"; done
+cat >"$work/wanted" <<'CALLS'
+--integration for macos-arm64 debug=false target=target id=none
+--integration --hub for macos-arm64 debug=false target=target id=none
+CALLS
+cmp "$work/wanted" "$GATE_LOG"
+test ! -s "$MUSL_LOG"
+(HOST_OS=Darwin && export HOST_OS && night 2)
+grep -F 'no nightly run for Darwin on x86_64' "$work/out"
+# `--check` says nothing of a pass of the last day. It tells of a failed run, of an old one and
+# of none, and ends as the command does.
+check() { rm -f "$TOLD"; sh "$root/ci/v3-nightly.sh" --check "$work/dir"; }
+check
+test ! -e "$TOLD"
+touch -t 202601010000 "$work/dir/result"
+check
+grep -Fx 'No run came to a result in the last 24 hours.' "$TOLD"
+if HGL_AI_NIGHTLY_TELL='cat >/dev/null; exit 3' sh "$root/ci/v3-nightly.sh" --check "$work/dir"; then exit 1; fi
+rm "$work/dir/result"
+check
+grep -Fx 'No run came to a result in the last 24 hours.' "$TOLD"
+printf 'v3-gate: gates: units/a\nv3-gate: failed:\n  units/a: test deep::red\n1\n' >"$GATE/--integration"
+mac night 1
+has 'FAIL  units/a  (integration)'
+check
+grep -Fx '    integration: units/a: test deep::red' "$TOLD"
 
 # No copy, no pass. A directory of something else is left alone.
 passes
