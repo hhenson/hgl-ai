@@ -467,3 +467,48 @@ async fn a_missing_maker_is_a_gone_pack() {
     assert_eq!(reply.state, State::Refused);
     assert_eq!(reply.value.unwrap()["kind"], "build_not_kept");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_cut_inventory_on_reused_kept_gate_is_a_gone_pack() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let m = kept(&two, "a70105").await;
+    let builder = two.p.connect("builder");
+    let maker_id = "20261218-164110-a70100";
+    let key = format!("{}{}", lane::BUILDS, m.body["build"].as_str().unwrap());
+    let mut d = builder.doc_get(&key).await.unwrap().unwrap();
+    let mut maker = d.value.clone();
+    maker["id"] = maker_id.into();
+    maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a"],"artifacts_total":2}]);
+    builder
+        .doc_create(&format!("{}{maker_id}", lane::BUILDS), maker)
+        .await
+        .unwrap();
+    let gate_example = two.example("doc.builder.build.v4", "gate-accepted.json");
+    d.value["gate"] = gate_example["gate"].clone();
+    d.value["reused"] = json!({"from":maker_id,"host":d.value["host"],"how":"pass"});
+    d.value["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a"],"artifacts_total":2}]);
+    builder.doc_update(&key, d.value, d.revision).await.unwrap();
+
+    let mut asks = builder.requests("builder").await.unwrap();
+    let serve = async {
+        while let Some(req) = asks.next().await {
+            let req = req.unwrap();
+            let msg = req.message.as_ref().unwrap();
+            assert_eq!(msg.body["step"], "artifacts/@artifacts.txt");
+            builder
+                .answer(msg, Reply::refused("no such artifact").body(&msg.env.id))
+                .await
+                .unwrap();
+            req.ack().await.unwrap();
+        }
+    };
+    let reply = tokio::select! {
+        reply = tester.jobs.diagnose(h.as_ref(), &m, Cancel::default(), |_, _, _, _| async {
+            panic!("started")
+        }) => reply.unwrap(),
+        () = serve => panic!("builder stream closed"),
+    };
+    assert_eq!(reply.state, State::Refused);
+    assert_eq!(reply.value.unwrap()["kind"], "build_not_kept");
+}
