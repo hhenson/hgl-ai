@@ -1436,9 +1436,8 @@ that asked. Where the hub has neither, the request has only to state one.
 An ask's row keeps `role`, `expected` (`build`, `release` or `custom`), `for` and
 `of_build`; roles does not see them. A successful build that awaits tests keeps
 its wait. A row from before has none of these and is checked against the saved
-request in the record.
-An admitting turn keeps `claim` until the wait is retired, and `matched` by note, which `cmd.roles.turn.v3` states.
-A topic that
+request in the record. An admitting turn keeps `claim` until the wait is
+retired, and `matched` by note, which `cmd.roles.turn.v3` states. A topic that
 takes the reply to its control seat's own ask retires that row under the
 parent's lock. Such an older wait and the topic's own for the same task each let
 the other's reply pass. Each turn is told of the asks
