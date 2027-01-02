@@ -899,42 +899,21 @@ async fn a_readers_probe_frees_a_second_stale_claim_before_starting() {
         "turn":format!("20261216T220800Z-{PLAYED_HOST}-review-demo-12-1-1")});
     let dead13 = json!({"kind":"turn","seat":seat13,
         "turn":format!("20261216T220801Z-{PLAYED_HOST}-review-demo-13-1-1")});
-    let trees = std::sync::Arc::new(std::sync::Mutex::new((
-        Some(dead12.clone()),
-        Some(dead13.clone()),
-    )));
-    let state = trees.clone();
-    let (asked, asks) = tokio::sync::watch::channel(Vec::<Value>::new());
-    w.h.opts.played_tree = Some(std::sync::Arc::new(move |words| {
-        let request = freeing(words);
-        asked.send_modify(|all| all.push(request.clone()));
-        let user = &request["user"];
-        let mut trees = state.lock().unwrap();
-        let target = if trees.1.as_ref() == Some(user) {
-            &mut trees.1
-        } else if trees
-            .0
-            .as_ref()
-            .is_some_and(|first| first["seat"] == user["seat"])
-        {
-            &mut trees.0
-        } else if trees.1.is_some() {
-            &mut trees.1
-        } else {
-            &mut trees.0
-        };
-        match target {
-            Some(owner) if owner == user => {
-                *target = None;
-                (0, json!({"key":request["key"],"freed":true}))
-            }
-            Some(owner) => (
-                1,
-                json!({"code":"in-use","error":"another turn has it","holder":owner}),
-            ),
-            None => (0, json!({"key":request["key"],"freed":false})),
-        }
-    }));
+    let held = |holder: &Value| {
+        (
+            1,
+            json!({"code":"in-use","error":"another turn has it","holder":holder}),
+        )
+    };
+    let cleared = |freed: bool| (0, json!({"key":key,"freed":freed}));
+    let (tree, asks) = frees(vec![
+        held(&dead12),
+        cleared(true),
+        held(&dead13),
+        cleared(true),
+        cleared(false),
+    ]);
+    w.h.opts.played_tree = Some(tree);
     let running = w.start().await;
     w.bind("review", 1).await;
     w.note("review", "first", "note.assign", json!({"text":"read"}))
@@ -946,7 +925,6 @@ async fn a_readers_probe_frees_a_second_stale_claim_before_starting() {
     })
     .await;
     running.stop().await.unwrap();
-    assert_eq!(*trees.lock().unwrap(), (None, None));
     assert_eq!(w.roles.runs().len(), 1);
     let asks = asks.borrow().clone();
     let [probe1, free12, probe2, free13, probe3] = asks.as_slice() else {
