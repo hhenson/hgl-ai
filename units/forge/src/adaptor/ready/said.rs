@@ -614,6 +614,9 @@ mod tests {
             ("~~~md", "\t~~~"),
             ("~~~md", "  \t~~~"),
             ("   ~~~md", "    ~~~"),
+            ("~~~md", "~~~\u{00a0}"),
+            ("~~~md", "\u{00a0}~~~"),
+            ("```md", "```\u{00a0}"),
             // None of these is a list item around the fence.
             ("- - -\n\n  ~~~md", "    ~~~"),
             ("* * *\n\n  ~~~md", "    ~~~"),

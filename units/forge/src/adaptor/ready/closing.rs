@@ -333,7 +333,7 @@ fn link_def(text: &str) -> bool {
         }
     }
     let label = &rest[..i];
-    if label.trim().is_empty() || label.chars().count() > 999 {
+    if label.trim_matches([' ', '\t']).is_empty() || label.chars().count() > 999 {
         return false;
     }
     let Some(after) = rest[i..].strip_prefix("]:") else {
@@ -390,7 +390,7 @@ fn interrupts(text: &str, mark: usize) -> bool {
 
 impl<'a> Scan<'a> {
     pub(super) fn plain(&mut self, line: &'a str) -> bool {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches([' ', '\t']);
         let first = trimmed.as_bytes().first().copied();
         if !self.comment
             && let Some(mark @ (b'`' | b'~')) = first
@@ -401,7 +401,8 @@ impl<'a> Scan<'a> {
             if len >= 3 && (self.fence.is_some() || !span) {
                 match self.fence {
                     None => {
-                        let indent = &line[..line.len() - line.trim_start().len()];
+                        let indent =
+                            &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
                         self.fence = Some((mark, len, indent));
                         let at = column(line, 0);
                         self.leave(at);
@@ -459,7 +460,7 @@ impl<'a> Scan<'a> {
 
     /// Follows the list items through a line of text.
     fn list(&mut self, line: &str) {
-        let mut text = line.trim();
+        let mut text = line.trim_matches([' ', '\t']);
         let last = std::mem::take(&mut self.last);
         if text.is_empty() {
             match last {
@@ -515,7 +516,7 @@ impl<'a> Scan<'a> {
             let rest = &text[mark..];
             at += mark;
             let next = column(rest, at);
-            text = rest.trim_start();
+            text = rest.trim_start_matches([' ', '\t']);
             // Five columns or more are one and code.
             if text.is_empty() || next > at + 4 {
                 self.items.push(at + 1);
