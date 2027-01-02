@@ -909,7 +909,8 @@ platform and arch, and the kind of test. A mismatch refuses the request. A
 build or test note must also come from the builder or the tester, by the
 identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
 Where those are per host, the sender's host must be the one the note
-states. A note without a match is news and ends nothing. Two versions of
+states. Only the word that a build did not run (`note.build.v2`) may come from another
+builder, as its own can be gone. A note without a match is news and ends nothing. Two versions of
 `note.report` come from no helper and end the wait too: the bridge's word that
 no report came (v2) and the coordinator's that none starts (v3, #4338).
 
