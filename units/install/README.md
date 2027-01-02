@@ -334,6 +334,10 @@ the command line.
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
+   Each change saves a copy in `.host-recorded` beside its generation.
+   `install host-file` shows the current, recorded and saved digests, including when drift prevents an ordinary open.
+   `--accept REASON` validates the current file and records its contents and digest.
+   `--restore REASON` validates and restores the recorded contents and digest, so the two move together.
 6. The first hosts need no further user: every login there runs under the
    bridge's own. A login of another user is reported and takes no turn yet
    (#2684), so give no worker or control seat to one. It would be needed for a

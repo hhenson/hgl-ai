@@ -1,0 +1,38 @@
+{
+  "id": "needs-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "state": "done",
+  "value": {
+    "rules": 42,
+    "open": [
+      {
+        "rule": "default",
+        "certain": true,
+        "paths": [
+          [
+            {
+              "rule": "default",
+              "path": "only",
+              "stage": "first",
+              "role": "review",
+              "last": true,
+              "accepts": {
+                "who": {"family": ["gpt"]},
+                "proof": ["bridge"],
+                "writers_count": false,
+                "wrote": {"known": ["gpt"]},
+                "family_not": [{"by": "authors", "names": {"known": ["gpt"]}}],
+                "seat_not": [],
+                "main": "current",
+                "carry": [],
+                "after": [],
+                "after_finding": {"known": null},
+                "early": []
+              },
+              "refused": []
+            }
+          ]
+        ]
+      }
+    ]
+  }
+}

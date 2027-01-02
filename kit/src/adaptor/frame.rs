@@ -669,11 +669,15 @@ mod tests {
 
     struct StandIn {
         installed: bool,
+        cancel_paste: RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     impl Default for StandIn {
         fn default() -> Self {
-            Self { installed: true }
+            Self {
+                installed: true,
+                cancel_paste: RefCell::new(None),
+            }
         }
     }
 
@@ -802,7 +806,22 @@ mod tests {
                         code: None,
                         error: format!("preparing the pasted code: {error}"),
                     })?;
-                runtime.block_on(input.prepare());
+                if let Some(cancel) = self.cancel_paste.borrow_mut().take() {
+                    let cancelled = runtime.block_on(async {
+                        tokio::select! {
+                            () = input.prepare() => false,
+                            _ = cancel => true,
+                        }
+                    });
+                    if cancelled {
+                        return Err(Refusal {
+                            code: Some("timed-out"),
+                            error: "the sign-in was not done in time".into(),
+                        });
+                    }
+                } else {
+                    runtime.block_on(input.prepare());
+                }
                 let mut reader = io::BufReader::new(input);
                 reader.read_line(&mut pasted).map_err(|error| Refusal {
                     code: None,
@@ -1250,7 +1269,10 @@ mod tests {
     #[test]
     fn stateful_vendors_and_health_use_the_vendor_version() {
         let (code, lines, _) = call_with(
-            StandIn { installed: false },
+            StandIn {
+                installed: false,
+                ..StandIn::default()
+            },
             &["describe", "--host-file", "host.toml"],
             Box::new(io::empty()),
         );
@@ -1303,5 +1325,68 @@ mod tests {
             .unwrap();
         assert_eq!(signed.value["signed_in"], true);
         assert_eq!(signed.value["pasted"], "direct code");
+    }
+
+    #[test]
+    fn login_paste_prepare_cancels_while_stdin_blocks() {
+        struct Blocking {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Read for Blocking {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+        impl BufRead for Blocking {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                let _ = self.release.recv();
+                Ok(&[])
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        let scratch = crate::testing::hub_process::OwnedDir::new("kit-frame-paste-cancel").unwrap();
+        let request = scratch.path().join("login.json");
+        std::fs::write(&request, r#"{"account":"codex-a","by":"pasted"}"#).unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let vendor = StandIn {
+            cancel_paste: RefCell::new(Some(entered_rx)),
+            ..StandIn::default()
+        };
+        let input = Blocking {
+            entered: Some(entered_tx),
+            release: release_rx,
+        };
+        let (code, out, err) = call_with(
+            vendor,
+            &[
+                "login",
+                "--request",
+                request.to_str().unwrap(),
+                "--host-file",
+                "host.toml",
+            ],
+            Box::new(input),
+        );
+        // Release the background reader thread only after main_with has already returned.
+        drop(release_tx);
+        let lines: Vec<Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!((code, lines.len()), (1, 2));
+        assert_eq!(lines[0]["line"], "code");
+        assert_eq!(lines[1]["code"], "timed-out");
+        assert!(err.contains("not done in time"));
     }
 }
