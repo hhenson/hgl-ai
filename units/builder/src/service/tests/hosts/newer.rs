@@ -261,7 +261,7 @@ async fn a_replaced_build_names_the_newer_one_also_where_that_did_not_run() {
     let settles = memory.gate(&format!("get:{}", key(&old)));
     site.worker.handle(site.h.clone(), &second).await.unwrap();
     settles.reached().await;
-    let ended = site.worker.end(h, &new).await.unwrap().value;
+    let ended = site.worker.end(h, &new, None).await.unwrap().value;
     assert_eq!(ended["status"], "not-run", "{ended}");
     settles.open();
     let row = loop {
