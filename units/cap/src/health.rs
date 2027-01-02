@@ -3,6 +3,7 @@
 //! Reports active `[cap]` host settings, detected enforcement method, and platform
 //! sandbox readiness without spawning any external commands.
 
+use crate::host::{self, SharesSummary};
 use crate::sandbox::Profile;
 use crate::settings::{CapSettings, SettingsLoad, inspect};
 use hgl_ai_kit::way::{self, Check};
@@ -69,6 +70,224 @@ pub enum SandboxProbe {
         stack: Result<MacOsStack, String>,
     },
     Unsupported(&'static str),
+}
+
+/// Snapshot of host admission shares and memory, collected read-only without locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharesProbe {
+    /// Host admission is disabled (macOS with `cap.shares_dir` unset, or unsupported OS).
+    Disabled {
+        count: &'static str,
+        available: Option<u64>,
+        reserve: u64,
+    },
+    /// Active shares and both `size` and `held` sums side by side.
+    Active {
+        count: &'static str,
+        running: usize,
+        waiting: usize,
+        size_counted: u64,
+        size_total: u64,
+        held_counted: u64,
+        held_charged: u64,
+        held_growth: u64,
+        held_total: u64,
+        available: Option<u64>,
+        reserve: u64,
+        available_holdback: u64,
+    },
+    /// Reading or parsing shares failed.
+    Error {
+        reason: String,
+        /// `true` when an unreadable share entry would fail host admission closed.
+        blocks_admission: bool,
+    },
+}
+
+impl SharesProbe {
+    fn from_summary(summary: SharesSummary, available: Option<u64>) -> Self {
+        Self::Active {
+            count: summary.count.as_str(),
+            running: summary.running,
+            waiting: summary.waiting,
+            size_counted: summary.size_counted,
+            size_total: summary.size_total,
+            held_counted: summary.held.counted,
+            held_charged: summary.held.charged,
+            held_growth: summary.held.growth,
+            held_total: summary.held_total,
+            available,
+            reserve: summary.reserve,
+            available_holdback: summary.held.available_holdback,
+        }
+    }
+}
+
+/// Format a [`SharesProbe`] into a `health.v1` check showing both `size` and `held` sums.
+pub fn check_shares(probe: &SharesProbe) -> Check {
+    let check = match probe {
+        SharesProbe::Disabled {
+            count,
+            available,
+            reserve,
+        } => {
+            let avail = available.map_or_else(String::new, |a| {
+                format!(
+                    " available={} reserve={}",
+                    host::tenths(a, false),
+                    host::tenths(*reserve, false)
+                )
+            });
+            Check::ok(
+                "shares",
+                format!("count={count} admission=off (cap.shares_dir unset){avail}"),
+            )
+        }
+        SharesProbe::Active {
+            count,
+            running,
+            waiting,
+            size_counted,
+            size_total,
+            held_counted,
+            held_charged,
+            held_growth,
+            held_total,
+            available,
+            reserve,
+            available_holdback,
+        } => {
+            let size = format!(
+                "{}/{}",
+                host::tenths(*size_counted, true),
+                host::tenths(*size_total, false)
+            );
+            let held = format!(
+                "{}/{}",
+                host::tenths(*held_counted, true),
+                host::tenths(*held_total, false)
+            );
+            let avail =
+                available.map_or_else(|| "unavailable".to_owned(), |a| host::tenths(a, false));
+            Check::ok(
+                "shares",
+                format!(
+                    "count={count} running={running} waiting={waiting} \
+                     size={size} held={held} (charged={} growth={}) \
+                     available={avail} reserve={} holdback={}",
+                    host::tenths(*held_charged, true),
+                    host::tenths(*held_growth, true),
+                    host::tenths(*reserve, false),
+                    host::tenths(*available_holdback, true),
+                ),
+            )
+        }
+        SharesProbe::Error {
+            reason,
+            blocks_admission: true,
+        } => Check::fail(
+            "shares",
+            reason.clone(),
+            "inspect active cap shares; an unreadable share blocks host admission",
+        ),
+        SharesProbe::Error {
+            reason,
+            blocks_admission: false,
+        } => Check::warn("shares", reason.clone(), "verify access to host cap shares"),
+    };
+    sanitize_check(check)
+}
+
+fn resolve_admission_settings(
+    host_file: Option<&Path>,
+) -> (Option<std::path::PathBuf>, host::Settings) {
+    let path = host_file
+        .map(Path::to_path_buf)
+        .or_else(|| hgl_ai_kit::settings::default_path().ok());
+    let settings = host::inspect_settings(path.as_deref())
+        .unwrap_or_else(|_| host::inspect_settings(None).expect("good defaults"));
+    (path, settings)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_shares(host_file: Option<&Path>) -> SharesProbe {
+    let (_, settings) = resolve_admission_settings(host_file);
+    let ram = host::host_ram().ok();
+    let available = host::host_available().ok();
+    let names = match host::read_shares_linux() {
+        Ok(names) => names,
+        Err(e) => {
+            return SharesProbe::Error {
+                reason: format!("cannot read /proc/net/unix: {e}"),
+                blocks_admission: false,
+            };
+        }
+    };
+    match host::summarize_share_names(names, &settings, ram) {
+        Ok(summary) => SharesProbe::from_summary(summary, available),
+        Err(e) => SharesProbe::Error {
+            reason: e.to_string(),
+            blocks_admission: true,
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_shares(host_file: Option<&Path>) -> SharesProbe {
+    let (path, settings) = resolve_admission_settings(host_file);
+    let available = host::host_available().ok();
+    let dir = match host::shares_dir(path.as_deref()) {
+        host::SharesDir::Missing | host::SharesDir::Unset => {
+            return SharesProbe::Disabled {
+                count: settings.count.as_str(),
+                available,
+                reserve: settings.reserve,
+            };
+        }
+        host::SharesDir::Denied(reason) | host::SharesDir::Invalid(reason) => {
+            return SharesProbe::Error {
+                reason,
+                blocks_admission: false,
+            };
+        }
+        host::SharesDir::Set(dir) => dir,
+    };
+    probe_shares_in(&dir, &settings, host::host_ram().ok(), available)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn probe_shares(host_file: Option<&Path>) -> SharesProbe {
+    let (_, settings) = resolve_admission_settings(host_file);
+    SharesProbe::Disabled {
+        count: settings.count.as_str(),
+        available: None,
+        reserve: settings.reserve,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn probe_shares_in(
+    dir: &Path,
+    settings: &host::Settings,
+    ram: Option<u64>,
+    available: Option<u64>,
+) -> SharesProbe {
+    let names = match host::read_shares_in(dir) {
+        Ok(names) => names,
+        Err(e) => {
+            return SharesProbe::Error {
+                reason: format!("cannot read shares in {}: {e}", display_path(dir)),
+                blocks_admission: false,
+            };
+        }
+    };
+    match host::summarize_share_names(names, settings, ram) {
+        Ok(summary) => SharesProbe::from_summary(summary, available),
+        Err(e) => SharesProbe::Error {
+            reason: e.to_string(),
+            blocks_admission: true,
+        },
+    }
 }
 
 /// Escape control characters and Unicode line separators so displayed paths or errors
@@ -742,6 +961,25 @@ pub fn evaluate_for_profile(
     checks
 }
 
+/// Evaluate health checks from supplied probe inputs, including host share sums and an
+/// optional `"profile"` readiness check.
+pub fn evaluate_with_shares(
+    settings: Check,
+    method: MethodProbe,
+    sandbox: SandboxProbe,
+    shares: SharesProbe,
+    profile: Option<Profile>,
+) -> Vec<Check> {
+    let mut checks = vec![sanitize_check(settings)];
+    checks.push(sanitize_check(check_method(&method)));
+    checks.extend(check_sandbox(&sandbox).into_iter().map(sanitize_check));
+    checks.push(check_shares(&shares));
+    if let Some(profile) = profile {
+        checks.push(check_profile(profile, &sandbox));
+    }
+    checks
+}
+
 /// Collect live health checks without spawning external commands.
 pub fn collect(host_file: Option<&Path>) -> Vec<Check> {
     collect_for_profile(host_file, None)
@@ -750,10 +988,11 @@ pub fn collect(host_file: Option<&Path>) -> Vec<Check> {
 /// Collect live health checks without spawning external commands, optionally
 /// evaluating readiness for a specific sandbox `profile`.
 pub fn collect_for_profile(host_file: Option<&Path>, profile: Option<Profile>) -> Vec<Check> {
-    evaluate_for_profile(
+    evaluate_with_shares(
         check_settings(host_file),
         probe_method(),
         probe_sandbox(),
+        probe_shares(host_file),
         profile,
     )
 }
@@ -814,7 +1053,13 @@ mod tests {
         assert_eq!(missing.name, "settings");
         assert_eq!(missing.level, Level::Warn);
         let d = &missing.detail;
+        assert!(d.contains("count=size"), "{d}");
         assert!(d.contains("total_gib=400"), "{d}");
+        assert!(d.contains("growth_percent=25"), "{d}");
+        assert!(d.contains("growth_largest_percent=100"), "{d}");
+        assert!(d.contains("small_mib=1024"), "{d}");
+        assert!(d.contains("alone_percent=50"), "{d}");
+        assert!(d.contains("alone_wait=30m"), "{d}");
         assert!(d.contains("socket_calls=128"), "{d}");
         assert!(d.contains("census_limit=1m"), "{d}");
         assert!(d.contains("census_retries=8"), "{d}");
@@ -824,10 +1069,16 @@ mod tests {
         std::fs::write(
             &file,
             "[cap]\n\
+             count = \"held\"\n\
              total_gib = 300\n\
              count_percent = 50\n\
              reserve_gib = 16\n\
              start_percent = 20\n\
+             growth_percent = 30\n\
+             growth_largest_percent = 80\n\
+             small_mib = 512\n\
+             alone_percent = 60\n\
+             alone_wait = \"15m\"\n\
              block_for = \"120s\"\n\
              recheck = \"3s\"\n\
              report_every = \"2m\"\n\
@@ -844,10 +1095,16 @@ mod tests {
         assert!(valid.fix.is_none());
         let d = &valid.detail;
         for expected in [
+            "count=held",
             "total_gib=300",
             "count_percent=50",
             "reserve_gib=16",
             "start_percent=20",
+            "growth_percent=30",
+            "growth_largest_percent=80",
+            "small_mib=512",
+            "alone_percent=60",
+            "alone_wait=15m",
             "block_for=2m",
             "recheck=3s",
             "report_every=2m",
@@ -863,9 +1120,16 @@ mod tests {
 
         // Invalid [cap] values fail without leaking raw secret-like values.
         for (bad, forbidden) in [
+            ("count = \"secret-mode\"", "secret-mode"),
             ("total_gib = 0", ""),
             ("count_percent = 101", "101"),
             ("start_percent = 101", "101"),
+            ("growth_percent = 101", "101"),
+            ("growth_largest_percent = 101", "101"),
+            ("alone_percent = 0", ""),
+            ("alone_percent = 101", "101"),
+            ("alone_wait = \"0s\"", "0s"),
+            ("alone_wait = \"secret-wait\"", "secret-wait"),
             ("block_for = \"secret-bad\"", "secret-bad"),
             ("recheck = \"0s\"", "0s"),
             ("report_every = \"0\"", ""),
@@ -1375,5 +1639,118 @@ mod tests {
         assert_eq!(profile.level, Level::Fail);
         assert!(profile.detail.contains("freebsd"));
         assert!(profile.fix.is_some());
+    }
+
+    #[test]
+    fn check_shares_reports_both_sums_side_by_side_and_classifies_disabled_and_errors() {
+        const G: u64 = 1 << 30;
+        let active = check_shares(&SharesProbe::Active {
+            count: "size",
+            running: 2,
+            waiting: 1,
+            size_counted: 40 * G,
+            size_total: 400 * G,
+            held_counted: 28 * G,
+            held_charged: 18 * G,
+            held_growth: 10 * G,
+            held_total: 80 * G,
+            available: Some(52 * G),
+            reserve: 20 * G,
+            available_holdback: 26 * G,
+        });
+        assert_eq!(active.name, "shares");
+        assert_eq!(active.level, Level::Ok);
+        assert!(active.fix.is_none());
+        let d = &active.detail;
+        for expected in [
+            "count=size",
+            "running=2",
+            "waiting=1",
+            "size=40G/400G",
+            "held=28G/80G",
+            "(charged=18G growth=10G)",
+            "available=52G",
+            "reserve=20G",
+            "holdback=26G",
+        ] {
+            assert!(d.contains(expected), "missing {expected} in {d}");
+        }
+
+        let disabled = check_shares(&SharesProbe::Disabled {
+            count: "held",
+            available: Some(64 * G),
+            reserve: 20 * G,
+        });
+        assert_eq!(disabled.level, Level::Ok);
+        assert!(disabled.detail.contains("count=held"));
+        assert!(disabled.detail.contains("admission=off"));
+        assert!(disabled.detail.contains("available=64G"));
+
+        let blocking_err = check_shares(&SharesProbe::Error {
+            reason: "cannot read the running cap \"bad\nforged\"".into(),
+            blocks_admission: true,
+        });
+        assert_eq!(blocking_err.level, Level::Fail);
+        assert!(!blocking_err.detail.contains('\n'));
+        assert!(blocking_err.fix.is_some());
+
+        let access_err = check_shares(&SharesProbe::Error {
+            reason: "permission denied".into(),
+            blocks_admission: false,
+        });
+        assert_eq!(access_err.level, Level::Warn);
+        assert!(access_err.fix.is_some());
+
+        // Live read-only probe over lock-file shares reports both sums without removing stale files.
+        let dir = tempfile::tempdir().unwrap();
+        let settings = host::inspect_settings(None).expect("good defaults");
+        let host_lock = host::Host::scripted_in(dir.path().to_path_buf(), settings);
+        let mut share = host_lock
+            .admit_ask(
+                hgl_ai_kit::cap::Ask {
+                    limit: 50 * G,
+                    expect: Some(20 * G),
+                    rank: 10,
+                    time: None,
+                },
+                |_| panic!("waited"),
+            )
+            .unwrap()
+            .0;
+        share.holds(6 * G, 6 * G).unwrap();
+        // Unlocked stale file must be ignored and left untouched by health probe.
+        let stale = dir.path().join("run%2f1%2f1%2f0%2f1.lock");
+        std::fs::write(&stale, b"").unwrap();
+
+        let probed = probe_shares_in(dir.path(), &settings, Some(100 * G), Some(70 * G));
+        assert!(stale.exists(), "health probe must stay read-only");
+        let check = check_shares(&probed);
+        assert_eq!(check.level, Level::Ok);
+        // size sum: 40% of 50G = 20G / 400G.
+        // held sum: 6G held + 14G growth = 20G / min(400G, 100-20=80G).
+        assert!(
+            check.detail.contains("running=1 waiting=0"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("size=20G/400G"), "{}", check.detail);
+        assert!(
+            check
+                .detail
+                .contains("held=20G/80G (charged=6G growth=14G)"),
+            "{}",
+            check.detail
+        );
+        drop(share);
+
+        let checks = evaluate_with_shares(
+            Check::ok("settings", "defaults"),
+            MethodProbe::ScopeUnconfirmed,
+            LinuxFixture::ready().probe(),
+            probed,
+            Some(Profile::Build),
+        );
+        assert!(checks.iter().any(|c| c.name == "shares"));
+        assert!(checks.iter().any(|c| c.name == "profile"));
     }
 }

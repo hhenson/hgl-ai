@@ -8,6 +8,6 @@ pub(crate) fn host_ram() -> io::Result<u64> {
 }
 
 /// Memory available for new work on this host, in bytes.
-pub(super) fn available() -> io::Result<u64> {
+pub(crate) fn available() -> io::Result<u64> {
     hgl_ai_kit::host_memory::available()
 }
