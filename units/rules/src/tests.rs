@@ -17,6 +17,7 @@ crate::integration_items! {
 mod repos;
 mod review;
 mod show_diff;
+mod stall_limits;
 mod standing;
 mod tap;
 mod turn_programs;
