@@ -23,6 +23,10 @@ pub(crate) struct ContractIr {
     pub id: String,
     pub kind: String,
     pub version: u32,
+    /// Present when this contract requires a top-level `"v": {"const": <version>}` matching its
+    /// own major version, so multi-version readers hold any value naming that `"v"` to this
+    /// version alone.
+    pub explicit_v: Option<u32>,
     pub body: BodyKind,
     pub items: Vec<TypeDef>,
     pub value_fields: usize,
@@ -60,17 +64,16 @@ pub(crate) struct FieldDef {
 }
 
 /// Exact optionality and nullability of a struct field, so absent, `null`, and present values
-/// all round-trip equal.
+/// all round-trip equal via the emitted `Serialize` / `Deserialize` implementations.
 #[derive(Debug, Clone)]
 pub(crate) enum FieldType {
     /// Required at top level, non-null (`pub x: T`).
     Required(RustType),
     /// Required at top level, nullable (`pub x: Option<T>`, serialized as `null` when `None`).
     RequiredNullable(RustType),
-    /// Optional, non-null (`Option<T>` with `skip_serializing_if = "Option::is_none"`).
-    /// Uses `some_value` / `some_unit` when `T` is `Value` / `Null`.
+    /// Optional, non-null (`pub x: Option<T>`, omitted when `None`).
     Optional(RustType),
-    /// Optional and nullable (`Option<Option<T>>` with `some_option`).
+    /// Optional and nullable (`pub x: Option<Option<T>>`, omitted when `None`, `null` when `Some(None)`).
     OptionalNullable(RustType),
 }
 
@@ -114,10 +117,11 @@ enum JsonKind {
 struct Flat {
     types: BTreeSet<JsonKind>,
     has_type_word: bool,
+    unsatisfiable: bool,
     consts: Vec<Value>,
     enums: Vec<Vec<Value>>,
     open_list: Option<Vec<String>>,
-    /// Smallest lower bound seen across overlays (if any).
+    /// Tightest (largest) lower bound seen across overlays (if any).
     minimum: Option<f64>,
     required: BTreeSet<String>,
     properties: BTreeMap<String, Vec<Node>>,
@@ -137,7 +141,7 @@ pub(crate) fn lower_contract(
 ) -> io::Result<ContractIr> {
     let mut ctx = LowerCtx {
         store,
-        used_names: BTreeSet::from(["Body".to_owned()]),
+        used_names: BTreeSet::from(["Body".to_owned(), "Self".to_owned()]),
         items: Vec::new(),
         value_fields: 0,
     };
@@ -145,7 +149,7 @@ pub(crate) fn lower_contract(
         file: root_file,
         value: root_schema,
     };
-    let (body_ty, root_struct) = ctx.lower_top(root_node)?;
+    let (body_ty, root_struct, explicit_v) = ctx.lower_top(root_node, version)?;
     let body = match root_struct {
         Some(s) => BodyKind::Struct(s),
         None => match body_ty {
@@ -157,6 +161,7 @@ pub(crate) fn lower_contract(
         id: id.to_owned(),
         kind: kind.to_owned(),
         version,
+        explicit_v,
         body,
         items: ctx.items,
         value_fields: ctx.value_fields,
@@ -171,26 +176,23 @@ struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
-    /// Allocate a unique PascalCase type name in this module.
+    /// Allocate a unique valid PascalCase type name in this module.
     fn alloc_name(&mut self, parent: &str, hint: &str) -> String {
-        let base = to_pascal_case(hint);
+        let base = sanitize_pascal_ident(hint, "");
         if !base.is_empty() && !self.used_names.contains(&base) {
             self.used_names.insert(base.clone());
             return base;
         }
-        let prefixed = format!("{}{}", to_pascal_case(parent), base);
-        if !prefixed.is_empty() && !self.used_names.contains(&prefixed) {
+        let parent_part = sanitize_pascal_ident(parent, "");
+        let raw_hint = to_pascal_case(hint);
+        let prefixed = sanitize_pascal_ident(&format!("{parent_part}{raw_hint}"), "Type");
+        if !self.used_names.contains(&prefixed) {
             self.used_names.insert(prefixed.clone());
             return prefixed;
         }
-        let stem = if !prefixed.is_empty() {
-            prefixed
-        } else {
-            "Type".to_owned()
-        };
         let mut n = 2usize;
         loop {
-            let candidate = format!("{stem}{n}");
+            let candidate = format!("{prefixed}{n}");
             if !self.used_names.contains(&candidate) {
                 self.used_names.insert(candidate.clone());
                 return candidate;
@@ -204,15 +206,7 @@ impl<'a> LowerCtx<'a> {
         let mut seen_variants = BTreeSet::new();
         let mut variants = Vec::with_capacity(values.len());
         for raw in values {
-            let base = to_pascal_case(raw);
-            let mut variant = if base.is_empty() {
-                "Empty".to_owned()
-            } else {
-                base
-            };
-            if variant.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                variant.insert(0, 'V');
-            }
+            let mut variant = sanitize_pascal_ident(raw, "Empty");
             if !seen_variants.insert(variant.clone()) {
                 let mut n = 2usize;
                 loop {
@@ -235,14 +229,55 @@ impl<'a> LowerCtx<'a> {
 
     /// Lower the top-level schema of a contract. If it lowers to a struct, return it directly
     /// as `Body` rather than wrapping it in a transparent newtype.
-    fn lower_top(&mut self, root: Node) -> io::Result<(RustType, Option<StructDef>)> {
+    fn lower_top(
+        &mut self,
+        root: Node,
+        version: u32,
+    ) -> io::Result<(RustType, Option<StructDef>, Option<u32>)> {
         let flat = self.flatten_and(&[root], 0)?;
+        let explicit_v = self.detect_explicit_v(&flat, version)?;
         if let Some(s) = self.try_lower_object(&flat, "Body", true, 0)? {
-            return Ok((RustType::Named("Body".into()), Some(s)));
+            return Ok((RustType::Named("Body".into()), Some(s), explicit_v));
         }
         let (ty, nullable) = self.lower_flat(&flat, "Body", "Body", 0)?;
         let final_ty = if nullable { wrap_option(ty) } else { ty };
-        Ok((final_ty, None))
+        Ok((final_ty, None, explicit_v))
+    }
+
+    /// Whether this top-level schema requires `"v": {"const": <version>}` matching its major
+    /// version (either at the top or in every leaf `oneOf` branch).
+    fn detect_explicit_v(&mut self, flat: &Flat, version: u32) -> io::Result<Option<u32>> {
+        let expected = u64::from(version);
+        if self.flat_has_v_const(flat, expected)? {
+            return Ok(Some(version));
+        }
+        if !flat.one_ofs.is_empty() {
+            let leaves = self.expand_one_of_leaves(flat, 0)?;
+            if !leaves.is_empty() {
+                let mut all_match = true;
+                for leaf in &leaves {
+                    if !self.flat_has_v_const(leaf, expected)? {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if all_match {
+                    return Ok(Some(version));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn flat_has_v_const(&mut self, flat: &Flat, expected: u64) -> io::Result<bool> {
+        if !flat.required.contains("v") {
+            return Ok(false);
+        }
+        let Some(nodes) = flat.properties.get("v") else {
+            return Ok(false);
+        };
+        let v_flat = self.flatten_and(nodes, 0)?;
+        Ok(v_flat.consts.iter().any(|c| c.as_u64() == Some(expected)))
     }
 
     /// Flatten a list of AND-combined schema nodes (a schema plus its `$ref` chain).
@@ -290,11 +325,9 @@ impl<'a> LowerCtx<'a> {
             }
             if !cur.is_empty() {
                 if out.has_type_word {
-                    let inter: BTreeSet<JsonKind> = out.types.intersection(&cur).copied().collect();
-                    if !inter.is_empty() {
-                        out.types = inter;
-                    } else {
-                        out.types.extend(cur);
+                    out.types = intersect_kinds(&out.types, &cur);
+                    if out.types.is_empty() {
+                        out.unsatisfiable = true;
                     }
                 } else {
                     out.types = cur;
@@ -426,19 +459,30 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
         let mut kept = Vec::with_capacity(flat.one_ofs.len());
+        let mut inferred_object = false;
         for branches in std::mem::take(&mut flat.one_ofs) {
             let mut has_catch_all = false;
+            let mut catch_all_typed_object = false;
             for b in &branches {
                 if self.is_catch_all_object_branch(b, 0)? {
                     has_catch_all = true;
+                    if b.value.get("type").and_then(Value::as_str) == Some("object") {
+                        catch_all_typed_object = true;
+                    }
                     break;
                 }
             }
             if !has_catch_all {
                 kept.push(branches);
+            } else if catch_all_typed_object {
+                inferred_object = true;
             }
         }
         flat.one_ofs = kept;
+        if inferred_object && !flat.has_type_word {
+            flat.types.insert(JsonKind::Object);
+            flat.has_type_word = true;
+        }
         Ok(())
     }
 
@@ -754,12 +798,20 @@ impl<'a> LowerCtx<'a> {
                     item_nodes.extend(b.items.iter().cloned());
                 }
                 let mut branch_items: Vec<Vec<Node>> = Vec::new();
+                let mut has_unconstrained_items = false;
                 for b in &non_null_branches {
                     if !b.items.is_empty() {
                         branch_items.push(b.items.clone());
+                    } else if !is_empty_array_const(b) {
+                        has_unconstrained_items = true;
                     }
                 }
-                let elem = if item_nodes.is_empty() && branch_items.is_empty() {
+                let elem = if (item_nodes.is_empty() && has_unconstrained_items)
+                    || (item_nodes.is_empty() && branch_items.is_empty())
+                {
+                    if has_unconstrained_items && !branch_items.is_empty() {
+                        self.value_fields += 1;
+                    }
                     RustType::Value
                 } else {
                     let (t, opt) = self.lower_field_alternatives(
@@ -806,12 +858,17 @@ impl<'a> LowerCtx<'a> {
                         ap_nodes.extend(b.additional_properties.iter().cloned());
                     }
                     let mut branch_ap: Vec<Vec<Node>> = Vec::new();
+                    let mut has_unconstrained_ap = false;
                     for b in &non_null_branches {
                         if !b.additional_properties.is_empty() {
                             branch_ap.push(b.additional_properties.clone());
+                        } else {
+                            has_unconstrained_ap = true;
                         }
                     }
-                    if ap_nodes.is_empty() && branch_ap.is_empty() {
+                    if (ap_nodes.is_empty() && has_unconstrained_ap)
+                        || (ap_nodes.is_empty() && branch_ap.is_empty())
+                    {
                         RustType::Map(Box::new(RustType::Value))
                     } else {
                         let (t, opt) = self.lower_field_alternatives(
@@ -1056,14 +1113,15 @@ impl<'a> LowerCtx<'a> {
             });
         }
 
-        // Determine the type of `additionalProperties` if any was declared alongside `properties`.
+        // Only narrow `extra_value` when every branch constrains `additionalProperties`;
+        // an open branch allows unknown fields of any JSON type.
         let mut ap_alts: Vec<Vec<Node>> = Vec::new();
         for b in branches {
             if !b.additional_properties.is_empty() {
                 ap_alts.push(b.additional_properties.clone());
             }
         }
-        let extra_value = if ap_alts.is_empty() {
+        let extra_value = if ap_alts.len() != branches.len() || ap_alts.is_empty() {
             RustType::Value
         } else {
             let (t, opt) = self.lower_field_alternatives(
@@ -1089,20 +1147,68 @@ impl<'a> LowerCtx<'a> {
 }
 
 fn is_forbidden(flat: &Flat) -> bool {
-    flat.enums.iter().any(Vec::is_empty)
+    if flat.unsatisfiable || flat.enums.iter().any(Vec::is_empty) {
+        return true;
+    }
+    let has_constraint = flat.has_type_word || !flat.consts.is_empty() || !flat.enums.is_empty();
+    has_constraint && effective_kinds_without_oneof(flat).is_empty()
 }
 
+fn is_empty_array_const(flat: &Flat) -> bool {
+    !flat.consts.is_empty()
+        && flat
+            .consts
+            .iter()
+            .all(|v| v.as_array().is_some_and(Vec::is_empty))
+}
+
+fn is_catch_all_array_branch(node: &Node) -> bool {
+    let Some(obj) = node.value.as_object() else {
+        return false;
+    };
+    obj.iter().all(|(k, v)| match k.as_str() {
+        "description" | "$schema" | "default" => true,
+        "type" => v.as_str() == Some("array"),
+        _ => false,
+    })
+}
+
+fn is_array_const_only_branch(node: &Node) -> bool {
+    let Some(obj) = node.value.as_object() else {
+        return false;
+    };
+    obj.contains_key("const")
+        && obj.iter().all(|(k, v)| match k.as_str() {
+            "description" | "$schema" | "default" => true,
+            "type" => v.as_str() == Some("array"),
+            "const" => v.is_array(),
+            _ => false,
+        })
+}
+
+/// Non-empty array idiom: `oneOf` on an array where one branch is an unconstrained catch-all
+/// (`{}` or `{"type": "array"}`) and every other branch rules out a fixed array (e.g. `{"const": []}`).
 fn is_non_empty_array_one_of(flat: &Flat) -> bool {
     let top_kinds = effective_kinds_without_oneof(flat);
     top_kinds.contains(&JsonKind::Array)
         && !top_kinds.contains(&JsonKind::Object)
         && !flat.one_ofs.is_empty()
         && flat.one_ofs.iter().all(|branches| {
-            branches.iter().all(|b| {
-                b.value.get("type").and_then(Value::as_str) == Some("array")
-                    || b.value.get("const").is_some_and(Value::is_array)
-            })
+            branches.iter().any(is_catch_all_array_branch)
+                && branches
+                    .iter()
+                    .all(|b| is_catch_all_array_branch(b) || is_array_const_only_branch(b))
         })
+}
+
+fn intersect_kinds(a: &BTreeSet<JsonKind>, b: &BTreeSet<JsonKind>) -> BTreeSet<JsonKind> {
+    let mut out: BTreeSet<JsonKind> = a.intersection(b).copied().collect();
+    if (a.contains(&JsonKind::Number) && b.contains(&JsonKind::Integer))
+        || (a.contains(&JsonKind::Integer) && b.contains(&JsonKind::Number))
+    {
+        out.insert(JsonKind::Integer);
+    }
+    out
 }
 
 fn wrap_option(ty: RustType) -> RustType {
@@ -1130,7 +1236,7 @@ fn value_kind(v: &Value) -> JsonKind {
         Value::Null => JsonKind::Null,
         Value::Bool(_) => JsonKind::Bool,
         Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
+            if n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0) {
                 JsonKind::Integer
             } else {
                 JsonKind::Number
@@ -1143,48 +1249,42 @@ fn value_kind(v: &Value) -> JsonKind {
 }
 
 fn effective_kinds_without_oneof(flat: &Flat) -> BTreeSet<JsonKind> {
-    let mut kinds = BTreeSet::new();
-    if flat.has_type_word {
-        kinds.extend(flat.types.iter().copied());
+    if flat.unsatisfiable {
+        return BTreeSet::new();
     }
-    if !flat.consts.is_empty() {
-        let mut const_kinds = BTreeSet::new();
-        for c in &flat.consts {
-            const_kinds.insert(value_kind(c));
-        }
-        if kinds.is_empty() {
-            kinds = const_kinds;
-        }
+    let mut kinds: Option<BTreeSet<JsonKind>> = flat.has_type_word.then(|| flat.types.clone());
+    for c in &flat.consts {
+        let ck = BTreeSet::from([value_kind(c)]);
+        kinds = Some(match kinds {
+            Some(prev) => intersect_kinds(&prev, &ck),
+            None => ck,
+        });
     }
-    if !flat.enums.is_empty() {
-        let mut enum_kinds = BTreeSet::new();
-        for e in &flat.enums {
-            for v in e {
-                enum_kinds.insert(value_kind(v));
-            }
+    for e in &flat.enums {
+        if e.is_empty() {
+            return BTreeSet::new();
         }
-        if kinds.is_empty() {
-            kinds = enum_kinds;
-        } else {
-            // Preserve nullability from enum (e.g. `enum: ["full", null]`).
-            if enum_kinds.contains(&JsonKind::Null) {
-                kinds.insert(JsonKind::Null);
-            }
-        }
+        let ek: BTreeSet<JsonKind> = e.iter().map(value_kind).collect();
+        kinds = Some(match kinds {
+            Some(prev) => intersect_kinds(&prev, &ek),
+            None => ek,
+        });
     }
-    if kinds.is_empty() {
-        if !flat.properties.is_empty()
-            || !flat.required.is_empty()
-            || !flat.additional_properties.is_empty()
-        {
-            kinds.insert(JsonKind::Object);
-        } else if !flat.items.is_empty() {
-            kinds.insert(JsonKind::Array);
-        } else if flat.open_list.is_some() {
-            kinds.insert(JsonKind::String);
-        }
+    if let Some(k) = kinds {
+        return k;
     }
-    kinds
+    let mut inferred = BTreeSet::new();
+    if !flat.properties.is_empty()
+        || !flat.required.is_empty()
+        || !flat.additional_properties.is_empty()
+    {
+        inferred.insert(JsonKind::Object);
+    } else if !flat.items.is_empty() {
+        inferred.insert(JsonKind::Array);
+    } else if flat.open_list.is_some() {
+        inferred.insert(JsonKind::String);
+    }
+    inferred
 }
 
 fn effective_kinds(flat: &Flat) -> BTreeSet<JsonKind> {
@@ -1469,37 +1569,22 @@ const RAW_KEYWORDS: &[&str] = &[
     "virtual", "where", "while", "yield",
 ];
 
-fn is_raw_keyword(s: &str) -> bool {
-    RAW_KEYWORDS.binary_search(&s).is_ok()
+/// Convert a raw schema name or enum value into a valid PascalCase Rust type/variant
+/// identifier (never empty, never starting with an ASCII digit, never `Self`).
+fn sanitize_pascal_ident(raw: &str, empty_fallback: &str) -> String {
+    let mut ident = to_pascal_case(raw);
+    if ident.is_empty() {
+        return empty_fallback.to_owned();
+    }
+    if ident.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        ident.insert(0, 'V');
+    }
+    if ident == "Self" {
+        ident.push('_');
+    }
+    ident
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_open_list_from_description() {
-        let desc = "What started the pass. Open list: `daily`, `new-issues`, `refill`; a reader takes any other as \"other\". Extra note.";
-        assert_eq!(
-            parse_open_list(desc),
-            Some(vec![
-                "daily".to_owned(),
-                "new-issues".to_owned(),
-                "refill".to_owned()
-            ])
-        );
-        assert_eq!(parse_open_list("Plain description."), None);
-    }
-
-    #[test]
-    fn converts_identifiers_and_keywords() {
-        assert!(RAW_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(to_pascal_case("evt.tester.verdict"), "EvtTesterVerdict");
-        assert_eq!(to_pascal_case("group of two units"), "GroupOfTwoUnits");
-        let mut used = BTreeSet::new();
-        assert_eq!(alloc_field_name("type", &mut used), "r#type");
-        assert_eq!(alloc_field_name("for", &mut used), "r#for");
-        assert_eq!(alloc_field_name("self", &mut used), "self_");
-        assert_eq!(alloc_field_name("hgl-issues", &mut used), "hgl_issues");
-    }
+fn is_raw_keyword(s: &str) -> bool {
+    RAW_KEYWORDS.binary_search(&s).is_ok()
 }

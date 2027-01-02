@@ -408,3 +408,314 @@ consumes = ["evt.tester.verdict.v1", "evt.tester.verdict.v2"]
     assert!(!generated_src.contains("pub mod evt_tester_verdict_v3"));
     assert!(!generated_src.contains("pub mod doc_rules_v2"));
 }
+
+/// Finding 1: multi-version `read` enforces explicit `"v"` tags on documents and tagged value
+/// families, dispatches bare `override` on `&Message`, and omits content-fallback `read(&Value)`.
+#[test]
+fn multi_version_read_respects_explicit_v_tags_and_forbids_content_fallback() {
+    use hgl_ai_kit::{Doc, Message, Place, Revision};
+    use serde_json::json;
+
+    let contracts = Contracts::open(&[data::contracts()]).unwrap();
+    let created = hgl_ai_kit::clock::parse_stamp("20270101T000000Z").unwrap();
+
+    // 1. `doc.builder.build.v7` declares `"v": {"const": 7}`: a bad v7 doc must NOT fall back to v5.
+    let bad_v7_path =
+        data::contracts().join("builder/doc.builder.build.v7.examples/bad/request-and-event.json");
+    let bad_v7: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&bad_v7_path).unwrap()).unwrap();
+    let doc_bad_v7 = Doc {
+        name: "doc.builder.build.b1".into(),
+        value: bad_v7,
+        revision: Revision(1),
+        created,
+    };
+    let refused = generated::DocBuilderBuild::read(&doc_bad_v7).unwrap_err();
+    assert_eq!(refused.id, "doc.builder.build.v7");
+
+    // Valid v7 doc still reads as V7, and valid v5 doc (untagged) reads as V5.
+    let (v7_ok, _) = contracts.examples("doc.builder.build.v7").unwrap();
+    let doc_v7 = Doc {
+        name: "doc.builder.build.b2".into(),
+        value: v7_ok[0].value.clone(),
+        revision: Revision(2),
+        created,
+    };
+    assert!(matches!(
+        generated::DocBuilderBuild::read(&doc_v7).unwrap(),
+        generated::DocBuilderBuild::V7(_)
+    ));
+    let (v5_ok, _) = contracts.examples("doc.builder.build.v5").unwrap();
+    let doc_v5 = Doc {
+        name: "doc.builder.build.b3".into(),
+        value: v5_ok[0].value.clone(),
+        revision: Revision(3),
+        created,
+    };
+    assert!(matches!(
+        generated::DocBuilderBuild::read(&doc_v5).unwrap(),
+        generated::DocBuilderBuild::V5(_)
+    ));
+
+    // 2. Bare `override` (`override.v1`/`override.v2`) dispatches on `&Message` by `env.v` and
+    // checks `req.<unit>.override`: a bad v2 override must NOT fall back to v1.
+    let bad_ov2_path =
+        data::contracts().join("common/override.v2.examples/bad/reason-over-the-bound.json");
+    let bad_ov2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&bad_ov2_path).unwrap()).unwrap();
+    let (env_v, body_v) = whole_parts(&bad_ov2).unwrap();
+    let bad_ov2_msg = Message {
+        env: serde_json::from_value(env_v.clone()).unwrap(),
+        body: body_v.clone(),
+        place: Place::new(hgl_ai_kit::hub::EVENTS, 1),
+    };
+    let refused = generated::Override::read(&bad_ov2_msg).unwrap_err();
+    assert_eq!(refused.id, "override.v2");
+
+    let (ov2_ok, _) = contracts.examples("override.v2").unwrap();
+    let (env_ok, body_ok) = whole_parts(&ov2_ok[0].value).unwrap();
+    let ok_ov2_msg = Message {
+        env: serde_json::from_value(env_ok.clone()).unwrap(),
+        body: body_ok.clone(),
+        place: Place::new(hgl_ai_kit::hub::EVENTS, 2),
+    };
+    assert!(matches!(
+        generated::Override::read(&ok_ov2_msg).unwrap(),
+        generated::Override::V2(_)
+    ));
+    let mut wrong_kind = ok_ov2_msg.clone();
+    wrong_kind.env.kind = "evt.lander.override".into();
+    assert!(generated::Override::read(&wrong_kind).is_err());
+
+    // 3. `landing-attempt` has explicit `"v"` in every version: dispatches strictly on `"v"`.
+    let (la9_ok, _) = contracts.examples("landing-attempt.v9").unwrap();
+    assert!(matches!(
+        generated::LandingAttempt::read(&la9_ok[0].value).unwrap(),
+        generated::LandingAttempt::V9(_)
+    ));
+    assert!(generated::LandingAttempt::read(&json!({"v": 99})).is_err());
+
+    // 4. Non-message, non-doc families without `"v"` tags (e.g. `receiver-refusal`) emit no `read`.
+    let generated_rf = hgl_ai_kit_gen::generate_for_ids(
+        &[
+            "receiver-refusal.v1".to_owned(),
+            "receiver-refusal.v2".to_owned(),
+        ],
+        &data::contracts(),
+        false,
+    )
+    .unwrap();
+    assert!(generated_rf.code.contains("pub enum ReceiverRefusal"));
+    assert!(!generated_rf.code.contains("impl ReceiverRefusal"));
+}
+
+/// Exercises `hgl-ai-kit-gen` unit-level behavior (TOML parsing, recursive schema indexing,
+/// identifier sanitization, `oneOf` unconstrained branches, and AND-overlay kind narrowing)
+/// directly inside the gated `contracts` test binary.
+#[test]
+fn generator_handles_edge_schemas_identifiers_and_unit_toml() {
+    let dir = OwnedDir::new("kit-gen-edges").unwrap();
+    let root = dir.path().join("contracts");
+    // Place schemas at both depth 2 and depth 3 to verify recursive indexing in `Store::open`.
+    let nested = root.join("demo/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    // Schema testing:
+    // - invalid PascalCase identifiers (`self`, `Self`, `_self`, `2fa`, `0`) as struct/enum names and enum/open-list variants
+    // - Rust keywords as field names (`type`, `for`, `self`, `hgl-issues`)
+    // - `oneOf` with an unconstrained `additionalProperties` branch, unconstrained `items` branch,
+    //   unconstrained pure-map branch, and real array `oneOf` with distinct `items`
+    // - AND-overlay kind narrowing (`number` + `integer` -> integer, `["integer", "string"]` + `const: "none"` -> String,
+    //   `["string", "null"]` + `enum: ["a", "b"]` -> non-nullable enum, `type: "string"` + `enum: ["a", null]` -> non-nullable enum,
+    //   disjoint types in a dead `oneOf` branch ignored)
+    std::fs::write(
+        nested.join("base.v1.schema.json"),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "num_to_int": { "type": "number" },
+                "narrow_const": { "type": ["integer", "string"] },
+                "narrow_enum": { "type": ["string", "null"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        nested.join("evt.demo.edge.v1.schema.json"),
+        serde_json::json!({
+            "type": "object",
+            "required": ["self", "2fa", "type", "for", "hgl-issues", "kind_vals", "open_vals"],
+            "properties": {
+                "self": { "type": "object", "properties": { "x": { "type": "string" } } },
+                "2fa": { "type": "object", "properties": { "code": { "type": "string" } } },
+                "type": { "type": "string" },
+                "for": { "type": "string" },
+                "hgl-issues": { "type": "integer", "minimum": 0 },
+                "kind_vals": { "type": "string", "enum": ["self", "Self", "2fa", "0", "group of two units"] },
+                "open_vals": {
+                    "type": "string",
+                    "description": "Open list: `self`, `2fa`, `new-issues`; a reader takes any other as \"other\"."
+                },
+                "str_enum_with_null": { "type": "string", "enum": ["a", null] },
+                "narrowed": {
+                    "$ref": "base.v1.schema.json",
+                    "properties": {
+                        "num_to_int": { "type": "integer", "minimum": 0 },
+                        "narrow_const": { "const": "none" },
+                        "narrow_enum": { "enum": ["a", "b"] }
+                    }
+                },
+                "dead_branch_union": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "string", "const": 42 }
+                    ]
+                },
+                "obj_open_ap": {
+                    "type": "object",
+                    "oneOf": [
+                        { "properties": { "a": { "type": "string" } }, "additionalProperties": { "type": "string" } },
+                        { "properties": { "b": { "type": "integer" } } }
+                    ]
+                },
+                "arr_open_items": {
+                    "oneOf": [
+                        { "type": "array", "items": { "type": "string" } },
+                        { "type": "array" }
+                    ]
+                },
+                "arr_distinct_items": {
+                    "type": "array",
+                    "oneOf": [
+                        { "type": "array", "items": { "type": "string" } },
+                        { "type": "array", "items": { "type": "integer" } }
+                    ]
+                },
+                "map_open_ap": {
+                    "oneOf": [
+                        { "type": "object", "additionalProperties": { "type": "string" } },
+                        { "type": "object", "required": ["any_key"] }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Test `unit.toml` parsing with comments, basic & literal strings, and missing `consumes`.
+    let unit_toml = dir.path().join("unit.toml");
+    std::fs::write(
+        &unit_toml,
+        r#"
+# Comment
+name = "demo"
+job = "Does \"demo\" work."
+platforms = ["linux-x86_64"]
+provides = [
+  'evt.demo.edge.v1', # inline comment
+]
+"#,
+    )
+    .unwrap();
+    let out_dir = dir.path().join("out");
+    hgl_ai_kit_gen::contracts(&unit_toml, &root, &out_dir).unwrap();
+    let code = std::fs::read_to_string(out_dir.join("contracts.rs")).unwrap();
+
+    // Valid sanitized type/variant identifiers (never `as Self;`, `as 2fa;`, or `Self,` variant).
+    assert!(code.contains("as Self_;"), "{code}");
+    assert!(code.contains("as V2fa;"), "{code}");
+    assert!(!code.contains("as Self;"), "{code}");
+    assert!(!code.contains("as 2fa;"), "{code}");
+    assert!(!code.contains("            Self,\n"), "{code}");
+    assert!(code.contains("V0,"), "{code}");
+    assert!(code.contains("GroupOfTwoUnits,"), "{code}");
+
+    // Rust keyword field names and renames.
+    assert!(code.contains("pub r#type: std::string::String"), "{code}");
+    assert!(code.contains("pub r#for: std::string::String"), "{code}");
+    assert!(code.contains("pub self_: Self_"), "{code}");
+    assert!(code.contains("pub _2fa: V2fa"), "{code}");
+    assert!(code.contains("pub hgl_issues: u64"), "{code}");
+
+    // Open list emitted as `Open<...>`.
+    assert!(
+        code.contains("pub open_vals: hgl_ai_kit::contract::Open<OpenVals>"),
+        "{code}"
+    );
+
+    // AND-overlay narrowing:
+    // - `number` + `integer` (minimum 0) -> `Option<u64>`, NOT `Option<f64>`
+    assert!(
+        code.contains("pub num_to_int: std::option::Option<u64>"),
+        "{code}"
+    );
+    // - `["integer", "string"]` + `const: "none"` -> `Option<String>`, NOT `Value`
+    assert!(
+        code.contains("pub narrow_const: std::option::Option<std::string::String>"),
+        "{code}"
+    );
+    // - `["string", "null"]` + `enum: ["a", "b"]` -> non-nullable enum `Option<T_>`, NOT `Option<Option<...>>`
+    assert!(code.contains("as NarrowEnum;"), "{code}");
+    assert!(
+        code.contains("pub narrow_enum: std::option::Option<T"),
+        "{code}"
+    );
+    assert!(
+        !code.contains("pub narrow_enum: std::option::Option<std::option::Option<"),
+        "{code}"
+    );
+    // - `type: "string"` + `enum: ["a", null]` -> `Option<StrEnumWithNull>`, NOT `Option<Option<...>>`
+    assert!(
+        code.contains("pub str_enum_with_null: std::option::Option<StrEnumWithNull>"),
+        "{code}"
+    );
+    // - dead `oneOf` branch (`type: "string"` + `const: 42`) skipped -> `Option<String>`
+    assert!(
+        code.contains("pub dead_branch_union: std::option::Option<std::string::String>"),
+        "{code}"
+    );
+
+    // Unconstrained `oneOf` branches stay `serde_json::Value`:
+    assert!(
+        code.contains("pub arr_open_items: std::option::Option<std::vec::Vec<serde_json::Value>>"),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "pub arr_distinct_items: std::option::Option<std::vec::Vec<serde_json::Value>>"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "pub map_open_ap: std::option::Option<std::collections::BTreeMap<std::string::String, serde_json::Value>>"
+        ),
+        "{code}"
+    );
+    // `ObjOpenAp` has an open branch without `additionalProperties`, so `extra` stays `Value` (not `String`).
+    assert!(
+        !code.contains(
+            "pub extra: std::collections::BTreeMap<std::string::String, std::string::String>"
+        ),
+        "{code}"
+    );
+
+    // Contract id without `.v<N>` is refused.
+    let bad_id = hgl_ai_kit_gen::generate_for_ids(&["no-version".to_owned()], &root, false);
+    assert!(bad_id.is_err());
+
+    // Missing `provides` and `consumes` in `unit.toml` defaults to empty and succeeds.
+    let empty_toml = dir.path().join("empty.toml");
+    std::fs::write(
+        &empty_toml,
+        "name = \"cap\"\njob = \"x\"\nplatforms = [\"linux-x86_64\"]\n",
+    )
+    .unwrap();
+    let empty_out = dir.path().join("empty-out");
+    hgl_ai_kit_gen::contracts(&empty_toml, &root, &empty_out).unwrap();
+    let empty_code = std::fs::read_to_string(empty_out.join("contracts.rs")).unwrap();
+    assert!(empty_code.contains("0 contract(s)"));
+}

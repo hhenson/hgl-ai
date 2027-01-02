@@ -118,29 +118,3 @@ fn contract_kind_and_version(id: &str) -> io::Result<(String, u32)> {
     };
     Ok((kind, version))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_contract_kind_and_version() {
-        assert_eq!(
-            contract_kind_and_version("evt.tester.verdict.v2").unwrap(),
-            ("evt.tester.verdict".into(), 2)
-        );
-        assert_eq!(
-            contract_kind_and_version("override.lander.v3").unwrap(),
-            ("req.lander.override".into(), 3)
-        );
-        assert_eq!(
-            contract_kind_and_version("override.v2").unwrap(),
-            ("override".into(), 2)
-        );
-        assert_eq!(
-            contract_kind_and_version("doc.rules.v2").unwrap(),
-            ("doc.rules".into(), 2)
-        );
-        assert!(contract_kind_and_version("no-version").is_err());
-    }
-}

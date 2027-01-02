@@ -526,27 +526,48 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
     let is_message = stem.starts_with("evt.")
         || stem.starts_with("req.")
         || stem.starts_with("note.")
-        || stem.starts_with("override.");
+        || stem.starts_with("override.")
+        || stem == "override";
     let is_doc = stem.starts_with("doc.");
+    let all_tagged = versions.iter().all(|c| c.explicit_v == Some(c.version));
+
+    if !is_message && !is_doc && !all_tagged {
+        // Non-message, non-document families without a `"v"` tag cannot choose a version
+        // without guessing by content (`contracts/README.md`, "When a version goes", rule 1).
+        return;
+    }
 
     let _ = writeln!(out, "    impl {enum_name} {{");
     if is_message {
-        let expected_kind = &versions[0].kind;
         let v_list: Vec<String> = versions.iter().map(|c| c.version.to_string()).collect();
         let _ = writeln!(
             out,
-            "        pub fn read(message: &hgl_ai_kit::Message) -> Result<Self, hgl_ai_kit::Refused> {{"
+            "        pub fn read(message: &hgl_ai_kit::Message) -> std::result::Result<Self, hgl_ai_kit::Refused> {{"
         );
-        let _ = writeln!(out, "            let mut faults = Vec::new();");
-        let _ = writeln!(
-            out,
-            "            if message.env.kind != {expected_kind:?} {{"
-        );
-        let _ = writeln!(
-            out,
-            "                faults.push(\"env.kind: not {expected_kind}\".into());"
-        );
-        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "            let mut faults = std::vec::Vec::new();");
+        if stem == "override" {
+            let _ = writeln!(
+                out,
+                "            let kind_ok = message.env.kind.strip_prefix(\"req.\").and_then(|r| r.strip_suffix(\".override\")).is_some_and(|u| !u.is_empty() && !u.contains('.'));"
+            );
+            let _ = writeln!(out, "            if !kind_ok {{");
+            let _ = writeln!(
+                out,
+                "                faults.push(\"env.kind: not req.<unit>.override\".into());"
+            );
+            let _ = writeln!(out, "            }}");
+        } else {
+            let expected_kind = &versions[0].kind;
+            let _ = writeln!(
+                out,
+                "            if message.env.kind != {expected_kind:?} {{"
+            );
+            let _ = writeln!(
+                out,
+                "                faults.push(\"env.kind: not {expected_kind}\".into());"
+            );
+            let _ = writeln!(out, "            }}");
+        }
         let _ = writeln!(
             out,
             "            if !matches!(message.env.v, {}) {{",
@@ -561,54 +582,116 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         let _ = writeln!(out, "            if !faults.is_empty() {{");
         let _ = writeln!(
             out,
-            "                return Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults }});"
+            "                return std::result::Result::Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults }});"
         );
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "            match message.env.v {{");
         for c in versions {
             let m = mod_name(&c.id);
-            let _ = writeln!(
-                out,
-                "                {} => message.read::<{m}::Body>().map(Self::V{}),",
-                c.version, c.version
-            );
+            if stem == "override" {
+                let _ = writeln!(
+                    out,
+                    "                {} => hgl_ai_kit::contract::read::<{m}::Body>(&message.body).map(Self::V{}),",
+                    c.version, c.version
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                {} => message.read::<{m}::Body>().map(Self::V{}),",
+                    c.version, c.version
+                );
+            }
         }
         let _ = writeln!(out, "                _ => unreachable!(),");
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
-    } else {
-        let (param, call_prefix, call_suffix) = if is_doc {
-            ("doc: &hgl_ai_kit::Doc", "doc.read::<", ">()")
-        } else {
-            (
-                "value: &serde_json::Value",
-                "hgl_ai_kit::contract::read::<",
-                ">(value)",
-            )
-        };
+    } else if is_doc {
+        let tagged: Vec<&ContractIr> = versions
+            .iter()
+            .copied()
+            .filter(|c| c.explicit_v == Some(c.version))
+            .collect();
+        let untagged: Vec<&ContractIr> = versions
+            .iter()
+            .copied()
+            .filter(|c| c.explicit_v.is_none())
+            .collect();
         let _ = writeln!(
             out,
-            "        pub fn read({param}) -> Result<Self, hgl_ai_kit::Refused> {{"
+            "        pub fn read(doc: &hgl_ai_kit::Doc) -> std::result::Result<Self, hgl_ai_kit::Refused> {{"
         );
-        let _ = writeln!(out, "            let mut faults = Vec::new();");
-        for c in versions.iter().rev() {
+        if !tagged.is_empty() {
+            let _ = writeln!(
+                out,
+                "            if let std::option::Option::Some(v) = doc.value.get(\"v\").and_then(|v| v.as_u64()) {{"
+            );
+            let _ = writeln!(out, "                match v {{");
+            for c in &tagged {
+                let m = mod_name(&c.id);
+                let _ = writeln!(
+                    out,
+                    "                    {} => return doc.read::<{m}::Body>().map(Self::V{}),",
+                    c.version, c.version
+                );
+            }
+            let _ = writeln!(out, "                    _ => {{}}");
+            let _ = writeln!(out, "                }}");
+            let _ = writeln!(out, "            }}");
+        }
+        if untagged.is_empty() {
+            let v_list: Vec<String> = tagged.iter().map(|c| c.version.to_string()).collect();
+            let _ = writeln!(
+                out,
+                "            std::result::Result::Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults: vec![\"v: not one of [{}]\".into()] }})",
+                v_list.join(", ")
+            );
+        } else {
+            let _ = writeln!(out, "            let mut faults = std::vec::Vec::new();");
+            for c in untagged.iter().rev() {
+                let m = mod_name(&c.id);
+                let _ = writeln!(out, "            match doc.read::<{m}::Body>() {{");
+                let _ = writeln!(
+                    out,
+                    "                std::result::Result::Ok(v) => return std::result::Result::Ok(Self::V{}(v)),",
+                    c.version
+                );
+                let _ = writeln!(
+                    out,
+                    "                std::result::Result::Err(e) => faults.extend(e.faults),"
+                );
+                let _ = writeln!(out, "            }}");
+            }
+            let _ = writeln!(
+                out,
+                "            std::result::Result::Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults }})"
+            );
+        }
+        let _ = writeln!(out, "        }}");
+    } else {
+        // Non-message, non-document family where every version declares `"v": {"const": <V>}`.
+        let v_list: Vec<String> = versions.iter().map(|c| c.version.to_string()).collect();
+        let _ = writeln!(
+            out,
+            "        pub fn read(value: &serde_json::Value) -> std::result::Result<Self, hgl_ai_kit::Refused> {{"
+        );
+        let _ = writeln!(
+            out,
+            "            match value.get(\"v\").and_then(|v| v.as_u64()) {{"
+        );
+        for c in versions {
             let m = mod_name(&c.id);
             let _ = writeln!(
                 out,
-                "            match {call_prefix}{m}::Body{call_suffix} {{"
+                "                std::option::Option::Some({}) => hgl_ai_kit::contract::read::<{m}::Body>(value).map(Self::V{}),",
+                c.version, c.version
             );
-            let _ = writeln!(
-                out,
-                "                Ok(v) => return Ok(Self::V{}(v)),",
-                c.version
-            );
-            let _ = writeln!(out, "                Err(e) => faults.extend(e.faults),");
-            let _ = writeln!(out, "            }}");
         }
         let _ = writeln!(
             out,
-            "            Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults }})"
+            "                _ => std::result::Result::Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults: vec![\"v: not one of [{}]\".into()] }}),",
+            v_list.join(", ")
         );
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
     }
     let _ = writeln!(out, "    }}");

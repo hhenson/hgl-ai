@@ -37,7 +37,16 @@ fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=gen/src");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
     let out = Path::new(&out);
-    kit_gen::all_contracts(&root.join("contracts"), &out.join("generated_contracts.rs"))?;
+    let contracts_dir = root.join("contracts");
+    let generated = out.join("generated_contracts.rs");
+    if contracts_dir.is_dir() {
+        kit_gen::all_contracts(&contracts_dir, &generated)?;
+    } else {
+        std::fs::write(
+            &generated,
+            "#[allow(dead_code)]\npub fn roundtrip(_id: &str, _value: &serde_json::Value) -> Result<serde_json::Value, hgl_ai_kit::Refused> {\n    Err(hgl_ai_kit::Refused { id: \"unknown\", faults: vec![\"no contracts directory\".into()] })\n}\n",
+        )?;
+    }
     std::fs::write(out.join("contracts.rs"), built)?;
     std::fs::write(out.join("contract-fixtures.rs"), fixtures)?;
     std::fs::write(out.join("test-data"), text)

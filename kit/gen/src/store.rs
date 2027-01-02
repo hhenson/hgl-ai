@@ -19,29 +19,29 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// Index every `<dir>/<id>.schema.json` under `contracts_dir`.
+    /// Index every `<id>.schema.json` recursively under `contracts_dir`.
     pub(crate) fn open(contracts_dir: &Path) -> io::Result<Self> {
         let root = std::fs::canonicalize(contracts_dir)?;
         let mut ids = BTreeMap::new();
-        for entry in std::fs::read_dir(&root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            for item in std::fs::read_dir(&path)? {
-                let item = item?;
-                let file = item.path();
-                if !file.is_file() {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
                     continue;
                 }
-                let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 let Some(id) = name.strip_suffix(".schema.json") else {
                     continue;
                 };
-                let canonical = std::fs::canonicalize(&file)?;
+                let canonical = std::fs::canonicalize(&path)?;
                 if let Some(first) = ids.insert(id.to_owned(), canonical.clone()) {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
