@@ -496,19 +496,24 @@ pub(crate) fn check<'a>(
             } else {
                 unit_deps.entry(pkg).or_default()
             };
+            let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
             for raw in &paths.deps {
-                check_dep_entry(
-                    &path,
-                    pkg,
-                    is_lib,
-                    &dir,
-                    raw,
-                    (libs, &parsed),
-                    (Some(dep_set), out),
-                );
+                if seen_deps.insert(raw.as_str()) {
+                    check_dep_entry(
+                        &path,
+                        pkg,
+                        is_lib,
+                        &dir,
+                        raw,
+                        (libs, &parsed),
+                        (Some(dep_set), out),
+                    );
+                }
             }
             for raw in &paths.overrides {
-                check_dep_entry(&path, pkg, is_lib, &dir, raw, (libs, &parsed), (None, out));
+                if seen_deps.insert(raw.as_str()) {
+                    check_dep_entry(&path, pkg, is_lib, &dir, raw, (libs, &parsed), (None, out));
+                }
             }
             for raw in &paths.other {
                 if is_lib {

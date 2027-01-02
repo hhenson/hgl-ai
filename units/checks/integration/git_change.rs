@@ -1481,7 +1481,13 @@ fn a_batch_member_may_update_only_its_own_entry_in_a_providers_lib_toml() {
     // Changing the executable bit on provider lib.toml is refused for ordinary changes and batches.
     repo.git(&["checkout", "-q", "-B", "change", "main"]);
     repo.write("units/tree/src/lib.rs", "d\n");
-    repo.write("libs/recipe/lib.toml", after);
+    let lib_file = repo.write("libs/recipe/lib.toml", after);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lib_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = lib_file;
     repo.stage();
     repo.git(&["update-index", "--chmod=+x", "libs/recipe/lib.toml"]);
     repo.git(&["commit", "-qm", "chmod"]);

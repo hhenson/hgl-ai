@@ -74,72 +74,77 @@ pub(crate) fn is_lib_toml(path: &str) -> bool {
         .is_some_and(|lib| !lib.is_empty() && !lib.contains('/'))
 }
 
-/// Extract TOML `#` comments (outside string literals) from `text`, preserving order.
-fn toml_comments(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut comments = Vec::new();
+#[derive(Debug, PartialEq, Eq)]
+enum ArrayToken<'a> {
+    User(&'a str),
+    /// A `#` comment inside `users = [...]`: its text, the entry on the same line before it
+    /// (if any), and for a standalone comment the entry immediately following it (if any).
+    Comment(&'a str, Option<&'a str>, Option<&'a str>),
+}
+
+/// Tokenize the `users = [...]` slice into user entries (aligned with `users`) and comments
+/// with their line/neighbor attachment.
+fn users_array_tokens<'a>(slice: &'a str, users: &'a [String]) -> Option<Vec<ArrayToken<'a>>> {
+    let bytes = slice.as_bytes();
+    let mut raw: Vec<(bool, Option<&'a str>)> = Vec::new();
+    let mut user_idx = 0usize;
+    let mut line_user: Option<&'a str> = None;
+    let mut tokens: Vec<ArrayToken<'a>> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' => {
-                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                    i += 3;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                        } else if bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                            i += 3;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                } else {
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                        } else if bytes[i] == b'"' {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
+            b'\n' => {
+                line_user = None;
+                i += 1;
             }
-            b'\'' => {
-                if bytes.get(i..i + 3) == Some(b"'''") {
-                    i += 3;
-                    while i < bytes.len() {
-                        if bytes.get(i..i + 3) == Some(b"'''") {
-                            i += 3;
-                            break;
-                        }
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                let triple = bytes.get(i..i + 3) == Some(&[quote, quote, quote]);
+                i += if triple { 3 } else { 1 };
+                while i < bytes.len() {
+                    if quote == b'"' && bytes[i] == b'\\' {
+                        i += 2;
+                    } else if triple && bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
+                        i += 3;
+                        break;
+                    } else if !triple && bytes[i] == quote {
                         i += 1;
-                    }
-                } else {
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\'' {
-                            i += 1;
-                            break;
-                        }
+                        break;
+                    } else {
                         i += 1;
                     }
                 }
+                let u = users.get(user_idx)?.as_str();
+                user_idx += 1;
+                line_user = Some(u);
+                tokens.push(ArrayToken::User(u));
+                raw.push((false, Some(u)));
             }
             b'#' => {
                 let start = i;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
-                comments.push(text[start..i].trim_end_matches('\r'));
+                let text = slice[start..i].trim_end_matches('\r');
+                tokens.push(ArrayToken::Comment(text, line_user, None));
+                raw.push((true, None));
             }
             _ => i += 1,
         }
     }
-    comments
+    if user_idx != users.len() {
+        return None;
+    }
+    // Attach each standalone comment (no user before it on the same line) to the next user.
+    let mut next_user: Option<&'a str> = None;
+    for (token, &(is_comment, user)) in tokens.iter_mut().rev().zip(raw.iter().rev()) {
+        if !is_comment {
+            next_user = user;
+        } else if let ArrayToken::Comment(_, None, after) = token {
+            *after = next_user;
+        }
+    }
+    Some(tokens)
 }
 
 /// Whether editing `before` to `after` on a `lib.toml` only adds or removes `user` in `users`
@@ -176,9 +181,6 @@ fn users_only_change(before: &str, after: &str, user: &str) -> bool {
     let (Some(b_slice), Some(a_slice)) = (before.get(b_span), after.get(a_span)) else {
         return false;
     };
-    if toml_comments(b_slice) != toml_comments(a_slice) {
-        return false;
-    }
     let (before_users, after_users) = (
         before_spanned.users.into_inner(),
         after_spanned.users.into_inner(),
@@ -190,10 +192,18 @@ fn users_only_change(before: &str, after: &str, user: &str) -> bool {
     if !added && !removed {
         return false;
     }
-    before_users
+    let (Some(b_tokens), Some(a_tokens)) = (
+        users_array_tokens(b_slice, &before_users),
+        users_array_tokens(a_slice, &after_users),
+    ) else {
+        return false;
+    };
+    b_tokens
         .iter()
-        .filter(|u| u.as_str() != user)
-        .eq(after_users.iter().filter(|u| u.as_str() != user))
+        .filter(|t| !matches!(t, ArrayToken::User(u) if *u == user))
+        .eq(a_tokens
+            .iter()
+            .filter(|t| !matches!(t, ArrayToken::User(u) if *u == user)))
 }
 
 /// Third exception to `one-area` (hgl-ai#8559, #8564): a change of a unit or a library may
@@ -852,28 +862,40 @@ mod tests {
         let dropped_comment = after.clone();
         let rewritten_comment = format!("# edited note\n{after}");
         let inside_before = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    # keep\n    \"tester\",\n]\n";
-        let inside_ok = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    # keep\n    \"builder\",\n    \"tester\",\n]\n";
+        let inside_ok = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    \"builder\",\n    # keep\n    \"tester\",\n]\n";
+        let inside_stolen = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    # keep\n    \"builder\",\n    \"tester\",\n]\n";
         let inside_dropped = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    \"builder\",\n    \"tester\",\n]\n";
-        assert_eq!(
-            rules(
-                &check(&input(
-                    &[("units/builder/Cargo.toml", "a"), (recipe, inside_before)],
-                    &[("units/builder/Cargo.toml", "b"), (recipe, inside_ok)],
-                ))
-                .unwrap()
-            ),
-            []
-        );
-        assert_eq!(
-            rules(
-                &check(&input(
-                    &[("units/builder/Cargo.toml", "a"), (recipe, inside_before)],
-                    &[("units/builder/Cargo.toml", "b"), (recipe, inside_dropped)],
-                ))
-                .unwrap()
-            ),
-            [("one-area", "units/builder/Cargo.toml")]
-        );
+        let inline_before = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"tester\", # tester only\n]\n";
+        let inline_ok = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"tester\", # tester only\n    \"builder\",\n]\n";
+        let inline_stolen = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"tester\", \"builder\", # tester only\n]\n";
+        for (before_t, after_t) in [(inside_before, inside_ok), (inline_before, inline_ok)] {
+            assert_eq!(
+                rules(
+                    &check(&input(
+                        &[("units/builder/Cargo.toml", "a"), (recipe, before_t)],
+                        &[("units/builder/Cargo.toml", "b"), (recipe, after_t)],
+                    ))
+                    .unwrap()
+                ),
+                []
+            );
+        }
+        for (before_t, after_t) in [
+            (inside_before, inside_dropped),
+            (inside_before, inside_stolen),
+            (inline_before, inline_stolen),
+        ] {
+            assert_eq!(
+                rules(
+                    &check(&input(
+                        &[("units/builder/Cargo.toml", "a"), (recipe, before_t)],
+                        &[("units/builder/Cargo.toml", "b"), (recipe, after_t)],
+                    ))
+                    .unwrap()
+                ),
+                [("one-area", "units/builder/Cargo.toml")]
+            );
+        }
         for (label, bad_after) in [
             ("dropped comment", dropped_comment),
             ("rewritten comment", rewritten_comment),

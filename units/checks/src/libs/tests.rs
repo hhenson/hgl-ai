@@ -377,6 +377,18 @@ fn patch_and_unused_workspace_deps_do_not_satisfy_users_while_inherited_deps_do(
     ));
     assert_eq!(findings(&check(files)), []);
 
+    // Unlisted inherited dependency is reported once, not twice.
+    let mut files = lib_files("recipe", "", "[package]\n[workspace]\n");
+    files.extend(unit_files(
+        "builder",
+        "[package]\n[workspace.dependencies]\nr = { path = \"../../libs/recipe\" }\n[dependencies]\nr = { workspace = true }\n",
+    ));
+    let report = check(files);
+    assert_eq!(
+        findings(&report),
+        [("library", "units/builder/Cargo.toml", false)]
+    );
+
     // Unlisted library in `[patch.crates-io]` is still refused on the forward check.
     let mut files = lib_files("recipe", "", "[package]\n[workspace]\n");
     files.extend(unit_files(
