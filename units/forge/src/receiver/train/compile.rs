@@ -49,8 +49,9 @@ impl Entry {
                 .as_str()
                 .with_context(|| format!("compiled job without {key} at {seq}"))
         };
+        let repo = text("repo")?.to_ascii_lowercase();
         let scope = [
-            text("repo")?,
+            repo.as_str(),
             text("head")?,
             text("unit")?,
             text("platform")?,
@@ -508,6 +509,10 @@ mod tests {
         let pair = |seq| other(seq, "unit", "repository");
         assert_eq!(
             check(&[pair(9)]).unwrap_err().to_string(),
+            "superseded compilation"
+        );
+        assert_eq!(
+            check(&[other(9, "repo", "Demo")]).unwrap_err().to_string(),
             "superseded compilation"
         );
         // An older compilation that is published again is no new work.
