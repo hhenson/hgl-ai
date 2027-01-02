@@ -412,7 +412,7 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
     key == expected
 }
 // The reader checks of evt.watcher.stall from v6 on. The schema cannot make them.
-// Each version takes the one before it whole, so a kind has the same checks in each.
+// A kind has the same checks in each version that has it.
 fn valid_stall(b: &Value) -> bool {
     match text(&b["kind"]) {
         "version_drift" => {
@@ -456,6 +456,11 @@ fn valid_stall(b: &Value) -> bool {
                 _ => size(&b["bytes"]) > size(&limit["gb"]) * 1_000_000_000,
             };
             past && size(&b["messages"]) >= size(&b["keys"])
+        }
+        "hub_store" => {
+            let largest = rows(&b["largest"]);
+            largest.len() <= 3
+                && largest.is_sorted_by(|a, b| a["bytes"].as_u64() >= b["bytes"].as_u64())
         }
         _ => true,
     }
