@@ -18,6 +18,13 @@ pub(super) fn known_main(doc: &Value) -> Option<(At, &str)> {
     Some((at, known["main"].as_str()?))
 }
 
+/// What a review goes by of this document. A newer place with the same tip says
+/// nothing of it, as in `MainWrite::prepare`.
+pub(in super::super) fn tips(doc: &Value) -> Value {
+    let known = known_main(doc).map(|(_, tip)| tip);
+    json!([doc["created"], doc["main"], known, doc["train"]])
+}
+
 pub(in super::super) async fn newest_main(
     hub: &dyn Hub,
     repo: &str,
@@ -37,4 +44,6 @@ pub(in super::super) struct MainWrite {
     pub(super) after_pool: Option<Value>,
     /// Clear the pending pass only after routing succeeds, also on redelivery.
     pub(super) after_reviews: Option<Value>,
+    /// A later member of a train. The first one named the main that they all made.
+    pub(in super::super) follows: bool,
 }

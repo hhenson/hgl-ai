@@ -488,7 +488,7 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     r["head"] = "1".repeat(40).into();
     h.doc_create(&key(FIRST), r).await.unwrap();
     worker.dispatch(h.clone(), FIRST.into());
-    let ended = worker.end(h.as_ref(), FIRST).await.unwrap();
+    let ended = worker.end(h.as_ref(), FIRST, None).await.unwrap();
     assert_eq!(ended.value["status"], "not-run");
     assert_eq!(ended.value["not_run_cause"], "ended");
     worker.drained().await;
@@ -510,7 +510,7 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
         .lock()
         .unwrap()
         .extend([running(FIRST), running(SECOND)]);
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     tokio::pin!(end);
     assert!(end.as_mut().now_or_never().is_none());
     assert!(cancel.is_cancelled());
@@ -624,7 +624,7 @@ async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
         h.doc_create(&key(FIRST), lost).await.unwrap();
         // The hub is away as the end is stated.
         memory.cut("evt.builder.not_run", 0);
-        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST))
+        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST, None))
             .await
             .unwrap()
             .value;
@@ -650,7 +650,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
         .await
         .unwrap();
     let ending = memory.gate(&format!("put:{}", key(FIRST)));
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     let adopt = async {
         ending.reached().await;
         assert!(worker.active.lock().unwrap().contains_key(FIRST));
@@ -903,9 +903,9 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
 }
 
 /// A scripted clock that tells how long each wait is, once it is armed.
-struct Waits {
-    clock: hgl_ai_kit::clock::ScriptedClock,
-    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+pub(super) struct Waits {
+    pub(super) clock: hgl_ai_kit::clock::ScriptedClock,
+    pub(super) armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
 }
 
 #[async_trait]
@@ -948,7 +948,7 @@ impl Looks {
         let script = crate::lane::scripted::Script::default();
         script.tree.lock().unwrap().list = Some(json!([]));
         let file = root.path().join("host.toml");
-        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nrules_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
         std::fs::write(&file, others).unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
             "root":root.path(),"tree":"unused","checks":"unused",
@@ -1458,14 +1458,14 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let first = places
-        .both(1, Turn::of("ready"), task(1), &end)
+        .both(1, rank::of("ready"), task(1), &end)
         .await
         .unwrap();
-    let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
+    let mut gate = Box::pin(places.both(2, rank::of("gate"), task(1), &end));
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(places.asked().now_or_never().is_some());
     let other = places
-        .both(3, Turn::of("ready"), task(2), &end)
+        .both(3, rank::of("ready"), task(2), &end)
         .await
         .unwrap();
     drop(other);
@@ -1480,13 +1480,13 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let running = places
-        .both(1, Turn::of("ready"), task(1), &end)
+        .both(1, rank::of("ready"), task(1), &end)
         .await
         .unwrap();
     let busy = places.acquire().await.unwrap();
-    let mut iterate = Box::pin(places.both(2, Turn::of("iterate"), task(2), &end));
-    let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
-    let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
+    let mut iterate = Box::pin(places.both(2, rank::of("iterate"), task(2), &end));
+    let mut artifact = Box::pin(places.both(3, rank::of("iterate"), None, &end));
+    let mut gate = Box::pin(places.both(4, rank::of("gate"), task(1), &end));
     assert!(iterate.as_mut().now_or_never().is_none());
     assert!(artifact.as_mut().now_or_never().is_none());
     assert!(gate.as_mut().now_or_never().is_none());
@@ -1516,7 +1516,7 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     let mut running = Vec::new();
     let unit = queue::tree(&json!({"purpose":"artifact","repo":"demo","unit":"demo"}));
     for (asked, tree) in [(1, task(1)), (2, unit), (3, task(2))] {
-        let build = worker.slots.both(asked, Turn::Asked, tree, &end);
+        let build = worker.slots.both(asked, rank::of("iterate"), tree, &end);
         running.push(build.await.unwrap());
     }
     // The artifact waits for the earlier build of its unit.
@@ -2374,7 +2374,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","author_wait":"0s","author_late":"1800s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":4});
     assert_eq!(shown, json!({ "in_force": first, "host_file": first }));
@@ -2392,7 +2392,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","author_wait":"0s","author_late":"1800s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":2});
     assert_eq!(shown, json!({ "in_force": good, "host_file": good }));
@@ -2507,6 +2507,125 @@ async fn priority_and_age_survive_rejoining_the_queue() {
         drop(claims[0].as_mut().await.unwrap());
         drop(claims[2].as_mut().await.unwrap());
         drop(claims[1].as_mut().await.unwrap());
+    }
+}
+
+/// A worker beside the priority task 2 of `demo`.
+async fn with_priority_task(memory: &MemoryHub) -> (tempfile::TempDir, Worker) {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let task = json!({"repo":"demo","issue":2,"priority":true});
+    let state = memory.connect("state");
+    let made = state.doc_create("doc.state.task.demo.2", task).await;
+    made.unwrap();
+    (root, worker)
+}
+
+/// The hub may or may not have the last statement of the queue, so the record is read again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_statement_of_the_queue_leaves_the_rank_of_the_grant() {
+    let (memory, h) = hub();
+    let (_root, worker) = with_priority_task(&memory).await;
+    let mut r = record(FIRST, "queued");
+    r["asked"] = json!({"request":{"env":{"about":{"issue":2}}}});
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let busy = worker.slots.acquire().await.unwrap();
+    let end = Cancel::default();
+    let mut claim = Box::pin(worker.claim(h.as_ref(), &mut d, &end));
+    memory.cut(&key(FIRST), 0);
+    assert!(claim.as_mut().now_or_never().is_none());
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_ne!(row["rank"]["priority"], true, "{row}");
+    drop(busy);
+    drop(claim.await.unwrap().unwrap());
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["rank"]["priority"], true, "{row}");
+}
+
+/// The wait counts from when the hub took the request, or the `again` of a build that is
+/// asked again. A sender's clock can be wrong either way.
+#[tokio::test(start_paused = true)]
+async fn the_hub_dates_an_ask_and_not_its_sender() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    worker.quiesce();
+    let now = h.clock().now();
+    let old = record(FIRST, "not-run");
+    h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+    let ms = chrono::Duration::milliseconds;
+    for (n, (skew, taken, original, want)) in [
+        (-90, Some(now - ms(1500)), None, now - ms(1500)),
+        (90, Some(now - ms(1500)), None, now - ms(1500)),
+        // The hub's clock is ahead of this host's.
+        (-90, Some(now + ms(1500)), None, now + ms(1500)),
+        // A carried original acceptance time wins over the copy's own.
+        (
+            -90,
+            Some(now - ms(100)),
+            Some(now - ms(5000)),
+            now - ms(5000),
+        ),
+        (-90, None, None, now),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = &format!("20261218-170000-00000{n}");
+        let mut m = message(&json!({}));
+        m.env.time = now + chrono::Duration::minutes(skew);
+        if let Some(at) = taken {
+            m.place = m.place.with_accepted_at(at);
+        }
+        if let Some(at) = original {
+            m = m.with_original_accepted_at(at);
+        }
+        let mut r = json!({"purpose":"ready"});
+        date(h.as_ref(), &m, &mut r);
+        assert_eq!(rank::of_record(&r).asked, Some(want), "{id}");
+        let again = worker.again_as(h.clone(), &m, &old, "again", id.clone());
+        again.await.unwrap();
+        let again = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(rank::of_record(&again).asked, Some(want), "{id}");
+    }
+}
+
+#[test]
+fn a_move_keeps_the_age_of_a_record_without_a_rank() {
+    let old = json!({"purpose":"ready","started_at":"20261218T163500Z"});
+    let mut next = json!({"purpose":"ready","started_at":"20261218T173500Z",
+        "rank":{"class":"ready","asked":"2026-12-18T17:35:00Z"}});
+    absent::keep(&old, &mut next);
+    assert_eq!(next["started_at"], old["started_at"]);
+    assert_eq!(rank::of_record(&next), rank::of_record(&old));
+}
+
+/// hgl-ai#8247: its steps wait by this rank, so it has the priority without a wait too.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_starts_at_once_records_the_rank_of_its_ask() {
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let (_root, worker) = with_priority_task(&memory).await;
+    let asked = h.clock().now();
+    for (id, issue) in [(FIRST, 1), (SECOND, 2)] {
+        let request = json!({"env":{"about":{"issue":issue}},
+            "body":{"id":id,"repo":"demo","unit":"unit","purpose":"ready"}});
+        let r = worker.initial(h.as_ref(), id, json!({ "request": request }));
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    clock.advance(chrono::Duration::minutes(5));
+    let end = Cancel::default();
+    for (id, priority) in [(FIRST, false), (SECOND, true)] {
+        let mut d = get(h.as_ref(), id).await.unwrap();
+        let claim = worker.claim(h.as_ref(), &mut d, &end).await;
+        drop(claim.unwrap().unwrap());
+        let row = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(row["status"], "running");
+        let rank = rank::of_record(&row);
+        assert_eq!((rank.class.as_str(), rank.priority), ("ready", priority));
+        assert_eq!(rank.asked, Some(asked));
     }
 }
 

@@ -1,6 +1,62 @@
 use super::*;
 
+/// What the steps of a job left. What is done with it is the caller's.
+pub(super) struct Ran {
+    pub driven: driver::Driven,
+    /// What later builds could take, once the caller publishes it.
+    pub candidates: driver::Candidates,
+    /// The resources that were made before the steps.
+    pub staged: Option<crate::exec::resource::Staged>,
+}
+
 impl Lane {
+    /// Run the steps of a prepared job, with the resources that they need.
+    pub(super) fn run_steps(
+        &self,
+        job: &Prepared,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(&Summary),
+    ) -> Ran {
+        let mut resources = crate::exec::resource::Build {
+            lane: self,
+            job,
+            staged: None,
+        };
+        let (driven, candidates) = driver::drive_for_pack(
+            self.exec.as_ref(),
+            &job.ws,
+            &job.recipe,
+            &job.meta,
+            &job.opts,
+            Some(&mut resources),
+            cancel,
+            progress,
+        );
+        Ran {
+            driven,
+            candidates,
+            staged: resources.staged,
+        }
+    }
+
+    /// Begin the trial of a Rust seed. It changes the times of the sources, so it comes before
+    /// [`Lane::share_gate`] lets another build read them.
+    pub(crate) fn seed_rust(&self, job: &mut Prepared, cancel: &Cancel) -> Result<()> {
+        let Some(gib) = job.opts.rust_seed_gib else {
+            return Ok(());
+        };
+        if cancel.is_cancelled() || job.opts.cxx_bypass().is_some() {
+            return Ok(());
+        }
+        let url = job.opts.cxx_origin.as_ref().and_then(|o| o.url.as_deref());
+        let seed = self
+            .exec
+            .rust_seed(&job.ws, &job.recipe.repo, url, gib, cancel)
+            .map_err(|e| anyhow::anyhow!(e.into_reason()))?;
+        job.opts.rust_seed = seed.map(Arc::new);
+        Ok(())
+    }
+
     pub fn execute_job(
         &self,
         job: &Prepared,
@@ -27,26 +83,20 @@ impl Lane {
             && (job.opts.plan.as_ref())
                 .and_then(|plan| plan.get("pack"))
                 .is_some_and(|p| p.is_skipped());
-        let packs = u32::from(!without && (synthetic || left_out));
+        let separate_archive = job
+            .main_plan
+            .as_ref()
+            .is_some_and(|plan| plan["archive"].is_string());
+        let packs = u32::from(!without && (synthetic || left_out || separate_archive));
         let counted = |s: &Summary| Summary {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
-        let mut resources = crate::exec::resource::Build {
-            lane: self,
-            job,
-            staged: None,
-        };
-        let (driven, cxx_candidate) = driver::drive_for_pack(
-            self.exec.as_ref(),
-            &job.ws,
-            &job.recipe,
-            &job.meta,
-            &job.opts,
-            Some(&mut resources),
-            cancel,
-            &mut |s| progress(&counted(s), false, false),
-        );
+        let Ran {
+            driven,
+            candidates,
+            staged,
+        } = self.run_steps(job, cancel, &mut |s| progress(&counted(s), false, false));
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
@@ -62,7 +112,14 @@ impl Lane {
         };
         // The tester reads the packed tests.toml, from a step that passed. Where the plan
         // left out the recipe's own `pack`, the packing below is that row.
-        if job.whole.is_some() && summary.status == BuildStatus::Pass {
+        if summary.status == BuildStatus::Pass && separate_archive {
+            // Only a planned skip has a separate archive. Keep dependency skips
+            // so the archive cannot stand in for an applicable recipe command.
+            summary
+                .steps
+                .retain(|s| s.name != "pack" || s.status != crate::build::StepStatus::Skipped);
+        }
+        if job.main_plan.is_none() && job.whole.is_some() && summary.status == BuildStatus::Pass {
             summary.steps.retain(|s| {
                 s.name != "pack"
                     || s.status != crate::build::StepStatus::Skipped
@@ -97,8 +154,7 @@ impl Lane {
                 ));
             }
             progress(&start, true, false);
-            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, resources.staged)
-            {
+            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, staged) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
                 let (step, build) = if host {
@@ -121,10 +177,13 @@ impl Lane {
                 progress(&running(&summary), false, true);
             }
         }
-        if let Some(candidate) = cxx_candidate {
+        if let Some(candidate) = candidates.cxx {
             summary.cxx_cache_unsaved = candidate.finish(&job.ws, summary.status, cancel);
         } else if summary.status != BuildStatus::Pass {
             summary.cxx_cache_unsaved = None;
+        }
+        if let Some(candidate) = candidates.rust {
+            candidate.finish(&job.ws, &mut summary, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;

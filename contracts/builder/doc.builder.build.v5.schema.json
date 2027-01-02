@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. Persisted main build at doc.builder.build.<id>. Keep the authenticated original ask through placement and restart. Write terminal state before publishing its outcome.",
+  "description": "Level: the task's. Persisted main build at doc.builder.build.<id>. Carries the builds of main that the operator asked for, until the builder writes v7. Keep the authenticated original ask through placement and restart. Write terminal state before publishing its outcome.",
   "type": "object",
   "properties": {
     "asked": {

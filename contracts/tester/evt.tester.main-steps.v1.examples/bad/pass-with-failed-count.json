@@ -1,0 +1,51 @@
+{
+  "env": {
+    "id": "demo-main-steps-tests-02",
+    "kind": "evt.tester.main-steps",
+    "v": 1,
+    "time": "20270101T151500Z",
+    "sender": "tester.test-a",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "test",
+      "steps": [
+        "unit"
+      ]
+    },
+    "id": "20270101-151000-bb0002",
+    "build": "20270101-150000-aa0006",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-steps-tests-02",
+    "tree": "2222222222222222222222222222222222222222",
+    "status": "pass",
+    "recipe_rev": 3,
+    "steps": [
+      {
+        "name": "unit",
+        "status": "pass",
+        "tests": {
+          "passed": 42,
+          "failed": 0,
+          "skipped": 0
+        }
+      }
+    ],
+    "tests": {
+      "passed": 42,
+      "failed": 1,
+      "skipped": 0,
+      "unreported_steps": 0
+    }
+  }
+}

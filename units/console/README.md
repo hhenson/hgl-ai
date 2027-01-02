@@ -44,7 +44,10 @@ a search of the threads, which changes nothing.
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
     states it, which is `doctor`'s. The machine also shows load and the builder and tester
     queues, with slots in use, total slots, work waiting and CPUs per step from
-    `doc.builder.resources` and `doc.tester.resources`.
+    `doc.builder.resources` and `doc.tester.resources`. Its running builds and test runs and
+    the last five finished of each come from `doc.builder.build` and `doc.tester.run`, also
+    without a bridge or an AI worker. It says where no load reading or AI-worker usage report
+    (`doc.usage.host`) exists.
 - **Themes**, `#themes`: what is in work, in the queue, open and not started, and landed, by
   repository and theme. An issue's theme is its label `theme:<id>`, from `labels` of
   `doc.state.task`, and the page shows the id as words. Of two such labels the first by name counts.
@@ -160,9 +163,10 @@ from “Not ready” when the state is `QUEUED` or absent. Eligibility can chang
 without a state change. History shows `QUEUED` as “Idle” and counts only
 the recorded waits toward Waiting.
 `for: owner` is one for a person, with a worker or
-without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
-"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
-nobody can tell here whether other work or a person ends it. It is not counted for a person.
+without, and `state.detail` stands beside it. With `state.origin` `report` it is
+"Reported as blocked", with the report's text where state has it: nobody can tell here whether
+other work or a person ends it, so it is not counted for a person. Any other origin is for a
+person, whatever the text. Without an origin, the detail `blocked` alone marks a report.
 With an open question about the task it waits for the answer. Open issues that are not labelled
 ready are counted on the first screen, and listed only on "Themes". A state, a reason or an event that this version does not know is
 shown as it is stated. A document that is not as its contract has it is named on the page and
@@ -268,9 +272,10 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 
 ## Live
 
-The service follows the documents with one watch for each source and holds them in memory,
-a build or a test run until it has ended. Of each Ready build and Ready test it keeps what the
-first tests need, and a page is given those of the last eight days (`first_tests`).
+The service follows the documents with one watch for each source and holds them in memory.
+Of builds and test runs it holds live work and the last five finished on each host, of each kind.
+Of each Ready build and Ready test it keeps what the first tests need, and a page is given those
+of the last eight days (`first_tests`).
 `api/live/v2` is one stream (server-sent events) for each open page: all there is, then each
 change. The service keeps the names of the last `feed_changes` changes, including removals.
 A slow page gets the latest value of each changed name or a fresh snapshot if it fell behind.

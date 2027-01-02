@@ -171,10 +171,21 @@ impl Worker {
         Ok(Some(serde_json::from_value(leader)?))
     }
 
+    #[cfg(test)]
     pub(super) async fn ready_gate(
         &self,
         h: &dyn Hub,
         r: &Value,
+    ) -> Result<Option<(Summary, Value)>> {
+        let history = self.history(h).await?;
+        self.ready_gate_with_history(h, r, &history).await
+    }
+
+    async fn ready_gate_with_history(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        history: &hgl_ai_kit::HeldDocs,
     ) -> Result<Option<(Summary, Value)>> {
         let b = asked_body(&r["asked"]);
         // A request without a key needs no program: reading the installed one can fail.
@@ -185,13 +196,28 @@ impl Worker {
         {
             return Ok(None);
         }
-        let history = self.history(h).await?;
         let rows = history.values().map(|doc| &doc.value);
         let landed = self.landed_checks(rows.clone());
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
-        let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
+        // The program's health is a process: the build's end has to stop it too.
+        let checks = self.blocking(self.writing(r)?, move || {
+            let installed = match lane.installed_checks(&repo) {
+                Ok(installed) => installed,
+                Err(error)
+                    if !crate::exec::build_stop().stop.is_cancelled() && !landed.is_empty() =>
+                {
+                    tracing::warn!(%repo, %error, "bypassing ready reuse: installed checks unavailable");
+                    return anyhow::Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            anyhow::Ok(Some(lane.checks_choice(installed.as_ref(), &landed)))
+        });
+        let Some(checks) = checks.await?? else {
+            return Ok(None);
+        };
         let base = field(r, "base")?;
-        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
+        let Some(k) = self.lane.ready_key(b, base, &checks) else {
             return Ok(None);
         };
         let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
@@ -246,6 +272,7 @@ impl Worker {
         loop {
             match self.run_queued(h.clone(), id, cancel, asked).await {
                 Err(error) if error.is::<QueuedAgain>() => deadline::queued(),
+                Err(error) if error.is::<listed::Left>() => return Ok(()),
                 result => return result,
             }
         }
@@ -261,6 +288,7 @@ impl Worker {
         waiting: Value,
         claim: Option<&str>,
         error: anyhow::Error,
+        cancel: &Cancel,
     ) -> Result<anyhow::Error> {
         if error.is::<crate::lane::gates::Returned>() {
             self.returned(field(&d.value, "id")?, Outcome::Freed);
@@ -277,7 +305,7 @@ impl Worker {
         }
         // The new build can end at any time. One list of the records shows it either as
         // still to come or as a package.
-        let history = self.history(h).await?;
+        let history = listed!(self, h, d, cancel, self.history(h));
         let rows = values(&history);
         let here = self.package(&rows, &d.value, &missing.unit, &missing.version);
         if here.is_none()
@@ -381,17 +409,30 @@ impl Worker {
         Ok(QueuedAgain.into())
     }
 
+    /// Whether the task of `r` is over, for a build that moved here. The cleanup of the task
+    /// can have looked for its builds here just before that. A later cleanup finds it.
+    pub(super) async fn moved_task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        Ok((!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await?)
+    }
+
     /// Why the build `r` must not begin, if it was stopped or its task is over.
     pub(super) async fn stopped(&self, h: &dyn Hub, r: &mut Value) -> Result<Option<String>> {
         if let Some(reason) = cancel::reason(h, r).await? {
             return Ok(Some(reason));
         }
         if let Some(by) = self.superseded(h, r).await? {
-            return Ok(Some(superseded::reason(&by)));
+            let reason = superseded::reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
         }
-        // The cleanup of the task can have looked for its builds here just before this one
-        // moved here. A later cleanup finds it.
-        if (!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await? {
+        if r["status"] == "queued"
+            && let Some(by) = self.replaced_landing(h, r).await?
+        {
+            let reason = landing::replaced_reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
+        }
+        if self.moved_task_over(h, r).await? {
             r["not_run_cause"] = "ended".into();
             return Ok(Some(absent::TASK_OVER.into()));
         }
@@ -412,6 +453,7 @@ impl Worker {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        fixed::check_record(&d.value)?;
         // Its submission stopped before it could look.
         if !ids::keeps(h.as_ref(), &d.value).await? {
             return ids::withdraw(h.as_ref(), &d.value).await;
@@ -424,21 +466,22 @@ impl Worker {
                 .insist(h.as_ref(), id, || self.forget_end(h.as_ref(), id))
                 .await;
         }
-        if let Some(reason) = self.stopped(h.as_ref(), &mut d.value).await? {
-            return self.conclude(h.as_ref(), d, Some(&reason)).await;
+        let hub = h.as_ref();
+        if let Some(reason) = listed!(self, hub, &mut d, cancel, self.stopped(hub, &mut d.value)) {
+            return self.conclude(hub, d, Some(&reason)).await;
         }
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
             return Ok(());
         };
-        // The wait for its turn can have been long, and not every stop reaches this build:
-        // one can name only the build that it replaces.
-        if let Some(reason) = self.stopped(h.as_ref(), &mut d.value).await? {
-            return self.conclude(h.as_ref(), d, Some(&reason)).await;
-        }
         // Only a build that has begun: a queued one stays for the next builder.
         let stop = cancel.clone();
         let _ending = self.ending.hook(move || stop.cancel());
+        // The wait for its turn can have been long, and not every stop reaches this build:
+        // one can name only the build that it replaces.
+        if let Some(reason) = listed!(self, hub, &mut d, cancel, self.stopped(hub, &mut d.value)) {
+            return self.conclude(hub, d, Some(&reason)).await;
+        }
         let r = &mut d.value;
         let b = asked_body(&r["asked"]);
         if !ready::allows(
@@ -465,10 +508,15 @@ impl Worker {
             );
             r["artifact_source"] = source.value["id"].clone();
         }
+        // One list for the reuse, the usual times, the place and the checks of this start.
+        let history = listed!(self, hub, &mut d, cancel, self.history(hub));
+        let r = &mut d.value;
         if r["purpose"] == "gate"
             && r["replaces"].is_null()
             && r["compile_only"].is_null()
-            && let Some((summary, proof)) = self.ready_gate(h.as_ref(), r).await?
+            && let Some((summary, proof)) = self
+                .ready_gate_with_history(h.as_ref(), r, &history)
+                .await?
         {
             r["fingerprint"] = proof["fingerprint"].clone();
             r["work_key"] = proof["work_key"].clone();
@@ -480,9 +528,10 @@ impl Worker {
             return self.complete(h.as_ref(), d, summary, cancel).await;
         }
         // Until preparation identifies the recipe, use the history across recipes.
-        let history = self.history(h.as_ref()).await?;
         let rows = || history.values().map(|doc| &doc.value);
         deadline::usual(progress::median(rows(), r, false));
+        // The recipe is known later. Then these tell its usual time without another list.
+        let passes = progress::passes(&history, r);
         let choose_main = r["purpose"] == "ready"
             && r["ready_main"].is_null()
             && r["resolved"]["main"].is_null()
@@ -512,7 +561,10 @@ impl Worker {
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
-        let mut landed = if r["repo"] == crate::unit::HOME {
+        let mut landed = if r["repo"]
+            .as_str()
+            .is_some_and(|repo| self.lane.cfg.is_judge(repo))
+        {
             self.landed_checks(rows())
         } else {
             Vec::new()
@@ -542,7 +594,7 @@ impl Worker {
         let mut job = match prepared {
             Ok(job) => job,
             Err(error) => {
-                let error = self.not_prepared(h.as_ref(), &mut d, waiting, None, error);
+                let error = self.not_prepared(h.as_ref(), &mut d, waiting, None, error, cancel);
                 return Err(error.await?);
             }
         };
@@ -608,11 +660,13 @@ impl Worker {
         if let Some(plan) = &job.gate_plan {
             r["gate_plan"] = plan.clone();
         }
+        if let Some(plan) = &job.main_plan {
+            r["main_plan"] = plan.clone();
+        }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
         r["fingerprint"] = name.clone().into();
         self.save_sure(h.as_ref(), &mut d).await?;
-        let r = &mut d.value;
         // A follower holds no execution permit. In particular, it can
         // wait for a fresh build queued behind it on a single-slot lane.
         // A leader keeps its own: with the checkout it would hold up a gate.
@@ -621,10 +675,11 @@ impl Worker {
         let mut suspended = None;
         let mut freed = true;
         let mut passed = Vec::new();
-        let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
+        let landed_work = listed!(self, hub, &mut d, cancel, self.landed_work(hub, &d.value));
+        let answer = if let Some(leader) = landed_work {
             Some((leader, ReuseKind::Pass))
         } else {
-            let input = r.clone();
+            let input = d.value.clone();
             let admitted = admit_while(
                 Some(self),
                 h.as_ref(),
@@ -655,7 +710,7 @@ impl Worker {
                 Admitted::Answer(leader, how) => {
                     drop(suspended.take());
                     // The leader packed the same builds, and one can be replaced since.
-                    if self.repacks(h.as_ref(), r).await? {
+                    if listed!(self, hub, &mut d, cancel, self.repacks(hub, &d.value)) {
                         let again = self.queue_again(h.as_ref(), &mut d, waiting, None);
                         return Err(again.await?);
                     }
@@ -751,7 +806,8 @@ impl Worker {
                     Ok(job) => job,
                     Err(error) => {
                         let claim = Some(name.as_str());
-                        let error = self.not_prepared(h.as_ref(), &mut d, waiting, claim, error);
+                        let error =
+                            self.not_prepared(h.as_ref(), &mut d, waiting, claim, error, cancel);
                         return Err(error.await?);
                     }
                 };
@@ -769,10 +825,20 @@ impl Worker {
             }
             job.opts.prior_passes = passed;
             let r = &d.value;
+            if job.opts.rust_seed_gib.is_some() {
+                let (lane, stop) = (self.lane.clone(), cancel.clone());
+                let seeded = self.blocking(self.writing(r)?, move || {
+                    lane.seed_rust(&mut job, &stop).map(|()| job)
+                });
+                job = seeded.await??;
+            }
             if let Some(offer) = self.lane.share_gate(r, &job) {
                 self.slots.share(r, offer);
             }
-            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
+            let usual = progress::median(passes.iter().map(|doc| &doc.value), r, true);
+            let result = self
+                .execute(h.clone(), &mut d, job, usual, cancel.clone())
+                .await;
             // It is on the disk, whatever becomes of the result.
             if self.lane.has_met(id) {
                 self.faults.notify_one();
@@ -802,6 +868,7 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
@@ -815,7 +882,15 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
-            return self.conclude(h, d, Some("ended")).await;
+            // A landing's package that was whole before a newer one stopped the build is kept.
+            let whole = r["status"] == "pass"
+                && self
+                    .insist(h, &id, || self.stopped_for(h, r))
+                    .await?
+                    .is_some();
+            if !whole {
+                return self.conclude(h, d, Some("ended")).await;
+            }
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();
@@ -839,10 +914,13 @@ impl Worker {
         &self,
         rows: impl Iterator<Item = &'a Value> + Clone,
     ) -> Vec<crate::lane::Landed> {
-        let home = json!({"repo":crate::unit::HOME});
+        let Some(judge) = self.lane.cfg.judge_repository.as_deref() else {
+            return Vec::new();
+        };
+        let judge = json!({"repo": judge});
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
         let host = &self.lane.cfg.host;
-        let here = |r: &&Value| package_available(rows.clone(), r, &home, host, os.as_str(), arch);
+        let here = |r: &&Value| package_available(rows.clone(), r, &judge, host, os.as_str(), arch);
         let mut found: Vec<_> = rows.clone().filter(here).collect();
         // The ids begin with the time of the ask.
         found.sort_by_key(|r| r["id"].as_str());
@@ -876,11 +954,20 @@ impl Worker {
                     while let Ok(next) = parts.try_recv() {
                         part = next;
                     }
-                    self.state(h, &mut row, |r| deadline::progress(h, r, &part)).await;
+                    self.state(h, &mut row, |r| {
+                        deadline::progress(h, r, &part.phase);
+                        match part.waits_for {
+                            Some(reason) => r["reason"] = reason.into(),
+                            None => drop(r.as_object_mut().unwrap().remove("reason")),
+                        }
+                    })
+                    .await;
                 }
             }
         };
         self.settle_done(h, id, &mut row).await?;
+        // The last part may not have been stated. The next write clears this.
+        row.doc.value.as_object_mut().unwrap().remove("reason");
         Ok(prepared)
     }
 
@@ -902,7 +989,7 @@ impl Worker {
         r: &Value,
         landed: &[crate::lane::Landed],
         cancel: &Cancel,
-        told: tokio::sync::mpsc::UnboundedSender<String>,
+        told: tokio::sync::mpsc::UnboundedSender<Part>,
     ) -> Result<Prepared> {
         let reader = self
             .reserved
@@ -912,18 +999,17 @@ impl Worker {
             .is_some_and(queue::Hold::reader);
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
-        let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
+        let (input, landed, stop) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
         let tell = told.clone();
         let job = self
             .blocking(writing, move || {
-                let told = |part: &str| drop(tell.send(part.into()));
-                lane.prepare_as(&input, &landed, &cancel, reader, &told)
+                let told = |part: &str| drop(tell.send(Part::new(part)));
+                lane.prepare_as(&input, &landed, &stop, reader, &told)
             })
             .await??;
         if r["unit"] == "release" {
-            let _ = told.send("prepare: packages of the release".into());
-            return self.prepare_packages(h, r, job).await;
+            return self.prepare_packages(h, r, job, cancel, &told).await;
         }
         Ok(job)
     }
@@ -1004,6 +1090,23 @@ pub(super) async fn cancelled(cancel: &Cancel) {
     let wake = stop.clone();
     let _hook = cancel.hook(move || wake.notify_one());
     stop.notified().await;
+}
+
+/// A part of the preparation that begins.
+#[derive(Debug, PartialEq)]
+pub(super) struct Part {
+    pub(super) phase: String,
+    /// What keeps it from going on.
+    pub(super) waits_for: Option<String>,
+}
+
+impl Part {
+    pub(super) fn new(phase: &str) -> Self {
+        Self {
+            phase: phase.into(),
+            waits_for: None,
+        }
+    }
 }
 
 /// How a build stands to the others of its fingerprint.
@@ -1097,7 +1200,7 @@ pub(super) async fn admit_while(
             {
                 // Give the leader priority before releasing the follower's place.
                 let _priority = match worker {
-                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                    Some(worker) if is_gate(r) && !is_gate(&d.value) => {
                         Some(worker.attach_gate(field(&d.value, "id")?))
                     }
                     _ => None,

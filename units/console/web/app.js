@@ -794,11 +794,20 @@ const storeSays = (s) => [h("small", { class: s.mark || null }, s.level), s.old 
 const slots = (m) => m.resources.map((r) =>
   h("div", null, `${r.unit} ${r.used ?? "–"}/${r.slots ?? "–"} slots in use · ${r.waiting ?? "–"} waiting · ${r.jobs ?? "–"} CPUs/step`));
 
+const activity = (m) => [
+  m.activity.length ? m.activity.map((a) => h("div", null, h("small", null, [
+    `${a.kind} ${a.id}`, a.of, a.why, a.status,
+    a.current && a.started ? `started ${clock(a.started)}` : "",
+    !a.current && a.ended ? `finished ${clock(a.ended)}` : "",
+  ].filter(Boolean).join(" · ")))) : h("small", null, "No build or test activity reported."),
+  !m.usage ? h("small", null, "No AI worker usage report.") : null,
+];
+
 const machine = (m) => {
   const used = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), figure("span", share(x.share))), bar(x.share, null, false)) : null;
   const figures = [used("CPU", m.cpu), used("Memory", m.memory), ...m.disks.map((d) => used(d.name, d.used))].filter(Boolean);
   return h("li", { class: "card", "data-row": m.host }, h("b", null, m.host),
-    slots(m), m.loads ? h("small", null, "Load (1, 5, 15 min) ", m.loads) : null,
+    activity(m), slots(m), m.loads ? h("small", null, "Load (1, 5, 15 min) ", m.loads) : null,
     m.silent ? silence(m) : figures.length || m.store ? figures : h("small", null, "It states no figure."),
     m.store ? [h("div", { class: "ends" }, h("small", null, `Hub's store ${m.store.says}`), figure("span", share(m.store.share))),
       bar(m.store.share, null, m.store.mark === "bad"), storeSays(m.store)] : null);
@@ -807,7 +816,7 @@ const machine = (m) => {
 function machinesView() {
   const all = model.machines(state.docs, now());
   return h("section", { class: "late", "data-part": "machines" }, h("h2", null, "Machines ", h("small", null, all.length ? h("a", { href: "#health" }, "all figures, and the past") : "")),
-    all.length ? h("ul", { class: "strip" }, all.map(machine)) : h("p", { class: "empty card" }, "No machine has stated its load."));
+    all.length ? h("ul", { class: "strip" }, all.map(machine)) : h("p", { class: "empty card" }, "No machine has reported load, usage, build or test activity."));
 }
 
 const machineRow = (m, stores) => {
@@ -823,6 +832,7 @@ const machineRow = (m, stores) => {
     each("disk busy", (d) => [d.busy === null ? "" : share(d.busy), d.rate ? h("small", null, d.rate) : null]),
     stores ? cell("hub's store", null, m.store ? [share(m.store.share), h("small", null, m.store.says), storeSays(m.store)] : "") : null,
     cell("slots", null, slots(m)),
+    cell("activity", null, activity(m)),
     cell("load of 1, 5, 15 min", null, m.loads),
     cell("read", { class: "nowrap" }, m.at ? clock(m.at) : "–"));
 };
@@ -832,8 +842,8 @@ function loadView() {
   // Only the hub's machine has it: no column where none states it.
   const stores = all.some((m) => m.store);
   return h("section", null, h("h2", null, "Machines"),
-    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Slots", "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
-      : h("p", { class: "empty card" }, "No machine has stated its load."),
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Slots", "Activity", "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
+      : h("p", { class: "empty card" }, "No machine has reported load, usage, build or test activity."),
     all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts", "data-part": m.host }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
       h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
 }
@@ -861,7 +871,7 @@ const mainsNote = () => model.mainTests(state.mains).map(({ repo, tested, others
     tested.length ? tested.map((t, i) => [i ? "; " : "tested up to ", h("span", { title: `${t.head}: ${t.ran.join("; ")}` }, `${t.commit} (${t.brief}), ${t.later}`)]) : "no commit is tested in full",
     tested.some((t) => t.unordered) ? `. ${UNORDERED}` : null,
     further ? h("span", { title: others.map((o) => `${o.head}: ${o.units}`).join("\n") }, `. Further tested commits of unknown order: ${further}`) : null,
-    newest ? h("span", { title: newest.head }, `. ${newest.says}`) : null, ". ", h("a", { href: "#health" }, "More")));
+    newest.map((n) => h("span", { title: n.head }, `. ${n.says}${n.lacks ? `, ${n.lacks}` : ""}`)), ". ", h("a", { href: "#health" }, "More")));
 
 const UNORDERED = "Not all of these commits are known to be newer or older than the others";
 
@@ -1134,9 +1144,9 @@ function mainTestsView() {
       h("tr", { "data-row": `main ${r.repo}` }, cell("", null, r.repo),
         cell("tested up to", null, r.tested.length ? r.tested.map((t) => h("div", { title: t.head }, h("code", null, t.commit), `, ${t.later}`, each(t.ran), t.unordered ? h("small", null, "not known whether it is the newest here") : null)) : "No commit yet",
           r.others.length ? fold(`main ${r.repo}`, `Further tested commits of unknown order: ${r.further}`, r.others.map((o) => h("small", null, h("code", null, o.head), ` ${o.units}`))) : null),
-        cell("newest run", { title: r.newest?.head }, r.newest ? [badge(r.newest.mark, r.newest.says), each(r.newest.of)] : r.tested.length ? "Passed" : ""))), "mains")
+        cell("newest run", null, r.newest.length ? r.newest.map((n) => h("div", { title: n.head }, badge(n.mark, n.says), each(n.of), each(n.missing.map((m) => `No record of ${m}`)))) : r.tested.length ? "Passed" : ""))), "mains")
       : h("p", { class: "empty card" }, state.mains ? "No full run of a main is recorded." : "Not read yet."),
-    h("p", { class: "quiet" }, "A commit counts once every build of its run has passed, and the tests of each. Below it stands what that run held: a platform that nobody asked for is in no record, so it is not missed here. Landings are counted from the events that this console could read: “at least” and “known” say that another can be missing."),
+    h("p", { class: "quiet" }, "A commit counts once every build of its run has passed, and the tests of each. Its requests list every build that it should hold: one without a record is named as missing, and a run without that list never counts. Landings are counted from the events that this console could read: “at least” and “known” say that another can be missing."),
   ];
 }
 

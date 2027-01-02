@@ -41,8 +41,23 @@ impl Lander {
         Ok((place, turns))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn land_train(
+    pub(super) fn land_train<'f, 'a: 'f>(
+        &'f self,
+        s: &'f Settings,
+        r: &'f Repo,
+        remote: &'f Remotes,
+        mark: String,
+        work: TrainWork,
+        candidates: &'f [Candidate<'a>],
+        live: Option<Batch>,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.land_train_inner(s, r, remote, mark, work, candidates, live))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn land_train_inner(
         &self,
         s: &Settings,
         r: &Repo,
@@ -132,11 +147,13 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         ensure!(slot.fenced, "lost train fence");
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
-        let through = Cell::new(last);
-        let tail = async || {
+        let through = AtomicU64::new(last);
+        let tail = || async {
             let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
-            let (place, turns) = self.train_tail(candidates, through.get()).await?;
-            through.set(place);
+            let (place, turns) = self
+                .train_tail(candidates, through.load(Ordering::Relaxed))
+                .await?;
+            through.store(place, Ordering::Relaxed);
             Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
@@ -146,8 +163,11 @@ impl Lander {
                 s.write_v5 == self.settings.for_repo(repo).write_v5,
                 "v5 writer setting changed"
             );
+            let now = self.settings.for_repo(repo);
             ensure!(
-                s.write_scoped == self.settings.for_repo(repo).write_scoped,
+                s.write_scoped == now.write_scoped
+                    && s.write_v9_repositories.contains(repo)
+                        == now.write_v9_repositories.contains(repo),
                 "scoped writer setting changed"
             );
             if stack {

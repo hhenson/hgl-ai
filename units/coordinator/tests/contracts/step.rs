@@ -422,20 +422,20 @@ async fn a_restart_at_any_write_finishes_the_step_once() {
     let once = HostFile::new("step");
     once.set("step_tries = 1");
     for (bound, point, after) in [
-        (false, "doc.coordinator.pool", 0),
+        (false, POOL, 0),
         // Between the bind and its decision.
         (false, "evt.coordinator.decision", 0),
         (false, "note", 0),
         (false, "note", 1),
-        (false, "doc.coordinator.pool", 1),
+        (false, POOL, 1),
         (false, "doc.coordinator.steps", 0),
         (false, "doc.coordinator.steps", 1),
         (true, "doc.coordinator.steps", 1),
-        (true, "doc.coordinator.pool", 0),
+        (true, POOL, 0),
         (true, "note", 0),
         (true, "note", 1),
         (true, "evt.coordinator.decision", 0),
-        (true, "doc.coordinator.pool", 1),
+        (true, POOL, 1),
     ] {
         let at = format!("{bound} {point} {after}");
         let (p, unit, ctx, _) = if bound { idle().await } else { full().await };
@@ -654,23 +654,8 @@ async fn a_refused_takeover_still_names_the_void_after_reopening() {
     for event in [&closed, &opened] {
         assert_eq!(dispatch().handle(&ctx, event).await, Handled::Done);
     }
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
     // Offering the room to task 77 can move 66 out of the pool.
-    let saved = if pool.value["row"]["task"]["issue"] == 66 {
-        pool
-    } else {
-        ctx.hub
-            .doc_get("doc.coordinator.task.hgl-ai.66")
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    let row = &saved.value["row"];
+    let row = row::of(&ctx, "hgl-ai", 66).await;
     assert_eq!(row["task"]["issue"], 66);
     assert_eq!(row["closing"]["started"], opened.place.seq);
     assert!(row.get("voided").is_none());
@@ -880,7 +865,10 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     let step = "coordinator override step hgl-ai#66 assign --reason now --id ov-1";
     let aside = "  set aside: tasks in hand: 1 of 1 (hgl-ai#2385)\n";
     assert_eq!(ask(step).await, (0, format!("done ov-1\n{aside}")));
+    // The repeated answer carries the list, so its record need not be readable.
+    p.hub.reads("operator", &["doc.rules.>".into()]);
     assert_eq!(ask(step).await, (0, format!("done before ov-1\n{aside}")));
+    assert!(p.hub.refused_reads().is_empty());
     assert_eq!(assigned(&p), [2385, 66]);
     let (code, said) =
         ask("override step hgl-ai#999 assign --reason now --id ov-2 --wait 50").await;

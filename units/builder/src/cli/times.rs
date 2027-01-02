@@ -86,6 +86,16 @@ fn launched(step: &Value) -> bool {
         && (step["start_offset_ms"].is_u64() || step["wall_ms"].as_u64().unwrap_or(0) > 0)
 }
 
+/// Whether the record lost times that it had: the tester leaves them out of a record that is
+/// too large for a message, and then the rows too. Else each row has a `wall_ms`, also that
+/// of a step that never began.
+fn shortened(row: &Value) -> bool {
+    let lost = |step: &Value| {
+        step["wall_ms"].is_null() && step["carried_from"].is_null() && step["status"] != "skipped"
+    };
+    !row["compacted_failure"].is_null() || steps(row).any(lost)
+}
+
 /// From when to when the step ran, if its record tells. That of several attempts has the
 /// start of the first and the sum of their times, and not the gaps between.
 fn span(step: &Value, row: &Value) -> Option<(u64, u64)> {
@@ -137,6 +147,9 @@ pub(super) fn split(row: &Value) -> Split {
         total_ms,
         ..Split::default()
     };
+    if shortened(row) {
+        return whole;
+    }
     let spans: Option<Vec<_>> = steps(row)
         .filter(|step| launched(step))
         .map(|step| Some((Did::of(step, row), span(step, row)?)))
@@ -423,6 +436,34 @@ mod tests {
         let mut reused = row(steps);
         reused["reused"] = json!({"from":"20261218-150000-7a6b5c"});
         assert_eq!(parts(&reused), [60_000, 60_000, 0, 0, 0].map(Some));
+    }
+
+    /// hgl-ai#8446: the tester shortens a record that is too large for a message.
+    #[test]
+    fn a_shortened_record_keeps_its_total_and_gives_no_split() {
+        let run = |steps: Value| {
+            let mut run = row(steps);
+            run["build"] = "20261218-150000-7a6b5c".into();
+            run
+        };
+        let long = json!({"name":"unit","status":"pass","wall_ms":55_000,"start_offset_ms":0});
+        assert_eq!(
+            parts(&run(json!([long]))),
+            [60_000, 5000, 0, 55_000, 0].map(Some)
+        );
+        for status in ["pass", "fail", "stopped", "not-run"] {
+            let short = json!({"name":"unit","status":status,"jobs":4});
+            assert_eq!(parts(&run(json!([short]))), WHOLE, "{status}");
+            assert_eq!(parts(&run(json!([long, short]))), WHOLE, "{status}");
+        }
+        // These did nothing in this run, with or without their times.
+        let idle = json!([long, {"name":"a","status":"skipped"},
+            {"name":"b","status":"pass","carried_from":"20261218-150000-7a6b5c"}]);
+        assert_eq!(parts(&run(idle)), [60_000, 5000, 0, 55_000, 0].map(Some));
+        // Too large even so: it has lost its rows.
+        let mut bare = run(json!([]));
+        bare["compacted_failure"] = false.into();
+        assert_eq!(parts(&bare), WHOLE);
     }
 
     #[test]

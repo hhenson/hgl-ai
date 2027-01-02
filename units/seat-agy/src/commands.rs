@@ -179,17 +179,7 @@ impl SeatAgy<'_> {
         let ready = runtime(run::check(&cfg, &args))
             .map_err(|e| cannot_start(format!("the runtime: {e}")))?
             .map_err(cannot_start)?;
-        let mut prompt = Vec::new();
-        stdin
-            .take(run::MAX_PROMPT as u64 + 1)
-            .read_to_end(&mut prompt)
-            .map_err(|e| cannot_start(format!("reading the prompt: {e}")))?;
-        if prompt.len() > run::MAX_PROMPT {
-            return Err(cannot_start(format!(
-                "the prompt is over {} bytes",
-                run::MAX_PROMPT
-            )));
-        }
+        let prompt = run::read_prompt(stdin, cfg.max_prompt).map_err(cannot_start)?;
 
         // Finish the run and reap its process tree even after a reader goes away.
         let mut written = Ok(());
@@ -1401,5 +1391,34 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(code(&missing), "not-installed");
+    }
+
+    #[test]
+    fn health_accepts_valid_max_prompt_and_fails_invalid() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        let ctx = Ctx {
+            env: [("HOME".into(), home.into())].into(),
+            host_file: Some(host.clone()),
+            ..Default::default()
+        };
+        let settings = || {
+            SeatAgy::default()
+                .checks(&ctx)
+                .into_iter()
+                .find(|c| c.name == "settings")
+                .unwrap()
+        };
+
+        std::fs::write(&host, "[seat-agy]\nmax_prompt = 120000\n").unwrap();
+        assert_eq!(settings().level, CheckLevel::Ok);
+
+        for bad in ["0", "16777217", "-1", "\"160k\""] {
+            std::fs::write(&host, format!("[seat-agy]\nmax_prompt = {bad}\n")).unwrap();
+            let check = settings();
+            assert_eq!(check.level, CheckLevel::Fail, "{bad}: {}", check.detail);
+        }
     }
 }

@@ -7,6 +7,7 @@ use limits::Live;
 use local::{Helper, Image, Inspection, Report, Settled};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
+use takeover::{Answer, Takeover};
 
 use std::time::Duration;
 
@@ -33,6 +34,15 @@ const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
 /// No setting: what the hub takes in one document, less room for what an order adds.
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
+
+/// What the process to verify does, once the old one was asked to hand over.
+enum Look {
+    Serves,
+    /// It is not up yet, or stands by.
+    Waits,
+    /// With the reason, where it is not simply unhealthy.
+    Failed(Option<String>),
+}
 
 pub struct Store<'a> {
     hub: &'a dyn Hub,
@@ -130,6 +140,9 @@ impl<'h> Store<'h> {
             ended,
             plan: p,
             authorised_until: None,
+            answer: None,
+            failed_handoff: Default::default(),
+            drained: false,
             proof: Proof {
                 hub,
                 schemas,
@@ -377,7 +390,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
         if let Some(path) = turn.await? {
-            local::reboot(&path, &store.host.limits).await?;
+            local::reboot(&local::host(), &path, &store.host.limits).await?;
         }
     }
 }
@@ -404,6 +417,12 @@ struct Deployer<'a, 'h> {
     plan: &'a Plan,
     /// When the look at the set that the hand-over rests on stops authorising a start.
     authorised_until: Option<hgl_ai_kit::Time>,
+    /// The last answer of the process to verify, if it was healthy.
+    answer: Option<Answer>,
+    /// What another process of the unit answered of its last handoff in this pass.
+    failed_handoff: std::sync::Mutex<Option<String>>,
+    /// The old process was told to go in this pass.
+    drained: bool,
     proof: Proof<'a>,
 }
 
@@ -519,6 +538,7 @@ impl Deployer<'_, '_> {
         }
         self.record.since_us = now;
         self.record.state = state;
+        self.record.takeover = None;
         self.record.unjudged &= state == State::Broken;
         self.record.order = (!self.record.at_rest()).then(|| self.flight.clone());
         self.save().await
@@ -1012,7 +1032,17 @@ impl Deployer<'_, '_> {
             )));
         }
         self.before_wait().await?;
-        Ok(match self.healthy(&installed).await {
+        let healthy = self.healthy(&installed).await;
+        if let Some(answer) = self.answer.take()
+            && self.takes_over(Some(&answer))
+            && answer.standby != Some(false)
+        {
+            return Ok(Err(format!(
+                "{stamp} is installed, but has not taken over: {}",
+                answer.says
+            )));
+        }
+        Ok(match healthy {
             Some(true) => Ok((installed, previous)),
             _ => Err(format!("{stamp} is installed, but not healthy")),
         })
@@ -1127,27 +1157,27 @@ impl Deployer<'_, '_> {
                         self.enter(State::Verifying).await?;
                     }
                     self.before_wait().await?;
-                    match self.healthy(&main).await {
+                    match self.look(&main).await? {
                         // The proof of an agent is that it starts. This one ends once it
                         // sees the new file, and the new one goes on from here.
-                        Some(true) if self.marker.is_some() && !self.local.runs_here() => {
+                        Look::Serves if self.marker.is_some() && !self.local.runs_here() => {
                             if self.in_stage() < self.health_budget().max(self.own_end()) {
                                 return self.save().await;
                             }
                             self.record.reason = Some("the new agent did not start".into());
                         }
-                        Some(true) => {
-                            self.before_wait().await?;
-                            let status = self.record.status.as_ref();
-                            if let Some(daemon) = status.and_then(|s| s.daemon.as_ref()) {
-                                self.local.prove(daemon.pid).await?;
+                        Look::Serves => {
+                            // It came before a wait, and is not repeated after it.
+                            if !self.drained && self.record.takeover.is_none() {
+                                self.drain().await?;
                             }
-                            self.local.settle(true).await?;
                             return self.finish(false).await;
                         }
-                        None => return self.save().await,
-                        Some(false) => {
-                            self.record.reason = Some("daemon verification failed".into())
+                        Look::Waits => return self.save().await,
+                        Look::Failed(why) => {
+                            let why = why.map(|why| takeover::reason("the new version", &why));
+                            self.record.reason =
+                                Some(why.unwrap_or_else(|| "daemon verification failed".into()));
                         }
                     }
                 }
@@ -1266,21 +1296,144 @@ impl Deployer<'_, '_> {
         }
         let (_, base) = self.change();
         self.before_wait().await?;
-        match self.healthy(&base).await {
-            Some(true) if self.record.withdrawn => {
+        match self.look(&base).await? {
+            Look::Serves if self.record.withdrawn => {
                 let cut_off = self.record.interrupted.as_deref() == Some(self.flight.id());
                 match cut_off && !self.ended {
                     true => self.cancel(CUT_OFF, true).await,
                     false => self.cancel(ENDED, false).await,
                 }
             }
-            Some(true) => self.finish(true).await,
-            None => self.save().await,
-            Some(false) => {
-                self.halt("previous daemon not healthy after rollback")
-                    .await
+            Look::Serves => self.finish(true).await,
+            Look::Waits => self.save().await,
+            Look::Failed(why) => {
+                let why = why.map(|why| takeover::reason("the version put back", &why));
+                let plain = "previous daemon not healthy after rollback";
+                self.halt(why.as_deref().unwrap_or(plain)).await
             }
         }
+    }
+
+    /// The new process is healthy: the old one may go.
+    async fn drain(&mut self) -> Result<Settled> {
+        self.before_wait().await?;
+        let status = self.record.status.as_ref();
+        if let Some(daemon) = status.and_then(|s| s.daemon.as_ref()) {
+            self.local.prove(daemon.pid).await?;
+        }
+        let settled = self.local.settle(true).await?;
+        self.drained = true;
+        Ok(settled)
+    }
+
+    /// What is left of the wait for a takeover. The version put back has no other to give way
+    /// to, so it can also take over later.
+    fn takeover_left(&self) -> Option<Duration> {
+        let wait = self.record.takeover.as_ref()?;
+        let verifying = self.record.state == State::Verifying;
+        verifying.then(|| wait.left(self.now(), &self.store.host.limits))
+    }
+
+    /// The unit's roll is over only once its new process says that it took over: by its name,
+    /// by what the process says, or as it was seen in this stage.
+    fn takes_over(&self, answer: Option<&Answer>) -> bool {
+        self.local.takes_over(&self.flight.op().unit)
+            || self.record.takeover.is_some()
+            || answer.is_some_and(|answer| answer.standby.is_some())
+    }
+
+    /// Ask for its health, and have the old process hand over if it stands by.
+    async fn look(&mut self, image: &Image) -> Result<Look> {
+        let mut healthy = self.healthy(image).await;
+        let mut answer = self.answer.take();
+        if !self.takes_over(answer.as_ref()) || (healthy != Some(true) && !self.waits()) {
+            return Ok(match healthy {
+                Some(true) => Look::Serves,
+                Some(false) => Look::Failed(None),
+                None => Look::Waits,
+            });
+        }
+        let verifying = self.record.state == State::Verifying;
+        if let Some(first) = answer.as_ref().filter(|_| !self.waits()) {
+            // From here on only this process can prove it, and only after the switch. That of
+            // a roll is still to come. That of a roll-back is over.
+            let wait = Takeover::new(first, self.now());
+            let took = first.standby == Some(false);
+            if verifying {
+                self.drain().await?;
+            }
+            self.record.takeover = Some(wait);
+            if verifying {
+                if !took {
+                    return Ok(Look::Waits);
+                }
+                self.before_wait().await?;
+                healthy = self.healthy(image).await;
+                answer = self.answer.take();
+            }
+        }
+        let (seen, limits) = (self.now(), self.store.host.limits.values);
+        let late = self.takeover_left().is_some_and(|left| left.is_zero());
+        let mut failed = self.failed_handoff.lock().unwrap().take();
+        let Some(wait) = &self.record.takeover else {
+            return Ok(Look::Waits);
+        };
+        let proved = answer.as_ref().is_some_and(|answer| {
+            !answer.process.is_empty()
+                && answer.process == wait.process
+                && answer.standby == Some(false)
+        });
+        if healthy == Some(true) && proved && !late {
+            if let Some(why) = failed {
+                tracing::warn!(%why, "a handoff failed before the new process took over");
+            }
+            return Ok(Look::Serves);
+        }
+        let stands_by = answer
+            .as_ref()
+            .filter(|answer| answer.standby == Some(true));
+        if let Some(answer) = stands_by.filter(|_| failed.is_none() && !late) {
+            failed = self.hear_old(&answer.process).await;
+        }
+        let (asks, now) = (stands_by.is_some(), self.now());
+        let wait = self.record.takeover.as_mut().expect("it waits");
+        if let Err(why) = wait.look(answer.as_ref(), failed, [seen, now], &limits) {
+            return Ok(Look::Failed(Some(why)));
+        }
+        // One that is asked already does nothing more. One whose handoff failed serves on
+        // until it is asked again.
+        if asks {
+            self.before_wait().await?;
+            if let Err(e) = self.local.ask_again().await {
+                tracing::warn!(error = %e, "cannot ask the old process again to hand over");
+            }
+        }
+        Ok(Look::Waits)
+    }
+
+    fn waits(&self) -> bool {
+        self.record.takeover.is_some()
+    }
+
+    /// Why the last handoff failed, as the old process says. Either process can take a
+    /// question, so a few are asked at once, until one that is not `new` answers. Where none
+    /// does, the next pass asks again.
+    async fn hear_old(&self, new: &str) -> Option<String> {
+        let op = self.flight.op();
+        let most = self.store.host.limits.values.ask_wait();
+        let most = self.takeover_left().map_or(most, |left| most.min(left));
+        let heard = tokio::time::timeout(most, async {
+            for _ in 0..8 {
+                let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
+                let answer = ask(self.proof.hub, most, request.host(&op.host)).await;
+                let health = answer.ok()?;
+                if health["id"].as_str().is_some_and(|id| id != new) {
+                    return takeover::failed_handoff(&health);
+                }
+            }
+            None
+        });
+        heard.await.ok().flatten()
     }
 
     // The start of the process to verify, not of the one it replaces.
@@ -1317,9 +1470,12 @@ impl Deployer<'_, '_> {
             most = most.max(self.own_end());
         }
         let left = most.saturating_sub(self.in_stage());
-        if own || matches!(self.record.state, State::Restoring | State::Broken) {
+        // A standby proved its health in time, and the old process serves meanwhile.
+        let waits = self.record.takeover.is_some();
+        if own || waits || matches!(self.record.state, State::Restoring | State::Broken) {
             let least = self.store.host.limits.health_restored_seconds;
-            return left.max(Duration::from_secs(least));
+            let budget = left.max(Duration::from_secs(least));
+            return self.takeover_left().map_or(budget, |left| budget.min(left));
         }
         left
     }
@@ -1346,12 +1502,16 @@ impl Deployer<'_, '_> {
             let v = answer.ok()?;
             // The helper stopped the other process before a restored one
             // is asked. So that one can be built on a kit without IDs.
+            // Where the old one serves on meanwhile, such an answer can be its own.
             let same = |up: &&Value| match v["id"].is_null() {
-                true => self.put_back(image),
+                true => self.put_back(image) && !self.takes_over(None),
                 false => v["id"] == up["id"],
             };
             if let Some(up) = up.filter(same) {
                 return Some((up.clone(), v));
+            }
+            if let Some(why) = takeover::failed_handoff(&v) {
+                *self.failed_handoff.lock().unwrap() = Some(why);
             }
             let own = self.alone(image) && self.runs(&p, image, &v);
             own.then(|| (json!({"running_version": v["version"]}), v))
@@ -1409,6 +1569,7 @@ impl Deployer<'_, '_> {
             let answer = answer.ok().and_then(Result::ok);
             answer.filter(|_| tokio::time::Instant::now() < until)
         };
+        let answer = result.as_ref().filter(|_| service).map(Answer::of);
         let healthy = result.is_some_and(|v| {
             self.proof.schemas.check("health.v1", &v).is_ok()
                 && (v["unit"].is_null() || v["unit"] == op.unit)
@@ -1427,6 +1588,7 @@ impl Deployer<'_, '_> {
             work: vec![],
         });
         self.record.status = Some(status);
+        self.answer = answer.filter(|_| healthy);
         Some(healthy)
     }
 

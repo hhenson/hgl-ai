@@ -19,6 +19,11 @@ name = "req.builder.run"
 senders = ["bridge", "lander", "release", "operator"]
 
 [[request]]
+name = "req.builder.main-steps"
+senders = ["coordinator"]
+note = "named steps on main alone (hgl-ai#8327); no right to req.builder.run, so to no full run of main"
+
+[[request]]
 name = "req.builder.again"
 senders = ["coordinator", "deploy", "bridge", "owner", "operator"]
 roles = ["controller"]
@@ -48,3 +53,8 @@ senders = ["lander"]
 [[request]]
 name = "req.builder.compile"
 senders = ["lander"]
+
+[[request]]
+name = "req.builder.program"
+senders = ["bridge"]
+note = "a program of landed main for a turn; req.builder.artifact stays closed to the bridge, so it can fetch no change's build"

@@ -13,6 +13,9 @@ pub(crate) const IN_FORCE: &str = "doc.tester.resources.";
 
 pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
 
+/// How often the step pool is looked at for the row and the alarm.
+const MEMORY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Following {
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     lane: Arc<Lane>,
@@ -67,8 +70,17 @@ impl Worker {
         #[cfg(not(unix))]
         let weight = async {};
         let refresh = refresh_progress_rate(self.lane.clone());
+        let memory = follow_memory(self.lane.clone());
+        let repair = repair_pool(self.lane.clone());
         let task = tokio::spawn(async move {
-            tokio::join!(wake, weight, refresh, following.run(h, watch));
+            tokio::join!(
+                wake,
+                weight,
+                refresh,
+                memory,
+                repair,
+                following.run(h, watch)
+            );
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
@@ -85,6 +97,45 @@ async fn refresh_progress_rate(lane: Arc<Lane>) {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let lane = lane.clone();
         let _ = tokio::task::spawn_blocking(move || lane.figures()).await;
+    }
+}
+
+/// Keep the row's `memory` and its alarm current, also while no step starts or ends.
+async fn follow_memory(lane: Arc<Lane>) {
+    if lane.pool().is_none() {
+        return;
+    }
+    loop {
+        tokio::time::sleep(MEMORY_EVERY).await;
+        look_at_memory(&lane).await;
+    }
+}
+
+async fn look_at_memory(lane: &Arc<Lane>) {
+    let lane = lane.clone();
+    let _ = tokio::task::spawn_blocking(move || lane.look_at_memory()).await;
+}
+
+/// Write the step pool's record again after a failed write, also once the work is handed
+/// over: the steps of every other tester on the host wait while it is torn (hgl-ai#8360).
+async fn repair_pool(lane: Arc<Lane>) {
+    let Some(pool) = lane.pool() else {
+        return;
+    };
+    let mut failing = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let pool = pool.clone();
+        // The pool's ledger is on disk.
+        match tokio::task::spawn_blocking(move || pool.repair()).await {
+            Ok(Ok(())) => failing = false,
+            Ok(Err(error)) => {
+                if !std::mem::replace(&mut failing, true) {
+                    tracing::warn!(%error, "cannot repair the step pool's record, retrying");
+                }
+            }
+            Err(error) => tracing::error!(%error, "the repair of the step pool's record failed"),
+        }
     }
 }
 
@@ -270,6 +321,7 @@ impl Following {
     async fn follow(&mut self, h: &dyn Hub, mut changes: Revisions) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
         let mut line = self.line.subscribe();
+        let mut memory = self.lane.memory();
         // The file may have changed since the document was taken.
         self.reread(h).await;
         loop {
@@ -285,6 +337,7 @@ impl Following {
                     }
                 }
                 Ok(()) = line.changed() => self.show(h).await,
+                Ok(()) = memory.changed() => self.show(h).await,
                 Ok(()) = file.changed() => self.reread(h).await,
                 () = self.pause(h), if self.owes() || self.unsure => {
                     if self.unsure && let Err(error) = self.look(h).await {
@@ -366,15 +419,17 @@ impl Following {
             self.lane.set_step_figures(set.clone())?;
             Ok((set, unknown))
         });
-        match applied {
+        let refresh = match applied {
             Ok((set, unknown)) => {
                 (self.refused, self.unknown) = (Value::Null, unknown);
-                self.adopt(h, set, revision);
+                self.adopt(h, set, revision)
             }
             Err(error) => {
-                if self.good.is_null() {
-                    self.restore(h).await?;
-                }
+                let refresh = if self.good.is_null() {
+                    self.restore(h).await?
+                } else {
+                    false
+                };
                 if self.refused["error"] != error {
                     tracing::warn!(
                         %revision,
@@ -383,7 +438,13 @@ impl Following {
                 }
                 self.refused = json!({"rules_revision":revision,"error":error});
                 self.unknown.clear();
+                refresh
             }
+        };
+        // The first look is by the figures in force, and a change of them refreshes its
+        // advice. An idle pool writes no second one.
+        if refresh {
+            look_at_memory(&self.lane).await;
         }
         self.show(h).await;
         Ok(())
@@ -391,7 +452,7 @@ impl Following {
 
     /// After a start with a bad set in the rules: what a former start had in force by them
     /// goes over the host file's figures as they are now, if this host can have it.
-    async fn restore(&mut self, h: &dyn Hub) -> Result<()> {
+    async fn restore(&mut self, h: &dyn Hub) -> Result<bool> {
         let row = h.doc_get(&self.name()).await?;
         let last = row.map(|mut d| d.value["in_force"].take());
         let (mut set, mut revision) = (json!({}), Value::Null);
@@ -401,20 +462,20 @@ impl Following {
                 Err(error) => tracing::warn!("the last good step figures: {error}"),
             }
         }
-        self.adopt(h, set, revision);
-        Ok(())
+        Ok(self.adopt(h, set, revision))
     }
 
     /// Take down what is in force now, which `set` of the document's `revision` is part of.
-    /// Another change of the document leaves it as it was.
-    fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) {
+    /// Another change of the document leaves it as it was. Whether the effective figures changed.
+    fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) -> bool {
         let (figures, pool_bytes) = self.lane.step_figures();
         if let Some(limits) = line::Limits::of_figures(&figures) {
             self.line.send_if_modified(|line| line.resize(limits));
         }
         let before = &self.good;
-        if before["figures"] == figures && before["set"] == set {
-            return;
+        let refresh = before["figures"] != figures;
+        if !refresh && before["set"] == set {
+            return false;
         }
         for (name, value) in figures.as_object().into_iter().flatten() {
             let was = &before["figures"][name];
@@ -424,13 +485,16 @@ impl Following {
         }
         self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
             "since":utc_stamp(h.clock().now()),"rules_revision":revision,"set":set});
+        refresh
     }
 
     /// The host file changed.
     async fn reread(&mut self, h: &dyn Hub) {
         let (set, revision) = (&self.good["set"], &self.good["rules_revision"]);
         let (set, revision) = (set.clone(), revision.clone());
-        self.adopt(h, set, revision);
+        if self.adopt(h, set, revision) {
+            look_at_memory(&self.lane).await;
+        }
         self.show(h).await;
     }
 
@@ -450,6 +514,10 @@ impl Following {
             "draining":line.draining, "step_starts":line.starts,
             "queue_stall_seconds":self.good["figures"]["queue_stall_seconds"],
         });
+        let memory = self.lane.memory().borrow().clone();
+        if !memory.is_null() {
+            row["memory"] = memory;
+        }
         if line.waiting_can_use_free_place() && !line.held_back() {
             row["idle_since"] = self
                 .written
@@ -696,11 +764,15 @@ mod tests {
         }
 
         fn start(&self) -> Worker {
+            Worker::new(self.lane())
+        }
+
+        fn lane(&self) -> Lane {
             let path = self.dir.path().join("host.toml");
             let mut cfg: crate::lane::Settings =
                 hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
             cfg.host_file = Some(path);
-            Worker::new(Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap())
+            Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap()
         }
 
         async fn set(&self, tester: Value) -> u64 {
@@ -1318,6 +1390,228 @@ mod tests {
         }
         drop(long);
         w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_row_shows_the_memory_of_the_steps_from_the_first_one_on() {
+        let site = Site::new();
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        assert!(w.lane.memory_check().is_none());
+        let looked = w.lane.memory();
+        // The first row has it already.
+        figures.take(site.h.as_ref(), None).await.unwrap();
+        assert!(looked.has_changed().unwrap());
+        let row = site.row().await;
+        assert_eq!(row["memory"]["reserved_bytes"], 0);
+        assert!(row["memory"]["alarm"].is_null());
+        let check = w.lane.memory_check().unwrap();
+        assert!(check.detail.starts_with("reserved 0,"), "{}", check.detail);
+
+        // Where the ledger cannot be read no look succeeds.
+        let ledger = site.dir.path().join("ledger");
+        let away = site.dir.path().join("away");
+        std::fs::rename(&ledger, &away).unwrap();
+        std::fs::write(&ledger, "").unwrap();
+        w.lane.look_at_memory();
+        figures.show(site.h.as_ref()).await;
+        let row = site.row().await;
+        assert_eq!(row["memory"]["unavailable"], true);
+        assert_eq!(row["memory"]["reserved_bytes"], 0);
+        let check = w.lane.memory_check().unwrap();
+        assert!(check.detail.contains("failed"), "{}", check.detail);
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::rename(&away, &ledger).unwrap();
+        w.lane.look_at_memory();
+        assert!(w.lane.memory().borrow().get("unavailable").is_none());
+    }
+
+    /// Two testers of one host. In the earlier one a run has a step that waits.
+    struct Handover {
+        site: Site,
+        earlier: Worker,
+        next: Worker,
+        clocks: [Box<dyn Fn(u64)>; 2],
+        held: Box<dyn std::any::Any>,
+    }
+
+    impl Handover {
+        fn new() -> Self {
+            let site = Site::new();
+            let (mut before, mut after) = (site.lane(), site.lane());
+            let clocks: [Box<dyn Fn(u64)>; 2] = [
+                Box::new(before.script_pool()),
+                Box::new(after.script_pool()),
+            ];
+            let (earlier, next) = (Worker::new(before), Worker::new(after));
+            let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
+            Self {
+                site,
+                earlier,
+                next,
+                clocks,
+                held,
+            }
+        }
+
+        /// The next tester has the work, and the step has waited six minutes.
+        async fn hand_over(&self) {
+            self.earlier.quiesce();
+            self.earlier.hand_over().await;
+            for clock in &self.clocks {
+                clock(360);
+            }
+        }
+
+        async fn shutdown(self) {
+            self.earlier.shutdown().await;
+            self.next.shutdown().await;
+        }
+    }
+
+    /// hgl-ai#7288: a run goes on in the earlier tester, which writes the row no more.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_handover_the_row_has_the_waits_of_the_earlier_tester() {
+        let mut pair = Handover::new();
+        pair.hand_over().await;
+        let (site, next) = (&pair.site, &pair.next);
+        let h = site.h.as_ref();
+        let mut figures = Following::new(next);
+        next.lane.look_at_memory();
+        figures.take(h, None).await.unwrap();
+        let memory = site.row().await["memory"].take();
+        assert_eq!(memory["waiting_steps"], 1);
+        assert_eq!(memory["oldest_wait"]["seconds"], 360);
+        let alarm = memory["alarm"].as_str().unwrap();
+        assert!(
+            alarm.starts_with("step run-a has waited 6 minutes"),
+            "{alarm}"
+        );
+
+        pair.held = Box::new(());
+        next.lane.look_at_memory();
+        figures.show(h).await;
+        let memory = site.row().await["memory"].take();
+        assert_eq!(memory["waiting_steps"], 0);
+        assert!(memory["oldest_wait"].is_null() && memory["alarm"].is_null());
+        pair.shutdown().await;
+    }
+
+    /// hgl-ai#8603: the first look was before the rules, and its fix named the host file's
+    /// figure beside the one in force.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_alarm_after_a_handover_names_the_figure_in_force() {
+        // With a bad set the last good one is in force.
+        for bad in [false, true] {
+            let pair = Handover::new();
+            let site = &pair.site;
+            site.set(json!({"step_count_percent":{"test-a":50}})).await;
+            if bad {
+                let mut figures = Following::new(&pair.earlier);
+                drop(figures.open(site.h.as_ref()).await.unwrap());
+                site.set(json!({"step_count_percent":{"test-a":0}})).await;
+            }
+            pair.hand_over().await;
+            pair.next.follow_figures(site.h.clone()).await;
+            let row = site.row().await;
+            assert_eq!(row["refused"].is_object(), bad);
+            assert_eq!(row["in_force"]["figures"]["step_count_percent"], 50);
+            let fix = row["memory"]["fix"].as_str().unwrap();
+            assert!(fix.contains("step_count_percent (now 50)"), "{fix}");
+            pair.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rules_change_refreshes_memory_advice_at_once() {
+        let pair = Handover::new();
+        let site = &pair.site;
+        site.set(json!({"step_count_percent":{"test-a":50}})).await;
+        pair.hand_over().await;
+        pair.next.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 50);
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(fix.contains("step_count_percent (now 50)"), "{fix}");
+
+        site.set(json!({"step_count_percent":{"test-a":1}})).await;
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 1);
+        assert!(row["memory"]["alarm"].is_string(), "{row}");
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("step_count_percent"), "{fix}");
+        pair.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_periodic_look_cannot_restore_advice_superseded_by_a_rules_change() {
+        let pair = Handover::new();
+        let site = &pair.site;
+        site.set(json!({"step_count_percent":{"test-a":50}})).await;
+        pair.hand_over().await;
+        let h = site.h.as_ref();
+        let mut figures = Following::new(&pair.next);
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        rows.next().await.unwrap().unwrap();
+
+        let (sampled_tx, sampled_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *pair.next.lane.after_memory_sample.lock().unwrap() = Some(Box::new(move || {
+            sampled_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let lane = pair.next.lane.clone();
+        let periodic = tokio::spawn(async move { look_at_memory(&lane).await });
+        tokio::task::spawn_blocking(move || sampled_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        site.set(json!({"step_count_percent":{"test-a":1}})).await;
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 1);
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("step_count_percent"), "{fix}");
+
+        release_tx.send(()).unwrap();
+        periodic.await.unwrap();
+        figures.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 1);
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("step_count_percent"), "{fix}");
+        pair.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unrelated_rules_edit_leaves_the_memory_row_untouched() {
+        let pair = Handover::new();
+        let site = &pair.site;
+        site.set(json!({"step_count_percent":{"test-a":50}})).await;
+        pair.hand_over().await;
+        let h = site.h.as_ref();
+        let mut figures = Following::new(&pair.next);
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        let before = site.row().await;
+        for clock in &pair.clocks {
+            clock(1);
+        }
+
+        let mut doc = site.rules.doc_get(RULES).await.unwrap().unwrap();
+        doc.value["builder"]["step_jobs"] = json!(4);
+        site.rules
+            .doc_update(RULES, doc.value.clone(), doc.revision)
+            .await
+            .unwrap();
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        assert_eq!(site.row().await, before);
+        pair.shutdown().await;
     }
 
     async fn check_idle_interval(site: &Site, figures: &mut Following) {
@@ -2281,6 +2575,8 @@ mod tests {
         w.follow_figures(site.h.clone()).await;
         let mut rows = site.h.doc_watch(ROW).await.unwrap();
         rows.next().await.unwrap().unwrap();
+        // The memory sample also retries the row after the first failed write.
+        site.memory.cut(ROW, 0);
         site.memory.cut(ROW, 0);
         site.set(json!({"step_jobs":{"test-a":4}})).await;
         // Armed once the write has failed.

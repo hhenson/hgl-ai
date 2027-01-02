@@ -2,27 +2,39 @@
 //! cut models a disconnect, so delegate everything except one chosen call.
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, KeyPart, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, Time, hub::Result,
 };
+use hgl_ai_state::Projector;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+
+/// What was read and answered, in order.
+pub type Log = Arc<Mutex<Vec<String>>>;
 
 pub struct RejectOnce {
     hub: Arc<dyn Hub>,
     point: Mutex<Option<String>>,
-    reads: Arc<Mutex<Vec<String>>>,
+    reads: Log,
     removal: Mutex<Option<(String, Arc<Held>)>>,
     write: Mutex<Option<(String, Arc<Held>)>>,
+    text: Mutex<Option<(String, Arc<Held>)>>,
     read: Mutex<Option<(String, Arc<Held>)>>,
     answer: Mutex<Option<(String, Arc<Held>)>>,
+    consumer: Mutex<Option<(String, Arc<Held>)>>,
+    requests: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    watch: Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>,
     always: Mutex<Option<String>>,
     part: Mutex<Option<(usize, bool)>>,
     /// The next write of this document is made, and its answer lost.
     unanswered: Mutex<Option<String>>,
+    /// Who answers here, the log that is told of it, and whose folds are counted there.
+    answers: Mutex<Option<(&'static str, Log, Projector)>>,
+    /// Whether requests are taken here.
+    takes: tokio::sync::watch::Sender<bool>,
 }
 
-/// A removal, a write or a read that is held until it is let go.
+/// A call that is held until it is let go.
 #[derive(Default)]
 pub struct Held {
     pub reached: tokio::sync::Notify,
@@ -36,13 +48,88 @@ impl RejectOnce {
             point: Mutex::default(),
             reads: Arc::default(),
             removal: Mutex::default(),
+            consumer: Mutex::default(),
+            requests: Mutex::default(),
             write: Mutex::default(),
+            watch: Mutex::default(),
+            text: Mutex::default(),
             read: Mutex::default(),
             answer: Mutex::default(),
             always: Mutex::default(),
             part: Mutex::default(),
             unanswered: Mutex::default(),
+            answers: Mutex::default(),
+            takes: tokio::sync::watch::Sender::new(true),
         })
+    }
+
+    /// The reads of this connection, for others to write in between.
+    pub fn log(&self) -> Log {
+        self.reads.clone()
+    }
+
+    /// Write into `log` each health answer of this connection, as `name: DETAIL`, after
+    /// `folds N` with how many events `of` has folded by then. And each picture that it has
+    /// saved, as `name: saved`.
+    pub fn tell_answers(&self, name: &'static str, log: Log, of: Projector) {
+        *self.answers.lock().unwrap() = Some((name, log, of));
+    }
+
+    /// Inject an error into the next request stream on signal.
+    pub fn fail_requests(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.requests.lock().unwrap() = Some(receive);
+        send
+    }
+
+    /// Take no request here until it is told so, and leave them to others.
+    pub fn take_requests(&self, takes: bool) {
+        self.takes.send_replace(takes);
+    }
+
+    /// The next watch of the document `name` fails on signal.
+    pub fn fail_watch(&self, name: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.watch.lock().unwrap() = Some((name.into(), receive));
+        send
+    }
+
+    fn told_saved(&self, name: &str, saving: bool) {
+        if name.starts_with("doc.state.picture.head.")
+            && !saving
+            && let Some((who, log, _)) = &*self.answers.lock().unwrap()
+        {
+            log.lock().unwrap().push(format!("{who}: saved"));
+        }
+    }
+
+    fn told_answer(&self, body: &Value) {
+        if let Some((name, log, of)) = &*self.answers.lock().unwrap() {
+            let checks = body["value"]["checks"].as_array().into_iter().flatten();
+            let picture = checks.filter(|check| check["name"] == "picture");
+            let told =
+                picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
+            let mut log = log.lock().unwrap();
+            log.push(format!("folds {}", of.folds()));
+            log.extend(told);
+        }
+    }
+
+    fn check_list(&self, prefix: &str) -> Result<()> {
+        self.reads.lock().unwrap().push(format!("list:{prefix}"));
+        if self.check(&format!("listing timeout:{prefix}")).is_err() {
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "opening the listing timed out".into(),
+            });
+        }
+        self.check(prefix)
+    }
+
+    pub fn hold_consumer(&self, durable: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.consumer.lock().unwrap() = Some((durable.into(), held.clone()));
+        held
     }
 
     /// Hold the next removal of the document `name`.
@@ -56,6 +143,13 @@ impl RejectOnce {
     pub fn hold_write(&self, name: &str) -> Arc<Held> {
         let held = Arc::<Held>::default();
         *self.write.lock().unwrap() = Some((name.into(), held.clone()));
+        held
+    }
+
+    /// As [`Self::hold_write`], for a slot `name` of a saved picture: the next text in it.
+    pub fn hold_text(&self, name: &str) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        *self.text.lock().unwrap() = Some((name.into(), held.clone()));
         held
     }
 
@@ -173,15 +267,41 @@ impl Hub for RejectOnce {
         Ok(answer)
     }
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
+        let requests = self.hub.requests(unit).await?;
+        let state = (requests, self.takes.subscribe());
+        let requests = futures::stream::unfold(state, |(mut requests, mut takes)| async move {
+            loop {
+                takes.wait_for(|takes| *takes).await.ok()?;
+                tokio::select! {
+                    biased;
+                    _ = takes.changed() => {}
+                    request = requests.next() => return Some((request?, (requests, takes))),
+                }
+            }
+        })
+        .boxed();
+        let Some(signal) = self.requests.lock().unwrap().take() else {
+            return Ok(requests);
+        };
+        let failure = futures::stream::once(async move {
+            signal.await.unwrap();
+            Err(HubError::Invalid("lost request stream".into()))
+        });
+        Ok(futures::stream::select(requests, failure).boxed())
     }
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         self.hub.pass(request, host).await
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.told_answer(&body);
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.told_answer(&body);
+        self.hub.answer_once(request, body).await
+    }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.wait(&self.consumer, durable).await;
         let point = format!("consume:{durable}");
         self.check(&point)?;
         let deliveries = self.hub.consume(durable, filters).await?;
@@ -207,9 +327,17 @@ impl Hub for RejectOnce {
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         self.wait(&self.write, name).await;
-        let fails = self.fails(name);
+        let empties = value == serde_json::json!({});
+        if !empties {
+            self.wait(&self.text, name).await;
+        }
+        let fails = if empties { None } else { self.fails(name) };
         if fails != Some(false) {
+            let saving = value["saving"] == true;
             let made = self.hub.doc_create(name, value).await;
+            if made.is_ok() {
+                self.told_saved(name, saving);
+            }
             self.wait(&self.answer, name).await;
             let lost = self.unanswered.lock().unwrap().take_if(|of| of == name);
             if fails.is_none() && lost.is_none() {
@@ -221,11 +349,17 @@ impl Hub for RejectOnce {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
         self.wait(&self.write, name).await;
-        let fails = self.fails(name);
+        let empties = value == serde_json::json!({});
+        if !empties {
+            self.wait(&self.text, name).await;
+        }
+        let fails = if empties { None } else { self.fails(name) };
         if fails == Some(false) {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }
+        let saving = value["saving"] == true;
         let made = self.hub.doc_update(name, value, revision).await?;
+        self.told_saved(name, saving);
         if fails.is_some() {
             return Err(HubError::Invalid(format!("no answer for {name}")));
         }
@@ -244,17 +378,100 @@ impl Hub for RejectOnce {
         self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        let changes = self.hub.doc_watch(name).await?;
+        let cut = self.watch.lock().unwrap().take_if(|(of, _)| of == name);
+        let Some((_, signal)) = cut else {
+            return Ok(changes);
+        };
+        let failure = futures::stream::once(async move {
+            signal.await.unwrap();
+            Err(HubError::Invalid("lost watch".into()))
+        });
+        Ok(futures::stream::select(changes, failure).boxed())
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.reads.lock().unwrap().push(format!("list:{prefix}"));
-        if self.check(&format!("listing timeout:{prefix}")).is_err() {
-            return Err(HubError::Unreachable {
-                url: "memory".into(),
-                reason: "opening the listing timed out".into(),
-            });
-        }
-        self.check(prefix)?;
+        self.check_list(prefix)?;
         self.hub.doc_keys(prefix).await
+    }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.check_list(prefix)?;
+        self.hub.doc_keys_from(prefix, from).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Reply, hub::memory::MemoryHub};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn reject_once_forwards_doc_keys_from_and_answer_once_with_hooks() {
+        let (bus, _) = MemoryHub::scripted();
+        let expected = KeyPart {
+            names: vec!["doc.state.event.00000000000000000002".into()],
+            next: Some("doc.state.event.00000000000000000003".into()),
+        };
+        let spy = crate::forward::ForwardSpy::new(Arc::new(bus.connect("state")), expected.clone());
+        let hub = RejectOnce::new(spy.clone());
+
+        hub.arm("listing timeout:doc.state.event.");
+        assert!(matches!(
+            hub.doc_keys_from("doc.state.event.", None).await,
+            Err(HubError::Unreachable { .. })
+        ));
+        hub.arm("doc.state.event.");
+        assert!(matches!(
+            hub.doc_keys_from("doc.state.event.", None).await,
+            Err(HubError::Invalid(_))
+        ));
+        let part = hub
+            .doc_keys_from(
+                "doc.state.event.",
+                Some("doc.state.event.00000000000000000002"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(part, expected);
+        assert_eq!(
+            spy.key_calls(),
+            vec![(
+                "doc.state.event.".into(),
+                Some("doc.state.event.00000000000000000002".into())
+            )]
+        );
+        assert_eq!(
+            hub.take_reads(),
+            vec![
+                "list:doc.state.event.",
+                "list:doc.state.event.",
+                "list:doc.state.event.",
+            ]
+        );
+
+        let answers = Log::default();
+        hub.tell_answers("writer", answers.clone(), Projector::default());
+        let id = "health-1";
+        let first = Reply::value(json!({
+            "checks": [{"name": "picture", "detail": "ready"}]
+        }))
+        .body(id);
+        let second = Reply::value(json!({
+            "checks": [{"name": "picture", "detail": "later"}]
+        }))
+        .body(id);
+        crate::forward::assert_answer_once_keeps_first(
+            &bus,
+            hub.as_ref(),
+            Draft::new("req.state.health", json!({})).id(id),
+            first,
+            second,
+        )
+        .await;
+        assert_eq!(spy.answer_once_calls(), 2);
+        assert_eq!(
+            *answers.lock().unwrap(),
+            vec!["folds 0", "writer: ready", "folds 0", "writer: later",]
+        );
     }
 }

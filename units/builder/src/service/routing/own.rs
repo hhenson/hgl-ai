@@ -7,14 +7,39 @@ use std::time::Duration;
 /// How many of a host's last builds tell how long one takes there.
 const SAMPLE: usize = 20;
 
-/// The TEST slots of one repository by host, and the builds that use them or wait for them.
-pub(super) struct Tests {
-    repo: String,
-    rows: hgl_ai_kit::HeldDocs,
+/// The TEST slots for one repository at one host, from its live figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TestSlots {
+    /// Confirmed in-force count for the host's current start.
+    InForce(u64),
+    /// The host has claimed a start epoch whose `doc.builder.resources.<host>`
+    /// row is not published yet (e.g. during startup or restart).
+    Unavailable,
 }
 
+impl TestSlots {
+    pub(super) fn count(self) -> u64 {
+        match self {
+            Self::InForce(n) => n,
+            Self::Unavailable => 0,
+        }
+    }
+
+    pub(super) fn confirmed(self) -> bool {
+        matches!(self, Self::InForce(n) if n > 0)
+    }
+
+    pub(super) fn may_have_slot(self) -> bool {
+        matches!(self, Self::InForce(n) if n > 0) || matches!(self, Self::Unavailable)
+    }
+}
+
+/// By host, how many builds of one repository use its TEST slots and how many wait for them.
+/// One that is known to end for a newer ask takes no place.
+pub(super) struct Tests(BTreeMap<String, (u64, u64)>);
+
 /// Where the pending build `r` is or will be. One that was accepted has a host once it is chosen.
-fn host_of(r: &Value) -> Option<&str> {
+pub(super) fn host_of(r: &Value) -> Option<&str> {
     match accepted::is_unplaced(r) {
         true => r["placing"]["choice"]["host"].as_str(),
         false => r["host"].as_str(),
@@ -63,19 +88,33 @@ fn usual<'a>(rows: impl Iterator<Item = &'a Value>, host: &str, repo: &Value) ->
         .map(|ms| Duration::from_millis(*ms))
 }
 
+/// What the rules in force at one host allow the builds of one repository.
+pub(super) struct Limits {
+    pub(super) tests: u64,
+    /// Of these, for builds whose steps an implementor named. `None`: no limit of its own.
+    pub(super) named: Option<u64>,
+    /// The steps that one may name, or null.
+    pub(super) steps: Value,
+}
+
+/// Why an implementor may not name the steps of `request` on `host`, which lists `allowed`.
+pub(super) fn barred(request: &Value, allowed: &Value, host: &str) -> Option<String> {
+    if !request::author_names_steps(request) {
+        return None;
+    }
+    let b = &request["body"];
+    let step = request::unlisted(b, allowed)?;
+    let repo = b["repo"].as_str().unwrap_or_default();
+    Some(format!(
+        "an author may not name step {step} on {host}: builder.author_steps.{host}.{repo} is {allowed}"
+    ))
+}
+
 impl Tests {
     /// `build`, the counts of all places of `host`, or those of its TEST `slots` where these
     /// are the fuller ones.
     pub(super) fn tighter(&self, host: &str, slots: u64, build: Value) -> Value {
-        let (mut used, mut waiting) = (0u64, 0u64);
-        for r in self.rows.values().map(|d| &d.value) {
-            if pending(r) && queue::test_repo(r) == Some(&self.repo) && host_of(r) == Some(host) {
-                match r["status"] == "running" {
-                    true => used += 1,
-                    false => waiting += 1,
-                }
-            }
-        }
+        let (used, waiting) = self.0.get(host).copied().unwrap_or_default();
         let tests = json!({"slots":slots,"used":used,"waiting":waiting});
         let ((all, before), (own, same)) = (line(&build), line(&tests));
         let fuller =
@@ -85,29 +124,110 @@ impl Tests {
 }
 
 impl Worker {
-    pub(super) async fn tests(&self, h: &dyn Hub, repo: &str) -> Result<Tests> {
-        Ok(Tests {
-            repo: repo.to_owned(),
-            rows: self.history(h).await?,
-        })
+    /// The pending TEST builds of `repo`. With `named` only those whose steps an author named.
+    pub(super) async fn tests(&self, h: &dyn Hub, repo: &str, named: bool) -> Result<Tests> {
+        let history = self.history(h).await?;
+        let mut hosts = BTreeMap::<_, (u64, u64)>::new();
+        for r in history.values().map(|d| &d.value) {
+            if !pending(r) || queue::test_repo(r) != Some(repo) {
+                continue;
+            }
+            if named && !request::author_names_steps(&r["asked"]["request"]) {
+                continue;
+            }
+            let Some(host) = host_of(r) else {
+                continue;
+            };
+            // Its host may not have stopped it yet.
+            if superseded::superseded_in(h, &history, r).await?.is_some() {
+                continue;
+            }
+            let (used, waiting) = hosts.entry(host.to_owned()).or_default();
+            match r["status"] == "running" {
+                true => *used += 1,
+                false => *waiting += 1,
+            }
+        }
+        Ok(Tests(hosts))
     }
 
-    /// The TEST slots for `repo` that are in force at `host`, by the start `owner` of its
-    /// builder. The rules can ask for others that it refused, or has not read yet.
-    pub(super) async fn test_slots_of(
+    /// What limits the builds of `repo` at `host`, by the start `owner` of its builder. The
+    /// rules can ask for other limits that it refused, or has not read yet. `None`: it tells
+    /// nothing.
+    pub(super) async fn limits_of(
         &self,
         h: &dyn Hub,
         host: &str,
         owner: i64,
         repo: &str,
-    ) -> Result<u64> {
+    ) -> Result<Option<Limits>> {
         if host == self.lane.cfg.host {
-            return Ok(self.slots.test_slots(repo).into());
+            return Ok(Some(Limits {
+                tests: self.slots.test_slots(repo).into(),
+                named: self.slots.named_slots(repo).map(u64::from),
+                steps: self.author_steps(repo),
+            }));
         }
         let shown = h.doc_get(&format!("{}{host}", resources::IN_FORCE)).await?;
         let shown = shown.filter(|d| d.value["owner"] == owner);
-        let slots = shown.and_then(|d| d.value["in_force"]["set"]["test_slots"][repo].as_u64());
-        Ok(slots.unwrap_or(0))
+        Ok(shown.map(|d| {
+            let set = &d.value["in_force"]["set"];
+            Limits {
+                tests: set["test_slots"][repo].as_u64().unwrap_or(0),
+                named: set["author_step_slots"][repo].as_u64(),
+                steps: set["author_steps"][repo].clone(),
+            }
+        }))
+    }
+
+    fn author_steps(&self, repo: &str) -> Value {
+        json!(self.lane.operating.read().author_steps.get(repo))
+    }
+
+    /// Why the steps that `request` names may not run here. Asked as a build is accepted: a
+    /// later change of the rules ends none.
+    pub(in crate::service) fn barred_here(&self, request: &Value) -> Option<String> {
+        let allowed = self.author_steps(request["body"]["repo"].as_str()?);
+        barred(request, &allowed, &self.lane.cfg.host)
+    }
+
+    /// The TEST slots for `repo` that are in force at `host`, by its current owner epoch.
+    /// Distinguishes a confirmed zero from figures that a restarting start has not published yet.
+    pub(super) async fn in_force_test_slots(
+        &self,
+        h: &dyn Hub,
+        host: &str,
+        repo: &str,
+    ) -> Result<TestSlots> {
+        if host == self.lane.cfg.host {
+            return Ok(TestSlots::InForce(self.slots.test_slots(repo).into()));
+        }
+        let owner = h.doc_get(&owner::owner_doc(host)).await?;
+        let epoch = match &owner {
+            Some(owner) => owner.value["epoch"].as_i64(),
+            None => h
+                .doc_get(&format!("doc.builder.sign.{host}"))
+                .await?
+                .and_then(|sign| sign.value["owner"].as_i64()),
+        };
+        let shown = h.doc_get(&format!("{}{host}", resources::IN_FORCE)).await?;
+        let Some(epoch) = epoch else {
+            return Ok(if owner.is_some() || shown.is_some() {
+                TestSlots::Unavailable
+            } else {
+                TestSlots::InForce(0)
+            });
+        };
+        match shown {
+            Some(d) if d.value["owner"] == epoch => Ok(TestSlots::InForce(
+                d.value["in_force"]["set"]["test_slots"][repo]
+                    .as_u64()
+                    .unwrap_or(0),
+            )),
+            Some(_) => Ok(TestSlots::Unavailable),
+            None if owner.is_some() => Ok(TestSlots::Unavailable),
+            None => Ok(TestSlots::InForce(0)),
+        }
     }
 
     /// The choice of a host among `candidates` that holds compiled files for the build `of`,

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. req.builder.main-steps (hgl-ai#8327): the coordinator alone asks whether named steps fail on main too (contracts/README.md, \"Named steps on main\"). `id` is the build id that the coordinator chose. Require main-envelope.v1 on the wire, the hub-authenticated sender `coordinator`, and that `head` is on main. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "steps": {
+      "enum": []
+    },
+    "test": {
+      "enum": []
+    },
+    "host": {
+      "enum": []
+    },
+    "tree": {
+      "enum": []
+    },
+    "full": {
+      "enum": []
+    },
+    "measurement": {
+      "enum": []
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "$ref": "main-steps-scope.v1.schema.json"
+}

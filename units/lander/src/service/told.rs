@@ -34,6 +34,65 @@ impl Lander {
         Ok(())
     }
 
+    /// Leave out a minimum tier that no longer rests on what was judged, or for which that
+    /// cannot be read. What came since has the change judged again.
+    pub(super) async fn confirm_minimum(&self, judged: &mut Judged) {
+        let Some(minimum) = &judged.standing.minimum else {
+            return;
+        };
+        let stands = async {
+            let view = judged.onward.as_mut().context("no view of the change")?;
+            let tail = self.newest().await?;
+            minimum.stands(self.hub.as_ref(), view, tail).await
+        };
+        if !matches!(stands.await, Ok(true)) {
+            judged.standing.minimum = None;
+        }
+    }
+
+    /// A later train member is compared with the merge before it, whether it joins or not.
+    /// Take its minimum tier from a judgement on published `main`, and nothing else: the
+    /// train goes on with the one on its prefix. Without an answer there is no minimum.
+    pub(super) async fn minimum_on_main(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        judged: &mut Judged,
+        survey: &crate::journal::Survey,
+    ) {
+        let prefix = lane.train.replace(train::Train::default());
+        let alone = self.previewed(lane, s, ask, None, survey).await;
+        lane.train = prefix;
+        (judged.standing.minimum, judged.onward) = match alone {
+            Ok((_, _, alone)) if !lane.unread && alone.main == judged.main => {
+                (alone.standing.minimum, alone.onward)
+            }
+            _ => (None, None),
+        };
+    }
+
+    /// The status, with a minimum tier only where it still stands.
+    #[inline(never)]
+    pub(super) fn status_now<'f>(
+        &'f self,
+        ask: &'f LandAsk,
+        judged: &'f mut Judged,
+        place: (usize, usize),
+    ) -> futures::future::BoxFuture<'f, Result<Report>> {
+        Box::pin(self.build_status(ask, judged, place))
+    }
+
+    async fn build_status(
+        &self,
+        ask: &LandAsk,
+        judged: &mut Judged,
+        place: (usize, usize),
+    ) -> Result<Report> {
+        self.confirm_minimum(judged).await;
+        judged.status(ask, place)
+    }
+
     /// Each ask waits for the same reason, before any of it is judged. Line 1 has
     /// the command past that, so line 8 names no other.
     pub(super) async fn tell_all(
@@ -114,6 +173,7 @@ impl Lander {
             judged.standing.replace(7, unmet.clone().into());
         }
         judged.standing.gone |= lane.stuck.is_some();
+        Box::pin(self.confirm_minimum(judged)).await;
         let body = judged.unproven(ask, place, &why)?;
         if lane.told.get(&ask.request) != Some(&body) {
             self.tell(ask, &body).await?;

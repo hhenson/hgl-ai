@@ -2,7 +2,8 @@
 //! Keep the lane's real preparation, admission, driver, collection and packing paths.
 use super::*;
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, StepRun, StepSpec,
+    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, RawOut, StepRun,
+    StepSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -79,11 +80,14 @@ pub(crate) struct Script {
     pub list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The health of the installed checks program.
+    pub health: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
+    pub merge_repos: Mutex<Vec<String>>,
     pub kept: AtomicBool,
     pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
@@ -93,6 +97,12 @@ pub(crate) struct Script {
     pub train: Mutex<Train>,
     /// Before the changes of a train's members are read.
     pub members: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Before a Rust seed would change the times of the sources.
+    pub seeding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The commits that the clone does not have.
+    pub gone: Mutex<Vec<String>>,
+    /// The output directories whose builds share no download.
+    pub apart: Mutex<Vec<String>>,
     /// Each process that the lane asked for: a Git command, or `checks`.
     pub asked: Mutex<Vec<String>>,
 }
@@ -377,7 +387,8 @@ impl Script {
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
         let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
-        let head_tests = format!("HEAD:{}", crate::unit::path(unit, "tests.toml"));
+        let tests = crate::unit::path(unit, "tests.toml");
+        let head_tests = format!("HEAD:{tests}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
         let train = *self.train.lock().unwrap();
@@ -416,6 +427,15 @@ impl Script {
                 "HEAD",
                 "--",
             ] => &format!("{tip} {TREE}"),
+            ["cat-file", "-e", commit] => {
+                let gone = self.gone.lock().unwrap().iter().any(|c| c == commit);
+                return Ok(Out {
+                    ok: !gone,
+                    code: Some(gone.into()),
+                    ..Default::default()
+                });
+            }
+            ["rev-list", "--count", _] => "1",
             ["log", .., "--format=%H %ct", "-1", HEAD, "--", "kit"] => {
                 &format!("{MAIN} 1797413412")
             }
@@ -522,14 +542,25 @@ impl Script {
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,
-            ["show", path]
-                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
-            {
+            ["ls-tree", "HEAD", "--", path] if *path == tests => {
+                if Path::new(src).join(&tests).is_file() {
+                    "tests"
+                } else {
+                    ""
+                }
+            }
+            ["cat-file", "blob", path] if [head_tests.as_str(), &head_pack].contains(path) => {
+                file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
+                    .map_err(|error| HostError::Failed(error.to_string()))?;
+                &file
+            }
+            ["show", path] if [head_tests.as_str(), "HEAD:tests.toml"].contains(path) => {
                 file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            ["--literal-pathspecs", "ls-tree", _, "--", path] if path.starts_with("units/") => "",
             // A path in a directory that is named too: Git lists what the directory holds, and
             // not the directory.
             ["ls-tree", "HEAD", "--", "kit", path] if path.starts_with("kit/") => {
@@ -590,6 +621,19 @@ impl Script {
 }
 
 impl Executor for Script {
+    fn rust_seed(
+        &self,
+        _: &Workspace,
+        _: &str,
+        _: Option<&str>,
+        _: u32,
+        _: &Cancel,
+    ) -> Result<Option<crate::exec::RustSeed>, HostError> {
+        if let Some(seen) = self.seeding.lock().unwrap().take() {
+            seen();
+        }
+        Ok(None)
+    }
     fn kind(&self) -> &'static str {
         "local"
     }
@@ -608,6 +652,38 @@ impl Executor for Script {
     fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
         self.answer(src, args)
+    }
+    fn merge_trees(
+        &self,
+        src: &str,
+        repo: &str,
+        merges: &[(&str, &str)],
+    ) -> Result<Out, HostError> {
+        self.merge_repos.lock().unwrap().push(repo.to_owned());
+        self.git_input(
+            src,
+            crate::exec::MERGES,
+            Lines::Each(&crate::exec::merge_lines(merges)),
+        )
+    }
+    fn git_bytes(&self, src: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        let unit = self.unit();
+        let head_tests = format!("HEAD:{}", crate::unit::path(unit, "tests.toml"));
+        let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
+        if let ["cat-file", "blob", path] = args
+            && [head_tests.as_str(), head_pack.as_str()].contains(path)
+        {
+            let stdout = fs::read(Path::new(src).join(path.trim_start_matches("HEAD:")))
+                .map_err(|error| HostError::Failed(error.to_string()))?;
+            return Ok(RawOut {
+                ok: true,
+                code: Some(0),
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        Err(HostError::Failed(format!("unexpected raw git {args:?}")))
     }
     fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
@@ -674,6 +750,10 @@ impl Executor for Script {
         .collect(ws, cwd, patterns, env, target, cancel)
     }
     fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn keep_apart(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.apart.lock().unwrap().push(ws.build.clone());
         Ok(())
     }
     fn unsettled(&self) -> bool {

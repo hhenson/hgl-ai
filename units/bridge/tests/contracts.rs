@@ -1,5 +1,5 @@
 // The contract harness and its process cases share the player fixtures.
-use hgl_ai_bridge::{Bridge, Login, Options, Played, Tuning};
+use hgl_ai_bridge::{Bridge, Login, Options, Played, PlayedCommand, Tuning};
 use hgl_ai_kit::{
     self as kit, Clock, Draft, Message, Place, Running,
     hub::memory::{Ev, MemoryHub},
@@ -13,6 +13,7 @@ use hgl_ai_kit::{
 use replies::{builder_wrote, direct_wrote, ready_pass, tester_wrote};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 kit::command_player_test!();
 
@@ -22,6 +23,8 @@ mod bounds;
 #[path = "contracts/outage.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod outage;
+#[path = "support/paging.rs"]
+mod paging;
 #[path = "contracts/place.rs"]
 mod place;
 #[path = "contracts/replies.rs"]
@@ -29,6 +32,9 @@ mod place;
 mod replies;
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod scope;
+#[cfg(feature = "integration")]
+#[path = "../integration/stand_ins.rs"]
+mod stand_ins;
 #[path = "contracts/standby.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod standby;
@@ -60,7 +66,12 @@ fn rules(holds: Value) -> Value {
 
 /// The user of every login here: a turn runs under the bridge's own only.
 fn own() -> String {
-    hgl_ai_bridge::own_user().unwrap()
+    played_user().unwrap_or_else(|| hgl_ai_bridge::own_user().unwrap())
+}
+
+/// The user that the bridge of a gate test runs as. The integration tier looks it up.
+fn played_user() -> Option<String> {
+    (!cfg!(feature = "integration")).then(|| "played-user".into())
 }
 
 /// The text of a task, as state folds it: a new session starts from it.
@@ -74,28 +85,17 @@ fn hold() -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z","host":PLAYED_HOST,"seats":["desk"]})
 }
 
-/// The played command, as a topic's session runs it: it prepares first
-/// (cmd.bridge.prepared.v1). A control seat's own turn does not.
-fn preparing(dir: &Path, roles: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let text = r#"#!/usr/bin/env bash
-exec 2>> "${0%/*}/stderr"
-request=$(cat "$3")
-if [ "$5" = --prepared-v1 ]; then
-  [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
-  [[ $request =~ '"binding":{'[^}]*'"number":'([0-9]+) ]] && number=${BASH_REMATCH[1]}
-  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}"
-  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"prepared\":{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":false,\"start_head\":null,\"session\":\"new\"}}" >&3
-  IFS= read -r reply <&3
-  exec 3>&-
-  [[ $reply == '{"accepted":'* ]] || exit 1
-fi
-exec "ROLES" "$@"
-"#;
-    let program = dir.join("preparing");
-    std::fs::write(&program, text.replace("ROLES", roles.to_str().unwrap())).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program
+/// What a gate test plays for each command that the bridge would start: none is there.
+/// The integration tier has the real ones. `turns` counts the turns that it would start.
+fn no_command(turns: &std::sync::Arc<AtomicUsize>) -> Option<PlayedCommand> {
+    let turns = turns.clone();
+    let none = move |command: &str, _: &Value| {
+        if command == "turn" {
+            turns.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(std::io::ErrorKind::NotFound.into())
+    };
+    (!cfg!(feature = "integration")).then(|| std::sync::Arc::new(none) as PlayedCommand)
 }
 
 /// What the adaptor of each login says: signed in, with figures that stay young
@@ -177,6 +177,8 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
+        played_command: no_command(&Default::default()),
+        played_user: played_user(),
     }
 }
 
@@ -438,7 +440,7 @@ fn not_started(hub: &MemoryHub) -> Option<String> {
 }
 
 /// The failure reason where a turn crashed with no command result (either the command did
-/// not start or it exited without giving a result).
+/// not start or it exited without giving a result). One that exited can have said why.
 fn turn_crashed(hub: &MemoryHub) -> Option<String> {
     not_started(hub).or_else(|| {
         let stored = hub.stored().into_iter();
@@ -446,11 +448,15 @@ fn turn_crashed(hub: &MemoryHub) -> Option<String> {
             let Ok(turn) = turn.decode() else {
                 continue;
             };
-            if turn.body["phase"] == "failed"
-                && turn.body["ending"] == json!({"kind": "crashed"})
-                && turn.body.get("error").is_none()
-            {
-                return Some(format!("turn {} crashed with no result", turn.body["id"]));
+            if turn.body["phase"] == "failed" && turn.body["ending"] == json!({"kind": "crashed"}) {
+                let id = &turn.body["id"];
+                match turn.body.get("error").map(Value::as_str) {
+                    None => return Some(format!("turn {id} crashed with no result")),
+                    Some(Some(error)) if error.starts_with("roles turn failed") => {
+                        return Some(format!("turn {id} crashed with no result: {error}"));
+                    }
+                    Some(_) => {}
+                }
             }
         }
         None
@@ -505,6 +511,8 @@ struct H {
     trees: Vec<std::sync::Arc<scope::Shared>>,
     p: Player,
     roles: CommandPlayer,
+    /// The turns that the bridge tried to start, where [`no_command`] plays them.
+    turns: std::sync::Arc<AtomicUsize>,
     opts: Options,
 }
 
@@ -534,13 +542,19 @@ impl H {
         }
         let roles = CommandPlayer::new(
             &[contracts()],
-            "cmd.roles.turn.v2",
+            "cmd.roles.turn.v3",
             &dir.path().join("player"),
         )
         .unwrap();
         roles.answer(CLEAN).unwrap();
-        let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
+        #[cfg(not(feature = "integration"))]
+        let program = roles.program().into();
+        #[cfg(feature = "integration")]
+        let program = stand_ins::preparing(dir.path(), roles.program());
+        let mut opts = options(dir.path(), program);
         opts.tree = Some(single);
+        let turns = Default::default();
+        opts.played_command = no_command(&turns);
         let reasons = Reasons {
             hub: p.hub.clone(),
             dir: dir.path().into(),
@@ -551,7 +565,16 @@ impl H {
             trees: vec![shared],
             p,
             roles,
+            turns,
             opts,
+        }
+    }
+    /// How many turns the bridge started, or tried to start where none can.
+    fn ran(&self) -> usize {
+        if cfg!(feature = "integration") {
+            self.roles.runs().len()
+        } else {
+            self.turns.load(Ordering::Relaxed)
         }
     }
     async fn start(&self) -> Running {
@@ -1105,7 +1128,7 @@ async fn a_lost_note_comparison_takes_the_seat_write_back() {
     gate.open();
     h.ack(&place).await;
     assert!(h.record().await.get("turn").is_none());
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -1188,7 +1211,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     h.ack(&end).await;
     h.ack(&place).await;
     // The closure ends the topic with no turn, so both notes are dropped.
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     for note in ["closed", "queued"] {
         let end = &h.doc(&format!("doc.bridge.note.{note}")).await["end"];
         assert_eq!(end["kind"], "drop");
@@ -1362,7 +1385,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
         h.p.clock.advance(chrono::Duration::seconds(60));
         let ended = running.join().await.unwrap_err();
         assert!(ended.to_string().contains("overdue"), "{ended}");
-        assert!(h.roles.runs().is_empty());
+        assert_eq!(h.ran(), 0);
         h.check();
     }
 }
@@ -1385,7 +1408,7 @@ async fn a_lost_seat_lease_stops_the_seat() {
     assert!(matches!(ended, kit::HubError::Conflict { .. }), "{ended}");
     assert!(h.p.hub.events(&place).is_empty());
     assert_eq!(h.record().await["serving"], "other");
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     h.check();
 }
 
@@ -1497,7 +1520,7 @@ fn event_turn(h: &mut H, message: Value) {
 /// has the runs; `h.roles` stays as it was.
 #[cfg(feature = "integration")]
 fn turn_result(h: &mut H, field: &str, value: Value) -> CommandPlayer {
-    let id = "cmd.roles.turn.v2";
+    let id = "cmd.roles.turn.v3";
     let root = h._dir.path().join("event");
     let ok = root.join(format!("{id}.examples/ok"));
     std::fs::create_dir_all(&ok).unwrap();
@@ -1815,7 +1838,7 @@ async fn retire_without_saved_start(helped: bool) {
         if helped { json!("claude") } else { Value::Null }
     );
     assert_eq!(turns[1].body["task"], task);
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }

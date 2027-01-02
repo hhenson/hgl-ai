@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rules-rev-61",
+    "kind": "evt.rules.changed",
+    "v": 3,
+    "time": "20270101T150000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 61,
+    "keys": [
+      "builder.rust_seed_gib.build-host-aaaaaaaaaaaaaaaaaaaaaa.demo"
+    ],
+    "stamp": "20270101T150000Z",
+    "reason": "a host name past its limit"
+  }
+}

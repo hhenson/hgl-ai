@@ -39,8 +39,8 @@ pub fn supervise(tree: &Path, name: &str) -> Result<()> {
     let mut checkout =
         Checkout::try_open(tree)?.ok_or_else(|| anyhow::anyhow!("checkout already in use"))?;
     let input = io::stdin();
-    checkout.with_step(name, |held, bytes| {
-        let job = job::assign(&input, bytes)?;
+    checkout.with_step(name, |held, step| {
+        let job = job::assign(&input, step.memcap_bytes())?;
         held.supervise(|| {
             // A broken pipe means the builder went away before the reply.
             let mut reply = io::stdout().lock();

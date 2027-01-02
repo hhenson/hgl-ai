@@ -19,7 +19,7 @@ if [ -n "${HGL_AI_CHECKS_PROOF_BASE:-}" ]; then
         "$checks" change --base "$HGL_AI_CHECKS_PROOF_BASE"
         "$checks" contracts --base "$HGL_AI_CHECKS_PROOF_BASE"
         # This checks the live release workflow in the checkout. Packed tests use fixtures.
-        "$checks" units
+        "$checks" units --base "$HGL_AI_CHECKS_PROOF_BASE"
         "$checks" literals
         "$checks" skills
     } >&2

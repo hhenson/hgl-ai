@@ -1248,11 +1248,11 @@ async fn next_round(verified: bool) {
 #[tokio::test]
 async fn restart_after_each_write_recovers_one_review_and_signoff() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
-        ("doc.coordinator.pool", 3),
-        ("doc.coordinator.pool", 4),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
+        (POOL, 3),
+        (POOL, 4),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("evt.coordinator.decision", 2),
@@ -1491,6 +1491,8 @@ mod report;
 #[path = "routing/ask_again.rs"]
 mod ask_again;
 
+#[path = "routing/closed_group.rs"]
+pub(super) mod closed_group;
 #[path = "routing/closing.rs"]
 mod closing;
 
@@ -1565,7 +1567,11 @@ async fn five_moves_for_sixty_waiting_changes() {
     for (index, m) in backlog.iter().enumerate() {
         assert_eq!(d.handle(&counting, m).await, Handled::Done);
         let calls = std::mem::take(&mut *calls.lock().unwrap());
-        assert!(!calls.iter().any(|c| c == "doc_keys doc.coordinator.task."));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| *c == format!("doc_keys {}", row::ARCHIVES))
+        );
         match index {
             0..240 => assert_eq!(main_reads(&calls), 1),
             240 => assert_eq!(main_reads(&calls), 61),
@@ -1585,21 +1591,11 @@ async fn five_moves_for_sixty_waiting_changes() {
     assert_eq!(main.value["at"], backlog.last().unwrap().place.seq);
     assert_eq!(main.value["main"], format!("{:040x}", 5));
     assert!(main.value.get("reviews_due").is_none());
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = row::pool(&ctx).await;
     for (n, m) in backlog[240..].iter().enumerate() {
-        let issue = 100 + n;
-        let key = format!("doc.coordinator.task.demo.{issue}");
-        let doc = if pool.value["row"]["task"]["issue"] == issue {
-            &pool
-        } else {
-            &ctx.hub.doc_get(&key).await.unwrap().unwrap()
-        };
-        let heard = &doc.value["row"]["refusals"]["heard"];
+        let issue = 100 + n as u64;
+        let row = row::of_at(&ctx, &pool, "demo", issue).await;
+        let heard = &row["refusals"]["heard"];
         assert_eq!(heard[format!("land-{n}")]["seq"], m.place.seq);
     }
 
@@ -1617,7 +1613,74 @@ async fn five_moves_for_sixty_waiting_changes() {
     );
     let reads = calls.lock().unwrap();
     assert_eq!(main_reads(&reads), 1);
-    assert!(!reads.iter().any(|c| c == "event_next evt.lander.status"));
+    assert_eq!(status_reads(&reads), (0, 0));
+}
+
+/// The batches that looked ahead for a status, and the single places.
+fn status_reads(calls: &[String]) -> (usize, usize) {
+    let count = |what| calls.iter().filter(|c| *c == what).count();
+    (
+        count("event_batch evt.lander.status"),
+        count("event_next evt.lander.status"),
+    )
+}
+
+/// Two statuses of one pull request with 1,000 other events between them.
+async fn far_apart(p: &Player) -> [Message; 2] {
+    let mut first = status(1000, MAIN);
+    inject(p, &mut first);
+    for n in 0..1000 {
+        let mut other = ready(2000 + n, HEAD, Some(41));
+        other.env.id = format!("between-{n}");
+        inject(p, &mut other);
+    }
+    let mut last = status(4000, NEXT);
+    last.env.id = "later-status".into();
+    inject(p, &mut last);
+    assert_eq!(last.place.seq, first.place.seq + 1001);
+    [first, last]
+}
+
+#[tokio::test]
+async fn the_look_for_a_later_status_does_not_ask_for_each_event_between() {
+    let (p, _, ctx, _answering) = answered().await;
+    let d = service();
+    let [first, last] = far_apart(&p).await;
+    let (counting, calls) = altered::counted(&ctx);
+    assert_eq!(d.handle(&counting, &first).await, Handled::Done);
+    let seen = std::mem::take(&mut *calls.lock().unwrap());
+    // The single one tells where EVT begins, and so that it has no hole.
+    assert_eq!(status_reads(&seen), (1, 1));
+    // The later one was found: it was looked up by its ID.
+    assert!(seen.iter().any(|c| c == "fetch later-status"), "{seen:?}");
+
+    // Nothing is after that one, so nothing is asked for.
+    assert_eq!(d.handle(&counting, &last).await, Handled::Done);
+    assert_eq!(status_reads(&calls.lock().unwrap()), (0, 0));
+}
+
+#[tokio::test]
+async fn the_look_for_a_later_status_reads_places_at_once_where_evt_has_a_hole() {
+    let (p, _, ctx, _answering) = answered().await;
+    // The one before it stays, so this is no end that has aged out.
+    let [mut kept, mut lost] = [899, 900].map(|seq| ready(seq, HEAD, Some(41)));
+    inject(&p, &mut kept);
+    inject(&p, &mut lost);
+    let [first, _] = far_apart(&p).await;
+    p.hub.remove(&lost.place);
+
+    let altered = altered::Altered::new(&ctx);
+    let (calls, steps) = (altered.calls.clone(), altered.steps.clone());
+    let mut holed = ctx.clone();
+    holed.hub = Arc::new(altered);
+    assert_eq!(service().handle(&holed, &first).await, Handled::Done);
+    let seen = calls.lock().unwrap();
+    assert_eq!(status_reads(&seen), (0, 1 + 1001));
+    assert!(seen.iter().any(|c| c == "fetch later-status"), "{seen:?}");
+    assert_eq!(
+        steps.lock().unwrap().1,
+        hgl_ai_coordinator::Tuning::default().history_reads
+    );
 }
 
 #[tokio::test]

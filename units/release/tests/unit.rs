@@ -4,8 +4,9 @@
 use std::fs;
 
 use chrono::Duration;
+use futures::StreamExt as _;
 use hgl_ai_kit::{
-    Hub,
+    Hub, Reply,
     command::{Ctx, Done, Usage, WithValue},
     hub::memory::MemoryHub,
     key_token,
@@ -17,7 +18,7 @@ use hgl_ai_release::{
     command::{self, Cmd},
     installed::Installed,
     list::{Cut, From, How, Next, Prepare, Rehearsal},
-    plan, published, status,
+    plan, published, status, way,
 };
 use serde_json::{Value, json};
 
@@ -1039,4 +1040,46 @@ async fn the_text_of_others_is_masked_and_on_its_line() {
         !text.contains("ghp_") && !text.contains(['\u{1b}', '\u{202e}']),
         "{text}"
     );
+}
+
+/// A repeated renewal needs no read of its record when its reply names the old issues.
+#[tokio::test]
+async fn a_repeated_renewal_reads_set_aside_from_its_reply() {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only("req.release.override", &["operator"]);
+    let service = bus.connect("release");
+    let mut requests = service.requests("release").await.unwrap();
+    let operator = bus.connect("operator");
+    let order = way::parse(&[
+        "review-renew",
+        "hgraph",
+        "4",
+        "--at",
+        "1",
+        "--reason",
+        "unread",
+        "--id",
+        "renew-1",
+    ])
+    .unwrap();
+    let aside = json!(["the review that hgraph#800 asked for"]);
+    let reply = Reply::value(json!({ "set_aside": aside }))
+        .repeated()
+        .body("renew-1");
+    let served = async {
+        let given = requests.next().await.unwrap().unwrap();
+        let msg = given.message.as_ref().unwrap();
+        service.answer(msg, reply).await.unwrap();
+        given.ack().await.unwrap();
+    };
+    let (done, ()) = tokio::join!(way::send(&operator, &order), served);
+    let done = done.unwrap();
+    assert_eq!(done.value["set_aside"], aside);
+    assert!(
+        done.text
+            .contains("Set aside: the review that hgraph#800 asked for. That issue can be closed"),
+        "{}",
+        done.text
+    );
+    assert!(!done.text.contains("which was not read"), "{}", done.text);
 }

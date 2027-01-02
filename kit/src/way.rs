@@ -434,6 +434,14 @@ impl Reply {
         body
     }
 
+    /// What an override set aside, as its answer says, also when it is given again. None:
+    /// it does not say, as nothing was or as an older kit answered. Only then is the
+    /// override's record to be read for it.
+    pub fn set_aside(&self) -> Option<Vec<String>> {
+        let said = self.value.as_ref()?.get("set_aside")?;
+        serde_json::from_value(said.clone()).ok()
+    }
+
     /// Read a reply's body back, and the request id it names.
     pub fn of(body: &Value) -> Option<(String, Self)> {
         let id = body.get("id")?.as_str()?.to_owned();
@@ -553,8 +561,8 @@ pub struct Up {
     pub pid: u32,
 }
 
-/// `alive.v1`, the value of `doc.<unit>.alive.<host>`: that the process of an `up` runs. A
-/// service is silent where `at` is older than `silent_after` times `every_s`.
+/// `alive.v1`, the value of `doc.<unit>.alive.<host>`: that the process of an `up` runs.
+/// [`Alive::sign`] says whether the service is silent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alive {
     pub unit: String,
@@ -571,6 +579,17 @@ pub struct Alive {
     pub silent_after: u64,
 }
 
+/// What a service's last sign of life says of it: the answer of [`Alive::sign`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sign {
+    /// The sign holds.
+    Alive,
+    /// The sign holds no longer. `since` is when it was written.
+    Silent { since: Time },
+    /// The value does not decode as [`Alive`], so it says nothing of the service.
+    Unreadable,
+}
+
 impl Alive {
     /// `silent_after` of a record that does not state it, and where the host file does not.
     pub const SILENT_AFTER: u64 = 3;
@@ -579,8 +598,25 @@ impl Alive {
         Self::SILENT_AFTER
     }
 
+    /// Whether the service whose last sign is `value`, written at `written`, is silent at
+    /// `now`: once `now` is more than `silent_after` times `every_s` past `written`. Both
+    /// times are of one clock: with [`crate::Doc::created`], `now` is a time of the hub. A
+    /// sign dated after `now` holds, and so does one whose end is past the calendar.
+    ///
+    /// The value is decoded, not checked against the schema of `alive.v1`: an `at` that is
+    /// no stamp, or a count of 0, is no [`Sign::Unreadable`].
+    pub fn sign(value: &Value, written: Time, now: Time) -> Sign {
+        let Ok(alive) = Alive::deserialize(value) else {
+            return Sign::Unreadable;
+        };
+        match alive.holds_until(written) {
+            Some(end) if end < now => Sign::Silent { since: written },
+            _ => Sign::Alive,
+        }
+    }
+
     /// Until when a sign written at `written` holds. `None`: past the end of the calendar.
-    pub(crate) fn holds_until(&self, written: Time) -> Option<Time> {
+    fn holds_until(&self, written: Time) -> Option<Time> {
         let secs = i64::try_from(self.every_s.checked_mul(self.silent_after)?).ok()?;
         written.checked_add_signed(chrono::Duration::try_seconds(secs)?)
     }
@@ -593,11 +629,15 @@ impl Alive {
 
 impl Up {
     /// `health.v1` of this process. It carries the `id` and `running_commit` given here,
-    /// so that a reader can tell which of two running processes answered.
-    pub fn health(&self, unit: &str, checks: &[Check]) -> Value {
+    /// so that a reader can tell which of two running processes answered, and `standby`
+    /// where the unit sets it.
+    pub fn health(&self, unit: &str, checks: &[Check], standby: Option<bool>) -> Value {
         let commit = self.running_commit.as_deref();
         let mut value = health_at(unit, &self.running_version, checks, commit);
         value["id"] = json!(self.id);
+        if let Some(standby) = standby {
+            value["standby"] = json!(standby);
+        }
         value
     }
 }
@@ -813,6 +853,79 @@ mod tests {
         assert_eq!(Changed::default().check(), Ok(()));
     }
 
+    /// Each row: what differs from a good record, the seconds since it was written, and
+    /// the answer. `null` takes the field away.
+    #[test]
+    fn a_sign_says_whether_its_service_is_silent() {
+        #[derive(Debug, Clone, Copy)]
+        enum Want {
+            Alive,
+            Silent,
+            Unreadable,
+        }
+        use Want::{Alive as A, Silent as S, Unreadable as U};
+        let written: Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let rows = [
+            // No count is stated, as by an older kit: three beats.
+            (json!({}), 0, A),
+            (json!({}), 180, A),
+            (json!({}), 181, S),
+            // The record's own figures.
+            (json!({ "silent_after": 5 }), 300, A),
+            (json!({ "silent_after": 5 }), 301, S),
+            (json!({ "silent_after": 1 }), 60, A),
+            (json!({ "silent_after": 1 }), 61, S),
+            (json!({ "every_s": 10 }), 30, A),
+            (json!({ "every_s": 10 }), 31, S),
+            // A field that a later kit adds.
+            (json!({ "later": true }), 181, S),
+            // Dated after `now`.
+            (json!({}), -1, A),
+            // No beat at all holds for no time.
+            (json!({ "every_s": 0 }), 0, A),
+            (json!({ "every_s": 0 }), 1, S),
+            (json!({ "silent_after": 0 }), 1, S),
+            // Past the product, the duration and the calendar.
+            (json!({ "every_s": u64::MAX }), 1, A),
+            (json!({ "every_s": i64::MAX, "silent_after": 1 }), 1, A),
+            (json!({ "every_s": 10_000_000_000_000_u64 }), 1, A),
+            // Decoded, not checked against the schema: `at` is any string.
+            (json!({ "at": "invalid" }), 180, A),
+            (json!({ "at": "invalid" }), 181, S),
+            // Does not decode.
+            (json!({ "at": null }), 0, U),
+            (json!({ "every_s": null }), 0, U),
+            (json!({ "every_s": "60" }), 0, U),
+            (json!({ "every_s": -60 }), 0, U),
+            (json!({ "silent_after": "3" }), 0, U),
+            (json!({ "silent_after": -3 }), 0, U),
+            (json!({ "silent_after": 2.5 }), 0, U),
+            (json!({ "unit": null }), 1000, U),
+        ];
+        for (change, age, want) in rows {
+            let mut value = json!({
+                "unit": "sample", "host": "host-a", "version": "v1", "id": "a",
+                "started_at": "20261218T000000Z", "at": "20261218T000000Z", "every_s": 60
+            });
+            for (field, to) in change.as_object().unwrap() {
+                match to {
+                    Value::Null => drop(value.as_object_mut().unwrap().remove(field)),
+                    to => value[field] = to.clone(),
+                }
+            }
+            let want = match want {
+                A => Sign::Alive,
+                S => Sign::Silent { since: written },
+                U => Sign::Unreadable,
+            };
+            let now = written + chrono::Duration::seconds(age);
+            assert_eq!(Alive::sign(&value, written, now), want, "{change} {age}");
+        }
+        for value in [json!(null), json!("alive"), json!({})] {
+            assert_eq!(Alive::sign(&value, written, written), Sign::Unreadable);
+        }
+    }
+
     #[test]
     fn health_names_the_process_that_answers() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
@@ -827,14 +940,33 @@ mod tests {
             pid: 1,
         };
         let checks = [Check::ok("messages", "none stuck")];
-        let value = up.health("sample", &checks);
+        let contracts = [crate::testing::data::contracts()];
+        let value = up.health("sample", &checks, None);
         assert_eq!(value["id"], "sample-1");
         assert_eq!(value["running_commit"], commit);
         assert_eq!(value["version"], "3.0.0");
         assert_eq!(value["checks"].as_array().unwrap().len(), 1);
+        assert!(value.get("standby").is_none());
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &value),
+            Vec::<String>::new()
+        );
+        for standby in [true, false] {
+            let value = up.health("sample", &checks, Some(standby));
+            assert_eq!(value["id"], "sample-1");
+            assert_eq!(value["standby"], json!(standby));
+            assert_eq!(
+                crate::testing::contract::check(&contracts, "health.v1", &value),
+                Vec::<String>::new()
+            );
+        }
         // An unstamped build has none, as in its `up`.
         up.running_commit = None;
-        assert!(up.health("sample", &[]).get("running_commit").is_none());
+        assert!(
+            up.health("sample", &[], None)
+                .get("running_commit")
+                .is_none()
+        );
     }
 
     #[test]

@@ -73,10 +73,12 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
+        let repo = b["repo"].as_str().unwrap_or_default();
+        let judge = self.cfg.is_judge(repo);
         // A pass from before #7961 can lack the integration lint of the checked-out unit.
         let policy = if b["unit"] != crate::unit::REPOSITORY {
             "ready.v7"
-        } else if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+        } else if !judge && ready_can_answer_full_gate(b) {
             "ready.v6"
         } else {
             "ready.v5"
@@ -91,7 +93,7 @@ impl Lane {
                 .push(json!({"plan":1,"full":full}));
         }
         // Older checks passes did not run compile with the trusted proof input.
-        if driver::checks_unit(b["repo"].as_str().unwrap_or_default(), b["unit"].as_str()) {
+        if driver::checks_unit(judge, b["unit"].as_str()) {
             input
                 .as_array_mut()
                 .unwrap()
@@ -249,7 +251,10 @@ impl Lane {
             meta.base_sha = Some(head.into());
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
-        let main = if let Some(base) = &ws.base_sha {
+        let main = if purpose == "main" {
+            ensure!(sha == head, "wrong main checkout");
+            head.to_owned()
+        } else if let Some(base) = &ws.base_sha {
             base.clone()
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
@@ -267,14 +272,20 @@ impl Lane {
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
-        let judge = (repo == crate::unit::HOME)
-            .then(|| self.judge(&ws, main, programs))
-            .transpose()?;
+        let is_judge = self.cfg.is_judge(repo);
+        // A build of purpose `main` runs no built-in check.
+        let (judge, installed) = match purpose {
+            "main" => (None, None),
+            _ => match self.judge(repo, &ws, main, programs)? {
+                Some((judge, installed)) => (Some(judge), installed),
+                None => (None, None),
+            },
+        };
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
             self.check_target(
                 &ws,
-                (unit, purpose),
+                (repo, unit, purpose),
                 (main, &tree),
                 judge,
                 tip,
@@ -321,7 +332,7 @@ impl Lane {
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
-        if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
+        if stamped(repo, purpose) || proof && stamped(repo, "artifact") {
             self.keeps_stamp(&ws.src, unit, [&candidate, &landed])?;
         }
         let omissions = candidate.left_out.clone();
@@ -420,15 +431,23 @@ impl Lane {
         }
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
-        recipe
-            .steps
-            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
         let left_out: std::collections::BTreeSet<_> = recipe
             .steps
             .iter()
+            .filter(|s| s.applies(platform) && s.on_arch(Some(&self.arch)))
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let (main_plan, main_tests) = if purpose == "main" {
+            let (plan, text) =
+                self.fixed_plan(&ws.src, unit, &recipe, reviewed.as_ref(), &left_out)?;
+            (Some(plan), Some(text))
+        } else {
+            (None, None)
+        };
+        recipe
+            .steps
+            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
         let gate_plan = kept_full.then(|| {
             compile::evidence(
                 &recipe,
@@ -441,7 +460,7 @@ impl Lane {
         });
         let mut compile_archived = None;
         if compiling {
-            compile::select_for(&mut recipe, b, platform, whole.as_ref())?;
+            compile::select_for(&mut recipe, b, platform, whole.as_ref(), is_judge)?;
             compile_archived = Some(compile::pin_packers(
                 self,
                 &ws.src,
@@ -494,7 +513,10 @@ impl Lane {
             ))
             .into());
         }
-        ensure!(!recipe.steps.is_empty(), "no build steps for platform");
+        ensure!(
+            main_plan.is_some() || !recipe.steps.is_empty(),
+            "no build steps for platform"
+        );
         // Checks read the whole candidate tree, including other units,
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
@@ -526,6 +548,7 @@ impl Lane {
         if kept_full {
             planning.compile_only = false;
         }
+        planning.judge = is_judge;
         if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
             .map_err(anyhow::Error::msg)?
         {
@@ -560,6 +583,9 @@ impl Lane {
             toolchains: BTreeMap::from([("toolchain".into(), self.cfg.toolchain.clone())]),
             ..Default::default()
         };
+        if purpose == "main" {
+            inputs["main_run"] = id.into();
+        }
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         if let Some(whole) = &whole {
             // A repository gate's producer must prove the comparison even when
@@ -567,12 +593,12 @@ impl Lane {
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
         // The original producer must itself be a gate for this task and tip.
-        // Outside HOME there is no local target check, so use the batch marker
+        // Outside the judge repository there is no local target check, so use the batch marker
         // to isolate admission without changing the artifact work key.
         if purpose == "gate"
             && b["full"] == true
             && !compiling
-            && (train || (repo != crate::unit::HOME && self.batch_tip(&ws.src, head)?))
+            && (train || (!is_judge && self.batch_tip(&ws.src, head)?))
         {
             inputs["train_gate"] = json!({
                 "base":main, "tip":head, "checkout":sha,
@@ -580,9 +606,10 @@ impl Lane {
                 "requester":b["requester"]
             });
         }
-        let screen_batch = repo == crate::unit::HOME || ready_can_answer_full_gate(b);
+        let screen_batch = is_judge || ready_can_answer_full_gate(b);
         let ready_key = if purpose == "ready"
             && !left_for_train
+            && (!is_judge || installed.is_some())
             && (!screen_batch || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
@@ -591,7 +618,7 @@ impl Lane {
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
                 .is_ok_and(|out| out.ok)
         {
-            self.ready_key(b, main, &self.checks_choice(repo, programs)?)
+            self.ready_key(b, main, &self.checks_choice(installed.as_ref(), programs))
         } else {
             None
         };
@@ -624,10 +651,8 @@ impl Lane {
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         let mut known = None;
-        if let Some(judge) = judge.filter(|_| {
-            !compiling
-                || generated_checks("gate").any(|c| compile::requested(b, &format!("checks-{c}")))
-        }) {
+        // Also without a built-in check: a step of the recipe can run the program (hgl-ai#8424).
+        if let Some(judge) = judge {
             env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             if compiling {
                 compile::add_quick_checks(&mut recipe, b, main)?;
@@ -672,7 +697,21 @@ impl Lane {
             without,
             only.as_deref(),
         );
+        // The trials of hgl-ai#8244, in the place that a task keeps. What ships comes from
+        // neither, and a reader of a shared gate has a folder that goes with it.
+        let kept =
+            !reader && !pooled(record) && (slot == SlotUse::Warm || meta.slot_reason.is_some());
+        let (incremental, rust_seed_gib) = {
+            let rules = self.operating.read();
+            let gib = rules.rust_seed_gib.get(repo).copied().unwrap_or(0);
+            (
+                kept && rules.cargo_incremental.get(repo) == Some(&true),
+                kept.then_some(gib),
+            )
+        };
         let opts = Options {
+            incremental,
+            rust_seed_gib,
             integration_lint,
             serial_sdk_jobs,
             left_out,
@@ -691,7 +730,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: (self.admission.as_ref())
-                .map(|a| a.build().of(Turn::of(purpose)).for_run(id)),
+                .map(|a| a.build().ranked(rank::of_record(record), repo).for_run(id)),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),
@@ -699,6 +738,8 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            main_plan,
+            main_tests,
             landed_resources,
             gate_plan,
             compile_archived,
@@ -756,12 +797,22 @@ impl Lane {
 
     pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        self.with_main(repo, |src, head| {
+            self.landed_recipe(src, repo, unit, head, true).map(drop)
+        })
+    }
+
+    pub(super) fn with_main<T>(
+        &self,
+        repo: &str,
+        read: impl FnOnce(&str, &str) -> Result<T>,
+    ) -> Result<T> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
         let (marker, _held) = self.hold_shell_marker(&id)?;
-        let build = (|| -> Result<()> {
+        let build = (|| -> Result<T> {
             let result = self.change_tree(
                 "make",
                 &format!("{}={repo}", self.cfg.host),
@@ -773,8 +824,7 @@ impl Lane {
             self.fetch_main(src, repo, &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
-            self.landed_recipe(src, repo, unit, &head, true)?;
-            Ok(())
+            read(src, &head)
         })();
         if self.free_owned(&id)? {
             fs::remove_file(marker)?;

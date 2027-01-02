@@ -126,6 +126,36 @@ test("a reported block is shown as that alone, and is not counted for a person",
   assert.equal(model.story(wait, [], NOW, model.task(all, "demo.1", STATUS)).rounds[0].steps[0].says, "Reported as blocked");
 });
 
+test("the stated origin of an owner wait tells a report from a decision with the same text", () => {
+  const said = "Blocked: demo#12 waits on demo#41";
+  const from = (origin, detail) => ({ ...stopped(detail), origin });
+  const all = docs(
+    task(1, from("report", said), { labels: ["blocked"] }), task(2, from("decision", said), { labels: ["blocked"] }),
+    task(3, from("report", "blocked")), task(4, from("decision", "blocked")),
+    // The list of origins is open: another one is no report.
+    task(5, from("schedule", "blocked")), task(6, from("report")),
+    task(7, from("report", said)),
+  );
+  Object.assign(all, asks("q-1", "demo#7"));
+  const rows = model.tasks(all, STATUS, NOW).active;
+  const decide = "Read why it stopped and decide";
+  const expected = {
+    "demo#1": ["Reported as blocked", false, true, "", said],
+    "demo#2": ["Waits for a person", true, false, decide, said],
+    "demo#3": ["Reported as blocked", false, true, "", ""],
+    "demo#4": ["Waits for a person", true, false, decide, "blocked"],
+    "demo#5": ["Waits for a person", true, false, decide, "blocked"],
+    "demo#6": ["Reported as blocked", false, true, "", ""],
+    "demo#7": ["Waits for the owner’s answer", true, false, "Answer its question", said],
+  };
+  const says = (r) => [r.step, r.person, r.blocked, r.act, r.detail];
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, says(r)])), expected);
+  assert.deepEqual(says(model.task(all, "demo.1", STATUS)), expected["demo#1"]);
+  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#2", "demo#4", "demo#5"]);
+  assert.equal(model.calls(forPerson(docs(all["doc.state.task.demo.1"]))),
+    "Nothing is known to wait for a person, but 1 task is reported as blocked.");
+});
+
 test("a blocked task with an open question waits for the answer, also without a worker", () => {
   const all = { ...docs(task(1, stopped("blocked"))), ...asks("q-1", "demo#1") };
   const { active, queue } = model.tasks(all, STATUS, NOW);
@@ -404,8 +434,16 @@ test("main is tested up to a commit, so many landings ago", () => {
   assert.equal(further([{ head, units: ["a", "b", "c", "d"] }]).further, "1 for 4 units");
   assert.equal(further([]).further, "");
 
-  const newest = (state, at = head) => model.mainTests([{ repo: "demo", tested: [], newest: { head: at, state, of: ran.slice(0, 1) } }])[0].newest;
-  assert.deepEqual(newest("failed"), { mark: "bad", head, says: "0123456789ab failed", of: ["cli on macos-arm64"] });
+  const batch = (state, at = head, missing = []) => ({ head: at, state, of: ran.slice(0, 1), missing });
+  const last = (...newest) => model.mainTests([{ repo: "demo", tested: [], newest }])[0].newest;
+  const newest = (...of) => last(batch(...of))[0];
+  assert.deepEqual(newest("failed"), { mark: "bad", head, says: "0123456789ab failed", of: ["cli on macos-arm64"], missing: [], lacks: "" });
+  const lacking = newest("incomplete", head, ran.slice(1, 3));
+  assert.deepEqual([lacking.mark, lacking.says, lacking.missing, lacking.lacks], ["warn", "0123456789ab is not complete", ["cli, kit on linux-x86_64"], "no record of cli, kit on linux-x86_64"]);
+  assert.equal(newest("unknown").says, "0123456789ab does not say what it should hold");
+  // Two of one second: neither hides the other.
+  assert.deepEqual(last(batch("passed"), batch("failed")).map((n) => n.mark), ["good", "bad"]);
+  assert.deepEqual(model.mainTests([{ repo: "demo", tested: [] }])[0].newest, []);
   assert.equal(newest("running").mark, "work");
   assert.equal(newest("not-run", null).says, "A run of several commits gave no whole result");
   assert.deepEqual(model.mainTests(null), []);
@@ -995,6 +1033,24 @@ test("conflicting or unreferenced readings stay separate, past end times drop on
   assert.deepEqual([short["codex-h"].soon, short["codex-h"].work.cause], ["20261224T000000Z", "hold"]);
   // End time that has already passed is not shown on Now, and replaced usage buckets are ignored.
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].work.until], [null, null]);
+});
+
+test("a host with builder records alone shows its running and finished builds", () => {
+  const docs = {
+    "doc.builder.build.running": build("running", { host: "build-only", unit: "kit" }),
+    "doc.builder.build.finished": build("finished", {
+      host: "build-only", unit: "forge", purpose: "ready", status: "pass", ended_at: "20261223T115900Z",
+    }),
+  };
+  const [machine] = model.machines(docs, NOW);
+  assert.equal(machine.host, "build-only");
+  assert.deepEqual(machine.activity.map((a) => [a.id, a.kind, a.status, a.current]), [
+    ["running", "Build", "Runs", true],
+    ["finished", "Build", "pass", false],
+  ]);
+  assert.deepEqual(machine.activity.map((a) => [a.of, a.why]), [["demo, kit", "to land"], ["demo, forge", "for a review"]]);
+  assert.deepEqual(model.runs(docs, STATUS).map((r) => r.id), ["running"]);
+  assert.deepEqual([machine.at, machine.silent, machine.usage], [undefined, true, false]);
 });
 
 test("a machine without history_every_s keeps its current figures and draws no history", () => {

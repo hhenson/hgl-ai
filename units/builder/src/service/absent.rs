@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 14] = [
+const KEPT: [&str; 18] = [
     "asked_order",
     "reservation_parent",
     "reservation_ended",
@@ -25,7 +25,21 @@ pub(super) const KEPT: [&str; 14] = [
     "again_of",
     "without",
     "replaces",
+    "batch",
+    "main_head",
+    "main_place",
+    "ask",
 ];
+
+/// Carry [`KEPT`] from `row` to `next`, and the rank, also of a record that has none yet.
+pub(super) fn keep(row: &Value, next: &mut Value) {
+    for k in KEPT {
+        if !row[k].is_null() {
+            next[k] = row[k].clone();
+        }
+    }
+    next["rank"] = json!(rank::of_record(row));
+}
 
 /// The commit of main and the recipe revision that an attempt of the build `r` had chosen,
 /// or null. Main can have moved on since.
@@ -46,17 +60,20 @@ pub(super) fn sdk_mismatch(r: &Value, host: &str) -> bool {
 }
 
 fn carry_attempt(h: &dyn Hub, row: &Value, r: &mut Value, resolved: Value, mismatch: bool) {
-    for k in KEPT {
-        if !row[k].is_null() {
-            r[k] = row[k].clone();
-        }
-    }
+    keep(row, r);
     if !resolved.is_null() {
         r["resolved"] = resolved;
     }
-    let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
-    let mut movement = json!({"from":row["host"],"at":utc_stamp(h.clock().now())});
-    if mismatch || row["compile_return"].is_string() {
+    r["moved"] = row["moved"].clone();
+    let mismatch = mismatch || row["compile_return"].is_string();
+    moves(h, r, &row["host"], mismatch);
+}
+
+/// Note in `r` that it moves away from the host `from`.
+pub(super) fn moves(h: &dyn Hub, r: &mut Value, from: &Value, mismatch: bool) {
+    let mut moved = r["moved"].as_array().cloned().unwrap_or_default();
+    let mut movement = json!({"from":from,"at":utc_stamp(h.clock().now())});
+    if mismatch {
         movement["sdk_mismatch"] = true.into();
     }
     moved.push(movement);
@@ -333,18 +350,27 @@ impl Worker {
             }
             return Ok(());
         }
-        // A release that has chosen its packages is of those very builds, which are only there.
-        if !row["packed"].is_null() {
-            return Ok(());
-        }
         // An earlier attempt here, before the build moved away, must be over.
         if self.active.lock().unwrap().contains_key(id) || self.held_beside(id) || self.kept.has(id)
         {
             return Ok(());
         }
         // Neither needs a builder that could run it.
-        let by = self.superseded(hub, &row).await?;
-        let over = by.is_some() || self.task_over(hub, &row).await?;
+        let ended = match self.superseded(hub, &row).await? {
+            Some(by) => Some((superseded::reason(&by), Some(by), Some("ended"))),
+            None => match self.replaced_landing(hub, &row).await? {
+                Some(by) => Some((landing::replaced_reason(&by), Some(by), None)),
+                None if self.task_over(hub, &row).await? => {
+                    Some((TASK_OVER.into(), None, Some("ended")))
+                }
+                None => None,
+            },
+        };
+        let over = ended.is_some();
+        // A release that has chosen its packages is of those very builds, which are only there.
+        if !over && !row["packed"].is_null() {
+            return Ok(());
+        }
         if !over && sdk_mismatch(&row, here) {
             return Ok(());
         }
@@ -379,20 +405,15 @@ impl Worker {
             }
         }
         carry_attempt(hub, &row, &mut r, resolved, false);
-        if over {
+        if let Some((why, by, cause)) = ended {
             if accepted::is_placed(&row) {
                 let key = accepted::reason_key(&row);
                 r[key] = row[key].clone();
             }
-            let why = match by {
-                Some(by) => {
-                    let why = superseded::reason(&by);
-                    r["superseded_by"] = by.into();
-                    why
-                }
-                None => TASK_OVER.into(),
-            };
-            not_run(hub, &mut r, &why, Some("ended"));
+            if let Some(by) = by {
+                r["superseded_by"] = by.into();
+            }
+            not_run(hub, &mut r, &why, cause);
         }
         // On a first visit there is no old attempt here. Any files may
         // already belong to a direct transfer that won during placement.

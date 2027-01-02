@@ -1,0 +1,24 @@
+{
+  "env": {
+    "kind": "evt.tester.run",
+    "v": 4,
+    "sender": "tester.test-a",
+    "id": "main-tests-started",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-01",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "kind": "main",
+    "run": "20261231-193000-bb0001",
+    "build": "20261231-192000-aa0001",
+    "ask": "ask-main-linux",
+    "event": "started",
+    "by": "operator"
+  }
+}

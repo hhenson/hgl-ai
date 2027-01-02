@@ -1,7 +1,20 @@
 use super::*;
 
 impl Lander {
-    pub(super) async fn dispatch_passed(
+    #[inline(never)]
+    pub(super) fn dispatch_passed<'f, 'a: 'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        work: TrainWork,
+        candidates: &'f [Candidate<'a>],
+        statuses: &'f mut [(&'a LandAsk, (usize, usize), Judged)],
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.dispatch_passed_inner(lane, r, s, work, candidates, statuses))
+    }
+
+    async fn dispatch_passed_inner(
         &self,
         lane: &mut Lane,
         r: &Repo,
@@ -22,7 +35,7 @@ impl Lander {
                 if !work.passes.is_empty() {
                     judged.standing.train_passed();
                 }
-                let body = judged.status(ask, *place)?;
+                let body = self.status_now(ask, judged, *place).await?;
                 if lane.told.get(&ask.request) != Some(&body) {
                     self.tell(ask, &body).await?;
                     lane.told.insert(ask.request.clone(), body);
@@ -31,7 +44,8 @@ impl Lander {
         }
         let remote = lane.remotes.as_ref().context("no Git remotes")?;
         let mark = lane.mark.take().context("no train mark")?;
-        Box::pin(self.land_train(s, r, remote, mark, work, candidates, live)).await
+        self.land_train(s, r, remote, mark, work, candidates, live)
+            .await
     }
 
     pub(super) fn check_train_enabled(&self, repo: &str, batch: Batch) -> Result<()> {
@@ -86,8 +100,24 @@ impl Lander {
 
     /// The gate of a train, or a probe of one. `figures.red_builds` bounds what a red one
     /// costs beyond its first gate. Past it the train waits for a person.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn train_gate(
+    pub(super) fn train_gate<'f>(
+        &'f self,
+        s: &'f Settings,
+        r: &'f Repo,
+        remote: &'f Remotes,
+        active: &'f TrainGate,
+        tip: Tip,
+        view: &'f View,
+        saved: (&'f TrainJobs, &'f plan::Asked, (usize, bool)),
+        train: &'f mut Train,
+    ) -> futures::future::BoxFuture<'f, Result<Progress>> {
+        Box::pin(self.train_gate_inner(s, r, remote, active, tip, view, saved, train))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn train_gate_inner(
         &self,
         s: &Settings,
         r: &Repo,
@@ -161,14 +191,9 @@ impl Lander {
                 if s.gate.stop_on_failure {
                     let why = format!("ended: the gate failed on {}", waits.failures[0].platform);
                     let stop = Some((&*why, seconds(s.figures.ask_seconds)));
-                    let ended = self.cancellations.train_ended(
-                        self.hub.as_ref(),
-                        &repo,
-                        active,
-                        jobs,
-                        answers,
-                        stop,
-                    );
+                    let ended = self
+                        .cancellations
+                        .train_ended(&self.hub, &repo, active, jobs, answers, stop);
                     if let Err(e) = ended.await {
                         let why = crate::redact::redact(&format!("{e:#}"));
                         tracing::warn!(repo, %why, "could not stop the rest of a failed gate");

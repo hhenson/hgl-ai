@@ -28,7 +28,7 @@ pub fn accepts(id: &str, value: &Value) -> bool {
 }
 
 /// The first of `ids` that `value` passes.
-pub fn first<'a>(ids: &[&'a str], value: &Value) -> Option<&'a str> {
+pub(crate) fn first<'a>(ids: &[&'a str], value: &Value) -> Option<&'a str> {
     ids.iter().copied().find(|id| accepts(id, value))
 }
 

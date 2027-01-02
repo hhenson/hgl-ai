@@ -21,15 +21,19 @@ Its name on the hub, with its major version:
 | File | `file.<unit>.<name>.v<N>` | `file.release.list.v1` |
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
-`override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `offer.v1`, `file.unit.v1`,
+`file.lib.v1`, `file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## When a version goes
 
 1. A unit writes one version of each event and document, and accepts at most two of a
    request, command or override. No version is chosen by content.
-2. A new version stands alone: no `$ref` to another version of its own id.
+2. A new version stands alone: no `$ref` to another version of its own id, and it has every
+   way, kind and field still in use of all the versions that it replaces, not of the last one
+   alone. A version with the new way alone keeps the older ones in use for good, since the way
+   then picks the version. What versions share is a contract of its own, such as
+   `main-asked.v1`.
 3. A change-over is four landings, each alone:
    1. Contracts add `v<N+1>`, with its own examples.
    2. Every reader takes `v<N>` and `v<N+1>`.
@@ -42,8 +46,20 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 4. The next contracts change deletes `v<N>`. Across all `unit.toml` an id never has more
    than two versions named.
 
-Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line.
+Contracts older than this rule may break 1, 2 and 4. The next version of such an id meets 2
+when it is published, and replaces all the older ones. The units meet 1 and 4 at the end of
+its change-over, when each reader has dropped all of those. Where more than two versions would
+be named on the way there, that id first needs a ruling of its own, stated here.
+
+Two exceptions, each by a ruling of the operator:
+
+- By the ruling on hgl-ai#8414 (q-0b1599e3) `evt.watcher.stall` may stand in four versions,
+  v2, v4, v6 and v9, until the hub holds none of the first three. That day is 14 days, the age
+  of the stream `EVT`, after the watcher that writes v9 alone is installed. hgl-ai#8518 records
+  the date, deletes the old versions and then removes this exception.
+- By the ruling on hgl-ai#8448 (q-02b5e38d) work of main has a version of its own of
+  `doc.builder.build`, v7, and of `evt.tester.run`, v4. Other builds and runs keep theirs.
+  hgl-ai#8517 ends it.
 
 Enforced today:
 
@@ -76,19 +92,22 @@ and the same build id always means the same build.
 A reader that takes two versions under one key, such as `doc.state.host.v1` and `.v2`,
 refuses a value only when it is invalid under both. A `bad` example of one version may be
 valid under the other, and such a reader accepts it: `main-with-string-user` and
-`task-with-forged-seat` of `doc.state.host.v2` can pass v1.
+`task-with-forged-seat` of `doc.state.host.v2` can pass v1. That holds only for a value that
+does not name its version. One that does, such as a `doc.builder.build` with `v` 7, is held to
+that version alone, and what v7 refuses is refused even if v5 would take it.
 No contract tool runs the optional `reader-bad` examples. The tests of the
 unit that reads the field exercise them.
 
-Where two versions share a document's key, a reader of both refuses a `bad` example only
-if it is bad as each version.
+Where two versions share a document's key and the value does not name its version, a reader
+of both refuses a `bad` example only if it is bad as each version.
 
 ## The schema
 
 JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
 `enum`, `const`, `pattern`, `minimum`, `maximum`, `minLength`, `maxLength`, `oneOf`,
 `$ref` (to a file under `contracts/`, by a path relative to the schema),
-`description`, and `additionalProperties` with a schema, for a map: v2's types have
+`description`, `default` (a note: no check reads it and no reader fills it in), and
+`additionalProperties` with a schema, for a map: v2's types have
 maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
@@ -143,7 +162,7 @@ pattern is v2's check of that field.
 
 ## Reserved unit names
 
-No directory under `units/` has one of these names. Where a contract holds a unit,
+No directory under `units/` or `libs/` has one of these names. Where a contract holds a unit,
 each stands for a part of a repository that is not under `units/`:
 
 | Name | What it is |
@@ -187,12 +206,15 @@ common shapes:
 | `health.v1` | the value: a reply's `value`, or `<command> health --json` |
 | `up.v1` | a whole message: `evt.<unit>.up` |
 | `alive.v1` | the value of `doc.<unit>.alive.<host>` |
+| `offer.v1` | the value of `doc.builder.offer.<host>`, `doc.tester.offer.<host>` or `doc.bridge.offer.<host>` |
 | `file.unit.v1` | the value: `unit.toml` read as JSON |
+| `file.lib.v1` | the value: `lib.toml` read as JSON |
 | `file.hub.v1` | the value: a `hub.toml` read as JSON |
 | `binding.v1` | the value: a worker's binding, a part |
 | `key-token.v1` | the value: one part of a key, a string |
 | `progress.v1` | the value: the body of an `evt.<unit>.progress` |
 | `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job |
+| `wait.v1` | the value of `doc.<unit>.wait.<item>` |
 
 ## The hub
 
@@ -612,6 +634,47 @@ If it stopped before the notes are sent, the author would get neither a new try 
 Until it stops, it asks nothing once the bridge no longer lists the ask.
 If it asks again before the note is admitted, the bridge refuses that note, since a later attempt is in force, and the new attempt sends its own.
 
+## Steps that an author names
+
+Which steps an `iterate` build runs (`req.builder.run.v2`, hgl-ai#7868):
+
+| Build | Steps |
+| --- | --- |
+| An author's with `manual` | the named `steps`, and what they and the named tests need |
+| An author's with named tests and no `manual` | those that `on` and `steps` select, and what the tests need, whatever its `on` |
+| The operator's with `manual` | exactly the named `steps` |
+
+An author's build is refused where a step that `manual` names, or one that has to be added,
+does not run on main.
+
+These settings of `builder` in `doc.rules.v2` are maps by host, then repository:
+
+| Setting | Value | Without an entry |
+| --- | --- | --- |
+| `author_steps` | the steps an implementor may name, among those that main runs | each step that main runs |
+| `author_step_slots` | builds with named steps at a time, within `test_slots` | `test_slots` alone |
+| `cargo_incremental` | a boolean | false |
+| `rust_seed_gib` | 0 to 4096 | 0, no seed |
+
+For example, where `test-programs` needs `generate` and `generate` needs `fmt`, the list
+`["test-programs"]` lets an author name the first alone, and all three run.
+
+`req.rules.set.v3` and `evt.rules.changed.v3` take a host of 32 characters with a repository
+of 100 for each. Their pattern also takes a short pair with a wrong host, such as one of 33
+characters, as an ordinary map key (`reader-bad`), and the schema cannot bound the keys of a
+map. So Rules has to check both names, also in a write of the whole section.
+
+Until Rules splits HOST.REPO for a setting, no edit of one pair works:
+
+- a value is refused;
+- a clear (`null`) removes nothing. Rules can answer `unchanged` while the setting stays in
+  force, so that answer is no proof of a clear.
+
+Rely on neither before Rules supports the pair. Until then write the whole `builder` section
+and read it back. A builder from before a setting ignores it and names it as unknown in
+`doc.builder.resources.v1`. Deploy the readers of `evt.rules.changed.v3` before Rules sends
+it, and the builder before a setting is made.
+
 ## Checking landing rules
 
 For edits requiring comparison under `doc.rules.v2` (`lander`, #7605),
@@ -944,13 +1007,60 @@ object with one key, its kind. One of each:
 - `waits_for` counts only in the `blocked` of a worker (`env.seat_parts.kind` is `worker`).
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
-- The operator can give a wait too, by a `req.coordinator.override` (hgl-ai#7240). Then
-  `said` names no event and no worker.
+- The operator can give a wait too, by `wait` of
+  [`override.coordinator.v6`](coordinator/override.coordinator.v6.schema.json), with the
+  same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
+  whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
+  both with hgl-ai#8002.
+- The coordinator may ask `req.forge.write` for one thing, `remove_label` of `blocked`.
+  The hub's right is of the subject alone, so the forge adaptor checks it (hgl-ai#8014).
+  Until then it refuses, and the coordinator does not ask.
 - `since` is the time at which the hub took the event or that request, as a wait is a
   duration.
 - An issue is over when its change has landed, a pull request when it is merged. Closed
   without that, it still holds the task, and the coordinator tells the controller once.
 - An event without `waits_for` means what it meant before the field came.
+
+## One record for each wait
+
+**The rule.** Each unit that holds an open item keeps exactly one record for it, with a
+debtor and an `until` in the future. Anything else, past a grace, is an alarm
+(hgl-ai#8270).
+
+The record is `wait.v1`, the value of `doc.<unit>.wait.<item>`. An item is open until it has
+ended. The unit that holds its next step writes the record. `<item>` is the kind and its
+parts, each a token in the form of `key-token.v1`:
+
+| `item` | Key |
+| --- | --- |
+| `{"task": {"repo": "demo", "issue": 12}}` | `doc.<unit>.wait.task.demo.12` |
+| `{"pull": {"repo": "demo", "pr": 40}}` | `doc.<unit>.wait.pull.demo.40` |
+| `{"message": {"id": "evt-0022-7c1e"}}` | `doc.<unit>.wait.message.evt-0022-7c1e` |
+| `{"pass": {"repo": "demo"}}` | `doc.<unit>.wait.pass.demo` |
+
+- `item` and `owed_by` are objects with one key, the kind, and both lists of kinds are open,
+  as in `waits_for` above. A reader refuses an object with no key or with two (reader check).
+  It keeps a record of a kind that it does not know, shows it as "other" and holds it to its
+  `until` as any other.
+- `since` is when the wait began. A retry keeps it, moves `until` and adds one to `tries`,
+  which begins at 0 and stays at 4294967295 once it is there. A wait for something else, or
+  owed by another, is a new one with its own `since`.
+- An `until` that has passed by more than the reader's grace is an alarm, whatever `then`
+  says. So is an open item that has had no record for longer than the grace, and a wait that
+  is too old by its `since`, however often `until` has moved.
+- An open item always has a next step, also while work on it runs: then the one who works
+  owes it. So the next wait takes the record's place, in one write. The unit deletes the
+  record only when the item has ended or another unit holds it. That a record is missing
+  never says that the item can go on.
+- `says` and `way` are for a person. A reader shows them as they are, takes neither apart and
+  never runs `way`.
+
+`waits` and `open_waits` of `doc.state.task.v1` and `.v3` may have `says`, `owed_by`, `until`
+and `way` in the same form. State folds each from an event that states it, never from a
+`wait.v1`. Each is optional: a row without them means what it meant before.
+
+**Rollout.** No unit writes or reads `wait.v1` yet. The kit's part comes with hgl-ai#8271.
+No event states the four fields of `doc.state.task` yet, and state writes none of them.
 
 ## Version drift, idle test queues, disk use and turns at the limit
 
@@ -994,7 +1104,8 @@ boot, or one without that evidence, is no running version.
    notifier runs: without it the check is off.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
-events that have them.
+events that have them. What of this is not done when v9 comes is done with v9: see
+**Rollout** under [the hub's store as a whole](#the-hubs-store-as-a-whole).
 
 ## A train held by the red build limit
 
@@ -1005,7 +1116,7 @@ for a person (hgl-ai#8013). Three contracts show it:
 | --- | --- |
 | `doc.lander.held.v1`, key `doc.lander.held.<repo>` | the watcher, and the notifier before it reminds |
 | `held` in a row of `cmd.lander.status.v1` | a person who runs `hgl-ai land status` |
-| `train_held` of `evt.watcher.stall.v7` | state and the notifier |
+| `train_held` of `evt.watcher.stall.v9` | state and the notifier |
 
 **The document** is there only while the train is held.
 
@@ -1028,9 +1139,8 @@ has another `since`, `spent`, `next` or `figure`: the later report takes its pla
 of `members` or `command` alone is not reported, so a reminder takes both from the document
 as it is then. The `--at` of a drop command can change so.
 
-v7 takes v6 whole by reference, so v6's schema stays as long as v7 does. Its reader checks
-are v6's and, for `train_held` as for the document: each member once, and `spent` and `next`
-together more than `figure` unless that is 0. The `reader-bad` examples show each.
+The reader checks of `train_held` are the document's: each member once, and `spent` and
+`next` together more than `figure` unless that is 0. The `reader-bad` examples show each.
 
 The examples follow one train of `demo`. `hold` needs 43 builds more with 20 of 24 spent.
 In `figure-raised-too-little` the figure is 40, so the document is replaced and a second
@@ -1042,21 +1152,21 @@ may come at any time before step 4.
 
 1. The cards (`design/v3/3-contracts.md`) name `doc.lander.held`: the lander's under Owns,
    the watcher's and the notifier's under Reads (hgl-ai#8019).
-2. State and the notifier read v7, with its reader checks. A notifier without it reads a v7
+2. State and the notifier read v9, with its reader checks. A notifier without it reads a v9
    as v2 and refuses it. Before a reminder of a `train_held` the notifier reads
    `doc.lander.held.v1`, to see whether the stall is over.
 3. A row of `urgent` in `doc.rules` names `train_held`. Without it the stall goes to the
    digest alone, with no reminder. Before step 4 the row matches nothing and does no harm.
 4. Once all of this and the lander's write are in place everywhere, the watcher consumes the
-   document and publishes `train_held` as v7. Its other kinds keep their versions.
+   document and publishes `train_held`.
 
-To go back, stop the watcher's v7 first. The readers stay while the hub holds such an event.
+To go back, stop the watcher's `train_held` first. The readers stay while the hub holds such
+an event.
 
 ## The size of a bucket
 
-`evt.watcher.stall.v8` adds `bucket_size` (hgl-ai#8072) and takes v7 whole by reference,
-with its reader checks, so v7's schema stays as long as v8 does. The limits are rows of
-`stall_limits` in `doc.rules.v2`:
+`bucket_size` of `evt.watcher.stall.v9` (hgl-ai#8072) tells of a unit's bucket past a limit.
+The limits are rows of `stall_limits` in `doc.rules.v2`:
 
 | Row | Absent |
 | --- | --- |
@@ -1076,11 +1186,11 @@ examples show each.
 1. The watcher card (`design/v3/3-contracts.md`) lists the hub's state of each unit's
    bucket under Reads and this stall under Guarantees, and its Never allows the defaults
    of this table (hgl-ai#8130).
-2. State (hgl-ai#8101) and the notifier (hgl-ai#8100) read v8.
+2. State and the notifier read v9, in the order of
+   [the hub's store as a whole](#the-hubs-store-as-a-whole). Both do today.
 3. The rules have an `urgent` row for `bucket_size` (hgl-ai#8131). Without it the alarm goes
    to the digest alone.
-4. The watcher reports `bucket_size` (hgl-ai#8073). Until then it keeps the versions that
-   it has.
+4. The watcher reports `bucket_size` (hgl-ai#8073).
 
 ## Full runs of a fixed main
 
@@ -1106,10 +1216,12 @@ set and refuses a `matrix` that misses a pair, has one that is not in the set, n
 a pair or an ID twice, or gives this request's pair another ID. A caller that wants
 less than a full run leaves `matrix` out. Such a request stays valid.
 
-The builder keeps the request, so each `doc.builder.build.v5` of the batch has the
-list in `asked.request.body.matrix`. Events do not repeat it: their reader takes it
+The builder keeps the request, so each build record of the batch has the list in
+`asked.request.body.matrix`, and that of a batch that a landing started in
+`asked.event.body.matrix`. Events do not repeat it: their reader takes it
 from the build record, by the build's ID. A refused request leaves no record, and
-the records of the other pairs still name it. Readers hold a batch to these rules:
+the records of the other pairs still name it. This list is the size of the batch for
+every reader, and nothing else is. Readers hold a batch to these rules:
 
 - It is complete only when each row of `matrix` has its build record, by ID, with a
   terminal build state and, where that has a handoff, a terminal test outcome. The
@@ -1121,11 +1233,16 @@ the records of the other pairs still name it. Readers hold a batch to these rule
 - A failure that a record holds counts at once, also in an incomplete batch.
 - Where a record of the batch has no `matrix`, or two records differ in it, the
   coverage is unknown. Unknown is never complete.
+- A batch speaks for the units in its `matrix` and for no other. A complete one covers
+  each of them in full, since the builder puts every recipe platform of a unit in the
+  list or refuses. It covers the repository only where the operator asked for it: that list
+  has every unit. A landing's list has the units that were opted in, and no record says
+  whether those are all. So its pass is told by unit, never as one of the repository.
 
 For example, `cli` on `linux-x86_64` passes its build and tests, and its request for
 `linux-arm64` is refused. The one record names both, so the batch is incomplete.
-The list says what to expect and permits nothing. An automatic start, whatever
-authorizes it (hgl-ai#7994), states the same list under the same rules.
+The list says what to expect and permits nothing. For a landing the claim permits
+([below](#automatic-main-runs-after-a-landing)), and the list is the claim's.
 
 The builder requires the hub-authenticated `operator` identity, and verifies that
 the requested head is the tip or an ancestor of the configured primary's
@@ -1161,7 +1278,8 @@ skip. Dependency skips or unfinished applicable work cannot count as a pass.
 A skipped test verdict requires no applicable steps. Main work carries no merge,
 gate, compile-only reservation, reuse claim or release authority.
 
-The builder persists `doc.builder.build.v5`, publishes `evt.builder.built.v5`
+The builder persists `doc.builder.build.v5`, or v7 after
+[the change-over](#one-version-for-both-starts), publishes `evt.builder.built.v5`
 after pass or fail and uses `evt.builder.not_run.v2` for work that cannot run
 or is stopped. On pass it reserves one tester run ID, records the full test
 plan, and keeps the matching artifact pack available through the test run.
@@ -1176,7 +1294,8 @@ keeps the complete `summary.v1` resource rows, including missing resources, and
 may omit the inventory only if there are no rows. Fetch the pinned artifacts
 by build ID and verify their digests under `file.tester.tests.v3`.
 The test record `doc.tester.run.v3` retains the verified passing event. The
-tester emits `evt.tester.run.v2` for lifecycle and `evt.tester.verdict.v3`
+tester emits `evt.tester.run.v2`, or v4 after the change-over, for lifecycle and
+`evt.tester.verdict.v3`
 after pass, fail or a plan with no applicable tests, and `evt.tester.not_run.v2`
 when tests cannot run or are stopped. A plan with no applicable tests ends as
 `skipped` with its reason and any recipe skip rows. The platform's outcome
@@ -1197,6 +1316,83 @@ the new run record and outcomes together. `req.tester.run.v1` remains a direct
 request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
+
+### The place of a tested commit on main
+
+`main_place` in the build record and its outcome events orders the tested commits of a
+repository for good, without landing events and without a clock (hgl-ai#8050). A place is
+the number of commits on main's first-parent line from the root up to and with the commit.
+Count on the full history, without grafts or replace refs.
+
+Places compare only on one line. A push straight to main can take it to a tip whose
+first-parent line does not hold the old tip, and a forced push can drop commits. After
+either, a newer commit may have a lower place, so a new line starts, and a line only goes
+forward. A push of several commits whose first-parent line holds the old tip stays on the
+line. The builders of all hosts share `doc.builder.main-line.v1`, one per repository, and
+its `line` goes into each record. At each admission, before the build ID is claimed or, for
+a landing, before `doc.builder.main-batch.v1` is created, the builder reads it, then fetches
+and observes the primary's main, in this order, and compares the observed tip with the
+stored one:
+
+| The observed tip | The document |
+| --- | --- |
+| No document yet | Create it with a new `line` ID, the observed tip and its place |
+| Is the stored tip | Stays. The place counts on the stored `line` |
+| Has the stored tip on its own first-parent line | Same `line`, with the observed tip and its place |
+| Any other, also one behind the stored tip | A new `line` ID, the observed tip and its place |
+
+- No row takes a tip observed before that read. Main may have moved back since, and another
+  builder may have started a new line on which that tip never was.
+- The tip observed then is `main_head`. Check the membership of `head` against it, and refuse
+  as above if that fails: a forced push may have dropped `head` since an earlier look. A
+  landing then gets no claim.
+- Each write is by revision. If it fails or its answer is lost, begin again with the read, and
+  observe main again after it. Where a line starts, take another new ID.
+- The place is part of the admission. An exact replay returns it as stored, and nothing adds
+  or changes it later. Each outcome event copies it from the record.
+- For a landing the claim is the admission. It holds `main_head` and `main_place`, and each
+  build record of the batch copies both, also where another host resumes it later. Where the
+  claim has no `main_place`, its records have none.
+- If the history or the document cannot be read or written, the build goes on without
+  `main_place`. A missing place never refuses or holds a build; only failed membership does.
+  A landing for which main itself cannot be read stays undecided, as below.
+
+`main_place.main_head` is always there. `main_place.head` is left out where the head came in
+by another parent of a merge: such a head is on main but has no place on the line. Where
+`head` and `main_head` are the same commit, both places are there and equal.
+
+**Order.** A reader takes `main_place` from `doc.builder.build.v5`, `doc.builder.build.v7` or
+their outcome events. For a test result it takes that of the build that the result names. Any
+record of the same repository and line may give a commit's place.
+
+| Two different commits of a repository | Order |
+| --- | --- |
+| Both have a place on one line | The higher place is newer |
+| One has none, and the other's place is that of the first's `main_head` or higher, on one line | The one without a place is older |
+| Any other | Unknown |
+
+These are faults, and the order of those records is unknown: a `head` above its `main_head`,
+one place for two commits of a line, two places for one commit of a line, and no `head` place
+where `head` is `main_head`. Show unknown as such, and never settle it by the time of a
+request, the order of arrival or a build ID. A test of an older commit that ends after that
+of a newer one changes nothing: the newer stays the newest tested.
+
+**Lag.** The reader takes main's current line from `doc.builder.main-line.v1`. For a commit
+with a place on that `line`, the document's `place` less the commit's is the number of
+commits that main gained after it, up to the document's `tip`. For a head without a place,
+count from its own `main_head` on that line, which gives a lower bound. The lag counts
+commits, also those pushed without a landing, so it is no number of landings. No builder may
+have seen what came after that tip: call the lag "at least", as of that tip, unless main is
+known to stand there still.
+
+Subtract only if the document's `place` is at or above each place in the record. A document
+read before the build was admitted may be behind: read it again. The lag to today's main is
+unknown where the document is still behind or cannot be read, without `main_place`, for a
+commit placed only on an earlier line, and for a record with a fault named above.
+
+**Rollout.** The field is optional, so the versions stay, and a record without it is valid
+with its order unknown. The readers of hgl-ai#7984 and hgl-ai#7985 take it before the
+builder's main writes are switched on.
 
 ### Automatic main runs after a landing
 
@@ -1250,9 +1446,11 @@ checks no more. Else, before it claims, it checks that:
 
 It then creates `doc.builder.main-batch.v1` under the repository and `head`, only if it
 is absent, with the landing whole, its place, and for each build an ID that no other row
-has. That one write is the claim, before any build record, event or work. It is never
-changed. Before the write and on each read the builder refuses a claim that has the same
-unit, platform and arch twice, or an ID twice. Two units can share a platform pair.
+has. `builds` is every recipe platform of each listed unit, and no other unit: for example,
+with `cli` opted in and `forge` not, the platforms of `cli`. That one write is the claim,
+before any build record, event or work. It is never changed. Before the write and on each
+read the builder refuses a claim that has the same unit, platform and arch twice, or an ID
+twice. Two units can share a platform pair.
 
 | Landing | Result |
 | --- | --- |
@@ -1271,24 +1469,88 @@ A claimed batch runs to its end at its `head`, also when main moves or the setti
 When to claim, and so how landings close together become one batch, is hgl-ai#7982's.
 An operator's batch of the same commit is separate: neither stands for the other.
 
-Each build is persisted as `doc.builder.build.v6`, which names the landing in
-`asked.event`. `doc.builder.build.v5` remains for the operator's request. Before acting on
-a v6 record, the builder matches its batch, repository, `head`, unit, platform pair and ID
-to the claim, and refuses one that is not there. The tester matches the event to the build
-record, as above, and reads no claim. `ask` is the landing's envelope ID in the record and
-in each outcome.
+Each build is persisted as `doc.builder.build.v7`, which names the landing in
+`asked.event`. Its `asked.event.body.matrix` is the claim's `builds`, whole and the same in
+each record of the batch. Before acting on such a record, the builder matches its batch,
+repository, `head`, unit, platform pair, ID and `matrix` to the claim, and refuses one that
+differs. The tester matches the event to the build record, as above, and reads no claim.
+`ask` is the landing's envelope ID in the record and in each outcome.
 
-For a run whose build record has `asked.event` the tester emits `evt.tester.run.v3` for
-lifecycle, with `by` `builder` at the start. `evt.tester.run.v2` remains for the operator's
-runs. Everything else above holds unchanged: the fixed checkout, the platform checks, the
+The tester emits `evt.tester.run.v4` for lifecycle, with `by` `builder` at the start.
+Everything else above holds unchanged: the fixed checkout, the platform checks, the
 steps, the handoff, `evt.builder.built.v5`, `evt.builder.not_run.v2`, `doc.tester.run.v3`,
 `evt.tester.verdict.v3` and `evt.tester.not_run.v2`. The landing's issue, pull request and
 task go into no build, event or run. The batch is no proof for a landing, a gate, a
 release or a roll.
 
-Turn the setting on only once the tester and the other readers of main builds read
-`doc.builder.build.v6` beside v5, and the readers of main runs read `evt.tester.run.v3`
-beside v2. A reader tells the build records apart by `asked.event` and `asked.request`.
+### One version for both starts
+
+`doc.builder.build.v7` and `evt.tester.run.v4` hold a main run whoever started it
+(hgl-ai#8448). A writer never chooses a version by who asked: it writes the old one for
+every main run, and after its step below the new one for every main run.
+
+| | Operator | Landing |
+| --- | --- | --- |
+| `doc.builder.build.v7` | `asked.request` | `asked.event` |
+| `by` of `evt.tester.run.v4` at the start | `operator` | `builder` |
+
+1. Every reader of main builds takes `doc.builder.build.v7` beside v5: the builder, the
+   tester and the console. Every reader of main runs takes `evt.tester.run.v4` beside v2;
+   today no unit reads v2. A reader takes the version from the message, never from the
+   other content: a record is v7 where its `v` is 7, and then v7 alone judges it, never v5 in
+   its place. An event has `env.v`. With any other `v`, or none, a record is older. In v2 to
+   v4, and in the v5 that the builder writes, `v` is 1: that is v2's `BUILD_VERSION` and not
+   the version of the contract. Which of v2 to v5 such a record is, a reader finds as it does
+   today, until hgl-ai#8517. The two starts are told apart by `asked`, not by the version.
+2. The builder writes v7 and the tester v4, each for the operator's runs too. An open v5
+   record is finished as v5. Each keeps the old version in `provides` while a unit consumes it.
+   The bucket keeps a record without an age limit, so the builder also rewrites each ended v5
+   record as v7, by [the rules below](#the-v5-records-that-are-left).
+3. Only then may `builder.main_after_landing` be turned on. Before it no version that is
+   written can hold such a build.
+4. Each reader drops v5 once [nothing of it is left](#the-v5-records-that-are-left), and run
+   v2 14 days after the last host's tester writes v4. Then the builder takes v5 and the tester
+   v2 out of `provides`, and only after that a change of the contracts deletes them.
+
+They replace build v6 and run v3, which held a landing's runs alone and which no unit named.
+Run v3 is gone. Build v6 stays while a test of the kit loads its example (hgl-ai#8777), and the
+next change of the contracts after that deletes it. No unit writes or reads it.
+Builds and runs that are not of main keep their own versions, by the exception in
+[when a version goes](#when-a-version-goes), until hgl-ai#8517 brings all to one.
+Each version's description says which builds or runs carry it.
+
+### The v5 records that are left
+
+A v5 record is one that has `purpose` `main`, whose `v` is not 7, and that v5 takes. After its
+start the builder scans the whole bucket `doc_builder` for them, and again until a scan finds
+none. It rewrites each ended one, and an open one once it has ended:
+
+1. `v` becomes 7. An `asked.event` beside `asked.request` goes: v5 does not know that field
+   and the operator's request is what it rests on, while v7 takes one of the two. All else
+   stays.
+2. The result must pass v7 before it is written, and is written by the revision that was read.
+   At another revision the builder reads the record again. Every record that v5 takes passes
+   after rule 1. One that does not shows a fault of the rewrite: it stays as it is, counts as
+   left, and health names it.
+
+A main record whose `v` is not 7 and that v5 refuses, such as one with `asked.event` alone, is
+no v5 record. It stays as it is and does not count as left: no reader takes it as v5, so none
+loses it. The builder's health names it and why.
+
+Health gives the last whole scan: its start, its end and how many v5 records it left. A scan
+that stopped or could not read a record is not whole, and says so.
+
+No reader drops v5 before both of these are shown in its pull request:
+
+- Every host that has a builder has switched: its new builder, which writes v7, has started and
+  the old one there has ended. The `unit.toml` installed there does not show that, since in a
+  roll the old builder takes builds until it is told to stop. A host that is off or cannot be
+  read counts as one that writes v5, until it is seen to have switched or is no host of the
+  fleet any more.
+- A whole scan that began after the last of them had switched left none.
+
+Evidence that is missing, older or not whole holds the step. That no builder reports a v5
+record is no evidence.
 
 ### The controller's note of a failure
 
@@ -1315,6 +1577,8 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
 | `tests` | `demo-main-linux-tests-01` |
 | `build` | `demo-main-macos-build-01` |
 | `test-in-failing-step` | `demo-main-linux-tests-02` |
+| `named-steps` ("The escalation") | `demo-main-steps-tests-01` |
+| `named-steps-no-earlier-pass` | `main-steps-built-clippy` |
 
 **What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 
@@ -1342,6 +1606,8 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
   not rest on this: once the step passed, its next failure is told.
 - Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
   an older main than the newest one counted for the same unit and pair.
+- A run of named steps ("Named steps on main") is no full run. It neither starts nor ends a
+  streak and moves no last known pass.
 - One decision has every streak that starts with one outcome. A later main that fails in
   the same steps and tests has no decision. One with other failures has a decision for those.
 
@@ -1387,8 +1653,8 @@ tree, no round end, and a new session. The note gives the controller no new righ
 - It may read, and use the commands that its role already has, such as `rules set`.
 - It sends no note. `coordinator again` is refused, since there is no escalation and no
   worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
-  failure is a result. Only the operator, or the builder after a landing, starts a run of
-  main.
+  failure is a result. Only the operator, or the builder after a landing, starts a full run
+  of main.
 - It ends with a finding: what it did, or what it could not do and who can. That is the
   summary of the turn. Nothing waits for it, and it ends no streak.
 
@@ -1401,6 +1667,279 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## Named steps on main
+
+When one failure shows in several tasks, the coordinator asks whether it is on main too
+(hgl-ai#7241). Nothing lands because of the answer.
+
+| Contract | What it says |
+| --- | --- |
+| `req.builder.main-steps.v1` | The coordinator's request: named steps of one recipe, for one unit and platform pair, at a commit of main |
+| `doc.builder.main-steps.v1`, `evt.builder.main-steps.v1` | The build's record and its end; `main-steps-build.v1` has the fields of both |
+| `doc.tester.main-steps.v1`, `evt.tester.main-steps.v1` | The same of the run, where the steps are tests; `main-steps-test.v1` has the fields of both |
+| `override.coordinator.v6` | The operator's ruling, by the way `main-fault`: it is main, or it is not |
+| `note.main-failure.v1` | The escalation |
+
+**Authority.** The request has a name of its own, so the hub lets the coordinator alone send
+it, and the coordinator gets no right to `req.builder.run`. A full run stays the operator's
+(`req.builder.run.v4`) or the builder's own after a landing ("Automatic main runs after a
+landing"). This request starts neither, and needs no opt-in of the repository.
+
+**Admission.** As for v4 ("Full runs of a fixed main"): the authenticated sender, here
+`coordinator`; `head` as the tip or an ancestor of the primary's `refs/heads/main`, with the
+tip seen in `main_head`; the requested pair as one of the unit's, resolved as there; and
+`main-envelope.v1`, whose `about` agrees with the body. The request is no batch and has no
+`matrix`. The builder also refuses:
+
+- no step, more than 16, one twice, or a step that the recipe at `head` does not have or
+  leaves out on this pair;
+- `checks-change`, which judges a change against its base. Main alone is no change. The other
+  built-in checks can be named with `part` `build`.
+
+What only shows after acceptance ends as `not-run` with the cause `invalid-request`.
+
+**Replay.** As for v4. The build ID is claimed in one write with the request and the admission.
+The same envelope ID, build ID, sender and body get the recorded acceptance, and unfinished
+work goes on under the same record. Another request under either ID is refused. Only a pass with
+`part` `test` reserves a run ID: in its record, before the event goes out. Recovery uses it again.
+
+**What runs.** The named steps and what they need, from the recipes at `head`:
+
+- `build`: the named steps and, through `needs`, each step that they rest on.
+- `test`: the steps of a compile-only build, then the named test steps and the test steps that
+  they rest on, each once.
+
+A named step runs whatever its `on` and `paths` say, since it may have failed in a Ready or a
+gate. `platforms`, `arch` and what the recipe leaves out still hold. A step that reads a base
+gets none. The record and the events have a row for each of these steps and for no other.
+
+**The checkout.** Every host checks out exactly `head`, also when main has moved, and
+`checkout_sha` equals `head` wherever it is present. The builder reserves no run and hands nothing
+over from another checkout: it ends as `not-run`, without `checkout_sha`. The tester refuses a
+handoff with another `checkout_sha`, and the coordinator takes no answer from such an outcome.
+
+**Order.** It starts only while no gate, group compile or Ready work waits that the host could
+take, at the builder and at the tester. It may be paused or stopped for such work, and holds up
+no landing.
+
+**The handoff.** Only a pass with `part` `test` has one. The tester takes it as v4's: it checks
+the sender and matches the event to `doc.builder.main-steps.<build>`. It fetches the pack by
+build ID, which `req.builder.artifact` serves for these builds too, as the two `log` requests
+serve their logs. `again` and `cancel` of both units refuse these IDs. There is no
+`evt.tester.run`.
+
+**Progress.** The build and the run state theirs as any other, in `evt.builder.progress.v1` and
+`evt.tester.progress.v1`, under their own ID and with no task. Every `evt.builder.main-steps`
+ends the build's, and every `evt.tester.main-steps` the run's, whatever its status. A reader
+that keeps such progress clears it on these.
+
+**The answer.** It is about the named steps alone. The same key as in "What counts" is used.
+
+| On main | Where |
+| --- | --- |
+| A build step fails | Its row says `fail` |
+| A test step fails in itself | Its row says `fail`, and `tests.failures` names no test of it. An entry with the step's own name names none |
+| A step passes | Its row says `pass` |
+| A test fails | The row of its step says `fail`, and `tests.failures` has the test under that step |
+| A test passes | The outcome proves it, by the rules of "What counts" |
+| Not known | Anything else, such as a build that failed before the named test steps, a step that was only needed and failed, or, for a test step's own failure, a `fail` in which a test is named |
+
+`tests.failures` has the step, the name and the message of each failed test, as a Ready's has.
+
+**No answer.** A refusal, `not-run`, `stopped`, "not known" or no end in the coordinator's own
+time leaves it with today's send-backs. It does not ask again for that failure at that commit.
+An end that comes later changes nothing. A request that waits on the hub past `env.until` is
+refused as late.
+
+**How it differs from a full run.** The outcome of a full run, whoever started it, has a row for
+every step of the recipe, and a pass says that main passed on the pair. This one says nothing of
+the steps that it does not name. So its events and records have names of their own, and no
+reader of `evt.builder.built`, `evt.tester.verdict`, `doc.builder.build` or `doc.tester.run`
+meets it. It neither starts nor ends a streak of "The controller's note of a failure", and it is
+no "tested up to" commit. It is proof for no landing, gate, Ready or release, and no other work
+reuses its result.
+
+### The operator's ruling on a fault of main
+
+`override.coordinator.v6` has the way `main-fault`. Its `item` is the failure's key: the
+repository, the unit, the platform pair, `part`, the step and, where one is named, the test.
+Without `test` it is the step's own failure, in which no test is named, and it covers no named
+test. `value.ruling` is `main` or `not-main`. A reason is required, and the override's record
+keeps it. The latest ruling on a key holds, and it outranks each answer from main up to then.
+
+- `main`: the coordinator holds the send-backs for that failure, as after a failure on main, and
+  asks for no run first. It ends with a later ruling, or when the failure is known to have passed
+  on a newer main than the newest landed one at the ruling. It sends no escalation, since a
+  person knows already.
+- `not-main`: the tasks held for that failure go back as today. For one window of hgl-ai#7241
+  (the setting, 2 hours by default) from the ruling the coordinator neither asks nor holds for
+  it, whatever an open request answers.
+
+A task with another failure beside it goes back for that one, whatever the ruling.
+
+### The escalation
+
+`note.main-failure.v1` carries it, with its decision, as for a full run. The failure is main's,
+so the note has the repository and the tested head, and no task. `note.escalate.v1` needs one
+task and would open the topic of that one alone.
+
+- One outcome that makes the coordinator hold tasks has one decision and one note. Their ids
+  come from the `env.id` of that `evt.builder.main-steps` or `evt.tester.main-steps`, as in the
+  table of "The controller's note of a failure".
+- The first line ends in `named steps`. Then come the steps and tests that failed, each with
+  its last known pass, the held tasks with their runs, and the landings. The tasks are text:
+  nobody reads them from there, and the coordinator keeps its own list. What is cut for length
+  is counted, here too.
+- The landings are those after the oldest last known pass among the entries, up to the tested
+  head, and their line names that pass. An entry with none does not count for this. Where no
+  entry has one, the line is `Landings not listed: no earlier pass known.`, as in the example
+  `named-steps-no-earlier-pass`.
+- Its order and replay, the controller's turn and the readers that have to come first are those
+  of that section. It has no streak to save. A full run that fails in the same way is told on
+  its own account.
+
+**Rollout.** The builder and the tester take the request and the handoff first. Then the
+coordinator asks (hgl-ai#7241).
+
+The ruling needs only the coordinator, by a change-over of its override ("When a version goes").
+v6 has every way of v2 to v5, so the version follows from no way:
+
+1. The coordinator takes v6, each way of it that it serves, beside what it takes today. `wait`
+   and `unwait` (hgl-ai#8002) come in v6 alone: nothing reads or writes v5.
+2. Its command writes v6 for every way.
+3. v2 to v4 go from its code.
+4. A later contracts change deletes v2 to v5.
+
+## The hub's store as a whole
+
+A full store refuses every write, so all units stop at once. `hub_store` of
+`evt.watcher.stall.v9` says so early, for the file store and the memory store each
+(hgl-ai#8414).
+
+**Source.** `/jsz` on the hub's monitor port, at the address `[hub_store] monitor` of the
+host file. It gives the use and the limit of each store and the size of each stream. The
+watcher runs on the hub's host and needs no right on the hub. A store without a limit is not
+judged.
+
+| Level | Reported when | Over when |
+| --- | --- | --- |
+| `high` | the store is at `hub_store_percent` or more | it is below that share |
+| `critical` | it is at `hub_store_critical_percent` or more, or full in less than `hub_store_full_within` | it is below that share and no longer full within that time |
+
+`critical` can come without `high`, where a store below the first share grows fast. The key is
+store and level, so a store has at most two incidents. Each is reported once and not repeated
+while it holds, also where its figures or the row in `limit` change. No event says that it is
+over: after that, a new crossing is a new event.
+
+The rows are in `stall_limits` of `doc.rules.v2`. Where one is absent, its default holds:
+
+| Row | Default |
+| --- | --- |
+| `hub_store_percent` | 70 |
+| `hub_store_critical_percent`, above the first | 90 |
+| `hub_store_full_within`; zero: the time left is not judged | 6h |
+| `hub_store_growth_over`, more than zero | 30m |
+
+Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour. The
+watcher judges the time left, and works out `hours_left`, by the growth before any rounding.
+`growth_bytes_per_hour` is that growth rounded up to a whole byte, so a store that grows, however
+slowly, has at least 1.
+Until the watcher has figures for that long, also after a restart, `growth_bytes_per_hour` is
+absent, and the time left raises no alarm and ends none. Figures that cannot be read also
+do neither. `hours_left` is there only where the store grows, in whole hours rounded down: 0
+is less than an hour.
+
+The schema cannot say these, so the reader checks them: `largest` has at most three streams,
+largest first, and the second share is above the first, with the default for an absent row. A
+watcher that finds rules with shares in another order takes both defaults. The `reader-bad`
+examples show each.
+
+**The version.** v9 stands alone, as [the version rule](#when-a-version-goes) asks: it has
+each kind of v8, with the same fields, meaning and reader checks (the three sections on v6, v7
+and v8 above), and refers to no older version. No unit writes v7 or v8, so the hub holds
+neither: where the rollouts above have a unit read or write one of them, it takes v9, in the
+order below.
+
+**Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
+version rule. Each step is installed before the next one lands.
+
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6 for
+   replay of what the hub still holds. State (hgl-ai#8426) and the notifier (hgl-ai#8415) do so
+   now and name neither v7 nor v8, so four versions are named across all `unit.toml`.
+   Both v9 readers must be installed before the watcher provides or writes v9 in step 2.
+2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
+   its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
+   and v6. A kind whose own rollout is not done is not reported yet.
+3. 14 days after step 2 the last v2, v4 and v6 have left the stream. Then, by hgl-ai#8518,
+   State and the notifier drop them from `consumes`, after them the watcher from `provides`,
+   and the next contracts change deletes each version that no `unit.toml` names.
+
+Before step 2 too:
+
+- The watcher's card (`design/v3/3-contracts.md`) lists the monitor port under Reads and this
+  stall under Guarantees, and its Never allows the defaults above (hgl-ai#8417).
+- A row of `urgent` in `doc.rules` names `hub_store` with the level `critical`, in the
+  defaults and in the rules in force (hgl-ai#8416). Without it the alarm goes to the digest
+  alone.
+
+What deploy makes of this order:
+
+- It holds a watcher that drops a version from `provides` while an installed or kept reader
+  consumes it. So in step 3 `provides` loses a version after the readers do, and that roll can
+  wait until no reader keeps a version from before.
+- No version of the watcher may provide v9 before step 1 is installed on every host. Once one
+  that does is wanted, deploy holds each reader of v9 until that watcher is installed, and the
+  watcher would go first. Until then nobody provides v9, which holds no reader.
+- To go back from step 2, a new version of the watcher writes the older versions again and
+  keeps v9 in `provides`. The 14 days start again once v9 alone is written.
+
+## Programs of landed main in a turn
+
+An implementor or a reviewer can run programs of its repository that were built from landed main (hgl-ai#7877).
+`turn_programs` in `doc.rules.v2` names them, and no code names a repository or a tool.
+
+It takes from a kept resource (`resource.v1`) the tar and its digest, and has a record of its own.
+A resource's key names its inputs and no commit, a change's build can fill the store where its inputs are main's, and its producer has no network.
+An author has to know the commit, and nothing that a change's build wrote may reach another's turn.
+
+**The builder** writes `doc.builder.program.v1`, one document for a repository, platform and name.
+
+- It looks at the tip of the configured primary's `refs/heads/main` at each `evt.lander.landed` of the repository, at its own start, when the setting changes, and at least once in each quarter of `max_age_hours`.
+  The event only says when to look. The commit comes from that branch, never from a message.
+- Where the tip is `kept.main_sha` and the row's `unit`, `step`, `file` and `with` are those of `kept`, no build is needed while `kept.host` has the bytes:
+  - Only the builder of `kept.host` writes `current_at` alone, and only while it has the bytes of `kept.digest`. Where it has lost them, it builds the tip again.
+  - Another builder of the platform builds the tip again once `current_at` is older than half of `max_age_hours`.
+- In those two cases, and wherever the tip or one of the four fields differs, it claims `trying` by revision and builds the tip: `step` and what that needs, by the recipe of that commit.
+  A tip that comes meanwhile is built next, and those between are left out. Gates and Ready builds go first.
+- The build has a checkout and a build directory of its own. It reads no cache, artifact or resource that a change's build can write.
+- It takes no output of another build, also not of a gate or a Ready with the same tree.
+- Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it only removes its `trying`.
+- The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
+  Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
+- It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
+
+**The bridge** reads the rules and the document when a turn starts, for its host's platform.
+
+- It takes `kept` only where the four fields are still the row's and `current_at` is not older than `max_age_hours`.
+- It fetches by `req.builder.program.v1`, checks size and digest, and unpacks into a directory named by the digest. It refuses a link, a special file and a path that climbs.
+  A later turn uses the same directory. It goes when no turn uses it and no document names it.
+- It has no right to `req.builder.artifact`, so it can fetch no change's build.
+- Whatever is missing, too old, refused or late, the turn starts, and its row in `request.programs` has `missing`.
+
+**Roles** gives the turn read access to `dir`.
+
+- Roles makes one directory for the turn, which the turn cannot write, with one entry for each row that is there, called `name`. It comes last on PATH, so that it hides no other command.
+  No directory of a tar is on PATH. So a file of `with`, or any other file beside a program, is never a command, also not where another row has its name and is missing.
+  Examples: `turn-programs-companion-has-the-name-of-a-row` in `doc.rules.v2`, and the two `programs-companion-…` in `cmd.roles.turn.v3`.
+- An entry starts `dir`/`file` by that path, with the arguments as given, so the program finds its `with` at the same relative places.
+- Where the name is on PATH already, roles makes no entry and says so.
+- The program runs inside the turn's own cap. Its HOME, caches and temporary files are in the turn's folder.
+- The prompt has one line for each row: the name, what it is for, the first 12 digits of the commit, the age, and that the author's own change is not in it. For one with `missing` it has the name and the reason.
+
+Order of the parts: these contracts, rules (hgl-ai#7884), the builder (hgl-ai#7881), the cards of `design/v3/3-contracts.md` (hgl-ai#7892), roles (hgl-ai#7882), the bridge (hgl-ai#7883), and then the setting.
+A rules from before its part refuses the key. Its part also keeps the key to the owner and the operator, and refuses two rows with one `name`, which would share one document.
+Before the bridge's part no request has `programs`. A roles from before its part ignores the field.
 
 ## Rights follow the names
 
@@ -1683,16 +2222,30 @@ producer for compile ahead.
    packing, built-in checks or test steps. A producer may itself emit an
    archive. Require neither a test inventory nor a release plan.
    In `group-build-only.json` the train runs `generate` then `build`.
-   The four `build-only.json` examples show the corresponding exchange.
+   The `build-only.json` examples of `req.builder.compile.v1`,
+   `evt.builder.compiled.v1`, `doc.builder.compile-receipt.v1` and
+   `landing-attempt.v8` pair with
+   `doc.builder.compile.v1.examples/ok/with-publish-bound.json` at
+   revision 870 (`after` 4000, original `seq` 4001) to show the
+   corresponding passing exchange. Keep the published
+   `doc.builder.compile.v1.examples/ok/build-only.json` unchanged as
+   readable legacy data without `publish_bound`, which cannot prove a
+   compile gate.
 
 Only the lander sends the request. Bind `env.about` to the repository,
 tip, last PR and its task as for a train build. Use the ordinary build
 acceptance reply with the id. Save the request before sending. Keep one
 id per job across placement and redelivery, refuse conflicting reuse.
 Publish `evt.builder.progress.v1` under the job id during compilation.
-Persist `doc.builder.compile.v1` by id before publishing its exact
-`evt.builder.compiled.v1`. Recover publication with the same event id.
-State clears progress for that job on every compiled outcome.
+Before publishing `evt.builder.compiled.v1`, read EVT stream state and
+persist create-only `doc.builder.compile.v1` by job id with a fresh,
+unique `event.env.id` and `publish_bound` (`created`, `after`). After
+publishing the exact stored event, write create-only
+`doc.builder.compile-receipt.v1` at
+`doc.builder.compile-receipt.<event_id>` for every outcome (`pass`,
+`fail` and `not-run`). Recover publication and receipt creation as under
+First-publication receipt below. State clears progress for that job on
+every compiled outcome.
 Report the actual executed rows. A failed command ends in `fail`.
 After acceptance, `not-run` requires a reason and a `not_run_cause`.
 
@@ -1705,6 +2258,117 @@ Only `invalid-request` stops and alarms. For either other cause the
 lander may ask again with a fresh id. Only a complete pass carries proof.
 No tester starts or issues a verdict for this event. Neither a kept gate
 nor a named program request can use this record.
+
+### First-publication receipt
+
+`doc.builder.compile-receipt.v1` (key `doc.builder.compile-receipt.<event_id>`)
+durably ties each `evt.builder.compiled.v1` event and job to its original
+EVT sequence across EVT retention gaps (#8726). Together with create-only
+`doc.builder.compile.<job_id>`, it enforces a one-to-one mapping between
+`job_id` and `event_id`.
+
+- **Writer:** only the executing builder (`builder.<host>`, matching
+  `doc.builder.compile.<job_id>` `event.body.host` and `event.env.sender`).
+  Write create-only (`doc_create`), once; never update or delete.
+- **Readers:** the Forge receiver verifies the receipt directly from
+  `KV_doc_builder` under the bound `KV_doc_builder` stream identity; the
+  builder checks it before recovery; the lander may read it before citing
+  a compile pass (skipping replays and replacing `unproved` jobs with a
+  fresh job id). No change to `hub.toml` is needed: builder already writes
+  `doc.builder.>` and reads `EVT`, receiver already reads `KV_doc_builder`
+  and `EVT` by sequence, and lander gains read access via `unit.toml`.
+- **Continuity and certification (normal write and recovery):** both
+  normal publication and recovery certify original publication by one
+  rule, requiring `publish_bound` (`created`, `after`) on
+  `doc.builder.compile.<job_id>` to prove continuity with the original
+  publication attempt. Missing `publish_bound` (unknown origin) or EVT
+  stream recreation (`now.created != publish_bound.created`) never
+  certifies `proved`—even when the replacement EVT stream is intact from
+  sequence 1 and `publish` returns `duplicate: false`. For example, a
+  pass can land on stream A at 5, lose its acknowledgement, and retry on
+  replacement stream B at 9 after a failure at B:7; B holds no earlier
+  copy, so continuity with A is unprovable. On recreation or missing
+  `publish_bound`, record `status: "unproved"` (for example,
+  `doc.builder.compile-receipt.v1.examples/ok/unproved-evt-recreated.json`),
+  refuse any citation of that job, and require a fresh job id.
+- **Certifying a candidate sequence `S`:** after publishing the exact
+  stored event on the normal path (or after recovery publishes when no
+  earlier copy was found), first check whether
+  `doc.builder.compile-receipt.<event_id>` already exists (verify
+  matching `(job_id, event_id, host, compile_rev)` and keep an existing
+  `proved` or `unproved` receipt without overwriting). Otherwise require
+  `publish_bound` present (`floor = publish_bound.after`,
+  `C = publish_bound.created`), current EVT `created == C`, `S > floor`,
+  and `first_seq <= floor + 1`. Scan `evt.builder.compiled` in ascending
+  order across `(floor, S]` while checking for interior deletions and
+  matching `env.id == event_id` or `body.job.id == job_id`. This prevents
+  a delayed writer that resumes after recovery published at 5 (and
+  crashed before writing the receipt) from certifying a post-window
+  republication at 9 over a failure at 7 once 5 expires.
+  - If an interior deletion precedes any match, or `created != C`, or
+    `first_seq > floor + 1`, or `publish_bound` is absent, create the
+    receipt with `status: "unproved"` and a concise `reason`; never
+    certify `proved`. If `publish` returned `duplicate: true`, confirm
+    the exact saved event is retained in EVT before settling delivery
+    (keeping delivery pending to retry with the same `env.id` if the
+    duplicate place was deleted).
+  - Otherwise let `S_orig` be the earliest match in `(floor, S]` with
+    `(floor, S_orig]` intact. Verify exact stored event equality
+    (`env.fixed()` and `body` equal) at `S_orig` and at every subsequent
+    match in `(S_orig, S]` (including `S`). If any match has conflicting
+    content, alarm and create `status: "unproved"` (never `proved`).
+  - Re-verify EVT `created == C` and intact `(floor, S_orig]` after
+    reading, then create `doc.builder.compile-receipt.<event_id>`
+    create-only (`doc_create`) with `status: "proved"`, `job_id`,
+    `event_id`, `host`, `compile_rev`, `evt_created: C` and
+    `seq: S_orig`. On `Conflict`, accept only an identical `proved`
+    receipt at `S_orig` or an existing matching `unproved` receipt;
+    never overwrite or delete.
+- **Lost-receipt recovery:** when `doc.builder.compile.<job_id>` has an
+  unsettled publication or receipt obligation (for example, crash after
+  persist or after publication and before receipt creation), check
+  `doc.builder.compile-receipt.<event_id>` first:
+  - If `status: "proved"` is present, verify matching
+    `(job_id, event_id, host, compile_rev)` and stop without
+    republishing, then settle recovery.
+  - If `status: "unproved"` is present, verify matching
+    `(job_id, event_id, host, compile_rev)` and keep the receipt
+    permanently `unproved` (never overwrite or delete it). While terminal
+    delivery has not yet been confirmed, ensure idempotent delivery of
+    the exact saved `evt.builder.compiled.v1` with the same `env.id`
+    before settling recovery so state always clears progress
+    (`design/v3/3-contracts.md`, What holds for every contract, points 5
+    and 7): skip publish only if `fetch(event_id)` already finds the
+    exact saved event retained (alarming on conflicting content);
+    otherwise publish with the same `env.id`. If `publish` returns
+    `duplicate: true`, confirm via `read_at(place)` (or `fetch(event_id)`)
+    that the exact saved event is actually retained in EVT (alarming on
+    conflicting content); a duplicate acknowledgement for a deleted place
+    stores no event, so if missing, do not settle—keep delivery pending
+    and retry with the same `env.id`, leaving the receipt permanently
+    `unproved`.
+  - If the receipt is absent, retry on transient hub errors without
+    writing any receipt. If `publish_bound` is absent, EVT `created`
+    differs from `publish_bound.created`, or `first_seq > floor + 1`,
+    create the `unproved` receipt first, then run the `unproved` delivery
+    confirmation above before settling recovery.
+    Otherwise scan `evt.builder.compiled` from `floor + 1` through `tail`
+    in ascending order checking for interior deletions:
+    1. If `env.id == event_id` or `body.job.id == job_id` is found at
+       earliest `S_orig` with `(floor, S_orig]` intact, run the exact
+       match/conflict check and `proved` receipt creation at `S_orig`
+       above without republishing, then settle recovery.
+    2. If an interior deletion precedes any match, create the `unproved`
+       receipt first, then run the `unproved` delivery confirmation
+       above before settling recovery.
+    3. If the scan reaches `tail` with no match and `(floor, tail]`
+       intact, publish the exact saved event with the same `env.id` to
+       obtain `S` and certify `S` by the single rule above. Settle
+       recovery once `proved` is written at `S_orig`; if certification
+       writes `unproved`, settle only after confirming a non-duplicate
+       store or retained exact event for a `duplicate: true` reply
+       (keeping delivery pending to retry with the same `env.id` if the
+       duplicate place is missing).
 
 ### Receiver and recovery
 
@@ -1728,8 +2392,52 @@ Replace only the full gate proof as follows.
   Bind `evt.builder.compiled` in addition to the v7 subjects and each
   exact `$KV.doc_builder.compile.<id>` revision. Read distinct original
   EVT places through the bound. Verify subject, version, proved builder
-  identity for the host, envelope, matching stored event and lander
-  request, and unique job ids. Refuse later conflicting work.
+  identity for the host, envelope, immutable create-only
+  `doc.builder.compile.<id>` matching the stored event and lander request,
+  and unique job and event ids.
+- Verify each cited place `C` against `doc.builder.compile-receipt.<event_id>`
+  in `KV_doc_builder` under the bound `KV_doc_builder` stream identity,
+  rechecking under the Forge landing locks. Require a create-only PUT
+  with no later revision or deletion, valid `doc.builder.compile-receipt.v1`,
+  `status: "proved"`, matching `job_id`, `event_id`, `host`,
+  `compile_rev` equal to the bound `$KV.doc_builder.compile.<id>` revision,
+  `evt_created` equal to the bound `EVT` stream `created`, and `seq == C`.
+  Require `doc.builder.compile.<id>` to carry `publish_bound` with
+  `publish_bound.created == receipt.evt_created` and
+  `receipt.seq > publish_bound.after` (refusing missing `publish_bound`
+  or a recreated EVT stream such as
+  `doc.builder.compile-receipt.v1.examples/reader-bad/recreated-evt-stream.json`).
+  Refuse missing, modified, deleted, `unproved`, mismatched or
+  conflicting receipts, and refuse if any retained event in
+  `[first_seq, C)` shares `event_id` or `job_id`.
+- An expired prefix (`first_seq <= C`) or interior deletion strictly
+  before `C` does not refuse a fresh job whose receipt proves `seq == C`.
+  Require continuous intact EVT coverage (no expiry past `C`, no interior
+  deletions, no stream recreation) across `[C, bound.after]` and through
+  the locked tail `T` in Last check: refuse any gap that may conceal
+  superseding work. Within `(C, bound.after]`, allow an exact identical
+  replay of a cited pass (`env.fixed()` and `body` equal) and refuse any
+  conflicting reuse of `event_id` or `job_id`. Refuse any other
+  conflicting or superseding `evt.builder.compiled` in `(C, bound.after]`
+  unless an immutable `proved` receipt and matching immutable
+  `doc.builder.compile.<job_id>` (with matching `publish_bound.created`
+  and `seq > publish_bound.after`) prove it is an exact identical replay
+  of an event originally published on the same `evt_created` strictly
+  before `C`. A replay can never become the original: for an expired
+  pass at 5 (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`,
+  job `20261231-120000-aa0005`, event `compiled-train-14-pass-5`, host
+  `lab1`, revision 865), a failure at 7 and an identical replay at 9, a
+  mark citing `compiled: 9` (binding
+  `$KV.doc_builder.compile.20261231-120000-aa0005` at revision 865 and
+  `evt.builder.compiled` `after: 10`) is refused because the receipt
+  fixes the original at 5. If
+  the receipt was lost before 5 expired, citing 9 is likewise refused
+  either when the receipt is absent or when it is replaced by a matching
+  `unproved` receipt for the same job, event `compiled-train-14-pass-5`,
+  host `lab1` and revision 865 (replacing only `status`, `evt_created`
+  and `seq` in `expired-original.json` with `status: "unproved"` and a
+  `reason`, in the shape of `ok/unproved-coverage-lost.json`). Citing 5
+  is refused because 5 is unretained and 7 supersedes it.
 - Match all routing and job fields including base, tip, Git tree, pair
   (write `aarch64` as `arm64` in the mark), recipe revision and purpose.
   Require pass with exactly the expected ordered passing rows. Reject
@@ -1738,7 +2446,10 @@ Replace only the full gate proof as follows.
   the exact final inputs. Never interpret an older mark as compile.
 
 Deploy hub rights, the same kit command list to all three participants,
-builder support, the state reader for `evt.builder.compiled`, the receiver
-and all mark and recovery readers before enabling writers and rules.
-Refuse unsupported versions and missing evidence. Never fall back to a
-weaker gate.
+the Forge receiver reader for `doc.builder.compile-receipt.v1`, builder
+support writing `publish_bound` and `doc.builder.compile-receipt.v1`
+(including lost-receipt recovery), the state reader for
+`evt.builder.compiled`, and all mark and recovery readers in separate
+changes before enabling `landing-attempt.v8` writers and `compile` rules
+on affected hubs. Refuse unsupported versions, unproved positions and
+missing evidence. Never fall back to a weaker gate.

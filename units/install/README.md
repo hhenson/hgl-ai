@@ -30,8 +30,9 @@ the command line.
    profile (`install profile` names none) do not change it. Apply sets it on
    the running hub without a restart, also while v3 services run; a bad value
    is refused before anything is written. `prepare` names a change, and
-   `doctor` shows the age in force. Keep the
-   running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
+   `doctor` shows the age in force. `memory_mib` is
+   64 to 4096, for the range of `file_mib` see "A change of a running hub".
+   Keep the running hub's own figures. Run `install prepare` and
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
    apply retains the running process, store, keys and application settings.
@@ -357,7 +358,13 @@ the command line.
    `bin/confined-turn`. Only the latter handles `run`. No second bridge.
    For bridge integration (#2684), call `hgl-v3-seat RUNTIME VERB
    --request - --json` for `export`, `accepts`, `import`, `where` and
-   `forget`. Send one compact JSON line on stdin. Append the bundle through
+   `forget`. Where the helper itself refuses a call, it says so in one
+   line on stderr: `hgl-v3-seat: refused PART CAUSE: `, then the text of
+   these two codes. Both are of a closed set (`src/refusal.rs`). Doctor shows
+   its own text for them in the row `<account> shared places`, and nothing
+   else of stderr. Sudo and an older copy of the helper give no such line,
+   and the row then has the exit code.
+   Send one compact JSON line on stdin. Append the bundle through
    EOF for import. Export appends the bundle after the adaptor's JSON line
    on stdout. The helper substitutes private paths for `in` and `out`
    and limits each bundle to 256 MiB.
@@ -680,8 +687,14 @@ read_seconds = 30                   # the default limit of that question
 Doctor also has a `<worker> service` row. `inactive` with a
 warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
-worker that runs also reports on its own settings. Its health on the hub is
-asked on the hub's host, where the operator's key is.
+worker that runs also reports on its own settings. `state unsure: queue-<job> is refused`
+comes with the check of the queue that failed, and does not name an entry that is in the way.
+Where no service row checks that job (before the first stage, for an unstaged scheduler, or
+once root has moved the service), that is a `<job> queue` row. Every other command still
+refuses a build home with a refused worker queue, and a seat home whose `queue-bridge`
+directory fails the directory check (missing, link, wrong kind, owner or mode; ordinary opens
+do not inspect its entries). Its health on the hub is asked on the hub's host, where the
+operator's key is.
 
 Once root has moved a service to its own directory (`install mac-pairs`), its row, also of
 the bridge and of deploy's agent in the seat home, says which slot launchd runs. Both at once
@@ -865,8 +878,12 @@ keeps its own staged commands.
   rolled last. Until then the login starts the staged program. Doctor warns of that, and a stage may
   still replace it.
 - It makes the checks that are described there, of the health and of the staged cap. For cap it
-  asks the profile `seat` alone. **Cap on macOS does not use `cap.unit_places` yet, so it is
-  expected to refuse each command today.** Name none in `--units` until a cap that does is staged (#7986).
+  asks the profile `seat` alone.
+- Before you name a command in `--units`, stage a cap from a release with #7986: from then on cap
+  uses `cap.unit_places` on macOS too. With an older copy `install pair UNIT` says that the staged
+  cap does not let a confined turn or step start the program, and changes nothing: the login goes
+  on with its staged program, while deploy rolls the one in the place. Stage a newer cap with
+  `replace = true` and run `install pair UNIT` again.
 - The agent has the unit from root's step on, so the place can already have a newer program. Then
   the command names its release, and `--release` with that one accepts it. It never changes the
   program in the place.
@@ -1585,6 +1602,8 @@ More rows name what would stop or harm a task later:
   hub's monitor port (`stream_consumers` of the hub's profile, #5403). Warns if unset in
   the hub's configuration, unlimited, out of sync with the running hub, or if the monitor
   port does not answer.
+- `sweep`, on the hub's host: when deletion markers were last cleaned out of each bucket, see
+  "Document maintenance".
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
@@ -1996,9 +2015,10 @@ added:
 | Change | While v3 services run |
 | --- | --- |
 | A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
-| `memory_mib` or `file_mib` larger | By a reload |
+| `memory_mib` or `file_mib` larger | By a reload. `file_mib` is 64 to 4194304 (4 TiB), and at most what the store uses now plus what is free on its disk |
 | `stream_consumers`, larger or smaller | By a reload. A consumer that is there stays |
 | `reply_age_seconds` | At once |
+| `[sweep]` | At once, by its service |
 | A right goes | Refused, and named. Only `install rights` knows which versions still use it |
 | The key of a remote deploy agent goes, by `remove_deploy_agents` | By a reload |
 | Any other key, a unit or a host goes | Refused, and named |
@@ -2008,6 +2028,15 @@ added:
 
 A refusal has written nothing. With the services stopped and disabled, apply takes rights
 away and makes the store smaller by a restart of the hub.
+
+To raise the limit of the store, here to 128 GiB, as the hub's login:
+
+```sh
+umask 077
+hgl-ai install profile | sed 's/^file_mib = .*/file_mib = 131072/' > hub.toml
+hgl-ai install prepare < hub.toml   # must say that the hub takes this by a reload
+hgl-ai install apply < hub.toml && hgl-ai install verify < hub.toml
+```
 
 Apply writes the keys, the definitions of services and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
@@ -2025,22 +2054,59 @@ with the others.
 
 ### Document maintenance
 
-Off by default. As the service login on the hub host, run one supervised
-`install maintain --coordinated SECONDS RECORDS UNIT...` in the foreground.
-List only units for which **every** administrator, restore tool and manual
-procedure follows the exclusion below. Leave a unit out if this cannot be
-assured. Stop older tools before enabling it. No unit grants change.
+`install apply` sets up `hgl-v3-sweep.service` on the hub's host and turns it on (#7911). It
+starts with the hub, ends before it, and is started again after any end. Its program is
+`install` of the staged programs: until that is staged it is tried once a minute. A stop waits
+up to 10 minutes for the call under way, which takes seconds on a hub that answers.
 
-For example, `install maintain --coordinated 60 100 builder coordinator`
-examines at most 100 records, waits 60 seconds after completion and moves
-to the next history. Both numbers must be positive. Each unit gets a turn
-for settled stuck deliveries. The coordinator gets another for evidence
-part purge markers. Each scan resumes independently up to its original
-ceiling, then starts again from zero. A busy lock or failure skips the turn
-without advancing it. Restarting begins fresh scans. TERM and INT allow
-the current page to finish.
+Each round goes over the bucket of every unit of the contracts, the one last swept longest ago
+first:
 
-* For a live replacement or restore run `install hold-bucket UNIT` in a
+1. The kit's sweep: each key with an old deletion marker is purged up to that marker, by its
+   exact subject.
+2. The passes `stuck` (settled stuck deliveries) and `evidence` (the coordinator's evidence
+   part markers), each once to its end.
+
+A bucket whose lock another holder has, or that fails, is passed over until the next round.
+It does nothing else with the administrator's key. While another command of install has the hub's
+directory, it waits. Those commands wait up to 30 s for its call to end.
+
+The settings are a table of the hub's profile. `install profile` prints them. `prepare`, then
+`apply`, changes them without a restart, from the next bucket on. A profile without the
+table leaves them as they are, and a figure that the table does not name gets its default:
+
+```toml
+[sweep]
+marker_hours = 24       # the age at which a marker goes, 12 to 8760
+purges_a_second = 100   # over all buckets, 10 to 1000
+pause_seconds = 600     # between two rounds, 1 to 43200
+leave_out = []          # units whose buckets are left alone
+```
+
+One call of the sweep reads at most 100 records, and one of a pass at most 10. Neither reads more
+than the purges of the last second leave of `purges_a_second`, so no second has more than that.
+
+`.local/state/hgl-v3/logs/sweep.log` has a line for each bucket after its first whole turn, the
+passes included, and then once a day: keys, messages, bytes, markers purged by the sweep and
+records purged by each pass. The first also has the keys before, and the records and bytes read
+by the first word of the key, for each such word. A start of the service reads each bucket from
+its beginning, and later rounds read only what is new.
+
+`doctor` says when the sweep last came to the end of each bucket. It warns after a day without
+that, counted from when the service first had the bucket to sweep, and while the service is
+stopped. It also names each lock and guard that is on the hub as it looks, since when, and
+whose it is: a sweep's, or the holder's id. Where the hub does not answer, it says what stopped
+the last turn.
+
+**Turn it off** with `systemctl --user disable --now hgl-v3-sweep.service`, which lets the call
+under way end. Turn it on again with `enable --now`. An `install apply` turns it on too. Stop tools
+from before the sweep first: they do not know its second lock (kit/README.md, "Kit documents").
+
+`install maintain --coordinated SECONDS RECORDS UNIT...` runs the two passes alone, in the
+foreground, for the units named. The service makes it unnecessary.
+
+* For a live replacement or restore the service may stay on: it passes over a
+  bucket that is held. Run `install hold-bucket UNIT` in a
   terminal on the hub host. Give the unit name, for example `coordinator`.
   Check that the locked stream printed (`KV_doc_coordinator` in this example)
   matches the replacement target before starting work in another terminal.
@@ -2048,21 +2114,29 @@ the current page to finish.
   all operations and the restored bucket is verified. Only then type
   `finished UNIT`. Never remove or restore the lock stream with the bucket.
   Apply, clear-reads and maintenance take this same per-unit lock.
-* For a whole-store restore, stop maintenance and all admin writers,
+* For a whole-store restore, turn the sweep off as above, stop all admin writers,
   disable restarts, settle every operation and stop the hub before moving
   any files. Use `install restore` on the hub directory. It locks the
   destination exclusively against live work and refuses to overwrite
   persistent locks. Never swap directories around the locked destination.
   Keep the installation isolated until the restored store and any locks
   brought back with it have been checked.
-* After interruption, never expire or steal `MAINT_doc_UNIT`. Stop and
-  fence all holders and their supervisors, including remote administrators.
+* A sweep that was interrupted is taken over by the next one after 10 minutes. Where a
+  purge may still have been on its way, the lock `MAINT_doc_UNIT` stays. Where it stopped as
+  it released the lock, the guard `MAINT_doc_UNIT=guard` stays too. Sweeps go on, but a
+  replacement and the two passes need both recovered as below. A pass that was interrupted
+  leaves a lock that also holds the sweep up.
+* After any other interruption, never expire or steal `MAINT_doc_UNIT` or its guard. Turn
+  the sweep off as above, then stop and fence all holders and their supervisors, including
+  remote administrators.
   Drain outstanding requests. If completion is uncertain, stop the server
   completely and restart it isolated with only the recovery administrator.
   Verify the bucket and settle any partial replacement under the existing
   lock. Only then use JetStream administration to delete that exact lock
-  stream, confirm deletion and resume work. If any step is uncertain,
-  leave the lock and cleanup disabled.
+  stream and confirm deletion, then the same for `MAINT_doc_UNIT=guard` if it
+  is there. The guard goes last, as it keeps a replacement out until the lock
+  is gone. Then resume work and turn the sweep on. If any step is uncertain,
+  leave the lock and the guard, and cleanup disabled.
 
 ### Records of the builder's reads
 
@@ -2215,7 +2289,7 @@ sha256 = "..."                      # see below
 path = "/reviewed/hgl-ai-lander"      # the program that is staged now
 sha256 = "..."
 release = "COMMIT.BUILD"            # the commit, and the builder's ID of its build
-hands_over = false                  # the default: true for bridge, builder and tester
+hands_over = false                  # the default: true for bridge, builder, tester and state
 ```
 
 `helper.sha256` is that of `sha256sum common.sh hgl-ai-deploy pair.sh systemd-user-pair` in
@@ -2257,7 +2331,7 @@ on them: the single service ends its work with systemd's own limit.
 
    | The slot | How long its end may take |
    | --- | --- |
-   | of bridge, builder, tester, or one with `hands_over` | `stop_seconds`, by default without a limit |
+   | of bridge, builder, tester, state, or one with `hands_over` | `stop_seconds`, by default without a limit |
    | of the lander, without `hands_over` | `[kit] stop_for` and 20 s. One that hangs is killed after 3660 s |
    | of another unit | 90 s, systemd's default |
    | deploy's agent | `agent_back_seconds` |
@@ -2311,6 +2385,61 @@ deploy calls `broken` is another case. Its order is still under way, and an agen
 unit stops at it. Leave the unit in, repair it and end the order first, as units/deploy says
 at `hgl-ai deploy override end`.
 
+**A handoff of state that fails.** systemd sends the stop signal once. If the standby withdraws or
+misses `[state] handoff_seconds`, the old state serves on and its service stays `deactivating`.
+Deploy has recorded the roll as done by then (#8557), and refuses the next one. Look at both slots:
+
+```sh
+systemctl --user show -p Id,ActiveState hgl-v3-state-a.service hgl-v3-state-b.service
+```
+
+The proof of a failure is the line `handoff failed; continuing to serve` in `state.log`, later than
+the last stop signal. Without it the old state waits for its standby, for the hub, or for its own
+work and messages, however long that takes: let it. It serves on until a handoff is accepted.
+
+The line ends with the reason. To ask again is `systemctl --user kill --signal=SIGTERM
+--kill-whom=main SERVICE`, with the `deactivating` one:
+
+- `standby did not catch up in time`: no standby answered within `handoff_seconds`. If the other slot
+  was idle all that time and the hub was there, state waited for a standby that is gone, and asking
+  again only repeats the wait. If the hub was away meanwhile, ask again.
+- Any other, such as an error of the hub: it says nothing of the standby. Ask again. With nothing to
+  hand over to, state then ends as usual.
+
+What the two slots say:
+
+- One `deactivating`, the other `active`: a handoff is under way, unless the log has that line. After
+  it ask again.
+- One `deactivating`, the other idle: it ends by itself, unless the log has that line. After it go by
+  the reason.
+- One `active`, the other `inactive` or `failed`: state runs as it should. After a failed roll a stop
+  of it can still wait for the standby that is gone (#8552), and then the log gets that line too.
+
+**SIGKILL is the last resort**, your choice once the reason shows a standby that is gone, or asking
+again fails too while the hub is there. It is the command above for a service that hangs. The writer
+then does not release its lease, so the next state takes over only when the two minutes of the lease
+have run out, and recovers as after a crash. If no other slot runs, start the one that is enabled.
+
+**State on a host from before #8528.** Its service has systemd's 90 seconds, and its profile has no
+`hands_over`, so a roll kills the old state before its standby is ready. Both have to change:
+
+1. As the login, with the new installer: take `state` out of the agent's units and restart the agent.
+2. Look at both slots as above. Go on only with one `active` and the other `inactive` or `failed`.
+   Else settle the handoff first: `--back` refuses while the other slot still works.
+3. `install pair state --back`. It waits for the end of the slot before the single service starts.
+   After a failed roll, a slot that has the new limit already can wait for the standby that is gone.
+   It serves on meanwhile, and after `handoff_seconds` the log has the line above. Go by its reason:
+   ask again, or, if the standby is gone, choose the SIGKILL from another shell. The command then
+   goes on by itself. Without that line leave it to end.
+4. As root: remove `/opt/hgl-v3/units/state`, and run `install pairs FILE` with a `[unit.state]` of
+   the program and release that run now, without `hands_over`.
+5. As the login: `install pair state`, then give it to the agent again.
+
+State is down for a moment in 3 and in 5, and after a SIGKILL until the lease has run out.
+`install pair state` alone is not enough: it writes the new limit, but the helper still waits for
+the old state within `manager_seconds`, so a longer handoff fails the roll. A Mac runs no state, so
+its `ExitTimeOut` stays.
+
 **Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
 their program is replaced, and systemd starts the new one. If the agent does not get ready
 within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts the version before
@@ -2328,11 +2457,17 @@ pair`, which also takes its own two, the last ones, from there. Doctor shows the
 | Figure | Default | Of |
 | --- | --- | --- |
 | `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
-| `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
+| `stop_seconds` | 0, none | How long bridge, builder, tester or state may take to end its work. Keep it 0 where state is a pair, see below. |
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
 | `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
 | `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
+
+State needs `stop_seconds = 0`. Its stop takes up to `handoff_seconds`, then the time until the hub
+confirms the acceptance, which has no limit, then `[kit] stop_for` and the return of its messages. A
+finite limit can kill it in any of these: before the acceptance with no standby ready, after it in
+the middle of a good handoff, so that the new state waits for the lease to run out. It also kills an
+old state that serves on after a failed handoff. The figure is one for all four units.
 
 Two things stay as they were staged: the commands that a service has in `.local/bin/v3`, and
 the agent's `reboot` helper. On a Mac root's step places it, see "The deploy agent of a Mac"; on

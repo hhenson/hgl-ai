@@ -16,6 +16,19 @@ pub(super) enum Next {
     Again,
 }
 
+enum StageOutcome {
+    Done(Box<Judged>),
+    Ready(Box<StagedJudge>),
+}
+
+struct StagedJudge {
+    j: Judged,
+    staged: Staged,
+    unit: String,
+    clean: Result<()>,
+    gate: Result<()>,
+}
+
 impl Lander {
     /// Ask the receiver for the visit of each head that Forge has told of
     /// since the last look. Keep the queued refusals even on error so
@@ -28,7 +41,6 @@ impl Lander {
         repo: &str,
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
-        figures: &Figures,
         own: Own<'_>,
         unanswered: &mut BTreeSet<u64>,
         conflicts: &BTreeSet<u64>,
@@ -36,8 +48,7 @@ impl Lander {
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
-            let mut history = self.history.lock().await;
-            history.configure(figures);
+            let mut history = self.evidence.read();
             (history.told(repo, &known).await?, history.whole_through())
         };
         let known = self.visits(seen, repo).await?;
@@ -159,10 +170,10 @@ impl Lander {
         // Use the receiver's live head, never an old push delivered again.
         // Save the visit only once all pending owners have been told.
         if !known.same_visit(about.0, &source.visit) || told > 0 {
-            let facts = self.history.lock().await.of_pull(repo, about.0).await?;
+            let facts = self.evidence.read().of_pull(repo, about.0).await?;
             self.cancellations
                 .replaced(
-                    self.hub.as_ref(),
+                    &self.hub,
                     repo,
                     about.0,
                     (&source.head, own.train_tip, own.sent),
@@ -232,7 +243,7 @@ impl Lander {
         let answer = match survey {
             Some(scan) => match &scan.answers[&ask.pr] {
                 Ok(answer) => {
-                    let made = self.history.lock().await.made();
+                    let made = self.evidence.read().made();
                     self.observe(
                         &mut lane.visits,
                         &lane.repo,
@@ -265,27 +276,21 @@ impl Lander {
         };
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
         let (view, task) = self
-            .read_change(
-                lane,
-                s,
-                ask,
-                issues,
-                timed,
-                survey.map(|scan| &scan.selected),
-            )
+            .read_change(lane, ask, issues, timed, survey.map(|scan| &scan.selected))
             .await?;
         let said = asked.as_ref().map_err(String::as_str);
         // Leave stack space for dispatch in the same round.
-        let mut judged =
-            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure, survey)).await?;
+        let mut judged = self
+            .judge(lane, s, ask, said, (&view, task), path_failure, survey)
+            .await?;
         judged.batch = Some(lane.batch);
+        judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
     }
 
     pub(super) async fn read_change(
         &self,
         lane: &mut Lane,
-        s: &Settings,
         ask: &LandAsk,
         issues: risk::Issues,
         timed: bool,
@@ -298,7 +303,7 @@ impl Lander {
             head: &ask.head,
             main: "",
         };
-        let lost = self.history.lock().await.lost();
+        let lost = self.evidence.read().lost();
         let turns = match lost {
             Some(lost) => {
                 let turns = loss::turns(self.hub.as_ref(), &lost, &ask.repo, ask.task()).await?;
@@ -307,8 +312,7 @@ impl Lander {
             None => None,
         };
         let (mut view, task, made) = {
-            let mut history = self.history.lock().await;
-            history.configure(&s.figures);
+            let mut history = self.evidence.read();
             let view = history
                 .view_past(target, issues, turns.as_ref(), selected)
                 .await?;
@@ -500,7 +504,7 @@ impl Lander {
                 judged.stands = false;
             }
         }
-        let body = judged.status(ask, place)?;
+        let body = self.status_now(ask, &mut judged, place).await?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
@@ -653,7 +657,7 @@ impl Lander {
 
     /// The copy of the events is of the EVT that the hub has now.
     pub(super) async fn same_evt(&self) -> Result<()> {
-        let made = self.history.lock().await.made();
+        let made = self.evidence.read().made();
         self.of_evt(crate::history::same_evt(self.hub.as_ref(), made).await)
     }
 
@@ -697,8 +701,150 @@ impl Lander {
 
     /// Read git, the settings, the evidence and the gate. It writes only the
     /// staged merge on the second host.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn judge(
+    pub(super) fn judge<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        s: &'f Settings,
+        ask: &'f LandAsk,
+        asked: Result<&'f Asked, &'f str>,
+        seen: (&'f View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&'f crate::journal::Survey>,
+    ) -> futures::future::BoxFuture<'f, Result<Judged>> {
+        Box::pin(self.judge_inner(lane, s, ask, asked, seen, path_failure, survey))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn judge_inner(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        asked: Result<&Asked, &str>,
+        seen: (&View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&crate::journal::Survey>,
+    ) -> Result<Judged> {
+        let mut prepared = match self
+            .stage_and_plan(lane, s, ask, asked, seen, path_failure, survey)
+            .await?
+        {
+            StageOutcome::Done(j) => return Ok(*j),
+            StageOutcome::Ready(prepared) => prepared,
+        };
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let base = prepared.j.main.as_deref().context("main is absent")?;
+        let stage = match &lane.train {
+            Some(_) => Stage::Member {
+                base,
+                merge: &prepared.staged.merge,
+            },
+            None => Stage::Single,
+        };
+        let scope: Vec<_> = prepared.j.scope.iter().map(String::as_str).collect();
+        let full = s.full(&ask.repo);
+        let holds = || s.hold_labels.clone();
+        let view = seen.0;
+        let mut judge = Self::decision_gate(
+            s,
+            asked,
+            view,
+            &scope,
+            &full,
+            &prepared.unit,
+            &prepared.j.rows,
+            &prepared.j.work,
+            &holds,
+            &|| false,
+            &|| Box::pin(async { Ok(()) }),
+        );
+        judge.started = match lane.train {
+            Some(_) => lane.started.contains(&ask.request),
+            None => prepared.j.running || prepared.j.begun || !prepared.j.work.is_empty(),
+        };
+        prepared.j.standing = judge
+            .standing(
+                self.hub.as_ref(),
+                remotes,
+                ask,
+                &prepared.staged,
+                lane.mark.as_deref(),
+                stage,
+                survey,
+            )
+            .await;
+        let StagedJudge {
+            mut j,
+            staged,
+            unit,
+            clean,
+            gate,
+        } = *prepared;
+        if let Err(e) = clean {
+            if j.standing.flow.as_ref().is_some_and(|f| f.mark.is_some()) {
+                j.standing.proof::<()>(1, Err(e));
+            } else {
+                j.standing.take::<()>(1, Err(e));
+            }
+        }
+        if !j.standing.needs(5) && lane.train.is_some() {
+            // An optional gate may have failed after choosing platforms,
+            // for example when a unit recipe was missing. Keep that member
+            // out of shared tests in either position in the train.
+            if gate.is_err() {
+                j.targets.clear();
+            }
+            if j.targets.is_empty() {
+                let target = Target {
+                    repo: &ask.repo,
+                    issue: ask.task(),
+                    pr: ask.pr,
+                    head: &ask.head,
+                    main: &staged.main,
+                };
+                let originals =
+                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+                let push = crate::tier::bound(target, &originals)?.0.after;
+                let cutoff = Asked::cutoff(asked.ok(), push);
+                j.after = cutoff.request_after(&originals);
+                j.moved = cutoff.timed_bound();
+                // A gate-free admission carries no test platforms. Dispatch
+                // derives the deployment from the actual first-parent diff.
+                j.targets.push(GateUnit {
+                    unit,
+                    platforms: Vec::new(),
+                });
+            }
+            j.stands = true;
+        }
+        if let Err(e) = gate
+            && j.standing.needs(5)
+        {
+            j.standing.replace(5, e);
+        }
+        j.staged = Some(staged);
+        Ok(j)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn stage_and_plan<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        s: &'f Settings,
+        ask: &'f LandAsk,
+        asked: Result<&'f Asked, &'f str>,
+        seen: (&'f View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&'f crate::journal::Survey>,
+    ) -> futures::future::BoxFuture<'f, Result<StageOutcome>> {
+        Box::pin(self.stage_and_plan_inner(lane, s, ask, asked, seen, path_failure, survey))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_and_plan_inner(
         &self,
         lane: &mut Lane,
         s: &Settings,
@@ -707,7 +853,7 @@ impl Lander {
         (view, task): (&View, Option<u64>),
         path_failure: Option<(String, anyhow::Error)>,
         survey: Option<&crate::journal::Survey>,
-    ) -> Result<Judged> {
+    ) -> Result<StageOutcome> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let (ws, forge) = (&remotes.ws, &remotes.forge);
         let main = match survey {
@@ -722,7 +868,7 @@ impl Lander {
                 ..Default::default()
             };
             j.standing.take::<()>(1, Err(over));
-            return Ok(j);
+            return Ok(StageOutcome::Done(Box::new(j)));
         }
         let main = main?.context("main is absent")?;
         let head = match survey {
@@ -737,7 +883,7 @@ impl Lander {
             ..Default::default()
         };
         if !j.check_head(ask, head.as_deref(), path_failure) {
-            return Ok(j);
+            return Ok(StageOutcome::Done(Box::new(j)));
         }
         let cached = lane.train.is_some()
             && lane
@@ -757,19 +903,19 @@ impl Lander {
                 Ok(newer) => newer,
                 Err(e) if e.is::<Unmet>() => {
                     j.standing.take::<()>(1, Err(e));
-                    return Ok(j);
+                    return Ok(StageOutcome::Done(Box::new(j)));
                 }
                 Err(e) => return Err(e),
             };
             if let Some(newer) = newer {
                 let why = older_main(&main, &newer);
                 j.standing.take::<()>(1, Err(on(1, why)));
-                return Ok(j);
+                return Ok(StageOutcome::Done(Box::new(j)));
             }
             // Nor is a gate asked for or a merge staged on one that can be older.
             if !lane.mains.whole() {
                 j.standing.take::<()>(1, Err(on(1, UNREAD)));
-                return Ok(j);
+                return Ok(StageOutcome::Done(Box::new(j)));
             }
         }
         let staged = match ends {
@@ -788,11 +934,11 @@ impl Lander {
             Err(ref e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
                 let enabled = lane.train.as_ref().is_some_and(|t| t.compiling);
                 train::ahead::conflict(&mut j, enabled, conflict);
-                return Ok(j);
+                return Ok(StageOutcome::Done(Box::new(j)));
             }
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(6, Err(e));
-                return Ok(j);
+                return Ok(StageOutcome::Done(Box::new(j)));
             }
             Err(e) => return Err(e),
         };
@@ -810,7 +956,7 @@ impl Lander {
             Ok(commits) => commits,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
-                return Ok(j);
+                return Ok(StageOutcome::Done(Box::new(j)));
             }
             Err(e) => return Err(e),
         };
@@ -822,11 +968,11 @@ impl Lander {
         };
         if clean.is_err() && !lane.flow_destination {
             j.standing.take(1, clean);
-            return Ok(j);
+            return Ok(StageOutcome::Done(Box::new(j)));
         }
         if let Some(why) = &view.unproved {
             j.standing.take::<()>(1, Err(on(1, why.as_str())));
-            return Ok(j);
+            return Ok(StageOutcome::Done(Box::new(j)));
         }
         let target = Target {
             repo: &ask.repo,
@@ -839,7 +985,7 @@ impl Lander {
             Ok(paths) => paths,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
-                return Ok(j);
+                return Ok(StageOutcome::Done(Box::new(j)));
             }
             Err(e) => return Err(e),
         };
@@ -856,7 +1002,7 @@ impl Lander {
             Err(e) => Err(on(5, e.to_string())),
         };
         let Some((unit, file)) = j.standing.take(1, chosen) else {
-            return Ok(j);
+            return Ok(StageOutcome::Done(Box::new(j)));
         };
         j.rows = plan::rows(&file, &ask.repo).clone();
         j.scope = plan::scope(&unit, &j.rows);
@@ -890,87 +1036,43 @@ impl Lander {
                 let above = if lane.train.is_some() {
                     Ok(None)
                 } else {
-                    Box::pin(self.above(lane, &source, ask, &unit, &own, &mut j)).await
+                    self.above(lane, &source, ask, &unit, &own, &mut j).await
                 };
                 match above {
                     Ok(above) => {
                         let on = (&staged, &past, above.as_ref());
-                        Box::pin(self.gate(lane, ask, asked, view, on, &mut j)).await
+                        self.gate(lane, ask, asked, view, on, &mut j).await
                     }
                     Err(e) => Err(e),
                 }
             }
             Err(e) => Err(e),
         };
-        let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
-        let full = s.full(&ask.repo);
-        let holds = || s.hold_labels.clone();
-        let judge = Self::decision_gate(
-            s,
-            asked,
-            view,
-            &scope,
-            &full,
-            &unit,
-            &j.rows,
-            &j.work,
-            &holds,
-            &|| false,
-            &|| Box::pin(async { Ok(()) }),
-        );
-        j.standing = judge
-            .standing(
-                self.hub.as_ref(),
-                remotes,
-                ask,
-                &staged,
-                lane.mark.as_deref(),
-                stage,
-                survey,
-            )
-            .await;
-        if let Err(e) = clean {
-            if j.standing.flow.as_ref().is_some_and(|f| f.mark.is_some()) {
-                j.standing.proof::<()>(1, Err(e));
-            } else {
-                j.standing.take::<()>(1, Err(e));
-            }
-        }
-        if !j.standing.needs(5) && lane.train.is_some() {
-            // An optional gate may have failed after choosing platforms,
-            // for example when a unit recipe was missing. Keep that member
-            // out of shared tests in either position in the train.
-            if gate.is_err() {
-                j.targets.clear();
-            }
-            if j.targets.is_empty() {
-                let originals =
-                    complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
-                let push = crate::tier::bound(target, &originals)?.0.after;
-                let cutoff = Asked::cutoff(asked.ok(), push);
-                j.after = cutoff.request_after(&originals);
-                j.moved = cutoff.timed_bound();
-                // A gate-free admission carries no test platforms. Dispatch
-                // derives the deployment from the actual first-parent diff.
-                j.targets.push(GateUnit {
-                    unit,
-                    platforms: Vec::new(),
-                });
-            }
-            j.stands = true;
-        }
-        if let Err(e) = gate
-            && j.standing.needs(5)
-        {
-            j.standing.replace(5, e);
-        }
-        j.staged = Some(staged);
-        Ok(j)
+        Ok(StageOutcome::Ready(Box::new(StagedJudge {
+            j,
+            staged,
+            unit,
+            clean,
+            gate,
+        })))
     }
 
     /// What the gate of this change stands on, if it depends on asks ahead of it. Its base
     /// is the `main` of now with those merged in the order of landing.
-    pub(super) async fn above(
+    #[inline(never)]
+    pub(super) fn above<'f>(
+        &'f self,
+        lane: &'f Lane,
+        source: &'f Source<'f>,
+        ask: &'f LandAsk,
+        unit: &'f str,
+        own: &'f [AskedOn],
+        j: &'f mut Judged,
+    ) -> futures::future::BoxFuture<'f, Result<Option<Above>>> {
+        Box::pin(self.above_inner(lane, source, ask, unit, own, j))
+    }
+
+    async fn above_inner(
         &self,
         lane: &Lane,
         source: &Source<'_>,

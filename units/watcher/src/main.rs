@@ -1,10 +1,11 @@
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use hgl_ai_kit::hub::relay::RELAY_ENV;
 use hgl_ai_kit::{Check, UtcClock, command, hub::nats::NatsHub, settings};
-use hgl_ai_watcher::readers::Placements;
-use hgl_ai_watcher::{command as cmd, service, way};
+use hgl_ai_watcher::{Absent, Monitor, Placements, Port, command as cmd, service, way};
 
 #[derive(serde::Deserialize)]
 struct Settings {
@@ -20,6 +21,31 @@ struct Reader {
     placements: Placements,
 }
 
+/// `[hub_store]`, which install writes on the hub's host alone.
+#[derive(serde::Deserialize)]
+struct HubStore {
+    /// setting: rights: trusted code or destination
+    monitor: Option<SocketAddr>,
+}
+
+/// The monitor port of the hub, where the host of this file runs it.
+fn monitor(path: &Path) -> Result<Option<Monitor>> {
+    let own: HubStore = settings::load_from(path, "hub_store")?;
+    Ok(own.monitor.map(Monitor))
+}
+
+/// The port for a command, which has no host file where it runs through a relay.
+fn store(ctx: &command::Ctx) -> Result<Result<Monitor, Absent>> {
+    if relayed(ctx) {
+        return Ok(Err(Absent::Relayed));
+    }
+    Ok(monitor(&ctx.host_file()?)?.ok_or(Absent::Unnamed))
+}
+
+fn relayed(ctx: &command::Ctx) -> bool {
+    ctx.host_file.is_none() && ctx.env.contains_key(std::ffi::OsStr::new(RELAY_ENV))
+}
+
 fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
     let path = ctx.host_file()?;
     let own: Reader = settings::load_from(&path, "watcher")?;
@@ -30,7 +56,7 @@ fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
 }
 
 fn placements(ctx: &command::Ctx) -> Result<Option<Placements>> {
-    if ctx.host_file.is_none() && ctx.env.contains_key(std::ffi::OsStr::new(RELAY_ENV)) {
+    if relayed(ctx) {
         return Ok(None);
     }
     Ok(Some(
@@ -59,10 +85,10 @@ impl command::Command for WatcherCmd {
         let checks = runtime().and_then(|rt| {
             rt.block_on(async {
                 let hub = command::hub(ctx, || reader(ctx)).await?;
-                Ok(
-                    service::health_checks_with_placements(hub.as_ref(), placements(ctx)?.as_ref())
-                        .await,
-                )
+                let store = store(ctx)?;
+                let store = store.as_ref().map(|port| port as &dyn Port).map_err(|e| *e);
+                let placements = placements(ctx)?;
+                Ok(service::health_checks_with(hub.as_ref(), placements.as_ref(), store).await)
             })
         });
         checks.unwrap_or_else(|e| {
@@ -106,18 +132,18 @@ impl command::Command for WatcherCmd {
             match action.expect("action parsed") {
                 cmd::Action::Check => {
                     let hub = command::hub(ctx, || reader(ctx)).await?;
-                    cmd::run_check_with_placements(
-                        hub.as_ref(),
-                        &placements(ctx)?.unwrap_or_default(),
-                    )
-                    .await
+                    let store = store(ctx)?;
+                    let store = store.as_ref().map(|port| port as &dyn Port).map_err(|e| *e);
+                    let placements = placements(ctx)?.unwrap_or_default();
+                    cmd::run_check_with(hub.as_ref(), &placements, store).await
                 }
                 cmd::Action::Serve => {
                     let path = ctx.host_file()?;
                     let cfg: Settings = settings::load_from(&path, "watcher")?;
                     let cred = cfg.hub.credential_path()?;
                     let hub = NatsHub::connect(&cfg.hub.url, &cred, Arc::new(UtcClock)).await?;
-                    service::start_with_placements(Arc::new(hub), cfg.placements)
+                    let store = monitor(&path)?.map(|port| Arc::new(port) as Arc<dyn Port>);
+                    service::start_with(Arc::new(hub), cfg.placements, store)
                         .await?
                         .join()
                         .await?;

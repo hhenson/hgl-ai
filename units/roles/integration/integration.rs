@@ -32,12 +32,16 @@ mod distil;
 mod ended;
 #[path = "escalate/mod.rs"]
 mod escalate;
+#[path = "exchange/mod.rs"]
+mod exchange;
 #[path = "follow_check/mod.rs"]
 mod follow_check;
 #[path = "layers/mod.rs"]
 mod layers;
 #[path = "lines/mod.rs"]
 mod lines;
+#[path = "main_failure/mod.rs"]
+mod main_failure;
 #[path = "main_moved/mod.rs"]
 mod main_moved;
 #[path = "overridden/mod.rs"]
@@ -46,10 +50,14 @@ mod overridden;
 mod passed;
 #[path = "pin/mod.rs"]
 mod pin;
+#[path = "place/mod.rs"]
+mod place;
 #[path = "platform/mod.rs"]
 mod platform;
 #[path = "prepared/mod.rs"]
 mod prepared;
+#[path = "programs/mod.rs"]
+mod programs;
 #[path = "record/mod.rs"]
 mod record;
 #[path = "relay/mod.rs"]
@@ -210,6 +218,8 @@ tree)
     elif [ "$2" = free ] && [ -f free-answer ]; then
         # A refusal of the test's choice.
         cat free-answer; exit 1
+    elif [ "$2" = free ] && [ -f child-stays ] && [ ! -f run-ended ]; then
+        echo '{"code":"early","error":"the run still goes on"}'; exit 1
     elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
@@ -276,8 +286,13 @@ cap)
             HIDDEN=$group "$@" &
             kill -9 $$
         fi
-        sh -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' sh "$group" "$@" || code=$?
-        echo "populated 0" >"$group/cgroup.events"
+        HIDDEN=$group sh -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' sh "$group" "$@" || code=$?
+        # A hidden child that the command left says itself when the slice is empty.
+        # In one step: roles reads the file meanwhile.
+        if [ ! -f child-stays ]; then
+            echo "populated 0" >"$group/next"
+            mv "$group/next" "$group/cgroup.events"
+        fi
     else
         "$@" || code=$?
     fi
@@ -520,6 +535,7 @@ impl Fixture {
         service::sent(&mut note);
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
+        note["body"]["unit"] = json!("repository");
         let env = note["env"].as_object_mut().unwrap();
         env.remove("to");
         env.insert("to_parts".into(), j["seat"].clone());
@@ -780,30 +796,27 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
     assert_eq!(r["record"]["start_head"], start);
 }
 
+/// The program `bin` of another unit, built here.
+fn built(unit: &str, bin: &str) -> PathBuf {
+    let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
+        .expect("run the Roles integration recipe to build another unit");
+    let target = PathBuf::from(build_dir).join(unit);
+    let status = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(format!("../{unit}/Cargo.toml"))
+        .args(["--bin", bin, "--target-dir"])
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not build {unit}: {status}");
+    target.join("debug").join(bin)
+}
+
 impl Fixture {
     fn use_real_tree(&mut self) {
         static TREE: OnceLock<PathBuf> = OnceLock::new();
-        let binary = TREE.get_or_init(|| {
-            let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
-                .expect("run the Roles integration recipe to build Tree");
-            let target = PathBuf::from(build_dir).join("tree");
-            let status = Command::new(env!("CARGO"))
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args([
-                    "build",
-                    "--locked",
-                    "--manifest-path",
-                    "../tree/Cargo.toml",
-                    "--bin",
-                    "tree",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .status()
-                .unwrap();
-            assert!(status.success(), "could not build Tree: {status}");
-            target.join("debug/tree")
-        });
+        let binary = TREE.get_or_init(|| built("tree", "tree"));
         assert!(
             binary.is_file(),
             "missing staged Tree at {}",
@@ -1014,8 +1027,10 @@ fn reassignment_preserves_tree_busy_and_removed_handling() {
     }
 }
 
-#[test]
-fn a_restarted_bridge_pushes_the_owed_commit_once() {
+/// Reject the initial implementor push, run `retry` before and after reopening the forge,
+/// verify the owed commit is pushed once with no second model run, and return
+/// `(head, refused_retry, paid_retry)`.
+fn retry_owed_push(retry: impl FnOnce(&Value, &str) -> Value) -> (String, Value, Value) {
     let f = Fixture::new();
     let hook = f.forge.join("hooks/pre-receive");
     script(&hook, "exit 1");
@@ -1028,9 +1043,7 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     let first = f.head();
     assert_eq!(r["record"]["end_head"], first);
     assert_eq!(r["run"]["result_ok"], true);
-    let mut retry =
-        contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
-    retry["owed"]["turn"] = json!("evt-first");
+    let retry = retry(&req, &first);
     let blocked = f.turn(&retry);
     assert_eq!(blocked["record"]["from_turn"], "evt-first");
     assert_eq!(blocked["record"]["end_head"], first);
@@ -1042,7 +1055,6 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     assert_eq!(result["record"]["end_head"], first);
     assert_eq!(result["record"]["forge_has"], true);
     assert!(result["record"].get("owed_host").is_none());
-    assert_eq!(result["outcome"], "clean", "{result}");
     assert_eq!(result["owed_end"]["turn"], "evt-first");
     assert_eq!(result["owed_end"]["head"], first);
     assert_eq!(result["owed_end"]["commits"], json!([first]));
@@ -1058,6 +1070,18 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
             .trim(),
         first
     );
+    (first, blocked, result)
+}
+
+#[test]
+fn a_restarted_bridge_pushes_the_owed_commit_once() {
+    let (_, _, result) = retry_owed_push(|_, _| {
+        let mut retry =
+            contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
+        retry["owed"]["turn"] = json!("evt-first");
+        retry
+    });
+    assert_eq!(result["outcome"], "clean", "{result}");
 }
 
 /// hgl-ai#4523: state folds a comment after the turn began that it was made before.
@@ -1146,19 +1170,47 @@ impl Fixture {
 
     /// The same for `role`, which was made after [`Fixture::groups`]: both turns have to read
     /// the same groups.
-    fn orphaned(&self, mut role: Command) {
-        assert_eq!(role.get_program(), self.role());
-        for name in ["started", "never"] {
-            self.fifo(name);
-        }
+    fn orphaned(&self, role: Command) {
         self.adaptor(
             r#"trap 'kill "$!" || :; echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
 # Its role's pipes are gone: a word on stderr would kill the shell before its trap.
 exec 2>/dev/null
-cat never &
-echo up >started
+(echo up >started; exec cat never) &
 wait"#,
         );
+        self.killed_in_its_run(role);
+        self.adaptor("exec run/program \"$@\"");
+    }
+
+    /// The command that leaves a hidden child of a run: it has a session of its own, no lock,
+    /// no environment and no parent of the run. Its arguments are the checkout and the group of
+    /// the run. The child does `last` when it is told to end, and writes to `started`.
+    #[cfg(target_os = "linux")]
+    fn hidden(&self, last: &str) -> &'static str {
+        for name in ["started", "never"] {
+            self.fifo(name);
+        }
+        let child = format!(
+            r#"trap 'kill $!; {last}; echo ended >run-ended; echo populated 0 >"$2/next"; mv "$2/next" "$2/cgroup.events"; exit' TERM
+for fd in /proc/$$/fd/*; do
+    fd=${{fd##*/}}
+    if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi
+done
+exec </dev/null >/dev/null 2>&1
+echo $$ >"$2/cgroup.procs"
+(echo up >started; exec cat never) &
+wait"#
+        );
+        fs::write(self.root.join("hidden"), child).unwrap();
+        r#"setsid env -i PATH="$PATH" bash -c "$(cat hidden)" bash"#
+    }
+
+    /// Kill `role` once its run has written to `started`.
+    fn killed_in_its_run(&self, mut role: Command) {
+        assert_eq!(role.get_program(), self.role());
+        for name in ["started", "never"] {
+            self.fifo(name);
+        }
         let mut role = role
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1169,7 +1221,6 @@ wait"#,
         role.kill().unwrap();
         role.wait().unwrap();
         assert!(!self.root.join("run-ended").exists());
-        self.adaptor("exec run/program \"$@\"");
     }
 }
 
@@ -1200,31 +1251,20 @@ fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
     }
 }
 
-/// The role and cap die before the adaptor says anything. What it leaves has a session of its
-/// own, no lock, no environment and no parent of the run.
+/// The role and cap die before the adaptor says anything.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hidden_child_of_a_run_without_supervisors_ends_before_its_work_is_committed() {
     let f = Fixture::new();
     f.groups();
-    for name in ["started", "never"] {
-        f.fifo(name);
-    }
+    let hidden = f.hidden(r#"echo last >>"$1/file""#);
     fs::write(f.root.join("supervisors-die"), "").unwrap();
     script(
         &f.root.join("bin/seat-claude"),
-        r#"if [ "$1" = where ]; then exec location/program "$@"; fi
-exec setsid env -i PATH="$PATH" bash -c '
-trap "kill \$!; echo last >>\"$1/file\"; echo populated 0 >\"$2/cgroup.events\"; exit" TERM
-for fd in /proc/$$/fd/*; do
-    fd=${fd##*/}
-    if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi
-done
-exec </dev/null >/dev/null 2>&1
-echo $$ >"$2/cgroup.procs"
-cat never &
-echo up >started
-wait' bash "$9" "$HIDDEN""#,
+        &format!(
+            r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+exec {hidden} "$9" "$HIDDEN""#
+        ),
     );
     let mut j = assign();
     let mut role = f

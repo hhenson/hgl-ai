@@ -1,6 +1,6 @@
 use crate::{
     evidence::{Target, complete_originals},
-    risk::{Issues, Stay, short},
+    risk::{HIGH, Issues, SENSITIVE, Stay, short},
     schema, standing,
 };
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,9 @@ pub(crate) struct LabelHistory {
     pub current: Vec<String>,
     /// Why risk-high still counts, and what ends it, as the status says it.
     pub high: Option<String>,
+    /// Why `risk:sensitive` counts: it is there, or was or may have been once.
+    /// No later label takes that back.
+    pub sensitive: Option<String>,
 }
 
 /// By the risk document alone (`risk.rs`). An event cannot show who removed
@@ -34,6 +37,8 @@ pub(crate) struct Seen {
     /// Where an event ever showed risk-high. A later snapshot without it
     /// clears nothing.
     pub high: Issues,
+    /// Where an event ever showed `risk:sensitive`.
+    pub sensitive: Issues,
     pub stay: Stay,
     /// Only original evidence after this EVT place can earn credit.
     pub after: u64,
@@ -261,10 +266,12 @@ pub(crate) fn require_ready(draft: bool) -> Result<()> {
 /// Only draft eligibility is optional. Always prove the live head, task,
 /// current comparison and read before consulting the matching flow row.
 pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool)> {
-    let mut high = Issues::new();
+    let (mut high, mut sensitive) = (Issues::new(), Issues::new());
     let mut note = |repo: &str, number: u64, names: Vec<String>| {
-        if super::has_label(&names, "risk-high") {
-            high.insert((short(repo), number));
+        for (label, shown) in [(HIGH, &mut high), (SENSITIVE, &mut sensitive)] {
+            if super::has_label(&names, label) {
+                shown.insert((short(repo), number));
+            }
         }
     };
     let mut pull = Pull::default();
@@ -297,7 +304,13 @@ pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool
         0 => Stay::Opened,
         push => Stay::Push(push),
     };
-    Ok((Seen { high, stay, after }, pull.draft(t)?))
+    let seen = Seen {
+        high,
+        sensitive,
+        stay,
+        after,
+    };
+    Ok((seen, pull.draft(t)?))
 }
 
 // Reuse the same head observations as the tier check. A read or label can

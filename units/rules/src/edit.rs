@@ -67,7 +67,7 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 20] = [
+const SETTERS: [(&str, &[Asker]); 22] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
@@ -88,6 +88,10 @@ const SETTERS: [(&str, &[Asker]); 20] = [
     // The same figures for the tester (hgl-ai#3117).
     ("tester", &[Owner, Operator]),
     ("roles", &[Owner, Operator]),
+    // What a turn may run (hgl-ai#7877).
+    ("turn_programs", &[Owner, Operator]),
+    // Places, closures and order (design/v3/hosts.md, hgl-ai#8599).
+    ("hosts", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
     ("accounts.*.user", &[Owner, Operator]),
     ("accounts.*.runtime", &[Owner, Operator]),
@@ -328,6 +332,107 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
+struct HostRepoField {
+    expected: &'static str,
+    allow_host_row: bool,
+}
+
+/// Only these fields take HOST.REPO. Keep the existing whole-host writes
+/// for author_cargo, including clearing a row with null.
+fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
+    Some(match (section, field) {
+        ("builder", "test_slots") => HostRepoField {
+            expected: "an integer from 0 to 4294967295",
+            allow_host_row: false,
+        },
+        ("roles", "author_cargo") => HostRepoField {
+            expected: "true or false",
+            allow_host_row: true,
+        },
+        _ => return None,
+    })
+}
+
+/// Both v1 messages limit the entire map key, including the dot.
+pub fn check_pair_length(body: &Value) -> Result<()> {
+    const LIMIT: usize = 100;
+    let Some(key) = body["key"].as_str() else {
+        return Ok(());
+    };
+    let mut parts = key.splitn(3, '.');
+    if let (Some(section), Some(field), Some(pair)) = (parts.next(), parts.next(), parts.next())
+        && host_repo_field(section, field).is_some()
+        && pair.contains('.')
+    {
+        let length = pair.chars().count();
+        ensure!(
+            length <= LIMIT,
+            "{} has {length} characters in HOST.REPO, limit {LIMIT}",
+            single_line(key, 200)
+        );
+    }
+    Ok(())
+}
+
+fn host_repo_key<'a>(
+    section: &str,
+    field: &str,
+    key: &str,
+    names: &'a str,
+    value: &Value,
+) -> Result<Option<(&'a str, &'a str)>> {
+    let Some(spec) = host_repo_field(section, field) else {
+        return Ok(None);
+    };
+    let Some((host, repo)) = names.split_once('.') else {
+        ensure!(
+            spec.allow_host_row && (value.is_object() || value.is_null()),
+            "{key} expects {section}.{field}.HOST.REPO with {}",
+            spec.expected
+        );
+        ensure!(
+            value.is_null() || schema::host_repo_value(section, field, true, value),
+            "{key} expects a map of repository names to {}",
+            spec.expected
+        );
+        return Ok(None);
+    };
+    ensure!(
+        hub::is_host(host),
+        "{key} needs a host name before the repository"
+    );
+    ensure!(
+        hub::is_repo(repo),
+        "{key} needs a repository name after the host"
+    );
+    ensure!(
+        value.is_null() || schema::host_repo_value(section, field, false, value),
+        "{key} expects {}",
+        spec.expected
+    );
+    Ok(Some((host, repo)))
+}
+
+/// One figure of the lander's service, within the limits of the schema.
+fn lander_figure(doc: &mut Value, name: &str, value: &Value) -> Result<()> {
+    let figure = schema::sections()["lander"]["properties"]["figures"]["properties"]
+        .get(name)
+        .with_context(|| format!("unknown field in lander.figures: {name}"))?;
+    if value.is_null() {
+        if let Some(figures) = doc.pointer_mut("/lander/figures") {
+            replace(figures, name, value);
+        }
+        return Ok(());
+    }
+    ensure!(
+        schema::section("lander", &json!({"figures":{(name):value}})),
+        "lander.figures.{name} takes an integer from {} to {}",
+        figure["minimum"],
+        figure["maximum"]
+    );
+    replace(&mut doc["lander"]["figures"], name, value);
+    Ok(())
+}
 fn write(
     doc: &mut Value,
     key: &str,
@@ -354,11 +459,24 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
-        let (field, repo) = sub
-            .and_then(|s| s.split_once('.'))
-            .filter(|(field, _)| matches!(*field, "batch" | "group_conflict"))
-            .context("use lander.batch.REPO or lander.group_conflict.REPO")?;
-        ensure!(hub::is_repo(repo), "invalid repository in lander.{field}");
+        let Some(sub) = sub else {
+            operating::check_fields(shape, value, key)?;
+            replace(doc, section, value);
+            return Ok(());
+        };
+        let (field, name) = sub
+            .split_once('.')
+            .filter(|(field, _)| {
+                matches!(
+                    *field,
+                    "batch" | "group_conflict" | "review_wait" | "figures"
+                )
+            })
+            .context("use lander.batch.REPO or lander.group_conflict.REPO, or lander.review_wait.REPO; figures use lander.figures.FIELD")?;
+        if field == "figures" {
+            return lander_figure(doc, name, value);
+        }
+        ensure!(hub::is_repo(name), "invalid repository in lander.{field}");
     }
     let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {
@@ -390,14 +508,22 @@ fn write(
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
     } else {
-        let (f, k) = sub
-            .split_once('.')
-            .context("expected a map field and key")?;
+        let (f, k) = sub.split_once('.').with_context(|| {
+            if host_repo_field(section, sub).is_some() {
+                format!("{key} expects {key}.HOST.REPO")
+            } else {
+                "expected a map field and key".into()
+            }
+        })?;
         ensure!(
             shape["properties"][f].get("additionalProperties").is_some(),
             "not a map field"
         );
         (Some(f), k)
+    };
+    let pair = match field {
+        Some(f) => host_repo_key(section, f, key, k, value)?,
+        None => None,
     };
     if value.is_null()
         && (doc.get(section).is_none() || field.is_some_and(|f| doc[section].get(f).is_none()))
@@ -415,12 +541,10 @@ fn write(
     if let Some(f) = field {
         map = &mut map[f];
     }
-    if section == "builder" && field == Some("test_slots") {
-        let (host, repo) = k.split_once('.').context("expected test_slots.HOST.REPO")?;
-        ensure!(
-            hub::is_host(host) && hub::is_repo(repo),
-            "invalid host or repository"
-        );
+    if let Some((host, repo)) = pair {
+        if value.is_null() && map.get(host).is_none() {
+            return Ok(());
+        }
         replace(&mut map[host], repo, value);
         if map[host].as_object().is_none_or(|v| v.is_empty()) {
             replace(map, host, &Value::Null);
@@ -479,6 +603,8 @@ fn view(row: &str, doc: &Value, now: Time) -> Value {
     match row {
         // An empty reviewer group is a valid named selector. Never prune it.
         "review" => doc[row].clone(),
+        // An absent section has other defaults than an empty one (design/v3/hosts.md).
+        "hosts" => prune(&doc[row]),
         "waivers" => waiver::unexpired(&doc[row], now),
         "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
         "fleet.bridge_hosts" => {
@@ -543,6 +669,12 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
     if let Some(k) = key {
         write(&mut doc, k, &b["value"], m.env.sender == "deploy", name)?;
     }
+    ensure!(
+        ["train_repositories", "compile_ahead", "group_proof"]
+            .iter()
+            .all(|field| old["lander"][field] == doc["lander"][field]),
+        "changes to lander train membership or compile modes need the active lander's answer"
+    );
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
     if let Some(name) = name {
         event["by"] = json!(name);

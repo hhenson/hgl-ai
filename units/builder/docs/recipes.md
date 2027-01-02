@@ -2,7 +2,8 @@
 
 ## The target of a change
 
-A gate or Ready build of `hgl-ai` is of the unit that the change is one of
+A gate or Ready build of the repository configured in `[builder].judge_repository`
+is of the unit that the change is one of
 (#2688). The builder asks `checks change`, of the program that judges the build (The
 rules of main), for the areas before it reads a recipe or reuses work of the tree. It sends the changed paths itself,
 from immutable Git objects: a gate's merged tree against its base, Ready's tree
@@ -33,36 +34,50 @@ its standard input, which has no limit on a remote host as a command line has.
 Each build still proves its own checkout.
 
 Everything else ends as not run with the cause `invalid-request`: another
-unit, a change that `checks change` refuses, one without a file, and an answer
+unit, a change that `checks change` refuses (unless that program is outdated, see below), one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
 other repositories have no such rule. Ready keys from before it (`ready.v2`)
 answer no gate.
 
 ## The rules of main
 
-The built-in checks of a build of `hgl-ai` are those of its own main (#4453): of the base of
+The built-in checks of a build of `[builder].judge_repository` are those of its own main (#4453): of the base of
 a gate, of the fetched main for a role's build, and of the landed commit itself. The
 installed `checks` knows the rules of its last update only.
 
 - **Which program:** the newest passed artifact of `units/checks` on this host whose version
   that main holds. If there is none, the installed one (`checks`, `remote.checks`).
+  The installed one also judges where the commit in the `version` of its `health` is a newer version of main than that artifact.
+  That `version` counts also where a check of its health fails, on this host and over SSH.
+- **A copy for each build** (#8601): the builder copies the installed program first and reads its digest and health from that copy, which the steps also run, so an update or rollback meanwhile reaches the next build only. When the installed program is absent, a usable landed artifact still judges.
 - **Why not built from the tree:** the artifact was built from main and is there already, and
   its change passed its tests. A build of it would add a compile of the kit to the first
   build after each landing, and could fail for a reason of the host.
 - **Until the artifact of a new rule is built** the one before it judges. What that finds
-  wrongly in main fails no build, by the next rule. In a file of the change it does.
+  wrongly in main fails no build, by the next rule.
+- **An outdated program** (#8350) is one that is not known to be of the newest version of `units/checks` that main holds.
+  The installed one counts as outdated while its `version` names no commit.
+  A landing of the kit that only refreshed the lock of `units/checks` is no version: it builds no artifact.
+  What it finds in a change is no verdict: the step and the build end as not run, and the reason names the program and main's version.
+  This holds for a built-in check and for a step of the recipe whose whole command is `"$HGL_AI_CHECKS" CHECK ...` with plain arguments.
+  A retry that reaches its limit without an exit leaves the finding of the first attempt, which is no verdict then either (#8488).
+  The same goes for a refusal of `checks change` before the steps, which then is no `invalid-request`.
+  A pass stays a pass.
+  Past it: build the artifact of `checks` on that host, or install a program that names its commit.
+- **The log** of each built-in check ends with the program that judged: an artifact by its version and build, the installed one by the version that it says and its SHA-256.
 - With several builders on one platform, only the one that built the artifact has it. The
   others use an older one of theirs, or the installed one.
 
 **Past a landed program that cannot judge** (it fails on every tree, so its repair and its
 revert fail too): name its version in `checks_skip` of `[builder]`, a list of commits with
 12 to 40 digits each, and restart the builder. The program before it judges then, or the
-installed one. A refusal of `checks change` names the program and its version, and `build
+installed one. An artifact before it does not count as outdated. A refusal of `checks change` names the program and its version, and `build
 list` has the artifacts of `checks`. Do so on each host that has the artifact. Remove the
 entry after the repair has landed: it only names that version. The builder never goes past
 a program by itself, since it cannot tell a fault of the program from one of the change.
 
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
+Each build of `[builder].judge_repository` has it, also a compile-only gate without a built-in check (#8424).
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
 something, the builder runs the same program on the commit that the change starts from. If
@@ -77,12 +92,18 @@ landed, and a new rule that an older file breaks must not hold it up. The alert 
 it. Any other finding fails the step as before, and so does a program that could not judge.
 If the first run judged nothing or its comparison did not finish, the findings of the retry
 are compared in the same way. The retry and each comparison share the time of one attempt.
+The same holds for a step of the recipe whose whole command is `"$HGL_AI_CHECKS" CHECK ...`
+with plain arguments (#8424). Not compared are the check `change`, a step that does more, and
+one with a `--request` or with a `--root` other than the top of the repository. A head that has no commit in common
+with main has no main to compare with, so there each finding fails its step.
 
 **One alert:** the builder sends `evt.builder.fault` for such a fault, once.
 
 - A fault is known by its repository, its step and the finding's rule, file and message, and
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
+- A finding that several steps of a build met is told for one of them: for the built-in check
+  if that met it, and else for the first step of the recipe by name.
 - The message is redacted and cut at 16 KiB before its key is made. So two findings with the
   same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for
@@ -105,7 +126,7 @@ are compared in the same way. The retry and each comparison share the time of on
   that meets them sends one more alert, until main or the rule is mended.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
-one by its content. A Ready pass answers a gate only while the same programs are there.
+one by its content and the version that it says. A Ready pass answers a gate only while the same programs are there.
 
 ## Reviewed plans
 

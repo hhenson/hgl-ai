@@ -73,7 +73,7 @@ pub(crate) fn is_override(kind: &str) -> bool {
 /// The contract and major version of an event that the unit reads.
 pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
     match kind {
-        STALL if matches!(version, 4 | 6) => Some((format!("{kind}.v{version}"), version)),
+        STALL if matches!(version, 4 | 6 | 9) => Some((format!("{kind}.v{version}"), version)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
         PLACE | QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED
         | ANSWER => Some((format!("{kind}.v1"), 1)),
@@ -208,6 +208,7 @@ async fn restore(
                     keep_digest_overflow.insert(prefix);
                 }
                 let mut drop_reminder = false;
+                let mut defer_reminder = false;
                 let mut reconciled_detail = None;
                 if let Some(s) = &item.stall {
                     // Verify each reminder against its OWN `StallRef` (target, `named_ids`, and
@@ -238,6 +239,20 @@ async fn restore(
                             };
                             if still {
                                 reconciled_detail = detail;
+                            } else {
+                                drop_reminder = true;
+                            }
+                        }
+                        stall::StateCheck::Uncertain => {
+                            let still = match &urgent {
+                                Some(rows) => {
+                                    stall::is_ref_still_urgent(hub, s, rows, &BTreeMap::new())
+                                        .await?
+                                }
+                                None => true,
+                            };
+                            if still {
+                                defer_reminder = true;
                             } else {
                                 drop_reminder = true;
                             }
@@ -282,7 +297,7 @@ async fn restore(
                     if let Some(r) = item.stall.as_ref().and_then(|s| s.rows_ref.as_ref()) {
                         keep_rows_refs.insert(r.clone());
                     }
-                    queue.add(&item, now, holds.get(&item.id));
+                    queue.add_with_deferred(&item, now, holds.get(&item.id), defer_reminder);
                 }
             }
             ItemState::Sent | ItemState::Dropped if item.created_at.is_some_and(|t| t < old) => {
@@ -373,7 +388,8 @@ impl Notify {
     /// Reconcile unsent stall reminders in `self.queue`: on a `watch` tick, verify every
     /// item against its OWN `StallRef` (state target, `named_ids`, and matching fields);
     /// on a single non-urgent or suppressed fresh stall event, drop or retitle only that
-    /// stall's pending reminders.
+    /// stall's pending reminders. Returns live non-deferred reminders (`stall_key -> (id, named_ids)`)
+    /// so `on_watch_tick` coalesces a due retry with a repeat for the same stall.
     async fn reconcile_reminders(
         &self,
         hub: &dyn Hub,
@@ -381,7 +397,8 @@ impl Notify {
         rules: &Value,
         rows: &[Row],
         settings: &Settings,
-    ) -> hub::Result<()> {
+    ) -> hub::Result<BTreeMap<String, (String, Vec<String>)>> {
+        let mut live_queued = BTreeMap::new();
         for name in self.queue.names() {
             loop {
                 let Some(doc) = hub.doc_get(&name).await? else {
@@ -398,12 +415,12 @@ impl Notify {
                 let Some(s) = item.stall.as_ref() else {
                     break;
                 };
-                let (drop_it, live_detail, refresh) = match scope {
+                let (drop_it, defer_it, live_detail, refresh) = match scope {
                     Reconcile::DropKey(k) => {
                         if s.key != k {
                             break;
                         }
-                        (true, None, None)
+                        (true, None, None, None)
                     }
                     Reconcile::RefreshKey {
                         key,
@@ -418,11 +435,14 @@ impl Notify {
                         }
                         (
                             false,
+                            None,
                             Some(detail.to_owned()),
                             Some((obs_id, obs_seq, snap, rows_ref)),
                         )
                     }
-                    Reconcile::Tick(resolved) if resolved.contains(&s.key) => (true, None, None),
+                    Reconcile::Tick(resolved) if resolved.contains(&s.key) => {
+                        (true, None, None, None)
+                    }
                     Reconcile::Tick(_) => {
                         let checked = stall::check_target(
                             hub,
@@ -433,20 +453,26 @@ impl Notify {
                         )
                         .await?;
                         match checked {
-                            stall::StateCheck::Resolved => (true, None, None),
+                            stall::StateCheck::Resolved => (true, None, None, None),
                             stall::StateCheck::Active {
                                 detail,
                                 live_fields,
                             } => {
                                 let still =
                                     stall::is_ref_still_urgent(hub, s, rows, &live_fields).await?;
-                                (!still, still.then_some(detail).flatten(), None)
+                                (!still, Some(false), still.then_some(detail).flatten(), None)
+                            }
+                            stall::StateCheck::Uncertain => {
+                                let empty = BTreeMap::new();
+                                let still =
+                                    stall::is_ref_still_urgent(hub, s, rows, &empty).await?;
+                                (!still, Some(true), None, None)
                             }
                             stall::StateCheck::Unknown => {
                                 let empty = BTreeMap::new();
                                 let still =
                                     stall::is_ref_still_urgent(hub, s, rows, &empty).await?;
-                                (!still, None, None)
+                                (!still, Some(false), None, None)
                             }
                         }
                     }
@@ -464,6 +490,9 @@ impl Notify {
                         Err(e) => return Err(e),
                     }
                 } else {
+                    if defer_it == Some(true) {
+                        self.queue.set_deferred(&name, true);
+                    }
                     let mut changed = false;
                     if let Some(detail) = live_detail {
                         let want = shown(
@@ -498,12 +527,30 @@ impl Notify {
                         }
                     }
                     if !changed {
+                        if defer_it == Some(false) {
+                            if let Some(s) = item.stall.as_ref() {
+                                live_queued
+                                    .insert(s.key.clone(), (item.id.clone(), s.named_ids.clone()));
+                            }
+                            self.queue.set_deferred(&name, false);
+                        }
                         break;
                     }
                     let value = to_value(&item).expect("an item is JSON");
                     match hub.doc_update(&name, value, doc.revision).await {
                         Ok(_) => {
                             self.queue.retitle(&name, &item);
+                            // Release deferral only after the refreshed item is persisted so
+                            // `Sender::one` reads the updated title and measurements.
+                            if defer_it == Some(false) {
+                                if let Some(s) = item.stall.as_ref() {
+                                    live_queued.insert(
+                                        s.key.clone(),
+                                        (item.id.clone(), s.named_ids.clone()),
+                                    );
+                                }
+                                self.queue.set_deferred(&name, false);
+                            }
                             break;
                         }
                         Err(HubError::Conflict { .. }) => {}
@@ -512,7 +559,7 @@ impl Notify {
                 }
             }
         }
-        Ok(())
+        Ok(live_queued)
     }
 
     /// On a `watch` tick, verify active urgent stalls against current `doc.state.*`, drop
@@ -568,30 +615,48 @@ impl Notify {
                         due.push((k.clone(), entry.clone(), detail));
                     }
                 }
+                Ok(stall::StateCheck::Uncertain) => {
+                    // Evidence for this stall could not be read reliably: preserve its
+                    // active alarm and defer re-pushing while other targets proceed.
+                    match stall::is_still_urgent(hub, entry, &rows, &BTreeMap::new()).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            resolved.insert(k.clone());
+                        }
+                        Err(e) => return Handled::Stuck(e.to_string()),
+                    }
+                }
                 Ok(stall::StateCheck::Unknown) => {
                     let still =
                         match stall::is_still_urgent(hub, entry, &rows, &BTreeMap::new()).await {
                             Ok(still) => still,
                             Err(e) => return Handled::Stuck(e.to_string()),
                         };
-                    if !still || !entry.seen_in_cycle {
+                    if !still || entry.is_quiet(at, &rules) {
                         resolved.insert(k.clone());
                     }
                 }
                 Err(e) => return Handled::Stuck(e.to_string()),
             }
         }
-        if let Err(e) = self
+        let live_queued = match self
             .reconcile_reminders(hub, Reconcile::Tick(&resolved), &rules, &rows, &settings)
             .await
         {
-            return Handled::Stuck(e.to_string());
-        }
+            Ok(queued) => queued,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
         if ledger.active.is_empty() {
             return Handled::Done;
         }
         let mut pushed: BTreeMap<String, String> = BTreeMap::new();
         for (key, entry, detail) in &due {
+            if let Some((existing_id, queued_ids)) = live_queued.get(key)
+                && queued_ids == &entry.named_ids
+            {
+                pushed.insert(key.clone(), existing_id.clone());
+                continue;
+            }
             let item =
                 Item::stall_reminder(&msg.env.id, key, entry, detail.as_deref(), &settings, now);
             let item_id = item.id.clone();
@@ -913,7 +978,7 @@ impl Unit for Notify {
         let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
         let (item, repeat, state_backed, stall_record) = if kind == STALL {
             let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
-            match stall::decide(hub, msg, urgent, at).await {
+            match stall::decide(hub, msg, urgent, at, &rules).await {
                 Ok((stall::Decision::Duplicate, _)) => return Handled::Done,
                 Ok((stall::Decision::Suppress, key)) => (false, false, false, Some((at, key))),
                 Ok((
@@ -1042,6 +1107,13 @@ impl Unit for Notify {
                 Ok(()) => {}
                 Err(HubError::Invalid(why)) => tracing::error!("{why}"),
                 Err(e) => return Handled::Stuck(e.to_string()),
+            }
+            if pushed && msg.body["kind"] == stall::HUB_STORE {
+                self.queue.bump_epoch();
+                let (q, w) = (&self.queue, self.waker.as_ref());
+                if let Err(e) = digest::prune_pending(hub, self.from, &settings, q, w).await {
+                    tracing::warn!("pruning pending digest after hub_store: {e}");
+                }
             }
         }
         Handled::Done

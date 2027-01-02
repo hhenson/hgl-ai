@@ -498,6 +498,7 @@ impl Worker {
             return Ok(false);
         }
         let mut next = self.initial(hub, by, old["asked"].clone());
+        rank::ask_at(&mut next, hub.clock().now());
         self.stamp(hub, &mut next).await?;
         next["replaces"] = id.into();
         next["ready_placement"] = choice["reason"].clone();

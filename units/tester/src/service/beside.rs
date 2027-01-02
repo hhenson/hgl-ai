@@ -6,7 +6,7 @@
 use super::*;
 use crate::{live, lock::FileLock};
 
-/// Why the next tester cannot end such a run yet (hgl-ai#7289).
+/// Why the next tester does nothing to such a run itself. It asks for its end (`ends`).
 const HELD: &str = "the tester that this one replaced still runs it and will send its result";
 
 impl Worker {
@@ -67,7 +67,11 @@ impl Worker {
     /// which stays, keeps out one that does not know of these runs, and any other one looks
     /// at their files first ([`Worker::fit`]).
     pub(crate) async fn hand_over(&self) {
+        let bus = self.serving.lock().unwrap().clone();
         self.leave().await;
+        if let Some(bus) = bus {
+            self.watch_ends(&bus);
+        }
         // A write of the row that is under way ends first. The next tester has it then.
         *self.reports.lock().await = false;
         self.root_free().await;
@@ -418,7 +422,8 @@ impl Worker {
                 if beside {
                     // An earlier tester still runs the retry. The rest follows its release.
                     if owns {
-                        publish::mark(h.as_ref(), &id, "closed").await?;
+                        let _fence = self.fence(&t).await?;
+                        self.close_beside(h.as_ref(), &id).await?;
                     }
                     continue;
                 }
@@ -467,7 +472,7 @@ fn unlink(path: &std::path::Path, lock: FileLock) {
     drop(lock);
 }
 
-async fn pause(clock: &dyn hgl_ai_kit::Clock) {
+pub(super) async fn pause(clock: &dyn hgl_ai_kit::Clock) {
     let next = clock.now() + chrono::Duration::seconds(1);
     clock.until(next).await;
 }

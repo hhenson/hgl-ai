@@ -4,6 +4,7 @@ use super::*;
 use crate::lane::scripted::{Place, Script};
 use faulty::{Fault, Faulty};
 use hgl_ai_kit::clock::ScriptedClock;
+use hgl_ai_kit::testing::player::{UnitToml, doc_contracts_of};
 
 const TASK: &str = "host-a=demo=12";
 const ROW: &str = "doc.builder.landing.demo.12";
@@ -328,6 +329,63 @@ async fn discovery_scans_once_for_all_tasks_and_skips_gaps() {
     assert_eq!(*reads.lock().unwrap(), [0, 1, 3, 4, 5]);
     assert_eq!(site.place(), (None, 1));
     site.only_first_is_gone().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_builds_settled_opening_does_not_keep_discover_ends_scanning() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    // Build moves to another host, keeping `openings["host-a"]`.
+    site.change(FIRST, |r| {
+        r["host"] = "host-b".into();
+        r["moved"] = json!([{"from":"host-a","at":"20261218T170000Z"}]);
+    })
+    .await;
+    let mut end = site.end("closed", 50).await;
+    end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&end).await;
+    site.look().await;
+    assert_eq!(site.row().await["done"], true);
+    assert_eq!(site.place(), (None, 1));
+    // `host-b` marks the moved build gone on its own side; `r["host"]` stays `"host-b"`.
+    site.change(FIRST, |r| r["gone"] = true.into()).await;
+    // More events arrive on EVT after cleanup settled.
+    for seq in 52..=54 {
+        site.event(seq, "evt.demo.other", Value::Null, json!({}))
+            .await;
+    }
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let hub = Faulty::picked(&site.h, move |call, _, value| {
+        if call == "next" {
+            seen.lock().unwrap().push(value.as_u64().unwrap());
+        }
+        Fault::No
+    });
+    // Neither periodic ticks nor a fresh restart scan EVT for the settled opening.
+    site.worker.discover_ends(hub.as_ref()).await.unwrap();
+    let restarted = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+    restarted.resume_landings(hub.as_ref()).await.unwrap();
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "{:?}",
+        reads.lock().unwrap()
+    );
+
+    // A later reopening on `host-a` is still discovered from its own opening (not from 0).
+    site.open("second");
+    site.build(SECOND, "pass", Some(54), Some("second")).await;
+    let mut second_end = site.end("closed", 60).await;
+    second_end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&second_end).await;
+    restarted.resume_landings(hub.as_ref()).await.unwrap();
+    assert_eq!(site.row().await["ended_seq"], 60);
+    assert_eq!(site.place(), (None, 2));
+    assert!(
+        reads.lock().unwrap().iter().all(|&seq| seq >= 54),
+        "{:?}",
+        reads.lock().unwrap()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1505,9 +1563,66 @@ fn standing(root: &std::path::Path, issue: u64) -> Value {
 }
 
 async fn left_doc(site: &Ended) -> Value {
+    let before = site.memory.writes().len();
     site.worker.look_at_left(site.h.as_ref()).await.unwrap();
     let name = format!("{}host-a", left::LEFT);
-    site.h.doc_get(&name).await.unwrap().unwrap().value
+    let told = site.h.doc_get(&name).await.unwrap().unwrap().value;
+    // As the contract player asks of each document that another unit can read.
+    let unit: UnitToml = toml::from_str(include_str!("../../../unit.toml")).unwrap();
+    assert_eq!(doc_contracts_of(&unit, &name), ["doc.builder.left.v1"]);
+    // Each revision of this look: the list goes out before the sizes that are due.
+    let mut contracts = Contracts::built().unwrap();
+    let writes = site.memory.writes().split_off(before);
+    let revisions: Vec<_> = writes.iter().filter(|w| w.name == name).collect();
+    assert_eq!(revisions.last().unwrap().value, told);
+    for w in revisions {
+        let errors = contracts.check_value("doc.builder.left.v1", &w.value);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    told
+}
+
+/// hgl-ai#8289: the writer is done, and a reader still works in a checkout of its own.
+#[tokio::test(start_paused = true)]
+async fn a_place_where_only_a_reader_works_is_in_use_and_counts_its_checkout() {
+    const MIB: u64 = 1 << 20;
+    let site = Ended::new().await;
+    let places = tempfile::tempdir().unwrap();
+    let free = undated(&site, places.path()).await;
+    let list = |row: &Value| site.script.tree.lock().unwrap().list = Some(json!([row]));
+    let read = places.path().join("demo-12-read-1");
+    std::fs::create_dir_all(&read).unwrap();
+    std::fs::write(read.join("out"), vec![1; 2 << 20]).unwrap();
+    let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":12});
+    let mut works = free.clone();
+    works["reads"] = json!([{"path":read,"user":{"kind":"turn","seat":seat,"turn":"t"}}]);
+    let mut idle = free.clone();
+    idle["reads"] = json!([{"path":read}]);
+
+    // No time passes, so an idle size that is remembered would still count.
+    for (what, row, in_use, size) in [
+        ("a reader at the first look", &works, true, 3 * MIB),
+        ("the reader is done", &idle, false, 3 * MIB),
+        ("its checkout is gone", &free, false, MIB),
+        ("an idle one that is new", &idle, false, 3 * MIB),
+        ("gone again", &free, false, MIB),
+        ("a reader after an idle size", &works, true, 3 * MIB),
+    ] {
+        list(row);
+        let told = left_doc(&site).await;
+        let place = &told["places"][0];
+        assert_eq!(place["in_use"], in_use, "{what}");
+        assert_eq!(place["size_bytes"], size, "{what}");
+        assert_eq!(told["size_bytes"], size, "{what}");
+    }
+
+    // With the same checkouts an idle size is kept, and work in one of them ends that.
+    list(&idle);
+    left_doc(&site).await;
+    std::fs::write(read.join("more"), vec![1; 1 << 20]).unwrap();
+    assert_eq!(left_doc(&site).await["size_bytes"], 3 * MIB);
+    list(&works);
+    assert_eq!(left_doc(&site).await["size_bytes"], 4 * MIB);
 }
 
 /// hgl-ai#7349: a left place is told with its size and reason until the operator's override

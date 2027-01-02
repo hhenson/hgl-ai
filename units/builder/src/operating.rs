@@ -7,15 +7,20 @@ use std::{
 
 use crate::exec::source::{LIMITS, Limits};
 
-pub(crate) const NAMES: [&str; 6] = [
+pub(crate) const NAMES: [&str; 10] = [
     "waits",
     "peer_slots",
     "probe_ms",
     "source_cache_bytes",
     "cxx_history_rows",
+    "cargo_incremental",
+    "rust_seed_gib",
+    "author_steps",
+    "author_step_slots",
     SOURCE,
 ];
 pub(crate) const SOURCE: &str = "source";
+const MAX_SEED_GIB: u32 = 4096;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Live(Arc<RwLock<Rules>>);
@@ -26,6 +31,12 @@ pub(crate) struct Rules {
     pub probe_ms: Option<u64>,
     pub source_cache_bytes: Option<u64>,
     pub cxx_history_rows: Option<u16>,
+    /// Two trials by repository (hgl-ai#8244). One that is absent is off.
+    pub cargo_incremental: BTreeMap<String, bool>,
+    pub rust_seed_gib: BTreeMap<String, u32>,
+    /// The steps that an implementor may name, by repository. Without an entry: each that
+    /// main runs (hgl-ai#7868).
+    pub author_steps: BTreeMap<String, Vec<String>>,
     pub source: Option<Limits>,
 }
 
@@ -72,6 +83,25 @@ impl Rules {
                 .map_err(|_| "builder.peer_slots needs unsigned slot counts by peer")?,
             None => BTreeMap::new(),
         };
+        let cargo_incremental = match for_host("cargo_incremental")? {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| "builder.cargo_incremental needs true or false by repository")?,
+            None => BTreeMap::new(),
+        };
+        let rust_seed_gib = match for_host("rust_seed_gib")? {
+            Some(value) => serde_json::from_value::<BTreeMap<String, u32>>(value.clone())
+                .ok()
+                .filter(|repos| repos.values().all(|gib| *gib <= MAX_SEED_GIB))
+                .ok_or_else(|| {
+                    format!("builder.rust_seed_gib needs 0 to {MAX_SEED_GIB} by repository")
+                })?,
+            None => BTreeMap::new(),
+        };
+        let author_steps = match for_host("author_steps")? {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| "builder.author_steps needs a list of steps by repository")?,
+            None => BTreeMap::new(),
+        };
         let source = if let Some(value) = for_host(SOURCE)? {
             let fields = value
                 .as_object()
@@ -100,6 +130,9 @@ impl Rules {
             source_cache_bytes: number_for_host("source_cache_bytes", 0, (1 << 53) - 1)?,
             cxx_history_rows: number_for_host("cxx_history_rows", 1, u16::MAX.into())?
                 .map(|n| n as u16),
+            cargo_incremental,
+            rust_seed_gib,
+            author_steps,
             source,
         };
         Ok((
@@ -118,5 +151,26 @@ mod tests {
         let rules = json!({"source":{"host-a":{"depth":LIMITS.depth + 1}}});
         let error = Rules::parse(&rules, "host-a").unwrap_err();
         assert!(error.contains("builder.source.depth"));
+    }
+
+    #[test]
+    fn the_trials_are_by_repository_and_off_without_a_rule() {
+        let parse = |section| Rules::parse(&section, "host-a").map(|(rules, _)| rules);
+        let off = parse(json!({"rust_seed_gib":{"host-b":{"demo":1}}})).unwrap();
+        assert!(off.rust_seed_gib.is_empty() && off.cargo_incremental.is_empty());
+        let on = json!({"rust_seed_gib":{"host-a":{"demo":40}},
+            "cargo_incremental":{"host-a":{"demo":true,"other":false}}});
+        let on = parse(on).unwrap();
+        assert_eq!(on.rust_seed_gib["demo"], 40);
+        assert!(on.cargo_incremental["demo"] && !on.cargo_incremental["other"]);
+        for (name, bad) in [
+            ("rust_seed_gib", json!({"demo":MAX_SEED_GIB + 1})),
+            ("rust_seed_gib", json!(40)),
+            ("cargo_incremental", json!({"demo":1})),
+            ("cargo_incremental", json!(true)),
+        ] {
+            let error = parse(json!({name:{"host-a":bad}})).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
     }
 }

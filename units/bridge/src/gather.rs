@@ -1359,19 +1359,7 @@ mod tests {
         }
 
         fn running(&mut self, id: &str, decision: mpsc::Sender<Value>) {
-            self.seat.running = Some(RunningTurn {
-                id: id.into(),
-                job: id.into(),
-                delivery: None,
-                more: Vec::new(),
-                topic: None,
-                claims: None,
-                login: Value::Null,
-                moved: false,
-                decision,
-                warning: Default::default(),
-                ending: false,
-            });
+            self.seat.running = Some(RunningTurn::played(id, decision));
         }
 
         async fn turn(&self) -> Value {

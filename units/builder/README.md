@@ -9,7 +9,7 @@ root: a repository without `units/` is that one unit, with `recipe.toml`,
 of main that changed a file. For a unit under `units/` a commit that changed
 the kit too, and no more of the unit than its `Cargo.lock`, does not count: such
 a landing builds no artifact, and a release would wait for one for good. The
-checks of `units/checks` run for `hgl-ai` alone.
+checks of `units/checks` run for `[builder].judge_repository` alone.
 
 Ported from v2 at `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`.
 The matching source map and the reasons for adapting the service, CLI
@@ -38,7 +38,10 @@ compiler fingerprint), `tree` and `checks`. The last two are executable
 paths. The builder checks messages with the contracts that it was built with
 (#4085). It ignores a former `contracts` setting, which an older builder still
 needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
-`resources`, `rust_default` and `remote` configure the executor.
+`resources`, `rust_default`, `judge_repository` and `remote` configure the executor.
+Set `judge_repository` to the exact repository name whose builds run generated
+`checks-*` steps, target checks and reviewed first-unit plans; when omitted, no
+repository is judged.
 In `[builder]`, `source_cache_bytes` bounds retained source archives or
 profiled trees (8 GiB by default). Legacy and current archives share the
 budget. Trees count file contents and one stat record per entry. Zero
@@ -90,6 +93,8 @@ the full figures and refusal details.
 those builds but the nightly ones: the split of its time, a `cold` or `warm` tree, and of
 each step the wall and processor time and the wait at the step pool (#8243). N is either
 number: `doc.state.pr` ties the two.
+`speed` names two times: *build* is the wall time of the build alone, without its queue
+(`median_ms`, `p90_ms`), and *total* is from the ask to the end. The split is of the total.
 `speed` and `change` read the records alone. Each moment from the ask to the end counts
 once, under the first that holds:
 - *compiled*: a step runs that passed, built a Cargo artifact or missed in the C++ cache,
@@ -103,7 +108,8 @@ once, under the first that holds:
   and the clean-up, which the record does not tell apart.
 
 A record gives no split, but its total, where it lacks the place of a step: an old one, one
-with a step of several attempts or that met a limit, and a run with `times`. Such figures
+with a step of several attempts or that met a limit, a run with `times`, and one that the
+tester shortened to fit a message. Such figures
 are left out (`-`), and a sum or a percentile says how many records it is of. A reused
 result only waited. A gate of several pull requests is found under the one that it names.
 A run has no tree state.
@@ -111,6 +117,7 @@ A run has no tree state.
 outcomes and any `way_out` command hint) without `--json`, and the full build record
 (including `way_out` and any artifact `files`) with `--json`.
 `status` alone and `left [HOST]` show the places of finished tasks that no end removes any more, and `override tree-remove --left HOST` removes them, for the operator alone, as a turn's relay does not give them ([Left places](docs/task-end.md#left-places)).
+The operator can [build a fixed main](docs/placement.md#one-fixed-main) with `build run --purpose main --repo REPO --head SHA`.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,
@@ -136,31 +143,13 @@ size limit can reduce the available budget.
 
 ## Queue order
 
-Among builds able to start on a host, the default order is gate, ready,
-artifact (including release), iterate, then other purposes. Within a kind
-the issue's priority wins. The builder reads `priority` from
-`doc.state.task.<repo>.<issue>` on joining the line. Landed artifacts use
-the issue saved in `landing`. A missing, failed or
-outstanding read counts as ordinary and never holds a start. Gate ties
-still favour a repository with fewer gates running, then arrival order.
-After 60 minutes from the saved `started_at`, eligible builds go first,
-oldest first, including after a restart.
+[Order](../../design/v3/hosts.md#order) says which waiting build starts first.
+[Until it is built](../../design/v3/hosts.md#until-it-is-built) has the defaults and settings of today.
+Two builder rules apply there too: a fixed `main` build never ages and always comes last (behind foreground builds), and with `queue_order` set to `[]` gates still go by fewer running gates of the repository before arrival (with no priority or age).
 
-The running builder follows the `builder` section of the rules document.
-Use `rules set builder` with the full section, keeping its other settings.
-For example, these fields put Ready first and shorten the wait on one host.
-
-```json
-{
-  "queue_order": {"build-a": ["ready", "gate", "artifact", "iterate"]},
-  "queue_wait_minutes": {"build-a": 30}
-}
-```
-
-Give each kind once, or use `[]` for the previous gates-first order
-without label or age. Minutes are a nonnegative integer. An invalid setting
-leaves the last good settings in force. No change interrupts a running
-build or bypasses checkout, slot or memory limits.
+The record carries this as `rank`: `class`, `priority` and `asked`. The steps of
+the build wait in the [step pool](docs/shares.md#gates-go-first) in the same order.
+They have the priority that was known when the build got its place.
 
 `build list` shows the position and reason in QUEUE. `build status` shows
 them in the queue and reason lines. A blocked build names what it needs.
@@ -172,6 +161,7 @@ the repository's running gate count.
 
 `build status ID` names in `way_out` the command that gets past the build's state.
 
+- `override end --authors HOST` or `--authors REPO#N` ends the queued builds that authors asked for ([Shares](docs/shares.md#no-place-for-an-authors-build)).
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
 - The builds of a builder that is away move to a peer after `waits.absent_for`, where one
@@ -237,8 +227,8 @@ first back after the second, and reads each `up` and health. It runs on
 Linux only, as `usage` has no macOS build. It needs
 `nats-server` and the checkout, so it is a target of its own (`integration_stamp`)
 that `tests.toml` does not name. The same target builds the kit and the
-contracts of this tree by their plans and runs each suite from its pack, with
-the checkout gone.
+contracts of this tree by their plans, with the Rust that the tree pins, and
+runs each suite from its pack, with the checkout gone.
 `serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll and
 three for a second one, and stops it by real signals (#4090, #4955). It runs on Linux and
 macOS under a cap double, so it shows nothing of a Seatbelt profile.
@@ -256,6 +246,7 @@ One subject, one page. A change edits the page of its subject.
 - [Landed programs as inputs (proposal)](docs/landed-inputs.md)
 - [Test programs and packs](docs/packs.md)
 - [Placement: where a build runs](docs/placement.md)
+- [Programs of landed main](docs/programs.md)
 - [Ready builds and the comparison base](docs/ready.md)
 - [Target of a change, rules of main, reviewed plans, pins](docs/recipes.md)
 - [What a pending record states](docs/record.md)

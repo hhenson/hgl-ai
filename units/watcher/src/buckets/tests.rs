@@ -139,8 +139,8 @@ async fn a_bucket_over_its_limit_is_reported_once_a_day_until_a_read_finds_it_un
     let stalls = farm.stalls();
     assert_eq!(stalls.len(), 3, "three days");
     for stall in &stalls {
-        assert_eq!(stall.env.v, 8);
-        assert!(schema::accepts("evt.watcher.stall.v8", &stall.body));
+        assert_eq!(stall.env.v, 9);
+        assert!(schema::accepts("evt.watcher.stall.v9", &stall.body));
         assert_eq!(stall.body["since"], first);
         assert_eq!(stall.body["unit"], "forge");
         let limit = json!({ "name": "bucket_gb", "gb": 10 });
@@ -235,9 +235,9 @@ async fn a_limit_of_one_unit_is_its_alone_and_the_operator_reads_which_and_where
     let found = farm.check().await;
     assert_eq!(found.value[0]["since"], START);
     assert_eq!(
-        found.text,
+        found.text.lines().next().unwrap(),
         "the bucket of forge has 4 keys, more than its limit of 2, since 20270101T080000Z; \
-         where to look: the sweep's count of its keys by family\n"
+         where to look: the sweep's count of its keys by family"
     );
     farm.running.stop().await.unwrap();
 }

@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. evt.builder.main-steps (hgl-ai#8327): the end of a build of named steps on main, whatever it is (contracts/README.md, \"Named steps on main\"). It is no evt.builder.built: it is not a full run of main, and it is proof for no landing, gate, Ready or release. Where the named steps are tests, `pass` hands over to the tester, whose evt.tester.main-steps is the answer, and any other end leaves the tests unjudged.",
+  "$ref": "main-steps-build.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "pass"
+        },
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "checkout_sha",
+        "tree",
+        "recipe_rev"
+      ],
+      "oneOf": [
+        {
+          "description": "The named build steps passed.",
+          "properties": {
+            "named": {
+              "properties": {
+                "part": {
+                  "const": "build"
+                }
+              }
+            },
+            "handoff": {
+              "enum": []
+            }
+          }
+        },
+        {
+          "description": "What the named test steps need is built.",
+          "properties": {
+            "named": {
+              "properties": {
+                "part": {
+                  "const": "test"
+                }
+              }
+            }
+          },
+          "required": [
+            "handoff"
+          ]
+        }
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "fail"
+        },
+        "steps": {
+          "$ref": "evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "checkout_sha",
+        "tree",
+        "recipe_rev",
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "enum": [
+            "not-run",
+            "stopped"
+          ]
+        },
+        "steps": {
+          "$ref": "evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
+        },
+        "handoff": {
+          "enum": []
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  ]
+}

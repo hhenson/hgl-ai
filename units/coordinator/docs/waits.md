@@ -24,6 +24,7 @@ Its decision has the rule `wait-over`.
 It is a step like an operator's, with IDs from the blocked event, so a cut start is finished once.
 It waits for the end of a turn that runs, and for an open question to the owner.
 The answer to the worker's own question starts a turn by itself, so no second one is sent.
+A question is the worker's own while the bridge's document of its seat has it in `asks`: the thread has only a written name, which can be that of two seats.
 Only where no turn has taken that answer after `worker_stop_reminder_seconds` does the coordinator start the worker.
 
 A landing, a closure, an opening and each event of a pull request are events of the coordinator, which then looks at the tasks that wait for that one.
