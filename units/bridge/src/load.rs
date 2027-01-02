@@ -11,8 +11,11 @@ use store::{Monitor, Port};
 use system::{Device, Here, Machine, Reading};
 use tokio::sync::watch;
 
+#[cfg(test)]
+pub(super) mod store;
+#[cfg(not(test))]
 mod store;
-mod system;
+pub(super) mod system;
 mod volumes;
 pub(super) use system::free;
 
@@ -294,6 +297,31 @@ impl State {
         self.named = named.to_vec();
         self.missing = missing;
     }
+
+    fn check(&self) -> Check {
+        let written = self.written.as_deref().unwrap_or("nothing yet");
+        let mut detail = format!("last written: {written}");
+        if let Some(store) = &self.store {
+            detail = format!("{detail}; {store}");
+        }
+        if !self.named.is_empty() {
+            detail = format!("{detail}; volumes: {}", volumes::shown(&self.named));
+        }
+        let wrong: Vec<&str> = self
+            .wrong
+            .iter()
+            .chain(self.missing.iter().map(|(_, why)| why))
+            .map(|w| &**w)
+            .collect();
+        if wrong.is_empty() {
+            return Check::ok("load", detail);
+        }
+        Check::warn(
+            "load",
+            format!("{}; {detail}", wrong.join("; ")),
+            "check the hub, and [tree] work_root, [hub_store] and [load] in the host file",
+        )
+    }
 }
 
 /// For health.
@@ -328,29 +356,7 @@ impl Shown {
     }
 
     pub fn check(&self) -> Check {
-        let shown = self.0.borrow();
-        let written = shown.written.as_deref().unwrap_or("nothing yet");
-        let mut detail = format!("last written: {written}");
-        if let Some(store) = &shown.store {
-            detail = format!("{detail}; {store}");
-        }
-        if !shown.named.is_empty() {
-            detail = format!("{detail}; volumes: {}", volumes::shown(&shown.named));
-        }
-        let wrong: Vec<&str> = shown
-            .wrong
-            .iter()
-            .chain(shown.missing.iter().map(|(_, why)| why))
-            .map(|w| &**w)
-            .collect();
-        if wrong.is_empty() {
-            return Check::ok("load", detail);
-        }
-        Check::warn(
-            "load",
-            format!("{}; {detail}", wrong.join("; ")),
-            "check the hub, and [tree] work_root, [hub_store] and [load] in the host file",
-        )
+        self.0.borrow().check()
     }
 }
 
@@ -367,11 +373,26 @@ impl Drop for Load {
 }
 
 impl Load {
-    pub fn start(bus: &Bus, host: &str, file: Option<PathBuf>, tuning: &tuning::Shown) -> Self {
+    pub fn start(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        offer: &offer::State,
+    ) -> Self {
         let machine = Arc::new(Here::new());
-        Self::of(bus, host, file, tuning, machine, Arc::new(Monitor))
+        Self::with_offer(
+            bus,
+            host,
+            file,
+            tuning,
+            machine,
+            Arc::new(Monitor),
+            offer.clone(),
+        )
     }
 
+    #[cfg(test)]
     fn of(
         bus: &Bus,
         host: &str,
@@ -379,6 +400,26 @@ impl Load {
         tuning: &tuning::Shown,
         machine: Arc<dyn Machine>,
         port: Arc<dyn Port>,
+    ) -> Self {
+        Self::with_offer(
+            bus,
+            host,
+            file,
+            tuning,
+            machine,
+            port,
+            offer::State::default(),
+        )
+    }
+
+    pub(super) fn with_offer(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        machine: Arc<dyn Machine>,
+        port: Arc<dyn Port>,
+        offer: offer::State,
     ) -> Self {
         let shown = Shown::default();
         let keeper = Keeper {
@@ -388,6 +429,7 @@ impl Load {
             machine,
             port,
             shown: shown.clone(),
+            offer,
             work: None,
             store: None,
             local_store: None,
@@ -404,6 +446,16 @@ impl Load {
 
     pub fn check(&self) -> Check {
         self.shown.check()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_check(&self, pred: impl Fn(&str) -> bool) -> String {
+        let mut rx = self.shown.0.subscribe();
+        let state = rx
+            .wait_for(|state| pred(&state.check().line()))
+            .await
+            .unwrap();
+        state.check().line()
     }
 }
 
@@ -432,6 +484,7 @@ struct Keeper {
     machine: Arc<dyn Machine>,
     port: Arc<dyn Port>,
     shown: Shown,
+    offer: offer::State,
     /// The work root, as the host file last had it.
     work: Option<PathBuf>,
     /// The local monitor and its fallback thresholds.
@@ -554,6 +607,12 @@ impl Keeper {
                 None
             }
         };
+        if let Some(reading) = self.last.as_ref()
+            && let Err(error) =
+                offer::write(&*self.bus.hub, &self.host, at, tuning, reading, &self.offer).await
+        {
+            wrong.push(format!("offer not written: {error:#}"));
+        }
         self.shown.set(written, wrong, self.store.as_ref());
     }
 
