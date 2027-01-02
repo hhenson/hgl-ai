@@ -17,7 +17,7 @@ mod area;
 
 // Resolve in the Git tree. No checkout symlink is ever followed, even
 // if a step replaced the working copy of the link or its target.
-fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<String> {
+fn tracked_target(lane: &Lane, src: &str, dir: &str, link: &str) -> Result<String> {
     let mut path = link.to_owned();
     let mut visited = BTreeSet::new();
     loop {
@@ -27,7 +27,10 @@ fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<Stri
         );
         let target = lane.git(
             src,
-            &["show", &format!("HEAD:{}", crate::unit::path(unit, &path))],
+            &[
+                "show",
+                &format!("HEAD:{}", crate::unit::path_in(dir, &path)),
+            ],
         )?;
         ensure!(
             !target.starts_with('/') && !target.contains(['\\', '*', '?', ':', '\n', '\r']),
@@ -52,7 +55,7 @@ fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<Stri
                 "ls-tree",
                 "HEAD",
                 "--",
-                &crate::unit::path(unit, &path),
+                &crate::unit::path_in(dir, &path),
             ],
         )?;
         if item.starts_with("100") {
@@ -65,14 +68,19 @@ fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<Stri
     }
 }
 
-/// The directory `base` of `unit`, from the root. An executor compares it with the path of
+/// The directory `base` below `dir`, from the root. An executor compares it with the path of
 /// each file it finds, so it has no slash at its end and is never empty.
-fn directory(unit: &str, base: &str) -> String {
+fn directory_in(dir: &str, base: &str) -> String {
     if base.is_empty() {
-        crate::unit::dir(unit)
+        dir.into()
     } else {
-        crate::unit::path(unit, base)
+        crate::unit::path_in(dir, base)
     }
+}
+
+#[cfg(test)]
+fn directory(unit: &str, base: &str) -> String {
+    directory_in(&crate::unit::dir(unit), base)
 }
 
 /// The files left out, for an error about one that is not there.
@@ -364,12 +372,8 @@ pub(crate) fn pack(
     let unit = job.recipe.unit.as_deref().context("no unit")?;
     // The kit and the contracts have files of the whole repository, by their paths there.
     let is_area = crate::unit::is_area(unit);
-    let root_unit = if is_area {
-        crate::unit::REPOSITORY
-    } else {
-        unit
-    };
-    let of = |path: &str| crate::unit::path(root_unit, path);
+    let root_dir = if is_area { "." } else { job.dir.as_str() };
+    let of = |path: &str| crate::unit::path_in(root_dir, path);
     let wanted = if is_area {
         area::DATA.map(of).to_vec()
     } else {
@@ -420,7 +424,7 @@ pub(crate) fn pack(
         let (base, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         let patterns = inventory.entry(base.into()).or_default();
         if info.starts_with("120000 blob ") {
-            links.insert(rel, tracked_target(lane, &job.ws.src, root_unit, rel)?);
+            links.insert(rel, tracked_target(lane, &job.ws.src, root_dir, rel)?);
         } else {
             ensure!(info.starts_with("100"), "unsupported tracked test entry");
             patterns.push(name.into());
@@ -448,7 +452,7 @@ pub(crate) fn pack(
         for patterns in patterns.chunks(crate::exec::ARTIFACT_FILES) {
             let got = lane.exec.collect(
                 &job.ws,
-                &directory(root_unit, &base),
+                &directory_in(root_dir, &base),
                 patterns,
                 &[],
                 ArtifactTarget {
@@ -487,7 +491,7 @@ pub(crate) fn pack(
             let staging = tempfile::tempdir_in(stage.path())?;
             let got = lane.exec.collect(
                 &job.ws,
-                &crate::unit::dir(root_unit),
+                root_dir,
                 std::slice::from_ref(source),
                 &[],
                 ArtifactTarget {
@@ -536,6 +540,7 @@ pub(crate) fn pack(
             (lane.exec.platform(), lane.arch.as_str()),
             &programs,
             unit,
+            &job.dir,
             archived,
         )?;
     }
@@ -571,6 +576,8 @@ mod tests {
         assert_eq!(directory(root, "tests/data"), "tests/data");
         assert_eq!(directory("demo", ""), "units/demo");
         assert_eq!(directory("demo", "tests"), "units/demo/tests");
+        assert_eq!(directory_in("libs/recipe", ""), "libs/recipe");
+        assert_eq!(directory_in("libs/recipe", "tests"), "libs/recipe/tests");
     }
 
     #[test]

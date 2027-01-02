@@ -57,9 +57,38 @@ impl Site {
         .await
     }
 
+    async fn with_lib(
+        unit: &'static str,
+        recipe: &str,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        Self::with_repo_target(
+            crate::unit::HOME,
+            unit,
+            true,
+            recipe,
+            None,
+            Some(crate::unit::HOME),
+            set,
+        )
+        .await
+    }
+
     async fn with_repo(
         repo: &str,
         unit: &'static str,
+        recipe: &str,
+        ready_base: Option<&'static str>,
+        judge: Option<&str>,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        Self::with_repo_target(repo, unit, false, recipe, ready_base, judge, set).await
+    }
+
+    async fn with_repo_target(
+        repo: &str,
+        unit: &'static str,
+        is_lib: bool,
         recipe: &str,
         ready_base: Option<&'static str>,
         judge: Option<&str>,
@@ -69,7 +98,14 @@ impl Site {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let task = dir.join("task");
-        let tests = task.join("src").join(crate::unit::path(unit, "tests.toml"));
+        let target_dir = if is_lib {
+            crate::unit::lib_dir(unit)
+        } else {
+            crate::unit::dir(unit)
+        };
+        let tests = task
+            .join("src")
+            .join(crate::unit::path_in(&target_dir, "tests.toml"));
         fs::create_dir_all(tests.parent().unwrap()).unwrap();
         fs::write(&tests, "").unwrap();
         let checks = dir.join("checks");
@@ -85,6 +121,7 @@ impl Site {
         let script = Arc::new(Script {
             recipe,
             unit: Some(unit),
+            is_lib,
             ready_base,
             ..Default::default()
         });

@@ -219,8 +219,8 @@ impl Producer<'_> {
         )?);
         let base = stage.0.path().canonicalize()?;
         let src = base.join("src");
-        let cwd = crate::unit::dir(job.recipe.unit.as_deref().context("missing unit")?);
-        fs::create_dir_all(src.join(&cwd))?;
+        let cwd = job.dir.as_str();
+        fs::create_dir_all(src.join(cwd))?;
         let pin = r
             .git
             .as_ref()
@@ -358,7 +358,7 @@ impl Producer<'_> {
                 apple.as_ref(),
                 Vec::new(),
             )?;
-            command.current_dir(src.join(&cwd));
+            command.current_dir(src.join(cwd));
             let cap = crate::cap::CapSpec::new(memory)
                 .with_time(crate::config::parse_duration(recipe::DEFAULT_TIME).unwrap())
                 .with_address_limit(r.mode != "sanitized")

@@ -44,7 +44,7 @@ impl Lane {
         (base, tip, pr): (&str, &str, Option<u64>),
         judge: &Judge,
         told: Told<'_>,
-    ) -> Result<Option<BTreeSet<String>>> {
+    ) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
         let src = &ws.src;
         let Some(members) = chain(base, tip, pr, &self.train_commits(src, base, tip)?)? else {
             return Ok(None);
@@ -65,7 +65,13 @@ impl Lane {
             units == before,
             WrongTarget("train member changes target on merge".into())
         );
-        Ok(Some(units.iter().cloned().collect()))
+        let mut all_units = BTreeSet::new();
+        let mut all_libs = BTreeSet::new();
+        for found in units {
+            all_units.extend(found.units.iter().cloned());
+            all_libs.extend(found.libs.iter().cloned());
+        }
+        Ok(Some((all_units, all_libs)))
     }
 
     /// The first parents from `tip` back to `base`, each with its tree, parents and subject.

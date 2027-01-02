@@ -24,6 +24,8 @@ pub(super) struct Question {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Targets {
     pub units: BTreeSet<String>,
+    /// Shared libraries among `units` (from `libs/<name>`).
+    pub libs: BTreeSet<String>,
     /// They are of a proved train.
     pub train: bool,
 }
@@ -125,6 +127,7 @@ mod tests {
     fn targets(unit: &str) -> Targets {
         Targets {
             units: BTreeSet::from([unit.into()]),
+            libs: BTreeSet::new(),
             train: true,
         }
     }
