@@ -115,7 +115,8 @@ impl T {
         let asks = held.then_some(asks);
         let (file, play, asked) = scripted_play(dir.path(), asks);
         let host = bus.host().unwrap();
-        let (shown, reporter) = Room::driven(&bus, host, Some(file), &tuning, play.clone(), first);
+        let (shown, run) = Room::prepare(&bus, host, Some(file), &tuning, play.clone(), first);
+        let reporter = Box::pin(run);
         Self {
             p,
             dir,
