@@ -78,7 +78,7 @@ impl Handling<'_> {
         if !later && write.reviews_due() {
             return Ok(true);
         }
-        // The same candidates as route_reviews, restricted to this PR.
+        // The same candidates as route_waiters, restricted to this PR.
         if let Some(row) = row.filter(|r| !r.work.ended) {
             let review = if row.review.step.is_some() {
                 !self.landing.followed(&row.task.repo)

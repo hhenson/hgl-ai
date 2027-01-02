@@ -44,6 +44,8 @@ git config user.email fixture@example.invalid
 mkdir ci units
 cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-pack.rs" "$root/ci/v3-silence.rs" "$root/ci/unit-platforms.sh" ci/
 ln -s "$root/kit" kit
+mkdir -p contracts/seat
+ln -s "$root/contracts/seat/vendors.toml" contracts/seat/vendors.toml
 ln -s "$root/units/checks" units/checks
 # The runner checks repository identity. Reuse the checks unit's declaration.
 repo_line=$(grep '^repo[[:space:]]*=' units/checks/recipe.toml)
@@ -644,20 +646,20 @@ gate first
 cat >>"$recipe" <<'TOML'
 [[step]]
 name = "profile"
-run = 'echo "opt $CARGO_PROFILE_RELEASE_OPT_LEVEL units ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-own}"'
+run = 'echo "opt $CARGO_PROFILE_RELEASE_OPT_LEVEL units ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-own} strip ${CARGO_PROFILE_RELEASE_STRIP:-own}"'
 TOML
 gate first >"$work/out"
-grep -x 'opt 0 units 256' "$work/out"
+grep -x 'opt 0 units 256 strip symbols' "$work/out"
 for level in 3 fast; do
   (HGL_AI_V3_RELEASE_OPT=$level && export HGL_AI_V3_RELEASE_OPT && gate first) >"$work/out"
   grep -E '^opt|release builds at|not a number' "$work/out" >>"$work/levels"
 done
 diff - "$work/levels" <<'EXPECTED'
 v3-gate: release builds at optimisation level 3 (HGL_AI_V3_RELEASE_OPT)
-opt 3 units own
+opt 3 units own strip own
 v3-gate: HGL_AI_V3_RELEASE_OPT=fast is not a number from 0 to 3: the default, 0, is used
 v3-gate: release builds at optimisation level 0 (HGL_AI_V3_RELEASE_OPT)
-opt 0 units 256
+opt 0 units 256 strip symbols
 EXPECTED
 
 # The watcher of one test program. $NEVER has no writer: a read of it waits for ever.

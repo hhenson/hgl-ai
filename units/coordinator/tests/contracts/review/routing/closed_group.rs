@@ -254,7 +254,8 @@ async fn a_look_is_not_put_off_for_ever() {
 }
 
 /// The lander refuses each change of a group that is on main already. That says
-/// nothing of the other changes, unless it names a main that is new.
+/// nothing of the other changes, unless it names a main that is new — and even
+/// then only the tasks waiting on `main` are routed.
 #[tokio::test]
 async fn a_refusal_looks_at_the_others_only_for_a_new_main() {
     let open = Open::new(10, 1).await;
@@ -270,7 +271,213 @@ async fn a_refusal_looks_at_the_others_only_for_a_new_main() {
         assert!(others.count() <= 1, "{n}: {rows:?}");
     }
     let (_, rows) = open.handled(&refused(1010, FIRST, &"b".repeat(40))).await;
-    assert_eq!(rows.range(FIRST..QUEUED).count(), 10, "{rows:?}");
+    let routed: Vec<_> = rows.range(FIRST..QUEUED).copied().collect();
+    assert_eq!(routed, (FIRST..FIRST + 5).collect::<Vec<_>>(), "{rows:?}");
+}
+
+/// "refused: already on main" with a new main routes only tasks waiting on main,
+/// leaving unrelated open reviews and queued tasks untouched.
+#[tokio::test]
+async fn already_on_main_refusal_routes_only_main_waiters() {
+    let open = Open::new(20, 30).await;
+    let already = |seq: u64, issue: u64, main: &str| {
+        let mut m = super::sendbacks::refused(seq, "BLOCKED", "blocked");
+        m.env.about.as_mut().unwrap().pr = Some(issue + PULLS);
+        m.body["main"] = json!(main);
+        m.body["line"] = json!("already on main");
+        m
+    };
+    // Close FIRST so its late "already on main" refusal has no open own task to route.
+    for m in open.closed(990, FIRST) {
+        open.handled(&m).await;
+    }
+    // With no task waiting on main, a new main routes nothing.
+    let (_, rows) = open.handled(&already(1000, FIRST, &"c".repeat(40))).await;
+    assert_eq!(open.judged(), [0, 0, 0, 0]);
+    assert!(rows.range(FIRST + 1..QUEUED).next().is_none(), "{rows:?}");
+
+    // Give FIRST + 2 a refusal on the current main so it waits on main.
+    let mut waiter = super::sendbacks::refused(1001, "WAIT", "blocked");
+    waiter.env.about.as_mut().unwrap().pr = Some(FIRST + 2 + PULLS);
+    waiter.body["main"] = json!("c".repeat(40));
+    open.handled(&waiter).await;
+
+    // A later "already on main" naming a newer main routes only FIRST + 2.
+    let (_, rows) = open.handled(&already(1002, FIRST, &"d".repeat(40))).await;
+    assert_eq!(open.judged()[..3], [1, 1, 0]);
+    let reviews: Vec<_> = rows.range(FIRST + 1..QUEUED).copied().collect();
+    assert_eq!(reviews, [FIRST + 2], "{rows:?}");
+    assert_eq!(open.d.kept.touch_check().detail, "none");
+}
+
+/// A landing that moves `main` and frees room runs one deduplicated priority-ordered
+/// pass across `Key::Main` and `Look::waiting()` candidates.
+#[tokio::test]
+async fn a_landing_orders_main_and_room_waiters_together_without_duplicate_routes() {
+    // 1. A task waiting on both `main` and room is routed once, not twice.
+    let open = Open::new(5, 1).await;
+    let waits = FIRST + 4;
+    let mut waiter = super::sendbacks::refused(999, "WAIT", "blocked");
+    waiter.env.about.as_mut().unwrap().pr = Some(waits + PULLS);
+    waiter.body["main"] = json!(MAIN);
+    open.handled(&waiter).await;
+    revise(&open.p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+    })
+    .await;
+    let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 1005);
+    let about = landed.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    (about.issue, about.pr) = (Some(FIRST), Some(FIRST + PULLS));
+    about.head = Some(HEAD.into());
+    open.handled(&landed).await;
+    // 1 review planned (`waits`), 2 tasks routed (`FIRST` on landing + `waits` once).
+    assert_eq!(open.judged()[..2], [1, 2]);
+    assert_eq!(open.d.kept.touch_check().detail, "none");
+
+    // 2. An earlier-Ready room waiter wins the single freed reviewer slot ahead of a
+    //    later-Ready main waiter whose receipt is invalidated by the landing.
+    let mut w = writer(3);
+    w.body["family"] = json!("gpt");
+    let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(w)).await;
+    let _answering = p.answer_requests(&unit).await;
+    let (codex_key, _) = super::report::quota::reading(&ctx, "codex-b").await;
+    let usage_hub = p.connect("usage");
+    let mut alt_usage = usage_hub.doc_get(&codex_key).await.unwrap().unwrap().value;
+    alt_usage["login"] = json!("codex-alt");
+    alt_usage["account"] = json!("000000000099");
+    usage_hub
+        .doc_create("doc.usage.account.codex.000000000099", alt_usage)
+        .await
+        .unwrap();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(10);
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+        let mut alt = r["accounts"]["codex-b"].clone();
+        alt["workers"] = json!(1);
+        r["accounts"]["codex-alt"] = alt;
+        for rule in r["review"]["rule"].as_array_mut().unwrap() {
+            for path in rule["path"].as_array_mut().unwrap() {
+                path["stage"].as_array_mut().unwrap().truncate(1);
+                path["stage"][0]["main"] = json!("current");
+            }
+        }
+        r["mix"].as_array_mut().unwrap().truncate(1);
+        for row in r["mix"].as_array_mut().unwrap() {
+            for offer in row["models"].as_array_mut().unwrap() {
+                offer["accounts"] = json!(["codex-alt"]);
+            }
+        }
+    })
+    .await;
+    let d = service();
+    let open_pr = async |seq: u64, issue: u64, pr_num: u64, ready_seq: u64| {
+        labels(&p, &ctx, seq, "demo", issue, "sensitive").await;
+        implementor(&p, issue).await;
+        let mut end = writer(seq + 1);
+        end.body["family"] = json!("gpt");
+        end.env.about.as_mut().unwrap().issue = Some(issue);
+        for key in ["seat", "task"] {
+            end.body[key]["issue"] = json!(issue);
+        }
+        let mut unlabelled = pr(seq + 2, "unlabelled", HEAD, None);
+        let mut opened = pr(seq + 3, "opened-with-files", HEAD, Some(issue));
+        let mut read = pr(seq + 4, "read", HEAD, Some(issue));
+        let mut r = ready(ready_seq, HEAD, Some(pr_num));
+        r.body = json!({"text":"Ready"});
+        for m in [&mut unlabelled, &mut opened, &mut read, &mut r] {
+            let a = m.env.about.as_mut().unwrap();
+            a.pr = Some(pr_num);
+            if a.issue.is_some() {
+                a.issue = Some(issue);
+            }
+        }
+        for m in [end, unlabelled, opened, read, r] {
+            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        }
+    };
+    // Task 13 (PR 41, later Ready at 25): gets a clean receipt on MAIN via codex-alt.
+    open_pr(20, 13, 41, 25).await;
+    let ask_13 = asks(&p).pop().unwrap();
+    let seat_13 = ask_13.env.recipient().unwrap();
+    let binding_13 = decisions(&p, "review")[0].body["binding"].clone();
+    let model = binding_13["model"].as_str().unwrap().to_owned();
+    let seat_13_key = format!("doc.bridge.seat.{}", seat_13.key().unwrap());
+    p.connect("bridge.host-b")
+        .doc_create(
+            &seat_13_key,
+            json!({"seat": seat_13, "repo": "demo", "issue": 13, "bindings": [binding_13]}),
+        )
+        .await
+        .unwrap();
+    let mut clean = receipt(&ask_13, 26, &model, "clean");
+    clean.env.account = Some("codex-alt".into());
+    clean.body["pr"] = json!(41);
+    assert_eq!(d.handle(&ctx, &clean).await, Handled::Done);
+    // Switch review mix to codex-b only; Task 13 still holds on MAIN, so any new review
+    // after main moves must compete for codex-b's single slot.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        for row in r["mix"].as_array_mut().unwrap() {
+            for offer in row["models"].as_array_mut().unwrap() {
+                offer["accounts"] = json!(["codex-b"]);
+            }
+        }
+    })
+    .await;
+
+    // Task 14 (PR 42, Ready at 15): takes the 1 worker slot on codex-b.
+    open_pr(10, 14, 42, 15).await;
+    assert_eq!(asks(&p).len(), 2);
+    let ask_14 = asks(&p).pop().unwrap();
+    let seat_14 = ask_14.env.recipient().unwrap();
+    let binding_14 = decisions(&p, "review")[1].body["binding"].clone();
+    let seat_14_key = format!("doc.bridge.seat.{}", seat_14.key().unwrap());
+    p.connect("bridge.host-b")
+        .doc_create(
+            &seat_14_key,
+            json!({"seat": seat_14, "repo": "demo", "issue": 14, "bindings": [binding_14]}),
+        )
+        .await
+        .unwrap();
+
+    // Task 12 (PR 40, earlier Ready at 18 < 25): parks waiting for room on codex-b.
+    for m in [
+        pr(16, "opened-with-files", HEAD, Some(12)),
+        pr(17, "read", HEAD, Some(12)),
+        ready(18, HEAD, Some(40)),
+    ] {
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    }
+    assert_eq!(asks(&p).len(), 2);
+
+    // Task 14 lands, moving main to a new tip and freeing its codex-b slot.
+    revise(&p, "bridge.host-b", &seat_14_key, |seat| {
+        seat["cleared"] = json!(true);
+    })
+    .await;
+    let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 40);
+    let about = landed.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    (about.issue, about.pr) = (Some(14), Some(42));
+    about.head = Some(HEAD.into());
+    assert_eq!(d.handle(&ctx, &landed).await, Handled::Done);
+
+    // Task 12 (Ready at 7) must win the freed slot ahead of Task 13 (Ready at 20),
+    // which was also routed on the moved main and parked waiting for room.
+    let asked_issues: Vec<_> = asks(&p)
+        .into_iter()
+        .map(|m| m.env.about.unwrap().issue.unwrap())
+        .collect();
+    assert_eq!(asked_issues, [13, 14, 12]);
+    let pool = row::pool(&ctx).await;
+    let row_13 = row::of_at(&ctx, &pool, "demo", 13).await;
+    assert_eq!(
+        row_13["routing"]["review"]["intent"]["action"], "park",
+        "{}",
+        row_13["routing"]["review"]["intent"]
+    );
+    assert_eq!(row_13["routing"]["review"]["intent"]["waits"], "room");
+    assert_eq!(d.kept.touch_check().detail, "none");
 }
 
 /// A rule about places alone is the same as an end. Any other rule is for each review.
@@ -370,8 +577,13 @@ async fn a_copy_of_the_last_end_does_not_put_the_look_off() {
 async fn a_round_between_two_ends_takes_over_their_reviews() {
     for round in [false, true] {
         let open = Open::new(10, 3).await;
+        // FIRST + 1 waits on main; FIRST + 9 waits for room; the rest wait on neither.
+        let mut waiter = super::sendbacks::refused(999, "WAIT", "blocked");
+        waiter.env.about.as_mut().unwrap().pr = Some(FIRST + 1 + PULLS);
+        waiter.body["main"] = json!(MAIN);
+        open.handled(&waiter).await;
         upgrade(&open.p, 1000);
-        // Main moved with the first, which is for each review of the repository.
+        // Main moved with the first, which owes a pass over main waiters and room waiters.
         let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
         let about = landed.env.about.as_mut().unwrap();
         about.repo = Some("demo".into());
@@ -398,8 +610,13 @@ async fn a_round_between_two_ends_takes_over_their_reviews() {
             open.handled(m).await;
         }
         let (_, rows) = open.handled(&last).await;
-        let reviews = rows.range(FIRST + 1..QUEUED).count();
-        assert_eq!(reviews, if round { 0 } else { 9 }, "{round}: {rows:?}");
+        let reviews: Vec<_> = rows.range(FIRST + 1..QUEUED).copied().collect();
+        let expected = if round {
+            vec![]
+        } else {
+            vec![FIRST + 1, FIRST + 9]
+        };
+        assert_eq!(reviews, expected, "{round}: {rows:?}");
         assert!(!open.of_kind("note.assign").is_empty());
     }
 }
