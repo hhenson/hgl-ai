@@ -146,10 +146,7 @@ impl Worker {
 
 /// Whether the hub did not take or answer it, so that nothing is known against it.
 pub(crate) fn is_away(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref(),
-        Some(HubError::Unreachable { .. } | HubError::Changing { .. })
-    )
+    matches!(e.downcast_ref(), Some(HubError::Unreachable { .. }))
 }
 
 pub(super) fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&str>) {

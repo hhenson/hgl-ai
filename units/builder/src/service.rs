@@ -462,8 +462,8 @@ impl Worker {
                 Err(error)
                     if matches!(
                         error.downcast_ref::<HubError>(),
-                        Some(HubError::Changing { .. })
-                    ) =>
+                        Some(HubError::Unreachable { .. })
+                    ) && error.to_string().contains("no read of it was whole") =>
                 {
                     tracing::warn!(%error, "build history changed while it was read; waiting to retry");
                     self.state(h, row, |r| {

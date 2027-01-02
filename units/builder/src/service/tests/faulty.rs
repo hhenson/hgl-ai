@@ -135,9 +135,9 @@ impl Faulty {
             done.await?;
         }
         if matches!(fault, Fault::Changing) {
-            return Err(HubError::Changing {
+            return Err(HubError::Unreachable {
                 url: "faulty".into(),
-                reason: format!("{call} {name}: the list changed while it was read"),
+                reason: format!("{call} {name}: no read of it was whole"),
             });
         }
         if matches!(fault, Fault::Invalid) {
