@@ -188,28 +188,6 @@ pub fn sections() -> &'static Value {
     &FILES["doc.rules.v2"]["properties"]
 }
 
-/// The v2 key contract identifies the maps that accept a full host and
-/// repository pair. A maximum-length repository plus even a one-letter
-/// host exceeds the ordinary map key limit, including for jobs_by_step.
-pub fn host_repo_field(section: &str, field: &str) -> Option<&'static Value> {
-    let row = &sections()[section]["properties"][field]["additionalProperties"];
-    let entry = row.get("additionalProperties")?;
-    let request = &FILES["req.rules.set.v2"];
-    let key = Value::String(format!("{section}.{field}.h.{}", "r".repeat(100)));
-    check(request, &request["properties"]["key"], &key, 0).then_some(entry)
-}
-
-pub fn expected_entry(entry: &Value) -> String {
-    match entry["type"].as_str() {
-        Some("boolean") => "true or false".into(),
-        Some("integer") => format!(
-            "an integer from {} to {}",
-            entry["minimum"], entry["maximum"]
-        ),
-        _ => "a value matching the field schema".into(),
-    }
-}
-
 pub fn host_repo_value(section: &str, field: &str, whole_host: bool, value: &Value) -> bool {
     let root = &FILES["doc.rules.v2"];
     let row = &sections()[section]["properties"][field]["additionalProperties"];

@@ -1,5 +1,5 @@
 use hgl_ai_kit::testing::{contract, hub_process::OwnedDir};
-use hgl_ai_rules::{RULES, runbook::revision_key, schema};
+use hgl_ai_rules::{RULES, schema};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -15,9 +15,7 @@ fn staged() -> OwnedDir {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         // An example is never changed, and three name the owner's channel of before
         // hgl-ai#3965. Unit owner has its place.
-        let text = match name.starts_with("rules/req.rules.set.v1.examples/ok/")
-            || name.starts_with("rules/req.rules.set.v2.examples/ok/")
-        {
+        let text = match name.starts_with("rules/req.rules.set.v1.examples/ok/") {
             true => text.replace(r#""sender": "console""#, r#""sender": "owner""#),
             false => text.clone(),
         };
@@ -29,8 +27,8 @@ fn staged() -> OwnedDir {
 
 #[tokio::test]
 async fn service() {
-    // Both versions of revert.json read revision 40. Keep its archive
-    // available even after the other examples fill the bucket's history.
+    // revert.json reads revision 40. Seed a real bucket revision before
+    // starting the service. The guarded edits name independent snapshots.
     let dir = staged();
     contract::service(
         &[dir.path().join("contracts")],
@@ -42,8 +40,6 @@ async fn service() {
                 revision = hub.doc_update(RULES, value.clone(), revision).await?;
             }
             assert_eq!(revision.0, 40);
-            hub.doc_create(&revision_key(revision.0), json!({"document":value}))
-                .await?;
             hgl_ai_rules::start(hub).await
         },
     )
@@ -56,9 +52,7 @@ fn compiled_schemas_match_every_example() {
     for (unit, id) in [
         ("rules", "doc.rules.v2"),
         ("rules", "req.rules.set.v1"),
-        ("rules", "req.rules.set.v2"),
         ("rules", "evt.rules.changed.v1"),
-        ("rules", "evt.rules.changed.v2"),
         ("bridge", "evt.bridge.account.v1"),
         ("scheduler", "evt.scheduler.tick.v1"),
         ("owner", "doc.owner.thread.v1"),

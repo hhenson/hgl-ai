@@ -302,7 +302,7 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
 /// in place or removed. Figures this version does not know are left alone.
 fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
     for (figure, _) in map(&schema::sections()[section]["properties"]) {
-        let by_repo = schema::host_repo_field(section, figure).is_some();
+        let by_repo = edit::host_repo_field(section, figure).is_some();
         for (host, v) in map(&doc[section][figure]) {
             ensure!(
                 hub::is_host(host) || old[section][figure].get(host) == Some(v),

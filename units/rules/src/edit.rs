@@ -317,6 +317,48 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
+pub(crate) struct HostRepoField {
+    expected: &'static str,
+    allow_host_row: bool,
+}
+
+/// Only these fields take HOST.REPO. Keep the existing whole-host writes
+/// for author_cargo, including clearing a row with null.
+pub(crate) fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
+    Some(match (section, field) {
+        ("builder", "test_slots") => HostRepoField {
+            expected: "an integer from 0 to 4294967295",
+            allow_host_row: false,
+        },
+        ("roles", "author_cargo") => HostRepoField {
+            expected: "true or false",
+            allow_host_row: true,
+        },
+        _ => return None,
+    })
+}
+
+/// Both v1 messages limit the entire map key, including the dot.
+pub fn check_pair_length(body: &Value) -> Result<()> {
+    const LIMIT: usize = 100;
+    let Some(key) = body["key"].as_str() else {
+        return Ok(());
+    };
+    let mut parts = key.splitn(3, '.');
+    if let (Some(section), Some(field), Some(pair)) = (parts.next(), parts.next(), parts.next())
+        && host_repo_field(section, field).is_some()
+        && pair.contains('.')
+    {
+        let length = pair.chars().count();
+        ensure!(
+            length <= LIMIT,
+            "{} has {length} characters in HOST.REPO, limit {LIMIT}",
+            single_line(key, 200)
+        );
+    }
+    Ok(())
+}
+
 fn host_repo_key<'a>(
     section: &str,
     field: &str,
@@ -324,20 +366,19 @@ fn host_repo_key<'a>(
     names: &'a str,
     value: &Value,
 ) -> Result<Option<(&'a str, &'a str)>> {
-    let Some(entry) = schema::host_repo_field(section, field) else {
+    let Some(spec) = host_repo_field(section, field) else {
         return Ok(None);
     };
     let Some((host, repo)) = names.split_once('.') else {
-        // Preserve the original whole-host author_cargo set and clear.
         ensure!(
-            (section, field) == ("roles", "author_cargo") && (value.is_object() || value.is_null()),
+            spec.allow_host_row && (value.is_object() || value.is_null()),
             "{key} expects {section}.{field}.HOST.REPO with {}",
-            schema::expected_entry(entry)
+            spec.expected
         );
         ensure!(
             value.is_null() || schema::host_repo_value(section, field, true, value),
             "{key} expects a map of repository names to {}",
-            schema::expected_entry(entry)
+            spec.expected
         );
         return Ok(None);
     };
@@ -352,7 +393,7 @@ fn host_repo_key<'a>(
     ensure!(
         value.is_null() || schema::host_repo_value(section, field, false, value),
         "{key} expects {}",
-        schema::expected_entry(entry)
+        spec.expected
     );
     Ok(Some((host, repo)))
 }
@@ -403,7 +444,7 @@ fn write(
         (None, sub)
     } else {
         let (f, k) = sub.split_once('.').with_context(|| {
-            if schema::host_repo_field(section, sub).is_some() {
+            if host_repo_field(section, sub).is_some() {
                 format!("{key} expects {key}.HOST.REPO")
             } else {
                 "expected a map field and key".into()

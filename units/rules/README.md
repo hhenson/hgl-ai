@@ -71,13 +71,12 @@ without it goes by `host` and `seats`, and holds the controller only by name
 or for a restart.
 
 A value is JSON. Use null to remove it. A request file holds the body of
-`req.rules.set.v1` or `req.rules.set.v2`. A stale conditional write exits 3.
+`req.rules.set.v1`. A stale conditional write exits 3.
 
 Use `roles.author_cargo.HOST.REPO` with true or false and
 `builder.test_slots.HOST.REPO` with a slot count. Each edit affects one
-repository on one host. When the pair including the dot exceeds 100
-characters, the command sends v2 and the service publishes
-`evt.rules.changed.v2`. Shorter keys use v1.
+repository on one host. The command refuses a `HOST.REPO` longer than 100
+characters, including the dot, before sending the request.
 
 An edit or revert whose result equals the current document returns
 `unchanged` at the current revision, with no event or history entry. A revert
@@ -256,7 +255,7 @@ with `hgl-ai rules show --json` under the reader's identity. Require
 success, the same `revision`, an identical `document` and present
 `review` rows. The command validates the rows and checks the entire
 snapshot against the immutable archive. It requires the writer's check,
-attribution and a decision line matching the retained `evt.rules.changed`
+attribution and a decision line matching the retained `evt.rules.changed.v1`
 body and revision. The archive keeps the actual verb and request ID
 separately. An automatic recovery has a null request ID. This works
 after the live notification expires.

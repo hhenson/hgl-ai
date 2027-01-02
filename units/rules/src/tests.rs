@@ -575,42 +575,66 @@ async fn a_step_map_keeps_its_whole_host_row() {
 }
 
 #[tokio::test]
-async fn rules_set_and_clear_full_host_repository_pairs() {
+async fn rules_set_and_clear_pairs_at_the_v1_limit() {
     let (bus, ctx) = fixture();
     bus.only("req.rules.set", &["operator"]);
     let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
     let operator = bus.connect("operator");
     let host = "h".repeat(32);
-    for length in [68, 100] {
-        let repo = format!("demo.{}", "r".repeat(length - 5));
-        for (section, field, value) in [
-            ("roles", "author_cargo", json!(false)),
-            ("builder", "test_slots", json!(2)),
-        ] {
-            let key = format!("{section}.{field}.{host}.{repo}");
-            refuse(&ctx, &set("short-contract", &key, value.clone())).await;
-            for input in [value, Value::Null] {
-                let args = [
-                    "rules",
-                    "set",
-                    &key,
-                    &input.to_string(),
-                    "--reason",
-                    "adjust",
-                ]
-                .map(String::from);
-                let done = command::run(&operator, &args, None).await.unwrap();
-                assert_eq!(done.value["state"], "changed");
-                let doc = store::current(ctx.hub.as_ref()).await.unwrap();
-                assert_eq!(doc.value[section][field][&host][&repo], input);
-                let id = format!("rules-rev-{}", doc.revision);
-                let event = ctx.hub.fetch(&id).await.unwrap().unwrap();
-                assert_eq!(event.env.v, 2);
-                assert_eq!(event.body["keys"], json!([key]));
-            }
+    let repo = format!("demo.{}", "r".repeat(62));
+    for (section, field, value) in [
+        ("roles", "author_cargo", json!(false)),
+        ("builder", "test_slots", json!(2)),
+    ] {
+        let key = format!("{section}.{field}.{host}.{repo}");
+        for input in [value, Value::Null] {
+            let args = [
+                "rules",
+                "set",
+                &key,
+                &input.to_string(),
+                "--reason",
+                "adjust",
+            ]
+            .map(String::from);
+            let done = command::run(&operator, &args, None).await.unwrap();
+            assert_eq!(done.value["state"], "changed");
+            let doc = store::current(ctx.hub.as_ref()).await.unwrap();
+            assert_eq!(doc.value[section][field][&host][&repo], input);
+            let id = format!("rules-rev-{}", doc.revision);
+            let event = ctx.hub.fetch(&id).await.unwrap().unwrap();
+            assert_eq!(event.env.v, 1);
+            assert_eq!(event.body["keys"], json!([key]));
         }
     }
     service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_pair_is_refused_before_sending_the_request() {
+    let (bus, ctx) = fixture();
+    let operator = bus.connect("operator");
+    let host = "h".repeat(32);
+    let repo = "r".repeat(68);
+    for (field, value) in [("roles.author_cargo", "false"), ("builder.test_slots", "2")] {
+        let key = format!("{field}.{host}.{repo}");
+        let expected = format!("{key} has 101 characters in HOST.REPO, limit 100");
+        for input in [value, "null"] {
+            let args = ["rules", "set", &key, input, "--reason", "adjust"].map(String::from);
+            let err = command::run(&operator, &args, None).await.unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+        let request = set("long", &key, Value::Null);
+        let args = ["rules", "set"].map(String::from);
+        let err = command::run(&operator, &args, Some(&request.body))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let reply = Rules.request(&ctx, &request).await;
+        assert_eq!(reply.state, State::Refused);
+        assert_eq!(reply.reason.as_deref(), Some(expected.as_str()));
+    }
+    assert!(bus.sent_calls().is_empty());
 }
 
 #[tokio::test]

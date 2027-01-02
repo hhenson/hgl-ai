@@ -82,7 +82,7 @@ fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> 
         ensure!(
             kept["review_checked"] == true
                 && event["revision"] == n
-                && change_version(event).is_some(),
+                && schema::accepts("evt.rules.changed.v1", event),
             "invalid review history"
         );
         // The contract permits older events without by or line. This
@@ -122,7 +122,7 @@ fn legacy_review(n: u64, document: &Value, archive: &Doc) -> bool {
         && kept.as_object().is_some_and(|fields| fields.len() == 2)
         && kept["document"] == *document
         && event["revision"] == n
-        && change_version(event).is_some()
+        && schema::accepts("evt.rules.changed.v1", event)
         && edit::check_attribution(event).is_ok()
         && event["line"].is_string()
 }
@@ -214,15 +214,6 @@ async fn reserve(h: &dyn Hub, claim: Revision) -> Result<Option<(Revision, u64)>
     }
 }
 
-// Derive the version from the archived body so a retry makes the same choice.
-fn change_version(event: &Value) -> Option<u32> {
-    if schema::accepts("evt.rules.changed.v1", event) {
-        Some(1)
-    } else {
-        schema::accepts("evt.rules.changed.v2", event).then_some(2)
-    }
-}
-
 // All helpers of a claim may append only at the same next place. Even if a
 // publish reaches the hub after duplicate expiry, it cannot take that place
 // twice. Only replace a reservation when another event has occupied it.
@@ -231,9 +222,10 @@ async fn publish_change(
     mut claim: Revision,
     mut reserved: Option<u64>,
     archived: Option<Time>,
-    draft: &Draft,
+    id: &str,
+    event: &Value,
 ) -> Result<Option<Revision>> {
-    let id = draft.id.as_deref().context("missing change id")?;
+    let draft = Draft::new("evt.rules.changed", event.clone()).id(id);
     // A legacy writer did not reserve a place. Also retain the lookup for
     // old or future-dated archives. Age alone never authorizes an append.
     let recent = archived.is_none_or(|created| {
@@ -310,7 +302,10 @@ async fn finish(
     let verb = event.as_object_mut().unwrap().remove("verb").unwrap();
     event["revision"] = json!(revision);
     event["line"] = json!(decision_line(&event, verb.as_str().unwrap(), revision));
-    let version = change_version(&event).context("invalid change event")?;
+    ensure!(
+        schema::accepts("evt.rules.changed.v1", &event),
+        "invalid change event"
+    );
     let mut archive = json!({"document":plan.document,"event":event});
     if plan.document.get("review").is_some() {
         archive["review_checked"] = json!(plan.review_checked);
@@ -320,16 +315,14 @@ async fn finish(
         archive["request"] = event["request"].clone();
     }
     let archived = once(h, &revision_key(revision.0), archive).await?;
-    let draft = Draft::new("evt.rules.changed", event)
-        .v(version)
-        .id(format!("rules-rev-{revision}"));
-    let Some(claim) = publish_change(h, claim, tail, archived, &draft).await? else {
+    let id = format!("rules-rev-{revision}");
+    let Some(claim) = publish_change(h, claim, tail, archived, &id, &event).await? else {
         return Ok(None);
     };
     let mut result = json!({"state":"changed","revision":revision});
     // An expiry or a recovery has no asker to warn.
-    if let Some(id) = draft.body["request"].as_str() {
-        result = answer("changed", revision, &plan.document, &draft.body["keys"]);
+    if let Some(id) = event["request"].as_str() {
+        result = answer("changed", revision, &plan.document, &event["keys"]);
         once(
             h,
             &receipt(id),
