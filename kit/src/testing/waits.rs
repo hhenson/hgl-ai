@@ -391,7 +391,7 @@ mod tests {
         over_its_limit(HANG, released, Some(release), teardown, move || {
             ended.send(()).unwrap();
         });
-        end.recv().expect_err("the thread let go of it");
+        held_by(&end);
     }
 
     /// The test's thread is blocked in its look at a record, so it cannot tell of it.

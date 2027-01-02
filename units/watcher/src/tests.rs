@@ -1175,36 +1175,51 @@ fn landing_limit_uses_the_larger_live_value_only_for_active_waits() {
     );
 }
 
-#[test]
-fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
+/// Checks one pull request with the waits `pr_waits` and its task with the fields `task`,
+/// or no task where that is null. The first-seen store lives from one call to the next.
+fn gate_review_check() -> impl FnMut(&Value, &Value, &str) -> Vec<Stall> {
     let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
-    let pr = json!({
-        "repo": "demo", "number": 5, "head": head,
-        "waits": { "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } }
-    });
-    let mut task = json!({
-        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
-        "open_waits": [
-            { "on": "review", "since": "20261220T120000Z" },
-            { "on": "gate", "since": "20261220T115900Z" }
-        ]
-    });
     let rules = Rules::from_value(&json!({
         "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m" },
         "lander": { "review_wait": { "demo": 30 } }
     }))
     .unwrap();
     let mut first_seen = FirstSeen::new();
-    let mut check = |task: &Value, at| {
+    move |pr_waits, task, at| {
+        let pr = json!({ "repo": "demo", "number": 5, "head": head, "waits": pr_waits });
+        let mut task = task.clone();
+        if let Some(task) = task.as_object_mut() {
+            task.insert("repo".to_owned(), json!("demo"));
+            task.insert("issue".to_owned(), json!(42));
+            task.insert("pr".to_owned(), json!({ "number": 5, "head": head }));
+        }
         check_ready_stalled(
-            std::slice::from_ref(&pr),
-            std::slice::from_ref(task),
+            &[pr],
+            &[task],
             &rules,
             &rules.limits(),
             t(at),
             &mut first_seen,
         )
-    };
+    }
+}
+
+#[test]
+fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
+    let pr_waits = json!({ "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } });
+    let mut task = json!({
+        "open_waits": [
+            { "on": "review", "since": "20261220T120000Z" },
+            { "on": "gate", "since": "20261220T115900Z" }
+        ]
+    });
+    let mut check_waits = gate_review_check();
+    // The gate of the full list goes before the pull request's own.
+    let pr_gate = json!({ "on": "gate", "since": "20261220T115000Z" });
+    let gate = check_waits(&pr_gate, &task, "20261220T124459Z");
+    assert_eq!(gate[0].body["since"], "20261220T115900Z");
+
+    let mut check = |task: &Value, at| check_waits(&pr_waits, task, at);
     let gate = check(&task, "20261220T124459Z");
     assert_eq!(gate.len(), 1);
     assert_eq!(gate[0].body["on"], "landing");
@@ -1265,6 +1280,45 @@ fn review_stall_reads_the_summary_of_a_task_without_open_waits() {
     task["waits"]["on"] = json!("review");
     task["open_waits"] = json!([]);
     assert!(check(&pr, &task, "20261220T113000Z").is_empty());
+}
+
+#[test]
+fn review_stall_waits_for_the_gate_of_a_task_without_open_waits() {
+    let none = Value::Null;
+    let review = json!({ "on": "review", "since": "20261220T110000Z" });
+    let gate = json!({ "on": "gate", "since": "20261220T120000Z" });
+    // Each row has the waits of the pull request and of the task, first with the gate and
+    // then with the gate alone cleared.
+    for (with_gate, cleared) in [
+        ([&gate, &review], [&none, &review]),
+        ([&review, &gate], [&review, &none]),
+    ] {
+        let mut check_waits = gate_review_check();
+        let mut check =
+            |[pr, task]: [&Value; 2], at| check_waits(pr, &json!({ "waits": task }), at);
+        assert!(check(with_gate, "20261220T120100Z").is_empty());
+        let stalls = check(with_gate, "20261220T123000Z");
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].body["on"], "landing");
+        assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+        assert!(stalls[0].summary.contains("the landing gate"));
+
+        // The review gets a fresh budget once the gate clears.
+        assert!(check(cleared, "20261220T123100Z").is_empty());
+        assert!(check(cleared, "20261220T124559Z").is_empty());
+        let stalls = check(cleared, "20261220T124600Z");
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+        assert_eq!(stalls[0].body["limit"]["name"], "ready_stalled");
+    }
+
+    // Where both summaries name a gate, the pull request's own start counts.
+    let later = json!({ "waits": { "on": "gate", "since": "20261220T121000Z" } });
+    let mut check = gate_review_check();
+    assert!(check(&gate, &later, "20261220T122959Z").is_empty());
+    let stalls = check(&gate, &later, "20261220T123000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T120000Z");
 }
 
 #[tokio::test]
