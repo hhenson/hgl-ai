@@ -879,8 +879,12 @@ pub fn check_worktree_source(source: &str) -> Result<(), ProtoError> {
 
 /// A build id: `YYYYMMDD-HHMMSS-xxxxxx` (UTC, then 6 hex digits), ordered by start.
 pub fn new_build_id() -> String {
+    build_id_at(chrono::Utc::now())
+}
+
+/// A new build id of a build that starts at `now`.
+pub fn build_id_at(now: chrono::DateTime<chrono::Utc>) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let now = chrono::Utc::now();
     let mut h = Sha256::new();
     h.update(now.timestamp_nanos_opt().unwrap_or_default().to_be_bytes());
     h.update(std::process::id().to_be_bytes());

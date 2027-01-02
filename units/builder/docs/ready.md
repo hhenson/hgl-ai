@@ -3,8 +3,12 @@
 ## Ready builds on current main
 
 Each repository defaults to `head`. To opt in, set the same live host-file
-setting on all builders that serve the repository once its testers accept
-`evt.builder.built.v4` and its coordinator handles Ready conflicts.
+setting on all builders that serve the repository once every reader is
+deployed ([Ready on current main](../../../contracts/README.md#ready-on-current-main)):
+testers accept `evt.builder.built.v4`, state, release and deploy accept both
+`evt.builder.built.v4` and `evt.tester.verdict.v2`, and the coordinator
+handles Ready conflicts and `evt.tester.verdict.v2`. The gate proof readers
+in lander and the forge receiver also have version checks.
 
 ```toml
 [builder.waits.ready_mode]

@@ -366,11 +366,14 @@ impl Preparer {
             if let Some(outcome) = already_decided(hub, &held.record, word.id).await? {
                 return Ok(Some(outcome));
             }
-            let (fast, run_rev) = self.weigh_fast(word, &held.record).await?;
+            let (fast, run_rev) = self.weigh_fast(word, &held.record, read_external).await?;
             let judged = match fast {
-                Err(why) => Err(why),
-                Ok(_) if !read_external => return Ok(None),
-                Ok((r, abandoned)) => {
+                FastBase::Refused(why) => Err(why),
+                FastBase::NeedsExternal => return Ok(None),
+                FastBase::Check(r, abandoned) => {
+                    if !read_external {
+                        return Ok(None);
+                    }
                     let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
                     match cut::on(forge, github, r, &abandoned, word.tag, word.commit).await {
                         Err(e) if e.is::<HubError>() => return Err(e),
@@ -430,23 +433,25 @@ impl Preparer {
         }
     }
 
-    /// Pre-checks that need no forge or GitHub reads, together with the revision of
+    /// Pre-checks that need no forge or GitHub reads (unless `read_external` is true for an open
+    /// run whose publication state requires checking the forge), together with the revision of
     /// `doc.release.run.REPO` that was read.
     async fn weigh_fast(
         &self,
         word: &Word<'_>,
         record: &Record,
-    ) -> Result<(Result<(&Entry, Vec<String>), String>, Option<Revision>)> {
+        read_external: bool,
+    ) -> Result<(FastBase<'_>, Option<Revision>)> {
         let repo = word.repo;
         let doc = run::of(self.hub.as_ref(), repo).await?;
         let run_rev = doc.as_ref().map(|d| d.revision);
         let r = match self.released(repo) {
             Ok(r) => r,
-            Err(why) => return Ok((Err(why), run_rev)),
+            Err(why) => return Ok((FastBase::Refused(why), run_rev)),
         };
         if let Some(said) = record.said.as_ref().filter(|said| said.seq > word.seq) {
             return Ok((
-                Err(format!(
+                FastBase::Refused(format!(
                     "a later request, {}, said what {} stands for",
                     said.request, said.stands.tag
                 )),
@@ -460,16 +465,29 @@ impl Preparer {
                     abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
                 }
                 _ => {
-                    let way = run::way_past(repo, &doc.value);
+                    let checks_forge = !run::is_tagged_on_forge(repo, &doc.value)
+                        && (run::forge_tag_step(repo, &doc.value).is_some()
+                            || doc
+                                .run
+                                .as_ref()
+                                .is_ok_and(|run| run.state == run::State::Publishing)
+                            || (doc.run.is_err() && run::may_have_tag(&doc.value)));
+                    if !read_external && checks_forge {
+                        return Ok((FastBase::NeedsExternal, run_rev));
+                    }
                     return Ok((
-                        Err(format!(
-                            "{repo} has a run that is not over: `{way}` ends it first"
-                        )),
+                        FastBase::Refused(self.open_run_refusal(repo, &doc).await?),
                         run_rev,
                     ));
                 }
             }
         }
-        Ok((Ok((r, abandoned)), run_rev))
+        Ok((FastBase::Check(r, abandoned), run_rev))
     }
+}
+
+enum FastBase<'a> {
+    Refused(String),
+    NeedsExternal,
+    Check(&'a Entry, Vec<String>),
 }

@@ -5255,6 +5255,8 @@ async fn rebuild_decision_survives_repeated_target_failures() {
 
 #[path = "support/beside.rs"]
 mod beside;
+#[path = "support/forward.rs"]
+mod forward;
 #[path = "support/late.rs"]
 mod late;
 #[path = "support/past.rs"]

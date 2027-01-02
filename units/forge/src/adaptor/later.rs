@@ -7,8 +7,8 @@ use super::due::{Due, Job, Trouble};
 use super::{Ingress, live, risk, standby, write};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox,
-    Place, Reply, Revision, Revisions, Seat, SendReceipt, StreamState, Time,
+    Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, KeyPart, Message,
+    NoteInbox, Place, Reply, Revision, Revisions, Seat, SendReceipt, StreamState, Time,
     hub::{Acker, Result},
 };
 use serde_json::Value;
@@ -393,6 +393,15 @@ impl Hub for ServiceHub<'_> {
         self.hub.answer(request, body).await
     }
 
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        if let Mode::Serving(ingress) = &self.mode
+            && ingress.later.holds(&request.place)
+        {
+            return Ok(());
+        }
+        self.hub.answer_once(request, body).await
+    }
+
     fn identity(&self) -> &str {
         self.hub.identity()
     }
@@ -512,5 +521,12 @@ impl Hub for ServiceHub<'_> {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.read("list documents", prefix, || self.hub.doc_keys(prefix))
             .await
+    }
+
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.read("list documents", prefix, || {
+            self.hub.doc_keys_from(prefix, from)
+        })
+        .await
     }
 }

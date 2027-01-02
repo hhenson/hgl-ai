@@ -26,6 +26,7 @@ pub mod failure_log;
 pub mod files;
 mod glob;
 pub mod hub;
+pub mod journal;
 pub mod kept_gate;
 pub mod landing;
 pub mod lease;

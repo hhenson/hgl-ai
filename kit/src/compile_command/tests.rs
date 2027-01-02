@@ -55,7 +55,10 @@ fn each_row_can_be_read() {
                 words.len() == 4 && words[3].len() == 64 && words[3].bytes().all(hex)
             }
             "tests" => words.len() >= 3 && words[1].starts_with('-'),
-            "target" => words.len() == 3,
+            "target" => words.len() >= 3,
+            "cmake-flags" | "cmake-values" | "cmake-jobs" | "cmake-targets" | "cmake-native" => {
+                words.len() >= 2 && words[1..].iter().all(|flag| flag.starts_with('-'))
+            }
             "assigns-not" => words.len() >= 3 && in_set("assigns-among", words[1]),
             "shell" => words.len() == 3,
             "wrapper" => words.len() >= 3 && (words[2] == "--" || words[2].parse::<u8>().is_ok()),
@@ -161,7 +164,6 @@ const TEST_RUNS: &[&str] = &[
     "pwsh -ExecutionPolicy Bypass -Command cargo test",
     "eval cargo test",
     "x=$(cargo test)",
-    "x=`cargo test`",
     "echo \"$(cargo test)\"",
     "{ cargo test; }",
     "(cargo test)",
@@ -392,6 +394,43 @@ const TEST_RUNS: &[&str] = &[
     "watch -n 1 -x sh -c 'cargo test'",
     "watch sh -c pytest",
     "watch echo a '&&' cargo test",
+    "cmake --build out --target test",
+    "cmake --build out --target test/",
+    "cmake --build out --target test/.",
+    "cmake --build out --target test/sub/..",
+    "cmake --build out --target CMakeFiles/test.util",
+    "cmake --build out --target sub/CMakeFiles/test.util",
+    "cmake --build out --target sub\\test",
+    "cmake --build out --target \"sub\\test\"",
+    "cmake --build out --target te\\st",
+    "cmake --build out --target .\\test",
+    "cmake --build out --target test\\.",
+    "cmake --build out --target test\\sub\\..",
+    "cmake --build out --target CMakeFiles\\test.util",
+    "cmake --build out --target=sub\\test",
+    "cmake --build out -- CMakeFiles/test.util",
+    "cmake --build out -- sub\\test",
+    "cmake --build out --config Release -j 8 --target all test",
+    "cmake --build out --target all --target test",
+    "cmake --build out --target=test",
+    "cmake --build out -t test",
+    "cmake --build \"$dir\" --target test",
+    "cmake --build out --target sub/test",
+    "cmake --build out --target test/fast",
+    "cmake --build out --target 'all;test'",
+    "cmake --build out --target check",
+    "cmake.exe --build out --target run_tests",
+    "cmake --build out --target ExperimentalTest",
+    "cmake --build out -- -j8 test",
+    "cmake -E env A=b cmake --build out --target test",
+    "other-wrapper cmake --build out --target test",
+    "other-wrapper 'cmake --build out --target test'",
+    "ninja -C out check",
+    "ninja -C out test/",
+    "ninja -C out .\\test",
+    "ninja -C out sub\\test",
+    "ninja -C out CMakeFiles/test.util",
+    "make test/fast",
 ];
 
 /// These also build, so an unmarked step is no test step to leave out.
@@ -607,6 +646,14 @@ fn a_mark_classifies_what_the_list_does_not() {
         "echo cargo test | xargs cmake -E echo",
         "sh \"$dir/build.sh\"",
         "chmod +x pack.sh",
+        "cmake -S test -B out -DX=test",
+        "cmake -S . -B \"$dir\"",
+        "cmake --build out",
+        "cmake --build test --config Release --parallel 8 --clean-first",
+        "cmake --build \"$dir\" -j -v --target all demo-tests",
+        "cmake --build out --parallel=8 --config=Debug -t all -- -j8 -k 0 -v",
+        "other-wrapper cmake --build test --target all",
+        "pip install cmake ninja",
         // The mark goes before the list.
         "cargo build",
     ] {
@@ -772,6 +819,28 @@ fn a_text_that_cannot_be_read_is_refused() {
         "env --unknown test cargo test",
         "pwsh -EncodedCommand cargo",
         "hgl-ai cap 4G cargo test",
+        // A continued line of PowerShell, and a substitution of `sh`.
+        "x=`cargo test`",
+        "cargo build\necho `\ncargo test\n`\necho done",
+        "cargo build\r\necho `\r\ncargo test\r\n`\r\necho done",
+        "cargo build `\n  --locked",
+        "cargo build\necho \"`\n\"\ncargo test\necho \"`\n\"",
+        "cargo build\necho \"`echo \"\ncargo test\necho \"`a\"",
+        "cargo build\necho `a`\"\ncargo test\n# \"",
+        "cargo build\necho \\`\"\ncargo test\n# \"",
+        "cmd /C sh -c \"cargo build &\"",
+        "cmd /C sh -c \"echo a & cargo build &\"",
+        "cmd /C sh -c \"cargo test\"",
+        "cmd /Csh -c \"cargo build &\"",
+        "cmd /C '\"echo\" \"a & cargo test\"'",
+        // `bash` redirects, and `sh` goes on in the background.
+        "echo &>log cargo test",
+        "cargo build &>log",
+        "sudo -b cargo build",
+        "setsid cargo build",
+        "setsid -f cargo build",
+        "coproc cargo build",
+        "Start-Process cargo build",
     ] {
         assert_eq!(kind(step(run)), Err(refused()), "{run}");
         for mark in MARKS {
@@ -899,6 +968,21 @@ fn a_text_that_cannot_be_read_is_refused() {
         "x='dir test'; make -C $x all",
         "sh -c 'make $1' _ test",
         "sh -c 'sh \"$1.sh\"' _ pack",
+        "cmake --build out --target $target",
+        "cmake --build out --target \"$target\"",
+        "cmake --build out $args",
+        "cmake $args",
+        "cmake \"$mode\" out --target all",
+        "cmake --build out --unknown",
+        "cmake --build out extra",
+        "cmake --build out --target",
+        "cmake --build out -ttest",
+        "cmake --build out -- /t:RUN_TESTS",
+        "cmake --build --preset demo",
+        "cmake --build out --preset demo",
+        "cmake --workflow --preset demo",
+        "cmake --workflow=demo",
+        "cmake -E time cmake --build out --target test",
     ] {
         assert_eq!(kind(step(run)), Ok(None), "{run}");
         for mark in MARKS {
@@ -908,6 +992,51 @@ fn a_text_that_cannot_be_read_is_refused() {
     let report = "cat <<EOF\nit's done\nEOF";
     assert_eq!(kind(step(report)), Ok(None));
     assert_eq!(step(report).prerequisite(), Err(refused()));
+}
+
+/// The shell returns before the command ends, so its success shows nothing.
+#[test]
+fn a_command_in_the_background_is_refused() {
+    let refused = || Refused::Background("step".into());
+    for run in [
+        "sh pack.sh &",
+        "sh pack.sh&",
+        "sh pack.sh & wait",
+        "(sh pack.sh) &",
+        "sh -c 'sh pack.sh &'",
+        "cargo build &",
+        "cargo build >log 2>&1 &",
+        "cargo build & cargo build --tests",
+        "{ cargo build; } &",
+        "if true; then cargo build & fi",
+        "if true; then cargo build; fi &",
+        "x=$(cargo build &)",
+        "serve demo & cargo build",
+        "trap 'cargo build &' EXIT",
+        "cmd /C \"sh -c \\\"cargo build &\\\"\"",
+    ] {
+        assert_eq!(kind(step(run)), Err(refused()), "{run}");
+        for mark in MARKS {
+            assert_eq!(kind(marked(run, mark)), Err(refused()), "{run}");
+            assert_eq!(marked(run, mark).prerequisite(), Err(refused()), "{run}");
+        }
+    }
+    let other = "serve demo &";
+    assert_eq!(kind(step(other)), Ok(None));
+    assert_eq!(step(other).prerequisite(), Err(refused()));
+    assert_eq!(kind(marked(other, Kind::Build)), Err(refused()));
+    for run in [
+        "true && cargo build",
+        "cargo build >log 2>&1",
+        "echo 'a & b'; cargo build",
+        // PowerShell calls a program so, and `cmd` parts two commands.
+        "& cargo build",
+        "if ($x) { & cargo build }",
+        "cmd /C \"echo a & cargo build\"",
+    ] {
+        let built = kind(marked(run, Kind::Build));
+        assert_eq!(built, Ok(Some(Kind::Build)), "{run}");
+    }
 }
 
 #[test]

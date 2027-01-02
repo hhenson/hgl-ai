@@ -164,6 +164,14 @@ impl Lane {
         entries.collect()
     }
 
+    /// The raw bytes of a Git blob: [`Lane::git`] cuts the end of a text and decodes UTF-8.
+    pub(super) fn blob_bytes(&self, src: &str, object: &str) -> Result<Vec<u8>> {
+        let out = self.exec.git_bytes(src, &["cat-file", "blob", object]);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot read {object}");
+        Ok(out.stdout)
+    }
+
     /// A file as it is: [`Lane::git`] cuts the end of a text.
     pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
         let out = self.exec.git(src, &["cat-file", "blob", object]);

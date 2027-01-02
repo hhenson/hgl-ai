@@ -148,6 +148,11 @@ tag was there already the files and the tap once more: each up to its own limit 
 - **A request that comes twice acts once,** also with others between: what it is for is in
   `doc.release.acted.ID` before it acts, and then what came of it, a refusal too, at the latest
   before another run begins. That stays, as the kit's own claim of each request does.
+- **A release that is out is never abandoned** (hgl-ai#7955): before acting, and on restart, the
+  unit checks the hub by the saved `evt.release.published` event id and records the run as
+  `published` if it was delivered. `abandon` is also refused once `forge-tag` is done, or on a
+  publishing run when refreshing the forge finds the tag at the cut (a tag at another commit still
+  allows `abandon`).
 - **A run that cannot be read** starts nothing and goes nowhere. The operator is told, also
   where `serves` does not name the repository, and `withdraw` ends it, or `abandon` where its
   tag may be there. Each part that the contract takes is kept, and each abandoned number that
@@ -420,7 +425,8 @@ Once the workflows ended well, the run goes on to its end by these steps, in thi
 - **The event** has `approval`, the owner's answer where there was a yes, the release builds and
   their test runs, and in `links` the release page and the packages. Where the list has a release page, the event waits
   until GitHub shows it. It is written down with its id
-  before it goes out, so a restart sends the same one.
+  before it goes out, so a restart checks the hub by that id and reconciles the run as `published`
+  if it was delivered, or sends the same one.
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
