@@ -54,6 +54,7 @@ struct Reconciled {
     without_gate: Option<TrainGate>,
     answers: plan::Asked,
     successor_len: usize,
+    listed: recheck::Listed,
 }
 
 struct Committed {
@@ -333,6 +334,7 @@ impl Lander {
             without_gate,
             answers,
             successor_len,
+            listed,
         } = match self
             .reconcile_gate(
                 lane,
@@ -377,6 +379,7 @@ impl Lander {
                 &deferred,
                 &waiting,
                 &compiled_events,
+                &listed,
                 cfg,
                 limits,
                 pinned_first,
@@ -1039,6 +1042,7 @@ impl Lander {
                     || g.members[..] != ready[..candidates.len()]
                     || plans.last().is_none_or(|p| p.platforms != g.platforms)
             });
+        let mut listed = recheck::Listed::of(s);
         if unsaved {
             // No member counts as started that is judged again for it.
             lane.started.clear();
@@ -1051,6 +1055,7 @@ impl Lander {
                 reviews,
                 order,
                 queued,
+                listed: &mut listed,
             };
             if let Some(news) = self.recheck_group(lane, r, s, group).await? {
                 // These were planned on a tip that is gone.
@@ -1248,6 +1253,7 @@ impl Lander {
             without_gate,
             answers,
             successor_len,
+            listed,
         })))
     }
 
@@ -1270,6 +1276,7 @@ impl Lander {
         deferred: &'f BTreeSet<&'a str>,
         waiting: &'f BTreeMap<&'f String, &'f Admission>,
         compiled_events: &'f BTreeMap<String, Message>,
+        listed: &'f recheck::Listed,
         cfg: Option<crate::settings::CompileAhead>,
         limits: (usize, u32),
         pinned_first: bool,
@@ -1301,6 +1308,7 @@ impl Lander {
             deferred,
             waiting,
             compiled_events,
+            listed,
             cfg,
             limits,
             pinned_first,
@@ -1336,6 +1344,7 @@ impl Lander {
         deferred: &BTreeSet<&str>,
         waiting: &BTreeMap<&String, &Admission>,
         compiled_events: &BTreeMap<String, Message>,
+        listed: &recheck::Listed,
         cfg: Option<crate::settings::CompileAhead>,
         limits: (usize, u32),
         pinned_first: bool,
@@ -1429,6 +1438,8 @@ impl Lander {
                 if current != (batch, lane.flow_destination)
                     || self.check_train_enabled(&lane.repo, batch).is_err()
                     || (active.is_none() && settings.recipe_limits(&lane.repo) != limits)
+                    // A label of a member can keep this gate from starting by now.
+                    || (replacing && gate.is_some() && recheck::Listed::of(&settings) != *listed)
                 {
                     enabled = Err(anyhow::anyhow!("train admission changed"));
                 }
