@@ -7,7 +7,8 @@ and the next one makes it good.
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
   place on the host, recipe activation, a build that replaces an input of a release, or the end of
   a drain. `queue_position` is its place among the waiting builds of its host.
-  Those whose checkout is free come first, and among them gates (see [Gates go first](shares.md#gates-go-first)).
+  Those whose checkout is free come first, in [the order of builds](../../../design/v3/hosts.md#order),
+  with the defaults and settings of today in [Until it is built](../../../design/v3/hosts.md#until-it-is-built).
   Those that wait for a checkout follow in the order asked, with gates first
   among those that wait for the same one. A build that starts at once states
   neither.
