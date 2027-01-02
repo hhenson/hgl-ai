@@ -3178,6 +3178,21 @@
       "type": "object",
       "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON, extended here. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path. Deploy readers for train_main in Rules, Coordinator and Lander before any write or revert containing it.",
       "properties": {
+        "repeat_after": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "P1",
+              "P2",
+              "P3"
+            ]
+          },
+          "default": [
+            "P1"
+          ],
+          "description": "Added (hgl-ai#9084): the worst findings (`worst` of evt.roles.receipt.v2) after which the next head is reviewed again. After any other, the author mends them and that head needs no second review; its builds and tests are needed as ever. A contract change and a task labelled `risk:sensitive` are reviewed again whatever the list says, and a head that changed for another reason than those findings is judged as without this setting. An empty list names none. Absent: `[\"P1\"]`. Deploy readers for it in Rules, Coordinator and Lander before any write or revert containing it: an older one refuses the whole policy."
+        },
         "reviewers": {
           "type": "object",
           "description": "Named reviewer groups, keyed by id. Defaults to an empty map.",
