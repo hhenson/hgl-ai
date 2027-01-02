@@ -380,6 +380,7 @@ fn write(
     );
     if section == "lander" {
         let Some(sub) = sub else {
+            operating::check_fields(shape, value, key)?;
             replace(doc, section, value);
             return Ok(());
         };
@@ -582,6 +583,12 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
     if let Some(k) = key {
         write(&mut doc, k, &b["value"], m.env.sender == "deploy", name)?;
     }
+    ensure!(
+        ["train_repositories", "compile_ahead", "group_proof"]
+            .iter()
+            .all(|field| old["lander"][field] == doc["lander"][field]),
+        "changes to lander train membership or compile modes need the active lander's answer"
+    );
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
     if let Some(name) = name {
         event["by"] = json!(name);

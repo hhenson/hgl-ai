@@ -166,68 +166,6 @@ async fn group_conflict_is_set_and_cleared_per_repository_beside_batch() {
 }
 
 #[tokio::test]
-async fn review_wait_is_set_cleared_and_reverted_per_repository() {
-    let (_, ctx) = fixture();
-    let key = "lander.review_wait.demo";
-    ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
-    let absent = ok(&ctx, &set("absent", key, Value::Null)).await;
-    assert_eq!(absent["state"], "unchanged");
-    assert!(current(&ctx).await.get("lander").is_none());
-
-    let first = ok(&ctx, &set("first", key, json!(15))).await;
-    let other = set("other", "lander.review_wait.a.b", json!(0));
-    ok(&ctx, &tapped(other)).await;
-    assert_eq!(
-        current(&ctx).await["lander"],
-        json!({"review_wait":{"demo":15,"a.b":0}})
-    );
-
-    for (i, value) in [json!(-1), json!(1.5), json!("1"), json!(true)]
-        .into_iter()
-        .enumerate()
-    {
-        let reply = Rules
-            .request(&ctx, &set(&format!("bad-{i}"), key, value))
-            .await;
-        assert_eq!(reply.state, State::Refused);
-        assert!(
-            reply
-                .reason
-                .unwrap()
-                .contains("review_wait takes non-negative integer minutes")
-        );
-    }
-    refuse(&ctx, &set("bad-repo", "lander.review_wait.a=b", json!(1))).await;
-    refuse(&ctx, &controller(set("controller", key, json!(20)))).await;
-    let untapped = message(
-        "owner",
-        "untapped",
-        json!({"key":key,"value":20,"by":"owner","reason":"adjust"}),
-    );
-    refuse(&ctx, &untapped).await;
-
-    let replacement = json!({"batch":{"demo":5},"review_wait":{"demo":30}});
-    ok(&ctx, &set("replace", "lander", replacement.clone())).await;
-    assert_eq!(current(&ctx).await["lander"], replacement);
-    refuse(
-        &ctx,
-        &set("bad-section", "lander", json!({"review_wait":{"a=b":1}})),
-    )
-    .await;
-    ok(&ctx, &set("clear", key, Value::Null)).await;
-    assert_eq!(
-        current(&ctx).await["lander"],
-        json!({"batch":{"demo":5},"review_wait":{}})
-    );
-
-    ok(&ctx, &tapped(revert("undo", &first["revision"]))).await;
-    assert_eq!(
-        current(&ctx).await["lander"],
-        json!({"review_wait":{"demo":15}})
-    );
-}
-
-#[tokio::test]
 async fn each_lander_figure_is_set_within_its_limits_and_cleared() {
     let (_, ctx) = fixture();
     // Clearing what was never set adds no section.
@@ -438,5 +376,131 @@ async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
             needs("hgl-ai", step),
             baseline["flow"][0]["steps"][step]["needs"]
         );
+    }
+}
+
+#[tokio::test]
+async fn review_wait_is_set_cleared_and_reverted_per_repository() {
+    let (_, ctx) = fixture();
+    let key = "lander.review_wait.demo";
+    ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
+    let absent = ok(&ctx, &set("absent", key, Value::Null)).await;
+    assert_eq!(absent["state"], "unchanged");
+    assert!(current(&ctx).await.get("lander").is_none());
+
+    let first = ok(&ctx, &set("first", key, json!(15))).await;
+    let other = set("other", "lander.review_wait.a.b", json!(0));
+    ok(&ctx, &tapped(other)).await;
+    assert_eq!(
+        current(&ctx).await["lander"],
+        json!({"review_wait":{"demo":15,"a.b":0}})
+    );
+
+    for (i, value) in [json!(-1), json!(1.5), json!("1"), json!(true)]
+        .into_iter()
+        .enumerate()
+    {
+        let reply = Rules
+            .request(&ctx, &set(&format!("bad-{i}"), key, value))
+            .await;
+        assert_eq!(reply.state, State::Refused);
+        assert!(
+            reply
+                .reason
+                .unwrap()
+                .contains("review_wait takes non-negative integer minutes")
+        );
+    }
+    refuse(&ctx, &set("bad-repo", "lander.review_wait.a=b", json!(1))).await;
+    refuse(&ctx, &controller(set("controller", key, json!(20)))).await;
+    let untapped = message(
+        "owner",
+        "untapped",
+        json!({"key":key,"value":20,"by":"owner","reason":"adjust"}),
+    );
+    refuse(&ctx, &untapped).await;
+
+    let replacement = json!({"batch":{"demo":5},"review_wait":{"demo":30}});
+    ok(&ctx, &set("replace", "lander", replacement.clone())).await;
+    assert_eq!(current(&ctx).await["lander"], replacement);
+    refuse(
+        &ctx,
+        &set("bad-section", "lander", json!({"review_wait":{"a=b":1}})),
+    )
+    .await;
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["lander"],
+        json!({"batch":{"demo":5},"review_wait":{}})
+    );
+
+    ok(&ctx, &tapped(revert("undo", &first["revision"]))).await;
+    assert_eq!(
+        current(&ctx).await["lander"],
+        json!({"review_wait":{"demo":15}})
+    );
+}
+
+#[tokio::test]
+async fn whole_lander_writes_check_fields_and_train_settings() {
+    let (_, ctx) = fixture();
+    refuse(
+        &ctx,
+        &set(
+            "train",
+            "lander",
+            json!({"train_repositories":{"demo":false}}),
+        ),
+    )
+    .await;
+
+    let (_, ctx) = fixture();
+    let guarded = json!({"lander":{
+        "train_repositories":{"demo":true},
+        "compile_ahead":{"demo":{
+            "at_once":1,"length":1,"keep_seconds":60,"timeout_seconds":60,"checks":true
+        }},
+        "group_proof":{"demo":"full"},
+        "review_wait":{"demo":15}
+    }});
+    ctx.hub.doc_create(RULES, guarded.clone()).await.unwrap();
+    assert_eq!(current(&ctx).await["lander"], guarded["lander"]);
+
+    let typo = set("typo", "lander", json!({"review_wiat":{"demo":30}}));
+    let reply = Rules.request(&ctx, &typo).await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("review_wiat"));
+    for (id, value) in [
+        ("omit", json!({"review_wait":{"demo":30}})),
+        ("drop", Value::Null),
+    ] {
+        refuse(&ctx, &set(id, "lander", value)).await;
+    }
+    let mut unknown = guarded["lander"].clone();
+    unknown["compile_ahead"]["demo"]["unknown"] = json!(true);
+    refuse(&ctx, &set("unknown", "lander", unknown)).await;
+    assert_eq!(current(&ctx).await["lander"], guarded["lander"]);
+
+    let mut changed = guarded["lander"].clone();
+    changed["review_wait"]["demo"] = json!(30);
+    ok(&ctx, &set("valid", "lander", changed.clone())).await;
+    assert_eq!(current(&ctx).await["lander"], changed);
+}
+
+#[test]
+fn a_revert_cannot_change_settings_that_need_a_lander_answer() {
+    let old = json!({"lander":{
+        "train_repositories":{"demo":true},
+        "compile_ahead":{"demo":{
+            "at_once":1,"length":1,"keep_seconds":60,"timeout_seconds":60,"checks":true
+        }},
+        "group_proof":{"demo":"full"},
+        "review_wait":{"demo":15}
+    }});
+    for field in ["train_repositories", "compile_ahead", "group_proof"] {
+        let mut restored = old.clone();
+        restored["lander"].as_object_mut().unwrap().remove(field);
+        let err = edit::plan(&old, &revert("undo", &json!(1)), Some(restored)).unwrap_err();
+        assert!(err.to_string().contains("active lander"), "{field}: {err}");
     }
 }
