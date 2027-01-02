@@ -241,17 +241,25 @@ fn write_stdout(text: &str) -> std::io::Result<()> {
 }
 
 /// Writes `text` directly to a Windows handle, without Rust's stdio lock and without turning a
-/// missing or closed standard handle into success.
+/// missing or closed standard handle into success. Console handles use `WriteConsoleW` so
+/// Unicode does not depend on the console's output code page; redirected files and pipes take
+/// UTF-8 bytes via `WriteFile`.
 #[cfg(windows)]
 fn write_handle(handle: windows_sys::Win32::Foundation::HANDLE, text: &str) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Console::GetConsoleMode;
 
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "standard handle is absent",
         ));
+    }
+    let mut mode = 0u32;
+    // SAFETY: `mode` is a valid out pointer; `GetConsoleMode` fails on non-console or closed handles.
+    if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+        return write_console(handle, text);
     }
     let mut rest = text.as_bytes();
     while !rest.is_empty() {
@@ -266,6 +274,48 @@ fn write_handle(handle: windows_sys::Win32::Foundation::HANDLE, text: &str) -> s
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "wrote zero bytes",
+            ));
+        }
+        rest = &rest[wrote as usize..];
+    }
+    Ok(())
+}
+
+/// Writes `text` as UTF-16 chunks to a Windows console handle, keeping chunks below the console
+/// heap limit and without splitting surrogate pairs.
+#[cfg(windows)]
+fn write_console(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    text: &str,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Console::WriteConsoleW;
+
+    const CHUNK: usize = 8 * 1024;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rest = wide.as_slice();
+    while !rest.is_empty() {
+        let mut len = rest.len().min(CHUNK);
+        if len < rest.len() && (0xD800..=0xDBFF).contains(&rest[len - 1]) {
+            len -= 1;
+        }
+        let mut wrote = 0u32;
+        // SAFETY: `rest` has at least `len` readable `u16`s and `wrote` is a valid out pointer.
+        let ok = unsafe {
+            WriteConsoleW(
+                handle,
+                rest.as_ptr(),
+                len as u32,
+                &mut wrote,
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if wrote == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "wrote zero console units",
             ));
         }
         rest = &rest[wrote as usize..];
