@@ -357,6 +357,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
+    let mut flights = h
+        .doc_watch_all(&flight::host_prefix(&options.host)?)
+        .await?;
     let mut rules = h.doc_watch(RULES).await?;
     let mut watch = upgrade::watch_binary(live);
     // The report is saved: only now is this agent ready for the service manager.
@@ -372,6 +375,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             ()=&mut ready,if !told=>{told=true;continue;}
             _=upgrade::fired(&mut watch)=>return Ok(()),
             next=feed.next()=>{next.context("set watch ended")??;}
+            next=flights.next()=>{next.context("flight watch ended")??;}
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
