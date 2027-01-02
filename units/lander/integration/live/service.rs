@@ -6,10 +6,13 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     About, Answer, Draft, Reply, Running, ScriptedClock, Service, State as Said,
     clock::{Clock, utc_stamp},
-    hub::{memory::Gate, nats::NatsHub},
+    hub::{
+        memory::{Ev, Gate},
+        nats::NatsHub,
+    },
 };
 use hgl_ai_lander::{
-    service::{Lander, RISK_RETRY, Site},
+    service::{Lander, RISK_RETRY, ROUND_REST, Site},
     settings::{Live, Settings, seconds},
 };
 use std::{collections::BTreeSet, sync::Mutex};
@@ -201,6 +204,8 @@ pub(super) enum Work {
     LateMacOnce,
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
+    /// Passes, and states the events of the gate before it answers the request.
+    EventsFirst,
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -261,11 +266,34 @@ impl Fleet {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(Idle::default());
         let hub = memory(Watched(clock.clone(), seconds(wait), idle.clone()));
+        let (fleet, hub) = Self::with_watched(work, clock, hub).await?;
+        Ok((fleet, hub, idle))
+    }
+
+    /// Its clock tells of both an error retry wait and a quiet wait of [QUIET] seconds.
+    async fn watched_both(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>, Arc<Idle>)> {
+        let clock = ScriptedClock::at_epoch();
+        let retry = Arc::new(Idle::default());
+        let quiet = Arc::new(Idle::default());
+        let watched = Watched(
+            Watched(clock.clone(), seconds(RETRY), retry.clone()),
+            seconds(QUIET),
+            quiet.clone(),
+        );
+        let (fleet, hub) = Self::with_watched(work, clock, memory(watched)).await?;
+        Ok((fleet, hub, retry, quiet))
+    }
+
+    async fn with_watched(
+        work: Work,
+        clock: ScriptedClock,
+        hub: MemoryHub,
+    ) -> Result<(Self, MemoryHub)> {
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
         let fleet = Self::new(connect, clock, work).await?;
         fleet.figures(&format!("retry_seconds={RETRY}"))?;
-        Ok((fleet, hub, idle))
+        Ok((fleet, hub))
     }
 
     pub fn figures(&self, figures: &str) -> Result<()> {
@@ -491,6 +519,52 @@ pub(super) async fn until(
         () = hub.until(done) => {}
         ended = lander.work() => panic!("{ended:?}"),
     }
+}
+
+/// One read of the risk that the lander asked for: when the hub took the request, until when the
+/// lander waits for the answer, its ID, and each status stated from then to the next request.
+/// The first is the decision of its attempt.
+pub(super) struct Try {
+    pub at: Time,
+    pub until: Option<Time>,
+    pub id: String,
+    pub said: Vec<Message>,
+}
+
+pub(super) fn tries(hub: &MemoryHub) -> Vec<Try> {
+    let mut tries: Vec<Try> = Vec::new();
+    for stored in hub.stored() {
+        let Ok(m) = stored.decode() else { continue };
+        match (m.env.kind.as_str(), tries.last_mut()) {
+            ("req.forge.refresh-risk", _) => tries.push(Try {
+                at: stored.accepted_at,
+                until: m.env.until,
+                id: m.env.id,
+                said: Vec::new(),
+            }),
+            (STATUS, Some(last)) => last.said.push(m),
+            _ => {}
+        }
+    }
+    tries
+}
+
+/// With [Work::EventsFirst]: the gate is answered once the lander has read every event. So the
+/// next round begins after the last news, and none ends a later rest before its time.
+pub(super) async fn answer_after_the_news(hub: &MemoryHub) {
+    let verdict = hub.gate("publish:evt.tester.verdict");
+    verdict.reached().await;
+    // The request is there by now, and its answer comes after the verdict.
+    let to = stated(hub, GATE).pop().expect("a gate request").env.reply;
+    let answer = hub.gate(&format!("answer:{}", to.expect("a reply subject")));
+    verdict.open();
+    answer.reached().await;
+    let read = |hub: &MemoryHub| {
+        let last = stated(hub, "evt.tester.verdict").pop();
+        last.is_some_and(|m| hub.events(&m.place).contains(&Ev::Ack))
+    };
+    hub.until(read).await;
+    answer.open();
 }
 
 /// More waits than any of these tests has. None of them ends without this bound.
@@ -725,6 +799,13 @@ async fn play_gate(
             Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
+        let (early, tree) = match work {
+            Work::EventsFirst => (tree, None),
+            _ => (None, tree),
+        };
+        if let Some(tree) = early {
+            answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        }
         builder.answer(&m, body).await?;
         delivery.ack().await?;
         if let Some(tree) = tree {
@@ -1018,12 +1099,33 @@ fn emptied(hub: &MemoryHub) -> bool {
     last.is_some_and(|w| w.value["asks"] == json!([]))
 }
 
+/// The wait of a landing loop after a look without trouble: a share of the lease. After an
+/// error it waits for [RETRY], and no other timer has this length.
+const QUIET: u32 = 40;
+
+/// Once the change has landed and the lander is at rest with nothing left to clean up. The
+/// outcome is stated and the queue is empty before the journal is saved for the last time.
+/// Each look deletes one staged ref, so a rest that still owes one is over at once.
+async fn settled(fleet: &Fleet, hub: &MemoryHub, quiet: &Idle) {
+    loop {
+        quiet.notified().await;
+        if !landed(hub) {
+            continue;
+        }
+        let owed = &queue_renew::last_of(hub, KEY)["unstage"];
+        if owed.as_array().is_none_or(Vec::is_empty) {
+            return;
+        }
+        fleet.clock.advance(seconds(QUIET));
+    }
+}
+
 /// How a write of the lander is interrupted.
 #[derive(Clone, Copy, Debug)]
 enum Cut {
     /// The lander is gone before it, and nothing follows.
     Gone,
-    /// It fails, and the lander goes on until it rests or has landed.
+    /// It fails, and the lander goes on until it rests or has settled.
     Fails,
 }
 
@@ -1044,7 +1146,7 @@ async fn held_before(hub: &MemoryHub, point: &str, after: usize, write: &mut Gat
 /// was stopped at.
 async fn stopped_at(point: &str) -> Result<usize> {
     let mut cuts = 0;
-    // A lander that landed had no such write left.
+    // A lander that settled had no such write left.
     while cut_at(point, cuts, Cut::Gone).await? {
         cuts += 1;
         if point == GATE {
@@ -1058,9 +1160,10 @@ async fn stopped_at(point: &str) -> Result<usize> {
     Ok(cuts)
 }
 
-/// Whether the lander ended before it landed.
+/// Whether the lander was interrupted before it was [settled]. A failing write that the first
+/// lander never reached can still fire on the next lander.
 async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
-    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let (fleet, hub, retry, quiet) = Fleet::watched_both(Work::Pass).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
@@ -1082,13 +1185,13 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
         match (cut, &mut write) {
             (Cut::Gone, Some(write)) => held_before(&hub, &held, after, write).await,
             (Cut::Gone, None) => hub.until(|h| !stated(h, GATE).is_empty()).await,
-            (Cut::Fails, _) => idle.notified().await,
+            (Cut::Fails, _) => retry.notified().await,
         }
     };
     let stopped = tokio::select! {
         biased;
         () = interrupted => true,
-        () = hub.until(landed) => false,
+        () = settled(&fleet, &hub, &quiet) => false,
         ended = lander.work() => panic!("{ended:?}"),
     };
     running.stop().await?;
@@ -1100,19 +1203,27 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
     let at = format!("{point} {after} {cut:?}");
     let taken = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
     let before = taken(&hub);
-    // With this lease it rests as long after a quiet round as after an error.
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nlease_seconds={}",
-        3 * RETRY
-    ))?;
     fleet.clock.advance(seconds(600));
     let (lander, running) = fleet.start(fleet.site()).await?;
-    until(&lander, &hub, landed).await;
-    // It can have landed before the restart. So the next lander has a whole round after
-    // that, with the journal in its hands, before anything is counted.
+    // It can have settled before the restart. So the next lander has a whole quiet round
+    // after that, with the journal in its hands, before anything is counted. If a failing
+    // write was never reached before the restart, it can trigger one retry first.
+    let restart = async {
+        let mut leftover = matches!(cut, Cut::Fails) && !stopped;
+        loop {
+            tokio::select! {
+                biased;
+                () = settled(&fleet, &hub, &quiet) => return,
+                () = retry.notified(), if leftover => {
+                    leftover = false;
+                    fleet.clock.advance(seconds(RETRY));
+                }
+            }
+        }
+    };
     tokio::select! {
         biased;
-        () = idle.notified() => {}
+        () = restart => {}
         ended = lander.work() => panic!("{ended:?}"),
     }
     assert!(taken(&hub) > before, "{at}: no round after the restart");
@@ -1217,10 +1328,10 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
 /// Tells when a loop waits for a time this far ahead, and takes that back once the wait ends:
 /// whoever hears of it finds the loop at rest. The timer of the risk rechecks does not count.
 #[derive(Clone)]
-struct Watched(ScriptedClock, chrono::Duration, Arc<Idle>);
+struct Watched<C>(C, chrono::Duration, Arc<Idle>);
 
 #[async_trait]
-impl Clock for Watched {
+impl<C: Clock> Clock for Watched<C> {
     fn now(&self) -> Time {
         self.0.now()
     }
@@ -1231,6 +1342,8 @@ impl Clock for Watched {
         // Service fixtures that advance on errors also cover refused pushes.
         let paused = wait == self.1 || (self.1 == seconds(RETRY) && wait == seconds(3));
         let _rest = (paused && !beside).then(|| self.2.begin());
+        let round = ROUND_REST.try_with(|()| ()).is_ok();
+        let _round = round.then(|| self.2.begin_round(time));
         self.0.until(time).await;
     }
 }
@@ -1243,6 +1356,15 @@ pub(super) struct Idle(tokio::sync::watch::Sender<Rests>);
 struct Rests {
     begun: u64,
     unheard: BTreeSet<u64>,
+    /// The rest of the landing loop now, of any length. These tests have one loop.
+    round: Option<RoundRest>,
+}
+
+/// A rest of the landing loop between two rounds, and when it is to end.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoundRest {
+    pub id: u64,
+    pub end: Time,
 }
 
 impl Idle {
@@ -1255,6 +1377,23 @@ impl Idle {
         self.0.send_modify(|rests| rests.unheard.clear());
     }
 
+    /// Once the landing loop rests, whatever for and however long, in a rest after this one.
+    pub async fn round_after(&self, last: u64) -> RoundRest {
+        let mut rests = self.0.subscribe();
+        let newer = |rests: &Rests| rests.round.filter(|round| round.id > last);
+        let rest = rests.wait_for(|rests| newer(rests).is_some()).await;
+        newer(&rest.expect("its sender is here")).expect("a rest")
+    }
+
+    fn begin_round(&self, end: Time) -> RoundGuard<'_> {
+        self.0.send_modify(|rests| {
+            rests.begun += 1;
+            let id = rests.begun;
+            rests.round = Some(RoundRest { id, end });
+        });
+        RoundGuard(self)
+    }
+
     fn begin(&self) -> Rest<'_> {
         let mut id = 0;
         self.0.send_modify(|rests| {
@@ -1263,6 +1402,14 @@ impl Idle {
             rests.unheard.insert(id);
         });
         Rest(self, id)
+    }
+}
+
+struct RoundGuard<'a>(&'a Idle);
+
+impl Drop for RoundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|rests| rests.round = None);
     }
 }
 
@@ -1300,6 +1447,16 @@ async fn a_rest_that_ended_before_it_was_heard_is_none() {
     assert!(poll!(&mut heard).is_ready());
     // Each is heard once.
     assert!(poll!(pin!(idle.notified())).is_pending());
+    // A rest of the landing loop is told whatever its length, while it lasts.
+    let end = clock.now() + seconds(RETRY - 1);
+    {
+        let mut round = pin!(ROUND_REST.scope((), clock.until(end)));
+        assert!(poll!(&mut round).is_pending());
+        let rest = idle.round_after(0).await;
+        assert_eq!(rest.end, end);
+        assert!(poll!(pin!(idle.round_after(rest.id))).is_pending());
+    }
+    assert!(poll!(pin!(idle.round_after(0))).is_pending());
 }
 
 #[tokio::test]
