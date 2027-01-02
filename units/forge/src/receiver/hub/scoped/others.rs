@@ -169,6 +169,8 @@ impl Tasks {
             })
         };
         if !published(m)
+            || (self.compile.is_some() && self.compile_events.is_empty())
+            || self.compile_events.contains(&m.env.id)
             || !names.numbers.iter().all(|n| clear(n))
             || !names.repos.iter().all(|r| same(r))
             || names.commits.iter().any(|sha| self.commits.contains(*sha))

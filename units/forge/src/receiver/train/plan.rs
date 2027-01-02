@@ -182,13 +182,13 @@ impl Activated {
         repo: &str,
         base: &str,
         unit: &str,
-        inventory: &BTreeSet<String>,
         judged: bool,
         schema: &str,
+        in_inventory: impl FnOnce() -> Result<bool>,
     ) -> Result<Self> {
         let whole = unit == REPOSITORY;
         let area = matches!(unit, "kit" | "contracts");
-        let reviewed = area || (judged && !whole && !inventory.contains(unit));
+        let reviewed = area || (judged && !whole && !in_inventory()?);
         let dir = if reviewed {
             format!("units/builder/plans/{repo}/{unit}/")
         } else if whole {
@@ -356,7 +356,7 @@ impl Plans {
         judged: bool,
     ) -> Result<Self> {
         let units: BTreeSet<_> = gate.iter().map(|p| p.unit.as_str()).collect();
-        let inventory = src.inventory(&train.base)?;
+        let mut inventory = None;
         let mut plans = BTreeMap::new();
         for unit in units {
             let whole = unit == REPOSITORY;
@@ -365,7 +365,13 @@ impl Plans {
                 reviewed,
                 recipe: build,
                 ..
-            } = Activated::read(src, repo, &train.base, unit, &inventory, judged, BUILD)?;
+            } = Activated::read(src, repo, &train.base, unit, judged, BUILD, || {
+                let set = match &inventory {
+                    Some(set) => set,
+                    None => inventory.insert(src.inventory(&train.base)?),
+                };
+                Ok(set.contains(unit))
+            })?;
             let (tests, test_rev, nightly) = if whole {
                 let (tests, rev) = root.tests.take().context("missing repository tests")?;
                 (tests, rev, root.nightly.context("no repository trigger")?)

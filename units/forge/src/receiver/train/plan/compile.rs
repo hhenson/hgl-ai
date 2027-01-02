@@ -36,9 +36,10 @@ pub(in crate::receiver::train) fn planned(
 ) -> Result<()> {
     let job = &body["job"];
     let unit = job["unit"].as_str().context("missing compile unit")?;
-    let inventory = src.inventory(&train.base)?;
     let schema = "file.builder.recipe.v3";
-    let plan = Activated::read(src, repo, &train.base, unit, &inventory, judged, schema)?;
+    let plan = Activated::read(src, repo, &train.base, unit, judged, schema, || {
+        Ok(src.inventory(&train.base)?.contains(unit))
+    })?;
     ensure!(
         job["recipe_rev"] == plan.rev,
         "wrong compile recipe revision"

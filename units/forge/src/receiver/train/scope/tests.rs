@@ -87,6 +87,7 @@ struct History {
     branch: BTreeMap<String, Names>,
     merged: BTreeMap<String, Names>,
     inventory: BTreeMap<String, Names>,
+    inventory_unavailable: bool,
     manifests: BTreeMap<(String, String), Option<String>>,
 }
 
@@ -124,6 +125,7 @@ impl Source for History {
         })
     }
     fn inventory(&self, at: &str) -> Result<Names> {
+        ensure!(!self.inventory_unavailable, "invalid unit directory");
         Ok(self
             .inventory
             .get(at)
@@ -506,6 +508,50 @@ fn a_compile_plan_follows_the_same_recipe_rules_as_the_full_gate() {
         } else {
             partial.unwrap();
         }
+    }
+}
+
+#[test]
+fn compile_plan_skips_inventory_outside_judged_concrete_units() {
+    let (mut src, train) = history(&["docs/change"]);
+    src.inventory_unavailable = true;
+    for (unit, path, judged, ok) in [
+        ("repository", "recipe.toml", false, true),
+        ("repository", "recipe.toml", true, true),
+        (
+            "kit",
+            "units/builder/plans/Demo/kit/recipe.toml",
+            true,
+            true,
+        ),
+        ("alpha", "units/alpha/recipe.toml", false, true),
+        ("alpha", "units/alpha/recipe.toml", true, false),
+    ] {
+        let text = format!(
+            "repo='Demo'\nunit='{unit}'\n[[step]]\nname='build'\nrun='cargo build --locked'"
+        );
+        let rev = u64::from_be_bytes(Sha256::digest(&text)[..8].try_into().unwrap()) >> 1;
+        src.files.insert(("m0".into(), path.into()), text);
+        if unit == "kit" {
+            src.files.insert(
+                (
+                    "m0".into(),
+                    "units/builder/plans/Demo/kit/tests.toml".into(),
+                ),
+                String::new(),
+            );
+        }
+        let body = json!({
+            "steps":[{"name":"build","status":"pass"}],
+            "job":{"unit":unit,"platform":"linux","arch":"x86_64","recipe_rev":rev}
+        });
+        let result = plan::compile::planned(&src, "Demo", &train, &body, false, judged);
+        assert_eq!(
+            result.is_ok(),
+            ok,
+            "{unit} judged={judged}: {:?}",
+            result.err()
+        );
     }
 }
 

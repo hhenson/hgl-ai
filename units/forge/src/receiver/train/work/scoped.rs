@@ -13,17 +13,23 @@ pub(in crate::receiver::train) fn verify(
     land: &Landing,
     tree: &str,
     repository: Option<&RepositoryGate>,
-) -> Result<Option<hub::Related>> {
+) -> Result<(Option<hub::Related>, std::collections::BTreeSet<String>)> {
     let (_, bounds) = land.evidence().context("missing scoped evidence")?;
-    let full = format!("{owner}/{}", tasks.repo);
+    let canonical = tasks
+        .compile
+        .as_ref()
+        .map_or(tasks.repo.as_str(), |c| c.repo.as_str());
+    ensure!(!canonical.is_empty(), "missing canonical repository");
+    let full = format!("{owner}/{canonical}");
     let mut schemas = Contracts::built().ok().context("missing proof contracts")?;
     let mut related = None;
+    let mut compile_events = std::collections::BTreeSet::new();
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
         let inputs = land.inputs();
         let mut risks = Vec::new();
         for member in &inputs {
-            let bound = tasks.risk(bounds, member.pr)?;
+            let bound = tasks.risk_for(bounds, canonical, member.pr)?;
             let data = source
                 .exact(&bound.stream, &bound.subject, bound.after)
                 .await?;
@@ -51,7 +57,7 @@ pub(in crate::receiver::train) fn verify(
         if let Some(all) = &mut related {
             // The issues whose labels the Forge facts cover.
             let issues = inputs.iter().flat_map(|member| member.issues);
-            all.extend(issues.map(|n| identity(&tasks.repo, *n)));
+            all.extend(issues.map(|n| identity(canonical, *n)));
         }
         if tasks.flow.is_some() {
             crate::receiver::flow::verify(&source, tasks, bounds, &risks, dir, cfg, &mut schemas)
@@ -61,9 +67,10 @@ pub(in crate::receiver::train) fn verify(
             let Landing::Train(train) = land else {
                 anyhow::bail!("expected compile train")
             };
-            return proof
+            compile_events = proof
                 .verify(&source, cfg, train, &mut schemas, &tasks.history)
-                .await;
+                .await?;
+            return Ok(());
         }
         // Unit mode already verifies every event and record in verify_all.
         let Some(gate) = repository else {
@@ -138,7 +145,7 @@ pub(in crate::receiver::train) fn verify(
             })
             .await
     })?;
-    Ok(related)
+    Ok((related, compile_events))
 }
 
 fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> {

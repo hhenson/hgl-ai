@@ -4,7 +4,7 @@ use super::{Bound, Passed, Reader, train_bounds};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message, Place,
-    hub::{EVENTS, is_host, key_token, nats::API_PREFIX},
+    hub::{EVENTS, is_host, key_token, nats::API_PREFIX, read_key_token},
     testing::player::Contracts,
 };
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,9 @@ pub(in crate::receiver) struct Tasks {
     /// it from the bound risk records itself. Without it only turns can pass.
     #[serde(skip)]
     pub related: Option<Related>,
+    /// Verified event IDs of cited compile publications for the locked scan.
+    #[serde(skip)]
+    pub compile_events: BTreeSet<String>,
 }
 
 impl Tasks {
@@ -98,6 +101,7 @@ impl Tasks {
             members: tasks,
             group_of_one: false,
             related: None,
+            compile_events: BTreeSet::new(),
         })
     }
 
@@ -142,7 +146,11 @@ impl Tasks {
             }
         }
         for pr in self.members.keys() {
-            self.risk(bounds, *pr)?;
+            if self.compile.is_some() {
+                self.compile_risk(bounds, *pr)?;
+            } else {
+                self.risk_for(bounds, &self.repo, *pr)?;
+            }
         }
         if let Some(proof) = &self.compile {
             return proof.check(bounds);
@@ -158,14 +166,43 @@ impl Tasks {
         Ok(())
     }
 
-    /// The bound risk record of a member. Its key has the repository's own
-    /// spelling, which the mark may give in another case.
-    pub(in crate::receiver) fn risk<'a>(&self, bounds: &'a [Bound], pr: u64) -> Result<&'a Bound> {
-        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
+    /// Exact bound risk record for `repo` (case-sensitive KV subject).
+    pub(in crate::receiver) fn risk_for<'a>(
+        &self,
+        bounds: &'a [Bound],
+        repo: &str,
+        pr: u64,
+    ) -> Result<&'a Bound> {
+        let token = key_token(repo).map_err(anyhow::Error::msg)?;
         let subject = format!("$KV.doc_forge.risk.{token}.{pr}");
-        let mut matches = bounds
-            .iter()
-            .filter(|b| b.subject.eq_ignore_ascii_case(&subject));
+        let mut matches = bounds.iter().filter(|b| b.subject == subject);
+        let bound = matches.next().context("missing member risk")?;
+        ensure!(
+            bound.after > 0 && matches.all(|b| b == bound),
+            "ambiguous risk revision"
+        );
+        Ok(bound)
+    }
+
+    /// Pre-settings check for v8 marks whose `land.repo` may differ in ASCII
+    /// case from the canonical repository key. Requires the exact prefix, a
+    /// canonical key token matching `self.repo` case-insensitively, and no
+    /// ambiguity. Evidence resolution still requires the exact canonical key.
+    fn compile_risk<'a>(&self, bounds: &'a [Bound], pr: u64) -> Result<&'a Bound> {
+        let suffix = format!(".{pr}");
+        let mut matches = bounds.iter().filter(|b| {
+            let Some(token) = b
+                .subject
+                .strip_prefix("$KV.doc_forge.risk.")
+                .and_then(|s| s.strip_suffix(&suffix))
+            else {
+                return false;
+            };
+            read_key_token(token).is_ok_and(|repo| {
+                repo.eq_ignore_ascii_case(&self.repo)
+                    && key_token(&repo).is_ok_and(|canonical| canonical == token)
+            })
+        });
         let bound = matches.next().context("missing member risk")?;
         ensure!(
             bound.after > 0 && matches.all(|b| b == bound),

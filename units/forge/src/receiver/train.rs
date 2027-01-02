@@ -290,8 +290,10 @@ impl super::hub::Tasks {
             .to_owned(),
             Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
         };
-        self.related =
+        let (related, compile_events) =
             work::scoped::verify(cfg, self, owner, dir, land, &tree, repository.as_ref())?;
+        self.related = related;
+        self.compile_events = compile_events;
         Ok(())
     }
 }

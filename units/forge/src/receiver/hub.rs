@@ -139,6 +139,13 @@ fn payload(mut reply: Value, subject: &str, seq: u64) -> Result<Vec<u8>> {
     Ok(message.payload.to_vec())
 }
 
+fn message_time(reply: &Value) -> Result<chrono::DateTime<chrono::Utc>> {
+    reply["message"]["time"]
+        .as_str()
+        .and_then(|t| t.parse().ok())
+        .context("missing gate message time")
+}
+
 impl Reader {
     pub(super) async fn open(cfg: &Config) -> Result<Self> {
         let hub = cfg.hub.as_ref().context("the settings name no hub")?;
@@ -172,6 +179,15 @@ impl Reader {
     }
 
     pub(super) async fn exact(&self, stream: &str, subject: &str, seq: u64) -> Result<Vec<u8>> {
+        Ok(self.exact_timed(stream, subject, seq).await?.0)
+    }
+
+    pub(super) async fn exact_timed(
+        &self,
+        stream: &str,
+        subject: &str,
+        seq: u64,
+    ) -> Result<(Vec<u8>, chrono::DateTime<chrono::Utc>)> {
         let reply = self
             .ask(
                 format!("{API_PREFIX}.STREAM.MSG.GET.{stream}"),
@@ -179,7 +195,25 @@ impl Reader {
             )
             .await?;
         check_stream(&reply, stream)?;
-        payload(reply, subject, seq)
+        let at = message_time(&reply)?;
+        Ok((payload(reply, subject, seq)?, at))
+    }
+
+    pub(super) async fn event_time(&self, seq: u64) -> Result<chrono::DateTime<chrono::Utc>> {
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.EVT"),
+                json!({"seq": seq}),
+            )
+            .await?;
+        check_stream(&reply, hgl_ai_kit::hub::EVENTS)?;
+        let subject = reply["message"]["subject"]
+            .as_str()
+            .context("missing event subject")?
+            .to_owned();
+        let at = message_time(&reply)?;
+        payload(reply, &subject, seq)?;
+        Ok(at)
     }
 
     /// Refuse the first difference. A read that fails refuses too.
