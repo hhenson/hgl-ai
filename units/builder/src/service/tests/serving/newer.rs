@@ -1,4 +1,5 @@
 //! hgl-ai#7372: a build that an author asks for at a new head ends its older one.
+mod authors;
 use super::*;
 
 const OLD: &str = "20261218-163500-4c2a19";

@@ -13,6 +13,8 @@ impl Lander {
         tip: &Staged,
     ) -> Result<bool> {
         let mut train = Train::default();
+        // The gate of the tip has passed, and it covers them all.
+        lane.started = stack.asks.iter().map(|ask| ask.request.clone()).collect();
         let mut members = Vec::new();
         let mut candidates = Vec::new();
         for ask in stack.asks {
