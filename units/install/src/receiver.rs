@@ -6,6 +6,7 @@ use crate::{
     files,
     limits::Limits,
     managed::Managed,
+    refusal::Found,
     sys::{Cmd, System},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -367,14 +368,7 @@ impl Request {
             .and_then(|r| r.first()?.parse().ok())
             .with_context(|| format!("the forge has no repository {name}"))?;
             let dir = self.root.join(owner).join(format!("{repo}.git"));
-            let m = dir
-                .symlink_metadata()
-                .with_context(|| format!("{name} is not at {}", dir.display()))?;
-            ensure!(
-                m.is_dir() && m.uid() == unsafe { libc::geteuid() },
-                "{} is not the forge's own directory",
-                dir.display()
-            );
+            own_dir(&dir, name, unsafe { libc::geteuid() })?;
             let main = fs::read_to_string(dir.join("hooks/pre-receive"));
             ensure!(
                 main.is_ok_and(|t| t.contains("/hooks/${hookname}.d/")),
@@ -682,6 +676,39 @@ pub async fn run(r: &Request) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The repository `name` is at `dir`, a folder of the forge's user `uid`.
+fn own_dir(dir: &Path, name: &str, uid: u32) -> Result<()> {
+    let m = dir.symlink_metadata();
+    let m = m.with_context(|| format!("{name} is not at {}", dir.display()))?;
+    if let Some(wrong) = Found::new(&m).folder().owner(uid).wrong() {
+        bail!(
+            "{} is not the forge's own directory: {wrong}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refusal::tests::{place, why};
+
+    #[test]
+    fn a_repository_that_is_not_the_forges_own_is_named_with_what_is_wrong() {
+        let (_dir, root, uid) = place();
+        own_dir(&root, "o/one", uid).unwrap();
+        assert_eq!(
+            why(own_dir(&root, "o/one", uid + 1)),
+            format!(
+                "{} is not the forge's own directory: UID {uid} owns it, not {}",
+                root.display(),
+                uid + 1
+            )
+        );
+    }
 }
 
 crate::integration_items!("src_receiver.rs");

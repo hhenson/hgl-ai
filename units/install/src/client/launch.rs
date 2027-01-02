@@ -346,7 +346,11 @@ pub(super) fn manifest_inputs(versions: &BTreeMap<String, BTreeMap<String, Polic
                     ),
                 "manifest does not match its unit"
             );
-            ensure!(policy.path.is_absolute(), "absolute path required");
+            ensure!(
+                policy.path.is_absolute(),
+                "absolute path required: {}",
+                policy.path.display()
+            );
             ensure!(
                 policy.sha256.len() == 64
                     && policy
@@ -791,7 +795,7 @@ esac
         let entries = |dir: &Path| -> Result<Vec<PathBuf>> {
             host.managed
                 .dir(dir)
-                .context("unsafe manifest archive entry")?;
+                .with_context(|| format!("unsafe manifest archive entry {}", dir.display()))?;
             fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect()
         };
         for version in entries(&root)? {
@@ -1208,7 +1212,8 @@ impl Pin {
         let sha = self.current(managed, path)?;
         ensure!(
             self.sha == sha || self.next.as_ref() == Some(&sha),
-            "staged artifact drift"
+            "staged artifact drift: {}",
+            path.display()
         );
         Ok(())
     }
@@ -1326,7 +1331,7 @@ pub(super) fn verify(
         ensure!(
             p.components()
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "unsafe staged path"
+            "unsafe staged path {path:?}: it must be plain names below the home"
         );
         pin.verify(managed, &home.join(p))?;
         managed.release_below(&archive);

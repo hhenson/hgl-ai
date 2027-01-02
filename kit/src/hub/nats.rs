@@ -194,6 +194,7 @@ pub fn reply_subject(unit: &str, nkey: &str, kind: &str, id: &str) -> String {
 
 /// A connection to the hub on NATS, as one identity.
 pub struct NatsHub {
+    timing: settings::Timing,
     host: Option<String>,
     conn: Arc<Conn>,
     nkey: String,
@@ -1017,6 +1018,7 @@ impl NatsHub {
             writes_notes: may_publish(&info, "note.x"),
         };
         Ok(Self {
+            timing: settings::Timing::default(),
             host,
             conn: Arc::new(conn),
             nkey: cred.public_key(),
@@ -1156,7 +1158,14 @@ impl NatsHub {
         let consumer = self.conn.open(stream, config.clone()).await?;
         let durable = config.durable_name.is_some();
         Ok(Reader {
-            pull_for: durable.then(|| PullFor::new(settings::process_path().ok())),
+            pull_for: durable.then(|| {
+                PullFor::new(
+                    settings::process_path().ok(),
+                    settings::SERVICE_TIMING
+                        .try_with(Clone::clone)
+                        .unwrap_or_else(|_| self.timing.clone()),
+                )
+            }),
             conn: self.conn.clone(),
             stream: stream.to_owned(),
             config,
@@ -2094,9 +2103,9 @@ struct PullFor {
 }
 
 impl PullFor {
-    fn new(file: Option<PathBuf>) -> Self {
+    fn new(file: Option<PathBuf>, timing: settings::Timing) -> Self {
         Self {
-            every: Every::new(file, "pull_for", PULL_FOR, MAX_PULL.as_secs()),
+            every: Every::new(file, "pull_for", PULL_FOR, MAX_PULL.as_secs()).with_timing(timing),
             said: None,
         }
     }
@@ -3052,18 +3061,13 @@ fn named_consumer(stream: &str, config: pull::Config) -> (pull::Config, String, 
 }
 
 fn create_setting(file: Option<PathBuf>) -> Every {
-    Every::new(file, "create_for", 60, 600)
+    // A request must be able to wait out one connect.
+    Every::new(file, "create_for", 60, 600).at_least(CONNECT_TIMEOUT.as_secs() + 1)
 }
 
 fn create_wait(setting: &mut Every) -> Duration {
-    let previous = setting.secs;
     if let Some(why) = setting.reread() {
         tracing::warn!(%why, "opening reader");
-    } else if setting.secs <= CONNECT_TIMEOUT.as_secs() {
-        setting.secs = previous;
-        tracing::warn!(
-            "opening reader: [kit] create_for must exceed {CONNECT_TIMEOUT:?}, keeping {previous}s"
-        );
     }
     Duration::from_secs(setting.secs)
 }
@@ -3298,6 +3302,10 @@ fn stream_of_filter(f: &str) -> Option<&'static str> {
 
 #[async_trait]
 impl Hub for NatsHub {
+    fn kit_timing(&self) -> settings::Timing {
+        self.timing.clone()
+    }
+
     fn identity(&self) -> &str {
         &self.conn.identity
     }
@@ -4000,6 +4008,9 @@ impl NatsHub {
         let line = connects(&self.conn);
         let info = self.conn.stream_info(&stream).await?;
         let current = self.entry(&bucket, key, name).await?;
+        let absent = current
+            .as_ref()
+            .is_none_or(|entry| entry.operation != kv::Operation::Put);
         let start_sequence = match current {
             Some(e) if e.operation == kv::Operation::Put => e.revision,
             Some(e) => e.revision + 1,
@@ -4015,7 +4026,12 @@ impl NatsHub {
         *reader.caught_up.lock().unwrap() = began;
         reader.last = Some(start_sequence - 1);
         reader.check_bucket().await?;
-        Ok(revisions(reader, unit, &bucket))
+        Ok(super::watch_initial_absence(
+            name,
+            self.clock.now(),
+            absent,
+            revisions(reader, unit, &bucket),
+        ))
     }
 
     /// As [`Self::watch_since`].
@@ -4742,7 +4758,7 @@ mod tests {
     fn pull_for_is_read_again_and_a_bad_value_keeps_the_last_good_one() {
         let dir = crate::testing::hub_process::OwnedDir::new("kit-pull").unwrap();
         let file = dir.path().join("host.toml");
-        let mut pull_for = PullFor::new(Some(file.clone()));
+        let mut pull_for = PullFor::new(Some(file.clone()), settings::Timing::default());
         assert_eq!(pull_for.now(), Duration::from_secs(PULL_FOR));
         for (text, secs) in [("1s", 1), ("0s", 1), ("31s", 1), ("30s", 30)] {
             std::fs::write(&file, format!("[kit]\npull_for = \"{text}\"\n")).unwrap();

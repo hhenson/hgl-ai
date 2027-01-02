@@ -145,7 +145,7 @@ impl Handling<'_> {
         let Some(class) = j.row.work.class else {
             return Ok(());
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
         let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
         let pool = accounts.pool(&s);
         // With no room elsewhere the note waits where it is.
