@@ -1,3 +1,2 @@
 # Paths that may change together across areas, separated by tabs. The change must
 # touch the first entry and stay within the row. A trailing slash names a directory.
-kit/src/compile_command.rs	kit/src/compile_command/look.rs	kit/src/compile_command/shell.rs	kit/src/compile_command/tests.rs	units/builder/src/lane/compile.rs	units/forge/src/receiver/train/plan/compile.rs	units/lander/src/compile_plan.rs	units/checks/one-area.tsv	units/checks/README.md

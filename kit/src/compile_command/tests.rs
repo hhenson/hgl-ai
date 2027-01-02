@@ -7,7 +7,6 @@ fn step(run: &str) -> Step<'_> {
         unit: "demo",
         name: "step",
         run,
-        shell: Shell::Sh,
         cwd: ".",
         mark: None,
         cargo_parser: false,
@@ -33,6 +32,10 @@ fn kind(step: Step<'_>) -> Result<Option<Kind>, Refused> {
     Ok(step.classify()?.map(|command| command.kind))
 }
 
+fn kind_as(step: Step<'_>, shell: Shell) -> Result<Option<Kind>, Refused> {
+    Ok(step.classify_as(shell)?.map(|command| command.kind))
+}
+
 #[test]
 fn a_backslash_continues_only_sh_lines() {
     for run in ["cargo build \\\n  --locked", "cargo build \\\r\n  --locked"] {
@@ -41,12 +44,8 @@ fn a_backslash_continues_only_sh_lines() {
             Ok(Some(Kind::Build)),
             "{run}"
         );
-        let windows = Step {
-            shell: Shell::for_platform("windows"),
-            ..marked(run, Kind::Build)
-        };
         assert_eq!(
-            kind(windows),
+            kind_as(marked(run, Kind::Build), Shell::for_platform("windows")),
             Err(Refused::Unreadable("step".into())),
             "{run}"
         );
@@ -54,21 +53,25 @@ fn a_backslash_continues_only_sh_lines() {
 
     for run in ["echo C:\\out\\\ncargo test", "echo C:\\out\\\r\ncargo test"] {
         assert_eq!(kind(marked(run, Kind::Build)), Ok(Some(Kind::Build)));
-        let windows = Step {
-            shell: Shell::for_platform("windows-x86_64"),
-            ..marked(run, Kind::Build)
-        };
+        let shell = Shell::for_platform("windows-x86_64");
         assert_eq!(
-            kind(windows),
+            kind_as(marked(run, Kind::Build), shell),
             Err(Refused::Unreadable("step".into())),
             "{run}"
         );
         assert_eq!(
-            windows.prerequisite(),
+            marked(run, Kind::Build).prerequisite_as(shell),
             Err(Refused::Unreadable("step".into())),
             "{run}"
         );
     }
+
+    let continued = [marked("cargo build \\\n  --locked", Kind::Build)];
+    assert_eq!(select(&continued).unwrap().len(), 1);
+    assert_eq!(
+        select_as(&continued, Shell::PowerShell),
+        Err(Refused::Unreadable("step".into()))
+    );
 
     let nested = "pwsh -Command 'echo C:\\out\\\ncargo test'";
     assert_eq!(

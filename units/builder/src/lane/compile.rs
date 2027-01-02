@@ -2,7 +2,7 @@
 //! input to packing, never a source of steps for this build.
 use super::*;
 use crate::recipe::{CompileKind, RecipeError};
-use hgl_ai_kit::compile_command::{self, Kind, Refused, Shell};
+use hgl_ai_kit::compile_command::{self, Kind, Refused};
 use std::collections::BTreeSet;
 
 const UNIT_LINT: &str = "cargo clippy --all-targets --locked -- -D warnings";
@@ -62,7 +62,6 @@ fn judged<'a>(
         unit,
         name: &step.name,
         run: step.run_for(platform).unwrap_or_default(),
-        shell: Shell::for_platform(platform.as_str()),
         cwd: &step.cwd,
         mark: step.compile.and_then(|mark| match mark {
             CompileKind::Check => Some(Kind::Check),
