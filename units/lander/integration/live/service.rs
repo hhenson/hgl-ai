@@ -1064,14 +1064,6 @@ async fn held_before(hub: &MemoryHub, point: &str, after: usize, write: &mut Gat
 /// once. At its gate request it stops with the answer unread. Gives how many writes it
 /// was stopped at.
 async fn stopped_at(point: &str) -> Result<usize> {
-    if let Ok(one) = std::env::var("TRACE_ONE") {
-        let (after, cut) = one.split_once(char::is_whitespace).unwrap();
-        let cut = if cut == "Gone" { Cut::Gone } else { Cut::Fails };
-        let point = std::env::var("TRACE_POINT").unwrap();
-        let stopped = cut_at(&point, after.parse()?, cut).await?;
-        eprintln!("RESULT {point} {after} {cut:?} {stopped}");
-        return Ok(99);
-    }
     let mut cuts = 0;
     // A lander that settled had no such write left.
     while cut_at(point, cuts, Cut::Gone).await? {
@@ -1080,7 +1072,6 @@ async fn stopped_at(point: &str) -> Result<usize> {
             return Ok(cuts);
         }
     }
-    eprintln!("COUNT {point} {cuts}");
     // It can try a failed write again at once, so a landing does not say that none failed.
     for after in 0..cuts {
         cut_at(point, after, Cut::Fails).await?;
@@ -1091,7 +1082,6 @@ async fn stopped_at(point: &str) -> Result<usize> {
 /// Whether the lander was interrupted before it was done: [settled] where it would be gone,
 /// landed where a write fails. A cut that is left then fails a write of the next lander.
 async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
-    eprintln!("TRACE begin {point} {after} {cut:?}");
     let wait = match cut {
         Cut::Gone => QUIET,
         Cut::Fails => RETRY,
@@ -1140,7 +1130,6 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
         write.open();
     }
     let at = format!("{point} {after} {cut:?}");
-    eprintln!("TRACE {at} stopped={stopped}");
     let taken = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
     let before = taken(&hub);
     // With this lease its rest after a quiet round is one that `idle` tells of.
@@ -1157,7 +1146,6 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
         () = settled(&fleet, &hub, &idle, wait) => {}
         ended = lander.work() => panic!("{ended:?}"),
     }
-    eprintln!("TRACE {at} restarted");
     assert!(taken(&hub) > before, "{at}: no round after the restart");
     let health = attempt::health(&fleet, "landing").await?.to_string();
     assert!(health.contains("no landing deferred"), "{at}: {health}");
