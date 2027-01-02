@@ -2168,3 +2168,117 @@ test("the repositories of the themes are in the order of their newest landing, t
   assert.deepEqual(order(rules), ["omega", "gamma", "alpha", "bare", "beta"]);
   assert.deepEqual(model.themes(rules, WEEK, NOW).repos[0], { repo: "bare", themes: [], working: 0, nobody: 0 });
 });
+
+test("triage sums passes and computes per-day and per-pass cost and tokens", () => {
+  const all = {
+    "doc.usage.seat.control.triage": {
+      days: [
+        { day: "2026-12-23", for: "triage", model: "a", turns: 2, cost: { input_tokens: 98000, output_tokens: 2400 } },
+        { day: "2026-12-24", for: "triage", model: "a", turns: 3, cost: { input_tokens: 300000, output_tokens: 6000, cost: 1.8, currency: "USD" } },
+        { day: "2026-12-24", for: "triage", model: "b", turns: 1, unknown: 1 },
+        { day: "2026-12-22", for: "triage", turns: 1 },
+      ],
+    },
+    "doc.usage.seat.control.deputy": {
+      days: [{ day: "2026-12-24", for: "said", model: "a", turns: 5, cost: { input_tokens: 1000, output_tokens: 100, cost: 9.99, currency: "USD" } }],
+    },
+  };
+  const { keys, seats, days, total } = model.triage(all, "en-GB");
+  assert.deepEqual(keys, ["triage"]);
+  assert.deepEqual(seats, []);
+  assert.deepEqual(days, [
+    {
+      day: "2026-12-24",
+      passes: 4,
+      cost: { says: "at least 1.80 USD", tokens: "300,000 tokens in, 6,000 out, 1 pass without a full figure" },
+      perPass: { says: "at least 0.45 USD", tokens: "at least 75,000 tokens in, 1,500 out" },
+    },
+    {
+      day: "2026-12-23",
+      passes: 2,
+      cost: { says: "not stated", tokens: "98,000 tokens in, 2,400 out" },
+      perPass: { says: "not stated", tokens: "49,000 tokens in, 1,200 out" },
+    },
+    {
+      day: "2026-12-22",
+      passes: 1,
+      cost: { says: "none", tokens: "" },
+      perPass: { says: "none", tokens: "" },
+    },
+  ]);
+  assert.deepEqual(total, {
+    passes: 7,
+    cost: { says: "at least 1.80 USD", tokens: "398,000 tokens in, 8,400 out, 1 pass without a full figure" },
+    perPass: { says: "at least 0.26 USD", tokens: "at least 56,857 tokens in, 1,200 out" },
+  });
+});
+
+test("triage computes exact per-day and per-pass figures when every pass is priced", () => {
+  const all = {
+    "doc.usage.seat.control.triage": {
+      days: [
+        { day: "2026-12-24", for: "triage", model: "a", turns: 2, cost: { input_tokens: 200000, output_tokens: 4000, cost: 1.0, currency: "USD" } },
+        { day: "2026-12-24", for: "triage", model: "b", turns: 2, cost: { input_tokens: 100000, output_tokens: 2000, cost: 0.2, currency: "USD" } },
+      ],
+    },
+  };
+  const { days, total } = model.triage(all, "en-GB");
+  assert.deepEqual(days, [{
+    day: "2026-12-24",
+    passes: 4,
+    cost: { says: "1.20 USD", tokens: "300,000 tokens in, 6,000 out" },
+    perPass: { says: "0.30 USD", tokens: "75,000 tokens in, 1,500 out" },
+  }]);
+  assert.deepEqual(total, {
+    passes: 4,
+    cost: { says: "1.20 USD", tokens: "300,000 tokens in, 6,000 out" },
+    perPass: { says: "0.30 USD", tokens: "75,000 tokens in, 1,500 out" },
+  });
+});
+
+test("triage finds custom-named triage seats via control seat state and fallback", () => {
+  const days = [{ day: "2026-12-24", for: "triage", model: "a", turns: 2, cost: { input_tokens: 20000, output_tokens: 1000, cost: 0.4, currency: "USD" } }];
+  const withState = model.triage({
+    "doc.state.seat.control.triage_5f1": {
+      role: "triage",
+      state: "held",
+      held: { reason: "check token=secret123" },
+      activity: { last_turn_ended_at: "20261224T080000Z" },
+    },
+    "doc.state.seat.control.deputy": { role: "deputy", state: "idle" },
+    "doc.usage.seat.control.triage_5f1": { days },
+    "doc.usage.seat.control.triage": { days: [{ day: "2026-12-20", for: "triage", model: "a", turns: 9 }] },
+  }, "en-GB");
+  assert.deepEqual(withState.keys, ["triage_5f1"]);
+  assert.deepEqual(withState.seats, [{
+    key: "triage_5f1",
+    name: "triage_1",
+    state: "held",
+    says: "Held",
+    mark: "warn",
+    since: null,
+    lastEnded: "20261224T080000Z",
+    heldReason: "check [redacted]",
+  }]);
+  assert.equal(withState.days.length, 1);
+  assert.equal(withState.days[0].passes, 2);
+
+  // Without control seat state, a non-default key whose rows are for triage is still found,
+  // while a seat known to have another role is excluded.
+  const byCause = model.triage({
+    "doc.state.seat.control.other": { role: "controller", state: "idle" },
+    "doc.usage.seat.control.other": { days },
+    "doc.usage.seat.control.triage-2": { days },
+  }, "en-GB");
+  assert.deepEqual(byCause.keys, ["triage-2"]);
+  assert.equal(byCause.total.passes, 2);
+});
+
+test("triage handles missing, empty and malformed usage documents cleanly", () => {
+  const empty = { keys: [], seats: [], days: [], total: null };
+  assert.deepEqual(model.triage(), empty);
+  assert.deepEqual(model.triage({}), empty);
+  assert.deepEqual(model.triage({
+    "doc.usage.seat.control.triage": { days: [{ day: "", turns: 1 }, { day: "2026-12-24", turns: 0 }, null] },
+  }), { keys: ["triage"], seats: [], days: [], total: null });
+});

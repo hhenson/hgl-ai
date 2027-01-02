@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, mock, test } from "node:test";
 import { browser, open, start } from "./browser.mjs";
-import { burst, deputy, proposal, question, update, ways, whole } from "./burst.mjs";
+import { burst, deputy, proposal, question, triage, update, ways, whole } from "./burst.mjs";
 
 /** The most layout shift, as the browser counts it, over a burst. It counts none for an element
  *  that was made again, so the test holds the elements too. */
@@ -713,5 +713,55 @@ test("the page of the deputy fits in light, in dark and on a phone", options, as
       const { data } = await page.call("Page.captureScreenshot", { format: "png" });
       writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `${part}-${name}.png`), Buffer.from(data, "base64"));
     }
+  }
+});
+
+/** The page "Rules" with triage status and passes. */
+async function rulesWithTriage(t, settings = {}, seat = {}) {
+  const page = await shown(t, { draw_ms: 0 }, settings);
+  page.say(update(triage(seat)));
+  await page.run(async () => {
+    location.hash = "#rules";
+    await until(() => document.querySelector('[data-part="triage"] tbody tr'));
+  });
+  return page;
+}
+
+test("rules shows triage pass count, cost per day and per pass, and seat status", options, async (t) => {
+  const page = await rulesWithTriage(t);
+  const part = () => page.run(() => document.querySelector('[data-part="triage"]').textContent);
+  const counts = () => page.run(() => [
+    document.querySelectorAll('[data-part="triage"] > .card tbody tr').length,
+    document.querySelectorAll('[data-part="triage"] details tbody tr').length,
+  ]);
+  assert.deepEqual(await counts(), [14, 2]);
+  assert.match(await part(), /triage_1.*Idle/);
+  assert.match(await part(), /Passes32.*16 days/);
+  assert.match(await part(), /Total cost9\.60 USD/);
+  assert.match(await part(), /Per pass0\.30 USD/);
+  const cells = await page.run(() => [...document.querySelectorAll('[data-part="triage"] tbody [data-row="2026-12-23"] td')].map((td) => td.textContent));
+  assert.equal(cells[1], "2");
+  assert.match(cells[2], /^0\.60 USD/);
+  assert.match(cells[3], /^0\.30 USD/);
+  // Live update keeps the row element and updates seat status.
+  await page.run(() => { window.firstRow = document.querySelector('[data-part="triage"] tbody [data-row="2026-12-23"]'); });
+  page.say(update(triage({ state: "busy", turn: { started_at: "20261223T115000Z" } })));
+  await page.run(() => until(() => document.querySelector('[data-part="triage"]').textContent.includes("Running a pass")));
+  assert.equal(await page.run(() => window.firstRow.isConnected), true);
+  // Empty and refused states.
+  page.say(update({ "doc.usage.seat.control.triage_5f1": null }));
+  await page.run(() => until(() => !document.querySelector('[data-part="triage"] tbody tr')));
+  assert.match(await part(), /No triage pass is counted yet/);
+  const { status } = whole({ draw_ms: 0 });
+  page.say({ ...update({}), status: { ...status, refused: ["doc.usage.seat.control.triage_5f1"] } });
+  await page.run(() => until(() => document.querySelector('[data-part="triage"]').textContent.includes("cannot be shown")));
+  assert.match(await part(), /not what its contract says/);
+});
+
+test("the triage cost section fits in light, in dark and on a phone", options, async (t) => {
+  for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
+    const page = await rulesWithTriage(t, { width, height: 1800, media: [{ name: "prefers-color-scheme", value: scheme }] });
+    await page.run(() => rest());
+    assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), name);
   }
 });
