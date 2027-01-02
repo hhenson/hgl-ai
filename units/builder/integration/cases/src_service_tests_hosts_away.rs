@@ -33,6 +33,7 @@ async fn a_kept_command_changes_the_sign_at_once() {
     let lane = &worker.lane;
     let records = Records::new(lane.cfg.root.join("records"));
     let keep = |nonce: &str, root: std::path::PathBuf| {
+        fs::create_dir_all(&root).unwrap();
         let record = Record {
             nonce: nonce.repeat(32),
             what: "fetch".into(),

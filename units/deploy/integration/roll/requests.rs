@@ -501,7 +501,9 @@ async fn a_waiting_request_does_not_turn_back_what_another_one_rolled() {
             set["asks"]["ask"]["since"] = json!(LONG_AGO);
         })
         .await;
-        let (p, _) = Plan::load(f.hub("deploy")).await.unwrap();
+        // Saved as the service saves it, so the record of the host names "a" too.
+        let (p, revision) = Plan::load(f.hub("deploy")).await.unwrap();
+        p.save(f.hub("deploy"), revision).await.unwrap();
         f.apply(&p, &Fake::new(false)).await.unwrap();
         let p = f.tick().await;
         assert!(p.closed.is_empty(), "{:?}", p.closed);

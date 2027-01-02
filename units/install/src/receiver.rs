@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -56,9 +56,6 @@ pub struct Request {
     pub undo: bool,
     #[serde(default)]
     pub limits: Limits,
-    /// The home of the forge's Git, whose settings its pushes have too.
-    #[serde(default)]
-    pub git_home: Option<PathBuf>,
 }
 
 struct Repository {
@@ -236,42 +233,6 @@ impl Request {
             );
         }
         Ok(())
-    }
-
-    /// The live receiver's own identity. It is asked as the lander asks it, by a push that Git
-    /// does not make and that is always refused. No ref moves.
-    fn identity(&self, facts: &Facts, repo: &Repository) -> Result<String> {
-        let dir = repo.dir.to_str().context("bad path")?;
-        let git = Cmd::new("git").args(["--git-dir", dir, "rev-parse", "--verify"]);
-        let head = self.limits.system().run(&git.arg("refs/heads/main"))?;
-        ensure!(head.ok(), "{} has no main", repo.name);
-        let head = head.stdout.trim();
-        let hook = self.receiver(&self.file(), &self.state, &["pre-receive"])?;
-        // The answer is on its error output, which Git would pass on.
-        let ask = Cmd::new("sh")
-            .args(["-c", "exec \"$0\" \"$@\" 2>&1"])
-            .args(hook.argv())
-            .env("GIT_DIR", dir)
-            .env("GITEA_REPO_ID", repo.id.to_string())
-            .env("GITEA_PUSHER_ID", facts.lander.to_string())
-            .bounded_output(1 << 20)
-            .secret(format!(
-                "{} {head} refs/lander/probe/{}\n",
-                "0".repeat(head.len()),
-                new_id()
-            ));
-        let said = self.limits.system().run(&ask)?;
-        let answer = said
-            .stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("hgl-receiver "));
-        let answer = answer.and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok());
-        let answer = answer.filter(|a| crate::reader::accepts("receiver-answer.v1", a));
-        // One that lets the push through asks nobody.
-        let is = answer
-            .filter(|_| !said.ok())
-            .and_then(|a| a["receiver"].as_str().map(str::to_owned));
-        is.with_context(|| format!("the receiver of {} does not say what it is", repo.name))
     }
 
     fn main(&self) -> &str {
@@ -457,105 +418,6 @@ fn private(path: &Path) -> Result<fs::File> {
         .create_new(true)
         .mode(0o600)
         .open(path)?)
-}
-
-/// What `state N` says last where each push has ended and each ref is where it was left.
-const SETTLED: &str = "Nothing is stalled: the next push goes on.";
-
-/// Whether the forge's own hook runs what is in `pre-receive.d`, gives it the push and ends as
-/// it does. Its copy is tried on a hook that only notes what it gets. No repository has a part.
-fn dispatches(r: &Request, own: &Path) -> Result<bool> {
-    let dir = std::env::temp_dir().join(format!("hgl-hook-{}", new_id()));
-    drop(files::directory(&dir, true)?);
-    let done = (|| {
-        let hooks = dir.join("hooks");
-        fs::create_dir_all(hooks.join("pre-receive.d"))?;
-        let copy = hooks.join("pre-receive");
-        fs::copy(own, &copy)?;
-        let note = "#!/bin/sh\ncat >\"$GIT_DIR/said\"\nexit \"$(cat \"$GIT_DIR/ends\")\"\n";
-        let probe = hooks.join("pre-receive.d/receiver");
-        fs::write(&probe, note)?;
-        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
-        for ends in ["0", "1"] {
-            fs::write(dir.join("ends"), ends)?;
-            fs::write(dir.join("said"), "")?;
-            let push = Cmd::new(copy.to_str().context("bad path")?)
-                .env("GIT_DIR", dir.to_str().context("bad path")?)
-                .secret("old new ref\n");
-            let ran = r.limits.system().run(&push)?;
-            let said = fs::read_to_string(dir.join("said"))?;
-            if ran.code.is_none() || ran.ok() != (ends == "0") || said.trim() != "old new ref" {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })();
-    fs::remove_dir_all(&dir)?;
-    done
-}
-
-/// Refuse unless the receiver guards each repository of the request as `install landing` set
-/// it up: the reviewed program, its settings with the lander's number, `main` and this hub, the
-/// two hooks as they were written, the forge's own hook that runs the first, and a record of
-/// the repository. It changes nothing. It says what identifies the receiver of the one
-/// repository, by its own answer to a question for that alone (`receiver-question.v1`).
-pub fn guards(r: &Request) -> Result<()> {
-    let facts = r.facts()?;
-    let state = Managed::new(&r.state, unsafe { libc::geteuid() });
-    ensure!(
-        state.read(&r.file())?.as_deref() == Some(r.config(facts.lander)?.as_str()),
-        "the receiver's settings are not those of this installation"
-    );
-    ensure!(state.read(&r.key())?.is_some(), "the receiver has no key");
-    r.receive(&r.file(), &r.state, &["show"])?;
-    for repo in &facts.repositories {
-        let is = r.identity(&facts, repo)?;
-        let said = r.receive(&r.file(), &r.state, &["state", &repo.id.to_string()])?;
-        let said = said.lines().last().unwrap_or("nothing");
-        ensure!(
-            said == SETTLED,
-            "the receiver has not settled {}: {said}",
-            repo.name
-        );
-        // As Git finds them itself, by the settings of every scope that the forge's pushes have.
-        let mut git = Cmd::new("git")
-            .args(["rev-parse", "--git-path", "hooks"])
-            .env("GIT_DIR", repo.dir.to_str().context("bad path")?);
-        if let Some(home) = &r.git_home {
-            git = git.env("HOME", home.to_str().context("bad path")?);
-        }
-        let hooks = r.limits.system().run(&git)?;
-        let hooks_dir = repo.dir.join("hooks").canonicalize()?;
-        ensure!(
-            hooks.ok()
-                && repo
-                    .dir
-                    .join(hooks.stdout.trim())
-                    .canonicalize()
-                    .is_ok_and(|at| at == hooks_dir),
-            "{} takes its hooks from another place, or its settings cannot be read",
-            repo.name
-        );
-        let own = repo.dir.join("hooks/pre-receive");
-        let m = own.symlink_metadata()?;
-        ensure!(
-            m.is_file() && m.mode() & 0o100 != 0 && dispatches(r, &own)?,
-            "the forge's own hook pre-receive of {} does not run the others",
-            repo.name
-        );
-        report!("{is}");
-        for (hook, phase) in HOOKS {
-            let path = repo.dir.join("hooks").join(hook);
-            let text = r.old_hook(&path)?;
-            let runs = path.metadata().is_ok_and(|m| m.mode() & 0o100 != 0);
-            ensure!(
-                runs && text.as_ref() == Some(&r.hook(phase)?),
-                "the hook {hook} of {} is not the one that install landing puts there",
-                repo.name
-            );
-        }
-    }
-    Ok(())
 }
 
 /// True if the file changed. A reader sees the old or the new one whole.

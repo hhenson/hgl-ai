@@ -53,12 +53,15 @@ be named on the way there, that id first needs a ruling of its own, stated here.
 
 Two exceptions, each by a ruling of the operator:
 
-- By the ruling on hgl-ai#8414 (q-0b1599e3) `evt.watcher.stall` may stand in four versions,
-  v2, v4, v6 and v9, until the hub holds none of the first three. That day is 14 days, the age
-  of the stream `EVT`, after the watcher that writes v9 alone is installed.
-  `units/checks/version-exceptions.tsv` carries the row for `version-limit`.
-  hgl-ai#8518 records the date, deletes the old versions and then removes this exception
-  and that row.
+- By the rulings on hgl-ai#8414 (q-0b1599e3) and hgl-ai#8972 (q-f28b83f2) `evt.watcher.stall`
+  may stand in v2, v4, v6, v9 and v10. The hub holds v2 alone: a count of `EVT` on 2 January
+  2027 found no event of v4, v6 or v9, whose watcher was never installed. So the readers drop
+  v4 and v6 as they take v10 (hgl-ai#8972, hgl-ai#8973). The watcher then writes v10 alone, and
+  v4 and v6 leave this exception (hgl-ai#8970). v2 stays until 14 days, the age of `EVT`, after
+  that watcher is installed. `units/checks/version-exceptions.tsv` carries the row for
+  `version-limit`. hgl-ai#8518 records the date, deletes the old versions and then removes this
+  exception and that row.
+
 - By the ruling on hgl-ai#8448 (q-02b5e38d) work of main has a version of its own of
   `doc.builder.build`, v7, and of `evt.tester.run`, v4. Other builds and runs keep theirs.
   hgl-ai#8517 ends it.
@@ -2536,7 +2539,7 @@ repeats and endings, and adds `wait_overdue` for overdue `wait.v1` records (`Ove
   and `at` (UTC). No hub rights change is needed (`watcher` publishes `evt.watcher.>`).
 
 **Rollout.** `evt.watcher.stall.v9` already has readers (`state`, `notifier`) and its writer
-(`watcher`), and `evt.watcher.stall` stands under the four-version exception of hgl-ai#8414
+(`watcher`), and `evt.watcher.stall` stands under the version exception of hgl-ai#8414
 (hgl-ai#8518). Follow [When a version goes](#when-a-version-goes): readers take v10 and
 `evt.watcher.cleared.v1` before the watcher writes them, and old stall versions drop once the
 hub holds none (or under an explicit ruling before adding a fifth version to `unit.toml`).
