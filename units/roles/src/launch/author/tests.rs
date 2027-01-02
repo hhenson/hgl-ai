@@ -41,17 +41,38 @@ impl Place {
     }
 
     fn plan_of(&self, job: &Job) -> Result<Command> {
+        self.plan_with_reads(job, &[])
+    }
+
+    fn plan_with_reads(&self, job: &Job, reads: &[&std::path::Path]) -> Result<Command> {
         let root = self.task.parent().unwrap();
         super::super::cap(
             &self.env,
             job,
             &self.task,
-            (&self.task.join("src"), &[]),
+            (&self.task.join("src"), reads),
             &root.join("session"),
             &root.join("binding"),
             None,
         )
     }
+}
+
+#[test]
+fn cap_grants_readable_access_to_the_spilled_prompt_history_dir() {
+    let p = Place::new();
+    let job = Job::parse(&example("assign")).unwrap();
+    let hist = p.task.join("tmp/prompt-history/worker-impl");
+    std::fs::create_dir_all(&hist).unwrap();
+    let cmd = p.plan_with_reads(&job, &[hist.as_path()]).unwrap();
+    let args: Vec<_> = cmd.as_std().get_args().collect();
+    let pairs: Vec<_> = args.windows(2).collect();
+    assert!(
+        pairs
+            .iter()
+            .any(|w| w[0] == "--readable" && w[1] == hist.as_os_str()),
+        "{args:?}"
+    );
 }
 
 #[test]

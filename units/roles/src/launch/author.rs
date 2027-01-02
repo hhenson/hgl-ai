@@ -20,31 +20,44 @@ use tokio::process::Command;
 // The turn holds the tree exclusively and its previous run has been reaped.
 // Check each component before creating the next. No grant includes a parent
 // of either cache, so the author cannot replace the roots between turns.
-fn directory(path: &Path, device: u64) -> Result<()> {
+pub(crate) fn verified_dir(path: &Path, device: u64, label: &str) -> Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let meta = path
         .symlink_metadata()
-        .with_context(|| format!("cannot inspect author Cargo directory {name}"))?;
+        .with_context(|| format!("cannot inspect {label} directory {name}"))?;
     ensure!(
         meta.is_dir(),
-        "author Cargo requires a real directory at {name} (no links)"
+        "{label} requires a real directory at {name} (no links)"
     );
     ensure!(
         meta.dev() == device,
-        "author Cargo directory {name} is on a different filesystem from the task"
+        "{label} directory {name} is on a different filesystem from the task"
     );
     Ok(())
 }
 
-fn child(parent: &Path, name: &str, device: u64) -> Result<PathBuf> {
+pub(crate) fn private_child(
+    parent: &Path,
+    name: &str,
+    device: u64,
+    label: &str,
+) -> Result<PathBuf> {
     let path = parent.join(name);
     match DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => anyhow::bail!("cannot create author Cargo directory {name}: {e}"),
+        Err(e) => anyhow::bail!("cannot create {label} directory {name}: {e}"),
     }
-    directory(&path, device)?;
+    verified_dir(&path, device, label)?;
     Ok(path)
+}
+
+fn directory(path: &Path, device: u64) -> Result<()> {
+    verified_dir(path, device, "author Cargo")
+}
+
+fn child(parent: &Path, name: &str, device: u64) -> Result<PathBuf> {
+    private_child(parent, name, device, "author Cargo")
 }
 
 pub(super) fn grant(

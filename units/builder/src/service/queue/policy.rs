@@ -1,20 +1,18 @@
 //! Rank eligible host starts only. Step admission has its own ordering.
 use super::*;
+use hgl_ai_kit::rank::{self, Key, Setting};
 
 const KINDS: [&str; 4] = ["gate", "ready", "artifact", "iterate"];
 
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::service) struct Policy {
-    order: Vec<String>,
-    minutes: u32,
-}
+pub(in crate::service) struct Policy(Setting);
 
 impl Default for Policy {
     fn default() -> Self {
-        Self {
+        Self(Setting {
             order: KINDS.map(String::from).into(),
-            minutes: 60,
-        }
+            wait_minutes: 60,
+        })
     }
 }
 
@@ -32,13 +30,13 @@ impl Policy {
                 continue;
             };
             if name == "queue_order" {
-                policy.order =
+                policy.0.order =
                     serde_json::from_value(value.clone()).map_err(|e| format!("{name}: {e}"))?;
-                if !policy.order.is_empty()
-                    && (policy.order.len() != KINDS.len()
+                if !policy.0.order.is_empty()
+                    && (policy.0.order.len() != KINDS.len()
                         || !KINDS
                             .iter()
-                            .all(|kind| policy.order.iter().any(|k| k == *kind)))
+                            .all(|kind| policy.0.order.iter().any(|k| k == *kind)))
                 {
                     return Err(
                         "queue_order needs gate, ready, artifact and iterate once each, or []"
@@ -46,7 +44,7 @@ impl Policy {
                     );
                 }
             } else {
-                policy.minutes =
+                policy.0.wait_minutes =
                     serde_json::from_value(value.clone()).map_err(|e| format!("{name}: {e}"))?;
             }
         }
@@ -54,19 +52,31 @@ impl Policy {
     }
 
     fn deadline(&self, build: &Build) -> Option<Time> {
-        if self.order.is_empty() || build.purpose == "main" {
+        if self.0.order.is_empty() || build.purpose == "main" {
             return None;
         }
         build
             .since?
-            .checked_add_signed(chrono::Duration::minutes(self.minutes.into()))
+            .checked_add_signed(chrono::Duration::minutes(self.0.wait_minutes.into()))
     }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Rank {
-    Aged(Time),
-    Ordinary(usize, bool, usize),
+    Foreground(Key),
+    /// A build of `main` goes after all others, whatever its age. Like the key of the kit, a
+    /// missing time goes last.
+    Background {
+        no_time: bool,
+        asked: Option<Time>,
+    },
+}
+
+impl Rank {
+    pub(super) const LAST: Self = Self::Background {
+        no_time: true,
+        asked: None,
+    };
 }
 
 impl Held {
@@ -77,28 +87,23 @@ impl Held {
         now: Option<Time>,
         running: usize,
     ) -> Rank {
+        let setting = &self.policy.0;
         if build.purpose == "main" {
-            return Rank::Ordinary(usize::MAX, true, running);
+            // The empty order keeps to arrival here too.
+            let asked = build.since.filter(|_| !setting.order.is_empty());
+            return Rank::Background {
+                no_time: asked.is_none(),
+                asked,
+            };
         }
-        if self.policy.order.is_empty() {
-            return Rank::Ordinary(usize::from(!gate), false, running);
-        }
-        if self
-            .policy
-            .deadline(build)
-            .zip(now)
-            .is_some_and(|(at, now)| now >= at)
-        {
-            return Rank::Aged(build.since.expect("deadline has a start"));
-        }
-        let kind = build.kind(gate);
-        let index = self
-            .policy
-            .order
-            .iter()
-            .position(|k| k == kind)
-            .unwrap_or(KINDS.len());
-        Rank::Ordinary(index, !build.priority, running)
+        let entry = rank::Rank {
+            class: build.kind(gate).into(),
+            priority: build.priority,
+            asked: build.since,
+        };
+        // Without a clock nothing has aged.
+        let now = now.unwrap_or(Time::MIN_UTC);
+        Rank::Foreground(rank::key(&entry, setting, now, gate.then_some(running)))
     }
 
     pub(super) fn rule(&self, n: u64, now: Time) -> (String, Option<Time>) {
@@ -112,11 +117,14 @@ impl Held {
         let deadline = self.policy.deadline(build);
         if deadline.is_some_and(|at| now >= at) {
             return (
-                format!("waited {} min or more, oldest first", self.policy.minutes),
+                format!(
+                    "waited {} min or more, oldest first",
+                    self.policy.0.wait_minutes
+                ),
                 None,
             );
         }
-        let mut rule = if self.policy.order.is_empty() {
+        let mut rule = if self.policy.0.order.is_empty() {
             if !gate {
                 return ("arrival after gates".into(), None);
             }
@@ -131,8 +139,13 @@ impl Held {
                 .values()
                 .filter(|(turn, other)| other.repo == build.repo && self.is_gate(*turn, other))
                 .count();
+            let tie = if self.policy.0.order.is_empty() {
+                "arrival"
+            } else {
+                "time asked"
+            };
             rule.push_str(&format!(
-                ", fewer running gates first ({running} in repo), then arrival"
+                ", fewer running gates first ({running} in repo), then {tie}"
             ));
         }
         (rule, deadline)

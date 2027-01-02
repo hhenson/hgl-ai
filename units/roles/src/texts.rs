@@ -65,7 +65,7 @@ impl Kind {
 }
 
 /// Whether state has only a part of the text, or none of it (`cut` and `wire_cut`).
-fn partial(text: &Value) -> bool {
+pub(crate) fn partial(text: &Value) -> bool {
     ["cut", "wire_cut"]
         .iter()
         .any(|mark| !text[*mark].is_null())

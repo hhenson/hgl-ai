@@ -28,7 +28,7 @@ use tokio::{
     sync::mpsc,
 };
 
-mod author;
+pub(crate) mod author;
 
 const HOST_OOM: &str = "host out of memory";
 /// Where the provider refused a turn without a message.
@@ -629,6 +629,13 @@ pub async fn launch(
     run: &mut Run,
 ) -> Result<()> {
     let j = handler.job;
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    let size = crate::review::PromptSize::of(&prompt);
+    ensure!(
+        limit.accepts(size),
+        "The prompt is too large for {} at {size}, over the limit of {limit}.",
+        j.binding.runtime
+    );
     let copy = j.copy();
     let stop = control.stop.clone();
     let where_ = control
@@ -678,12 +685,17 @@ pub async fn launch(
         );
     }
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    let history = crate::prompt::existing_history_dir(dir, &j.seat);
     #[cfg(target_os = "linux")]
     let record = Some(idle.slice_record()?);
     #[cfg(not(target_os = "linux"))]
     let record: Option<PathBuf> = None;
     let client = Client::of(env);
-    let reads = [output.as_deref(), client.as_ref().map(Client::dir)];
+    let reads = [
+        output.as_deref(),
+        history.as_deref(),
+        client.as_ref().map(Client::dir),
+    ];
     let reads: Vec<_> = reads.into_iter().flatten().collect();
     let mut cmd = cap(
         env,

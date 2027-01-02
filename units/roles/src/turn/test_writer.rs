@@ -310,12 +310,22 @@ async fn held(
         out: Default::default(),
     };
     let mut run = Run::default();
-    record::reset_audit(&ck.dir);
-    let task = prompt::tests(j, open, &Limits::read(env), control.bridge.is_some());
-    let prompt = prompt::start(&base) + &task;
-    if let Err(e) =
+    let launched = async {
+        let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+        let fitted = prompt::tests_fitted(
+            j,
+            open,
+            &Limits::read(env),
+            control.bridge.is_some(),
+            &prompt::start(&base),
+            &ck.dir,
+            limit,
+        )?;
+        record::reset_audit(&ck.dir);
+        let prompt = fitted.prompt;
         launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
-    {
+    };
+    if let Err(e) = launched.await {
         run.failed(e);
     }
     let events = handler.out.into_inner();

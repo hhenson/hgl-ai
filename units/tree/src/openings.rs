@@ -22,6 +22,10 @@ fn user() -> User {
     User::read(&turn()).unwrap()
 }
 
+fn any(_: &crate::reopen::Life) -> Result<()> {
+    Ok(())
+}
+
 fn remove(f: &Fixture, flags: &[&str]) -> Result<Value> {
     let words: Vec<_> = std::iter::once(KEY).chain(flags.iter().copied()).collect();
     f.trees.remove_asked(&RemoveAsk::read(&words).unwrap())
@@ -64,16 +68,16 @@ fn a_later_life_that_takes_over_a_standing_place_is_another_opening() {
     let f = fixture();
     let p = stands(&f);
     let first = p.keep_opening().unwrap();
-    f.trees.admit(&p, Some(60), &user()).unwrap();
+    f.trees.admit(&p, Some(60), &user(), &any).unwrap();
     let second = p.keep_opening().unwrap();
     assert_ne!(second, first);
     // The same life again, and a build that names none.
-    f.trees.admit(&p, Some(60), &user()).unwrap();
+    f.trees.admit(&p, Some(60), &user(), &any).unwrap();
     let build = json!({"kind":"build","build":"20261219-090500-ab12cd"});
     let build = User::read(&build).unwrap();
-    f.trees.admit(&p, None, &build).unwrap();
+    f.trees.admit(&p, None, &build, &any).unwrap();
     // A lower number stays refused.
-    let late = f.trees.admit(&p, Some(20), &user());
+    let late = f.trees.admit(&p, Some(20), &user(), &any);
     assert!(matches!(late, Err(TreeError::Refused("removed", _))));
     assert_eq!(p.opening().unwrap(), Some(second));
     refused(&f, &["--opening", &first], "other-opening");
@@ -86,7 +90,7 @@ fn a_takeover_that_stopped_does_not_answer_to_the_old_opening() {
     let f = fixture();
     let p = stands(&f);
     let first = p.keep_opening().unwrap();
-    f.trees.admit(&p, Some(22), &user()).unwrap();
+    f.trees.admit(&p, Some(22), &user(), &any).unwrap();
     // The stop came between the record of the life and the number beside the place.
     std::fs::remove_file(p.numbered()).unwrap();
     assert_eq!(p.life().unwrap().life, 22);
@@ -95,7 +99,7 @@ fn a_takeover_that_stopped_does_not_answer_to_the_old_opening() {
     refused(&f, &["--opening", &first], "other-opening");
     assert!(p.dir.join(TASK_FILE).is_file());
 
-    f.trees.admit(&p, Some(22), &user()).unwrap();
+    f.trees.admit(&p, Some(22), &user(), &any).unwrap();
     assert!(p.numbered().is_file());
     assert_eq!(p.keep_opening().unwrap(), second);
 }
@@ -167,7 +171,7 @@ fn a_place_that_lost_its_life_has_no_opening() {
         let f = fixture();
         let p = stands(&f);
         let first = p.keep_opening().unwrap();
-        f.trees.admit(&p, Some(71), &user()).unwrap();
+        f.trees.admit(&p, Some(71), &user(), &any).unwrap();
         let second = p.opening().unwrap().unwrap();
         let life = p.root.join("life.json");
         let aside = p.root.join("aside.json");
@@ -276,7 +280,7 @@ fn a_listing_states_the_opening_on_each_row_of_a_place() {
     assert_eq!(listed(&f, "test=demo"), None);
     assert_eq!(listed(&f, "test.worker.demo-7"), None);
 
-    f.trees.admit(&p, Some(60), &user()).unwrap();
+    f.trees.admit(&p, Some(60), &user(), &any).unwrap();
     let second = listed(&f, KEY);
     assert!(second.is_some() && second != Some(first));
     // A damaged record hides no row.

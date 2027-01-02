@@ -290,6 +290,7 @@ impl Every {
         self
     }
 
+    /// Why the file's value is not in force. It names the key and never the value.
     pub(crate) fn reread(&mut self) -> Option<String> {
         let (least, most) = (self.least, self.most);
         let (secs, refusal) = self.setting.read(
