@@ -82,7 +82,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 20] = [
+const SOURCES: [Source; 21] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -238,6 +238,8 @@ const SOURCES: [Source; 20] = [
         "doc.coordinator.accounts.v1",
         &["accounts"],
     ),
+    // One document per open item the coordinator holds: what it waits for, who owes it, until when.
+    all("doc.coordinator.wait.", "wait.v1", &[]),
 ];
 
 impl Source {
@@ -274,6 +276,17 @@ impl Source {
 }
 
 fn validate(contract: &str, value: &mut Value) -> bool {
+    if contract == "wait.v1" {
+        let one_key = |field: &str| {
+            value
+                .get(field)
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.len() == 1)
+        };
+        if !one_key("item") || !one_key("owed_by") {
+            return false;
+        }
+    }
     if contract == "doc.state.usual.v1"
         && let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut)
     {

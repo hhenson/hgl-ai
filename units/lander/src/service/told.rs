@@ -125,6 +125,34 @@ impl Lander {
         self.tell_inner(Some(lane), r, s, ask, report, true).await
     }
 
+    /// Write `doc.lander.judgement.<repo>.<pr>` for a Ready head without an open ask.
+    /// Never publishes `evt.lander.status`, and skips writing if an ask opened meanwhile.
+    pub(super) async fn tell_ready(
+        &self,
+        r: &Repo,
+        s: &Settings,
+        repo: &str,
+        pr: u64,
+        judgement: Value,
+    ) -> Result<bool> {
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+        if journal.queue().asks().iter().any(|a| a.pr == pr)
+            || journal.refusing().is_some_and(|a| a.pr == pr)
+        {
+            return Ok(false);
+        }
+        match journal.write_judgement(pr, judgement).await {
+            Ok(wrote) => Ok(wrote.is_some()),
+            Err(e) => {
+                if lease_lost(&e) {
+                    self.let_go(repo, &mut slot).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Write an override's judgement under the repository lease and publish its status
     /// when it changed.
     pub(super) async fn tell_override(

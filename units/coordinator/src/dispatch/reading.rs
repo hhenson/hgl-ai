@@ -737,8 +737,7 @@ impl Reading {
         if let Some(known) = known.filter(|p| p.revision() == rules.revision.0) {
             return Ok((known, false));
         }
-        let read = PolicyDoc::verified(hub, rules).await;
-        let read = Arc::new(read.map_err(anyhow::Error::msg)?);
+        let read = Arc::new(PolicyDoc::verified(hub, rules).await?);
         *lock(&once.review_policy) = Some(read.clone());
         Ok((read, true))
     }

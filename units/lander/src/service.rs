@@ -559,6 +559,24 @@ impl Judged {
         Ok(Report::new(doc, body, &self.standing))
     }
 
+    /// `doc.lander.judgement.v1` for a Ready head without an open land ask.
+    fn unasked_document(
+        &self,
+        repo: &str,
+        pr: u64,
+        issue: Option<u64>,
+        head: &str,
+    ) -> Result<Value> {
+        let main = self.main.as_deref();
+        let judgement = self.standing.judgement_at(head, self.through, main);
+        let doc = judgement.document(repo, pr, issue, None, 1);
+        ensure!(
+            schema::accepts("doc.lander.judgement.v1", &doc),
+            "invalid land judgement"
+        );
+        Ok(doc)
+    }
+
     /// The minimum tier is of another main than the one that the status names.
     fn minimum_elsewhere(&self) -> bool {
         let minimum = self.standing.minimum.as_ref();

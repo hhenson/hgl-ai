@@ -680,7 +680,11 @@ impl Notes for PlayedController {
         }
         let seq = Inbox.send(hub, seat, note).await?;
         if escalate && self.lose_ack {
-            anyhow::bail!("lost controller acknowledgement")
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost controller acknowledgement".into(),
+            }
+            .into());
         }
         Ok(seq)
     }

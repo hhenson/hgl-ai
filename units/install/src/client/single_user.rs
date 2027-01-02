@@ -14,7 +14,7 @@ use hgl_ai_kit::{Check, Level};
 const STATE: &str = ".hgl-v3-single-user";
 /// It is there in no home of the Mac bootstrap, and comes first.
 pub(super) const MARK: &str = "single-user";
-pub(super) const DIRS: [&str; 8] = [
+pub(super) const DIRS: [&str; 9] = [
     MARK,
     "work",
     "logs",
@@ -23,6 +23,7 @@ pub(super) const DIRS: [&str; 8] = [
     "bin",
     "cargo",
     "logins",
+    "cap-shares",
 ];
 pub(super) const CAP_USERS: [&str; 3] = ["bridge", "builder", "tester"];
 pub(super) const SERVICES: [&str; 4] = ["bridge", "builder", "tester", SCHEDULER];
@@ -991,6 +992,7 @@ pub(super) mod tests {
         for path in DIRS.map(|dir| root.join(dir)).iter().chain([root]) {
             assert_eq!(path.metadata()?.mode() & 0o777, 0o700, "{path:?}");
         }
+        assert!(root.join("cap-shares").is_dir());
         put(&root.join("credentials/bridge.one.cred"), "key", 0o600)?;
         stack.login.prepare(&stack.mac)?;
         let kept = fs::read_to_string(root.join("credentials/bridge.one.cred"))?;

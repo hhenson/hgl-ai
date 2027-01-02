@@ -846,9 +846,14 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
         if won {
             bridge_wrote(&p, &binds(&p)[0]).await;
         } else {
-            // Until the number is known to be void, all waits.
+            // Until the number is known to be void, this task holds as a fault.
             let waits = lands().handle(&ctx, &again).await;
-            assert!(matches!(waits, Handled::Stuck(_)), "{at}: {waits:?}");
+            assert_eq!(waits, Handled::Done, "{at}");
+            assert_eq!(
+                crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap().on,
+                "fault",
+                "{at}"
+            );
             assert_eq!(asked(&p).len(), 1, "{at}");
             assert_eq!(row::saved(&ctx).await["routing"]["sendback"], order, "{at}");
             let bind = binds(&p).pop().unwrap();

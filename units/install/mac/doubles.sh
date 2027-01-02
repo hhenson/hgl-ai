@@ -11,11 +11,17 @@ owner_path() {
         *) path=$PWD/$1 ;;
     esac
     owner=$state/owners$path.uid
+    group=$state/groups-of$path.gid
 }
 record_owner() {
     owner_path "$1"
     /bin/mkdir -p "${owner%/*}"
     echo "$2" > "$owner"
+}
+record_group() {
+    owner_path "$1"
+    /bin/mkdir -p "${group%/*}"
+    echo "$2" > "$group"
 }
 case "${0##*/}" in
     scutil) cat "$state/host" ;;
@@ -38,6 +44,11 @@ case "${0##*/}" in
         esac ;;
     sysadminctl|dseditgroup) touch "$state/forbidden"; exit 1 ;;
     stat)
+        if [ "$2" = %g ]; then
+            owner_path "$3"
+            if [ -f "$group" ]; then cat "$group"; else echo 0; fi
+            exit 0
+        fi
         if [ "$2" != %u ]; then exec /usr/bin/stat "$@"; fi
         if [ "$3" = /dev/console ]; then echo 501; exit 0; fi
         owner_path "$3"
@@ -46,6 +57,26 @@ case "${0##*/}" in
             exit 1
         fi
         if [ -f "$owner" ]; then cat "$owner"; else echo 0; fi ;;
+    chown)
+        case "$1" in
+            *:*) uid=${1%%:*} gid=${1#*:} ;;
+            *) uid=$1 gid= ;;
+        esac
+        record_owner "$2" "$uid"
+        if [ -n "$gid" ]; then record_group "$2" "$gid"; fi ;;
+    mv)
+        /bin/mv "$@"
+        owner_path "$1"
+        src_owner=$owner src_group=$group
+        owner_path "$2"
+        if [ -f "$src_owner" ]; then
+            /bin/mkdir -p "${owner%/*}"
+            /bin/mv "$src_owner" "$owner"
+        fi
+        if [ -f "$src_group" ]; then
+            /bin/mkdir -p "${group%/*}"
+            /bin/mv "$src_group" "$group"
+        fi ;;
     access)
         # Neither role is in the package manager group.
         bits=$(/usr/bin/stat -L -f %Lp "${3:-$2}")

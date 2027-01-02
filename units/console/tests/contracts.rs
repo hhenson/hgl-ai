@@ -49,13 +49,16 @@ async fn the_documents() {
     let (_dir, roots, unit) = staged();
     let mut report = contract::documents(&roots, &unit, |hub, name| async move {
         let of = |id: &str| name.starts_with(&format!("{}.", id.rsplit_once('.').unwrap().0));
-        let of_a_service = name.contains(".alive.").then_some("alive.v1");
+        let common = name
+            .contains(".alive.")
+            .then_some("alive.v1")
+            .or_else(|| name.contains(".wait.").then_some("wait.v1"));
         let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
         let value = doc.ok_or("not there")?.value;
         // A build or a run of a fixed main has its own version.
         let contract = (feed::sources().map(|s| (s.contract, s.contract_of(&value))))
             .chain([(feed::TIMELINE, feed::TIMELINE)])
-            .find(|(id, _)| of_a_service.map_or_else(|| of(id), |alive| *id == alive))
+            .find(|(id, _)| common.map_or_else(|| of(id), |c| *id == c))
             .ok_or("no such document")?
             .1;
         let rows = (contract == "doc.state.usual.v1").then(|| value["rows"].clone());
@@ -178,4 +181,35 @@ fn the_ways_match_their_contract() {
     ] {
         assert!(way::parse(bad).is_err(), "{bad:?}");
     }
+}
+
+/// Every published `wait.v1` example: `ok` passes, `bad` and `reader-bad` are refused.
+#[test]
+fn wait_records_match_their_contract() {
+    let source = feed::sources()
+        .find(|s| s.of == "doc.coordinator.wait.")
+        .expect("coordinator wait source");
+    let mut played = [0, 0, 0];
+    for (name, text) in CONTRACTS.iter() {
+        let Some(example) = name.strip_prefix("common/wait.v1.examples/") else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        let (good, bucket) = if example.starts_with("ok/") {
+            (true, 0)
+        } else if example.starts_with("bad/") {
+            (false, 1)
+        } else if example.starts_with("reader-bad/") {
+            (false, 2)
+        } else {
+            continue;
+        };
+        assert_eq!(feed::read("wait.v1", value.clone()).is_ok(), good, "{name}");
+        assert_eq!(source.read(value).is_ok(), good, "{name}");
+        played[bucket] += 1;
+    }
+    assert!(
+        played.iter().all(|n| *n > 0),
+        "wait.v1 examples: {played:?}"
+    );
 }

@@ -299,18 +299,19 @@ impl Backend for Native {
                 && local["recipe"]["unit"] == row["unit"]
                 && local["recipe"]["rev"] == row["recipe_rev"]
                 && local["version"] == row["version"]
-                && local["steps"] == row["steps"],
+                && same_published_steps(&local["steps"], &row["steps"]),
             "wrong build publication"
         );
         ensure!(
-            local["steps"]
-                .as_array()
-                .is_some_and(|steps| steps.iter().any(|step| step["log"] == path
-                    || (local["status"] == "pass"
-                        && step["status"] == "pass"
-                        && step["artifacts"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|v| v == path))))),
+            (local["status"] == "pass" && path == crate::build::ARTIFACT_INVENTORY)
+                || local["steps"]
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().any(|step| step["log"] == path
+                        || (local["status"] == "pass"
+                            && step["status"] == "pass"
+                            && step["artifacts"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|v| v == path))))),
             "unknown output"
         );
         let dir = Directory::open(&root.join(file.parent().context("invalid file")?), false)?;
@@ -321,6 +322,43 @@ impl Backend for Native {
                 .context("invalid name")?,
         )?)
     }
+}
+
+fn same_published_steps(local: &Value, published: &Value) -> bool {
+    let (Some(local), Some(published)) = (local.as_array(), published.as_array()) else {
+        return false;
+    };
+    if local.len() != published.len() {
+        return false;
+    }
+    local.iter().zip(published).all(|(l, p)| {
+        let (Some(lo), Some(po)) = (l.as_object(), p.as_object()) else {
+            return false;
+        };
+        let same_other_fields = lo
+            .iter()
+            .all(|(k, v)| k == "artifacts" || k == "artifacts_total" || po.get(k) == Some(v))
+            && po
+                .iter()
+                .all(|(k, v)| k == "artifacts" || k == "artifacts_total" || lo.get(k) == Some(v));
+        if !same_other_fields {
+            return false;
+        }
+        let (Some(la), Some(pa)) = (
+            lo.get("artifacts").and_then(Value::as_array),
+            po.get("artifacts").and_then(Value::as_array),
+        ) else {
+            return false;
+        };
+        match po.get("artifacts_total") {
+            None => lo.get("artifacts_total").is_none() && la == pa,
+            Some(total) => {
+                total.as_u64() == Some(la.len() as u64)
+                    && pa.len() < la.len()
+                    && la[..pa.len()] == pa[..]
+            }
+        }
+    })
 }
 
 fn progress() {

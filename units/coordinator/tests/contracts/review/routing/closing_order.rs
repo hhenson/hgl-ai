@@ -252,7 +252,11 @@ struct Unsaid;
 impl Notes for Unsaid {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
         Inbox.send(hub, seat, note).await?;
-        anyhow::bail!("lost acknowledgement")
+        Err(hgl_ai_kit::HubError::Unreachable {
+            url: "memory".into(),
+            reason: "lost acknowledgement".into(),
+        }
+        .into())
     }
 }
 

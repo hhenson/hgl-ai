@@ -197,7 +197,11 @@ impl Notes for CutDelivery {
         if note.kind == "note.assign" || note.kind == "note.review" {
             assert_eq!(decision.body["binding"]["worker"], json!(seat));
         }
-        anyhow::bail!("inbox unavailable")
+        Err(hgl_ai_kit::HubError::Unreachable {
+            url: "memory".into(),
+            reason: "inbox unavailable".into(),
+        }
+        .into())
     }
 }
 
