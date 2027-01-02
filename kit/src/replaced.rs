@@ -61,6 +61,14 @@ impl<'a> Replacement<'a> {
 ///
 /// A fence (`replaced.ready_run` without `override`) on `source` replaces the work for
 /// `source`'s own ask alone: a build of another ask still stands.
+///
+/// Unlike earlier unit-local checks that compared raw JSON fields and let a borrower with
+/// missing ask fields compare unequal to `source`, this function fails closed: bypassing a
+/// source fence requires a complete request ask (`asked.request.env.id` and
+/// `asked.request.body.id`) on `source` and either a different complete request ask or a
+/// complete event ask (`asked.event.kind`, `id`, and `body.id`) on `build`. That prevents
+/// malformed or truncated records from bypassing a fence; all schema-valid build records
+/// (`doc.builder.build.v2` through `v6`) carry these fields.
 pub fn build<'a>(build: &'a Value, source: Option<&'a Value>) -> Option<Replacement<'a>> {
     if !build["replaced"].is_null() {
         return Some(Replacement {
@@ -123,6 +131,7 @@ fn build_ask(record: &Value) -> Option<Ask<'_>> {
         (None, Some(event)) => {
             event["kind"].as_str().filter(|kind| !kind.is_empty())?;
             event["id"].as_str().filter(|id| !id.is_empty())?;
+            event["body"]["id"].as_str().filter(|id| !id.is_empty())?;
             Some(Ask::Event)
         }
         _ => None,
@@ -216,7 +225,7 @@ mod tests {
         // An event-started build (such as an artifact from landed) stands too.
         let event_build = json!({
             "id": B3,
-            "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1", "body": {}}},
+            "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1", "body": {"id": B3}}},
         });
         assert_eq!(build(&event_build, Some(&source)), None);
 
@@ -275,6 +284,21 @@ mod tests {
             json!({"id": B3, "asked": {"event": {}}}),
             json!({"id": B3, "asked": {"event": {"kind": "evt.lander.landed", "id": ""}}}),
             json!({"id": B3, "asked": {"event": {"kind": "", "id": "evt-1"}}}),
+            json!({"id": B3, "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1"}}}),
+            json!({
+                "id": B3,
+                "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1", "body": true}},
+            }),
+            json!({
+                "id": B3,
+                "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1", "body": {}}},
+            }),
+            json!({
+                "id": B3,
+                "asked": {
+                    "event": {"kind": "evt.lander.landed", "id": "evt-1", "body": {"id": ""}},
+                },
+            }),
             json!({
                 "id": B3,
                 "asked": {
@@ -298,7 +322,9 @@ mod tests {
             json!({"id": B1, "replaced": {"by": B2, "ready_run": R1}}),
             json!({
                 "id": B1,
-                "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1"}},
+                "asked": {
+                    "event": {"kind": "evt.lander.landed", "id": "evt-1", "body": {"id": B1}},
+                },
                 "replaced": {"by": B2, "ready_run": R1},
             }),
             json!({
@@ -387,6 +413,7 @@ mod tests {
         );
         let artifact_from_event =
             example("builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed.json");
+        let main_from_event = example("builder/doc.builder.build.v6.examples/ok/passed.json");
         let ready_worker = example("builder/doc.builder.build.v2.examples/ok/ready-worker.json");
 
         // The fenced build itself is replaced; its same-ask rebuild cannot reuse it.
@@ -399,9 +426,10 @@ mod tests {
         assert_eq!(same.which(), Which::Source);
         assert!(same.fenced());
 
-        // Another Ready ask and an event-started artifact build both stand when reusing it.
+        // Another Ready ask and event-started builds both stand when reusing it.
         assert_eq!(build(&ready_worker, Some(&fenced_build)), None);
         assert_eq!(build(&artifact_from_event, Some(&fenced_build)), None);
+        assert_eq!(build(&main_from_event, Some(&fenced_build)), None);
 
         // An overridden gate and an unstamped artifact replace any borrower.
         for source in [&gate_replaced, &artifact_replaced] {
