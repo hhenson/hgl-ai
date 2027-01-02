@@ -54,6 +54,14 @@ impl Site {
         site
     }
 
+    /// One TEST slot for `hgl-ai`, held by a running build until the returned guard is dropped.
+    pub(super) async fn of_authors_busy() -> (Self, queue::Hold) {
+        let site = Self::of_authors(1).await;
+        let busy = json!({"id":"20261218-160000-000000","repo":"hgl-ai","purpose":"iterate"});
+        let hold = site.worker.slots.beside_build(None, "busy", &busy);
+        (site, hold)
+    }
+
     fn test_slots(&self, n: u32) {
         let tests = BTreeMap::from([("hgl-ai".to_owned(), n)]);
         self.worker.slots.resize(2, tests);
@@ -113,7 +121,7 @@ impl Site {
 
 #[tokio::test(start_paused = true)]
 async fn an_older_queued_build_ends_and_neither_its_replay_nor_again_brings_it_back() {
-    let site = Site::of_authors(0).await;
+    let (site, busy) = Site::of_authors_busy().await;
     let old = ask(OLD, &other_head(), |_| {});
     site.take(&old).await;
     site.worker.slots.asked().await;
@@ -129,7 +137,7 @@ async fn an_older_queued_build_ends_and_neither_its_replay_nor_again_brings_it_b
         assert_eq!(refused, superseded::reason(NEW));
     }
     assert_eq!(site.saved(NEW).await["status"], "queued");
-    site.test_slots(1);
+    drop(busy);
     let new = site.ended(NEW).await;
     assert_eq!(new["status"], "pass", "{new}");
     site.worker.drained().await;
@@ -158,13 +166,13 @@ async fn an_older_running_build_stops_and_frees_the_checkout() {
 /// The first delivery of the older ask comes after the newer one was taken.
 #[tokio::test(start_paused = true)]
 async fn a_late_ask_does_not_end_the_newer_build() {
-    let site = Site::of_authors(0).await;
+    let (site, busy) = Site::of_authors_busy().await;
     site.take(&ask(NEW, HEAD, |_| {})).await;
     site.worker.slots.asked().await;
     site.take(&ask(OLD, &other_head(), |_| {})).await;
     site.replaced(OLD).await;
     assert_eq!(site.saved(NEW).await["status"], "queued");
-    site.test_slots(1);
+    drop(busy);
     assert_eq!(site.ended(NEW).await["status"], "pass");
     site.worker.drained().await;
 }
@@ -173,7 +181,7 @@ async fn a_late_ask_does_not_end_the_newer_build() {
 #[tokio::test(start_paused = true)]
 async fn a_restart_ends_the_older_build() {
     for status in ["queued", "running"] {
-        let site = Site::of_authors(0).await;
+        let (site, _busy) = Site::of_authors_busy().await;
         for (id, head, status) in [(OLD, other_head(), status), (NEW, HEAD.into(), "queued")] {
             let mut row = site.row(&ask(id, &head, |_| {})).await;
             row["status"] = status.into();
@@ -216,7 +224,11 @@ async fn other_work_stays() {
         ("a measurement", |m| m["body"]["measurement"] = true.into()),
     ];
     for (what, set) in kept {
-        let site = Site::of_authors(0).await;
+        let site = Site::of_authors(1).await;
+        site.worker.slots.resize(
+            2,
+            BTreeMap::from([("hgl-ai".to_owned(), 1), ("demo".to_owned(), 1)]),
+        );
         // Drained, so that none starts.
         let control = "doc.builder.control.host-a";
         let draining = json!({"state":"draining"});
@@ -243,7 +255,7 @@ async fn only_an_authors_ask_at_another_head_ends_a_build() {
         (HEAD.to_owned(), (|_| {}) as fn(&mut Value)),
         (other_head(), debugger),
     ] {
-        let site = Site::of_authors(0).await;
+        let site = Site::of_authors(1).await;
         let control = "doc.builder.control.host-a";
         let draining = json!({"state":"draining"});
         site.h.doc_create(control, draining).await.unwrap();
@@ -266,7 +278,7 @@ async fn the_hubs_order_of_the_first_asks_decides_whatever_their_ids_say() {
         ("20261218-163500-000000", "20261218-163500-ffffff"),
         ("20261218-170000-4c2a19", "20261218-163500-4c2a20"),
     ] {
-        let site = Site::of_authors(0).await;
+        let (site, busy) = Site::of_authors_busy().await;
         let h = site.h.as_ref();
         site.take(&ask_at(1, old, &other_head(), |_| {})).await;
         site.take(&ask_at(2, new, HEAD, |_| {})).await;
@@ -283,7 +295,7 @@ async fn the_hubs_order_of_the_first_asks_decides_whatever_their_ids_say() {
         let row = site.saved(new).await;
         assert_eq!(row["status"], "queued", "{row}");
         assert_eq!(site.worker.superseded(h, &row).await.unwrap(), None);
-        site.test_slots(1);
+        drop(busy);
         assert_eq!(site.ended(new).await["status"], "pass");
         site.worker.drained().await;
     }
@@ -292,7 +304,7 @@ async fn the_hubs_order_of_the_first_asks_decides_whatever_their_ids_say() {
 /// A retry keeps the order of its ask, and ends for a newer one as the first build would.
 #[tokio::test(start_paused = true)]
 async fn a_retry_is_as_old_as_its_ask() {
-    let site = Site::of_authors(0).await;
+    let (site, _busy) = Site::of_authors_busy().await;
     let h = site.h.as_ref();
     let mut old = site.row(&ask(OLD, &other_head(), |_| {})).await;
     old["status"] = "not-run".into();
@@ -311,7 +323,7 @@ async fn a_retry_is_as_old_as_its_ask() {
 /// The peer that passed the older ask on had it before the newer one was asked.
 #[tokio::test(start_paused = true)]
 async fn a_passed_copy_has_the_place_of_its_original() {
-    let site = Site::of_authors(0).await;
+    let (site, _busy) = Site::of_authors_busy().await;
     site.first_place(OLD, 1).await;
     site.take(&ask(NEW, HEAD, |_| {})).await;
     site.take(&ask_at(7, OLD, &other_head(), |_| {})).await;
@@ -324,7 +336,7 @@ async fn a_passed_copy_has_the_place_of_its_original() {
 /// The newer ask is refused, as another build holds its ID. Its record is there for a moment.
 #[tokio::test(start_paused = true)]
 async fn an_ask_that_does_not_get_its_id_ends_nothing() {
-    let site = Site::of_authors(0).await;
+    let (site, _busy) = Site::of_authors_busy().await;
     let h = site.h.as_ref();
     site.take(&ask(OLD, &other_head(), |_| {})).await;
     let other = json!({"replaces":null,"again_of":null,"ask":"another"});
@@ -354,7 +366,7 @@ async fn an_ask_that_does_not_get_its_id_ends_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_delayed_older_ask_does_not_end_a_newer_build_from_before_the_upgrade() {
     for known in [true, false] {
-        let site = Site::of_authors(0).await;
+        let (site, _busy) = Site::of_authors_busy().await;
         site.first_place(OLD, 1).await;
         if known {
             site.first_place(NEW, 2).await;
@@ -382,7 +394,7 @@ async fn a_delayed_older_ask_does_not_end_a_newer_build_from_before_the_upgrade(
 
 #[tokio::test(start_paused = true)]
 async fn an_older_build_from_before_the_upgrade_ends_and_so_does_its_retry() {
-    let site = Site::of_authors(0).await;
+    let (site, _busy) = Site::of_authors_busy().await;
     let h = site.h.as_ref();
     site.first_place(OLD, 1).await;
     site.left_before(&ask(OLD, &other_head(), |_| {})).await;
@@ -403,7 +415,7 @@ async fn an_older_build_from_before_the_upgrade_ends_and_so_does_its_retry() {
 #[tokio::test(start_paused = true)]
 async fn a_stranded_reservation_does_not_hide_the_newer_build() {
     for status in ["queued", "pass"] {
-        let site = Site::of_authors(0).await;
+        let (site, _busy) = Site::of_authors_busy().await;
         let h = site.h.as_ref();
         let mut new = site.row(&ask(NEW, HEAD, |_| {})).await;
         new["status"] = status.into();

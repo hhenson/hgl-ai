@@ -7,7 +7,7 @@ use hgl_ai_kit::{Check, clock::Time};
 const CHECK: &str = "author builds";
 
 /// Whether an implementor asked for the `iterate` build `r`, by parts that a note can go to.
-fn answerable(r: &Value) -> bool {
+pub(super) fn answerable(r: &Value) -> bool {
     superseded::by_author(r)
         && r["notify_parts"]["kind"] == "worker"
         && r["notify_parts"]["role"] == "impl"

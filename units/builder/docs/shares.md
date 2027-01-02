@@ -75,8 +75,12 @@ Where a worker relay denies the build document, log still returns the bytes
 without a label.
 
 `rules set builder.test_slots.HOST.REPO N --reason TEXT` limits these builds
-within the host's slots. Missing or zero holds them in the queue. Raising
-the number wakes waiters and lowering it lets running builds finish.
+within the host's slots. When another eligible host has a place, placement
+avoids a host whose key is missing or zero. Otherwise a build on a host with a
+missing or zero key is refused at once as a settings fault (an implementor's
+build ends `not-run` with `note.build.v2` so its seat hears it immediately, and
+queued builds end the same way if the key drops to zero or is removed). Lowering
+the number lets running builds finish.
 
 Two rules by host and repository limit an implementor's builds with `manual`, and no others (#8509).
 `builder.author_steps` lists the steps that it may name: another one is refused by its name as the build is accepted, and an empty list allows none.

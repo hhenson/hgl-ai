@@ -1234,3 +1234,88 @@ async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
         Some(LINUX)
     );
 }
+
+/// hgl-ai#8850: when another host has a TEST slot, a 0/missing host is not chosen; when no
+/// eligible host has one (missing key or 0), the build is refused at once and the seat hears it.
+#[tokio::test(start_paused = true)]
+async fn a_zero_or_missing_test_slot_avoids_the_host_or_refuses_at_once() {
+    for (case, set_slots, detail) in [
+        ("missing", json!({}), "is not set in the rules"),
+        ("zero", json!({"test_slots":{"demo":0}}), "is 0"),
+    ] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let b_hub = memory.connect(&format!("builder.{MAC}"));
+        let a_hub = memory.connect(&format!("builder.{LINUX}"));
+
+        // LINUX has missing/0, MAC has 1 -> MAC is chosen, not LINUX.
+        let linux_slots = match set_slots["test_slots"]["demo"].as_u64() {
+            Some(n) => BTreeMap::from([("demo".to_owned(), n as u32)]),
+            None => BTreeMap::new(),
+        };
+        a.worker.slots.resize(4, linux_slots.clone());
+        b.worker
+            .slots
+            .resize(4, BTreeMap::from([("demo".to_owned(), 1)]));
+        owner::replace(
+            &a_hub,
+            &format!("doc.builder.resources.{LINUX}"),
+            json!({"host":LINUX,"owner":0,"in_force":{"figures":{"slots":4},"set":set_slots},"used":0,"waiting":0}),
+        )
+        .await
+        .unwrap();
+        owner::replace(
+            &b_hub,
+            &format!("doc.builder.resources.{MAC}"),
+            json!({"host":MAC,"owner":0,"in_force":{"figures":{"slots":4},"set":{"test_slots":{"demo":1}}},"used":0,"waiting":0}),
+        )
+        .await
+        .unwrap();
+        let mut ask = open(FIRST, &"a".repeat(40));
+        ask.env.seat_parts = Some(
+            serde_json::from_value(json!({"kind":"worker","role":"impl","repo":"demo","issue":12}))
+                .unwrap(),
+        );
+        assert_eq!(
+            a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+            Some(MAC),
+            "{case}: another host has a place"
+        );
+
+        // Both hosts have missing/0 -> LINUX takes the ask and immediately ends it with a note.
+        b.worker.slots.resize(4, linux_slots);
+        owner::replace(
+            &b_hub,
+            &format!("doc.builder.resources.{MAC}"),
+            json!({"host":MAC,"owner":0,"in_force":{"figures":{"slots":4},"set":set_slots},"used":0,"waiting":0}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+            Some(LINUX),
+            "{case}"
+        );
+        a.worker.request(a.h.clone(), &ask).await.unwrap();
+        let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+        let want = format!(
+            "settings fault: no TEST slot on {LINUX} for demo: \
+             builder.test_slots.{LINUX}.demo {detail}"
+        );
+        assert_eq!(row["status"], "not-run", "{case}: {row}");
+        assert_eq!(row["reason"], want, "{case}: {row}");
+        assert!(row["queue_position"].is_null(), "{case}: {row}");
+        assert_eq!(row["note_owed"], true, "{case}: {row}");
+        assert_eq!(row["published"], true, "{case}: {row}");
+        let notes: Vec<_> = memory
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| m.env.kind == "note.build" && m.body["id"] == FIRST)
+            .collect();
+        assert_eq!(notes.len(), 1, "{case}");
+        assert_eq!(notes[0].env.v, 2, "{case}");
+        assert_eq!(notes[0].body["reason"], want, "{case}");
+    }
+}

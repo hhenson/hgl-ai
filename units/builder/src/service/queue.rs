@@ -855,6 +855,12 @@ impl Places {
         self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
     }
 
+    /// What `builder.test_slots.<host>.<repo>` is in force: `None` when the rules do not name
+    /// it, `Some(0)` when the rules give it as 0, or `Some(n)` with `n > 0`.
+    pub(super) fn test_slot_setting(&self, repo: &str) -> Option<u32> {
+        self.0.borrow().test_slots.get(repo).copied()
+    }
+
     /// How many of them may have steps that an implementor named. `None`: no limit of its own.
     pub(super) fn named_slots(&self, repo: &str) -> Option<u32> {
         self.0.borrow().named_slots.get(repo).copied()
@@ -1223,7 +1229,10 @@ pub(super) fn tree(r: &Value) -> Tree {
     task_issue(r).map(|n| (repo.into(), n))
 }
 
-pub(super) fn test_repo(r: &Value) -> Option<&str> {
+/// Prefix for a build reason caused by a missing or zero slot rule rather than a queue wait.
+pub(crate) const SETTINGS_FAULT: &str = "settings fault: ";
+
+pub(crate) fn test_repo(r: &Value) -> Option<&str> {
     let env = &r["asked"]["request"]["env"];
     (r["purpose"] == "iterate"
         && !request::debugger(
@@ -1233,7 +1242,33 @@ pub(super) fn test_repo(r: &Value) -> Option<&str> {
     .then(|| r["repo"].as_str().unwrap_or_default())
 }
 
+/// Why a TEST build of `repo` cannot run on `host`, where `builder.test_slots.<host>.<repo>`
+/// is `configured`. `None` when at least one TEST slot is configured.
+pub(crate) fn no_test_slot(host: &str, repo: &str, configured: Option<u32>) -> Option<String> {
+    match configured {
+        Some(1..) => None,
+        Some(0) => Some(format!(
+            "{SETTINGS_FAULT}no TEST slot on {host} for {repo}: \
+             builder.test_slots.{host}.{repo} is 0"
+        )),
+        None => Some(format!(
+            "{SETTINGS_FAULT}no TEST slot on {host} for {repo}: \
+             builder.test_slots.{host}.{repo} is not set in the rules"
+        )),
+    }
+}
+
 impl Worker {
+    /// Why this host cannot start the TEST build `r` under its rules in force.
+    pub(super) fn no_test_slot_here(&self, r: &Value) -> Option<String> {
+        let repo = test_repo(r)?;
+        no_test_slot(
+            &self.lane.cfg.host,
+            repo,
+            self.slots.test_slot_setting(repo),
+        )
+    }
+
     fn wait_reason(&self, what: For, r: &Value, input: &str) -> String {
         let host = self.lane.cfg.host.clone();
         let tree = tree(r);
@@ -1245,10 +1280,12 @@ impl Worker {
         // `input` is the build that replaces an input, if it waits for that.
         match (what, self.slots.limit()) {
             (For::Activation, _) => format!("waits for recipe activation on {host}"),
-            (For::TestSlot, _) => format!(
-                "waits for a TEST slot (builder.test_slots.{host}.{})",
-                r["repo"].as_str().unwrap_or_default()
-            ),
+            (For::TestSlot, _) => {
+                let repo = r["repo"].as_str().unwrap_or_default();
+                no_test_slot(&host, repo, self.slots.test_slot_setting(repo)).unwrap_or_else(|| {
+                    format!("waits for a TEST slot (builder.test_slots.{host}.{repo})")
+                })
+            }
             (For::NamedSlot, _) => format!(
                 "waits for a slot for steps that an author names \
                  (builder.author_step_slots.{host}.{})",
@@ -1543,6 +1580,50 @@ impl Worker {
         Ok(true)
     }
 
+    /// End a queued TEST build when this host's rules give it 0 TEST slots or do not name the
+    /// key (`builder.test_slots.<host>.<repo>`). `false`: it needs none, or the host has one.
+    pub(super) async fn end_without_test_slot(
+        &self,
+        h: &dyn Hub,
+        row: &mut Row<'_>,
+    ) -> Result<bool> {
+        let Some(reason) = self.no_test_slot_here(&row.doc.value) else {
+            return Ok(false);
+        };
+        self.settle(h, row).await?;
+        let r = &mut row.doc.value;
+        waits_no_more(r);
+        not_run(h, r, &reason, None);
+        if authors::answerable(r) {
+            r["note_owed"] = true.into();
+        }
+        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+        Ok(true)
+    }
+
+    /// Wait until this host's in-force TEST slots for `r` drop to 0 or are removed.
+    async fn loses_test_slot(&self, r: &Value) {
+        let Some(repo) = test_repo(r) else {
+            return std::future::pending().await;
+        };
+        let mut changes = self.slots.changes();
+        loop {
+            if changes
+                .borrow_and_update()
+                .test_slots
+                .get(repo)
+                .copied()
+                .unwrap_or(0)
+                == 0
+            {
+                return;
+            }
+            if changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
     /// Take the checkout and a place for the queued build `d`, with its number `asked`.
     pub(super) async fn claim_as(
         &self,
@@ -1587,6 +1668,9 @@ impl Worker {
             if self.end_without_place(h, &mut row).await? {
                 return Ok(None);
             }
+            if self.end_without_test_slot(h, &mut row).await? {
+                return Ok(None);
+            }
             // Read beside the control document, so that a build which need not wait has the
             // priority too. Only that document is waited for.
             let mut label = pin!(maybe_done(self.label(h, &row.doc.value)));
@@ -1608,6 +1692,7 @@ impl Worker {
                                     _=stop.notified()=>return Ok(()),
                                     ()=self.slots.closed()=>return Ok(()),
                                     ()=self.waits_out(h,&asked_for)=>return Ok(()),
+                                    ()=self.loses_test_slot(&asked_for)=>return Ok(()),
                                     row=updates.next()=>{
                                         if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
@@ -1640,6 +1725,7 @@ impl Worker {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
                         () = self.slots.closed() => Ok(()),
                         () = self.waits_out(h, &asked_for) => Ok(()),
+                        () = self.loses_test_slot(&asked_for) => Ok(()),
                     }
                 };
                 let asker = self
@@ -1658,6 +1744,7 @@ impl Worker {
                     tokio::select! {
                         () = self.none_starts() => {}
                         () = self.waits_out(h, &asked_for) => {}
+                        () = self.loses_test_slot(&asked_for) => {}
                     }
                 },
                 peer_turn.take(),
@@ -1670,7 +1757,9 @@ impl Worker {
                 continue;
             };
             // A place can come free in the moment that the deadline is due, which goes first.
-            if self.waited_out(h, &asked_for).is_some() {
+            if self.waited_out(h, &asked_for).is_some()
+                || self.no_test_slot_here(&asked_for).is_some()
+            {
                 drop((tree, slot));
                 continue;
             }

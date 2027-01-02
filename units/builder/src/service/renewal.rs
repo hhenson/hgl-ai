@@ -323,6 +323,9 @@ impl Worker {
             self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str(), retry)
                 .await?;
         }
+        if !known && let Some(why) = self.no_test_slot_here(&r) {
+            bail!(why);
+        }
         match way {
             "fresh" => {
                 ensure!(

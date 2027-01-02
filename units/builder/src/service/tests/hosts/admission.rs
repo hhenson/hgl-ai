@@ -301,6 +301,7 @@ async fn retry_of_no_builder_uses_the_original_ask_and_the_new_host() {
 async fn without_and_again_keep_the_only_step_as_an_omission() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    site.worker.slots.resize(2, [("demo".to_owned(), 1)].into());
     site.control("draining").await;
     let dir = snapshot(&site, &"a".repeat(40));
     fs::write(
@@ -615,6 +616,7 @@ fn worker_iterate(id: &str, message: &str, seat: &str, role: &str) -> Draft {
 async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    site.worker.slots.resize(2, [("demo".to_owned(), 1)].into());
     site.control("draining").await;
     let service = site.serve().await;
     let bridge = memory.connect("bridge.host-a");
@@ -645,6 +647,7 @@ async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
 async fn an_implementor_can_name_no_steps_and_keeps_to_the_test_slots() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    site.worker.slots.resize(2, [("demo".to_owned(), 1)].into());
     site.control("draining").await;
     let service = site.serve().await;
     let bridge = memory.connect("bridge.host-a");
@@ -676,16 +679,19 @@ async fn an_implementor_can_name_no_steps_and_keeps_to_the_test_slots() {
     let answer = ask("default", "impl", "implementor", json!({})).await;
     assert_eq!(answer["state"], "accepted", "{answer}");
     let r = get(site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(r["status"], "queued", "{r}");
     assert_eq!(request::handoff(asked_body(&r["asked"])), None);
 
-    // With places free it still waits until the rules give its repository a TEST slot.
+    // With places free it still waits while the repository's TEST slot is occupied.
     let slots = &site.worker.slots;
+    let busy = json!({"id":SECOND,"repo":"demo","purpose":"iterate"});
+    let _held = slots.beside_build(None, SECOND, &busy);
     let cancel = Cancel::default();
     let waiting = slots.for_build(&r, &cancel);
     tokio::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     let (limit, ..) = slots.counts();
-    slots.resize(limit, [("demo".to_owned(), 1)].into());
+    slots.resize(limit, [("demo".to_owned(), 2)].into());
     assert!(waiting.await.is_ok());
     service.stop().await.unwrap();
 }
@@ -695,6 +701,7 @@ async fn an_implementor_can_name_no_steps_and_keeps_to_the_test_slots() {
 async fn a_step_that_the_rules_do_not_list_is_refused_by_its_name() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    site.worker.slots.resize(2, [("demo".to_owned(), 1)].into());
     site.control("draining").await;
     let service = site.serve().await;
     let bridge = memory.connect("bridge.host-a");
@@ -727,6 +734,7 @@ async fn a_step_that_the_rules_do_not_list_is_refused_by_its_name() {
 async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gate() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    site.worker.slots.resize(2, [("demo".to_owned(), 1)].into());
     site.control("draining").await;
     let service = site.serve().await;
     let op = memory.connect("operator");

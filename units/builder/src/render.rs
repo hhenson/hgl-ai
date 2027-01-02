@@ -212,7 +212,14 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     if let Some(q) = s.queued_ms {
         let _ = writeln!(o, "  queued {} before it started", ms(q));
     }
-    if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
+    let settings_fault = s
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(crate::service::SETTINGS_FAULT));
+    if let Some(n) = s
+        .queue_position
+        .filter(|_| s.status == BuildStatus::Queued && !settings_fault)
+    {
         let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
     if let Some(w) = s
@@ -865,6 +872,13 @@ pub fn list(rows: &[Value]) -> String {
                 },
                 cell(&r["started_at"]),
                 match (r["status"].as_str(), r["queue_position"].as_u64()) {
+                    (Some("queued"), _)
+                        if r["reason"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with(crate::service::SETTINGS_FAULT)) =>
+                    {
+                        clean(r["reason"].as_str().unwrap_or_default(), 240)
+                    }
                     (Some("queued"), Some(n)) => format!(
                         "#{n} {}",
                         clean(r["reason"].as_str().unwrap_or_default(), 240)
@@ -923,6 +937,9 @@ pub fn status(row: &Value) -> String {
     }
     if let Some(cause) = opt_str(row, "not_run_cause") {
         qualifiers.push(clean(cause, 60));
+    } else if opt_str(row, "reason").is_some_and(|r| r.starts_with(crate::service::SETTINGS_FAULT))
+    {
+        qualifiers.push("settings fault".into());
     }
     if let Some(wall_ms) = row.get("wall_ms").and_then(Value::as_u64)
         && (wall_ms > 0 || matches!(raw_status, Some("pass" | "fail")))
@@ -1061,7 +1078,10 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     if !timing.is_empty() {
         let _ = writeln!(out, "timing:   {}", timing.join(", "));
     }
+    let settings_fault =
+        opt_str(row, "reason").is_some_and(|r| r.starts_with(crate::service::SETTINGS_FAULT));
     if raw_status == Some("queued")
+        && !settings_fault
         && let Some(pos) = row.get("queue_position").and_then(Value::as_u64)
     {
         let _ = writeln!(out, "queue:    position {pos}");
