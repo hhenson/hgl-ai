@@ -9,22 +9,18 @@ const OVERDUE: u32 = 30 * 60;
 fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
     let recipe: Value = toml::from_str(include_str!("../tests.toml")).unwrap();
     let steps = recipe["step"].as_array().unwrap();
-    let nightly: &[&str] = &["main", "nightly", "release", "workflow-dispatch"];
     let expected = [
-        ("unit", "tests/hgl_ai_lander", &[][..], Some(nightly)),
-        ("cli", "tests/hgl-ai-lander", &[][..], Some(nightly)),
-        ("contracts", "tests/contracts", &["step:unit"], None),
+        ("unit", "tests/hgl_ai_lander", &[][..]),
+        ("cli", "tests/hgl-ai-lander", &[][..]),
+        ("contracts", "tests/contracts", &["step:unit"]),
     ];
     assert_eq!(steps.len(), expected.len());
-    for (step, (name, run, needs, on)) in steps.iter().zip(expected) {
+    for (step, (name, run, needs)) in steps.iter().zip(expected) {
         assert_eq!(step["name"], name);
         assert_eq!(step["run"], run, "{name}");
         assert_eq!(step["needs"].as_array().cloned().unwrap_or_default(), needs);
-        assert_eq!(
-            step.get("on").and_then(Value::as_array).cloned(),
-            on.map(|triggers| triggers.iter().map(|t| json!(t)).collect()),
-            "{name}"
-        );
+        // Each suite runs on every change (hgl-ai#9098).
+        assert!(step.get("on").is_none(), "{name}");
     }
 }
 
