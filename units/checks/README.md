@@ -222,9 +222,8 @@ list or map is `empty`, and defaults of several branches are `varies`.
   `type default` uses the member defaults. Constant expressions use Rust units.
 * `move` names the unit issue for an outstanding policy. The shared contract
   is #7611. `rules` on a service row names its live override. For example,
-  `tester.after_failure` overrides the file. Only the builder has a rule for
-  `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
-  rights outside the rules writer's control.
+  `tester.after_failure` overrides the file. Keep keys, hub bootstrap, receiver
+  checks and grants of rights outside the rules writer's control.
 
 `checks units --rule service-setting` uses the same reader walk and validation.
 Give each new field or key a reason (`move`, `rights`, `keys`, `hub`, `receiver`,
@@ -284,8 +283,9 @@ and ambiguous imports there or in the unit's own `service-readers.tsv`.
 Give the reader and its table prefix separated by a tab. Use `-` for the
 root. Repeat a registration for each prefix. `module:@` covers constant
 keys and `get` or `remove` on `table`. Name another variable explicitly,
-as in `roles/limits:@tree`. An unresolved record or a manual registration
-that matches no key in its module fails the gate.
+as in `roles/limits:@tree`. An unresolved record, a manual registration
+that matches no key in its module, or an `Every::new` or `Count::new` key that
+is no literal and resolves to no constant outside a `module:@` module fails the gate.
 
 Append inline modules with `/` and function scopes with `#`. For example,
 `builder/waits#Live#reread:Table` names the local record in `Live::reread`.

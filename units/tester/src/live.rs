@@ -43,8 +43,8 @@ pub struct Others {
     pub held: Vec<kit::Held>,
     /// Gone processes whose files can be forgotten once commands are cleared.
     pub gone: Vec<String>,
-    /// Run files still held in pre-T1 `<root>/logs.live`.
-    pub legacy: Vec<PathBuf>,
+    /// Run IDs still held in pre-T1 `<root>/logs.live`.
+    pub legacy: Vec<String>,
 }
 
 impl Others {
@@ -83,6 +83,19 @@ impl Live {
 
     fn done_file(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{DONE}{id}"))
+    }
+
+    /// Lock file used by pre-T1 testers in `<root>/logs.live` (`.lock-<id>` on Windows,
+    /// `<id>` on Unix).
+    fn legacy_lock(&self, id: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            self.legacy_dir.join(format!(".lock-{id}"))
+        }
+        #[cfg(not(windows))]
+        {
+            self.legacy_dir.join(id)
+        }
     }
 
     /// Hold run `id` for this process.
@@ -157,11 +170,11 @@ impl Live {
             if crate::build::check_build_id(&id).is_err() || out.runs.contains_key(&id) {
                 continue;
             }
-            let path = entry.path();
-            if KitLock::is_free(&path)? {
+            let data = entry.path();
+            if KitLock::is_free(&self.legacy_lock(&id))? {
                 continue;
             }
-            let pid = std::fs::read_to_string(&path)
+            let pid = std::fs::read_to_string(&data)
                 .ok()
                 .and_then(|t| {
                     t.lines()
@@ -170,8 +183,8 @@ impl Live {
                         .and_then(|p| p.trim().parse().ok())
                 })
                 .unwrap_or(0);
-            out.runs.insert(id, pid);
-            out.legacy.push(path);
+            out.runs.insert(id.clone(), pid);
+            out.legacy.push(id);
         }
         Ok(())
     }
@@ -192,12 +205,26 @@ impl Live {
         let _ = std::fs::remove_file(self.beside_file(id));
     }
 
+    /// Wait until the pre-T1 run `id` in `<root>/logs.live` is no longer held, without
+    /// leaving behind a recreated empty file if the outgoing tester already removed it.
+    pub async fn wait_legacy(&self, id: &str) -> io::Result<()> {
+        if KitLock::is_free(&self.legacy_lock(id))? {
+            return Ok(());
+        }
+        let data = self.legacy_dir.join(id);
+        let lock = crate::lock::FileLock::wait(data.clone()).await?;
+        if lock.is_at(&data) {
+            let _ = std::fs::remove_file(&data);
+        }
+        drop(lock);
+        Ok(())
+    }
+
     /// Hold off a registration while pruning the output of `id`.
     pub fn try_idle<'a>(&'a self, id: &'a str) -> io::Result<impl Drop + 'a> {
         crate::build::check_build_id(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let legacy = self.legacy_dir.join(id);
-        if !KitLock::is_free(&legacy)? {
+        if !KitLock::is_free(&self.legacy_lock(id))? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("run {id} is held by an earlier tester"),
@@ -312,23 +339,35 @@ mod tests {
         assert!(!live.has_ended(A));
     }
 
-    /// A pre-T1 run in `<root>/logs.live` is seen as incompatible until its lock goes.
-    #[test]
-    fn legacy_runs_in_logs_live_are_seen_as_incompatible() {
+    /// A pre-T1 run in `<root>/logs.live` is seen as incompatible until its lock goes, and
+    /// waiting on a gone file leaves no recreated file behind.
+    #[tokio::test]
+    async fn legacy_runs_in_logs_live_are_seen_as_incompatible() {
         let d = tempfile::tempdir().unwrap();
         let logs = d.path().join("logs");
         let legacy = logs.with_extension("live").join(A);
-        let held = KitLock::try_lock(&legacy).unwrap().unwrap();
-        std::fs::write(&legacy, "pid 42\n# beside 2 pool=true scratch=none\n").unwrap();
+        let held = crate::lock::FileLock::try_lock(&legacy).unwrap().unwrap();
+        held.rewrite(b"pid 42\n# beside 2 pool=true scratch=none\n")
+            .unwrap();
         let live = Live::stating(&logs, "3 pool=true scratch=none".into());
         let seen = live.others().unwrap();
         assert_eq!(seen.runs, BTreeMap::from([(A.to_string(), 42)]));
         assert!(!seen.beside.contains_key(A));
-        assert_eq!(seen.legacy, [legacy]);
+        assert_eq!(seen.legacy, [A]);
         assert!(live.try_idle(A).is_err());
+
+        let mut wait = Box::pin(live.wait_legacy(A));
+        assert!(futures::poll!(&mut wait).is_pending());
+        let _ = std::fs::remove_file(&legacy);
         drop(held);
+        wait.await.unwrap();
+        assert!(!legacy.exists());
         let seen = live.others().unwrap();
         assert!(seen.runs.is_empty());
         assert!(seen.legacy.is_empty());
+
+        // Calling wait_legacy after the file is already gone recreates nothing.
+        live.wait_legacy(A).await.unwrap();
+        assert!(!legacy.exists());
     }
 }

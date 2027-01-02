@@ -690,6 +690,52 @@ const limitRow = (l) =>
     cell("value", { class: "nowrap" }, h("code", null, l.value)),
     cell("key", null, h("code", { class: "quiet" }, l.key)));
 
+const triageDayRow = (d) =>
+  h("tr", { "data-row": d.day },
+    cell("", { class: "nowrap", title: d.day }, dayName(d.day)),
+    cell("passes", null, String(d.passes)),
+    cell("cost", null, d.cost.says, d.cost.tokens ? h("small", null, d.cost.tokens) : null),
+    cell("per pass", null, d.perPass.says, d.perPass.tokens ? h("small", null, d.perPass.tokens) : null));
+
+const triageTable = (days) => table(["Day", "Passes", "Cost", "Per pass"], days.map(triageDayRow), "triage-costs");
+
+function triagePart() {
+  const { status } = state;
+  const { keys, seats, days, total } = model.triage(state.docs);
+  const watch = keys.length ? keys : ["triage"];
+  const wrong = status.sources[model.SEAT_USAGE]
+    || (watch.some((k) => status.refused.includes(`${model.SEAT_USAGE}control.${k}`)) && "it is not what its contract says");
+  const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, value));
+  const seatFacts = seats.map((s) => {
+    const running = s.since ? model.ago(s.since, now(), LEAST) : "";
+    const last = !running && s.lastEnded ? clock(s.lastEnded) : "";
+    return fact(seats.length > 1 ? `Seat ${s.name}` : "Seat",
+      h("code", null, s.name), " ", badge(s.mark, s.says),
+      running ? h("small", { title: clock(s.since) }, `running for ${running}`) : null,
+      s.heldReason ? h("small", null, s.heldReason) : null,
+      last ? h("small", { title: last }, `last pass ${last}`) : null);
+  });
+  const summary = seats.length || total ? h("dl", { class: "facts" },
+    seatFacts,
+    total ? [
+      fact("Passes", String(total.passes), h("small", null, some(days.length, "day"))),
+      fact("Total cost", total.cost.says, total.cost.tokens ? h("small", null, total.cost.tokens) : null),
+      fact("Per pass", total.perPass.says, total.perPass.tokens ? h("small", null, total.perPass.tokens) : null),
+    ] : null) : null;
+  return h("section", { "data-part": "triage" },
+    h("h2", null, "What triage costs ", h("small", null, "passes by day in UTC")),
+    wrong ? [
+      seatFacts.length ? h("dl", { class: "facts" }, seatFacts) : null,
+      h("p", { class: "empty card" }, `The triage usage cannot be shown: ${wrong}`),
+    ] : [
+      summary,
+      days.length ? [
+        triageTable(days.slice(0, DAYS)),
+        days.length > DAYS ? fold("triage days", some(days.length - DAYS, "older day"), triageTable(days.slice(DAYS))) : null,
+      ] : h("p", { class: "empty card" }, "No triage pass is counted yet."),
+    ]);
+}
+
 function rulesView() {
   const { status } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
@@ -718,6 +764,7 @@ function rulesView() {
       wrong ? unread() : limits.length
         ? table(["Limit", "Value", "Key"], limits.map(limitRow), "limits")
         : h("p", { class: "empty card" }, "No fleet limit is configured.")),
+    triagePart(),
   ];
 }
 

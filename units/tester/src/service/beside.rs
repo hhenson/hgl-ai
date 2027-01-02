@@ -112,11 +112,7 @@ impl Worker {
             let names: Vec<_> = left
                 .iter()
                 .map(|held| held.build.as_str())
-                .chain(
-                    legacy
-                        .iter()
-                        .filter_map(|path| path.file_name().and_then(|name| name.to_str())),
-                )
+                .chain(legacy.iter().map(String::as_str))
                 .collect();
             tracing::info!(runs = %names.join(" "), "no work until these have ended");
             for held in left {
@@ -137,9 +133,9 @@ impl Worker {
                     }
                 }
             }
-            for path in legacy {
-                if let Err(e) = hgl_ai_kit::standby::FileLock::wait(path).await {
-                    tracing::warn!(%e, "cannot see whether a former tester's run has ended");
+            for id in legacy {
+                if let Err(e) = self.lane.live.wait_legacy(&id).await {
+                    tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
                     pause(clock.as_ref()).await;
                 }
             }
@@ -185,17 +181,41 @@ impl Worker {
             });
             let id = held.build.clone();
             let clock = h.clock();
-            let left = tokio::select! {
-                biased;
-                () = &mut stopped => return,
-                left = held.released() => left,
-                () = worker.free_place(clock.as_ref(), &id) => unreachable!(),
-            };
-            let left = match left {
-                Ok(left) => left,
-                Err(e) => {
-                    tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
-                    return;
+            let mut current = Some(held);
+            let left = loop {
+                let held = match current.take() {
+                    Some(held) => held,
+                    None => match worker.lane.live.others() {
+                        Ok(others) => match others.held.into_iter().find(|h| h.build == id) {
+                            Some(held) => held,
+                            None => break None,
+                        },
+                        Err(e) => {
+                            tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
+                            tokio::select! {
+                                biased;
+                                () = &mut stopped => return,
+                                () = pause(clock.as_ref()) => continue,
+                            }
+                        }
+                    },
+                };
+                let released = tokio::select! {
+                    biased;
+                    () = &mut stopped => return,
+                    released = held.released() => released,
+                    () = worker.free_place(clock.as_ref(), &id) => unreachable!(),
+                };
+                match released {
+                    Ok(left) => break left,
+                    Err(e) => {
+                        tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
+                        tokio::select! {
+                            biased;
+                            () = &mut stopped => return,
+                            () = pause(clock.as_ref()) => {}
+                        }
+                    }
                 }
             };
             let cleared = loop {
