@@ -322,17 +322,8 @@ async fn held(
             limit,
         )?;
         record::reset_audit(&ck.dir);
-        launch::launch(
-            env,
-            &handler,
-            &ck.dir,
-            fitted.prompt,
-            idle,
-            out,
-            control,
-            &mut run,
-        )
-        .await
+        let prompt = fitted.prompt;
+        launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     };
     if let Err(e) = launched.await {
         run.failed(e);

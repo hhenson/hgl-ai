@@ -1976,17 +1976,8 @@ async fn run_held(
             shown_given = Some(fitted.given);
             record::reset_audit(&ck.dir);
             ck.forget_given(j)?;
-            launch::launch(
-                env,
-                &handler,
-                &ck.dir,
-                fitted.prompt,
-                idle,
-                out,
-                control,
-                &mut run,
-            )
-            .await
+            let prompt = fitted.prompt;
+            launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
         if let Err(e) = launched.await {
             run.failed(e);
@@ -2381,20 +2372,10 @@ async fn review_turn(
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
     let diff = scope.render_diff(&ck.trees, review, limit)?;
     let base_text = prompt::start(&base);
-    let fitted = match review.kind {
-        Kind::Review => {
-            let given = prior.given.get(&j.session_name());
-            prompt::review_fitted(
-                j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
-            )?
-        }
-        Kind::Signoff => prompt::signoff_fitted(
-            j, review, &scope, &limits, relay, &base_text, &diff, &ck.dir, limit,
-        )?,
-        Kind::Read => prompt::read_fitted(
-            j, review, &scope, &limits, relay, &base_text, &diff, &ck.dir, limit,
-        )?,
-    };
+    let given = prior.given.get(&j.session_name());
+    let fitted = prompt::review_fitted(
+        j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
+    )?;
     let prepared = prepared::request(
         (&j.turn_id, j.binding.number),
         false,
@@ -2408,17 +2389,9 @@ async fn review_turn(
     }
     ck.forget_given(j)?;
     let mut run = Run::default();
-    if let Err(e) = launch::launch(
-        env,
-        &handler,
-        &ck.dir,
-        fitted.prompt,
-        idle,
-        out,
-        control,
-        &mut run,
-    )
-    .await
+    let prompt = fitted.prompt;
+    if let Err(e) =
+        launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     {
         run.failed(e);
     }

@@ -90,16 +90,7 @@ pub async fn turn(
     }
     let (limits, relay) = (Limits::read(env), control.bridge.is_some());
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
-    let base_text = prompt::start(&base);
-    let fitted = if j.owners_words() {
-        prompt::said_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
-    } else if j.main_failed() {
-        prompt::main_failure_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
-    } else if j.placed() {
-        prompt::place_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
-    } else {
-        prompt::escalate_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
-    };
+    let fitted = prompt::apart_fitted(j, &limits, relay, &prompt::start(&base), bare.dir(), limit)?;
     // A turn without a topic has no number of a binding, so there is nothing to prepare.
     if !j.taskless()
         && let Some(result) = bare.refused(j, control, session(j)).await

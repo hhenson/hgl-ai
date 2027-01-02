@@ -456,10 +456,18 @@ pub(crate) fn review_fitted(
     dir: &Path,
     limit: PromptLimit,
 ) -> Result<Fitted> {
-    review_draft(j, r, scope, given, limits, relay)
+    let draft = match r.kind {
+        crate::review::Kind::Review => review_draft(j, r, scope, given, limits, relay),
+        crate::review::Kind::Signoff => signoff_draft(j, r, scope, limits, relay),
+        crate::review::Kind::Read => read_draft(j, r, scope, limits, relay),
+    };
+    let before = (r.kind == crate::review::Kind::Review)
+        .then_some(given)
+        .flatten();
+    draft
         .with_base(base)
         .with_tail(diff)
-        .fit(dir, j, given, limit)
+        .fit(dir, j, before, limit)
 }
 
 fn review_draft(
@@ -674,24 +682,6 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
     signoff_draft(j, r, scope, limits, relay).render_unbounded()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn signoff_fitted(
-    j: &Job,
-    r: &Review,
-    scope: &Scope,
-    limits: &Limits,
-    relay: bool,
-    base: &str,
-    diff: &str,
-    dir: &Path,
-    limit: PromptLimit,
-) -> Result<Fitted> {
-    signoff_draft(j, r, scope, limits, relay)
-        .with_base(base)
-        .with_tail(diff)
-        .fit(dir, j, None, limit)
-}
-
 fn signoff_draft(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> Draft {
     let b = &j.binding;
     let mut s = String::new();
@@ -839,13 +829,8 @@ fn debug_draft(
     context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), false)
 }
 
-/// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
-#[cfg(test)]
-pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
-    escalate_draft(j, limits, relay).render_unbounded()
-}
-
-pub(crate) fn escalate_fitted(
+/// A control seat's turn without a checkout (`escalate`, `main_failure`, `place`, or `said`).
+pub(crate) fn apart_fitted(
     j: &Job,
     limits: &Limits,
     relay: bool,
@@ -853,9 +838,22 @@ pub(crate) fn escalate_fitted(
     dir: &Path,
     limit: PromptLimit,
 ) -> Result<Fitted> {
-    escalate_draft(j, limits, relay)
-        .with_base(base)
-        .fit(dir, j, None, limit)
+    let draft = if j.owners_words() {
+        said_draft(j, limits, relay)
+    } else if j.main_failed() {
+        main_failure_draft(j, limits, relay)
+    } else if j.placed() {
+        place_draft(j, limits, relay)
+    } else {
+        escalate_draft(j, limits, relay)
+    };
+    draft.with_base(base).fit(dir, j, None, limit)
+}
+
+/// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
+#[cfg(test)]
+pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
+    escalate_draft(j, limits, relay).render_unbounded()
 }
 
 fn escalate_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
@@ -875,19 +873,6 @@ pub fn main_failure(j: &Job, limits: &Limits, relay: bool) -> String {
     main_failure_draft(j, limits, relay).render_unbounded()
 }
 
-pub(crate) fn main_failure_fitted(
-    j: &Job,
-    limits: &Limits,
-    relay: bool,
-    base: &str,
-    dir: &Path,
-    limit: PromptLimit,
-) -> Result<Fitted> {
-    main_failure_draft(j, limits, relay)
-        .with_base(base)
-        .fit(dir, j, None, limit)
-}
-
 fn main_failure_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
     let why = "Steps or tests failed in a full run of main, as the note below says. The note names no task. It";
     let commands = relay.then(|| crate::relay::commands(&j.role, limits));
@@ -900,19 +885,6 @@ fn main_failure_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
 #[cfg(test)]
 pub fn place(j: &Job, limits: &Limits, relay: bool) -> String {
     place_draft(j, limits, relay).render_unbounded()
-}
-
-pub(crate) fn place_fitted(
-    j: &Job,
-    limits: &Limits,
-    relay: bool,
-    base: &str,
-    dir: &Path,
-    limit: PromptLimit,
-) -> Result<Fitted> {
-    place_draft(j, limits, relay)
-        .with_base(base)
-        .fit(dir, j, None, limit)
 }
 
 fn place_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
@@ -974,19 +946,6 @@ fn text_rules(j: &Job, s: &mut String) {
 #[cfg(test)]
 pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     said_draft(j, limits, relay).render_unbounded()
-}
-
-pub(crate) fn said_fitted(
-    j: &Job,
-    limits: &Limits,
-    relay: bool,
-    base: &str,
-    dir: &Path,
-    limit: PromptLimit,
-) -> Result<Fitted> {
-    said_draft(j, limits, relay)
-        .with_base(base)
-        .fit(dir, j, None, limit)
 }
 
 fn said_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
@@ -1522,24 +1481,6 @@ pub fn triage(j: &Job, limits: &Limits, commit: &str) -> String {
 #[cfg(test)]
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     read_draft(j, r, scope, limits, relay).render_unbounded()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn read_fitted(
-    j: &Job,
-    r: &Review,
-    scope: &Scope,
-    limits: &Limits,
-    relay: bool,
-    base: &str,
-    diff: &str,
-    dir: &Path,
-    limit: PromptLimit,
-) -> Result<Fitted> {
-    read_draft(j, r, scope, limits, relay)
-        .with_base(base)
-        .with_tail(diff)
-        .fit(dir, j, None, limit)
 }
 
 fn read_draft(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> Draft {

@@ -455,10 +455,10 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    fn render_full(job: &Job, limits: &Limits) -> String {
+    fn with_author_context<R>(job: &Job, limits: &Limits, f: impl FnOnce(Context<'_>) -> R) -> R {
         let file = json!({"branch": "topic"});
         let elsewhere = BTreeMap::new();
-        build(Context {
+        f(Context {
             job,
             file: &file,
             held: None,
@@ -478,32 +478,12 @@ mod tests {
         })
     }
 
+    fn render_full(job: &Job, limits: &Limits) -> String {
+        with_author_context(job, limits, build)
+    }
+
     fn fit_author(job: &Job, limits: &Limits, dir: &Path, limit: PromptLimit) -> Result<Fitted> {
-        let file = json!({"branch": "topic"});
-        let elsewhere = BTreeMap::new();
-        build_fitted(
-            Context {
-                job,
-                file: &file,
-                held: None,
-                refresh: None,
-                formatted: None,
-                format_errors: None,
-                unsent: None,
-                passed: None,
-                pass: None,
-                elsewhere: &elsewhere,
-                build: None,
-                merge: None,
-                ready: &Ask::Plain,
-                given: None,
-                limits,
-                relay: false,
-            },
-            "",
-            dir,
-            limit,
-        )
+        with_author_context(job, limits, |c| build_fitted(c, "", dir, limit))
     }
 
     fn note(id: &str, kind: &str, text: &str) -> Value {
