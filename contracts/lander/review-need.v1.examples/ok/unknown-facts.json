@@ -1,0 +1,25 @@
+{
+  "rule": "other-family",
+  "path": "any",
+  "stage": "final",
+  "role": "review-final",
+  "last": true,
+  "accepts": {
+    "who": {},
+    "proof": ["key"],
+    "writers_count": true,
+    "wrote": {"unknown": "no bound ledger"},
+    "family_not": [
+      {"by": "signers", "names": {"unknown": "sign-off read failed"}}
+    ],
+    "seat_not": [],
+    "main": "any",
+    "carry": [],
+    "after": [{"stage": "first", "seq": null}],
+    "after_finding": {"unknown": "threads unread"},
+    "early": []
+  },
+  "refused": [
+    {"seq": 7, "seat": "", "cause": {"proof": {"refused": "no review registry configured"}}}
+  ]
+}

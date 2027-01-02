@@ -46,6 +46,7 @@ async fn a_request_deadline_kills_and_reaps_the_group_leader() {
 /// holds the claim and signals readiness only once the lock is held.
 #[tokio::test]
 async fn a_follow_deadline_releases_the_nested_groups_claim() {
+    use kit::standby::FileLock as PathLock;
     use std::os::unix::process::CommandExt;
     const MODE: &str = "BRIDGE_TEST_FOLLOW_GROUP";
     let exe = std::env::current_exe().unwrap();
@@ -61,7 +62,7 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
             panic!("nested group ended early {status}");
         }
         Ok("nested") => {
-            let _claim = FileLock::try_exclusive(std::path::Path::new("claim"))
+            let _claim = PathLock::try_lock(std::path::Path::new("claim"))
                 .unwrap()
                 .unwrap();
             let _ready = std::os::unix::net::UnixStream::connect("ready").unwrap();
@@ -115,7 +116,7 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
                     }
                 }
                 let claim = dir.path().join("claim");
-                assert!(!FileLock::is_free(&claim).unwrap());
+                assert!(!PathLock::is_free(&claim).unwrap());
                 let (mut successor, _) = service::tests::maintenance().await;
                 successor.opts.data_dir = dir.path().into();
                 let task = json!({"repo":"demo","issue":40});
@@ -130,7 +131,7 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
                 let stop =
                     sessions.terminate("follow", &mut slot, &clock, chrono::Duration::zero());
                 let retry = async {
-                    assert!(!FileLock::is_free(&claim).unwrap());
+                    assert!(!PathLock::is_free(&claim).unwrap());
                     assert!(admission.hold(&successor.bus).await.is_none());
                     let leader = sessions.leaders.lock().unwrap()["follow"].clone();
                     sessions
@@ -145,7 +146,7 @@ async fn a_follow_deadline_releases_the_nested_groups_claim() {
                 keep_reserved((lock, active), first, stop, retry).await;
                 assert!(expired.await.unwrap().is_err());
                 assert!(admission.hold(&successor.bus).await.unwrap().tree.is_some());
-                assert!(FileLock::is_free(&claim).unwrap());
+                assert!(PathLock::is_free(&claim).unwrap());
             }
         }
     }
