@@ -16,6 +16,13 @@ use ways::{Fit, Refused};
 
 pub(crate) type Hosts = Map<String, Host>;
 
+#[derive(Default)]
+struct RoundHosts {
+    read: bool,
+    hosts: Hosts,
+    unreadable: Vec<String>,
+}
+
 /// Where install stages its own command, in the home of a login (units/install).
 const INSTALLER: &str = ".local/bin/v3/units/install/bin/hgl-ai-install";
 
@@ -393,7 +400,8 @@ impl Deploy {
         if before.is_some_and(|before| before == json!(p)) {
             return Ok(());
         }
-        if round && let Err(e) = self.round(h, &mut p).await {
+        let mut seen = RoundHosts::default();
+        if round && let Err(e) = self.round(h, &mut p, &mut seen).await {
             if let Some(r) = e.downcast_ref::<Replaced>() {
                 r.recover(&mut p);
             }
@@ -405,7 +413,10 @@ impl Deploy {
             p.name_ways(&fits);
         }
         self.proof(h).relieve(&mut p).await?;
-        p.save(h, rev).await?;
+        let saved = p.save(h, rev).await?;
+        if round && seen.read {
+            conclusion::sync(h, &self.schemas, &p, &seen.hosts, &seen.unreadable, saved).await?;
+        }
         self.looked.fetch_or(round, Ordering::Relaxed);
         Ok(())
     }
@@ -497,7 +508,7 @@ impl Deploy {
         Ok(blocked)
     }
 
-    async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
+    async fn round(&self, h: &dyn Hub, p: &mut Plan, seen: &mut RoundHosts) -> Result<()> {
         if let Some(path) = &self.options.file {
             p.take_settings(path);
         }
@@ -509,11 +520,10 @@ impl Deploy {
         p.targets.clear();
         p.would = None;
         p.last_round = stamp(h);
-        let mut hosts = Hosts::new();
-        let mut unreadable = Vec::new();
         let limits = p.limits.values;
         let reports = proof.hosts().await?.into_iter();
         let reports: Vec<_> = reports.map(|(host, r)| (host, r.ok())).collect();
+        seen.read = true;
         // Before health, which counts no newer version as behind.
         let readable = || {
             let all = reports.iter();
@@ -530,33 +540,35 @@ impl Deploy {
                 .observe(&host, record.as_ref(), &p.main, &wanted, now, &limits);
             match record {
                 Some(host_doc) => {
-                    hosts.insert(host, host_doc);
+                    seen.hosts.insert(host, host_doc);
                 }
-                None => unreadable.push(host),
+                None => seen.unreadable.push(host),
             }
         }
+        let hosts = &seen.hosts;
+        let unreadable = &seen.unreadable;
         p.health
             .retain(|name| hosts.contains_key(name) || unreadable.iter().any(|u| u == name));
         // First of all: what stops the round below can be the flight's own host.
-        p.decide_end(&hosts, &unreadable, h.clock().now());
-        p.settle_ended(&hosts, &unreadable);
-        p.take_lost(&hosts, &stamp(h));
+        p.decide_end(hosts, unreadable, h.clock().now());
+        p.settle_ended(hosts, unreadable);
+        p.take_lost(hosts, &stamp(h));
         p.drop_ends(h).await?;
-        let pin_block = self.pin_repairs(h, p, &hosts).await?;
+        let pin_block = self.pin_repairs(h, p, hosts).await?;
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
             unreadable.join(", ")
         );
-        p.finish_rolls(&hosts);
+        p.finish_rolls(hosts);
         for host in hosts.values() {
             for unit in host.units.keys() {
                 let platforms = p.targets.entry(unit.clone()).or_default();
                 platforms.insert(host.platform.clone());
             }
         }
-        proof.prune(p, &hosts).await?;
-        let newest = prune::newest_order(&hosts);
+        proof.prune(p, hosts).await?;
+        let newest = prune::newest_order(hosts);
         if newest > p.orders {
             p.drop_old_overrides(newest, &stamp(h));
         }
@@ -654,14 +666,14 @@ impl Deploy {
                 return Ok(());
             }
             p.cancelled.remove(&op.unit);
-            p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
+            p.rolled(&op, request.as_deref(), hosts, &stamp(h));
             // It was carried out before, also on the other hosts. What they have now came
             // after it.
             if let (Some(why), Some(id)) = (spent, request) {
                 p.close(&id, &why, &stamp(h));
             }
         }
-        p.close_requests(&hosts, h.clock().now());
+        p.close_requests(hosts, h.clock().now());
         // The end of an order or of a request can have changed what is wanted.
         if p.wanted != sought {
             proof.find_installed(p, hosts.values()).await;
@@ -678,7 +690,7 @@ impl Deploy {
                 let ordinary = r.signed.is_none() && r.force.is_none();
                 if !ordinary
                     || r.set_at.is_none()
-                    || proof.admit(p, &r.unit, None, &hosts).await.is_ok()
+                    || proof.admit(p, &r.unit, None, hosts).await.is_ok()
                 {
                     first = n;
                     break;
@@ -727,7 +739,7 @@ impl Deploy {
         let rules = self.schemas.order_rules(h).await?.value;
         let now = stamp(h);
         let fleet = Fleet {
-            hosts: &hosts,
+            hosts,
             rules: &rules,
             now: &now,
             request,
@@ -747,7 +759,7 @@ impl Deploy {
                 if signed_target.is_none() {
                     p.set_target(id);
                     // Where every host has it by now, the request ends in this round.
-                    p.finish_rolls(&hosts);
+                    p.finish_rolls(hosts);
                 }
             }
             let units: Vec<_> = if let Some(op) = signed_target {
@@ -769,7 +781,7 @@ impl Deploy {
 
             let mut release = Release::default();
             for unit in units {
-                match proof.admit(p, &unit, signed_target, &hosts).await {
+                match proof.admit(p, &unit, signed_target, hosts).await {
                     Ok((entry, fingerprint)) => {
                         proofs.insert(unit.clone(), fingerprint);
                         release.units.insert(unit, entry);
@@ -788,7 +800,7 @@ impl Deploy {
             }
             p.release = release;
         }
-        let orders = prune::next_order(p, &hosts)?;
+        let orders = prune::next_order(p, hosts)?;
         let picks = admit::next_orders(p, &fleet);
         for pick in &picks {
             if let Some(why) = &pick.cancelled {
@@ -839,7 +851,7 @@ impl Deploy {
             let judged = match refused {
                 Some(why) => Err(why),
                 None if forced => Ok(Set::new()),
-                None => proof.compatible(&op, &hosts, p).await,
+                None => proof.compatible(&op, hosts, p).await,
             };
             let contracts = match judged {
                 Ok(contracts) => contracts,
@@ -864,7 +876,7 @@ impl Deploy {
             // Last of all, so that only an order that is due changes the hub.
             let given = match &self.installer {
                 Some(_) if held => Ok(()),
-                Some(installer) => proof.give_rights(installer.as_ref(), p, &hosts, &op).await,
+                Some(installer) => proof.give_rights(installer.as_ref(), p, hosts, &op).await,
                 None => Err(anyhow::anyhow!(
                     "no `installer` in [deploy], so nobody can give {unit} its rights on the hub"
                 )),
