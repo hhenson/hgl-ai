@@ -3,6 +3,8 @@
 //! Every operation runs with ambient Git config and hooks disabled so host-level URL
 //! rewrites or user credentials never leak between remotes.
 
+mod memo;
+pub(crate) use memo::preview;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -79,7 +81,7 @@ fn too_large(what: &str, limit: usize) -> anyhow::Error {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum StdoutLimit {
     /// Fail with [TooLarge] once stdout passes this many bytes.
     Exact(usize),
@@ -108,8 +110,18 @@ pub struct Pushed {
     pub taken: bool,
     /// Git saw another old value and sent nothing.
     pub stale: bool,
-    /// The error output, with the lines of the remote's hooks.
+    /// Only a safe diagnostic may be displayed.
     pub output: String,
+    /// Untrusted stderr, for receiver protocol parsing only.
+    pub(crate) receiver: String,
+}
+
+#[cfg(feature = "integration")]
+impl Pushed {
+    /// The structured refusal for this attempt, if the receiver sent one.
+    pub fn refusal(&self, nonce: &str) -> Option<crate::attempt::Refusal> {
+        crate::attempt::Refusal::read(&self.receiver, nonce)
+    }
 }
 
 pub(super) enum PushStatus {
@@ -166,6 +178,75 @@ pub struct GitEndpoint {
     pub auth: GitAuth,
 }
 
+fn remote_cause(stderr: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    for (cause, patterns) in [
+        (
+            "name resolution failed",
+            &[
+                "could not resolve host",
+                "could not resolve hostname",
+                "name or service not known",
+            ][..],
+        ),
+        (
+            "authentication failed",
+            &[
+                "authentication failed",
+                "could not read username",
+                "returned error: 401",
+                "permission denied (publickey)",
+            ],
+        ),
+        (
+            "access denied",
+            &["returned error: 403", "permission denied"],
+        ),
+        (
+            "certificate check failed",
+            &["certificate verify failed", "ssl certificate problem"],
+        ),
+        (
+            "connection failed",
+            &[
+                "connection refused",
+                "failed to connect",
+                "connection timed out",
+            ],
+        ),
+        (
+            "repository unavailable",
+            &[
+                "repository not found",
+                "does not appear to be a git repository",
+            ],
+        ),
+    ] {
+        if patterns.iter().any(|&pattern| text.contains(pattern)) {
+            return cause;
+        }
+    }
+    "unknown remote failure"
+}
+
+#[cfg(test)]
+#[test]
+fn only_known_git_causes_leave_the_process() {
+    for (stderr, cause) in [
+        (
+            "fatal: Authentication failed for 'private'",
+            "authentication failed",
+        ),
+        (
+            "fatal: Could not resolve host: private",
+            "name resolution failed",
+        ),
+        ("remote: private", "unknown remote failure"),
+    ] {
+        assert_eq!(remote_cause(stderr.as_bytes()), cause);
+    }
+}
+
 impl GitEndpoint {
     pub fn unauthenticated(url: impl Into<String>) -> Self {
         Self {
@@ -177,8 +258,9 @@ impl GitEndpoint {
 
 /// Isolated bare Git workspace used for forge landings and release-back Git operations.
 pub struct GitWorkspace {
+    memo: memo::Memo,
     dir: tempfile::TempDir,
-    disable_authenticated_redirects: bool,
+    landing_urls: Option<(String, String)>,
     timeout: Duration,
     /// See [Self::was_cut].
     cut: AtomicBool,
@@ -190,8 +272,9 @@ impl GitWorkspace {
         let dir =
             tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
         let ws = Self {
+            memo: Default::default(),
             dir,
-            disable_authenticated_redirects: false,
+            landing_urls: None,
             timeout: GIT_TIMEOUT,
             cut: AtomicBool::new(false),
         };
@@ -202,10 +285,28 @@ impl GitWorkspace {
 
     /// The primary must stay at the checked repository, even on the same origin.
     /// The unauthenticated staging mirror retains normal Git transport behavior.
-    pub(super) async fn for_landing() -> Result<Self> {
+    pub(super) async fn for_landing(forge: &GitEndpoint, mirror: &GitEndpoint) -> Result<Self> {
         let mut ws = Self::new().await?;
-        ws.disable_authenticated_redirects = true;
+        ws.landing_urls = Some((forge.url.clone(), mirror.url.clone()));
         Ok(ws)
+    }
+
+    fn failure(&self, endpoint: &GitEndpoint, command: &str, out: &Output) -> anyhow::Error {
+        let role = match &self.landing_urls {
+            Some((forge, _)) if *forge == endpoint.url => "forge",
+            Some((_, mirror)) if *mirror == endpoint.url => "mirror",
+            _ => "remote",
+        };
+        let verb = match command {
+            "ls-remote" | "push" | "fetch" => command,
+            _ => "command",
+        };
+        invalid(format!(
+            "git {verb} failed on {} ({}, {})",
+            role,
+            out.status,
+            remote_cause(&out.stderr)
+        ))
     }
 
     /// How long each command has from now on.
@@ -229,13 +330,17 @@ impl GitWorkspace {
             .await
     }
 
-    async fn exec_limited(
+    async fn execute(
         &self,
         cmd: tokio::process::Command,
         stdin: Option<&[u8]>,
         name: &str,
         limit: StdoutLimit,
     ) -> Result<Output> {
+        #[cfg(all(test, unix))]
+        if let Ok(result) = COUNTING.try_with(|run| run(&cmd, stdin, name)) {
+            return result;
+        }
         let done = exec_with_timeout(cmd, stdin, name, self.timeout, limit).await;
         if !done.as_ref().is_ok_and(|out| out.status.code().is_some()) {
             self.cut.store(true, Ordering::Relaxed);
@@ -381,23 +486,37 @@ impl GitWorkspace {
         remote_ref: &str,
         local_ref: &str,
     ) -> Result<Option<String>> {
+        self.fetch_ref(endpoint, remote_ref, local_ref, &[]).await
+    }
+
+    /// [Self::fetch_ref_history] without the history: only the files of its commit can be
+    /// read. For a workspace of its own, as a shallow one proves no ancestry.
+    pub(crate) async fn fetch_ref_files(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> Result<Option<String>> {
+        let shallow = ["--depth=1"];
+        self.fetch_ref(endpoint, remote_ref, local_ref, &shallow)
+            .await
+    }
+
+    async fn fetch_ref(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+        options: &[&str],
+    ) -> Result<Option<String>> {
         if self.remote_ref(endpoint, remote_ref).await?.is_none() {
             return Ok(None);
         }
         let refspec = format!("+{remote_ref}:{local_ref}");
-        self.run_checked(
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--",
-                &endpoint.url,
-                &refspec,
-            ],
-            Some(endpoint),
-            None,
-        )
-        .await?;
+        let mut args = vec!["fetch", "--quiet", "--no-tags"];
+        args.extend(options);
+        args.extend(["--", &endpoint.url, &refspec]);
+        self.run_checked(&args, Some(endpoint), None).await?;
         self.resolve_commit(local_ref).await.map(Some)
     }
 
@@ -482,7 +601,7 @@ impl GitWorkspace {
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
             Ok(PushStatus::Rejected)
         } else {
-            Err(invalid("git push failed"))
+            Err(self.failure(endpoint, "push", &out))
         }
     }
 
@@ -517,7 +636,12 @@ impl GitWorkspace {
         Ok(Pushed {
             taken: out.status.success(),
             stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
-            output: String::from_utf8_lossy(&out.stderr).into_owned(),
+            output: if out.status.success() {
+                String::new()
+            } else {
+                self.failure(endpoint, "push", &out).to_string()
+            },
+            receiver: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
 
@@ -544,13 +668,22 @@ impl GitWorkspace {
         endpoint: &GitEndpoint,
         pattern: &str,
     ) -> Result<Vec<(String, String)>> {
-        let ls = self
-            .run_checked(
-                &["ls-remote", "--", &endpoint.url, pattern],
-                Some(endpoint),
-                None,
-            )
-            .await?;
+        self.remote_refs_of(endpoint, &[pattern]).await
+    }
+
+    /// The same for several patterns in one question. Without a pattern there is none, as Git
+    /// would answer with every ref.
+    pub async fn remote_refs_of(
+        &self,
+        endpoint: &GitEndpoint,
+        patterns: &[&str],
+    ) -> Result<Vec<(String, String)>> {
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["ls-remote", "--", &endpoint.url];
+        args.extend(patterns);
+        let ls = self.run_checked(&args, Some(endpoint), None).await?;
         let mut out = Vec::new();
         for line in ls.lines() {
             let Some((sha, name)) = line.trim().split_once('\t') else {
@@ -824,10 +957,11 @@ impl GitWorkspace {
     ) -> Result<String> {
         let out = self.run_raw(args, endpoint, stdin).await?;
         if !out.status.success() {
-            return Err(invalid(format!(
-                "git {} failed",
-                args.first().copied().unwrap_or("command")
-            )));
+            let command = args.first().copied().unwrap_or("command");
+            if let Some(remote) = endpoint {
+                return Err(self.failure(remote, command, &out));
+            }
+            return Err(invalid(format!("git {command} failed")));
         }
         String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))
     }
@@ -839,6 +973,9 @@ impl GitWorkspace {
         stdin: Option<&[u8]>,
     ) -> Result<Output> {
         let mut cmd = self.base_command(endpoint)?;
+        if endpoint.is_some() {
+            cmd.env("LC_ALL", "C");
+        }
         cmd.args(args);
         let name = args.first().copied().unwrap_or("command");
         self.exec(cmd, stdin, name).await
@@ -916,7 +1053,7 @@ impl GitWorkspace {
             && let GitAuth::HttpAuthHeader(header) = &ep.auth
             && let Some(origin) = http_origin(&ep.url)?
         {
-            if self.disable_authenticated_redirects {
+            if self.landing_urls.is_some() {
                 cmd.args(["-c", "http.followRedirects=false"]);
             }
             cmd.env("GIT_CONFIG_COUNT", "1")
@@ -1322,4 +1459,38 @@ pub fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<S
         }
     }
     Ok(found)
+}
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(crate) static COUNTING: fn(&tokio::process::Command,Option<&[u8]>,&str)->Result<Output>;
+}
+
+/// `ls-remote` without a pattern lists every ref, which can be more than is read.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn no_pattern_asks_the_remote_for_no_ref() {
+    fn git(cmd: &tokio::process::Command, _: Option<&[u8]>, name: &str) -> Result<Output> {
+        let last = cmd.as_std().get_args().last();
+        let stdout = match (name, last.and_then(|arg| arg.to_str())) {
+            ("ls-remote", Some("refs/pull/1/head")) => {
+                format!("{}\trefs/pull/1/head\n", "a".repeat(40))
+            }
+            ("ls-remote", _) => return Err(TooLarge(MOST_STDOUT).into()),
+            _ => String::new(),
+        };
+        Ok(Output {
+            status: Default::default(),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+    let asked = COUNTING.scope(git, async {
+        let ws = GitWorkspace::new().await?;
+        let forge = GitEndpoint::unauthenticated("forge");
+        let one = ws.remote_refs_of(&forge, &["refs/pull/1/head"]).await?;
+        assert_eq!(one, [("refs/pull/1/head".to_owned(), "a".repeat(40))]);
+        ws.remote_refs_of(&forge, &[]).await
+    });
+    assert!(asked.await.unwrap().is_empty());
 }

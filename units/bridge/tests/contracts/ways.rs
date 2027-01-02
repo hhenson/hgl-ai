@@ -154,7 +154,7 @@ async fn a_stopped_bridge_refuses_to_deliver_and_still_drops() {
     done(&h, "r3", override_of("drop", at("first", now))).await;
     beat(&h).await;
     h.ack(&place).await;
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -450,7 +450,7 @@ async fn no_way_acts_on_a_wake_that_its_seat_gave_up() {
     let mut ended = h.events("evt.bridge.note");
     ended.retain(|m| m.body["state"] == "ended");
     assert_eq!(ended.len(), 1);
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -679,7 +679,7 @@ async fn a_ready_after_the_closure_of_its_task_is_refused_under_a_hold() {
     let why = refused(&h, "r1", ready_at(H1, None)).await;
     assert!(why.contains("the task is over"), "{why}");
     assert_eq!(h.doc(DOC).await["overrides"][0]["outcome"], "refused");
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     assert!(h.events("evt.bridge.turn").is_empty());
     running.stop().await.unwrap();
     h.check();
@@ -695,7 +695,7 @@ async fn a_stopped_bridge_refuses_a_ready() {
     h.state("stopped", None).await;
     let why = refused(&h, "r1", ready_at(H1, None)).await;
     assert!(why.contains("restart it, then ask anew"), "{why}");
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     assert!(h.events("evt.bridge.turn").is_empty());
     running.stop().await.unwrap();
     h.check();
@@ -944,7 +944,7 @@ async fn a_topics_note_moved_in_the_pass_that_takes_it_stays_under_the_seats_hol
     beat(&h).await;
     beat(&h).await;
     assert!(!ever(&h, &doc, |d| d.get("end").is_some()));
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -963,7 +963,7 @@ async fn health_lists_a_note_that_a_hold_of_its_topic_keeps() {
     let row = listed(&h).await;
     let why = "topic.desk.demo.12 is held by hold 7 (maintenance): one --at none";
     assert!(row.contains(why), "{row}");
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }

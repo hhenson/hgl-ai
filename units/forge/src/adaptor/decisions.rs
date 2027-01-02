@@ -4,14 +4,13 @@
 //! each issue. One that cannot be written is owed: the health check names it, and a skip
 //! ends it as it ends a deferred Ready.
 use super::{
-    ForgejoForge, Ingress,
+    ForgejoForge, Ingress, comments,
     due::{Due, Job, Trouble},
     figures::Source,
-    landings,
-    missed::{Missed, Which, create},
+    missed::{Missed, Scan, Which, create},
     ready,
 };
-use crate::{fact::digest, http::Method};
+use crate::fact::digest;
 use hgl_ai_kit::{
     Check, Doc, Handled, Hub, HubError, Message, Place, Revision, Time, hub::is_repo,
 };
@@ -35,7 +34,7 @@ const PLACED: &str = "doc.forge.decided.";
 /// How far the events of each kind are saved: a start reads on from there.
 const DECISIONS: &str = "doc.forge.decisions";
 const ANSWERS: &str = "doc.forge.answers";
-const RULES: &str = "doc.rules.rules";
+use super::rules::RECORD as RULES;
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
@@ -332,13 +331,20 @@ impl<'a> Words<'a> {
         // One with no answer can still arrive for so long, also after the forge has read
         // its answer to this question. So the time before the question counts.
         let read_at = self.hub.clock().now();
-        match lacking(ingress, on, &marker(&begun.event)).await {
+        let marker = marker(&begun.event);
+        match lacking(ingress, self.hub, on, &marker).await {
             Ok(None) => {
                 // The copy can have read the issue before the forge showed the comment.
                 ingress.changed(&on.repo, on.issue);
                 Ok(true)
             }
             Ok(Some(_)) => {
+                // Somebody can have removed its marker since.
+                let (at, accepted) = ((on.repo.as_str(), on.issue), &ingress.comments);
+                let known = comments::Record::known(self.hub, accepted, at, &marker).await;
+                if known.map_err(|_| UNSURE)? {
+                    return Ok(true);
+                }
                 let dispatched_at = self
                     .known
                     .begun
@@ -551,7 +557,7 @@ struct Open {
 /// What is not settled, by its place in the hub's order. A start finds it in the
 /// documents again.
 pub(super) struct Decisions {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     /// A try and an unskip of one decision take turns, by its key, so that neither goes by a
     /// place or an event's document that the other is about to change.
@@ -762,7 +768,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     }
     let done = match ready::leased(hub, msg).await {
         Ok(true) => return unskip(ingress, hub, msg).await,
-        Ok(false) => save(ingress, hub, msg).await,
+        Ok(false) => save(ingress, hub, msg, None).await,
         Err(stop) => return stop.into(),
     };
     if done.is_err() {
@@ -774,7 +780,12 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 }
 
 // One that comes again changes nothing.
-async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), HubError> {
+async fn save(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    msg: &Message,
+    scan: Option<&mut Scan<'_>>,
+) -> Result<(), HubError> {
     let name = doc_name(&msg.env.id);
     let item = match hub.doc_get(&name).await? {
         Some(doc) => match serde_json::from_value::<Item>(doc.value) {
@@ -785,10 +796,12 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
         },
         None => {
             let item = Item::new(hub, msg, false).await?;
+            super::recovery::mark(hub, &name).await?;
             create(hub, &name, json!(item)).await?;
             item
         }
     };
+    Scan::renew(scan, hub, &name).await?;
     if let Some(entry) = item.entry() {
         ingress.decisions.add(&item, &entry, hub.clock().now());
     }
@@ -799,16 +812,12 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
 /// saved. The consumer does not give one that it passed before these kinds were among its
 /// filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    catch_up(ingress, Which::All).await?;
     let hub = ingress.hub.as_ref();
     let decisions = &ingress.decisions;
-    let unread = |_| crate::invalid("could not read the owner's decisions and answers");
-    for name in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&name).await.map_err(unread)?;
-        let Some(doc) = doc else { continue };
+    for doc in ingress.unfinished(PREFIX).await? {
+        let name = doc.name;
         let item = serde_json::from_value::<Item>(doc.value).ok();
-        if item.as_ref().is_some_and(|item| item.settled) {
-            continue;
-        }
         let entry = |item: Item| Some((item.entry()?, item));
         match item.and_then(entry) {
             Some((entry, item)) => decisions.add(&item, &entry, hub.clock().now()),
@@ -818,21 +827,28 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             }
         }
     }
-    catch_up(ingress, Which::All).await
+    Ok(())
 }
 
 /// Save each event in EVT since the last one of its kind that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the owner's decisions and answers");
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |error: hgl_ai_kit::HubError| {
+        hub.failure(format!(
+            "save decisions recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
     for missed in ingress.decisions.kinds() {
-        let Some(mut scan) = missed.scan(hub, which).await.map_err(unread)? else {
+        let Some(mut scan) = missed.scan(ingress, which).await? else {
             continue;
         };
-        while let Some(msg) = scan.next().await.map_err(unread)? {
+        while let Some(msg) = scan.next().await? {
             // One that is not valid is refused when it is delivered.
             if valid(&msg) {
-                save(ingress, hub, &msg).await.map_err(unread)?;
+                save(ingress, hub, &msg, Some(&mut scan))
+                    .await
+                    .map_err(unread)?;
             }
         }
         scan.finish().await.map_err(unread)?;
@@ -965,7 +981,9 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
             let Ok(new) = Item::new(hub, msg, true).await else {
                 return away();
             };
-            if hub.doc_create(&name, json!(new)).await.is_err() {
+            if super::recovery::mark(hub, &name).await.is_err()
+                || hub.doc_create(&name, json!(new)).await.is_err()
+            {
                 return away();
             }
             match hub.doc_get(&name).await {
@@ -1086,7 +1104,7 @@ async fn record(
             waits = true;
             continue;
         }
-        match lacking(ingress, issue, &marker).await {
+        match sendable(ingress, hub, issue, &marker).await {
             Ok(lacks) => free.push((issue, lacks)),
             Err(why) => {
                 owed.get_or_insert(why);
@@ -1145,9 +1163,9 @@ async fn record(
         };
         let mut words = words.as_mut().filter(|_| !noted);
         match lacks {
-            Some(lacks) => {
+            Some((lacks, sending)) => {
                 let words = words.as_deref_mut().map(|words| (words, of));
-                match post(ingress, &lacks, &text, held.as_deref_mut(), words).await {
+                match post(ingress, &lacks, sending, &text, held.as_deref_mut(), words).await {
                     Ok(()) => (),
                     Err(Failed::Forge(why)) => {
                         owed.get_or_insert(why);
@@ -1192,8 +1210,12 @@ async fn settle(hub: &dyn Hub, name: &str, item: Item, doc: &Doc) -> Result<(), 
         settled: true,
         ..item
     };
-    let saved = hub.doc_update(name, json!(settled), doc.revision).await;
-    saved.map(|_| ()).map_err(|_| HUB)
+    let ticket = super::recovery::ticket(hub, name).await.map_err(|_| HUB)?;
+    hub.doc_update(name, json!(settled), doc.revision)
+        .await
+        .map_err(|_| HUB)?;
+    super::recovery::clear(hub, name, ticket).await;
+    Ok(())
 }
 
 /// The issue that the rules name for a decision that states none.
@@ -1233,8 +1255,10 @@ struct Lacks<'a> {
     path: String,
 }
 
+/// One that is found is confirmed, so it is not sent again if it is removed later.
 async fn lacking<'a>(
     ingress: &'a Ingress,
+    hub: &dyn Hub,
     issue: &'a Issue,
     marker: &str,
 ) -> Result<Option<Lacks<'a>>, String> {
@@ -1248,8 +1272,31 @@ async fn lacking<'a>(
     // marker of their own.
     let last = |body: &str| body.trim_end().lines().next_back() == Some(marker);
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(last);
-    let lacks = Lacks { issue, repo, path };
-    Ok((!rows.iter().any(told)).then_some(lacks))
+    if rows.iter().any(told) {
+        let on = (issue.repo.as_str(), issue.issue);
+        comments::Record::confirm(hub, &ingress.comments, on, marker).await?;
+        return Ok(None);
+    }
+    Ok(Some(Lacks { issue, repo, path }))
+}
+
+/// [`lacking`], and the record by which the comment may be sent now. An error also while an
+/// earlier send of it can still arrive.
+async fn sendable<'a>(
+    ingress: &'a Ingress,
+    hub: &'a dyn Hub,
+    issue: &'a Issue,
+    marker: &str,
+) -> Result<Option<(Lacks<'a>, comments::Record<'a>)>, String> {
+    let read_at = hub.clock().now();
+    let Some(lacks) = lacking(ingress, hub, issue, marker).await? else {
+        return Ok(None);
+    };
+    let on = (issue.repo.as_str(), issue.issue);
+    let settle_s = ingress.writes.settle_s();
+    let accepted = &ingress.comments;
+    let record = comments::Record::missing(hub, accepted, on, marker, read_at, settle_s).await?;
+    Ok(record.map(|record| (lacks, record)))
 }
 
 enum Failed {
@@ -1263,12 +1310,12 @@ enum Failed {
 async fn post(
     ingress: &Ingress,
     lacks: &Lacks<'_>,
+    sending: comments::Record<'_>,
     text: &str,
     mut held: Option<&mut ready::Held<'_>>,
     mut words: Option<(&mut Words<'_>, Of<'_>)>,
 ) -> Result<(), Failed> {
     let Lacks { issue, repo, path } = lacks;
-    let body = json!({"body":text});
     let what = format!("the comment on {issue}");
     let away = |stop: ready::Stop| Failed::Hub(stop.why());
     if let Some(held) = &mut held {
@@ -1281,37 +1328,33 @@ async fn post(
         let begun = words.begin(*of, issue, true).await;
         begun.map_err(|_| Failed::Hub(HUB.into()))?;
     }
-    let sent_at = ingress.hub.clock().now();
-    let sent = landings::send(repo, Method::Post, path, &body, &what).await;
+    let sent = sending.send(repo, path, text, &what).await;
     // Also after an error, which can be a lost answer, and before the hub can fail.
     ingress.changed(&issue.repo, issue.issue);
-    let status = match sent {
-        Ok(status) => status,
-        Err(why) => {
-            if let Some((words, of)) = &mut words {
-                let _ = words.dispatched(of.at, sent_at).await;
+    match sent {
+        Ok(at) => {
+            if let Some((words, of)) = &mut words
+                && *issue != of.first
+            {
+                let _ = words.dispatched(of.at, at).await;
+            }
+        }
+        // This try leaves no comment that may be there. One of an earlier try still may.
+        Err(comments::Failed::Refused(why)) => {
+            if let (Some((words, _)), Some(before)) = (&mut words, before) {
+                let saved = words.save(before).await;
+                saved.map_err(|_| Failed::Hub(HUB.into()))?;
             }
             return Err(Failed::Forge(why));
         }
-    };
-    // The forge took nothing, so this try leaves no comment that may be there. One of an
-    // earlier try still may. Any other failure can come after the comment was made.
-    if (400..500).contains(&status) && status != 408 {
-        if let (Some((words, _)), Some(before)) = (&mut words, before) {
-            let saved = words.save(before).await;
-            saved.map_err(|_| Failed::Hub(HUB.into()))?;
+        Err(comments::Failed::Unsure(why, at)) => {
+            if let Some((words, of)) = &mut words {
+                let _ = words.dispatched(of.at, at).await;
+            }
+            return Err(Failed::Forge(why));
         }
-    } else if let Err(why) = landings::taken(status, &what) {
-        if let Some((words, of)) = &mut words {
-            let _ = words.dispatched(of.at, sent_at).await;
-        }
-        return Err(Failed::Forge(why));
-    } else if let Some((words, of)) = &mut words
-        && *issue != of.first
-    {
-        let _ = words.dispatched(of.at, sent_at).await;
+        Err(comments::Failed::Hub(why)) => return Err(Failed::Hub(why)),
     }
-    landings::taken(status, &what).map_err(Failed::Forge)?;
     match held {
         Some(held) => held.written().await.map_err(away),
         None => Ok(()),

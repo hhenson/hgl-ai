@@ -6,18 +6,15 @@ use super::*;
 use crate::{
     evidence::carry,
     follow,
-    history::{self, History, Remade},
+    history::{self, Published, Remade},
     queue::Readable,
     redact::redact,
     schema,
     settings::seconds,
     standing::{End, refused, refused_id},
 };
-use hgl_ai_kit::{
-    Changed, Claim, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
-};
+use hgl_ai_kit::{Claim, EventStep, Place};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 mod confirmation;
 mod forge;
@@ -27,6 +24,7 @@ use forge::Told;
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
 const SHORTENED: &str = " (cut: the old document has the part)";
+/// What a lander from before hgl-ai#5059 saved where it left the old document out of the record.
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
 /// The kit's first write for each override (`way::Claim`).
@@ -52,13 +50,10 @@ pub(crate) struct Renewal<'a> {
     pub by: &'a str,
     pub at: u64,
     pub receiver: &'a str,
-    /// Who sent the request, and its body: the override's record repeats them.
-    pub sender: &'a str,
-    pub over: &'a Override,
     pub remotes: &'a Remotes,
     /// The landing settings.
     pub file: &'a Value,
-    pub history: &'a Mutex<History>,
+    pub history: &'a Published,
     pub mended: &'a Arc<Mended>,
     pub figures: &'a Figures,
     pub holder: &'a str,
@@ -70,19 +65,16 @@ pub(crate) struct Renewal<'a> {
 /// The answer.
 #[derive(Debug)]
 pub(crate) struct Renewed {
-    /// The old document without its lease. `None`: the override's record has no room for it,
-    /// as what was set aside says.
-    pub before: Option<Value>,
+    /// The old document without its lease, whole: the kit keeps it in parts where the
+    /// override's record has no room for it.
+    pub before: Value,
     pub set_aside: Vec<String>,
 }
 
 impl Renewed {
-    fn new(before: Value, set_aside: Vec<String>) -> Self {
-        let whole = set_aside.iter().all(|line| line != TOO_LARGE);
-        Self {
-            before: whole.then_some(before),
-            set_aside,
-        }
+    fn new(before: Value, mut set_aside: Vec<String>) -> Self {
+        set_aside.retain(|line| line != TOO_LARGE);
+        Self { before, set_aside }
     }
 }
 
@@ -94,27 +86,6 @@ impl Renewal<'_> {
             NotRenewed("the forge does not have that receiver now".into())
         );
         (self.allowed)()
-    }
-
-    /// Whether the event of the override's record has room for the old document beside these
-    /// lines.
-    fn fits(&self, raw: &Value, set_aside: &[String]) -> bool {
-        let record = way::Record {
-            request: self.by.into(),
-            by: self.sender.into(),
-            way: self.over.way.clone(),
-            item: self.over.item.clone(),
-            reason: self.over.reason.clone(),
-            thread: self.over.thread.clone(),
-            outcome: way::Outcome::Done,
-            refusal: None,
-            changed: Changed {
-                set_aside: set_aside.to_vec(),
-                before: Some(raw.clone()),
-                ..Default::default()
-            },
-        };
-        event_size(&record) <= MAX_MESSAGE_BYTES
     }
 
     /// No push of an earlier attempt can land after this. Only the forge that the operator
@@ -598,19 +569,6 @@ fn bounded(listed: &[String]) -> Vec<String> {
     lines
 }
 
-/// The length of the event that the kit makes of this record. Its ID and its time are always
-/// as long as these.
-fn event_size(record: &way::Record) -> usize {
-    let env = json!({
-        "id": "0".repeat(32),
-        "kind": "evt.lander.override",
-        "v": 1,
-        "time": utc_stamp(Time::UNIX_EPOCH),
-        "sender": "lander"
-    });
-    json!({"env": env, "body": record}).to_string().len()
-}
-
 impl Kept {
     /// Whether the next lander can read it.
     fn sound(&self, repo: &str) -> Result<()> {
@@ -724,10 +682,7 @@ impl Journal {
                 // Nothing else is at fault. One write drops the lease and has the answer. It
                 // is at the revision that was read, so it fences an older holder.
                 r.fence().await?;
-                let mut set_aside = vec![LEASE.to_owned()];
-                if !r.fits(&raw, &set_aside) {
-                    set_aside.push(TOO_LARGE.into());
-                }
+                let set_aside = vec![LEASE.to_owned()];
                 kept.renewed.insert(r.by.into(), set_aside.clone());
                 r.holds().await?;
                 hub.doc_update(&name, kept.value()?, now).await?;
@@ -788,7 +743,7 @@ impl Journal {
                 // Git was read between the fence and this, so it was that forge's.
                 self.while_held(r.holds()).await?;
                 // So were the events of one EVT, that of the lander's copy.
-                let made = r.history.lock().await.made();
+                let made = r.history.read().made();
                 history::same_evt(hub.as_ref(), made).await?;
                 self.lease.refresh().await?;
                 write_once(hub.as_ref(), &key, json!(plan)).await?;
@@ -914,7 +869,12 @@ fn saved_entry(
 }
 
 impl Sorter<'_> {
-    async fn plan(&self, raw: &Value) -> Result<Plan> {
+    #[inline(never)]
+    fn plan<'f>(&'f self, raw: &'f Value) -> futures::future::BoxFuture<'f, Result<Plan>> {
+        Box::pin(self.plan_inner(raw))
+    }
+
+    async fn plan_inner(&self, raw: &Value) -> Result<Plan> {
         let hub = self.hub.as_ref();
         let public = hub.doc_get(&queue::public_key(self.repo)?).await?;
         let public = public.map(|doc| doc.value).unwrap_or_default();
@@ -958,15 +918,12 @@ impl Sorter<'_> {
             parts.insert(0, LEASE.into());
         }
         let figures = self.r.figures;
-        let mut listed = inventory(
+        let listed = inventory(
             first,
             parts,
             figures.renew_listed_bytes,
             figures.renew_listed_line_chars,
         );
-        if !self.r.fits(raw, &bounded(&listed)) {
-            listed.insert(1, TOO_LARGE.into());
-        }
         kept.renewed.insert(self.r.by.into(), bounded(&listed));
         let value = kept.value()?;
         let queue = format!("{}.queue-{}", self.copy, digest(&value));
@@ -1003,7 +960,16 @@ impl Sorter<'_> {
     /// State what landed and what is lost, and end the fences of the landing. A repeat finds
     /// what is done. A refusal that cannot be stated, as where its event's ID is taken, stays
     /// owed, and the landing loop tries it again.
-    async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
+    #[inline(never)]
+    fn carry_out<'f>(
+        &'f self,
+        plan: &'f Plan,
+        raw: &'f Value,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.carry_out_inner(plan, raw))
+    }
+
+    async fn carry_out_inner(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         self.keep_drops(raw).await?;
         plan.publish(hub, self.repo).await?;
@@ -1528,13 +1494,21 @@ impl Sorter<'_> {
             Ok(None) => {}
             Err(e) => dropped.push(format!("train_answers: {e:#}")),
         }
+        kept.unstage = part(raw, "unstage")
+            .unwrap_or_else(|e| {
+                dropped.push(format!(
+                    "unstage: {e:#}. Staged refs may remain on the mirror"
+                ));
+                None
+            })
+            .unwrap_or_default();
         kept.train_refusals = part(raw, "train_refusals")
             .unwrap_or_else(|e| {
                 dropped.push(format!("train_refusals: {e:#}. The count begins anew"));
                 None
             })
             .unwrap_or_default();
-        kept.train_red = part(raw, "train_red").unwrap_or_else(|e| {
+        kept.train_red = Red::saved(raw, &kept.train_jobs, &kept.ahead).unwrap_or_else(|e| {
             dropped.push(format!("train_red: {e:#}. The count begins anew"));
             None
         });
@@ -1703,8 +1677,7 @@ impl Sorter<'_> {
     /// place: a newer push can have left EVT before an older one that was told late.
     async fn kept_heads(&self, pr: u64) -> Result<BTreeMap<u64, Told>> {
         let facts = {
-            let mut history = self.r.history.lock().await;
-            history.configure(self.r.figures);
+            let mut history = self.r.history.read();
             history.of_pull(self.repo, pr).await
         };
         let facts = match facts {
@@ -1998,7 +1971,6 @@ impl Sorter<'_> {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
                 let bound = train.visit_bound()?;
-                r.history.lock().await.configure(r.figures);
                 let facts =
                     history::train_pulls(self.hub.as_ref(), r.history, repo, pr, bound).await?;
                 let heads: Vec<_> = facts
@@ -2282,7 +2254,6 @@ impl Sorter<'_> {
         if !marked && !stated {
             // The event is for good. So it has the task that Forge names now, and what was
             // saved only where that is not known.
-            r.history.lock().await.configure(r.figures);
             let task = history::task_now(self.hub.as_ref(), r.history, repo, land.pr);
             match task.await {
                 Err(e) if !e.is::<HubError>() && !e.is::<Remade>() => {
@@ -2711,41 +2682,12 @@ mod tests {
         assert!(dropped[0].starts_with("gates ask-1 a linux-x86_64: "));
     }
 
-    /// To the byte, by the event as the kit sends it.
-    #[tokio::test]
-    async fn the_size_of_the_record_is_that_of_the_event() -> Result<()> {
-        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let hub = memory.connect("lander");
-        let body = json!({"way":"queue-renew","reason":"a \"b\" \u{e9}","thread":"q-1",
-            "item":{"repo":"demo","at":7,"receiver":"r-1"}});
-        let over: Override = serde_json::from_value(body)?;
-        let record = way::Record {
-            request: "renew-1".into(),
-            by: "operator".into(),
-            way: over.way,
-            item: over.item,
-            reason: over.reason,
-            thread: over.thread,
-            outcome: way::Outcome::Done,
-            refusal: None,
-            changed: Changed {
-                set_aside: vec![LEASE.into()],
-                before: Some(json!({"asks":"text"})),
-                ..Default::default()
-            },
-        };
-        let event = Draft::new("evt.lander.override", json!(record)).id(hub::new_id());
-        hub.publish(event).await?;
-        assert_eq!(event_size(&record), memory.stored()[0].bytes.len());
-        // The text of a value counts as it is, so the rest of the room is the document's.
-        let mut record = record;
-        record.changed.before = Some(json!(""));
-        let room = MAX_MESSAGE_BYTES - event_size(&record);
-        record.changed.before = Some(json!("d".repeat(room)));
-        assert_eq!(event_size(&record), MAX_MESSAGE_BYTES);
+    #[test]
+    fn a_renewal_that_an_earlier_lander_saved_gives_the_whole_document_too() {
         let lines = vec![LEASE.to_owned(), TOO_LARGE.to_owned()];
-        assert!(Renewed::new(json!(1), lines).before.is_none());
-        Ok(())
+        let done = Renewed::new(json!({"asks":"text"}), lines);
+        assert_eq!(done.before, json!({"asks":"text"}));
+        assert_eq!(done.set_aside, [LEASE]);
     }
 
     #[tokio::test]

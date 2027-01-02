@@ -12,25 +12,50 @@
 //!   document is seen to differ.
 //! - New work goes out only by a reading that began after its task's journal was
 //!   loaded, whether or not it takes a place. Else the task is judged again.
+use super::claims::{Claimed, Claims, Offers};
 use super::held::{Pulls, Questions, Seats, Sets, Tasks};
 use super::*;
+use crate::review_policy::PolicyDoc;
 use hgl_ai_kit::HeldDocs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What is kept from message to message.
 #[derive(Clone, Default)]
 pub struct Kept {
+    pub(super) statuses: Arc<tokio::sync::Mutex<super::status::Statuses>>,
+    /// What ended, and was not yet offered to what waits.
+    pub(super) ends: Arc<tokio::sync::Mutex<super::ends::Ends>>,
+    judged: Arc<Mutex<Judged>>,
     rows: Arc<Mutex<Rows>>,
+    /// What the reviews of the tasks in hand claim.
+    claims: Arc<Mutex<Claims>>,
+    /// The reviews that are out, with what each was last routed by.
+    pub(super) still: Arc<Mutex<BTreeMap<Task, super::still::Inputs>>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
     /// The EVT that the row of each task is known to have on record,
     /// if there is a row.
     noted: Arc<Mutex<BTreeMap<Task, Origin>>>,
+}
+
+/// How often a task was judged, for the tests. A read of the hub does not show it: most
+/// of it goes by what is held in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// Reviews whose step was worked out to see whether they are due.
+    pub planned: usize,
+    /// Tasks that were routed.
+    pub routed: usize,
+    /// Picks of an account for a task in the queue.
+    pub picked: usize,
+    /// Reviews of other tasks in hand that were worked out for the places that a pick, or
+    /// a review that is routed, has to leave them.
+    pub claimed: usize,
 }
 
 /// The tasks' rows. Only the coordinator writes them, each with a save of the
@@ -39,7 +64,7 @@ pub struct Kept {
 struct Rows {
     /// The pool's revision that they are good for.
     at: Option<Revision>,
-    /// Whether every task's row is here.
+    /// Whether every open task has a row here.
     whole: bool,
     /// Whether they were asked for since the copy began.
     asked: bool,
@@ -63,6 +88,15 @@ impl Rows {
 }
 
 impl Kept {
+    /// What was judged since the last call.
+    pub fn take_judged(&self) -> Judged {
+        std::mem::take(&mut lock(&self.judged))
+    }
+
+    pub(super) fn judges(&self, count: impl FnOnce(&mut Judged)) {
+        count(&mut lock(&self.judged));
+    }
+
     /// Whether this process has seen to it that the task's row knows of this EVT.
     pub(super) fn noted(&self, task: &Task, evt: &Origin) -> bool {
         let noted = lock(&self.noted);
@@ -75,8 +109,15 @@ impl Kept {
 
     /// The pool was read at this revision, with this row. If the copy is of
     /// another, another instance wrote. A copy that is not whole is filled here, so
-    /// the first message reads the history and none after it does.
-    async fn read(&self, hub: &dyn Hub, reads: usize, at: Revision, row: &Row) -> Result<()> {
+    /// the first load reads open archives, or all archives for a legacy pool.
+    async fn read(
+        &self,
+        hub: &dyn Hub,
+        reads: usize,
+        at: Revision,
+        journal: &Journal,
+    ) -> Result<()> {
+        let row = &*journal.row;
         let before = {
             let kept = lock(&self.rows);
             if kept.at == Some(at) && (kept.whole || kept.asked) {
@@ -89,7 +130,9 @@ impl Kept {
         row.saved = saved;
         // A row that cannot be read stops the steps that need every row (`rows`),
         // and not each message.
-        let archived = Box::pin(archived(hub, reads)).await.ok();
+        let archived = Box::pin(archived(hub, reads, journal.open_archives.as_ref()))
+            .await
+            .ok();
         if lock(&self.rows).at == before {
             self.fill(at, row, archived);
             lock(&self.rows).asked = true;
@@ -110,7 +153,7 @@ impl Kept {
         kept.put(key, row.into());
     }
 
-    /// Start anew from the pool's row, with every archived row if they are given.
+    /// Start anew from the pool row and the open archives, if available.
     fn fill(&self, at: Revision, row: Box<Row>, archived: Option<Vec<Arc<Row>>>) {
         let pool = Row::key(&row.task);
         let whole = archived.is_some();
@@ -128,7 +171,7 @@ impl Kept {
         *lock(&self.rows) = kept;
     }
 
-    /// The row of each task that has not ended, the pool's first, if all rows are
+    /// The row of each task that has not ended, the pool's first, if all open rows are
     /// here for this revision.
     fn open(&self, at: Revision) -> Option<Vec<Arc<Row>>> {
         let kept = lock(&self.rows);
@@ -156,7 +199,7 @@ impl Kept {
             return Ok(Some((rows, at)));
         }
         let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-        let archived = archived(hub, reads).await?;
+        let archived = archived(hub, reads, journal.open_archives.as_ref()).await?;
         self.fill(at, journal.row.saved(doc.created), Some(archived));
         let rows = self.open(at).context("pool moved during selection")?;
         Ok(Some((rows, at)))
@@ -170,26 +213,39 @@ impl Kept {
             if let Some(row) = kept.rows.get(&key) {
                 return Ok(row.clone());
             }
-            if kept.whole {
-                return Ok(Arc::new(Row::new(task)));
-            }
+
             kept.at
         };
         let row: Arc<Row> = Row::look(hub, task).await?.into();
         let mut kept = lock(&self.rows);
         // A save during the read can have replaced it.
-        if at.is_some() && kept.at == at && !kept.whole {
-            kept.put(key, row.clone());
+        if at.is_some() && kept.at == at {
+            // A lookup of a task with no archive returns a synthetic row.
+            // Only a pool save can make it a member.
+            kept.rows.insert(key, row.clone());
         }
         Ok(row)
     }
 }
 
-/// Every row that is out of the pool.
-async fn archived(hub: &dyn Hub, reads: usize) -> Result<Vec<Arc<Row>>> {
+/// A missing index means a legacy pool. Never treat a failed listing as empty.
+async fn archived(
+    hub: &dyn Hub,
+    reads: usize,
+    open: Option<&BTreeSet<Task>>,
+) -> Result<Vec<Arc<Row>>> {
+    let docs = match open {
+        // The prefix also holds every task that ended, so only these are read.
+        Some(tasks) => documents(hub, tasks.iter().map(Row::key).collect(), reads).await?,
+        None => hub.doc_list("doc.coordinator.task.", reads).await?,
+    };
     let mut rows = Vec::new();
-    for doc in documents(hub, "doc.coordinator.task.", reads).await? {
+    for doc in docs {
         let archive: Archive = crate::evidence::decode(hub, doc.value).await?;
+        ensure!(
+            Row::key(&archive.row.task) == doc.name,
+            "wrong archived task"
+        );
         rows.push(archive.row.saved(doc.created).into());
     }
     Ok(rows)
@@ -206,6 +262,12 @@ impl Seated {
     pub fn of(&self, task: &Task) -> impl Iterator<Item = (&String, &Value)> {
         let keys = self.seats.keys(task);
         keys.filter_map(move |key| Some((key, &self.docs.get(key)?.value)))
+    }
+
+    /// The same documents, each as it is held until it changes.
+    pub fn held(&self, task: &Task) -> Vec<Arc<Doc>> {
+        let keys = self.seats.keys(task);
+        keys.filter_map(|key| self.docs.get(key).cloned()).collect()
     }
 }
 
@@ -257,7 +319,8 @@ struct Once {
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
     served: OnceCell<BTreeMap<String, allowance::Offered>>,
-    review_policy: OnceCell<Result<crate::review_policy::PolicyDoc, String>>,
+    /// The policy of the newest rules that a pick went by.
+    review_policy: Mutex<Option<Arc<PolicyDoc>>>,
 }
 
 /// The text of an issue and the edit that it stands at, from one read.
@@ -317,16 +380,40 @@ impl Reading {
     pub(super) async fn loaded(
         &self,
         hub: &dyn Hub,
-        pool: Option<(Revision, &Row)>,
+        pool: Option<(Revision, &mut Journal)>,
     ) -> Result<u64> {
-        if let Some((at, row)) = pool {
+        if let Some((at, journal)) = pool {
             self.pool_at(at);
             let reads = self.document_reads();
-            self.kept.read(hub, reads, at, row).await?;
+            self.kept.read(hub, reads, at, journal).await?;
+            if journal.open_archives.is_none() {
+                let kept = lock(&self.kept.rows);
+                if kept.at == Some(at) && kept.whole {
+                    journal.open_archives = Some(
+                        kept.open
+                            .iter()
+                            .filter(|key| **key != kept.pool)
+                            .map(|key| kept.rows[key].task.clone())
+                            .collect(),
+                    );
+                }
+            }
         }
         let mut state = lock(&self.state);
         state.step += 1;
         Ok(state.step)
+    }
+
+    /// Reservations for a read-only decision from the rows in hand.
+    pub(super) async fn reservations(&self, hub: &dyn Hub) -> Result<Option<Journal>> {
+        let doc = hub.doc_get(KEY).await?.context("missing task pool")?;
+        if lock(&self.state).pool != Some(doc.revision) {
+            // Let Journal::load refresh the reading and the rows together.
+            return Ok(None);
+        }
+        let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+        journal.reading = self.clone();
+        Ok(Some(journal))
     }
 
     /// This message saved the pool.
@@ -507,6 +594,35 @@ impl Reading {
         })
     }
 
+    /// The review policy of this revision of the rules, and whether it is read only now.
+    async fn policy(&self, hub: &dyn Hub, rules: &Doc) -> Result<(Arc<PolicyDoc>, bool)> {
+        let once = self.once();
+        let known = lock(&once.review_policy).clone();
+        if let Some(known) = known.filter(|p| p.revision() == rules.revision.0) {
+            return Ok((known, false));
+        }
+        let read = PolicyDoc::verified(hub, rules).await;
+        let read = Arc::new(read.map_err(anyhow::Error::msg)?);
+        *lock(&once.review_policy) = Some(read.clone());
+        Ok((read, true))
+    }
+
+    /// The newest rules for a pick, with the review policy of the same revision at hand
+    /// for the claims. A write while that is read can have changed a claim, so both are
+    /// read again.
+    pub(super) async fn rules(&self, hub: &dyn Hub) -> Result<Rules> {
+        loop {
+            let read = rules(hub).await?;
+            let Some(doc) = read.doc.as_ref().filter(|_| read.review.is_some()) else {
+                return Ok(read);
+            };
+            let (_, new) = self.policy(hub, doc).await?;
+            if !new || rules(hub).await?.at() == read.at() {
+                return Ok(read);
+            }
+        }
+    }
+
     pub(super) async fn restore(
         &self,
         hub: &dyn Hub,
@@ -514,6 +630,19 @@ impl Reading {
         s: &mut Snapshot,
         rules: &Rules,
         review: Option<(&crate::LandingSettings, crate::Tuning)>,
+    ) -> Result<()> {
+        self.restore_with_policy(hub, current, s, rules, review, None)
+            .await
+    }
+
+    pub(super) async fn restore_with_policy(
+        &self,
+        hub: &dyn Hub,
+        current: &Task,
+        s: &mut Snapshot,
+        rules: &Rules,
+        review: Option<(&crate::LandingSettings, crate::Tuning)>,
+        policy: Option<&routing::inputs::PolicyAt<'_>>,
     ) -> Result<()> {
         // A bridge can clear a worker long after its task landed. Restore the
         // task's end marker and its own writers before counting its bindings.
@@ -562,23 +691,37 @@ impl Reading {
             s.stands.insert(task, stand);
         }
         if let Some((landing, tuning)) = review.filter(|_| rules.review.is_some()) {
-            let once = self.once();
+            let mut own = None;
             let mut mains = BTreeMap::new();
+            // Nobody waits for them meanwhile: another pick works out its own.
+            let mut claims = std::mem::take(&mut *lock(&self.kept.claims));
+            claims.by(rules, landing, tuning);
             for task in s.in_hand().into_iter().filter(|task| task != current) {
                 let row = &ends[&task];
-                let Some(candidate) = row
-                    .review
-                    .current(&task, rules, landing)
-                    .and_then(|step| step.choice.ok())
-                    .filter(|candidate| candidate.assessment.review_receipt)
-                else {
+                let known = claims.of.remove(&task);
+                let known = known.filter(|known| Arc::ptr_eq(&known.row, row));
+                let mut judged = known.is_none();
+                let known = known.unwrap_or_else(|| Claimed::new(row, rules, landing));
+                let known = claims.of.entry(task.clone()).or_insert(known);
+                let Some(candidate) = &known.candidate else {
+                    if judged {
+                        self.kept.judges(|j| j.claimed += 1);
+                    }
                     continue;
                 };
-                let doc = once
-                    .review_policy
-                    .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
-                    .await;
-                let Ok(doc) = doc else {
+                // Claims and the pick must use the same policy, even across
+                // a rules edit in a pass that shares this reading.
+                let doc = match (policy, &rules.doc) {
+                    (Some(at), _) => Some(at.get(hub).await?),
+                    (None, Some(rules)) => {
+                        if own.is_none() {
+                            own = Some(self.policy(hub, rules).await?.0);
+                        }
+                        own.as_deref()
+                    }
+                    (None, None) => None,
+                };
+                let Some(doc) = doc else {
                     s.review_offers.insert(task, BTreeMap::new());
                     continue;
                 };
@@ -590,15 +733,30 @@ impl Reading {
                 let main = mains[&task.repo]
                     .as_ref()
                     .and_then(|d| d.value["main"].as_str());
-                let offers = routing::review_claim_offers(
-                    row,
-                    candidate,
-                    s,
-                    (rules, landing, tuning),
-                    doc,
-                    main,
-                );
+                let same = |o: &&Offers| o.hold(doc, main, s, &task);
+                let offers = if let Some(kept) = known.offers.as_ref().filter(same) {
+                    kept.offers.clone()
+                } else {
+                    judged = true;
+                    // It gets no more of the snapshot than what it is kept by.
+                    let own = s.alone(&task);
+                    let by = (rules, landing, tuning);
+                    let offers =
+                        routing::review_claim_offers(row, candidate.clone(), &own, by, doc, main);
+                    known.offers = Offers::new(doc, main, own, &offers);
+                    offers
+                };
+                if judged {
+                    self.kept.judges(|j| j.claimed += 1);
+                }
                 s.review_offers.insert(task, offers);
+            }
+            claims
+                .of
+                .retain(|task, _| task == current || ends.contains_key(task));
+            // By rules with no revision nothing is kept.
+            if rules.doc.is_some() {
+                *lock(&self.kept.claims) = claims;
             }
         }
         let task_links: BTreeMap<_, _> = s
@@ -642,7 +800,9 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::hub::Result as HubResult;
     use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
+    use hgl_ai_kit::{Draft, SendReceipt};
     use serde_json::json;
 
     const KEY_7: &str = "doc.bridge.seat.worker.impl.demo.7";
@@ -769,6 +929,121 @@ mod tests {
         j.row.work.ended = true;
         j.save(&own, rev).await.unwrap();
         assert_eq!(issues().await, [9]);
+
+        // A new instance uses the saved membership. Looking up an ended
+        // or missing task cannot put either in the list.
+        let cold = Reading::default();
+        let open = async || {
+            let (rows, _) = cold.rows(&own).await.unwrap().unwrap();
+            rows.iter().map(|r| r.task.issue).collect::<Vec<_>>()
+        };
+        assert_eq!(open().await, [9]);
+        assert!(cold.row(&own, &task(8)).await.unwrap().work.ended);
+        cold.row(&own, &task(11)).await.unwrap();
+        assert_eq!(open().await, [9]);
+
+        // Rotate the ended pool row out and reopen the archived task.
+        let (mut j, rev) = Journal::load(&own, &cold, &task(8), None, 1).await.unwrap();
+        assert!(j.row.work.ended);
+        j.row.work.ended = false;
+        j.save(&own, rev).await.unwrap();
+        assert_eq!(issues().await, [8, 9]);
+        assert!(reading.row(&own, &task(7)).await.unwrap().work.ended);
+    }
+
+    /// A hub with batch reads, which allows nothing but a list.
+    struct Batch {
+        hub: MemoryClient,
+        lists: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for Batch {
+        fn identity(&self) -> &str {
+            self.hub.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.hub.host()
+        }
+        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+            self.hub.clock()
+        }
+        async fn doc_list(&self, prefix: &str, reads: usize) -> HubResult<Vec<Doc>> {
+            lock(&self.lists).push(prefix.to_owned());
+            self.hub.doc_list(prefix, reads).await
+        }
+        async fn publish(&self, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn send_note_to(&self, _: &hgl_ai_kit::Seat, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn request(&self, _: Draft, _: hgl_ai_kit::Time) -> HubResult<Answer> {
+            unreachable!()
+        }
+        async fn requests(&self, _: &str) -> HubResult<hgl_ai_kit::Deliveries> {
+            unreachable!()
+        }
+        async fn pass(&self, _: &Message, _: &str) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> HubResult<()> {
+            unreachable!()
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> HubResult<hgl_ai_kit::Deliveries> {
+            unreachable!()
+        }
+        async fn fetch(&self, _: &str) -> HubResult<Option<Message>> {
+            unreachable!()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &hgl_ai_kit::Place) -> HubResult<bool> {
+            unreachable!()
+        }
+        async fn doc_get(&self, _: &str) -> HubResult<Option<Doc>> {
+            unreachable!()
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> HubResult<Option<Doc>> {
+            unreachable!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> HubResult<Revision> {
+            unreachable!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> HubResult<Revision> {
+            unreachable!()
+        }
+        async fn doc_watch(&self, _: &str) -> HubResult<hgl_ai_kit::Revisions> {
+            unreachable!()
+        }
+        async fn doc_keys(&self, _: &str) -> HubResult<Vec<String>> {
+            unreachable!()
+        }
+    }
+
+    /// A listing for a legacy pool gives every row, or none if one is not as its key says.
+    /// It is one list, with no document read apart.
+    #[tokio::test]
+    async fn a_listing_with_a_row_under_another_key_is_refused() {
+        let (_hub, _, [_, own], _) = read().await;
+        let batch = Batch {
+            hub: own.clone(),
+            lists: Mutex::default(),
+        };
+        let archive = async |at: u64, of: u64| {
+            let doc = json!({"revision":1,"row":Row::new(&task(of))});
+            own.doc_create(&Row::key(&task(at)), doc).await.unwrap();
+        };
+        archive(8, 8).await;
+        archive(9, 9).await;
+        let rows = archived(&batch, 2, None).await.unwrap();
+        let issues: Vec<_> = rows.iter().map(|r| r.task.issue).collect();
+        assert_eq!(issues, [8, 9]);
+        archive(10, 11).await;
+        let refused = archived(&batch, 2, None).await.err().unwrap();
+        assert_eq!(refused.to_string(), "wrong archived task");
+        assert_eq!(*lock(&batch.lists), ["doc.coordinator.task."; 2]);
     }
 
     #[tokio::test]

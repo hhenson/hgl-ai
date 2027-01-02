@@ -137,10 +137,20 @@ fn holder(hub: &MemoryHub) -> Option<String> {
 
 /// Each turn that has ended: its note, and the host.
 fn ends(hub: &MemoryHub) -> Vec<(String, String)> {
+    stated(hub, |phase| phase != "started")
+}
+
+/// Each turn whose start is stated: its note, and the host.
+fn starts(hub: &MemoryHub) -> Vec<(String, String)> {
+    stated(hub, |phase| phase == "started")
+}
+
+fn stated(hub: &MemoryHub, of: impl Fn(&Value) -> bool) -> Vec<(String, String)> {
     let turns = messages(hub, "evt.bridge.turn").into_iter();
-    let ends = turns.filter(|turn| turn.body["phase"] != "started");
     let text = |value: &Value| value.as_str().unwrap().to_owned();
-    ends.map(|end| (text(&end.body["notes"][0]["id"]), text(&end.body["host"])))
+    turns
+        .filter(|turn| of(&turn.body["phase"]))
+        .map(|turn| (text(&turn.body["notes"][0]["id"]), text(&turn.body["host"])))
         .collect()
 }
 
@@ -209,12 +219,13 @@ async fn a_note_that_waits_for_room_is_done_once_at_the_new_place() {
     };
     let hub = &two.h.p.hub;
     hub.until(|hub| hub.writes().iter().any(stands)).await;
-    // Two beats of the bridge that has the desk look at the note again.
-    for _ in 0..2 {
-        let stated = messages(hub, "evt.bridge.seat").len();
+    // Two beats of the bridge that has the desk look at the note again. The third one's
+    // refresh of the seat comes after them.
+    let refreshes = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
+    for _ in 0..3 {
+        let before = refreshes(hub);
         two.beat();
-        hub.until(|hub| messages(hub, "evt.bridge.seat").len() > stated)
-            .await;
+        hub.until(|hub| refreshes(hub) > before).await;
     }
     assert!(two.h.events("evt.bridge.turn").is_empty());
     put(&two.h.p, at(2, second_place())).await;
@@ -332,4 +343,66 @@ async fn a_close_that_waits_runs_again_at_the_new_place() {
         assert_eq!(turn["host"], place["host"]);
         two.stop().await;
     }
+}
+
+/// The example `name` of the coordinator's note of a failure of main, sent to the desk.
+async fn main_failed(two: &Two, name: &str) -> (String, kit::hub::SendReceipt) {
+    let file = format!("roles/note.main-failure.v1.examples/ok/{name}.json");
+    let note = std::fs::read(contracts().join(file)).unwrap();
+    let note: Value = serde_json::from_slice(&note).unwrap();
+    let id = note["env"]["id"].as_str().unwrap().to_owned();
+    let draft = Draft::new("note.main-failure", note["body"].clone())
+        .id(id.as_str())
+        .about(serde_json::from_value(note["env"]["about"].clone()).unwrap());
+    let hub = two.h.p.connect("coordinator");
+    (id, hub.send_note("desk", draft).await.unwrap())
+}
+
+/// The coordinator sends the note of a failure of main again where its acknowledgement was
+/// lost and NOTE has dropped the first copy since (hgl-ai#8024). The note's document keeps
+/// the end, so the controller has no second turn, also where it has moved meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_main_that_comes_again_has_no_second_turn() {
+    let mut two = Two::both("controller", Some(at(1, first_place())), PLAYED_HOST).await;
+    let hub = two.h.p.hub.clone();
+    let acked = async |place: &Place| {
+        hub.until(|hub| hub.events(place).contains(&Ev::Ack)).await;
+    };
+    let (id, first) = main_failed(&two, "tests").await;
+    two.ran(&id).await;
+    acked(&first.place).await;
+    let key = format!("doc.bridge.note.{id}");
+    let end = two.h.doc(&key).await["end"].clone();
+    assert_eq!(end["kind"], "turn");
+    for running in two.running.drain(..) {
+        running.stop().await.unwrap();
+    }
+
+    // Past the window in which the hub itself knows the id.
+    hub.remove(&first.place);
+    two.h.p.clock.advance(chrono::Duration::hours(25));
+    put(&two.h.p, at(2, second_place())).await;
+    two.start(PLAYED_HOST).await;
+    two.start(SECOND).await;
+    hub.until(|hub| holder(hub).as_deref() == Some(SECOND))
+        .await;
+    let (again, second) = main_failed(&two, "tests").await;
+    assert_eq!(again, id);
+    assert!(!second.duplicate);
+    acked(&second.place).await;
+    assert_eq!(two.h.doc(&key).await["end"], end);
+
+    // The next failure has its turn there, so the seat did look past the copy.
+    let (next, third) = main_failed(&two, "build").await;
+    two.ran(&next).await;
+    acked(&third.place).await;
+    let expected = [(id.as_str(), PLAYED_HOST), (next.as_str(), SECOND)];
+    assert_eq!(starts(&hub), turns(&expected));
+    assert_eq!(ends(&hub), turns(&expected));
+    for turn in two.h.events("evt.bridge.turn") {
+        assert!(turn.body.get("task").is_none(), "{}", turn.body);
+    }
+    let own = two.h.record().await;
+    assert!(own["topics"].as_array().is_none_or(Vec::is_empty), "{own}");
+    two.stop().await;
 }

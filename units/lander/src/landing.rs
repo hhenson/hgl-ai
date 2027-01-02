@@ -73,6 +73,14 @@ fn a_prior_landing_names_the_whole_train_at_each_merge() -> Result<()> {
         }
         assert!(Made::from_train("demo", &train.land.base, &train)?.is_none());
     }
+    let one =
+        include_str!("../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json");
+    let Mark::Train(one) = Mark::read(&format!("lander mark\n\n{one}"))? else {
+        panic!("expected a train");
+    };
+    let made = Made::from_train("demo", &one.land.tip, &one)?.unwrap();
+    assert_eq!((made.pr, made.train), (12, vec![12]));
+    assert_eq!(made.base, one.land.base);
     Ok(())
 }
 
@@ -126,7 +134,7 @@ impl Remotes {
     pub async fn new(forge: GitEndpoint, mirror: GitEndpoint) -> Result<Self> {
         ensure!(forge.url != mirror.url, "landing requires a second host");
         Ok(Self {
-            ws: GitWorkspace::for_landing().await?,
+            ws: GitWorkspace::for_landing(&forge, &mirror).await?,
             forge,
             mirror,
         })
@@ -145,7 +153,10 @@ impl Remotes {
             self.ws.delete_ref(&self.forge, &name, &object).await?;
             anyhow::bail!("the forge has no receiver that checks a landing");
         }
-        Answer::read(&pushed.output, about.map(|(pr, _)| pr))
+        match Answer::read(&pushed.receiver, about.map(|(pr, _)| pr)) {
+            Err(e) if e.is::<crate::attempt::NoAnswer>() => Err(e.context(pushed.output)),
+            result => result,
+        }
     }
 
     /// The identity of the forge's receiver. A copy of the repository or a
@@ -527,11 +538,7 @@ impl Remotes {
         let (next, name) = (self.next_fence().await?, ahead_ref(base));
         let moves = [(next.as_str(), FENCE, fence), ("", name.as_str(), base)];
         let pushed = self.ws.push_together(&self.forge, &moves, &[]).await?;
-        ensure!(
-            pushed.taken,
-            "{name} is not deleted: {}",
-            pushed.output.trim()
-        );
+        ensure!(pushed.taken, "{name} is not deleted: {}", pushed.output);
         Ok(next)
     }
 
@@ -550,12 +557,17 @@ impl Remotes {
     /// Delete the staged ref of a change that landed, unless it holds another
     /// merge by now.
     pub async fn unstage(&self, staged: &Staged) -> Result<()> {
-        let name = landing_ref(staged.pr);
+        self.unstage_pair(staged.pr, &staged.merge).await
+    }
+
+    pub(crate) async fn unstage_pair(&self, pr: u64, merge: &str) -> Result<()> {
+        ensure!(pr > 0 && full_head(merge), "invalid staged ref");
+        let name = landing_ref(pr);
         let there = self.ws.remote_ref(&self.mirror, &name).await?;
-        if there.as_ref() != Some(&staged.merge) {
+        if there.as_deref() != Some(merge) {
             return Ok(());
         }
-        self.ws.delete_ref(&self.mirror, &name, &staged.merge).await
+        self.ws.delete_ref(&self.mirror, &name, merge).await
     }
 
     /// What can be checked before the evidence is read for the last time.

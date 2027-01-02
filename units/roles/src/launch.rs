@@ -3,6 +3,7 @@
 use crate::{
     Env,
     child::Stop,
+    client::{CLIENT_ENV, Client},
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
@@ -27,7 +28,8 @@ use tokio::{
     sync::mpsc,
 };
 
-mod author;
+pub(crate) mod author;
+pub(crate) use author::cargo_home as author_cargo_home;
 
 const HOST_OOM: &str = "host out of memory";
 /// Where the provider refused a turn without a message.
@@ -82,7 +84,7 @@ pub struct InUse {
     pub holder: Option<Value>,
 }
 
-/// One command of another unit. It has no limit, and `stop` ends it.
+/// One command of another unit. Preparation also has its own deadline.
 pub async fn request(
     env: &Env,
     program: &str,
@@ -137,12 +139,51 @@ async fn local(env: &Env, words: &[&str], stop: &Stop) -> Result<Output> {
         .map_err(|why| anyhow::anyhow!("hgl-ai {} {why}", words.join(" ")))
 }
 
-async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
-    let out = crate::child::output(&mut cmd, stop, None)
+/// A started command gave no reliable reply. A make may already have
+/// recorded its user, so both turn and follow must attempt release.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Interrupted(String);
+
+fn preparation_limit(words: &[&str]) -> Option<&'static crate::limits::Wait> {
+    matches!(words, ["tree", "make"] | ["where"]).then_some(&crate::limits::PREPARE_ANSWER)
+}
+
+async fn response(
+    mut cmd: Command,
+    program: &str,
+    words: &[&str],
+    stop: &Stop,
+) -> Result<(Output, Value)> {
+    let operation = format!("{program} {}", words.join(" "));
+    let limit = preparation_limit(words);
+    let out = crate::child::first(&mut cmd, stop, limit, crate::child::Prefix::All)
         .await
-        .with_context(|| format!("running {program}"))?
-        .map_err(|why| anyhow::anyhow!("{program} {} {why}", words.join(" ")))?;
-    let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
+        .map_err(|e| anyhow::anyhow!("running {operation}: {e}"))?
+        .map_err(|why| Interrupted(format!("{operation} {why}")))?;
+    let value = decode_response(&out, &operation, words == ["tree", "make"], stop)?;
+    Ok((out, value))
+}
+
+fn decode_response(out: &Output, operation: &str, making: bool, stop: &Stop) -> Result<Value> {
+    let lost = |why: &str| {
+        let bytes = Limits::read(&stop.env).count(&crate::limits::DIAGNOSTIC_BYTES);
+        let stderr = single_line(&String::from_utf8_lossy(&out.stderr), bytes as usize);
+        Interrupted(format!(
+            "{operation} ({}), bad command response: {why}: {stderr}",
+            out.status
+        ))
+    };
+    let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| lost(&e.to_string()))?;
+    if making && !out.status.success() && !value["error"].is_string() && !value["code"].is_string()
+    {
+        return Err(lost("missing refusal").into());
+    }
+    Ok(value)
+}
+
+async fn answered(cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
+    let (out, value) = response(cmd, program, words, stop).await?;
     if !out.status.success() {
         if value["code"] == "in-use" {
             let holder = value.get("holder").filter(|h| h.is_object()).cloned();
@@ -160,14 +201,10 @@ async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) 
 }
 
 /// `hgl-ai tree remove PLACE --json`: its exit code, and its result.
-pub async fn remove(env: &Env, key: &str) -> Result<(Option<i32>, Value)> {
-    let out = command(env, "hgl-ai")?
-        .args(["tree", "remove", key, "--json"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running hgl-ai")?;
-    let value = serde_json::from_slice(&out.stdout).context("bad tree remove response")?;
+pub async fn remove(env: &Env, key: &str, stop: &Stop) -> Result<(Option<i32>, Value)> {
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(["tree", "remove", key, "--json"]);
+    let (out, value) = response(cmd, "hgl-ai", &["tree", "remove"], stop).await?;
     Ok((out.status.code(), value))
 }
 
@@ -183,13 +220,13 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// `reads` are directories beside the checkout that the run may read, and `record` the file
 /// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     dir: &Path,
-    (cwd, reads): (&Path, Option<&Path>),
+    (cwd, reads): (&Path, &[&Path]),
     session: &Path,
     binding: &Path,
     record: Option<&Path>,
@@ -221,8 +258,14 @@ fn cap(
     if j.role == "implementor" && j.author_cargo(&limits) {
         author::grant(&mut cmd, env, j, &limits, dir, cwd)?;
     }
-    if let Some(dir) = reads {
+    for dir in reads {
         cmd.arg("--readable").arg(dir);
+    }
+    if let Some((dirs, path)) = j.runnable.get().and_then(|p| p.sandbox()) {
+        cmd.env("PATH", path);
+        for dir in dirs {
+            cmd.arg("--readable").arg(dir);
+        }
     }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
     // sandbox on Linux refuses it, and the agent can read but not run anything.
@@ -581,17 +624,37 @@ fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn launch(
+/// The binding's session directory and temporary binding file, resolved before the prompt
+/// so `programs` can reject any overlap with the real session directory.
+pub struct Session {
+    dir: PathBuf,
+    binding: tempfile::NamedTempFile,
+}
+
+impl Session {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+fn check_prompt_size(env: &Env, j: &Job, prompt: &str) -> Result<()> {
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    let size = crate::review::PromptSize::of(prompt);
+    ensure!(
+        limit.accepts(size),
+        "The prompt is too large for {} at {size}, over the limit of {limit}.",
+        j.binding.runtime
+    );
+    Ok(())
+}
+
+pub async fn session(
     env: &Env,
     handler: &TurnHandler<'_>,
     dir: &Path,
-    prompt: String,
-    idle: crate::run_lock::Idle,
-    out: &mut dyn Write,
     control: &mut soft_limit::Control<'_>,
     run: &mut Run,
-) -> Result<()> {
+) -> Result<Session> {
     let j = handler.job;
     let copy = j.copy();
     let stop = control.stop.clone();
@@ -641,18 +704,63 @@ pub async fn launch(
             "reviewer session overlaps the task tree"
         );
     }
+    Ok(Session {
+        dir: session,
+        binding,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn launch(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    prompt: String,
+    idle: crate::run_lock::Idle,
+    out: &mut dyn Write,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<()> {
+    check_prompt_size(env, handler.job, &prompt)?;
+    let session = session(env, handler, dir, control, run).await?;
+    run_with(env, handler, dir, session, prompt, idle, out, control, run).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    session: Session,
+    prompt: String,
+    idle: crate::run_lock::Idle,
+    out: &mut dyn Write,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<()> {
+    let j = handler.job;
+    check_prompt_size(env, j, &prompt)?;
+    let cwd = &handler.trees.checkout;
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    let history = crate::prompt::existing_history_dir(dir, &j.seat);
     #[cfg(target_os = "linux")]
     let record = Some(idle.slice_record()?);
     #[cfg(not(target_os = "linux"))]
     let record: Option<PathBuf> = None;
+    let client = Client::of(env);
+    let reads = [
+        output.as_deref(),
+        history.as_deref(),
+        client.as_ref().map(Client::dir),
+    ];
+    let reads: Vec<_> = reads.into_iter().flatten().collect();
     let mut cmd = cap(
         env,
         j,
         dir,
-        (cwd.as_path(), output.as_deref()),
-        &session,
-        binding.path(),
+        (cwd.as_path(), &reads),
+        &session.dir,
+        session.binding.path(),
         record.as_deref(),
     )?;
     let endpoint = Endpoint::bind().await?;
@@ -670,6 +778,9 @@ pub async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if let Some(client) = &client {
+        cmd.env(CLIENT_ENV, client.program());
+    }
     if j.writes() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
@@ -789,13 +900,50 @@ pub async fn launch(
         json!({"session":session,"result_ok":run.result["result_ok"]})
     });
     run.model_outcome(code)?;
-    run.capture = crate::record::capture(&session, &run.result);
+    run.capture = crate::record::capture(&session.dir, &run.result);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_make_reply_requires_release_after_failure() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let host = crate::limits::HostFile::new();
+        let stop = Stop::new(&host.env);
+        let mut out = Output {
+            status: std::process::ExitStatus::from_raw(17 << 8),
+            stdout: vec![],
+            stderr: b"broken reply".to_vec(),
+        };
+        for reply in ["", "{", "{}"] {
+            out.stdout = reply.as_bytes().to_vec();
+            let error = decode_response(&out, "tree make", true, &stop).unwrap_err();
+            assert!(error.is::<Interrupted>());
+            assert!(error.to_string().contains("broken reply"));
+        }
+        out.stdout = br#"{"code":"in-use","error":"held"}"#.to_vec();
+        let refusal = decode_response(&out, "tree make", true, &stop).unwrap();
+        assert_eq!(refusal["code"], "in-use");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_preparation_commands_use_the_configured_deadline() {
+        let host = crate::limits::HostFile::new();
+        host.roles("prepare_answer = \"7s\"");
+        let stop = Stop::new(&host.env);
+        for words in [&["tree", "make"][..], &["where"]] {
+            let limit = preparation_limit(words).expect("preparation deadline");
+            let deadline = crate::child::over(&stop, Some(limit));
+            tokio::pin!(deadline);
+            assert!(futures::poll!(&mut deadline).is_pending());
+            tokio::time::advance(std::time::Duration::from_secs(7)).await;
+            assert!(deadline.await.contains("prepare_answer is 7s"));
+        }
+    }
+
     #[tokio::test]
     async fn an_oversized_line_fails_but_the_pipe_is_drained() {
         let s = format!(

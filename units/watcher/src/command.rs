@@ -7,7 +7,7 @@ use hgl_ai_kit::Hub;
 use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
-use crate::disk::{self, LARGEST};
+use crate::disk;
 use crate::readers::{self, Placements};
 use crate::{schema, service, stall};
 
@@ -62,32 +62,34 @@ pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
     run_check_with_placements(hub, &Placements::new()).await
 }
 
-pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -> Result<Done> {
-    let (stalls, picture) = service::check_once_with_placements(hub, placements).await?;
+pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> Result<Done> {
+    let (stalls, picture) = service::check_once_with_placements(hub, fallback).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
     for stall in &stalls {
-        let (id, _) = stall::contract(&stall.body);
-        if !schema::accepts(id, &stall.body) {
-            return Err(anyhow!("{}: invalid {id}", stall.key));
+        if !schema::accepts(stall::CONTRACT, &stall.body) {
+            return Err(anyhow!("{}: invalid {}", stall.key, stall::CONTRACT));
         }
     }
     let incomplete = if picture.rules.limits().reader_stopped.is_some()
-        && readers::placements_missing(placements)
+        && readers::placements_missing(&picture.rules.watcher.placements)
     {
         Some(readers::MISSING_PLACEMENTS.to_owned())
     } else {
         picture.readers.incomplete()
     };
     let mut text = String::new();
-    if stalls.is_empty() && incomplete.is_none() {
+    // A row left out of the disk lists makes the check incomplete, and holds no other check.
+    let (trees, tree_faults) = picture.tree_sizes();
+    let warnings: Vec<_> = picture.warnings().chain(tree_faults).collect();
+    if stalls.is_empty() && incomplete.is_none() && warnings.is_empty() {
         text.push_str("fleet healthy\n");
     }
     for stall in &stalls {
         writeln!(text, "{}", stall.summary).expect("string write");
     }
-    let trees = picture.tree_sizes();
+    let count = picture.rules.watcher.largest as usize;
     if let Some(budget_gb) = picture.rules.limits().target_budget_gb.filter(|&b| b > 0) {
-        let over = disk::over_budget(&trees, budget_gb, LARGEST);
+        let over = disk::over_budget(&trees, budget_gb, count);
         if !over.is_empty() {
             let list: Vec<String> = over
                 .iter()
@@ -101,13 +103,25 @@ pub async fn run_check_with_placements(hub: &dyn Hub, placements: &Placements) -
             .expect("string write");
         }
     }
-    let largest = disk::largest(&trees, LARGEST);
+    let largest = disk::largest(&trees, count);
     if !largest.is_empty() && stalls.iter().any(|s| s.body["kind"] == "disk") {
         let list: Vec<String> = largest
             .iter()
             .map(|(name, bytes)| format!("{name} {}", disk::human_bytes(*bytes)))
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
+    }
+    if !warnings.is_empty() {
+        let mut value = json!({"stalls": bodies, "state_errors": warnings});
+        if let Some(reason) = incomplete {
+            value["reader_check_error"] = json!(reason);
+            writeln!(text, "reader stall check incomplete: {reason}").expect("string write");
+        }
+        return Err(
+            WithValue::new(anyhow!("incomplete state: {}", warnings.join(", ")), value)
+                .text(text)
+                .into(),
+        );
     }
     if let Some(reason) = incomplete {
         let err = anyhow!("reader stall check incomplete: {reason}");

@@ -166,7 +166,7 @@ async fn a_task_that_left_the_queue_while_it_waited_does_not_start() {
 async fn a_cut_at_the_reset_assigns_each_task_once() {
     let mut cuts = 0;
     for point in [
-        "doc.coordinator.pool",
+        POOL,
         WAITS,
         "evt.coordinator.decision",
         "req.bridge.bind",
@@ -409,7 +409,7 @@ async fn a_newer_observation_does_not_consume_an_interrupted_sign_in() {
     let answering = p.answer_requests(&unit).await;
 
     let signed_in = read_login(20, "host-a", "claude-a", true);
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(
         dispatch().handle(&ctx, &signed_in).await,
         Handled::Stuck(_)
@@ -585,7 +585,7 @@ async fn a_cut_at_the_sign_in_still_offers_the_room() {
     // at the note, and once the task has its worker.
     for (point, after) in [
         (WAITS, 0),
-        ("doc.coordinator.pool", 0),
+        (POOL, 0),
         ("evt.coordinator.decision", 0),
         (IMPL_INBOX, 0),
         (WAITS, 1),
@@ -741,4 +741,133 @@ async fn a_task_waiting_for_an_account_does_not_block_disjoint_starts() {
     assert_eq!(assigned(&p), [2385, 77, 66]);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_login_change_in_a_replacement_evt_can_have_a_lower_place() {
+    for signed_in in [false, true] {
+        let (p, _, ctx, _) = setup().await;
+        let read = |seq, state| read_login(seq, "host-a", "claude-a", state);
+        for seq in [90, 91] {
+            assert_eq!(
+                dispatch().handle(&ctx, &read(seq, !signed_in)).await,
+                Handled::Done
+            );
+        }
+        p.clock.advance(chrono::Duration::seconds(1));
+        p.hub.remake_stream("EVT");
+        assert_eq!(
+            dispatch().handle(&ctx, &read(3, signed_in)).await,
+            Handled::Done
+        );
+        let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
+        let login = doc.value["logins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["host"] == "host-a" && v["login"] == "claude-a")
+            .unwrap();
+        assert_eq!(login["signed_in"], signed_in);
+        assert_eq!(login["at"], 3);
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_login_is_dated_by_its_document_before_evt_replacement() {
+    let (p, _, ctx, _) = setup().await;
+    ctx.hub
+        .doc_create(
+            WAITS,
+            json!({"waits":[],"logins":[{
+                "host":"host-a","login":"claude-a","at":5,"observed":9,"signed_in":false
+            }]}),
+        )
+        .await
+        .unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    p.hub.remake_stream("EVT");
+    // The replacement already extends beyond both saved places.
+    super::review::routing::upgrade(&p, 10);
+    let m = read_login(3, "host-a", "claude-a", true);
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
+    assert_eq!(doc.value["logins"][0]["signed_in"], true);
+}
+
+#[tokio::test]
+async fn a_rewritten_legacy_list_can_still_hold_places_beyond_the_new_evt() {
+    rewritten_list(false).await;
+}
+
+#[tokio::test]
+async fn dispatch_keeps_the_old_places_seen_by_a_watcher_still_writing() {
+    rewritten_list(true).await;
+}
+
+async fn rewritten_list(overlap: bool) {
+    let (p, _, ctx, _) = setup().await;
+    ctx.hub
+        .doc_create(
+            WAITS,
+            json!({"waits":[],"logins":[
+                {"host":"host-a","login":"claude-a","at":90,"signed_in":false},
+                {"host":"host-a","login":"claude-b","at":2,"observed":91,"signed_in":false}
+            ]}),
+        )
+        .await
+        .unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    p.hub.remake_stream("EVT");
+    super::review::routing::upgrade(&p, 5);
+    // An earlier version changed a different login in the shared record.
+    revise(&p, "coordinator", WAITS, |doc| {
+        doc["logins"].as_array_mut().unwrap().push(json!({
+            "host":"host-b","login":"codex-b","at":5,"signed_in":false
+        }));
+    })
+    .await;
+    // The watcher sees the old places beyond the tail. By the time the
+    // queued sign-ins reach dispatch, unrelated traffic has hidden that fact.
+    let (watching, idle) = idling(&ctx, WAITS);
+    let watch = hgl_ai_coordinator::watch(watching.hub, Live::default(), Default::default());
+    tokio::pin!(watch);
+    let mut readings = [3, 4, 2].into_iter().zip(LOGINS);
+    if overlap {
+        let gate = p.hub.gate(&format!("put:{WAITS}"));
+        tokio::select! {
+            never = &mut watch => match never {},
+            () = gate.reached() => (),
+        }
+        super::review::routing::upgrade(&p, 100);
+        let (seq, (host, login)) = readings.next().unwrap();
+        let m = read_login(seq, host, login, true);
+        let d = dispatch();
+        let read = p.hub.gate(&format!("get:{WAITS}"));
+        let handling = d.handle(&ctx, &m);
+        tokio::pin!(handling);
+        tokio::select! {
+            result = &mut handling => panic!("dispatch skipped the login list: {result:?}"),
+            () = read.reached() => read.open(),
+        }
+        // Give dispatch the first chance to migrate the same revision.
+        tokio::select! {
+            biased;
+            result = handling => assert_eq!(result, Handled::Done),
+            never = async { gate.open(); watch.await } => match never {},
+        }
+    } else {
+        tokio::select! {
+            never = watch => match never {},
+            () = idle.notified() => (),
+        }
+        super::review::routing::upgrade(&p, 100);
+    }
+    for (seq, (host, login)) in readings {
+        let m = read_login(seq, host, login, true);
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    let doc = ctx.hub.doc_get(WAITS).await.unwrap().unwrap();
+    for login in doc.value["logins"].as_array().unwrap() {
+        assert_eq!(login["signed_in"], login["login"] != "codex-b", "{login}");
+    }
 }

@@ -7,8 +7,18 @@ pub const USAGE: &str =
     "usage: hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting] [--stalled]";
 
 const FLIGHT_HEADERS: &[&str] = &["KIND", "ID", "HOST", "UNIT", "VERSION", "DETAIL"];
-const UNIT_HEADERS: &[&str] = &["HOST", "UNIT", "INSTALLED", "PRIOR", "STATE", "REASON"];
+const UNIT_HEADERS: &[&str] = &[
+    "HOST",
+    "UNIT",
+    "INSTALLED",
+    "PRIOR",
+    "KIT",
+    "KIT-AGE",
+    "STATE",
+    "REASON",
+];
 const WAY_HEADERS: &[&str] = &["UNIT", "COMMAND"];
+const WOULD_HEADERS: &[&str] = &["UNIT", "HOST", "VERSION", "BUILD", "ORDER"];
 const RESTART_HEADERS: &[&str] = &["HOST", "HOLD", "STATE", "COMMAND"];
 
 /// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`.
@@ -16,11 +26,11 @@ fn is_unit(s: &str) -> bool {
     is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn host_name(doc_key: &str) -> &str {
+pub(crate) fn host_name(doc_key: &str) -> &str {
     doc_key.strip_prefix("doc.deploy.host.").unwrap_or(doc_key)
 }
 
-fn short_ver(v: Option<&str>) -> String {
+pub(crate) fn short_ver(v: Option<&str>) -> String {
     match v {
         None | Some("") => "-".into(),
         Some(s) if is_head(s) => s[..12].into(),
@@ -548,16 +558,23 @@ async fn fetch_raw(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
         }
     }
     // Not every reader of the status can read the rules.
-    let rules_doc = h.doc_get(RULES).await.ok().flatten();
-    let rules = rules_doc.map(|d| d.value).unwrap_or_default();
-    let restarts = ways::restarts(&rules, &hosts);
+    let rules = h.doc_get(RULES).await;
     let set = h.doc_get(SET).await?.map(|d| d.value);
-    Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+    match rules {
+        Ok(doc) => {
+            let rules = doc.map(|d| d.value).unwrap_or_default();
+            let restarts = ways::restarts(&rules, &hosts);
+            Ok(json!({"set": set, "hosts": hosts, "restarts": restarts}))
+        }
+        Err(error) => Ok(json!({"set": set, "hosts": hosts, "restarts": null,
+            "restarts_error": format!("cannot read {RULES}: {error}")})),
+    }
 }
 
 pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
     let mut value = fetch_raw(h, filter).await?;
     apply_filter(&mut value, filter);
+    value["kits"] = kits::installed(h, &value["hosts"]).await;
     Ok(value)
 }
 
@@ -577,6 +594,7 @@ pub async fn query_done(h: &dyn Hub, filter: &StatusFilter) -> Result<Done> {
         show_stalled_faults: filter.stalled,
     };
     apply_filter(&mut value, filter);
+    value["kits"] = kits::installed(h, &value["hosts"]).await;
     let text = render_with_context(&value, Some(&raw));
     Ok(Done::new(value, text))
 }
@@ -2286,6 +2304,7 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         "ways",
         "cancelled",
         "unprovided",
+        "would",
     ] {
         if let Some(map) = set.get_mut(key).and_then(Value::as_object_mut) {
             map.retain(|unit, val| {
@@ -2312,6 +2331,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
     if let Some(want_host) = filter.host.as_deref() {
         if let Some(units) = set.get_mut("units").and_then(Value::as_object_mut) {
             units.retain(|unit, _| !index.is_other_host_signed_release(want_host, unit));
+        }
+        if let Some(would) = set.get_mut("would").and_then(Value::as_object_mut) {
+            would.retain(|_, w| w["host"] == want_host);
         }
         let host_entry = known_hosts.get(want_host);
         let stall_applies = |unit: &str| {
@@ -2558,6 +2580,16 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
             true
         });
     }
+    if let Some(fences) = set.get_mut("fences") {
+        for key in ["reported", "restarting"] {
+            if let Some(names) = fences.get_mut(key).and_then(Value::as_array_mut) {
+                names.retain(|host| host.as_str().is_some_and(host_in_scope));
+            }
+        }
+        if let Some(retired) = fences.get_mut("retired_up").and_then(Value::as_object_mut) {
+            retired.retain(|host, _| host_in_scope(host));
+        }
+    }
     if let Some(drains) = set.get_mut("drains").and_then(Value::as_object_mut) {
         drains.retain(|host, _| host_in_scope(host));
     }
@@ -2713,6 +2745,12 @@ fn push_unique(reasons: &mut Vec<String>, item: String) {
     }
 }
 
+/// A stalled unit with no record of a host to show.
+fn stalled_row(host: &str, unit: &str, why: &str) -> Vec<String> {
+    let row = [host, unit, "-", "-", "-", "-", "stalled", why];
+    row.map(str::to_owned).to_vec()
+}
+
 fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     let set = &value["set"];
     let mut rows = Vec::new();
@@ -2733,6 +2771,9 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 let mut reasons = Vec::new();
                 if let Some(reason) = rec["reason"].as_str().filter(|s| !s.is_empty()) {
                     push_unique(&mut reasons, reason.to_owned());
+                }
+                if let Some(waits) = rec["takeover"]["shown"].as_str() {
+                    push_unique(&mut reasons, waits.to_owned());
                 }
                 if let Some(pending) = rec["pending"].as_str().filter(|s| !s.is_empty()) {
                     push_unique(&mut reasons, format!("pending notify {pending}"));
@@ -2791,7 +2832,12 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 } else {
                     reasons.join("; ")
                 };
-                rows.push(row6(host, unit, &installed, &prior, state, &reason));
+                let [kit, age] = match rec["installed"].is_string() {
+                    true => kits::cells(&value["kits"][host][unit]),
+                    false => ["-".into(), "-".into()],
+                };
+                let row = [host, unit, &installed, &prior, &kit, &age, state, &reason];
+                rows.push(row.map(str::to_owned).to_vec());
             }
         }
     }
@@ -2804,12 +2850,12 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 if hosts.len() > 1 {
                     let list: Vec<&str> = hosts.iter().map(String::as_str).collect();
                     let detail = format!("ambiguous ({}): {why}", list.join(", "));
-                    rows.push(row6("-", unit, "-", "-", "stalled", &detail));
+                    rows.push(stalled_row("-", unit, &detail));
                     continue;
                 }
                 if !stall_shown.contains(unit) {
                     let host = hosts.iter().next().map_or("-", String::as_str);
-                    rows.push(row6(host, unit, "-", "-", "stalled", why));
+                    rows.push(stalled_row(host, unit, why));
                     continue;
                 }
             }
@@ -2822,8 +2868,30 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
             }
             reasons.push(why.to_owned());
             let detail = reasons.join("; ");
-            rows.push(row6("-", unit, "-", "-", "stalled", &detail));
+            rows.push(stalled_row("-", unit, &detail));
         }
+    }
+    rows
+}
+
+/// What deploy would order if it was not held, the next order first.
+fn would_rows(set: &Value) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for (unit, w) in set["would"].as_object().into_iter().flatten() {
+        let (at, order) = match w["next"] == true {
+            true => (0, "next"),
+            false => (rows.len(), "later"),
+        };
+        let cell = |key: &str| w[key].as_str().unwrap_or("-").to_owned();
+        let version = short_ver(w["version"].as_str());
+        let row = vec![
+            unit.clone(),
+            cell("host"),
+            version,
+            cell("build"),
+            order.into(),
+        ];
+        rows.insert(at, row);
     }
     rows
 }
@@ -2890,6 +2958,21 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     if show_stalled_faults && raw.is_some_and(|r| r.set_unreadable) {
         alerts.push("Set: unreadable".into());
     }
+    let held = set["hold"]["held"] == true;
+    if held {
+        alerts.push(
+            "Held: only an override rolls, until `held` in [deploy] of the service is false".into(),
+        );
+    }
+    if let Some(why) = set["hold"]["refused"].as_str() {
+        alerts.push(format!("Held: kept at {held}: {}", escape_cell(why)));
+    }
+    if let Some(newest) = set["unread"].as_u64() {
+        alerts.push(format!(
+            "Reading: no order before event {newest} is read, now at {}",
+            set["seq"]
+        ));
+    }
     if let Some(why) = set["blocked"].as_str().filter(|s| !s.is_empty()) {
         alerts.push(format!("Blocked: {}", escape_cell(why)));
     }
@@ -2930,6 +3013,17 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
         sections.push(format!("Flights:\n{}", table.trim_end()));
     }
 
+    let would = would_rows(set);
+    if held && set["would"].is_null() {
+        let when = "not known yet, a tick looks once no order is under way";
+        sections.push(format!("Without the hold: {when}"));
+    } else if held && would.is_empty() {
+        sections.push("Without the hold: no order".into());
+    } else if held {
+        let table = format_table(WOULD_HEADERS, &would);
+        sections.push(format!("Without the hold:\n{}", table.trim_end()));
+    }
+
     let units = unit_rows(value, &index);
     if units.is_empty() {
         sections.push("Units: none".into());
@@ -2952,9 +3046,12 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     }
 
     let restarts = restart_rows(value);
-    if restarts.is_empty() {
+    if let Some(error) = value["restarts_error"].as_str() {
+        sections.push(format!("Restarts: unknown ({})", escape_cell(error)));
+    } else if restarts.is_empty() {
         sections.push("Restarts: none".into());
-    } else {
+    }
+    if !restarts.is_empty() {
         let table = format_table(RESTART_HEADERS, &restarts);
         sections.push(format!("Restarts:\n{}", table.trim_end()));
     }
@@ -3341,6 +3438,33 @@ mod tests {
             let err = command(&client, &words(&full)).await.unwrap_err();
             assert_eq!(exit_code_for(&err), EXIT_USAGE, "{flags:?}: {err:#}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreadable_rules_leave_restart_holds_unknown_even_without_a_report() {
+        let (hub, _) = MemoryHub::scripted();
+        seed_sample(&hub).await;
+        let client = hub.connect("deploy");
+        let flags = ["--host", "host-c"];
+        let known = status(&client, &flags).await;
+        assert!(
+            known["restarts"]["host-c"][0]
+                .as_str()
+                .unwrap()
+                .contains("clear 8")
+        );
+        hub.reads("deploy", &[]);
+        let partial = status(&client, &flags).await;
+        assert_eq!(partial["set"], known["set"]);
+        assert_eq!(partial["restarts"], Value::Null);
+        let error = partial["restarts_error"].as_str().unwrap();
+        assert!(error.contains(RULES), "{error}");
+        let text = render(&partial);
+        assert!(
+            text.contains("Restarts: unknown") && text.contains(error),
+            "{text}"
+        );
+        assert!(!text.contains("Restarts: none"));
     }
 
     #[tokio::test(start_paused = true)]

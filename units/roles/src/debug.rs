@@ -989,17 +989,37 @@ async fn run_in(
         dropped: work.dropped.as_deref(),
     };
     let limits = Limits::read(env);
-    let prompt =
-        prompt::start(&base) + &prompt::debug(j, asked, start, &trial, build.as_deref(), &limits);
-    probe::begin(j, &branch, root.clone(), start, control)?;
-    // From here a crash leaves edits, and the next turn commits them.
-    tree.change(|w| {
-        w.owes = Some(start.clone());
-        w.dropped = None;
-    })?;
-    let launched = launch::launch(env, &handler, &root, prompt, idle, out, control, run);
-    if let Err(e) = launched.await {
-        run.failed(e);
+    let fitted = crate::review::prompt_limit(env, &j.binding.runtime).and_then(|limit| {
+        prompt::debug_fitted(
+            j,
+            asked,
+            start,
+            &trial,
+            build.as_deref(),
+            &limits,
+            &prompt::start(&base),
+            &root,
+            limit,
+        )
+    });
+    match fitted {
+        Ok(fitted) => {
+            probe::begin(j, &branch, root.clone(), start, control)?;
+            // From here a crash leaves edits, and the next turn commits them.
+            tree.change(|w| {
+                w.owes = Some(start.clone());
+                w.dropped = None;
+            })?;
+            let launched =
+                launch::launch(env, &handler, &root, fitted.prompt, idle, out, control, run);
+            if let Err(e) = launched.await {
+                run.failed(e);
+            }
+        }
+        Err(e) => {
+            drop(idle);
+            run.failed(e);
+        }
     }
     let events = handler.out.into_inner();
     let mut messages = events.messages;
@@ -1054,6 +1074,14 @@ impl Wanted {
             self.unit.is_none() && self.platform.is_none(),
             "a debugger's build is of the unit and the platform of the build that failed: leave \
              out --unit and --platform"
+        );
+        ensure!(
+            self.at.is_none(),
+            "--at is an implementor's: a debugger's build is of its own edits"
+        );
+        ensure!(
+            self.steps.is_empty(),
+            "--steps is an implementor's: name steps of tests.toml with --tests"
         );
         self.check_tests()?;
         ensure!(
@@ -1415,6 +1443,7 @@ mod tests {
             "--custom",
             "--custom=yes --tests a",
             "--unit demo",
+            "--steps a",
         ] {
             let checked = wanted(bad).and_then(|w| w.check(&run));
             assert!(checked.is_err(), "{bad}");

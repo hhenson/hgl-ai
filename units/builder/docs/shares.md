@@ -46,6 +46,30 @@ tester. An empty selection is refused.
 An implementor's bridge request may leave out both `steps` and `test`.
 The unit's default build steps then run, such as format, lint, compile and pack, without a handoff to the tester.
 For `kit` and `contracts` they come from the builder's reviewed plan.
+
+A bridge request with the trigger `manual` names its `steps` as an author does, and one with `test.steps` names tests (#7846).
+Such a build also runs the steps that its tests need, whatever their `on`, if that has `main` or is absent:
+
+- the step that a named test reads `artifacts/STEP/FILE` from, by that step's `artifacts`. The test's `cwd`, its `run` in order with each `cd` and `tar -xf`, and the `env` of the file and the step tell what it reads;
+- the step that makes a program of the pack, such as `tests/unit`, also where a test is named by the bare name of its program. That is the one with `--test unit`, or else the only Cargo step that can make it. A Cargo command without `--message-format=json`, or with other targets alone, puts no such program in the pack. On Windows `tests/unit.exe` of the `pack` step counts as well;
+- for a program below a directory that `tar -xf` has filled, in this test or one that it `needs`, the step of that archive, and a step with `--test unit` too. The tester runs the named tests alone, so name the one that unpacks as well;
+- each step that one of these, or a named build step, `needs`, also where the step itself runs anyway.
+
+It is refused before a step runs, and the reason names the test, the file and the step, where:
+
+- a step that `manual` names, or that has to be added, does not run on main. One that the change runs anyway can serve a test, unless `steps` leaves it out;
+- no step is known to make a file or a program, or its `artifacts` do not surely name it. That a command before it could write it is not known, nor that Cargo makes a second program of one name, such as `variants/1/tests/unit.test`;
+- several steps could make a program and not all of them run. Name one in `steps` with `manual`: a list without that is no choice;
+- the step is left out by a decision, or a named one is for another platform.
+
+A `needs` entry of another platform is none here, as in any build.
+A variable that names no build step's directory is not checked, and neither is a word without a `/`.
+A file that the test's own `artifacts` name, and the directory of one, is its output and needs no step, also where a build step has that name.
+Placement asks for the SDKs and tools of the added steps where `placement_sources` has the commit.
+Otherwise it prefers a builder with the SDKs of all steps of main, and the checkout finds the steps.
+`steps` without `manual` keep to their `on`. The operator's `manual` runs exactly the steps it names.
+The build is no Ready and answers none: its purpose and the added steps are part of its key.
+
 It waits for a TEST slot as the others do. List, status and log show `TEST`.
 Where a worker relay denies the build document, log still returns the bytes
 without a label.
@@ -64,16 +88,58 @@ from before `asked_order` goes by the kit's record of its request. Where that is
 neither build ends the other. A build with `measurement` and the
 operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 
+### No place for an author's build
+
+By default `gate`, `ready` and `artifact` builds go before `iterate` (a host's `queue_order` can rank `iterate` ahead while a TEST slot is free), and `builder.test_slots` caps them too, so an author's own build can wait for hours.
+With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
+What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
+The time counts from `started_at`, also over a restart and until a host is chosen ([Placement](placement.md#an-authors-own-build)).
+One that has no host by then names `any host` as HOST, and ends at the next look (`waits.look_retry`).
+One that is overdue ends so even if a place is free by then or comes free in that moment.
+
+Such an end is an answer.
+The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
+The bridge takes the note only from the host that the record names.
+So a builder that ends the build of another one puts its own host in the record.
+An end that the other left untold is told by any builder once that one no longer answers.
+The hub keeps the first note of a build (`build-<id>`), and the record names the host that it is from.
+The event goes out before the note: if the first event is from the builder that tells now, the note is its own too, else the hub's receipt tells.
+Where the host changes, the former one is in `away` and `moved`.
+Of several attempts at one ask the last one's note counts.
+`admitted` tells which that is: how far the hub's events were, and where no event came between two, the place of the request (`req`).
+The author or the operator can ask anew.
+No note is owed where a newer ask or another build of the same ask answers the author.
+With the setting on, the coordinator's retry that has no host yet therefore waits for another build of the same ask, and ends silently once that one has a result.
+With the setting on, the operator's `override end` of an author's build is an answer too, with the operator's reason.
+`override end --authors HOST` ends each queued build of an author on that host, and `--authors REPO#N` that of one task.
+One that has no host yet is ended by the second form only.
+One that starts between the listing and its `end` is ended as well.
+A builder that does not answer is not asked again for the rest of its builds, and the command goes on with those of other hosts.
+Any builder ends those of a retired one, so each of these is asked for.
+
+Set it only once the bridge, roles and state read `note.build.v2` (`contracts/README.md`).
+Before that the author would get neither a build nor an answer, so the default is 0.
+
+`health` shows the age of the oldest that waits on the host in `author builds` and warns after `waits.author_late`.
+`build resources --json` has the time since when it waits in `oldest_author_at`.
+
 The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
-neither. Among builds that can start, gates go before ordinary builds. Each free place
-goes to the gate whose repository has the fewest gates running on this host.
-Ties and ordinary builds follow arrival order.
+neither. [Order](../../../design/v3/hosts.md#order) says which build that can start goes
+first, and [Until it is built](../../../design/v3/hosts.md#until-it-is-built) has the
+defaults and settings of today.
 A gate whose checkout is in use changes the order of no other build.
-Within a step pool gates also pass ordinary requests, even after their
-backfill window expires.
+The steps of the pool go in the same order as the builds, by the `rank` in the build's
+record: a class, the task's priority and the time asked, by the hub's clock.
+So where `queue_order` has Ready first, its steps go before those of a gate, and the steps
+of a build past `queue_wait_minutes` go before all others.
+A gate also holds back the steps that go after it while it does not fit itself. Any other
+step is passed by those that fit until its backfill window expires. A small step passes
+only what cannot run now.
+During a handover each builder orders its own steps. Ordinary steps of the new one
+wait for the queue of the old one.
 
 Artifact and release builds take turns by repository, unit, platform and
 architecture across hosts. Each host records its intent before checking for
@@ -85,10 +151,14 @@ range. These numbers appear in `tree list`. Tree owns the claim as for Ready,
 and the builder verifies the exact head and its ancestry on main. The real
 landing keeps its own task number for cleanup.
 
-Before starting a queued artifact the builder checks for a later landing of
-that unit for the same platform and architecture. A queued submission in the
-ownership record counts even before its build record exists. The older build ends as
-`not-run` and names the newer build. Explicit retries keep their turn.
+When a landing queues an artifact, older queued ones of that unit, platform and
+architecture end at once, on whichever host. So does a running one, unless another
+build follows it for the same work or a release still to choose its packages may
+need it. A queued artifact is checked again before it starts. A queued submission in
+the ownership record counts even before its build record exists. The older build ends
+as `not-run` and names the newer build. If its host is away for `waits.absent_for`, any
+peer that takes work ends it. One that had passed before its stop keeps the pass.
+Explicit retries stay, as those that deploy asks for.
 Recipe activation uses the dedicated main checkout. Builds arriving during
 the refresh wait without a slot until the recipe has been checked.
 

@@ -420,10 +420,14 @@ async fn a_second_stop_in_an_outage_ends_a_bridge_with_a_turn_well() {
         futures::stream::unfold(signals, next),
     ));
     w.h.ups(1).await;
-    running_turn(&w).await;
+    // An idle desk is released on the first stop. Keep the turn on
+    // the desk whose renewal supplies the outage retries.
+    w.roles.hold(1);
+    w.h.send("long").await;
+    w.h.state("busy", None).await;
     hub.at(|point, value| point == SEAT && value.is_object());
     w.h.p.clock.advance(chrono::Duration::seconds(31));
-    // The loop is at the desk's lease, and has not heard of the stop.
+    // The desk's keeper is waiting for the hub.
     hub.fails(1).await;
     signal.send(()).unwrap();
     tokio::select! {
@@ -461,7 +465,145 @@ async fn a_bridge_told_to_stop_beside_a_finishing_one_keeps_its_lock() {
         free
     };
     assert!(!free("bridge.lock"));
-    assert!(!free("seats/worker.impl.demo.12.lock"));
-    assert!(free("seats/desk.lock"));
+    assert!(!seat_free(&w.h.opts.data_dir, "worker.impl.demo.12"));
+    assert!(seat_free(&w.h.opts.data_dir, "desk"));
     served.abort();
+}
+
+/// Set how many processes this one's user may have for it to start another, and give what it
+/// was: with 0 it starts none.
+#[cfg(feature = "integration")]
+fn processes(most: libc::rlim_t) -> libc::rlim_t {
+    let mut now = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `now` is a valid rlimit to write into, and then this process's own limit.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NPROC, &mut now), 0);
+        let was = std::mem::replace(&mut now.rlim_cur, most);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NPROC, &now), 0);
+        was
+    }
+}
+
+/// hgl-ai#7576: the bridge stops while a turn waits for a process. The next one runs its note,
+/// whatever seat it is for, and nothing says that there was a turn before. One that a `deliver`
+/// let past a hold needs no other.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_a_turn_waits_to_start_loses_no_note() {
+    let name = "a_stop_while_a_turn_waits_to_start_loses_no_note";
+    if !crate::alone(module_path!(), name).await {
+        return;
+    }
+    for case in ["worker", "topic", "control", "delivered"] {
+        let w = W::new().await;
+        let hub = || std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
+        let (stop, first) = w.h.serve_on(hub());
+        w.h.ups(1).await;
+        w.bind("impl", 1).await;
+        w.h.state("idle", None).await;
+        if case == "delivered" {
+            let mut rules = worker_rules();
+            rules["dispatch_hold"]["holds"] = json!([hold()]);
+            w.h.change(rules).await;
+            let held = |m: &Message| m.body["state"] == "held";
+            let held = |hub: &MemoryHub| messages(hub, "evt.bridge.seat").iter().any(held);
+            w.h.p.hub.until(held).await;
+        }
+        let most = processes(0);
+        let place = match case {
+            "worker" => w.assign("long").await,
+            "topic" => w.h.send_task("long").await,
+            _ => w.h.send("long").await,
+        };
+        if case == "delivered" {
+            let item = ways::at("long", "none");
+            ways::done(&w.h, "r1", ways::override_of("deliver", item)).await;
+        }
+        let key = "doc.bridge.note.long";
+        let taken =
+            |w: &hgl_ai_kit::hub::memory::Write| w.name == key && w.value["end"]["kind"] == "turn";
+        w.h.p.hub.until(|hub| hub.writes().iter().any(taken)).await;
+        stop.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        let note = w.h.doc("doc.bridge.note.long").await;
+        assert!(note.get("end").is_none(), "{case}: {note}");
+        assert!(w.h.events("evt.bridge.turn").is_empty(), "{case}");
+        let returned = |e: &Ev| matches!(e, Ev::Nak(_));
+        assert!(w.h.p.hub.events(&place).iter().any(returned), "{case}");
+        assert!(!w.h.p.hub.events(&place).contains(&Ev::Ack), "{case}");
+
+        processes(most);
+        let (stop, second) = w.h.serve_on(hub());
+        w.h.ups(2).await;
+        w.h.p.clock.advance(chrono::Duration::seconds(1));
+        w.h.p
+            .hub
+            .until(|hub| hub.events(&place).contains(&Ev::Ack))
+            .await;
+        assert_eq!(w.roles.runs().len(), 1, "{case}");
+        let turns = w.h.events("evt.bridge.turn");
+        let phases: Vec<_> = turns.iter().map(|m| &m.body["phase"]).collect();
+        assert_eq!(phases, ["started", "ended"], "{case}");
+        assert_eq!(turns[1].body["outcome"], "clean", "{case}");
+        assert!(w.h.doc(SEAT).await.get("again").is_none(), "{case}");
+        stop.send(()).unwrap();
+        second.await.unwrap().unwrap();
+    }
+}
+
+/// The lock files of seats and trees that this process has open.
+#[cfg(target_os = "linux")]
+fn open_locks(data: &Path) -> Vec<String> {
+    let seats = data.canonicalize().unwrap().join("seats");
+    let open = std::fs::read_dir("/proc/self/fd").unwrap();
+    let open = open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+    let open = open.filter(|path| path.parent() == Some(&seats));
+    open.map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// It has its seat all the same (hgl-ai#8045).
+#[cfg(feature = "integration")]
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_waits_keeps_no_lock_file_open() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (place, doc) = running_turn(&w).await;
+    let data = w.h.opts.data_dir.clone();
+    let name = "worker.impl.demo.12";
+    let mut open = open_locks(&data);
+    open.sort();
+    let of_turn = [".lock", ".turns.lock", "=write.user.lock"];
+    assert_eq!(open, of_turn.map(|end| format!("{}{end}", tree_lock())));
+    assert!(!seat_free(&data, name));
+    w.end_turn(&doc["turn"]["id"]).await;
+    w.h.ack(&place).await;
+    assert!(open_locks(&data).is_empty());
+    assert!(!seat_free(&data, name));
+    running.stop().await.unwrap();
+    assert!(seat_free(&data, name));
+    w.check();
+}
+
+/// The next one may be of an older version, as where a release is taken back: that one
+/// looks at a seat's own file alone.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_bridge_that_leaves_has_the_own_file_of_a_seat_with_a_turn() {
+    let mut w = W::new().await;
+    let r = rolled(&w).await;
+    let file = |name: &str| w.h.opts.data_dir.join(format!("seats/{name}.lock"));
+    assert_eq!(probe_lock(&file("worker.impl.demo.12")), "locked");
+    assert_eq!(probe_lock(&file(&tree_lock())), "locked");
+    w.end_turn(&r.turn).await;
+    w.h.ack(&r.place).await;
+    r.first.await.unwrap().unwrap();
+    assert_eq!(probe_lock(&file("worker.impl.demo.12")), "free");
+    r.stop.send(()).unwrap();
+    r.second.await.unwrap().unwrap();
+    w.check();
 }

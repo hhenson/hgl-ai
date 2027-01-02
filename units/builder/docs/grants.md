@@ -65,7 +65,7 @@ file that needs the home does not work. A step gets
 
 ### Repository-built resources
 
-A native builder can keep a directory produced by the repository for its tests.
+A native builder can keep a directory for its build and test steps.
 For example, a root recipe can declare
 
 ```toml
@@ -78,8 +78,50 @@ run = "sh scripts/build-support.sh plain"
 output = "out/support"
 ```
 
-During packing, the producer runs from the recipe directory under the step
-sandbox with the default memory and time limits. Only the tracked files
+For a tool from another repository, reference a declared Git pin.
+
+```toml
+[[git]]
+name = "tool"
+repo = "example"
+rev = "d92d91d159c84a02343112bb92c667efd7983e41"
+
+[[resource]]
+name = "compiler"
+mode = "plain"
+platforms = ["linux", "macos"]
+paths = []
+git = "tool"
+lock = "Cargo.lock"
+output = "bin"
+run = """
+set -eu
+cd "$HGL_AI_RESOURCE_SRC"
+cargo build --locked --offline --release
+mkdir "$HGL_AI_BUILD_DIR/bin"
+cp "$CARGO_TARGET_DIR/release/compiler" "$HGL_AI_BUILD_DIR/bin/"
+"""
+
+[[step]]
+name = "compile"
+needs = ["resource:compiler/plain"]
+run = '"$HGL_AI_RESOURCE_COMPILER/compiler" --version'
+```
+
+On a miss the builder checks out the full commit under `HGL_AI_RESOURCE_SRC`, including recursive submodules.
+The repository and each resolved submodule URL must be configured on the host.
+Git metadata stays out of the producer's tree.
+For Cargo, name the pinned tree's workspace lock with `lock`.
+The builder checks the workspace root with Cargo and verifies the locked packages after fetching.
+Both phases use the same Rust toolchain, including a pin in the workspace or its ancestors inside the checkout.
+Read fetch failures with `build log BUILD --step @fetch-NAME-MODE.log`.
+The builder runs a locked fetch against the adjacent manifest in a separate sandbox and gives the producer a private Cargo home and target directory.
+The producer runs without network from the recipe directory with the default memory and time limits.
+Build needs stage resources before steps start and set `HGL_AI_RESOURCE_<NAME>` to a read-only directory on success.
+Omitting the mode selects `plain`.
+Only steps selected to run trigger early production.
+Packing reuses their archives and prepares the remaining resources.
+Only the tracked files
 matched by the checkout-relative globs are copied to its read-only source
 tree. Include the producer scripts and any generated sources there. The
 producer has private scratch and a fresh `HGL_AI_BUILD_DIR`. Write the
@@ -92,12 +134,14 @@ access to earlier build outputs or the resource store.
 The input key covers the resource declaration, repository and recipe
 directory, selected file names, contents and executable bits, recipe
 environment, host, platform, architecture, toolchain, SDK prefixes,
-read grants and the verified commit for each installed SDK tag. Builds
-with the same key wait for one producer. The builder checks the SHA-256 of every
-copy. The private store under `resource-store` keeps up to
-`step_artifacts_mib` of tar data in all, dropping the least recently used
-idle entries first. Zero removes the limit. Each build publishes its own
-copy under `artifacts/@resource/NAME/MODE.tar` with its other artifacts.
+read grants and the verified commit for each installed SDK tag.
+Builds with the same landed inputs wait for one producer.
+The key includes the Git pin, which fixes the lock contents and every submodule commit.
+A changed recipe, pin or selected producer file gets a private copy and cannot populate the shared store.
+The builder checks the SHA-256 of every copy.
+The private store under `resource-store` keeps up to `resource_store_mib` of tar data in all, dropping the least recently used idle entries first.
+Zero removes the limit.
+Each build publishes its own copy under `artifacts/@resource/NAME/MODE.tar` with its other artifacts.
 If busy entries prevent eviction, the build still uses its verified copy
 and the store skips saving a new entry.
 
@@ -113,7 +157,7 @@ environment mappings and the fallback for a missing library in the tests.
 On macOS, before the dependency fetch, the builder reads the channel of the checkout's
 `rust-toolchain.toml` (or `rust-toolchain`): the unit's own, else the one at the root.
 With rustup it installs that channel.
-Without rustup, as in a Mac build home (`packaging/v3-macos`), it compares the channel
+Without rustup, as in a Mac build home (`units/install/mac`), it compares the channel
 with the `rustc` on its `PATH`. `1.100` allows each release `1.100.N`; `stable`, `beta`
 and `nightly` allow their own kind. A dated channel needs rustup, as `rustc` does not
 name its date. If they differ, or `rustc` does not run, the build ends as not run and

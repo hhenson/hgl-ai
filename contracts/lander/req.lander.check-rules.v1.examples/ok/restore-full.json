@@ -1,0 +1,51 @@
+{
+  "env": {
+    "id": "check-restore-full",
+    "kind": "req.lander.check-rules",
+    "v": 1,
+    "time": "20261231T202000Z",
+    "sender": "rules",
+    "until": "20261231T202100Z",
+    "reply": "_INBOX.rules.check-restore-full"
+  },
+  "body": {
+    "current": {
+      "flow": [
+        {
+          "id": "all",
+          "steps": {
+            "land": {
+              "needs": [
+                "tested"
+              ]
+            }
+          }
+        }
+      ],
+      "lander": {
+        "group_proof": {
+          "demo": "compile"
+        }
+      }
+    },
+    "proposed": {
+      "flow": [
+        {
+          "id": "all",
+          "steps": {
+            "land": {
+              "needs": [
+                "tested"
+              ]
+            }
+          }
+        }
+      ],
+      "lander": {
+        "group_proof": {
+          "demo": "full"
+        }
+      }
+    }
+  }
+}

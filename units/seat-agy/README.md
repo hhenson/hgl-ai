@@ -16,7 +16,8 @@ no code, and ends a run as `spawn-failed` (#3031).
 
 Optional settings are `program` (default `agy` on PATH; must be a bare command
 name or an absolute path, #2816), `host` (hostname),
-`max_line` (16 MiB), `usage_timeout` (2m), `login_timeout` (15m), `cleanup_timeout` (5s, for the CLI’s
+`max_line` (16 MiB), `max_prompt` (160 KiB default, 1 to 16,777,216 bytes; exceeding it ends
+`run` as `cannot-start` with the size and limit, #8727), `usage_timeout` (2m), `login_timeout` (15m), `cleanup_timeout` (5s, for the CLI’s
 killed process group to go), `drain_timeout` (2s, for output still open after the
 CLI’s exit), `keep_transcripts` (14d, see below), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
 binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
@@ -48,6 +49,12 @@ group (#2804). `health` shows the times in force. A bad `usage_timeout`,
 `.hgl-settings.json` in the binding root, and `health` warns. A command that
 updates that file reads the host file again under a lock, so an older value never
 replaces a newer one. `where` copies it into the binding for a confined run.
+
+The adaptor runs without a hub identity and receives no `doc.rules.v2` record.
+Usage looks for the signed-in account in what the newest eight logs that grew have
+gained. It opens no other log, and says so when it cannot read one (#7900). It keeps up to
+20 unparsed lines per reading, clipped to 240 characters each. The program,
+account selection, login directories and credentials are controlled locally.
 
 `where` prepares and returns `<logins>/<account>/sessions/<binding>` (use
 `where`’s answer rather than assembling the path). `<binding>` is the kit’s
@@ -108,6 +115,18 @@ directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go. A
 second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
 
+A `forget` can fail or be cut off at any step and is then repeated (#7900):
+
+- It first moves the conversations to `sessions/.leaving/<binding>/`, out of the turn's
+  home. So once it has begun no run continues them. The next `forget` keeps what is there.
+- Copies are put together in `sessions/.ended/.staged` and published by one rename, so a
+  database and its log stay together. The next `forget`, `where` or `usage` clears a stage
+  that was cut off.
+- If a conversation changes before the end, or a new one comes, `forget` fails and takes
+  back the copies that are out of date. One that is cut off after it published leaves a
+  second whole transcript.
+- Its error names the step. It notes a name or id once.
+
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
   longer (default `14d`), also after the native login is removed. The bridge
   calls `usage` at its own interval. A new time holds for what is there already;
@@ -116,7 +135,8 @@ second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
   and `health` shows both. If the last good values cannot be read or kept,
   nothing is deleted, and `health` warns.
 - An earlier version refuses the key and deletes none of these: before a roll
-  back, take the key out of the host file and remove `sessions/.ended/`.
+  back, take the key out of the host file and remove `sessions/.ended/`. Nor does it know
+  `sessions/.leaving/`: repeat each `forget` that failed before.
 
 ## Known limit: a checkout's MCP servers
 
@@ -159,7 +179,8 @@ transfer remain for #2450. Both `describe` and `accepts` advertise no transfer b
 One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks
 `sessions/.locks/<binding>`, which stays when the directory is moved or removed,
-and the directory itself. Cap opens only the directory to a confined turn, which
+and the directory itself. A lock or forgotten record that is no regular file is never
+waited for (#7900). Cap opens only the directory to a confined turn, which
 has that lock alone and cannot move it. A turn writes its tag and capture through
 the held directory, so one whose directory was replaced fails and writes nothing
 to the successor.

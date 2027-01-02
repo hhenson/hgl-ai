@@ -35,54 +35,76 @@ enum Node {
 }
 
 /// What was used last, up to a fixed number.
-pub(super) struct Lately<T> {
+#[derive(Clone)]
+pub(super) struct Lately<T>(Arc<std::sync::Mutex<Cache<T>>>);
+
+struct Cache<T> {
     most: usize,
     all: VecDeque<(String, T)>,
 }
 
 impl<T: Clone> Lately<T> {
     pub fn new(most: usize) -> Self {
-        Self {
+        Self(Arc::new(std::sync::Mutex::new(Cache {
             most,
             all: VecDeque::new(),
-        }
+        })))
     }
 
-    pub fn get(&mut self, id: &str) -> Option<T> {
-        let at = self.all.iter().position(|(known, _)| known == id)?;
-        let found = self.all.remove(at)?;
+    pub fn contains(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("cache")
+            .all
+            .iter()
+            .any(|(known, _)| known == id)
+    }
+
+    pub fn get(&self, id: &str) -> Option<T> {
+        self.entry(id, || None)
+    }
+
+    fn entry(&self, id: &str, new: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut cache = self.0.lock().expect("cache");
+        let found = match cache.all.iter().position(|(known, _)| known == id) {
+            Some(at) => cache.all.remove(at)?,
+            None => (id.to_owned(), new()?),
+        };
         let value = found.1.clone();
-        self.all.push_back(found);
+        if cache.most > 0 {
+            cache.all.push_back(found);
+            if cache.all.len() > cache.most {
+                cache.all.pop_front();
+            }
+        }
         Some(value)
     }
 
-    pub fn put(&mut self, id: &str, value: T) {
-        if self.most == 0 {
-            return;
-        }
-        self.all.push_back((id.into(), value));
-        while self.all.len() > self.most {
-            self.all.pop_front();
-        }
+    pub fn put(&self, id: &str, value: T) {
+        self.entry(id, || Some(value));
     }
 
-    pub fn resize(&mut self, most: usize) {
-        self.most = most;
-        while self.all.len() > self.most {
-            self.all.pop_front();
+    pub fn resize(&self, most: usize) {
+        let mut cache = self.0.lock().expect("cache");
+        cache.most = most;
+        while cache.all.len() > cache.most {
+            cache.all.pop_front();
         }
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.all.len()
+        self.0.lock().expect("cache").all.len()
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Index {
     hub: Arc<dyn Hub>,
     wide: usize,
     read: Lately<(Arc<Node>, Revision)>,
+    #[cfg(test)]
+    pub(super) reads: usize,
 }
 
 fn sum(value: &Value) -> String {
@@ -109,6 +131,8 @@ impl Index {
             hub,
             wide: wide.max(2),
             read: Lately::new(cache),
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
@@ -122,6 +146,10 @@ impl Index {
             return Ok(known);
         }
         let id = &at.id;
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         let doc = self.hub.doc_get(&format!("{NODES}{id}")).await?;
         let doc = doc.with_context(|| format!("lost evidence index {id}"))?;
         ensure!(
@@ -266,19 +294,20 @@ impl Index {
 
     /// Every row whose key begins so, in order.
     pub async fn under(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
-        self.walk(root, start, true).await
+        self.walk(root, start, true, |_| true).await
     }
 
     /// [Self::under], of the documents that are left: a lost or changed one is passed over.
     pub async fn left(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
-        self.walk(root, start, false).await
+        self.walk(root, start, false, |_| true).await
     }
 
-    async fn walk(
+    pub(super) async fn walk(
         &mut self,
         root: Option<&Ref>,
         start: &str,
         whole: bool,
+        keep: fn(&str) -> bool,
     ) -> Result<Vec<(String, Value)>> {
         let mut found = Vec::new();
         // The next one to read is the last.
@@ -293,7 +322,10 @@ impl Index {
                 Node::Rows(rows) => {
                     let from = rows.range(start.to_owned()..);
                     let of = from.take_while(|(key, _)| key.starts_with(start));
-                    found.extend(of.map(|(key, value)| (key.clone(), value.clone())));
+                    found.extend(
+                        of.filter(|(key, _)| keep(key))
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
                 }
                 Node::Parts(parts) => {
                     let ends = parts.iter().skip(1).map(|p| Some(p.first.as_str()));

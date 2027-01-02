@@ -94,11 +94,43 @@ fn readable(fd: RawFd, end: Instant) -> io::Result<bool> {
     }
 }
 
-/// The wait for more output of the adaptor, which ends at `limit` from now.
-fn within<R: AsRawFd>(limit: Duration) -> impl FnMut(&R) -> Result<()> {
-    let end = Instant::now() + limit;
+/// The end of one step of an adaptor that has nothing more to wait for.
+trait Deadline {
+    /// Whether `fd` has more to read, or its end, before this has passed.
+    fn readable(&mut self, fd: RawFd) -> io::Result<bool>;
+    fn passed(&mut self) -> bool;
+    fn late(&self) -> anyhow::Error;
+}
+
+struct Until {
+    limit: Duration,
+    end: Instant,
+}
+
+impl Until {
+    /// `limit` from now.
+    fn after(limit: Duration) -> Self {
+        let end = Instant::now() + limit;
+        Self { limit, end }
+    }
+}
+
+impl Deadline for Until {
+    fn readable(&mut self, fd: RawFd) -> io::Result<bool> {
+        readable(fd, self.end)
+    }
+    fn passed(&mut self) -> bool {
+        Instant::now() >= self.end
+    }
+    fn late(&self) -> anyhow::Error {
+        late(self.limit)
+    }
+}
+
+/// The wait for more output of the adaptor, which ends at `deadline`.
+fn within<R: AsRawFd>(mut deadline: impl Deadline) -> impl FnMut(&R) -> Result<()> {
     move |output| {
-        ensure!(readable(output.as_raw_fd(), end)?, late(limit));
+        ensure!(deadline.readable(output.as_raw_fd())?, deadline.late());
         Ok(())
     }
 }
@@ -138,16 +170,15 @@ fn line<R: Read>(
 }
 
 /// The exit of an adaptor that has said its last. One that stays is killed.
-fn exit(child: &mut Child, limit: Duration) -> Result<ExitStatus> {
-    let end = Instant::now() + limit;
+fn exit(child: &mut Child, mut deadline: impl Deadline) -> Result<ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if Instant::now() >= end {
+        if deadline.passed() {
             let _ = child.kill();
             child.wait()?;
-            return Err(late(limit));
+            return Err(deadline.late());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -282,9 +313,15 @@ fn refusal(result: &Value, address: Option<&str>, codes: &[String]) -> String {
 
 // Only the challenge and the checked reason of a failed login reach the terminal.
 // Ignore stderr and never include a raw request, result or pasted input in an error
-// or a durable record. Each step of a failed login's end has `limit`: the account's
-// lock is held until then.
-fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()> {
+// or a durable record. Each step after the result, also of a sign-in, or after a
+// cancelled paste has a deadline of its own, from `step`: the account's lock is held until then. What waits for the
+// person has none.
+fn interact<D: Deadline>(
+    cmd: Cmd,
+    account: &str,
+    pasted: bool,
+    step: impl Fn() -> D,
+) -> Result<()> {
     let mut child = cmd
         .command()
         .stdin(if pasted {
@@ -347,7 +384,7 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
                 // What woke the paste may be a part of a line, and the adaptor may wait
                 // for its input to end.
                 drop(child.stdin.take());
-                result = line(&mut reader, within(limit))?.context("adaptor cancelled login")?;
+                result = line(&mut reader, within(step()))?.context("adaptor cancelled login")?;
                 ensure!(failed(&result), "adaptor cancelled login");
             } else {
                 result = line(&mut reader, |_| Ok(()))?.context("no sign-in result")?;
@@ -364,24 +401,22 @@ fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()
         ensure!(signed_in || failed(&result), REFUSED);
         // No code is wanted any more. The result is the last line.
         drop(child.stdin.take());
-        let more = if signed_in {
-            line(&mut reader, |_| Ok(()))?
-        } else {
-            line(&mut reader, within(limit))?
-        };
+        let more = line(&mut reader, within(step()))?;
         ensure!(more.is_none(), REFUSED);
         Ok((!signed_in).then(|| refusal(&result, issued.as_deref(), &codes)))
     })();
     if r.is_err() {
         let _ = child.kill();
     }
-    if let Ok(Some(refusal)) = &r {
+    let status = exit(&mut child, step());
+    // Why the login failed says more than how its adaptor ended.
+    let refusal = r?;
+    let status = status?;
+    if let Some(refusal) = refusal {
         // The contract gives a reason with exit 1 alone.
-        ensure!(exit(&mut child, limit)?.code() == Some(1), REFUSED);
+        ensure!(status.code() == Some(1), REFUSED);
         bail!("{refusal}");
     }
-    let status = child.wait()?;
-    r?;
     ensure!(status.success(), "adaptor failed");
     Ok(())
 }
@@ -404,7 +439,7 @@ pub fn install(
     let staged = (user == settings.user).then_some(runtime);
     // Root sets a login apart first and hands over then: one of the two sees the other.
     let _pending = logins::signing_in(host, user, staged)?;
-    crate::console::no_agent(&host.home, user)?;
+    crate::console::no_agent(&host.root, user)?;
     host.unlock()?;
     if user != settings.user {
         crate::places::check(host, &cmd)?;
@@ -475,10 +510,11 @@ pub fn install(
     }
     let by = if pasted { "pasted" } else { "device" };
     let limit = Duration::from_secs(settings.limits.command_seconds.into());
+    let step = || Until::after(limit);
     let dir = host.base.join("logins");
     if user == settings.user {
         let root = files::directory(&dir, false)?;
-        files::child_dir(&root, account, true)?;
+        files::child_dir(&root, &dir.join(account), true)?;
         let path = dir.join(format!(".request-{}", hgl_ai_kit::hub::new_id()));
         let request = json!({"account":account,"by":by}).to_string();
         host.managed.write(&path, &request, None)?;
@@ -491,13 +527,13 @@ pub fn install(
             ]),
             account,
             pasted,
-            limit,
+            step,
         );
         host.managed.remove_temp(&path)?;
         result?;
-        files::child_dir(&root, account, false)?;
+        files::child_dir(&root, &dir.join(account), false)?;
     } else {
-        interact(cmd.args(["login", account, by]), account, pasted, limit)?;
+        interact(cmd.args(["login", account, by]), account, pasted, step)?;
     }
     held.register(&Login {
         user: user.into(),
@@ -521,7 +557,7 @@ pub fn root_script(home: &std::path::Path, bridge: &str, user: &str) -> Result<(
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
-    crate::console::no_agent(home, user)?;
+    crate::console::no_agent(&crate::root_of(home), user)?;
     let digest = crate::client::digest(&std::fs::read(std::env::current_exe()?)?);
     report!(
         "{}",
@@ -728,3 +764,5 @@ mod tests {
         }
     }
 }
+
+crate::integration_items!("src_login.rs");

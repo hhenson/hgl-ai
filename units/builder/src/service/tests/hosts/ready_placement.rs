@@ -37,8 +37,15 @@ pub(super) async fn offer(memory: &MemoryHub, host: &str, repos: Value, waiting:
     .await
     .unwrap();
     for (hub, unit, slots) in [(&b, "builder", 4), (&t, "tester", 6)] {
-        owner::replace(hub,&format!("doc.{unit}.resources.{host}"),
-            json!({"host":host,"owner":0,"in_force":{"figures":{"slots":slots}},"used":if waiting>0{slots}else{0},"waiting":waiting})).await.unwrap();
+        let name = format!("doc.{unit}.resources.{host}");
+        // What the rules have set there stays.
+        let set = hub
+            .doc_get(&name)
+            .await
+            .unwrap()
+            .map(|d| d.value["in_force"]["set"].clone());
+        owner::replace(hub,&name,
+            json!({"host":host,"owner":0,"in_force":{"figures":{"slots":slots},"set":set},"used":if waiting>0{slots}else{0},"waiting":waiting})).await.unwrap();
     }
 }
 
@@ -48,7 +55,7 @@ fn tester_sign(host: &str, at: String) -> Value {
 }
 
 /// What the builder of `host` tells of its recipes: each text by repository and unit.
-async fn installs(memory: &MemoryHub, host: &str, recipes: &Value) {
+pub(super) async fn installs(memory: &MemoryHub, host: &str, recipes: &Value) {
     let h = memory.connect(&format!("builder.{host}"));
     let mut listed = json!({});
     for (repo, units) in recipes.as_object().unwrap() {
@@ -82,14 +89,25 @@ fn hosts(m: &Message) -> Vec<&str> {
 }
 
 pub(super) async fn answer(memory: &MemoryHub, host: &str) -> Message {
+    answer_by(
+        memory,
+        |_| json!({"host":host,"reason":"room for both queues"}),
+    )
+    .await
+}
+
+/// Take the next question for a host and answer it with what `choose` makes of it.
+pub(super) async fn answer_by(
+    memory: &MemoryHub,
+    choose: impl FnOnce(&Message) -> Value,
+) -> Message {
     let coordinator = memory.connect("coordinator");
     let mut stream = coordinator.requests("coordinator").await.unwrap();
     let got = stream.next().await.unwrap().unwrap();
     let m = got.message.as_ref().unwrap().clone();
     assert_eq!(m.env.kind, "req.coordinator.ready-placement");
-    let choice = json!({"host":host,"reason":"room for both queues"});
     coordinator
-        .answer(&m, Reply::value(choice).body(&m.env.id))
+        .answer(&m, Reply::value(choose(&m)).body(&m.env.id))
         .await
         .unwrap();
     got.ack().await.unwrap();
@@ -112,8 +130,10 @@ pub(super) fn either() -> Message {
 
 /// The hosts of the pairs that `site` sees for `ask`.
 pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
-    let (h, b) = (site.h.as_ref(), &ask.body);
-    let found = site.worker.candidates(h, b, &Value::Null, wanted).await;
+    let (h, request) = (site.h.as_ref(), ask.to_json());
+    let found = (site.worker)
+        .candidates(h, &request, &Value::Null, wanted, None)
+        .await;
     let mut hosts: Vec<_> = (found.unwrap().iter())
         .map(|pair| pair["host"].as_str().unwrap().to_owned())
         .collect();
@@ -122,11 +142,11 @@ pub(super) async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String
 }
 
 /// One look of `site` at the accepted request for the build `id`.
-async fn look(site: &Site, id: &str) -> Result<bool> {
+pub(super) async fn look(site: &Site, id: &str) -> Result<bool> {
     site.worker.place_accepted(&site.h, &key(id)).await
 }
 
-async fn accept(site: &Site, ask: &Message) -> Result<String> {
+pub(super) async fn accept(site: &Site, ask: &Message) -> Result<String> {
     let reply = site.worker.request(site.h.clone(), ask).await?;
     Ok(reply.value.unwrap()["id"].as_str().unwrap().to_owned())
 }
@@ -435,25 +455,66 @@ async fn a_builder_tells_which_units_it_has() {
 #[tokio::test(start_paused = true)]
 async fn a_reserved_name_counts_over_all_offered_pairs() {
     let (memory, _) = setup();
-    let a = Site::new(&memory, LINUX).await;
-    let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'")
-        + "[[step]]\nname='checks-units'\narch=['x86_64']\nrun='true'\n";
-    let dir = a.worker.lane.cfg.installed_recipes("hgl-ai");
-    fs::write(dir.join("demo"), &recipe).unwrap();
-    for host in [LINUX, MAC] {
-        offer(&memory, host, json!(["hgl-ai"]), 0).await;
-        installs(&memory, host, &json!({"hgl-ai":{"demo":recipe}})).await;
+    let mut a = Site::new(&memory, LINUX).await;
+    let make_recipe = |repo: &str| {
+        RECIPE.replace("repo='demo'", &format!("repo='{repo}'"))
+            + "[[step]]\nname='checks-units'\narch=['x86_64']\nrun='true'\n"
+    };
+    let home_recipe = make_recipe("hgl-ai");
+    let second_recipe = make_recipe("second");
+    for (repo, text) in [("hgl-ai", &home_recipe), ("second", &second_recipe)] {
+        let dir = a.worker.lane.cfg.installed_recipes(repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("demo"), text).unwrap();
     }
-    let mut ask = either();
-    ask.body["repo"] = "hgl-ai".into();
-    ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
-    assert_eq!(pairs(&a, &ask, For::Ask).await, [MAC]);
-    // Alone it stays, and the checkout names the step.
-    ask.body
-        .as_object_mut()
-        .unwrap()
-        .remove("ready_alternatives");
-    assert_eq!(pairs(&a, &ask, For::Ask).await, [LINUX]);
+    for host in [LINUX, MAC] {
+        offer(&memory, host, json!(["hgl-ai", "second"]), 0).await;
+        installs(
+            &memory,
+            host,
+            &json!({"hgl-ai":{"demo":home_recipe},"second":{"demo":second_recipe}}),
+        )
+        .await;
+    }
+    let ask_for = |repo: &str| {
+        let mut ask = either();
+        ask.body["repo"] = repo.into();
+        ask.env.about.as_mut().unwrap().repo = Some(repo.into());
+        ask
+    };
+
+    for judge in ["hgl-ai", "second"] {
+        let other = if judge == "hgl-ai" {
+            "second"
+        } else {
+            "hgl-ai"
+        };
+        a.set_judge(Some(judge)).await;
+        let mut ask = ask_for(judge);
+        assert_eq!(pairs(&a, &ask, For::Ask).await, [MAC], "{judge}");
+        // Alone it stays, and the checkout names the step.
+        ask.body
+            .as_object_mut()
+            .unwrap()
+            .remove("ready_alternatives");
+        assert_eq!(pairs(&a, &ask, For::Ask).await, [LINUX], "{judge}");
+        // Unjudged repositories keep both hosts.
+        assert_eq!(
+            pairs(&a, &ask_for(other), For::Ask).await,
+            [LINUX, MAC],
+            "{other}"
+        );
+    }
+
+    // Without judge_repository configured, neither repository screens reserved names.
+    a.set_judge(None).await;
+    for repo in ["hgl-ai", "second"] {
+        assert_eq!(
+            pairs(&a, &ask_for(repo), For::Ask).await,
+            [LINUX, MAC],
+            "{repo}"
+        );
+    }
 }
 
 /// Two builders look at one request, and see its pairs at different times.

@@ -210,8 +210,8 @@ impl<'a> Tree<'a> {
                 }
                 ("$ref", Value::String(_)) | ("required", Value::Array(_)) => {}
                 (
-                    "$schema" | "description" | "type" | "pattern" | "minimum" | "maximum"
-                    | "minLength" | "maxLength",
+                    "$schema" | "description" | "default" | "type" | "pattern" | "minimum"
+                    | "maximum" | "minLength" | "maxLength",
                     _,
                 ) => {}
                 // No word of a contract, or not in its form: what it refers to is
@@ -459,6 +459,16 @@ impl Callers<'_> {
             old: self.old.said(old),
             new: self.new.said(new),
             own,
+        })
+    }
+
+    /// What the old tree alone says of the instance of a schema.
+    pub(crate) fn before(&self, old: &Value) -> Option<Said<'_>> {
+        Some(Said {
+            trees: self,
+            old: self.old.said(self.old.id(old)?),
+            new: Set::new(),
+            own: Set::new(),
         })
     }
 }

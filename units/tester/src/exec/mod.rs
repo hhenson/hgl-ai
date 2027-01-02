@@ -21,6 +21,7 @@ pub mod own {
 pub mod record;
 #[cfg(unix)]
 pub mod share;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,9 +31,20 @@ use crate::build::Platform;
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
+/// Whether a run may start one more step.
+pub(crate) trait Launches: Send + Sync {
+    /// Wait until it is known whether the run goes on, or `step` is stopped. It can take long.
+    fn goes_on(&self, step: &Cancel) -> bool;
+    /// Just before a step starts, when its time already counts, so this waits for nothing.
+    /// It is held until the step can be stopped. `None`: somebody is trying to end the run,
+    /// and [`Self::goes_on`] waits for what comes of it.
+    fn hold(&self) -> std::io::Result<Option<Box<dyn Send>>>;
+}
+
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
+    launches: Option<Arc<dyn Launches>>,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
 }
@@ -93,12 +105,51 @@ impl Cancel {
         }
     }
 
+    pub(crate) fn set_launches(&self, launches: impl Launches + 'static) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.launches = Some(Arc::new(launches));
+    }
+
+    fn launches(&self) -> Option<Arc<dyn Launches>> {
+        let run = self.1.as_ref().unwrap_or(&self.0);
+        let run = run.lock().unwrap_or_else(|e| e.into_inner());
+        run.launches.clone()
+    }
+
+    /// The run is over: its other steps stop too. A step that was stopped alone ends no run.
+    fn end_run(&self) {
+        if !self.is_cancelled() {
+            let run = self.1.as_ref().unwrap_or(&self.0);
+            Cancel(run.clone(), None).cancel();
+        }
+    }
+
+    /// Wait for whether the run goes on. Ask before the time of a step counts, and with no
+    /// lock held: this can take long. The launch itself looks once more.
+    pub(crate) fn goes_on(&self) -> bool {
+        if self.launches().is_some_and(|l| !l.goes_on(self)) {
+            self.end_run();
+        }
+        !self.is_cancelled()
+    }
+
     /// Serialize the final spawn and stop-hook registration with cancellation.
-    /// Do setup before this call and wait for the child only after it returns.
+    /// Do setup before this call and wait for the child only after it returns. `None` without
+    /// a cancel: ask [`Self::goes_on`] again, and then make the step ready anew, with all of
+    /// its time.
     pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
+        let _held = match self.launches().map(|l| l.hold()) {
+            None => None,
+            Some(Ok(Some(held))) => Some(held),
+            Some(Ok(None)) => return Ok(None),
+            Some(Err(e)) => {
+                tracing::warn!(%e, "a step is held back: cannot see whether its run goes on");
+                return Ok(None);
+            }
+        };
         // Always take the build lock first. Both decisions stay fenced until
         // the child is registered, even before the forwarding hook fires.
         let build = self
@@ -201,11 +252,119 @@ pub(crate) fn step_tmp(root: &str, index: usize) -> String {
 pub(crate) fn step_home(scratch: &str) -> String {
     format!("{scratch}.home")
 }
+/// Why no command may start, as one value: a reader never sees the change from one reason
+/// to another as none.
+#[derive(Debug, Clone, Default)]
+pub struct Fence(Arc<Mutex<Up>>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Up {
+    /// A command may still run, and nothing here can prove that it ended.
+    unproven: bool,
+    /// The last look at what other testers left failed. The next one can lift this.
+    unseen: bool,
+}
+
+/// The reason that counts where there are two: the one that a next look cannot lift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Why {
+    Unproven,
+    Unseen,
+}
+
+impl Why {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Unproven => launch::RECOVERY,
+            Self::Unseen => {
+                "the launch records of an earlier tester cannot be read: no test starts until they can"
+            }
+        }
+    }
+}
+
+impl Up {
+    fn why(self) -> Option<Why> {
+        match self {
+            Up { unproven: true, .. } => Some(Why::Unproven),
+            Up { unseen: true, .. } => Some(Why::Unseen),
+            _ => None,
+        }
+    }
+}
+
+impl Fence {
+    fn change(&self, change: impl FnOnce(&mut Up)) {
+        change(&mut self.0.lock().unwrap());
+    }
+    pub fn why(&self) -> Option<Why> {
+        self.0.lock().unwrap().why()
+    }
+    pub fn is_up(&self) -> bool {
+        self.why().is_some()
+    }
+    /// Do `start` unless a command may not start. The fence cannot go up before it is done.
+    pub fn permit<T>(&self, start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let up = self.0.lock().unwrap();
+        match up.why() {
+            Some(why) => Err(io::Error::other(why.text())),
+            None => start(),
+        }
+    }
+    pub fn raise(&self) {
+        self.change(|up| up.unproven = true);
+    }
+    /// After a look with the root alone: nothing else counts.
+    pub fn reset(&self, unproven: bool) {
+        self.change(|up| {
+            *up = Up {
+                unproven,
+                unseen: false,
+            }
+        });
+    }
+    /// After a look beside live testers: whether it found an `unproven` command, or `None`
+    /// where it failed. It never lifts what is unproven.
+    pub fn look(&self, unproven: Option<bool>) {
+        self.change(|up| {
+            up.unseen = unproven.is_none();
+            up.unproven |= unproven == Some(true);
+        });
+    }
+}
+
+#[test]
+fn a_fence_goes_from_unseen_to_unproven_in_one_step_and_stays() {
+    let fence = Fence::default();
+    fence.look(None);
+    assert_eq!(fence.why(), Some(Why::Unseen));
+    fence.look(Some(false));
+    assert!(!fence.is_up());
+    fence.look(None);
+    fence.look(Some(true));
+    assert_eq!(fence.why(), Some(Why::Unproven));
+    fence.look(None);
+    fence.look(Some(false));
+    assert_eq!(fence.why(), Some(Why::Unproven));
+    fence.reset(false);
+    assert!(!fence.is_up());
+}
+
+#[test]
+fn a_fence_cannot_go_up_between_its_check_and_the_permit() {
+    let fence = Fence::default();
+    let held = || Ok(fence.0.try_lock().is_err());
+    assert!(fence.permit(held).unwrap());
+    fence.look(None);
+    let refused = fence.permit(|| -> io::Result<()> { panic!("a permit") });
+    assert_eq!(refused.unwrap_err().to_string(), Why::Unseen.text());
+}
+
 /// If supervision is lost, cleanup waits for takeover to prove the cap ended.
 #[derive(Debug)]
 pub struct ResourceDir {
     pub(crate) dir: tempfile::TempDir,
-    pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fenced: Fence,
 }
 
 impl ResourceDir {
@@ -216,7 +375,7 @@ impl ResourceDir {
 
 impl Drop for ResourceDir {
     fn drop(&mut self) {
-        if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
+        if self.fenced.is_up() {
             self.dir.disable_cleanup(true);
         }
     }
@@ -287,6 +446,8 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
+    /// Nothing of it ran, as somebody was trying to end its run: see [`until_let`].
+    pub held_back: bool,
     /// The supervisor could not retain the complete parser input.
     pub output_incomplete: bool,
     /// Bytes of child output written to the step log before any supervisor
@@ -296,6 +457,9 @@ pub struct StepRun {
     pub unreachable: bool,
     /// It could not start.
     pub error: Option<String>,
+    /// It could not start because of this path of its workspace, relative to the pack, and
+    /// the cause.
+    pub unfit: Option<(PathBuf, String)>,
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,
@@ -305,6 +469,19 @@ pub struct StepRun {
     /// It did not start because this host lacks a program that it needs, which `error`
     /// names. As with a blocked tool, that stops no other step.
     pub blocked: bool,
+}
+
+/// Make a step ready with `run` until it is not held back. Each time waits for what it was
+/// held back for before the time of the step counts.
+pub(crate) fn until_let(cancel: &Cancel, mut run: impl FnMut() -> StepRun) -> StepRun {
+    loop {
+        let mut ran = run();
+        if ran.held_back && !cancel.is_cancelled() {
+            continue;
+        }
+        ran.stopped |= std::mem::take(&mut ran.held_back);
+        return ran;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,8 +600,10 @@ pub trait Executor: Send + Sync {
         Ok(ws.clone())
     }
     /// The last attempt of `step` is over. `keep` its changes for a step that
-    /// builds on it.
-    fn settle(&self, _step: &StepSpec, _keep: bool) {}
+    /// builds on it. Return true only for a verified empty change set.
+    fn settle(&self, _step: &StepSpec, _keep: bool) -> bool {
+        false
+    }
     /// Why no host can start `script`, the `run` of a step, whatever the pack has.
     fn check_command(&self, _script: &str) -> Result<(), String> {
         Ok(())

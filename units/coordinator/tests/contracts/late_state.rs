@@ -317,11 +317,11 @@ async fn refused_step(cut: Cut) {
     let binds = || bind_requests(&p);
     match cut {
         Cut::None => (),
-        Cut::OperatorSave => p.hub.cut("doc.coordinator.pool", 0),
+        Cut::OperatorSave => p.hub.cut(POOL, 0),
         Cut::OperatorWake => p.hub.cut("evt.coordinator.decision", 0),
         Cut::Successive => {
             // Stop with ov-1 saved, before its wake or the kit's record.
-            let saved = p.hub.gate("wrote:doc.coordinator.pool");
+            let saved = p.hub.gate(row::SAVED);
             tokio::select! {
                 _ = saved.reached() => (),
                 _ = take(&ctx, &ask) => panic!("the first request finished"),
@@ -332,7 +332,7 @@ async fn refused_step(cut: Cut) {
             p.clock.advance(RETRY);
             let timer = watched(&p, &ctx, 1).await.remove(0);
             let point = if matches!(cut, Cut::TimerSave) {
-                "doc.coordinator.pool"
+                POOL
             } else {
                 "evt.coordinator.decision"
             };
@@ -349,7 +349,7 @@ async fn refused_step(cut: Cut) {
     let ready = if matches!(cut, Cut::OperatorWake) {
         // Resume ov-1 itself. From the moment its refusal is saved, the
         // bridge would accept a fresh bind, including on the internal retry.
-        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        let saved = p.hub.gate(row::SAVED);
         let (result, ready) = tokio::join!(take(&ctx, &ask), async {
             saved.reached().await;
             drop(answering);
@@ -416,7 +416,7 @@ async fn listed_steps(ctx: &Ctx) -> Value {
 async fn a_timer_left_before_the_step_was_saved_can_still_be_retired() {
     let (p, _, ctx, _) = behind().await;
     let first = request("ov-1", 2385, assign());
-    let saving = p.hub.gate("put:doc.coordinator.pool");
+    let saving = p.hub.gate(row::SAVING);
     tokio::select! {
         _ = saving.reached() => (),
         _ = take(&ctx, &first) => panic!("step completed before the save"),
@@ -435,7 +435,7 @@ async fn a_stale_refusal_cannot_cancel_the_next_steps_only_retry() {
     // list write itself so that cleanup has to retry a conflicting write.
     for (point, replay) in [
         ("get:doc.coordinator.override.ov-1", true),
-        ("wrote:doc.coordinator.pool", false),
+        (row::SAVED, false),
         ("put:doc.coordinator.steps", false),
     ] {
         let (p, unit, ctx, folded) = behind().await;
@@ -512,7 +512,7 @@ async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
         assert_eq!(retry.body["step"], next["step"]);
         // The fixture also sees manually answered requests. Only let it
         // accept binds once the timer's refusal has been saved.
-        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        let saved = p.hub.gate(row::SAVED);
         refuse(p, &retry).await;
         saved.reached().await;
         let ready = p.answer_requests(unit).await;
@@ -594,13 +594,8 @@ async fn an_overlapping_delivery_cannot_bind_after_a_recorded_refusal_was_pruned
             .unwrap();
         let next = request("ov-2", 2385, assign());
         assert_eq!(refusal(take(&ctx, &next).await), "tree in use");
-        let pool = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap();
-        let saved = &pool.value["row"]["refused_binds"];
+        let row = row::saved(&ctx).await;
+        let saved = &row["refused_binds"];
         assert!(saved.get("ov-1").is_none());
         assert_eq!(saved["ov-2"], "tree in use");
         assert_eq!(bind_requests(&p).len(), 5);
@@ -662,9 +657,9 @@ async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
 async fn a_cut_at_the_label_or_at_the_wake_loses_no_wait_and_assigns_once() {
     let mut cuts = [0, 0];
     for (i, points) in [
-        &["doc.coordinator.pool", "doc.coordinator.waits"][..],
+        &[POOL, "doc.coordinator.waits"][..],
         &[
-            "doc.coordinator.pool",
+            POOL,
             "doc.coordinator.waits",
             "evt.coordinator.decision",
             IMPL_INBOX,
@@ -741,4 +736,71 @@ async fn restart_leaves_an_existing_state_wake_its_single_offer() {
     assert_eq!(assigned(&p), [2385]);
     assert_eq!(bind_requests(&p).len(), 1);
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_bad_retry_list_leaves_folds_running_and_reopens_on_the_repaired_list() {
+    use futures::FutureExt;
+    let (p, _, ctx, m, doc) = early().await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let key = "doc.coordinator.asks";
+    let now = ctx.hub.clock().now();
+    let bad =
+        json!({"asks":[{"repo":"demo","issue":7,"trigger":1,"since":now,"unanswered":false}]});
+    ctx.hub.doc_create(key, bad.clone()).await.unwrap();
+    let tuning = Live::default();
+    let delay = chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64);
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        tuning,
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(ctx.hub.doc_get(key).await.unwrap().unwrap().value, bad);
+    assert!(
+        dispatch()
+            .checks(&ctx)
+            .await
+            .iter()
+            .any(|c| c.name == "land-asks" && c.level == Level::Warn)
+    );
+    revise(&p, "coordinator", key, |list| {
+        list["asks"][0]["at"] = json!(now)
+    })
+    .await;
+    written(&p, doc).await;
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(wakes(&p).len(), 1);
+    let land = || {
+        p.hub
+            .stored()
+            .iter()
+            .filter(|s| s.decode().unwrap().body["rule"] == "land-again")
+            .count()
+    };
+    assert_eq!(land(), 0);
+    p.clock.advance(delay);
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(land(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_wake_reopens_and_reads_the_unchanged_wait() {
+    use futures::FutureExt;
+    let (p, _, ctx, m, doc) = early().await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    written(&p, doc).await;
+    p.hub.cut("evt.coordinator.decision", 0);
+    let tuning = Live::default();
+    let delay = chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64);
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        tuning,
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert!(wakes(&p).is_empty());
+    p.clock.advance(delay);
+    assert!(watch.as_mut().now_or_never().is_none());
+    assert_eq!(wakes(&p).len(), 1);
 }

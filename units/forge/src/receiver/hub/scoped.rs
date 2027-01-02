@@ -4,7 +4,7 @@ use super::{Bound, Passed, Reader, train_bounds};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message, Place,
-    hub::{EVENTS, is_host, key_token, nats::API_PREFIX},
+    hub::{EVENTS, is_host, key_token, nats::API_PREFIX, read_key_token},
     testing::player::Contracts,
 };
 use serde::{Deserialize, Serialize};
@@ -38,16 +38,23 @@ pub fn scoped_events() -> &'static [String] {
 pub(in crate::receiver) struct Tasks {
     pub history: std::path::PathBuf,
     pub flow: Option<Value>,
+    #[serde(default)]
+    pub compile: Option<crate::receiver::train::Compile>,
     pub repo: String,
     numbers: BTreeSet<u64>,
     /// The heads and merges of the members and the tree under the gate. The
     /// base is not among them: the gates of other changes name it too.
     commits: BTreeSet<String>,
     pub members: BTreeMap<u64, u64>,
+    /// A v9 mark. The rules must still select a train with the full gate.
+    pub group_of_one: bool,
     /// What the members rest on beside their own numbers. Each process reads
     /// it from the bound risk records itself. Without it only turns can pass.
     #[serde(skip)]
     pub related: Option<Related>,
+    /// Verified event IDs of cited compile publications for the locked scan.
+    #[serde(skip)]
+    pub compile_events: BTreeSet<String>,
 }
 
 impl Tasks {
@@ -87,11 +94,14 @@ impl Tasks {
         Ok(Self {
             history: Default::default(),
             flow: None,
+            compile: None,
             repo: repo.into(),
             numbers,
             commits,
             members: tasks,
+            group_of_one: false,
             related: None,
+            compile_events: BTreeSet::new(),
         })
     }
 
@@ -135,12 +145,15 @@ impl Tasks {
                 ensure!(subjects.contains(subject), "incomplete designer evidence");
             }
         }
-        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
         for pr in self.members.keys() {
-            ensure!(
-                subjects.contains(format!("$KV.doc_forge.risk.{token}.{pr}").as_str()),
-                "missing member risk"
-            );
+            if self.compile.is_some() {
+                self.compile_risk(bounds, *pr)?;
+            } else {
+                self.risk_for(bounds, &self.repo, *pr)?;
+            }
+        }
+        if let Some(proof) = &self.compile {
+            return proof.check(bounds);
         }
         for prefix in ["$KV.doc_builder.build.", "$KV.doc_tester.run."] {
             ensure!(
@@ -151,6 +164,51 @@ impl Tasks {
             );
         }
         Ok(())
+    }
+
+    /// Exact bound risk record for `repo` (case-sensitive KV subject).
+    pub(in crate::receiver) fn risk_for<'a>(
+        &self,
+        bounds: &'a [Bound],
+        repo: &str,
+        pr: u64,
+    ) -> Result<&'a Bound> {
+        let token = key_token(repo).map_err(anyhow::Error::msg)?;
+        let subject = format!("$KV.doc_forge.risk.{token}.{pr}");
+        let mut matches = bounds.iter().filter(|b| b.subject == subject);
+        let bound = matches.next().context("missing member risk")?;
+        ensure!(
+            bound.after > 0 && matches.all(|b| b == bound),
+            "ambiguous risk revision"
+        );
+        Ok(bound)
+    }
+
+    /// Pre-settings check for v8 marks whose `land.repo` may differ in ASCII
+    /// case from the canonical repository key. Requires the exact prefix, a
+    /// canonical key token matching `self.repo` case-insensitively, and no
+    /// ambiguity. Evidence resolution still requires the exact canonical key.
+    fn compile_risk<'a>(&self, bounds: &'a [Bound], pr: u64) -> Result<&'a Bound> {
+        let suffix = format!(".{pr}");
+        let mut matches = bounds.iter().filter(|b| {
+            let Some(token) = b
+                .subject
+                .strip_prefix("$KV.doc_forge.risk.")
+                .and_then(|s| s.strip_suffix(&suffix))
+            else {
+                return false;
+            };
+            read_key_token(token).is_ok_and(|repo| {
+                repo.eq_ignore_ascii_case(&self.repo)
+                    && key_token(&repo).is_ok_and(|canonical| canonical == token)
+            })
+        });
+        let bound = matches.next().context("missing member risk")?;
+        ensure!(
+            bound.after > 0 && matches.all(|b| b == bound),
+            "ambiguous risk revision"
+        );
+        Ok(bound)
     }
 
     fn unrelated(&self, wire: &Value) -> bool {
@@ -351,16 +409,39 @@ async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<(
     Ok(())
 }
 
+/// Check stream identity, bound coverage, and absence of interior deletions,
+/// returning the retained floor (`first_seq.max(1)`).
+fn intact_floor(info: &Value, b: &Bound, previous: u64) -> Result<u64> {
+    let last = tail(info, std::slice::from_ref(b), previous)?;
+    let state = &info["state"];
+    let first = state["first_seq"].as_u64().context("missing EVT start")?;
+    let messages = state["messages"]
+        .as_u64()
+        .context("missing EVT message count")?;
+    let deleted = state
+        .get("num_deleted")
+        .map(|v| v.as_u64().context("invalid EVT deleted count"))
+        .transpose()?
+        .unwrap_or(0);
+    let expected = if first > 0 && last >= first {
+        last - first + 1
+    } else {
+        0
+    };
+    ensure!(
+        deleted == 0 && messages == expected,
+        "EVT has deleted sequences"
+    );
+    Ok(first.max(1))
+}
+
 impl Reader {
-    /// Check the bound and stream identity and return the retained floor.
-    /// The floor can advance during a scan as old events expire.
+    /// Check the bound, stream identity, and absence of interior deletions,
+    /// returning the retained floor. The floor can advance during a scan as
+    /// old events expire.
     pub(in crate::receiver) async fn coverage(&self, b: &Bound, previous: u64) -> Result<u64> {
         let info = self.info().await?;
-        tail(&info, std::slice::from_ref(b), previous)?;
-        Ok(info["state"]["first_seq"]
-            .as_u64()
-            .context("missing EVT start")?
-            .max(1))
+        intact_floor(&info, b, previous)
     }
 
     pub(in crate::receiver) async fn check(
@@ -487,6 +568,36 @@ mod tests {
             let mut changed = info.clone();
             *changed.pointer_mut(path).unwrap() = bad;
             assert!(tail(&changed, &bounds, 4110).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn interior_deletions_refuse_coverage_separately_from_prefix_expiry() {
+        let (_, mut bounds) = evidence();
+        bounds.retain(|b| b.subject == TURN);
+        let mut b = bounds[0].clone();
+        b.after = 9;
+        let info = |first: u64, last: u64, messages: u64, num_deleted: Option<u64>| {
+            let mut state = json!({"first_seq": first, "last_seq": last, "messages": messages});
+            if let Some(n) = num_deleted {
+                state["num_deleted"] = json!(n);
+            }
+            json!({"config":{"name":"EVT"},"created":b.created,"state":state})
+        };
+        // Intact from sequence 1 and intact after prefix expiry both pass.
+        assert_eq!(intact_floor(&info(1, 9, 9, None), &b, 0).unwrap(), 1);
+        assert_eq!(intact_floor(&info(1, 9, 9, Some(0)), &b, 0).unwrap(), 1);
+        assert_eq!(intact_floor(&info(7, 9, 3, Some(0)), &b, 0).unwrap(), 7);
+        assert_eq!(intact_floor(&info(10, 9, 0, None), &b, 9).unwrap(), 10);
+        // Interior hole at seq 5 (with seq 1 retained) refuses whether or not
+        // `num_deleted` is reported.
+        for bad in [
+            info(1, 9, 8, Some(1)),
+            info(1, 9, 8, None),
+            info(1, 9, 9, Some(1)),
+            json!({"config":{"name":"EVT"},"created":b.created,"state":{"first_seq":1,"last_seq":9}}),
+        ] {
+            assert!(intact_floor(&bad, &b, 0).is_err(), "{bad}");
         }
     }
 }

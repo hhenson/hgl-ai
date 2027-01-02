@@ -59,12 +59,62 @@ join rules allow it. An expired review wait still requires the review.
 Visits to unqueued pull requests can wait. A skipped visit stays unknown until
 a later look can ask about the open pull request.
 
-Within one workspace the lander keeps the fetched history and merge tree
-for an unchanged head and published base, and the staged commit for the
-same first parent. It checks the live refs again. It asks the receiver again
-before reading evidence for admission because the branch can leave and
-return to the same head, or the task or closing issues can change without
-a new commit. It reads current evidence and settings again for each decision.
+#### A member that changes (#7897)
+
+- **Before the group is saved** and its first build is asked for, the lander reads each
+  member once more: its head on the forge, whether it is open, and its hold labels. It reads
+  the events since the look from EVT itself, as its own index can be behind, and the risk
+  document of each. One that changed is left out, and line 9 says why. So is one whose labels
+  are not known just now, as while Forge reads them again. Under landing rules such a member
+  takes along all that depend on it, as in the look. So does one that is held and needs no
+  tests, as no gate of its own protects the others.
+- Those behind it are judged again on the shorter prefix, without a new question to the
+  receiver, and the rest forms the group in the same pass. That takes time too, so the group
+  is read again until nothing changed. If nobody is left, each is told why, and the next look
+  follows once the lander has the news.
+- **A new head, or a close, while the group builds** ends the group: it cannot land any
+  more. Its builds and tests that still run are stopped and not waited for (#8493), and the
+  rest gets a new gate.
+- **A hold while the group builds** stops no build, as the label can go again. If it goes
+  before they end, the group goes on. Else the group ends with them, and the rest gets a new
+  gate. Only [a search](trains-red.md#a-red-train) ends at once, with its builds.
+- **Which labels count until when** (#8492):
+
+  | Label of a member | Counts until | Then |
+  | --- | --- | --- |
+  | in `hold_labels`, such as `hold` | the push | the group does not land |
+  | of an open question to the owner, or an open thread | the push | the group does not land |
+  | in `wait_labels`, which only delays a start | its gate is saved | ignored: the gate goes on, and the change lands once it has passed |
+
+  A label in both lists is a hold. Before the gate is saved both lists are read again too: one
+  that changed since the look counts at once (#8630). `wait_labels` count for a group's gate, for an
+  individual one and for a stack of them alike. They count again where a new gate is due:
+  the group or its platforms changed, its search is stale, or `main` moved. The member is
+  then left out, and line 7 names the label. An individual gate has begun while the builder
+  has work of it, or once one of its platforms has passed. A change that needs no tests starts no gate, so
+  it lands under such a label, but joins no group that needs a gate.
+- **A label the forge told of but has not read yet** leaves the risk document behind the
+  pull. A finished gate then stays whole for up to `figures.risk_seconds`, and line 5 of its
+  members says so. Nothing lands meanwhile. Once the labels are read, the table above decides; if they are not
+  read in time, the group is formed without the member.
+- **Before the push** there is no further read: the [landing](../README.md#service) has Forge
+  read the labels of each member again, and the receiver compares the heads itself.
+- A compile ahead for the next train reads only the head again before it is sent.
+
+Within one workspace the lander keeps Git results by object ID, including
+conflicts, paths and the parents used to check writers. Each formation reads
+the queued refs together and shares the merge history, rules and owner
+threads. It selects the evidence of every waiting change once, and again only
+when a new index replaces the one it read. A page that cannot be read does not
+stop the judgement of the changes before the first one that needs it. That one
+ends the look, also for the changes after it, and admissions not yet published
+wait for a later look. It reads each pull's risk document once. Up to
+`figures.train_reads` pulls can be read at once. Decisions still follow admission order.
+
+The lander asks the receiver again before reading evidence for admission.
+A branch can leave and return to the same head, or the task or closing
+issues can change without a new commit. The final checks before a push
+read the live refs and evidence again.
 
 The health check `landing_to_gate` shows each repository's last interval
 in milliseconds from first observing a successful landing to sending the next
@@ -120,14 +170,14 @@ release tests, including automatic retries. A build under one of its IDs
 whose record names another asker is not its work and holds up nothing,
 also where the builder's refusal was lost (#6588). A record that does
 not say whose it is does hold it up. A withdrawal can stop the train's own
-work. [A search](trains-red.md#a-red-train) that a member left is stopped and not waited for. A fenced miss keeps the same group for revalidation.
+work. Work with a saved stop holds up nothing, whether or not its host has answered (#8493). A fenced miss keeps the same group for revalidation.
 Line 9 counts failed pushes of the current gate, including those without a
 reason. Settlement saves the count in `train_refusals` across restarts.
 Replacing the gate resets it. An attempt stopped before pushing or lost
 on takeover adds nothing.
 
-A failed gate waits for the end of its other jobs, then looks for [the change at
-fault](trains-red.md#a-red-train). A conflict on main ends the ask. A conflict only with a predecessor
+A failed gate stops its other jobs and looks for [the change at
+fault](trains-red.md#a-red-train). With `gate.stop_on_failure = false` it waits for their end first. A conflict on main ends the ask. A conflict only with a predecessor
 waits. A changed base, visit, membership or piece of evidence discards the search.
 
 The integration-only preview can stop with the pass pinned.
@@ -136,7 +186,7 @@ member's risk and records one decision under the lease. It judges each
 member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
-and moves main from the published base to the tip. One member uses v1.
+and moves main from the published base to the tip. One member uses v1, or v9 where [`write_v9_repositories`](flow-landings.md#scoped-landing-marks) names the repository.
 With units it is a v4 mark, also for one member, and names the build and
 the verdict of each unit and platform of the gate. Each member proves its
 own targets by that shared gate.
@@ -192,8 +242,9 @@ lander), and Forge's, with `judge_repository`, in `[receiver.settings]`.
    ```
 
    The health check `settings` shows the list. Gates of single changes end first: line 5
-   says `waiting for individual gates to finish`, and none of them starts a
-   landing any more. Then one gate starts for the whole stack.
+   and the landing health check list the blocking builds. A passed build with
+   no automatic test claim waits separately from queued or running work.
+   None of these gates starts a landing any more. Then one gate starts for the whole stack.
 2. `[receiver]` in the settings file of Forge's receiver, before that gate ends:
 
    ```toml

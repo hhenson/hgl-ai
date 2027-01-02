@@ -7,9 +7,12 @@ and the next one makes it good.
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
   place on the host, recipe activation, a build that replaces an input of a release, or the end of
   a drain. `queue_position` is its place among the waiting builds of its host.
-  Those whose checkout is free come first, and among them gates (see [Gates go first](shares.md#gates-go-first)).
-  Those that wait for a checkout follow in the order asked, with gates first
-  among those that wait for the same one. A build that starts at once states
+  Those whose checkout is free come first, by their `rank` in
+  [the order of builds](../../../design/v3/hosts.md#order), with the defaults and
+  settings of today in [Until it is built](../../../design/v3/hosts.md#until-it-is-built).
+  Those that wait for a checkout follow: across different checkouts they keep
+  the order asked, while those waiting for the same checkout are ranked by their
+  `rank` in the configured order of builds. A build that starts at once states
   neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
@@ -18,7 +21,9 @@ and the next one makes it good.
   stated before the first step. It is absent where there is none. Until the
   recipe is known the limit uses passes across recipes, or 15 minutes without
   history. `phase` and `progress_at` track preparation and step transitions
-  through cleanup. After a minute `build status` shows `no progress for N min`.
+  through cleanup. While a build prepares, `phase` names the part, as in
+  `prepare: checkout`, `prepare: 12 members of the group` and `prepare: plan`.
+  After a minute `build status` shows `no progress for N min`.
   Host beats and repeated admission readings do not count as progress.
 - **Ended:** `total_steps` counts all rows, those left out too, as the lander
   and deploy check. A build that a restart stopped states no total, and its

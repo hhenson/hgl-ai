@@ -1,19 +1,25 @@
 //! Contract tests for `units/watcher/` against `contracts/`.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
 
-use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Fixtures, schema::Schemas};
-use hgl_ai_watcher::{schema, service, way};
+use hgl_ai_kit::testing::{
+    contract,
+    hub_process::OwnedDir,
+    player::{Fixtures, Player, UnitToml},
+    schema::Schemas,
+};
+use hgl_ai_watcher::{command, schema, service, way};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 8] = [
+const UNITS: [&str; 9] = [
     "common",
     "deploy",
     "watcher",
@@ -22,6 +28,7 @@ const UNITS: [&str; 8] = [
     "state",
     "bridge",
     "usage",
+    "tester",
 ];
 
 fn staged() -> OwnedDir {
@@ -47,8 +54,7 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&CONTRACTS[path]).unwrap()
 }
 
-/// Every consumed tick example (good accepted, bad refused), and every `evt.watcher.stall.v2`
-/// published on a tick is validated against its schema by the kit player.
+/// The kit player checks consumed events and validates every published stall.
 #[tokio::test]
 async fn the_service() {
     let dir = staged();
@@ -89,42 +95,95 @@ async fn the_service() {
     report.assert_clean();
 }
 
+const HOSTS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
+
+/// Bad as `doc.state.host.v2`, and good as v1, which has the same key. A reader of both
+/// refuses only what is bad as each (the ruling on hgl-ai#8009).
+const BAD_V2_GOOD_V1: [&str; 2] = ["main-with-string-user", "task-with-forged-seat"];
+
 /// Every consumed document contract (`doc.*` in `unit.toml`): all `ok` examples accepted
-/// (with unknown fields) and all `bad` examples refused.
+/// (with unknown fields) and all `bad` examples refused, but for [`BAD_V2_GOOD_V1`].
 #[tokio::test]
 async fn the_consumed_documents() {
     let dir = staged();
     let unit = dir.path().join("unit.toml");
-    let prepare = |player: &mut hgl_ai_kit::testing::player::Player| {
+    let prepare = |player: &mut Player| {
         player.fixtures = Fixtures::new()
             .key("doc.rules.v2", "rules")
             .key("doc.scheduler.heartbeat.v1", "");
     };
-    let report =
+    let mut report =
         contract::documents_with(&roots(dir.path()), &unit, prepare, service::read_doc).await;
+    for name in BAD_V2_GOOD_V1 {
+        let read = format!("the unit reads doc.state.host.bad-{name}, which is bad");
+        let before = report.findings.len();
+        report.findings.retain(|f| !f.ends_with(&read));
+        assert_eq!(report.findings.len() + 1, before, "{name}");
+    }
     report.assert_clean();
 }
 
-/// Every `evt.watcher.stall.v2` example passes or fails the embedded schema checker as marked.
+/// A check takes a host document that either version takes, and names any other as unread.
+#[tokio::test]
+async fn a_check_reads_the_host_examples_of_v1_and_v2_under_one_key() {
+    let dir = staged();
+    let unit = UnitToml::load(&dir.path().join("unit.toml")).unwrap();
+    let mut player = Player::new(&roots(dir.path())).unwrap();
+    let (mut cases, findings) = player.doc_cases(&unit);
+    assert!(findings.is_empty(), "{findings:?}");
+    cases.retain(|case| HOSTS.contains(&case.id.as_str()));
+    let hub = player.connect(&player.identity("watcher"));
+    let rules = player.connect(&player.identity("rules"));
+    let (mut seen, mut overlaps) = (BTreeSet::new(), BTreeSet::new());
+    for case in cases {
+        player.give_doc(&case).await.unwrap();
+        rules
+            .doc_create("doc.rules.rules", json!({}))
+            .await
+            .unwrap();
+        let taken = HOSTS.iter().any(|id| schema::accepts(id, &case.value));
+        let (_, picture) = service::check_once(hub.as_ref()).await.unwrap();
+        assert_eq!(picture.hosts.len(), usize::from(taken), "{}", case.from);
+        let err = command::run_check(hub.as_ref()).await.err();
+        let refused = err.is_some_and(|e| e.to_string().contains(&case.name));
+        assert_eq!(refused, !taken, "{}", case.from);
+        assert!(taken || !case.good, "{}", case.from);
+        if taken && !case.good {
+            overlaps.insert(case.name.replace("doc.state.host.bad-", ""));
+        }
+        seen.insert((case.id, case.good));
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(overlaps, BAD_V2_GOOD_V1.map(str::to_owned).into());
+}
+
+/// The examples of each provided stall version pass or fail the embedded schema checker as
+/// marked. Each `ok` one of v2 and v4 passes v6 too, which the watcher writes for every kind.
 #[test]
 fn the_stall_examples_match_the_embedded_schema() {
-    let id = "evt.watcher.stall.v2";
-    let (mut ok, mut bad) = (0, 0);
-    for (name, text) in CONTRACTS.iter() {
-        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v2.examples/") else {
-            continue;
-        };
-        let value: Value = serde_json::from_str(text).unwrap();
-        let body = &value["body"];
-        if rest.starts_with("ok/") {
-            assert!(schema::accepts(id, body), "{name}");
-            ok += 1;
-        } else {
-            assert!(!schema::accepts(id, body), "{name}");
-            bad += 1;
+    for id in [
+        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v4",
+        "evt.watcher.stall.v6",
+    ] {
+        let (mut ok, mut bad) = (0, 0);
+        for (name, text) in CONTRACTS.iter() {
+            let Some(rest) = name.strip_prefix(&format!("watcher/{id}.examples/")) else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(text).unwrap();
+            let body = &value["body"];
+            if rest.starts_with("ok/") {
+                assert!(schema::accepts(id, body), "{name}");
+                assert!(schema::accepts("evt.watcher.stall.v6", body), "{name}");
+                ok += 1;
+            } else if rest.starts_with("bad/") {
+                assert!(!schema::accepts(id, body), "{name}");
+                bad += 1;
+            }
         }
+        assert!(ok > 0 && bad > 0, "{id}");
     }
-    assert!(ok > 0 && bad > 0);
 }
 
 #[test]

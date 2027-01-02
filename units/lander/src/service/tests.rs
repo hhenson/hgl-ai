@@ -1,6 +1,7 @@
 use super::*;
 use hgl_ai_kit::Clock;
 use hgl_ai_kit::hub::memory::MemoryHub;
+use std::cell::Cell;
 
 #[tokio::test(start_paused = true)]
 async fn health_answers_while_the_watch_reads_retained_decisions() -> Result<()> {
@@ -340,7 +341,7 @@ struct Roll {
     old: Arc<Lander>,
     new: Arc<Lander>,
     figures: Figures,
-    _file: tempfile::NamedTempFile,
+    file: tempfile::NamedTempFile,
 }
 
 const DISPATCH: &str = "doc.lander.dispatch.demo";
@@ -361,19 +362,31 @@ impl Roll {
         };
         let (old, new) = (open().await?, open().await?);
         let figures = Figures::default();
-        drop(old.open_slot(&old.repo("demo"), "demo", &figures).await?);
+        drop(old.free_slot(&old.repo("demo"), "demo", &figures).await?);
         Ok(Self {
             memory,
             clock,
             old,
             new,
             figures,
-            _file: file,
+            file,
         })
     }
 
     async fn until(&self) -> Result<Option<Time>> {
         Journal::held_until(self.new.hub.as_ref(), "demo").await
+    }
+
+    fn landing(&self, gates: &str) -> Result<tempfile::NamedTempFile> {
+        let landing = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            landing.path(),
+            format!("[landing]\noverriders=['operator']\n{gates}\n"),
+        )?;
+        let host = std::fs::read_to_string(self.file.path())?;
+        let host = host.replace("landing.toml", landing.path().to_str().unwrap());
+        std::fs::write(self.file.path(), host)?;
+        Ok(landing)
     }
 
     fn ask(&self) -> Result<Message> {
@@ -391,7 +404,7 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     assert!(end.is_some());
     // The next lander has seen the lease before the stop, and waits for it.
     let next = roll.new.repo("demo");
-    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    let mut taken = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
 
     let ask = roll.ask()?;
@@ -427,7 +440,8 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     };
     written?;
     stopped?;
-    let slot = taken?;
+    taken?;
+    let slot = roll.new.free_slot(&next, "demo", &roll.figures).await?;
     let journal = slot.journal.as_ref().context("no journal")?;
     assert_eq!(journal.queue().asks().len(), 1);
     assert_eq!(roll.clock.now(), start);
@@ -438,7 +452,7 @@ async fn an_orderly_stop_ends_its_write_and_the_next_lander_has_the_lease_at_onc
     roll.new.give_back().await;
     assert_eq!(roll.until().await?, None);
     assert!(futures::poll!(&mut queued).is_pending());
-    let mut again = std::pin::pin!(roll.old.open_slot(&used, "demo", &roll.figures));
+    let mut again = std::pin::pin!(roll.old.free_slot(&used, "demo", &roll.figures));
     assert!(futures::poll!(&mut again).is_pending());
     assert_eq!(roll.until().await?, None);
     Ok(())
@@ -456,13 +470,19 @@ async fn the_lease_of_a_lander_that_was_killed_is_left_to_its_time() -> Result<(
         ..
     } = roll;
     let next = new.repo("demo");
-    let mut taken = std::pin::pin!(new.open_slot(&next, "demo", &figures));
+    let mut taken = std::pin::pin!(new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
     drop(old);
     clock.set(end - seconds(1));
     assert!(futures::poll!(&mut taken).is_pending());
     clock.set(end);
-    assert!(taken.await?.journal.is_some());
+    taken.await?;
+    assert!(
+        new.free_slot(&next, "demo", &figures)
+            .await?
+            .journal
+            .is_some()
+    );
     Ok(())
 }
 
@@ -489,8 +509,7 @@ async fn a_save_of_a_running_lander_is_no_release() -> Result<()> {
     let mut slot = used.slot.lock().await;
     let journal = slot.journal.as_mut().context("no journal")?;
     journal.enqueue(&roll.ask()?, start).await?;
-    let next = roll.new.repo("demo");
-    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    let mut taken = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
 
     // The drop is saved, and the new lease is not taken yet.
@@ -516,7 +535,7 @@ async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
     let roll = Roll::begin().await?;
     let first = roll.until().await?.context("no lease")?;
     let next = roll.new.repo("demo");
-    let mut taken = std::pin::pin!(roll.new.open_slot(&next, "demo", &roll.figures));
+    let mut taken = std::pin::pin!(roll.new.wait_lease("demo"));
     assert!(futures::poll!(&mut taken).is_pending());
     roll.clock.set(first - seconds(1));
     let used = roll.old.repo("demo");
@@ -528,17 +547,79 @@ async fn a_release_is_seen_also_after_the_lease_was_refreshed() -> Result<()> {
         .await?;
     drop(slot);
     roll.clock.set(first);
-    assert!(taken.await.is_err_and(|e| held_elsewhere(&e)));
+    taken.await?;
+    let attempt = roll.new.free_slot(&next, "demo", &roll.figures).await;
+    assert!(attempt.is_err_and(|e| held_elsewhere(&e)));
 
+    let _landing = roll.landing("[github.gate.demo]")?;
     let mut news = next.news.subscribe();
-    let retry = first + seconds(roll.figures.retry_seconds);
-    let mut pause = std::pin::pin!(roll.new.pause("demo", &mut news, retry, true));
+    let mut pause = std::pin::pin!(roll.new.wait_lease_or_news("demo", &mut news));
     assert!(futures::poll!(&mut pause).is_pending());
     roll.old.give_back().await;
-    assert!(pause.await);
-    let slot = roll.new.open_slot(&next, "demo", &roll.figures).await?;
-    assert!(slot.journal.is_some());
+    // Intake acquires the lease before the worker can reread the document.
+    let mut ask = roll.ask()?;
+    ask.place = ask.place.with_accepted_at(first);
+    roll.new.take_ask(&ask).await?;
+    assert!(roll.until().await?.is_some_and(|until| until > first));
+    pause.await?;
+    let slot = roll.new.free_slot(&next, "demo", &roll.figures).await?;
+    let journal = slot.journal.as_ref().context("no journal")?;
+    assert_eq!(journal.queue().asks()[0].request, ask.env.id);
     assert_eq!(roll.clock.now(), first);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn following_clears_stale_health_before_waiting_for_a_held_train() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let now = roll.clock.now();
+    let repo = roll.new.repo("demo");
+    let mut news = repo.news.subscribe();
+    let mut warned = BTreeSet::new();
+    let mut lane = Lane::new("demo".into());
+    lane.served = true;
+    let mut standing = Standing::default();
+    standing.take::<()>(2, Err(on(2, crate::evidence::earlier(17))));
+    let report = Report::new(json!({"pr":12,"outcome":"not_ready"}), &standing);
+    lane.told.insert("ask".into(), report);
+    let limit = roll.figures.not_ready_seconds;
+    assert!(lane.stale_evidence(now - seconds(limit), limit).is_empty());
+    let next = roll
+        .new
+        .after_round(&mut lane, &mut warned, &mut news, Ok((true, None)))
+        .await;
+    assert!(next.is_none());
+    assert!(roll.new.trouble.lock().unwrap().contains_key("demo#12"));
+
+    let old = roll.old.repo("demo");
+    old.slot
+        .lock()
+        .await
+        .journal
+        .as_mut()
+        .unwrap()
+        .set_train_place(true)
+        .await?;
+    lane.served = false;
+    let drain = {
+        let mut slot = repo.slot.lock().await;
+        roll.new
+            .drain_followed(&mut slot, "demo", &roll.figures)
+            .await
+    };
+    let held = drain.unwrap_err();
+    assert!(held_elsewhere(&held));
+    {
+        let wait = roll
+            .new
+            .after_round(&mut lane, &mut warned, &mut news, Err(held));
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(!roll.new.trouble.lock().unwrap().contains_key("demo#12"));
+    }
+    assert!(warned.is_empty() && lane.stale.is_empty() && lane.told.is_empty());
+    assert!(roll.until().await?.is_some_and(|end| end > now));
+    assert_eq!(roll.clock.now(), now);
     Ok(())
 }
 
@@ -594,4 +675,135 @@ async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<(
     assert_eq!(stopped.unwrap_err().to_string(), "failed at the end");
     assert_eq!(roll.until().await?, None);
     Ok(())
+}
+
+#[cfg(unix)]
+mod counts;
+#[cfg(unix)]
+mod forward;
+
+#[tokio::test(start_paused = true)]
+async fn replacing_evt_joins_every_repository_even_during_a_round() -> Result<()> {
+    struct Held(mpsc::UnboundedSender<(String, Arc<()>)>);
+    #[async_trait]
+    impl Site for Held {
+        async fn remotes(
+            &self,
+            repo: &str,
+            _: &Settings,
+            _: Option<&Remotes>,
+        ) -> Result<Option<Remotes>> {
+            let active = Arc::new(());
+            self.0.send((repo.to_owned(), active.clone())).unwrap();
+            let result = std::future::pending().await;
+            drop(active);
+            result
+        }
+    }
+
+    let mut roll = Roll::begin().await?;
+    let _landing = roll.landing("[github.gate.one]\n[github.gate.two]")?;
+    let (tx, mut started) = mpsc::unbounded_channel();
+    Arc::get_mut(&mut roll.new).unwrap().site = Box::new(Held(tx));
+    // The EVT check must also run while maintenance waits on the writer.
+    let _writer = roll.new.history.lock().await;
+    let work = roll.new.work();
+    tokio::pin!(work);
+    let mut active = BTreeMap::new();
+    for _ in 0..2 {
+        tokio::select! {
+            Some((repo, held)) = started.recv() => { active.insert(repo, held); }
+            result = &mut work => panic!("{result:?}"),
+        }
+    }
+    assert!(active.contains_key("one") && active.contains_key("two"));
+    roll.clock.advance(seconds(1));
+    roll.memory.remake_stream("EVT");
+    assert!(roll.new.same_evt().await.unwrap_err().is::<Remade>());
+    assert!(work.await.unwrap_err().is::<Remade>());
+    assert!(active.values().all(|held| Arc::strong_count(held) == 1));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_risk_recovery_retries_an_unknown_visit_without_holding_the_slot() -> Result<()> {
+    let roll = Roll::begin().await?;
+    roll.memory.only("req.forge.refresh-risk", &["lander"]);
+    let forge = roll.memory.connect("forge");
+    let repo = roll.old.repo("demo");
+    let mut news = repo.news.subscribe();
+    let doc = fixture!("forge/doc.forge.risk.v1.examples/ok/closes-nothing");
+    let mut ask = roll.ask()?;
+    let about = ask.env.about.as_mut().unwrap();
+    about.pr = Some(40);
+    about.issue = Some(12);
+    about.head = Some(doc["read"]["head"].as_str().unwrap().into());
+    let id = &ask.env.id;
+    {
+        let mut slot = repo.slot.lock().await;
+        let j = slot.journal.as_mut().unwrap();
+        j.enqueue(&ask, roll.clock.now()).await?;
+        let mut wait = j.review_wait().clone();
+        wait.hold_risk(
+            id,
+            risk::Persistent {
+                stay: risk::Stay::Opened,
+                reason: "timeline unavailable".into(),
+            },
+        );
+        j.save_train(vec![], None, wait).await?;
+    }
+    let name = "doc.forge.risk.demo.40";
+    let mut incomplete = doc.clone();
+    incomplete["read"]["complete"] = json!(false);
+    incomplete["read"]["subjects"][0]["transitions"] =
+        json!({"state":"unknown","reason":"timeline unavailable"});
+    let mut rev = forge.doc_create(name, incomplete.clone()).await?;
+    incomplete["read"]["visit"] = json!({"by":"unknown"});
+    let mut requests = forge.requests("forge").await?;
+    let mut retry = std::pin::pin!(roll.old.recheck_risk(&repo));
+    assert!(futures::poll!(&mut retry).is_pending());
+    let recovered = async {
+        for (refresh, mut answer) in [("rf-0008", incomplete), ("rf-0009", doc.clone())] {
+            roll.clock.advance(seconds(roll.figures.retry_seconds));
+            let delivery = requests.next().await.unwrap()?;
+            let m = delivery.message.clone().unwrap();
+            assert_eq!(m.env.about, ask.env.about);
+            assert_eq!(m.body["visit"], doc["read"]["visit"]);
+            assert!(repo.slot.slot.try_lock().is_ok());
+            delivery.ack().await?;
+            answer["read"]["refresh"] =
+                json!({"id":refresh,"through":412,"causes":["asked"],"asks":[m.env.id]});
+            rev = forge.doc_update(name, answer, rev).await?;
+            let reply = Reply::value(json!({"revision":rev.0,"refresh":refresh}));
+            forge.answer(&m, reply.body(&m.env.id)).await?;
+            news.changed().await?;
+        }
+        let slot = repo.slot.lock().await;
+        let j = slot.journal.as_ref().unwrap();
+        let queued = &j.queue().asks()[0];
+        let t = Target {
+            repo: &queued.repo,
+            pr: queued.pr,
+            issue: queued.task(),
+            head: &queued.head,
+            main: "",
+        };
+        let (at, _) = risk::labels(
+            roll.old.hub.as_ref(),
+            t,
+            "acme/demo",
+            &risk::tests::opened_read(),
+            None,
+        )
+        .await?;
+        let mut wait = j.review_wait().clone();
+        wait.reconsider(id, at.complete(), true);
+        assert!(wait.excluded.is_empty());
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        () = &mut retry => panic!("risk recheck ended"),
+        result = recovered => result,
+    }
 }

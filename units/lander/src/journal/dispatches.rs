@@ -71,7 +71,7 @@ pub(super) enum State {
 /// Whether the receiver takes `landing-attempt.v6` for this landing: only for a
 /// repository with one gate, passed on the main that the change lands on. The
 /// others keep v1, which refuses more and never less.
-pub(super) fn takes_scope(gate: &Gate<'_>, proofs: &[Proved]) -> bool {
+pub(super) fn takes_scope<M>(gate: &Gate<'_, M>, proofs: &[Proved]) -> bool {
     gate.write_scoped
         && gate.rows.is_some_and(crate::plan::whole)
         && !proofs.is_empty()
@@ -127,7 +127,7 @@ impl Journal {
 
     /// The identity of the forge, where an attempt can be made on it. Before any
     /// write: the receiver that answered for the change takes it.
-    pub(super) async fn primary(&self, remote: &Remotes, gate: &Gate<'_>) -> Result<String> {
+    pub(super) async fn primary<M>(&self, remote: &Remotes, gate: &Gate<'_, M>) -> Result<String> {
         let primary = remote.identity().await?;
         if let Ok(asked) = gate.asked {
             ensure!(asked.receiver == primary, OTHER_PRIMARY);
@@ -138,10 +138,10 @@ impl Journal {
 
     /// The ask of this head, for the proof that [Self::dispatch] needs. A copy of the
     /// forge gets no read of the risk either.
-    pub async fn proving(
+    pub async fn proving<M>(
         &mut self,
         remote: &Remotes,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, M>,
         staged: &Staged,
     ) -> Result<Proving> {
         self.primary(remote, gate).await?;
@@ -171,14 +171,14 @@ impl Journal {
     /// `proof`: of [Self::proving], for this one attempt.
     /// `read`: how far EVT was read, after the last call of `current_evt`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn dispatch(
+    pub async fn dispatch<F: Future<Output = Result<u64>>, M: std::borrow::Borrow<Message>>(
         &mut self,
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, M>,
         proof: &Proof,
-        current_evt: impl AsyncFn() -> Result<u64>,
+        current_evt: impl Fn() -> F,
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -189,6 +189,7 @@ impl Journal {
         let mut kept = self.kept.clone();
         let ask = self.to_dispatch(&staged)?;
         let active = kept.queue.begin(&ask)?;
+        let owners = gate::Owners::default();
         let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
@@ -198,7 +199,8 @@ impl Journal {
                 &mark,
                 proof,
                 None,
-                &current_evt,
+                &owners,
+                current_evt(),
             )
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -227,6 +229,7 @@ impl Journal {
         kept.attempt = Some(record.clone());
         self.save(kept).await?;
         self.refresh().await?;
+        let owners = owners.next();
         let (current, facts) = gate
             .check(
                 self.hub.as_ref(),
@@ -236,7 +239,8 @@ impl Journal {
                 &record.mark,
                 proof,
                 None,
-                &current_evt,
+                &owners,
+                current_evt(),
             )
             .await?;
         ensure!(current == decision, "landing decision changed");
@@ -244,14 +248,14 @@ impl Journal {
         (gate.held)().await?;
         let hub = self.hub.clone();
         let rules = current
-            .before_acceptance(hub.as_ref(), &facts, gate.settings)
+            .before_acceptance(hub.as_ref(), &facts, gate.settings, &owners.next())
             .await?;
         self.refresh().await?;
         crate::tier::require_current(gate.events, gate.passed, current_evt().await?)?;
         // The documents are read last, so a write during the tail read or
         // any earlier read changes a revision here. The receiver compares
         // each place again under its locks.
-        current.unchanged(hub.as_ref()).await?;
+        current.unchanged(hub.as_ref(), &owners.next()).await?;
         let land = Land {
             repo: None,
             issue: None,
@@ -269,7 +273,7 @@ impl Journal {
             record.scoped = Some(Box::new(mark.clone()));
             self.save_mark(&record).await?;
             // The save took time after the last read of the documents.
-            current.unchanged(hub.as_ref()).await?;
+            current.unchanged(hub.as_ref(), &owners.next()).await?;
             mark
         } else {
             Attempt::new(&record.primary, &record.nonce, Some(land))
@@ -431,7 +435,7 @@ impl Journal {
         if pushed.taken {
             return Ok(());
         }
-        let refusal = match attempt::Refusal::read(&pushed.output, &record.nonce) {
+        let refusal = match attempt::Refusal::read(&pushed.receiver, &record.nonce) {
             None if pushed.stale => Some(attempt::Refusal {
                 nonce: None,
                 reason: "main or the mark moved before the push".into(),
@@ -453,10 +457,7 @@ impl Journal {
                 }
                 message
             }
-            None => format!(
-                "the push of attempt {} failed, no reason given",
-                record.nonce
-            ),
+            None => format!("attempt {}: {}", record.nonce, pushed.output),
         };
         self.sent = Sent::Yes(refusal);
         Err(PushRefused(message).into())
@@ -591,6 +592,7 @@ impl Journal {
                 .await?;
         }
         let mut kept = self.kept.clone();
+        kept.remember_refs(&record);
         if let Some(over) = &record.over {
             // An ask for this head has what it asked for. One whose refusal is still to
             // be stated ends by that.
@@ -637,13 +639,96 @@ impl Journal {
         self.save(kept).await
     }
 
-    /// After [Self::finish], also where only the public view is still owed. The ref
-    /// just takes room on the second host, and a host that hangs can outlast the lease.
-    pub async fn unstage(&self, remote: &Remotes) {
-        if let Some(Record { staged, .. }) = self.record().filter(|r| r.state == State::Finished)
-            && let Err(e) = remote.unstage(staged).await
-        {
-            tracing::warn!(pr = staged.pr, why = %e, "staged ref not deleted");
+    /// One conditional delete per settlement. Keep the lease through a slow mirror read.
+    pub async fn unstage(&mut self, remote: &Remotes) -> Result<()> {
+        self.clean_one(async |pr, merge: String| remote.unstage_pair(pr, &merge).await)
+            .await
+    }
+
+    async fn clean_one(
+        &mut self,
+        delete: impl AsyncFnOnce(u64, String) -> Result<()>,
+    ) -> Result<()> {
+        let Some((pr, merge)) = self.kept.unstage.front().cloned() else {
+            return Ok(());
+        };
+        // Only a mirror failure can be deferred. Propagate a lost lease.
+        let result = self
+            .while_held(async { Ok(delete(pr, merge).await) })
+            .await?;
+        let mut kept = self.kept.clone();
+        if let Err(e) = result {
+            tracing::warn!(pr, why = %e, "staged ref not deleted");
+            if kept.unstage.len() == 1 {
+                return Ok(());
+            }
+            kept.unstage.rotate_left(1);
+        } else {
+            kept.unstage.pop_front();
+        }
+        self.save(kept).await
+    }
+}
+
+impl Kept {
+    pub(super) fn remember_refs(&mut self, record: &Record) {
+        let mut enqueue = |pair| {
+            if !self.unstage.contains(&pair) {
+                self.unstage.push_back(pair);
+            }
+        };
+        if let Some(train) = &record.train {
+            // Batch merges are local. Only individual gates staged mirror refs.
+            for pair in &train.mirror_refs {
+                enqueue(pair.clone());
+            }
+        } else if self.train_gate.is_none() {
+            // A repository train of one uses a single mark until settle_tip.
+            enqueue((record.staged.pr, record.staged.merge.clone()));
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn slow_cleanup_renews_the_lease_and_a_rejected_ref_yields_across_takeover() -> Result<()> {
+    use crate::settings::seconds;
+    use hgl_ai_kit::{clock::Clock, hub::memory::MemoryHub};
+    let (memory, clock) = MemoryHub::scripted();
+    let hub = Arc::new(memory.connect("lander"));
+    let ttl = seconds(120);
+    let mut journal = Journal::acquire(hub.clone(), "demo", "one", ttl).await?;
+    let mut kept = journal.kept.clone();
+    kept.unstage
+        .extend([(1, "a".repeat(40)), (2, "b".repeat(40))]);
+    journal.save(kept).await?;
+    journal
+        .clean_one(async |pr, _| {
+            assert_eq!(pr, 1);
+            anyhow::bail!("rejected")
+        })
+        .await?;
+    journal.release().await?;
+    let mut next = Journal::acquire(hub.clone(), "demo", "two", ttl).await?;
+    {
+        let end = clock.now() + seconds(130);
+        let cleanup = next.clean_one(async |pr, merge| {
+            assert_eq!((pr, merge), (2, "b".repeat(40)));
+            clock.until(end).await;
+            Ok(())
+        });
+        tokio::pin!(cleanup);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        clock.advance(ttl / 2);
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        clock.advance(seconds(70));
+        cleanup.await?;
+    }
+    next.release().await?;
+    let last = Journal::acquire(hub, "demo", "three", ttl).await?;
+    assert_eq!(
+        last.kept.unstage.into_iter().collect::<Vec<_>>(),
+        [(1, "a".repeat(40))]
+    );
+    Ok(())
 }

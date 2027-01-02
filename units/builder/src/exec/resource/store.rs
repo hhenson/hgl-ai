@@ -8,18 +8,60 @@ fn shard(key: &str) -> &str {
     &key[..2]
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(super) fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut File::open(path)?, &mut hash)?;
     Ok(hex::encode(hash.finalize()))
 }
 
-fn trim(root: &Path, key: &str, limit: u64) -> Result<()> {
+#[test]
+fn publication_and_live_reduction_sweep_only_abandoned_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for shard in ["aa", "bb", "cc"] {
+        let path = root.join(format!("pending-{shard}"));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("payload"), b"tar").unwrap();
+    }
+    let held = FileLock::try_lock(&root.join("cc")).unwrap().unwrap();
+    trim(root, Some(&"bb".repeat(32)), 0).unwrap();
+    assert!(!root.join("pending-aa").exists());
+    assert!(root.join("pending-bb/payload").exists());
+    assert!(root.join("pending-cc/payload").exists());
+    reduce(root, 0).unwrap();
+    assert!(!root.join("pending-bb").exists());
+    assert!(root.join("pending-cc/payload").exists());
+    drop(held);
+    reduce(root, 0).unwrap();
+    assert!(!root.join("pending-cc").exists());
+}
+
+pub(crate) fn reduce(root: &Path, limit: u64) -> Result<()> {
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    ensure!(root.symlink_metadata()?.is_dir(), "invalid resource store");
+    let _index = FileLock::lock(&root.join("index"))?;
+    trim(root, None, limit)
+}
+
+// A publisher already owns its shard. A live reduction owns no shard.
+fn trim(root: &Path, key: Option<&str>, limit: u64) -> Result<()> {
     let mut entries = Vec::new();
     let mut total = 0u128;
     for item in fs::read_dir(root)? {
         let item = item?;
         let name = item.file_name();
+        // The caller may still be publishing its own pending copy.
+        if let Some(other) = name.to_str().and_then(|s| s.strip_prefix("pending-"))
+            && other.len() == 2
+            && other.bytes().all(|b| b.is_ascii_hexdigit())
+            && Some(other) != key.map(shard)
+            && let Some(_held) = FileLock::try_lock(&root.join(other))?
+            && item.path().is_dir()
+        {
+            fs::remove_dir_all(item.path())?;
+        }
         let Some(id) = name
             .to_str()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -39,10 +81,10 @@ fn trim(root: &Path, key: &str, limit: u64) -> Result<()> {
         if total <= u128::from(limit) {
             break;
         }
-        if id == key {
+        if Some(id.as_str()) == key {
             continue;
         }
-        let _lock = if shard(&id) == shard(key) {
+        let _lock = if Some(shard(&id)) == key.map(shard) {
             None
         } else {
             let Some(held) = FileLock::try_lock(&root.join(shard(&id)))? else {
@@ -83,7 +125,7 @@ pub(super) fn obtain(
     root: &Path,
     key: &str,
     dest: &Path,
-    budget: u64,
+    budget: &crate::exec::ArtifactLimit,
     cancel: &Cancel,
     produce: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<(bool, String)> {
@@ -100,10 +142,10 @@ pub(super) fn obtain(
         fs::remove_dir_all(&pending)?;
     }
     if entry.symlink_metadata().is_ok() {
-        match take(&entry, key, dest, budget) {
+        match take(&entry, key, dest, budget.get()) {
             Ok(sum) => {
                 let _index = index()?;
-                if let Err(error) = trim(root, key, budget) {
+                if let Err(error) = trim(root, Some(key), budget.get()) {
                     tracing::warn!(%key, %error, "could not trim resource cache after reuse");
                 }
                 return Ok((false, sum));
@@ -122,18 +164,26 @@ pub(super) fn obtain(
     produce(dest)?;
     wait.check().map_err(anyhow::Error::msg)?;
     let size = dest.metadata()?.len();
-    ensure!(size > 0 && size <= budget, "resource exceeds cache budget");
+    ensure!(size > 0, "empty resource");
     let sum = digest(dest)?;
     // The build owns a complete artifact now. Retention is optional, and
     // busy entries may leave too little room for another copy.
     let save = || -> Result<()> {
+        ensure!(size <= budget.get(), "resource exceeds cache budget");
         fs::create_dir(&pending)?;
         let payload = pending.join("payload");
         fs::copy(dest, &payload)?;
         fs::set_permissions(&payload, fs::Permissions::from_mode(0o400))?;
         fs::write(pending.join("digest"), format!("{key} {sum}"))?;
         let _index = index()?;
-        trim(root, key, budget - size)?;
+        trim(
+            root,
+            Some(key),
+            budget
+                .get()
+                .checked_sub(size)
+                .context("resource exceeds cache budget")?,
+        )?;
         fs::rename(&pending, &entry)?;
         Ok(())
     };

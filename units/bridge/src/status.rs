@@ -17,9 +17,6 @@ use std::collections::BTreeSet;
 
 const FEED: [&str; 3] = ["evt.bridge.note", "evt.bridge.seat", "evt.bridge.up"];
 
-/// How many documents are read at once.
-const AHEAD: usize = 32;
-
 /// The states of a row that the bridge alone can tell.
 const STATED: [&str; 4] = ["held", "limited", "stopped", "off"];
 
@@ -101,27 +98,16 @@ impl Filter {
 /// What ends the wait for a turn's end that its topic's document keeps out.
 const UNENDED: &str = "the check `seat-documents` of `hgl-ai doctor` names the way past its topic";
 
-async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Doc>> {
-    let names = hub.doc_keys(prefix).await?;
-    let mut read = futures::stream::iter(names)
-        .map(|name| async move { hub.doc_get(&name).await })
-        .buffered(AHEAD);
-    let mut found = Vec::new();
-    while let Some(doc) = read.next().await {
-        found.extend(doc?);
-    }
-    Ok(found)
-}
-
 /// The documents under `prefix` by the host that each names.
-async fn by_host(hub: &dyn Hub, prefix: &str) -> Result<BTreeMap<String, Value>> {
-    let docs = documents(hub, prefix).await?.into_iter();
+async fn by_host(hub: &dyn Hub, prefix: &str, ahead: usize) -> Result<BTreeMap<String, Value>> {
+    let docs = documents(hub, prefix, ahead).await?.into_iter();
     let named = |doc: Doc| Some((doc.value["host"].as_str()?.to_owned(), doc.value));
     Ok(docs.filter_map(named).collect())
 }
 
 /// What the hub says of the bridges and their seats.
 struct View {
+    unknown_revisions: BTreeSet<String>,
     now: Time,
     rules: Value,
     alive: BTreeMap<String, Value>,
@@ -137,6 +123,17 @@ struct View {
     /// The notes here that end an ask, the one that goes first before the others, by the
     /// seat that waits and the ask's id.
     answers: BTreeMap<(String, String), Vec<Answer>>,
+    /// The reports here that cite an open ask for a helper and are not proven, by their
+    /// notes. They wait, and the ask keeps no other note back.
+    reports: BTreeMap<String, Report>,
+}
+
+/// Why a helper's report is not proven to answer the ask that it cites.
+struct Report {
+    /// The document that has the ask.
+    name: String,
+    ask: Value,
+    why: String,
 }
 
 /// A note that waits where the seat of an ask takes it, and that is the ask's reply by its
@@ -149,6 +146,8 @@ struct Answer {
     by: String,
     task: Value,
     means: Means,
+    /// Why it is [`Means::Unproven`].
+    unproven: Option<String>,
     /// The ask that has to end before an `assign` that gives up is taken: it needs every
     /// other wait to be over with no result ([`replies::given_up`]).
     after: Option<String>,
@@ -199,21 +198,46 @@ struct Note {
     task: Value,
 }
 
-/// The notes that wait, by their events in the hub's order.
-fn waiting(events: &[Message]) -> Vec<Note> {
-    let mut notes: BTreeMap<String, Note> = BTreeMap::new();
-    for event in events.iter().filter(|e| e.env.kind == "evt.bridge.note") {
+#[derive(Default)]
+struct History {
+    notes: BTreeMap<String, Note>,
+    up: BTreeMap<String, Value>,
+    stated: BTreeMap<String, Value>,
+    gone: u64,
+}
+
+impl History {
+    fn add(&mut self, event: Message) {
+        if event.env.kind == "evt.bridge.note" {
+            self.note(&event);
+            return;
+        }
+        let body = event.body;
+        if event.env.kind == "evt.bridge.up" {
+            if let Some(host) = body["host"].as_str().map(str::to_owned) {
+                self.up.insert(host, body);
+            }
+        } else if event.env.kind == "evt.bridge.seat"
+                // What is stated once of a binding is not what the seat does now.
+                && !matches!(body["state"].as_str(), Some("bound" | "cleared" | "released"))
+                && let Some(name) = seat_of(&body["seat"]).and_then(|s| seat::key(&s).ok())
+        {
+            self.stated.insert(name, body);
+        }
+    }
+
+    fn note(&mut self, event: &Message) {
         let body = &event.body;
         let Some(id) = body["note"].as_str() else {
-            continue;
+            return;
         };
         let seat = match (body["state"].as_str(), body["end"].as_str()) {
             (Some("taken"), _) => &body["seat"],
             // It waits at the next seat, whose bridge may not have taken it.
             (_, Some("move")) => &body["moved_to"],
             _ => {
-                notes.remove(id);
-                continue;
+                self.notes.remove(id);
+                return;
             }
         };
         let note = Note {
@@ -223,11 +247,9 @@ fn waiting(events: &[Message]) -> Vec<Note> {
             sender: body["sender"].clone(),
             task: body["task"].clone(),
         };
-        notes.insert(id.into(), note);
+        self.notes.insert(id.into(), note);
     }
-    notes.into_values().collect()
 }
-
 fn seat_of(value: &Value) -> Option<Seat> {
     serde_json::from_value(value.clone()).ok()
 }
@@ -241,47 +263,127 @@ fn asks(value: &Value) -> impl Iterator<Item = &Value> {
     list(value, "asks").iter().filter(|a| dispatch::waiting(a))
 }
 
+/// A worker with a waiting note also needs the seats that can hold
+/// its tree. A control seat can wait on any task. Only keep a desk
+/// with a matching ask or one serving a topic on this task.
+async fn blockers(
+    bus: &Bus,
+    worker: &Seat,
+    docs: &mut Vec<Doc>,
+    ahead: usize,
+) -> Result<BTreeSet<String>> {
+    let hub = &*bus.hub;
+    let task = seat::task(worker);
+    let keys = hub.doc_keys(seat::SEATS).await?;
+    let mut desks = BTreeSet::new();
+    let mut related = Vec::new();
+    for key in keys {
+        let Ok(other) = seat::parts(seat::name_of(&key)) else {
+            continue;
+        };
+        if &other == worker {
+            continue;
+        }
+        if let Seat::Control { .. } = other {
+            related.push(key);
+        } else if seat::task(&other) == task {
+            if let Seat::Topic { name, .. } = other {
+                desks.insert(name);
+            }
+            related.push(key);
+        }
+    }
+    let mut read = futures::stream::iter(related)
+        .map(|key| async move { hub.doc_get(&key).await })
+        .buffered(ahead);
+    while let Some(result) = read.next().await {
+        let doc = match result {
+            Ok(None) | Err(kit::HubError::Invalid(_)) => continue,
+            Ok(Some(doc)) => doc,
+            Err(error) => return Err(error.into()),
+        };
+        let name = seat::name_of(&doc.name);
+        if seat::is_bound(name)
+            || desks.contains(name)
+            || asks(replies::scoped(bus, &doc.value).await?.as_ref())
+                .any(|ask| dispatch::ask_task(&doc.value, ask) == task)
+        {
+            if !seat::is_bound(name) {
+                desks.insert(name.to_owned());
+            }
+            docs.push(doc);
+        }
+    }
+    Ok(desks)
+}
+
 impl View {
-    async fn read(bus: &Bus, events: &[Message]) -> Result<Self> {
+    async fn read(
+        bus: &Bus,
+        wanted: Option<&Seat>,
+        history: &mut History,
+        open: &[Open],
+        rules: Value,
+        ahead: usize,
+    ) -> Result<Self> {
         let hub = &*bus.hub;
         let mut seats = BTreeMap::new();
-        for doc in documents(hub, seat::SEATS).await? {
+        let mut places = Vec::new();
+        let docs = if let Some(seat) = wanted {
+            let key = seat::key(seat)?;
+            let mut docs = Vec::new();
+            docs.extend(hub.doc_get(&seat::document(&key)).await?);
+            if matches!(seat, Seat::Worker { .. }) && open.iter().any(|o| &o.seat == seat) {
+                for name in blockers(bus, seat, &mut docs, ahead).await? {
+                    if let Some(key) = place::document(&name) {
+                        places.extend(hub.doc_get(&key).await?);
+                    }
+                }
+            }
+            let desk = match seat {
+                Seat::Control { name } => Some(name),
+                Seat::Topic { name, .. } => {
+                    docs.extend(hub.doc_get(&seat::document(name)).await?);
+                    Some(name)
+                }
+                _ => None,
+            };
+            if let Some(key) = desk.and_then(|name| place::document(name)) {
+                places.extend(hub.doc_get(&key).await?);
+            }
+            docs
+        } else {
+            places = documents(hub, place::PLACES, ahead).await?;
+            documents(hub, seat::SEATS, ahead).await?
+        };
+        for doc in docs {
             let name = seat::name_of(&doc.name).to_owned();
             if seat::parts(&name).is_ok() {
                 seats.insert(name, (doc.value, doc.created));
             }
         }
-        let places = documents(hub, place::PLACES).await?.into_iter();
+        let places = places.into_iter();
         let named = |doc: Doc| {
             let wrong = place::wrong(bus, &doc);
             Some((place::seat_of(&doc.name)?, (doc.value, wrong)))
         };
         let places = places.filter_map(named).collect();
-        let (mut stated, mut up) = (BTreeMap::new(), BTreeMap::new());
-        for event in events {
-            let body = event.body.clone();
-            if event.env.kind == "evt.bridge.up" {
-                if let Some(host) = body["host"].as_str().map(str::to_owned) {
-                    up.insert(host, body);
-                }
-            } else if event.env.kind == "evt.bridge.seat"
-                // What is stated once of a binding is not what the seat does now.
-                && !matches!(body["state"].as_str(), Some("bound" | "cleared" | "released"))
-                && let Some(name) = seat_of(&body["seat"]).and_then(|s| seat::key(&s).ok())
-            {
-                stated.insert(name, body);
-            }
-        }
         Ok(Self {
             now: hub.clock().now(),
-            rules: hub.doc_get(RULES).await?.map_or(Value::Null, |d| d.value),
-            alive: by_host(hub, "doc.bridge.alive.").await?,
-            load: by_host(hub, "doc.bridge.load.").await?,
-            up,
+            rules,
+            alive: by_host(hub, "doc.bridge.alive.", ahead).await?,
+            load: by_host(hub, "doc.bridge.load.", ahead).await?,
+            up: std::mem::take(&mut history.up),
             seats,
             places,
-            stated,
+            unknown_revisions: open
+                .iter()
+                .filter(|o| o.unread && o.revision.is_none())
+                .map(|o| o.note.id.clone())
+                .collect(),
+            stated: std::mem::take(&mut history.stated),
             answers: BTreeMap::new(),
+            reports: BTreeMap::new(),
         })
     }
 
@@ -299,17 +401,18 @@ impl View {
                     let Some(msg) = &note.msg else {
                         continue;
                     };
-                    if !ways::ours(name, &json!(note.seat)) {
+                    if !note.docs(&self.rules)?.iter().any(|doc| doc == name) {
                         continue;
                     }
                     let selector = if work::closes(msg) { of } else { ask };
-                    if let Some(means) = answers(bus, value, selector, msg).await? {
+                    if let Some((means, unproven)) = answers(bus, value, selector, msg).await? {
                         found.push(Answer {
                             note: note.note.id.clone(),
                             at: note.at(),
                             by: note.by(&self.rules)?,
                             task: dispatch::task(msg),
                             means,
+                            unproven,
                             after: None,
                         });
                     }
@@ -323,7 +426,44 @@ impl View {
                 *value = scoped;
             }
         }
+        self.report(bus, open).await?;
         self.order_assigns();
+        Ok(())
+    }
+
+    /// Find the reports of `open` that wait, as their admission holds them: only the
+    /// documents that admission checks for the note (its selected topic, and its desk).
+    async fn report(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
+        for note in open.iter().filter(|o| !o.unread) {
+            let Some(msg) = note.msg.as_ref().filter(|m| m.env.kind == "note.report") else {
+                continue;
+            };
+            let mut kept = None;
+            'seats: for name in note.docs(&self.rules)? {
+                let Some((value, _)) = self.seats.get(&name) else {
+                    continue;
+                };
+                for ask in list(value, "asks").iter().filter(|a| !dispatch::waiting(a)) {
+                    match answers(bus, value, ask, msg).await? {
+                        Some((Means::Unproven, Some(why))) => {
+                            kept = Some(Report {
+                                name: name.clone(),
+                                ask: ask.clone(),
+                                why,
+                            });
+                        }
+                        Some(_) => {
+                            kept = None;
+                            break 'seats;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if let Some(kept) = kept {
+                self.reports.insert(note.note.id.clone(), kept);
+            }
+        }
         Ok(())
     }
 
@@ -410,14 +550,22 @@ impl View {
     }
 
     /// That `name` waits for `ask`, of the task `of`, and what ends that. A reply that is
-    /// proven ends it by itself, and to end the wait would lose the reply.
-    fn waits_for(&self, name: &str, ask: &Value, of: &Value) -> String {
+    /// proven ends it by itself, and to end the wait would lose the reply. `own`: what the
+    /// note that is told of is to the ask. Where it is refused, its own reason is given, also
+    /// beside another note that ends the wait.
+    fn waits_for(&self, name: &str, ask: &Value, of: &Value, own: Option<&Answer>) -> String {
         let (kind, id) = (ask["kind"].as_str(), ask["id"].as_str());
         let (kind, id) = (kind.unwrap_or_default(), id.unwrap_or_default());
         let wait = format!("{name} waits for its {kind} {id}");
         let end = ways::end_wait(name, &ask["id"], of);
-        match self.answer_to(name, ask) {
-            None => format!("{wait}. If no reply comes: {end}"),
+        let refused = |answer: &Answer| {
+            let why = answer.unproven.as_deref().unwrap_or("no reason is known");
+            unproven(&answer.note, why)
+        };
+        let first = self.answer_to(name, ask);
+        let own = own.filter(|own| !own.proven());
+        let ends = match first {
+            None => return format!("{wait}. If no reply comes: {end}"),
             Some(Answer {
                 note,
                 after: Some(after),
@@ -430,11 +578,14 @@ impl View {
                     answer.note
                 )
             }
-            Some(answer) => format!(
-                "{wait}. Note {} answers it, but the records of the builder and the tester do \
-                 not prove that it is of that work, so it ends nothing. If that stays: {end}",
-                answer.note
-            ),
+            Some(answer) => {
+                let why = refused(own.unwrap_or(answer));
+                return format!("{wait}. {why}. If that stays: {end}");
+            }
+        };
+        match own {
+            Some(own) => format!("{ends}. {}", refused(own)),
+            None => ends,
         }
     }
 
@@ -782,7 +933,7 @@ impl View {
             let text = format!("{host} answered stopped: restart it{else_past}");
             return Ok(Why::new("stopped", text));
         }
-        if let Some(why) = self.wait(note, &docs) {
+        if let Some(why) = self.wait(note, &docs).or_else(|| self.reported(note)) {
             return Ok(why);
         }
         let deliver = way(ways::DELIVER);
@@ -934,8 +1085,28 @@ impl View {
                 Some(Means::GivesUp) => 3,
             }
         })?;
-        let mut why = Why::new("wait", self.waits_for(name, ask, &of));
+        let mut why = Why::new("wait", self.waits_for(name, ask, &of, mine(name, ask)));
         why.ask = Some((ask["id"].clone(), of));
+        Some(why)
+    }
+
+    /// That `note` is a report which its ask for a helper keeps back.
+    fn reported(&self, note: &Note) -> Option<Why> {
+        let Report { name, ask, why } = self.reports.get(&note.id)?;
+        let of = match dispatch::ask_task(self.value(name), ask) {
+            Value::Null => note.task.clone(),
+            task => task,
+        };
+        let (kind, id) = (ask["kind"].as_str(), ask["id"].as_str());
+        let (kind, id) = (kind.unwrap_or_default(), id.unwrap_or_default());
+        let why = unproven(&note.id, why);
+        // `bridge end wait` is for builds and tests alone.
+        let text = format!(
+            "{name} waits for its {kind} {id}. {why}. A later report that is proven ends the \
+             wait, or else the word of its bridge that none came, after `helper_report_s`"
+        );
+        let mut why = Why::new("wait", text);
+        why.ask = of.is_object().then(|| (ask["id"].clone(), of));
         Some(why)
     }
 
@@ -979,7 +1150,10 @@ impl View {
                 if over {
                     continue;
                 }
-                let text = format!("{tree} is kept: {}", self.waits_for(other, ask, &task));
+                let text = format!(
+                    "{tree} is kept: {}",
+                    self.waits_for(other, ask, &task, None)
+                );
                 return Some(Why::new("tree", text));
             }
             if worker && owes(value) {
@@ -989,6 +1163,14 @@ impl View {
         }
         owed
     }
+}
+
+/// That `note` is refused as the reply that is waited for, and why.
+fn unproven(note: &str, why: &str) -> String {
+    format!(
+        "Note {note} answers it, but the records do not prove that it is of that work, so it \
+         ends nothing: {why}"
+    )
 }
 
 /// The command that clears `holds`.
@@ -1004,25 +1186,31 @@ fn merge(row: &mut Value, more: Value) {
 }
 
 /// Whether `msg`, which waits at the seat of `value`, ends `ask` there, as the seat's bridge
-/// judges it ([`bound::Bound`]). None: it does not speak of it.
-async fn answers(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Means>> {
+/// judges it ([`bound::Bound`]), and where its reply is not proven, why. None: it does not
+/// speak of it.
+async fn answers(
+    bus: &Bus,
+    value: &Value,
+    ask: &Value,
+    msg: &Message,
+) -> Result<Option<(Means, Option<String>)>> {
     if dispatch::closes(value, ask, msg) {
-        return Ok(Some(Means::Ends));
+        return Ok(Some((Means::Ends, None)));
     }
     if dispatch::assigns(value, msg) {
         let given_up = replies::fruitless(bus, value, ask).await;
-        return Ok(given_up.then_some(Means::GivesUp));
+        return Ok(given_up.then_some((Means::GivesUp, None)));
     }
-    if !replies::candidate(&bus.senders, value, ask, msg) {
-        return Ok(None);
-    }
-    match replies::prove(bus, value, ask, msg).await {
-        Ok(Some(_)) => Ok(Some(Means::Ends)),
-        Ok(None) => Ok(Some(Means::Unproven)),
-        Err(error) if outage::away(&error) => Err(error),
+    let why = match replies::weigh(bus, value, ask, msg).await {
+        Ok(replies::Weighed::Proven(_)) => return Ok(Some((Means::Ends, None))),
+        Ok(replies::Weighed::Unrelated) => return Ok(None),
+        Ok(replies::Weighed::Refused(why)) => why.to_string(),
+        Err(error) if outage::away(&error) => return Err(error),
+        Err(error) if error.is::<replies::Pending>() => error.to_string(),
         // A record that cannot be read proves nothing.
-        Err(_) => Ok(Some(Means::Unproven)),
-    }
+        Err(error) => refusals::unread(&error).to_string(),
+    };
+    Ok(Some((Means::Unproven, Some(why))))
 }
 
 /// A note that waits, with what the hub holds of it.
@@ -1043,9 +1231,22 @@ struct Open {
 impl Open {
     /// None: its document says that it is over.
     async fn read(bus: &Bus, note: Note) -> Result<Option<Self>> {
-        let doc = bus.hub.doc_get(&dispatch::note_key(&note.id)).await?;
+        let doc = bus.hub.doc_get(&dispatch::note_key(&note.id)).await;
+        Self::resolve(bus, note, doc)
+    }
+
+    fn resolve(
+        bus: &Bus,
+        note: Note,
+        result: kit::hub::Result<Option<Doc>>,
+    ) -> Result<Option<Self>> {
+        let (doc, invalid) = match result {
+            Ok(doc) => (doc, false),
+            Err(kit::HubError::Invalid(_)) => (None, true),
+            Err(error) => return Err(error.into()),
+        };
         let readable = |doc: &Doc| passed::readable(bus, &note.id, &doc.value);
-        let unread = doc.as_ref().is_some_and(|doc| !readable(doc));
+        let unread = invalid || doc.as_ref().is_some_and(|doc| !readable(doc));
         let read = doc.as_ref().filter(|_| !unread);
         if read.is_some_and(|doc| doc.value.get("end").is_some()) {
             return Ok(None);
@@ -1060,7 +1261,7 @@ impl Open {
             unread,
             begun: read.is_some_and(|doc| topics::close_begun(&doc.value)),
             delivers: read.is_some_and(|doc| ways::delivers(&doc.value)),
-            msg: bus.hub.fetch(&note.id).await?,
+            msg: None,
             note,
         }))
     }
@@ -1082,6 +1283,21 @@ impl Open {
         seat::key(&self.seat)
     }
 
+    /// The seat documents that admission checks for this note: its selected seat or topic,
+    /// and its desk where that is a topic.
+    fn docs(&self, rules: &Value) -> Result<Vec<String>> {
+        let by = self.by(rules)?;
+        let served = match &self.seat {
+            Seat::Topic { name, .. } => name.clone(),
+            _ => seat::key(&self.seat)?,
+        };
+        let mut docs = vec![by];
+        if docs[0] != served {
+            docs.push(served);
+        }
+        Ok(docs)
+    }
+
     /// The revision that an override of it names.
     fn at(&self) -> String {
         let at = self.revision;
@@ -1090,7 +1306,14 @@ impl Open {
 }
 
 fn note_row(view: &View, open: Open) -> Result<Value> {
-    let why = view.why(&open, &open.at())?;
+    let why = if open.unread && open.revision.is_none() {
+        Why::new(
+            "held",
+            "The note document cannot be decoded. Its revision is unknown. Restore the document before taking action.",
+        )
+    } else {
+        view.why(&open, &open.at())?
+    };
     let Open {
         note,
         seat,
@@ -1213,6 +1436,7 @@ pub(super) async fn look(
     hub: &Arc<dyn Hub>,
     contracts: Contracts,
     filter: &Filter,
+    host: Option<&str>,
 ) -> Result<Done> {
     let bus = Bus {
         hub: hub.clone(),
@@ -1222,18 +1446,77 @@ pub(super) async fn look(
         senders: Senders::built().map_err(anyhow::Error::msg)?,
         link: None,
     };
-    let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
-    let mut view = View::read(&bus, &feed.events).await?;
-    let hosts = view.hosts()?;
+    let mut history = History::default();
+    let wanted = filter.seat.as_ref();
+    let tail = hub.events_tail().await?.seq;
+    feed::pages(&**hub, &FEED.map(String::from), 0, tail, |page| {
+        for (first, last) in page.gaps {
+            history.gone += last - first + 1;
+        }
+        for event in page.events {
+            history.add(event);
+        }
+    })
+    .await?;
+    // A move is durable before its event. Resolve destinations first,
+    // then fetch messages only for the selection and its dependencies.
     let mut open = Vec::new();
-    for note in waiting(&feed.events) {
-        open.extend(Open::read(&bus, note).await?);
+    let notes = std::mem::take(&mut history.notes);
+    let rules = hub
+        .doc_get(RULES)
+        .await?
+        .map_or(Value::Null, |doc| doc.value);
+    let ahead = host
+        .filter(|_| bus.check("doc.rules.v2", &rules).is_ok())
+        .and_then(|host| {
+            tuning::number(
+                &rules["bridge"]["document_reads"][host],
+                "document_reads",
+                1024,
+            )
+            .ok()
+            .flatten()
+        })
+        .map_or(DOC_READS, |count| count as usize);
+    replies::snapshot(&bus, ahead);
+    let mut reads = futures::stream::iter(notes.into_values())
+        .map(|note| Open::read(&bus, note))
+        .buffered(ahead);
+    while let Some(result) = reads.next().await {
+        open.extend(result?);
+    }
+    let uncertain = open.iter().filter(|o| o.unread).count();
+    let mut view = View::read(&bus, wanted, &mut history, &open, rules, ahead).await?;
+    let hosts = view.hosts()?;
+    open.retain(|o| {
+        wanted.is_none_or(|seat| seat == &o.seat)
+            || view
+                .seats
+                .keys()
+                .any(|name| ways::ours(name, &json!(o.seat)))
+    });
+    for note in &mut open {
+        note.msg = hub.fetch(&note.note.id).await?;
+        if matches!(wanted, Some(Seat::Control { .. })) && wanted == Some(&note.seat) {
+            let by = note.by(&view.rules)?;
+            if !view.seats.contains_key(&by)
+                && let Some(doc) = hub.doc_get(&seat::document(&by)).await?
+            {
+                view.seats.insert(by, (doc.value, doc.created));
+            }
+        }
     }
     view.answer(&bus, &open).await?;
-    let rows = open.into_iter().map(|open| note_row(&view, open));
+    let rows = open
+        .into_iter()
+        .filter(|o| wanted.is_none_or(|seat| seat == &o.seat))
+        .map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
     let (hosts, notes) = filter_results(&view, filter, hosts, notes);
-    let text = text(&view, &hosts, &notes, &feed, filter);
+    let mut text = text(&view, &hosts, &notes, history.gone, filter);
+    if uncertain > 0 {
+        text.push_str(&format!("\nUnreadable note documents ({uncertain}). Destinations follow the last event and moves may be missing."));
+    }
     Ok(Done::new(json!({"hosts":hosts,"notes":notes}), text))
 }
 
@@ -1243,13 +1526,7 @@ fn name_of(seat: &Value) -> String {
 }
 
 /// The same for a person, with the command that ends each wait.
-fn text(
-    view: &View,
-    hosts: &[Value],
-    notes: &[Value],
-    feed: &feed::Feed,
-    filter: &Filter,
-) -> String {
+fn text(view: &View, hosts: &[Value], notes: &[Value], gone: u64, filter: &Filter) -> String {
     let mut lines = Vec::new();
     for host in hosts {
         let name = host["host"].as_str().unwrap_or_default();
@@ -1282,15 +1559,18 @@ fn text(
         }
         for ask in asks(value) {
             let task = dispatch::ask_task(value, ask);
-            lines.push(view.waits_for(name, ask, &task));
+            lines.push(view.waits_for(name, ask, &task, None));
         }
     }
     for note in notes {
-        let at = note["revision"].as_u64();
+        let id = note["note"].as_str().unwrap_or_default();
+        let at = match note["revision"].as_u64() {
+            Some(at) => format!(" --at {at}"),
+            None if view.unknown_revisions.contains(id) => String::new(),
+            None => " --at none".into(),
+        };
         lines.push(format!(
-            "note {} --at {} for {}, {}: {}",
-            note["note"].as_str().unwrap_or_default(),
-            at.map_or("none".into(), |at| at.to_string()),
+            "note {id}{at} for {}, {}: {}",
             name_of(&note["seat"]),
             note["waits"].as_str().unwrap_or_default(),
             note["text"].as_str().unwrap_or_default()
@@ -1300,8 +1580,7 @@ fn text(
         lines.push("no note that a bridge took waits".into());
     }
     lines.push("Not listed: a note that no bridge has taken yet.".into());
-    if !feed.gaps.is_empty() {
-        let gone: u64 = feed.gaps.iter().map(|(first, last)| last - first + 1).sum();
+    if gone > 0 {
         lines.push(format!(
             "Not listed either: a note taken in an event that {EVENTS} holds no longer ({gone} \
              places)."
@@ -1314,8 +1593,7 @@ fn text(
 mod tests {
     use super::*;
     use kit::{Clock, testing::player::Player};
-
-    const TURN: &str = "20261219T120000Z-one-review-demo-13-1";
+    use scripted::{Reads, Scripted, TURN};
 
     fn worker(role: &str, issue: u64) -> Value {
         json!({"kind":"worker","role":role,"repo":"demo","issue":issue})
@@ -1389,11 +1667,28 @@ mod tests {
             self.look_args(&[]).await
         }
 
+        async fn look_at(&self, hub: Arc<dyn Hub>) -> Done {
+            self.look_by(hub, &Filter::parse(&[]).unwrap()).await
+        }
+
+        async fn look_by(&self, hub: Arc<dyn Hub>, filter: &Filter) -> Done {
+            self.try_look(hub, filter, None).await.unwrap()
+        }
+
+        async fn try_look(
+            &self,
+            hub: Arc<dyn Hub>,
+            filter: &Filter,
+            host: Option<&str>,
+        ) -> Result<Done> {
+            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+            look(&hub, contracts, filter, host).await
+        }
+
         async fn look_args(&mut self, args: &[&str]) -> Done {
             let filter = Filter::parse(args).unwrap();
             let hub = self.p.connect("operator");
-            let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
-            let done = look(&hub, contracts, &filter).await.unwrap();
+            let done = self.look_by(hub, &filter).await;
             let mut argv: Vec<&str> = args.to_vec();
             argv.push("--json");
             let record = json!({"args":argv,"exit":0,"result":done.value});
@@ -1452,14 +1747,7 @@ mod tests {
             json!({"seat":desk,"serving":"one","asks":[]}),
         )
         .await;
-        let place = json!({"seat":"desk","role":"designer","number":3,
-            "place":{"account":"login","model":"model-a","effort":"high","host":"one"},
-            "cause":"spent","reason":"other: 5h is spent","since":"20261219T110000Z","rules":1,
-            "wait":1,"waits":{"since":"20261219T113000Z","reason":"both are spent",
-                "first":{"account":"other","model":"model-b","until":"20261219T160000Z"}}});
-        let coordinator = rig.p.connect("coordinator");
-        let name = "doc.coordinator.place.desk";
-        coordinator.doc_create(name, place).await.unwrap();
+        full_place(&rig).await;
         let held = json!({"host":"one","seat":desk,"role":"designer","state":"held",
             "held":{"reason":"no place has room","queued":1}});
         let held = Draft::new("evt.bridge.seat", held);
@@ -1482,6 +1770,17 @@ mod tests {
             let done = rig.look_args(&args).await;
             assert_eq!(done.text.contains("desk serves at"), shown, "{args:?}");
         }
+    }
+
+    async fn full_place(rig: &Rig) {
+        let place = json!({"seat":"desk","role":"designer","number":3,
+            "place":{"account":"login","model":"model-a","effort":"high","host":"one"},
+            "cause":"spent","reason":"other: 5h is spent","since":"20261219T110000Z","rules":1,
+            "wait":1,"waits":{"since":"20261219T113000Z","reason":"both are spent",
+                "first":{"account":"other","model":"model-b","until":"20261219T160000Z"}}});
+        let coordinator = rig.p.connect("coordinator");
+        let name = "doc.coordinator.place.desk";
+        coordinator.doc_create(name, place).await.unwrap();
     }
 
     fn placed(seat: &str, number: u64, host: &str) -> Value {
@@ -1783,6 +2082,12 @@ mod tests {
             assert!(row["text"].as_str().unwrap().contains(part), "{row}");
         }
         assert_eq!(note(&done, "topic")["ask"], "a-2");
+        for id in ["tree", "desks", "topics", "topic"] {
+            let row = note(&done, id);
+            let key = name_of(&row["seat"]);
+            let single = rig.look_args(&["--seat", &key]).await;
+            assert_eq!(note(&single, id), row);
+        }
         let seats = list(&done.value["hosts"][0], "seats");
         let states: Vec<_> = seats
             .iter()
@@ -1829,32 +2134,6 @@ mod tests {
             self.taken(id, &seat).await;
         }
 
-        /// The ask `ask` of `seat` for the build `build`, what the builder says of it, and
-        /// the builder's record of it.
-        fn build(seat: &Value, ask: &str, build: &str) -> (Value, Value, Value) {
-            let of = task(seat["issue"].as_u64().unwrap());
-            let row = json!({"kind":"build","id":ask,"ref":build,"purpose":"iterate",
-                "expected":"build","turn":TURN,"task":of});
-            let head = "1111111111111111111111111111111111111111";
-            let summary = json!({"v":1,"id":build,"repo":"demo","head":head,"host":"build-a",
-                "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
-                "steps":[{"name":"compile","status":"pass"}],
-                "started_at":"20261217T000000Z","log_dir":""});
-            let mut record = summary.clone();
-            record["purpose"] = json!("iterate");
-            record["unit"] = json!("demo");
-            record["notify_parts"] = seat.clone();
-            let role = ["designer", "implementor"][usize::from(seat["kind"] == "worker")];
-            record["asked"] = json!({"request":{
-                "env":{"id":ask,"kind":"req.builder.run","v":2,"time":"20261217T000000Z",
-                    "sender":"bridge.one","about":of,"role":role,
-                    "seat_parts":seat,"reply":"_INBOX.bridge.one.ask",
-                    "until":"20261217T000500Z"},
-                "body":{"id":build,"repo":"demo","issue":of["issue"],"head":head,
-                    "purpose":"iterate","unit":"demo"}}});
-            (row, summary, record)
-        }
-
         /// The builder's note `id` to `seat` says what `summary` does.
         async fn replied(&self, seat: &Value, ask: &str, id: &str, summary: Value) {
             let mut about = task(seat["issue"].as_u64().unwrap());
@@ -1877,6 +2156,34 @@ mod tests {
             let mut rules = live.value;
             rules["dispatch_hold"] = json!({ "holds": holds });
             hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        }
+
+        /// Bind worker 42 on host `one` with a stopped build `first_b` and queued
+        /// `assign-42` and `other-42` notes, returning its build record and a `Counted` hub.
+        async fn stopped_build_queue(&self, first_b: &str) -> (Value, Arc<Scripted<Counted>>) {
+            let seat_b = worker("impl", 42);
+            let (row_b, _, mut rec_b) = scripted::build(&seat_b, "a-2", first_b);
+            rec_b["status"] = json!("stopped");
+            self.recorded(rec_b.clone()).await;
+            self.bound("impl", 42, "one", json!({ "asks": [row_b] }))
+                .await;
+            self.sent(
+                "coordinator",
+                seat_b.clone(),
+                "assign-42",
+                task(42),
+                Draft::new("note.assign", json!({"text":"work"})),
+            )
+            .await;
+            self.sent(
+                "coordinator",
+                seat_b,
+                "other-42",
+                task(42),
+                Draft::new("note.wakeup", json!({"text":"ping"})),
+            )
+            .await;
+            (rec_b, Counted::new(self.p.connect("operator"), Vec::new()))
         }
 
         async fn desk(&self, asks: Value) -> Value {
@@ -1928,7 +2235,7 @@ mod tests {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
         let seat = worker("impl", 16);
-        let (row, summary, record) = Rig::build(&seat, "a-3", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-3", BUILD);
         rig.bound("impl", 16, "one", json!({ "asks": [row] })).await;
         rig.replied(&seat, "a-3", "reply", summary).await;
         rig.recorded(record).await;
@@ -1936,7 +2243,7 @@ mod tests {
         rig.held(worker("impl", 16), unread).await;
         rig.taken("behind", &worker("impl", 16)).await;
         let seat = worker("impl", 18);
-        let (row, summary, _) = Rig::build(&seat, "a-5", BUILD);
+        let (row, summary, _) = scripted::build(&seat, "a-5", BUILD);
         rig.bound("impl", 18, "one", json!({ "asks": [row] })).await;
         rig.replied(&seat, "a-5", "unproven", summary).await;
 
@@ -2004,7 +2311,7 @@ mod tests {
         rig.alive("one").await;
         rig.desk(json!([])).await;
         let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":21});
-        let (row, summary, record) = Rig::build(&seat, "a-7", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-7", BUILD);
         rig.topic(21, json!([row])).await;
         rig.replied(&seat, "a-7", "reply", summary).await;
         rig.recorded(record).await;
@@ -2018,11 +2325,18 @@ mod tests {
         assert_eq!(note(&done, "tree")["waits"], "tree");
         assert_eq!(note(&done, "reply")["waits"], "held");
         let deliver = "`hgl-ai bridge override deliver reply --at none --reason REASON`";
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.21"]).await;
+        assert_eq!(note(&selected, "tree"), note(&done, "tree"));
         for id in ["tree", "reply"] {
             let text = text_of(&done, id);
             assert!(text.contains("`hgl-ai hold clear 11`"), "{text}");
             assert!(text.contains(deliver), "{text}");
         }
+        full_place(&rig).await;
+        let done = rig.look().await;
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.21"]).await;
+        assert!(text_of(&done, "tree").contains("a place of it needs room"));
+        assert_eq!(note(&selected, "tree"), note(&done, "tree"));
     }
 
     /// The desk has an older ask of the task. The topic's reply passes it, and another note
@@ -2034,7 +2348,7 @@ mod tests {
         let old = json!([{"id":"a-8","kind":"test","task":task(22)}]);
         let desk = rig.desk(old).await;
         let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":22});
-        let (row, summary, record) = Rig::build(&seat, "a-9", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-9", BUILD);
         rig.topic(22, json!([row])).await;
         rig.replied(&seat, "a-9", "reply", summary).await;
         rig.recorded(record).await;
@@ -2049,6 +2363,8 @@ mod tests {
         assert!(!text_of(&done, "reply").contains("end wait"));
         assert_eq!(note(&done, "said")["waits"], "wait");
         assert_eq!(note(&done, "said")["ask"], "a-10");
+        let selected = rig.look_args(&["--seat", "desk"]).await;
+        assert_eq!(note(&selected, "said"), note(&done, "said"));
     }
 
     /// The `assign` gives up the build that was stopped, but not before the reply to the
@@ -2058,8 +2374,8 @@ mod tests {
         let mut rig = Rig::new().await;
         rig.alive("one").await;
         let seat = worker("impl", 24);
-        let (row, summary, record) = Rig::build(&seat, "a-11", BUILD);
-        let (stopped, _, mut over) = Rig::build(&seat, "a-12", "20261217-000000-000002");
+        let (row, summary, record) = scripted::build(&seat, "a-11", BUILD);
+        let (stopped, _, mut over) = scripted::build(&seat, "a-12", "20261217-000000-000002");
         over["status"] = json!("stopped");
         rig.bound("impl", 24, "one", json!({ "asks": [stopped, row] }))
             .await;
@@ -2091,7 +2407,7 @@ mod tests {
         rig.alive("one").await;
         let desk = rig.desk(json!([])).await;
         let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":32});
-        let (row, summary, record) = Rig::build(&seat, "a-13", BUILD);
+        let (row, summary, record) = scripted::build(&seat, "a-13", BUILD);
         rig.topic(32, json!([row])).await;
         rig.replied(&seat, "a-13", "reply", summary).await;
         rig.recorded(record).await;
@@ -2208,7 +2524,7 @@ mod tests {
             rig.alive("one").await;
             let desk = rig.desk(json!([])).await;
             let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":33});
-            let (row, summary, record) = Rig::build(&seat, "a-14", BUILD);
+            let (row, summary, record) = scripted::build(&seat, "a-14", BUILD);
             rig.topic(33, json!([row])).await;
             rig.replied(&seat, "a-14", "reply", summary).await;
             rig.recorded(record).await;
@@ -2387,6 +2703,121 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_bad_note_leaves_the_selection_visible_and_moves_uncertain() {
+        let mut rig = Rig::new().await;
+        rig.taken("bad", &worker("impl", 13)).await;
+        rig.taken("good", &worker("impl", 12)).await;
+        rig.doc("doc.bridge.note.bad", json!({})).await;
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.12"]).await;
+        assert_eq!(note_ids(&selected), ["good"]);
+        assert!(selected.text.contains("moves may be missing"));
+        let bus = Bus::test_bus();
+        let note = Note {
+            id: "bad".into(),
+            seat: worker("impl", 13),
+            kind: Value::Null,
+            sender: Value::Null,
+            task: task(13),
+        };
+        let invalid = Err(kit::HubError::Invalid("invalid JSON".into()));
+        let open = Open::resolve(&bus, note, invalid).unwrap().unwrap();
+        assert!(open.unread && open.revision.is_none());
+        let bus = Bus {
+            hub: rig.p.connect("operator"),
+            ..bus
+        };
+        let mut history = History::default();
+        let view = View::read(
+            &bus,
+            None,
+            &mut history,
+            std::slice::from_ref(&open),
+            Value::Null,
+            DOC_READS,
+        )
+        .await
+        .unwrap();
+        let row = note_row(&view, open).unwrap();
+        let rendered = text(
+            &view,
+            &[],
+            std::slice::from_ref(&row),
+            0,
+            &Filter::default(),
+        );
+        assert!(rendered.contains("note bad for "));
+        assert!(!rendered.contains("--at"));
+        let text = row["text"].as_str().unwrap();
+        assert!(text.contains("revision is unknown"));
+        assert!(!text.contains("override"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_before_its_event_is_visible_at_the_new_seat_only() {
+        let mut rig = Rig::new().await;
+        rig.taken("moving", &worker("impl", 12)).await;
+        rig.doc(
+            "doc.bridge.note.moving",
+            json!({"note":"moving","seat":worker("review",12)}),
+        )
+        .await;
+        let old = rig.look_args(&["--seat", "worker.impl.demo.12"]).await;
+        assert!(note_ids(&old).is_empty());
+        let new = rig.look_args(&["--seat", "worker.review.demo.12"]).await;
+        assert_eq!(note_ids(&new), ["moving"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_siblings_proven_reply_releases_the_selected_tree() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let sibling = worker("impl", 21);
+        let (row, summary, record) = scripted::build(&sibling, "a-7", BUILD);
+        rig.bound("impl", 21, "one", json!({"asks":[row]})).await;
+        rig.recorded(record).await;
+        rig.replied(&sibling, "a-7", "reply", summary).await;
+        rig.bound("review", 21, "one", json!({})).await;
+        rig.taken("tree", &worker("review", 21)).await;
+        let all = rig.look().await;
+        let selected = rig.look_args(&["--seat", "worker.review.demo.21"]).await;
+        assert_ne!(note(&all, "tree")["waits"], "tree");
+        assert_eq!(note(&selected, "tree"), note(&all, "tree"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_desk_wait_is_scoped_before_selecting_tree_blockers() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let (mut row, _, mut record) = scripted::build(&worker("impl", 21), "a-7", BUILD);
+        row.as_object_mut().unwrap().remove("task");
+        let desk = rig.desk(json!([row])).await;
+        record.as_object_mut().unwrap().remove("notify_parts");
+        record["notify"] = desk["name"].clone();
+        let env = &mut record["asked"]["request"]["env"];
+        env.as_object_mut().unwrap().remove("seat_parts");
+        env["seat"] = desk["name"].clone();
+        env["role"] = json!("designer");
+        rig.recorded(record).await;
+        rig.bound("impl", 21, "one", json!({})).await;
+        rig.taken("tree", &worker("impl", 21)).await;
+        let selected = rig.look_args(&["--seat", "worker.impl.demo.21"]).await;
+        assert_eq!(note(&selected, "tree")["waits"], "tree");
+        assert!(text_of(&selected, "tree").contains("a-7"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_worker_does_not_read_an_unrelated_worker() {
+        let mut rig = Rig::new().await;
+        rig.bound("impl", 12, "one", json!({})).await;
+        rig.bound("impl", 13, "two", json!({})).await;
+        rig.taken("other", &worker("impl", 13)).await;
+        let gate = rig.p.hub.gate("get:doc.bridge.seat.worker.impl.demo.13");
+        let done = tokio::select! { ()=gate.reached()=>panic!("unrelated read"), done=rig.look_args(&["--seat","worker.impl.demo.12"])=>done };
+        assert_eq!(host_names(&done), ["one"]);
+        assert!(note_ids(&done).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_filters_by_host_seat_and_waiting() {
         let mut rig = Rig::new().await;
         rig.alive("three").await;
@@ -2553,5 +2984,653 @@ mod tests {
             "{}",
             fleet_waiting.text
         );
+    }
+
+    type StateHook =
+        Box<dyn FnMut(&str) -> futures::future::BoxFuture<'static, kit::hub::Result<()>> + Send>;
+
+    /// The hub of `inner`, which counts what is asked of it, cannot read `unread`, and is
+    /// away when the documents under `away` are listed.
+    struct Counted {
+        inner: Arc<dyn Hub>,
+        unread: Vec<String>,
+        away: Option<&'static str>,
+        /// The lists by prefix, and the reads by document.
+        lists: Mutex<Vec<String>>,
+        gets: Mutex<BTreeMap<String, usize>>,
+        /// The reads of documents under way, and the most there were.
+        now: Mutex<(usize, usize)>,
+        /// Optional hook run before `stream_state`.
+        on_state: Mutex<Option<StateHook>>,
+    }
+
+    impl Counted {
+        fn new(inner: Arc<dyn Hub>, unread: Vec<String>) -> Arc<Scripted<Self>> {
+            Self::with(inner, unread, None)
+        }
+
+        fn with(
+            inner: Arc<dyn Hub>,
+            unread: Vec<String>,
+            away: Option<&'static str>,
+        ) -> Arc<Scripted<Self>> {
+            Arc::new(Scripted(Self {
+                inner,
+                unread,
+                away,
+                lists: Default::default(),
+                gets: Default::default(),
+                now: Default::default(),
+                on_state: Default::default(),
+            }))
+        }
+
+        fn on_stream_state(&self, hook: StateHook) {
+            *self.on_state.lock().unwrap() = Some(hook);
+        }
+
+        /// The most reads of documents that were under way at once.
+        fn most(&self) -> usize {
+            self.now.lock().unwrap().1
+        }
+
+        fn lists_of(&self, prefix: &str) -> usize {
+            let lists = self.lists.lock().unwrap();
+            lists.iter().filter(|of| *of == prefix).count()
+        }
+
+        fn gets_of(&self, name: &str) -> usize {
+            self.gets.lock().unwrap().get(name).copied().unwrap_or(0)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Reads for Counted {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.inner.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.inner.clock()
+        }
+        async fn fetch(&self, id: &str) -> kit::hub::Result<Option<Message>> {
+            self.inner.fetch(id).await
+        }
+        async fn events_tail(&self) -> kit::hub::Result<kit::Place> {
+            self.inner.events_tail().await
+        }
+        async fn stream_state(&self, of: &str) -> kit::hub::Result<kit::hub::StreamState> {
+            let fut = self.on_state.lock().unwrap().as_mut().map(|hook| hook(of));
+            if let Some(fut) = fut {
+                fut.await?;
+            }
+            self.inner.stream_state(of).await
+        }
+        async fn event_next(
+            &self,
+            filters: &[String],
+            after: &kit::Place,
+            through: &kit::Place,
+        ) -> kit::hub::Result<kit::EventStep> {
+            self.inner.event_next(filters, after, through).await
+        }
+        async fn doc_keys(&self, prefix: &str) -> kit::hub::Result<Vec<String>> {
+            self.lists.lock().unwrap().push(prefix.into());
+            if self.away == Some(prefix) {
+                return Err(kit::HubError::Unreachable {
+                    url: "nats://one".into(),
+                    reason: "closed".into(),
+                });
+            }
+            self.inner.doc_keys(prefix).await
+        }
+        async fn doc_get(&self, name: &str) -> kit::hub::Result<Option<Doc>> {
+            *self.gets.lock().unwrap().entry(name.into()).or_default() += 1;
+            {
+                let mut now = self.now.lock().unwrap();
+                now.0 += 1;
+                now.1 = now.1.max(now.0);
+            }
+            tokio::task::yield_now().await;
+            let doc = self.inner.doc_get(name).await;
+            self.now.lock().unwrap().0 -= 1;
+            if self.unread.iter().any(|unread| unread == name) {
+                return Err(kit::HubError::Invalid("private text".into()));
+            }
+            doc
+        }
+    }
+
+    const BUILDS: &str = "doc.builder.build.";
+
+    /// As many authors as waited in hgl-ai#8325, each with an `assign` behind a build that
+    /// was stopped, beside a long history: the history is listed and read once for all.
+    #[tokio::test(start_paused = true)]
+    async fn many_waits_share_one_bounded_read_of_the_records() {
+        const AUTHORS: u64 = 25;
+        const HISTORY: u64 = 200;
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        for issue in 1..=AUTHORS {
+            let seat = worker("impl", issue);
+            let (ask, id) = (format!("a-{issue}"), format!("20261217-000000-{issue:06}"));
+            let (row, _, mut record) = scripted::build(&seat, &ask, &id);
+            record["status"] = json!("stopped");
+            rig.recorded(record).await;
+            rig.bound("impl", issue, "one", json!({ "asks": [row] }))
+                .await;
+            let assign = Draft::new("note.assign", json!({"text":"work"}));
+            let note = format!("assign-{issue}");
+            rig.sent("coordinator", seat, &note, task(issue), assign)
+                .await;
+        }
+        let old = |n: u64| format!("20261216-000000-{n:06}");
+        for n in 0..HISTORY {
+            let (_, _, record) = scripted::build(&worker("impl", 99), &format!("old-{n}"), &old(n));
+            rig.recorded(record).await;
+        }
+        let hub = Counted::new(rig.p.connect("operator"), Vec::new());
+        let done = rig.look_at(hub.clone()).await;
+        for issue in 1..=AUTHORS {
+            // No wait keeps the `assign`: its own ends the last one.
+            assert_ne!(note(&done, &format!("assign-{issue}"))["waits"], "wait");
+        }
+        assert_eq!(hub.0.lists_of(BUILDS), 1);
+        for n in 0..HISTORY {
+            assert_eq!(hub.0.gets_of(&format!("{BUILDS}{}", old(n))), 1, "{n}");
+        }
+        let most = hub.0.most();
+        assert!((2..=DOC_READS).contains(&most), "{most}");
+
+        // One of them that cannot be read proves nothing of any wait, and is not asked for
+        // again at each.
+        let bad = format!("{BUILDS}{}", old(7));
+        let hub = Counted::new(rig.p.connect("operator"), vec![bad.clone()]);
+        let done = rig.look_at(hub.clone()).await;
+        for issue in 1..=AUTHORS {
+            assert_eq!(note(&done, &format!("assign-{issue}"))["waits"], "wait");
+        }
+        assert_eq!((hub.0.lists_of(BUILDS), hub.0.gets_of(&bad)), (2, 2));
+        assert!(!done.text.contains("private text"), "{}", done.text);
+    }
+
+    /// Each wait says why its own reply is refused, also where the record cannot be read,
+    /// and no longer once the reply is proven.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_says_why_its_reply_is_not_proven() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let (gone, other, unread) = (BUILD, "20261217-000000-000002", "20261217-000000-000003");
+        let mut late = Value::Null;
+        for (issue, ask, id) in [(41, "a-1", gone), (42, "a-2", other), (43, "a-3", unread)] {
+            let seat = worker("impl", issue);
+            let (row, summary, mut record) = scripted::build(&seat, ask, id);
+            rig.bound("impl", issue, "one", json!({ "asks": [row] }))
+                .await;
+            rig.replied(&seat, ask, &format!("reply-{issue}"), summary)
+                .await;
+            if issue == 41 {
+                late = record;
+                continue;
+            }
+            if issue == 42 {
+                record["host"] = json!("build-b");
+            }
+            rig.recorded(record).await;
+        }
+        let bad = format!("{BUILDS}{unread}");
+        let hub = Counted::new(rig.p.connect("operator"), vec![bad.clone()]);
+        let done = rig.look_at(hub).await;
+        for (id, why) in [
+            (
+                "reply-41",
+                format!("so it ends nothing: the build has no valid record (build {gone})."),
+            ),
+            (
+                "reply-42",
+                format!("the note differs from the build's record (build {other})."),
+            ),
+            (
+                "reply-43",
+                format!("a record that it rests on cannot be read (document {bad})."),
+            ),
+        ] {
+            let text = text_of(&done, id);
+            assert!(text.contains(&why), "{text}");
+            assert!(text.contains("bridge end wait"), "{text}");
+        }
+        assert!(!done.text.contains("private text"), "{}", done.text);
+
+        rig.recorded(late).await;
+        let done = rig.look().await;
+        assert_ne!(note(&done, "reply-41")["waits"], "wait");
+        assert!(!done.text.contains("has no valid record"), "{}", done.text);
+    }
+
+    /// The limit of the host that looks holds for the batch, and for the reads one by one
+    /// where the batch has a record that cannot be read.
+    #[tokio::test(start_paused = true)]
+    async fn the_records_are_read_within_the_limit_of_the_host() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let rules = rig.p.connect("rules");
+        let live = rules.doc_get(RULES).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["bridge"]["document_reads"] = json!({"one":1,"two":3});
+        // The limit counts in rules that are by their contract alone.
+        value["accounts"]["login"]["user"] = json!("worker");
+        value["seat"] = json!([]);
+        rules.doc_update(RULES, value, live.revision).await.unwrap();
+        let id = |n: u64| format!("20261216-000000-{n:06}");
+        for n in 0..20 {
+            let seat = worker("impl", 41);
+            let (row, _, mut record) = scripted::build(&seat, &format!("a-{n}"), &id(n));
+            if n == 0 {
+                record["status"] = json!("stopped");
+                rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+                let assign = Draft::new("note.assign", json!({"text":"work"}));
+                rig.sent("coordinator", seat, "assign-41", task(41), assign)
+                    .await;
+            }
+            rig.recorded(record).await;
+        }
+        let all = Filter::parse(&[]).unwrap();
+        let bad: Vec<_> = (7..15).map(|n| format!("{BUILDS}{}", id(n))).collect();
+        for unread in [Vec::new(), bad] {
+            for (host, limit) in [("one", 1), ("two", 3)] {
+                let hub = Counted::new(rig.p.connect("operator"), unread.clone());
+                let done = rig.try_look(hub.clone(), &all, Some(host)).await;
+                done.unwrap();
+                // Each that the batch could not read is read once more.
+                let gets = hub.0.gets_of(&format!("{BUILDS}{}", id(9)));
+                assert_eq!(gets, 1 + usize::from(!unread.is_empty()));
+                assert_eq!(hub.0.most(), limit, "{host} {unread:?}");
+            }
+        }
+    }
+
+    /// The look at an `assign` passes over a hub that is away. A later look at the same
+    /// records is told so too, and the whole view fails as for any read.
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_the_hub_did_not_give_is_no_unreadable_record() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let again = "20261217-010000-000042";
+        for (issue, ask, id) in [(41, "a-1", BUILD), (42, "a-2", "20261217-000000-000042")] {
+            let seat = worker("impl", issue);
+            let (row, summary, mut record) = scripted::build(&seat, ask, id);
+            record["status"] = json!("stopped");
+            rig.recorded(record.clone()).await;
+            rig.bound("impl", issue, "one", json!({ "asks": [row] }))
+                .await;
+            if issue == 41 {
+                let assign = Draft::new("note.assign", json!({"text":"work"}));
+                rig.sent("coordinator", seat, "assign-41", task(41), assign)
+                    .await;
+                continue;
+            }
+            // Its retry passed, which the list alone shows to be the only one.
+            let (mut summary, mut retry) = (summary, record);
+            for of in [&mut summary, &mut retry] {
+                of["id"] = json!(again);
+                of["status"] = json!("pass");
+            }
+            rig.recorded(retry).await;
+            rig.replied(&seat, ask, "reply-42", summary).await;
+        }
+        let all = Filter::parse(&[]).unwrap();
+        let hub = Counted::with(rig.p.connect("operator"), Vec::new(), Some(BUILDS));
+        let error = rig.try_look(hub.clone(), &all, None).await.err().unwrap();
+        assert!(outage::away(&error), "{error:#}");
+        assert!(hub.0.lists_of(BUILDS) > 1);
+
+        let done = rig.look_at(rig.p.connect("operator")).await;
+        for id in ["assign-41", "reply-42"] {
+            assert_ne!(note(&done, id)["waits"], "wait", "{id}");
+        }
+    }
+
+    /// Two notes that one ask refuses have a reason each, also beside the one that ends it.
+    #[tokio::test(start_paused = true)]
+    async fn each_refused_note_has_its_own_reason() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let seat = worker("impl", 41);
+        let (row, summary, record) = scripted::build(&seat, "a-1", BUILD);
+        rig.recorded(record).await;
+        rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+        let (mut moved, mut other) = (summary.clone(), summary.clone());
+        moved["host"] = json!("build-b");
+        let stray = "20261217-000000-00000c";
+        other["id"] = json!(stray);
+        let whys = [
+            (
+                "reply-1",
+                format!("the note differs from the build's record (build {BUILD})"),
+            ),
+            (
+                "reply-2",
+                format!("the build has no valid record (build {stray})"),
+            ),
+        ];
+        for ((id, _), body) in whys.iter().zip([moved, other]) {
+            rig.replied(&seat, "a-1", id, body).await;
+        }
+        let refused = |done: &Done| {
+            for (id, why) in &whys {
+                let text = text_of(done, id);
+                assert!(text.contains(&format!("Note {id} answers it")), "{text}");
+                assert!(text.contains(why.as_str()), "{text}");
+                for (other, not) in whys.iter().filter(|(other, _)| other != id) {
+                    assert!(!text.contains(not.as_str()), "{other}: {text}");
+                }
+            }
+        };
+        refused(&rig.look().await);
+
+        rig.replied(&seat, "a-1", "reply-3", summary).await;
+        let done = rig.look().await;
+        refused(&done);
+        for (id, _) in &whys {
+            let text = text_of(&done, id);
+            assert!(
+                text.contains("which note reply-3 ends once it is taken"),
+                "{text}"
+            );
+        }
+    }
+
+    /// A report that its ask for a helper refuses says why it waits. The ask keeps no other
+    /// note back.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_says_why_its_ask_keeps_it() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let (run, stray) = ("20261218-170500-9c2e41", "20261218-170500-aa0000");
+        let seat = worker("impl", 41);
+        let row = json!({"id":"a-1","kind":"debug","ref":run,"ref_kind":"run","turn":TURN,
+            "task":task(41)});
+        rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+        let mut about = task(41);
+        about["ask"] = json!("a-1");
+        for (id, of) in [("report-1", stray), ("report-2", run)] {
+            let body = json!({"of":"debug","ask":"a-1","run":of,"text":"private text"});
+            let from = serde_json::from_value(worker("debug", 41)).unwrap();
+            let report = Draft::new("note.report", body).from_parts(from, "debugger");
+            rig.sent("bridge.one", seat.clone(), id, about.clone(), report)
+                .await;
+        }
+        let assign = Draft::new("note.assign", json!({"text":"work"}));
+        rig.sent("coordinator", seat, "assign-41", task(41), assign)
+            .await;
+        let done = rig.look().await;
+        assert_eq!(note(&done, "report-1")["waits"], "wait");
+        let text = text_of(&done, "report-1");
+        for part in [
+            "waits for its debug a-1. Note report-1 answers it",
+            &format!(
+                "the report does not fit the ask that it cites (ask a-1, asked work {run}, \
+                 reported run {stray})"
+            ),
+            "after `helper_report_s`",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        // The service refuses that way for a helper's ask.
+        assert!(!text.contains("bridge end wait"), "{text}");
+        for id in ["report-2", "assign-41"] {
+            assert_ne!(note(&done, id)["waits"], "wait", "{id}");
+        }
+        assert!(!done.text.contains("private text"), "{}", done.text);
+    }
+
+    /// A report addressed to a desk for demo#13 that cites a debug ask on demo#12 is not
+    /// held by demo#12's topic, nor reassigned to demo#12; full and filtered status agree.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_for_one_topic_is_not_held_by_another_topics_ask() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let run = "20261218-170500-9c2e41";
+        let stray = "20261218-170500-aa0000";
+        let desk = rig.desk(json!([])).await;
+        let topic_12 = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+        let ask = json!({"id":"a-1","kind":"debug","ref":run,"ref_kind":"run","turn":TURN,
+            "task":task(12)});
+        rig.doc(
+            &format!("{}topic.desk.demo.12", seat::SEATS),
+            json!({"seat":topic_12,"repo":"demo","issue":12,
+                "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}],
+                "asks":[ask]}),
+        )
+        .await;
+        let body = json!({"of":"debug","ask":"a-1","run":stray,"text":"findings"});
+        for (id, issue) in [("report-13", 13), ("report-12", 12)] {
+            let mut about = task(issue);
+            about["ask"] = json!("a-1");
+            let from = serde_json::from_value(worker("debug", issue)).unwrap();
+            let report = Draft::new("note.report", body.clone())
+                .from_parts(from, "debugger")
+                .id(id)
+                .about(serde_json::from_value(about).unwrap());
+            rig.p
+                .hub
+                .connect("bridge.one")
+                .send_note_to(&seat_of(&desk).unwrap(), report)
+                .await
+                .unwrap();
+            rig.state(json!({"note":id,"seat":desk,"kind":"note.report",
+                "sender":"bridge.one","task":task(issue),"state":"taken"}))
+                .await;
+        }
+
+        for args in [&[][..], &["--seat=desk"][..]] {
+            let done = rig.look_args(args).await;
+            let row_13 = note(&done, "report-13");
+            assert_ne!(row_13["waits"], "wait", "{args:?}: {row_13}");
+            assert_eq!(row_13["task"], task(13), "{args:?}: {row_13}");
+            assert!(row_13.get("ask").is_none(), "{args:?}: {row_13}");
+
+            let row_12 = note(&done, "report-12");
+            assert_eq!(row_12["waits"], "wait", "{args:?}: {row_12}");
+            assert_eq!(row_12["task"], task(12), "{args:?}: {row_12}");
+            assert_eq!(row_12["ask"], "a-1", "{args:?}: {row_12}");
+        }
+    }
+
+    fn assert_queue_still_waits(done: &Done, label: &str) {
+        assert_eq!(note(done, "assign-42")["waits"], "wait");
+        assert_eq!(note(done, "other-42")["waits"], "wait");
+        let text = text_of(done, "other-42");
+        assert!(
+            !text.contains("which note assign-42 ends"),
+            "{label}: {text}"
+        );
+        assert!(text.contains("If no reply comes"), "{text}");
+    }
+
+    /// A bucket remade during status can reuse a key from an earlier ask for a running
+    /// retry of another ask; status must drop the old index and see the running retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuilt_bucket_does_not_hide_a_running_retry_from_status() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let reused = "20261217-000000-000099";
+        let first_a = "20261217-000000-000041";
+        let first_b = "20261217-000000-000042";
+
+        let seat_a = worker("impl", 41);
+        let (row_a, _, mut rec_a) = scripted::build(&seat_a, "a-1", first_a);
+        rec_a["status"] = json!("stopped");
+        let mut reused_a = rec_a.clone();
+        reused_a["id"] = json!(reused);
+        rig.recorded(rec_a).await;
+        rig.recorded(reused_a).await;
+        rig.bound("impl", 41, "one", json!({ "asks": [row_a] }))
+            .await;
+        rig.sent(
+            "coordinator",
+            seat_a,
+            "assign-41",
+            task(41),
+            Draft::new("note.assign", json!({"text":"work"})),
+        )
+        .await;
+
+        let (rec_b, hub) = rig.stopped_build_queue(first_b).await;
+        let mut retry_b = rec_b.clone();
+        retry_b["id"] = json!(reused);
+        retry_b["status"] = json!("running");
+        let first_b_key = format!("{BUILDS}{first_b}");
+        let reused_key = format!("{BUILDS}{reused}");
+        // Gate 0 fires during A's initial listing; gate 1 fires when B reads first_b for
+        // its origin, after A has indexed and read the reused key under ask a-1.
+        let gates = [(); 2].map(|()| rig.p.hub.gate(&format!("get:{first_b_key}")));
+        let look = rig.look_at(hub.clone());
+        tokio::pin!(look);
+        let mut gates = gates.into_iter();
+        let first_gate = gates.next().unwrap();
+        tokio::select! {
+            _ = &mut look => panic!("missed first_b read during A's listing"),
+            () = first_gate.reached() => {}
+        }
+        first_gate.open();
+        let second_gate = gates.next().unwrap();
+        tokio::select! {
+            _ = &mut look => panic!("missed first_b read for B's origin"),
+            () = second_gate.reached() => {}
+        }
+        assert_eq!(
+            hub.0.gets_of(&reused_key),
+            2,
+            "reused key must be indexed and read under a-1 before rebuild"
+        );
+        rig.p.hub.remake_stream("KV_doc_builder");
+        rig.recorded(rec_b).await;
+        rig.recorded(retry_b).await;
+        second_gate.open();
+
+        let done = look.await;
+        assert!(hub.0.lists_of(BUILDS) >= 2);
+        assert!(
+            hub.0.gets_of(&reused_key) >= 3,
+            "reused key must be re-read after rebuild"
+        );
+        assert_queue_still_waits(&done, "running retry hidden by stale key map");
+    }
+
+    /// An ordinary write forces `settled` to relist; a bucket restore between `settled`'s
+    /// first mark and `listed`'s mark can place a running attempt under the same key and ask.
+    /// `settled` must compare the relisted generation with the read generation and retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_bucket_restored_between_settled_and_relist_retries_same_key() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let first_b = "20261217-000000-000042";
+        let stray = "20261217-000000-000098";
+        let (stopped_b, hub) = rig.stopped_build_queue(first_b).await;
+        let mut running_b = stopped_b;
+        running_b["status"] = json!("running");
+        let (_, _, stray_rec) = scripted::build(&worker("impl", 99), "a-stray", stray);
+
+        let mem = rig.p.hub.clone();
+        let builder = rig.p.connect(&rig.p.identity("builder"));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let first_b_key = format!("{BUILDS}{first_b}");
+        let stray_key = format!("{BUILDS}{stray}");
+        hub.0.on_stream_state(Box::new(move |of| {
+            let n = if of == format!("{BUILDS}>") {
+                calls_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+            } else {
+                0
+            };
+            let mem = mem.clone();
+            let builder = builder.clone();
+            let first_b_key = first_b_key.clone();
+            let stray_key = stray_key.clone();
+            let stray_rec = stray_rec.clone();
+            let running_b = running_b.clone();
+            Box::pin(async move {
+                match n {
+                    // Before settled's first mark: ordinary write in the same bucket generation.
+                    2 => {
+                        builder.doc_create(&stray_key, stray_rec).await?;
+                    }
+                    // Before listed's mark during relist: restore bucket with running attempt
+                    // under the exact same key and ask.
+                    3 => {
+                        mem.remake_stream("KV_doc_builder");
+                        builder.doc_create(&first_b_key, running_b).await?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        }));
+
+        let done = rig.look_at(hub.clone()).await;
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+        assert_queue_still_waits(&done, "stale stopped record reused across restore");
+    }
+
+    /// A Ready release pass without an envelope head says why it is refused instead of
+    /// "If no reply comes".
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_pass_without_envelope_head_says_why_it_waits() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let run_id = "20261217-010000-000002";
+        let seat = worker("impl", 41);
+        let (mut row, _, mut build) = scripted::build(&seat, "a-1", BUILD);
+        let head = build["head"].clone();
+        row["purpose"] = json!("ready");
+        row["expected"] = json!("release");
+        row["head"] = head.clone();
+        build["purpose"] = json!("ready");
+        build["test"] = json!({"release":true});
+        build["asked"]["request"]["body"]["purpose"] = json!("ready");
+        build["asked"]["request"]["body"]["test"] = json!({"release":true});
+        rig.recorded(build).await;
+        let run = json!({
+            "v": 1, "id": run_id, "repo": "demo", "head": head,
+            "host": "tester-a", "platform": "linux", "arch": "x86_64",
+            "executor": "local", "status": "pass",
+            "steps": [{"name": "unit", "status": "pass", "exit": 0}],
+            "tests": {"passed": 1, "failed": 0, "skipped": 0},
+            "started_at": "20261217T000000Z", "log_dir": "",
+            "build": BUILD, "kind": "release", "purpose": "ready",
+            "builder": "build-a", "unit": "demo", "notify_parts": seat,
+            "asked": {"event": {"kind": "evt.builder.built", "id": "built-1",
+                "build": BUILD, "purpose": "ready", "unit": "demo", "ask": "a-1",
+                "worktree_trigger": "full", "notify_parts": seat}}
+        });
+        rig.p
+            .connect(&rig.p.identity("tester"))
+            .doc_create(&format!("doc.tester.run.{run_id}"), run.clone())
+            .await
+            .unwrap();
+        rig.bound("impl", 41, "one", json!({ "asks": [row] })).await;
+        let mut summary = run;
+        summary.as_object_mut().unwrap().remove("asked");
+        let mut about = task(41);
+        about["ask"] = json!("a-1");
+        rig.sent(
+            "tester.tester-a",
+            seat,
+            "pass-41",
+            about,
+            Draft::new("note.test", summary),
+        )
+        .await;
+        let done = rig.look().await;
+        assert_eq!(note(&done, "pass-41")["waits"], "wait");
+        let text = text_of(&done, "pass-41");
+        assert!(
+            text.contains("the note states no head in its envelope"),
+            "{text}"
+        );
+        assert!(!text.contains("If no reply comes"), "{text}");
     }
 }

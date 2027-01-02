@@ -1,9 +1,14 @@
 //! Drain stops new starts, while the hub keeps queued records available
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
-use crate::{lane::gates::Gate, turn::gates_first};
-use hgl_ai_kit::clock::Time;
-use std::pin::pin;
+pub(super) mod policy;
+use crate::{
+    lane::gates::Gate,
+    rank::{self, Order, Place},
+};
+use futures::future::{MaybeDone, maybe_done};
+use hgl_ai_kit::{clock::Time, rank::Rank};
+use std::pin::{Pin, pin};
 use std::sync::Weak;
 use tokio::sync::watch;
 
@@ -22,6 +27,10 @@ mod tests {
     async fn later_gates_from_another_repo_take_turns_at_two_places() {
         for later in [1, 2] {
             let places = Places::new(2);
+            if later == 2 {
+                let ranks = Order::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
+                places.configure(2, BTreeMap::new(), ranks);
+            }
             let ask = |repo, n| places.build(places.number(), &gate(repo, n)).unwrap();
             let a: Vec<_> = (1..=24).map(|n| ask("a", n)).collect();
             let first = a[0].take().unwrap();
@@ -29,6 +38,15 @@ mod tests {
             let b: Vec<_> = (1..=later).map(|n| ask("b", 24 + n)).collect();
             assert!(b[0].take().is_none());
             drop(first);
+            let now = crate::parse_stamp("20261218T163500Z").unwrap();
+            for (asker, position, count) in [(&a[2], later as usize + 1, 1), (&b[0], 1, 0)] {
+                let (at, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(at, position);
+                assert!(
+                    rule.contains(&format!("fewer running gates first ({count} in repo)")),
+                    "{rule}"
+                );
+            }
             assert!(a[2].take().is_none());
             let other = b[0].take().unwrap();
             drop(second);
@@ -44,6 +62,150 @@ mod tests {
                 assert!(a[3].take().is_some());
             }
         }
+    }
+
+    /// A build that moves here keeps the time of its ask.
+    #[tokio::test(start_paused = true)]
+    async fn the_earlier_ask_goes_first_whatever_came_first() {
+        for (section, older_first) in [(json!({}), true), (json!({"queue_order":{"a":[]}}), false)]
+        {
+            let places = Places::new(1);
+            let ranks = Order::read(&section, "a").unwrap();
+            places.configure(1, BTreeMap::new(), ranks);
+            let ask = |n, asked: &str| {
+                let mut r = gate("demo", n);
+                r["rank"] = json!({"class":"gate","asked":asked});
+                places.build(n, &r).unwrap()
+            };
+            let newer = ask(1, "2026-12-18T16:35:30Z");
+            let older = ask(2, "2026-12-18T16:35:00Z");
+            let (first, second) = match older_first {
+                true => (&older, &newer),
+                false => (&newer, &older),
+            };
+            assert!(second.take().is_none(), "{section}");
+            drop(first.take().unwrap());
+            assert!(second.take().is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_waits_behind_later_ready_and_gate() {
+        let places = Places::new(1);
+        let main = places
+            .build(
+                1,
+                &json!({"id":"main","repo":"demo","purpose":"main","unit":"repository"}),
+            )
+            .unwrap();
+        let ready = places
+            .build(
+                2,
+                &json!({"id":"ready","repo":"demo","purpose":"ready","issue":1}),
+            )
+            .unwrap();
+        let gate = places.build(3, &gate("demo", 2)).unwrap();
+        assert!(main.take().is_none());
+        drop(gate.take().unwrap());
+        assert!(main.take().is_none());
+        drop(ready.take().unwrap());
+        assert!(main.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixed_main_still_trails_new_ready_after_wait_threshold() {
+        let places = Places::new(1);
+        let now = crate::parse_stamp("20261218T170100Z").unwrap();
+        let clock = Arc::new(hgl_ai_kit::clock::ScriptedClock::new(now));
+        places.0.send_modify(|held| held.clock = Some(clock));
+        let busy = places.acquire().await.unwrap();
+        let main = places
+            .build(
+                places.number(),
+                &json!({
+                    "id": "main", "repo": "demo", "purpose": "main",
+                    "unit": "repository", "started_at": "20261218T160000Z"
+                }),
+            )
+            .unwrap();
+        let ready = places
+            .build(
+                places.number(),
+                &json!({
+                    "id": "ready", "repo": "demo", "purpose": "ready",
+                    "issue": 1, "started_at": "20261218T170100Z"
+                }),
+            )
+            .unwrap();
+        {
+            let held = places.0.borrow();
+            let (ready_at, ready_for, ready_rule, ready_deadline) = ready.position(&held, now);
+            assert_eq!(
+                (ready_at, ready_for, ready_rule.as_str()),
+                (1, For::Slot, "ready")
+            );
+            assert!(ready_deadline.is_some());
+            let (main_at, main_for, main_rule, main_deadline) = main.position(&held, now);
+            assert_eq!(
+                (main_at, main_for, main_rule.as_str(), main_deadline),
+                (2, For::Slot, "after foreground builds", None)
+            );
+        }
+        drop(busy);
+        assert!(main.take().is_none());
+        drop(ready.take().unwrap());
+        assert!(main.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn iterate_first_ranks_ahead_of_fresh_gate_on_the_same_checkout() {
+        let places = Places::new(2);
+        let ranks = Order::read(
+            &json!({"queue_order": {"a": ["iterate", "ready", "artifact", "gate"]}}),
+            "a",
+        )
+        .unwrap();
+        places.configure(2, BTreeMap::from([("demo".into(), 1)]), ranks);
+        let holder = places
+            .build(
+                places.number(),
+                &json!({"id": "holder", "repo": "demo", "purpose": "ready", "issue": 7}),
+            )
+            .unwrap();
+        let held_tree = holder.take().unwrap();
+        let gate_req = json!({
+            "id": "g1", "repo": "demo", "purpose": "gate",
+            "started_at": "20261218T163500Z",
+            "asked": {"request": {"env": {"about": {"issue": 7}}}}
+        });
+        let iterate_req = json!({
+            "id": "i1", "repo": "demo", "purpose": "iterate", "issue": 7,
+            "started_at": "20261218T163500Z",
+            "asked": {"request": {"env": {"sender": "worker.impl.demo.7", "role": "impl", "about": {"issue": 7}}}}
+        });
+        let queued_gate = places.build(places.number(), &gate_req).unwrap();
+        let queued_iterate = places.build(places.number(), &iterate_req).unwrap();
+        assert!(queued_gate.take().is_none());
+        assert!(queued_iterate.take().is_none());
+        let now = crate::parse_stamp("20261218T163500Z").unwrap();
+        {
+            let held = places.0.borrow();
+            let (it_at, it_for, it_rule, _) = queued_iterate.position(&held, now);
+            let (gate_at, gate_for, gate_rule, _) = queued_gate.position(&held, now);
+            assert_eq!(
+                (it_at, it_for, it_rule.as_str()),
+                (1, For::Tree("holder".into()), "iterate")
+            );
+            assert_eq!(gate_at, 2);
+            assert_eq!(gate_for, For::Tree("holder".into()));
+            assert!(gate_rule.starts_with("gate"), "{gate_rule}");
+        }
+        drop(held_tree);
+        assert!(queued_gate.take().is_none());
+        let running = queued_iterate.take().unwrap();
+        assert!(queued_gate.take().is_none());
+        drop(running);
+        assert!(queued_gate.take().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -70,6 +232,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn equal_builds_start_by_the_time_asked_after_a_move() {
+        let places = Places::new(1);
+        let ask = |id: &str, purpose: &str, issue: u64, at: &str| {
+            let about = json!({"request": {"env": {"about": {"issue": issue}}}});
+            let r = json!({"id": id, "repo": "demo", "purpose": purpose, "issue": issue,
+                "asked": about, "started_at": at});
+            places.build(places.number(), &r).unwrap()
+        };
+        let now = crate::parse_stamp("20261218T100500Z").unwrap();
+        for purpose in ["ready", "gate", "main"] {
+            let later = ask("later", purpose, 1, "20261218T100100Z");
+            let earlier = ask("earlier", purpose, 2, "20261218T100000Z");
+            for (asker, expected) in [(&earlier, 1), (&later, 2)] {
+                let (position, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(position, expected, "{purpose}");
+                assert_eq!(rule.ends_with(", then time asked"), purpose == "gate");
+            }
+            assert!(later.take().is_none(), "{purpose}");
+            drop(earlier.take().unwrap());
+            drop(later.take().unwrap());
+        }
+        // The empty order keeps to arrival.
+        let ranks = Order::read(&json!({"queue_order": {"a": []}}), "a").unwrap();
+        places.configure(1, BTreeMap::new(), ranks);
+        let later = ask("later", "ready", 1, "20261218T100100Z");
+        let earlier = ask("earlier", "ready", 2, "20261218T100000Z");
+        assert!(earlier.take().is_none());
+        assert!(later.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_predecessors_gate_counts_until_its_place_returns() {
         let places = Places::new(2);
         let old = gate("a", 1);
@@ -85,8 +278,8 @@ mod tests {
 }
 
 /// What a queued build waits for. Those that need only a place start first.
-#[derive(Clone, PartialEq, Eq)]
-enum For {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum For {
     Slot,
     TestSlot,
     Tree(String),
@@ -99,6 +292,7 @@ enum For {
 /// unit while it borrows a checkout. None is a missing task identity.
 pub(super) type Tree = Option<(String, u64)>;
 
+#[derive(Default)]
 struct Build {
     id: String,
     repo: String,
@@ -117,7 +311,7 @@ impl Build {
 
 /// What a build asks for.
 enum Ask {
-    Build(Tree, Build, Option<Gate>),
+    Build(Tree, Box<Build>, Option<Gate>),
     /// A build of this unit already starting or running on a peer.
     Peer(String),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
@@ -143,6 +337,8 @@ enum First {
 
 /// The places of the host, the checkouts in use and the builds that wait.
 pub(super) struct Held {
+    ranks: Order,
+    clock: Option<Arc<dyn hgl_ai_kit::clock::Clock>>,
     /// Below 0 while the builders beside this one run more builds than there are places.
     free: isize,
     limit: isize,
@@ -172,11 +368,11 @@ pub(super) struct Held {
     /// Last arrival before recipe refresh began.
     activating: Option<u64>,
     /// Who waits, by number, so in the order asked.
-    line: BTreeMap<u64, (Turn, Ask)>,
+    line: BTreeMap<u64, (Rank, Ask)>,
     /// Place grants have their own numbers. A predecessor has no arrival in this line.
     last_grant: u64,
     /// Builds holding a place, including those finishing beside this builder.
-    running: BTreeMap<u64, (Turn, Build)>,
+    running: BTreeMap<u64, (Rank, Build)>,
     attached: BTreeMap<String, usize>,
 }
 
@@ -208,12 +404,12 @@ impl Held {
             >= self.test_slots.get(repo).copied().unwrap_or(0)
     }
 
-    fn start(&mut self, turn: Turn, build: Build) -> u64 {
+    fn start(&mut self, rank: Rank, build: Build) -> u64 {
         if let Some(repo) = &build.test_repo {
             *self.testing.entry(repo.clone()).or_default() += 1;
         }
         self.last_grant += 1;
-        self.running.insert(self.last_grant, (turn, build));
+        self.running.insert(self.last_grant, (rank, build));
         self.last_grant
     }
 
@@ -228,22 +424,46 @@ impl Held {
         }
     }
 
-    fn is_gate(&self, turn: Turn, build: &Build) -> bool {
-        turn == Turn::Gate || self.attached.contains_key(&build.id)
+    fn is_gate(&self, rank: &Rank, build: &Build) -> bool {
+        rank::is_gate(rank) || self.attached.contains_key(&build.id)
+    }
+
+    fn running_gates(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for (rank, build) in self.running.values() {
+            if self.is_gate(rank, build) {
+                *counts.entry(build.repo.as_str()).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    fn place(
+        &self,
+        (rank, ask): &(Rank, Ask),
+        gates: &BTreeMap<&str, usize>,
+        now: Option<Time>,
+    ) -> Place {
+        let (joined, running) = match ask {
+            Ask::Build(_, build, _) => (
+                self.attached.contains_key(&build.id),
+                gates.get(build.repo.as_str()).copied().unwrap_or(0),
+            ),
+            _ => (false, 0),
+        };
+        self.ranks.place(rank, joined, running, now)
     }
 
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
-    fn order(&self) -> Vec<(u64, For)> {
-        let priority = |turn: Turn, ask: &Ask| match ask {
-            Ask::Build(_, build, _) if self.is_gate(turn, build) => Turn::Gate,
-            _ => turn,
-        };
+    pub(super) fn order(&self, now: Option<Time>) -> Vec<(u64, For)> {
+        // Recount on each grant. Stable sorting keeps arrival order on ties.
+        let gates = self.running_gates();
         let line = |keep: &dyn Fn(&Ask) -> bool| {
             let kept = self.line.iter().filter(|(_, (_, ask))| keep(ask));
-            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, ask))| {
-                priority(*turn, ask)
-            })
+            let mut kept: Vec<_> = kept.collect();
+            kept.sort_by_cached_key(|(_, entry)| self.place(entry, &gates, now));
+            kept
         };
         let after_activation = |n: u64, ask: &Ask| {
             self.activating.is_some_and(|last| n > last) && matches!(ask, Ask::Build(..))
@@ -260,25 +480,7 @@ impl Held {
         };
         let mut order = Vec::new();
         let mut taken = BTreeMap::new();
-        // Recount on each grant. Stable sorting keeps arrival order on ties.
-        let mut counts = BTreeMap::new();
-        for (turn, build) in self.running.values() {
-            if self.is_gate(*turn, build) {
-                *counts.entry(&build.repo).or_insert(0usize) += 1;
-            }
-        }
-        let mut ready: Vec<_> = self
-            .line
-            .iter()
-            .filter(|(_, (_, ask))| can_start(ask))
-            .collect();
-        ready.sort_by_key(|(_, (turn, ask))| match ask {
-            Ask::Build(_, build, _) if self.is_gate(*turn, build) => {
-                (false, counts.get(&build.repo).copied().unwrap_or_default())
-            }
-            _ => (true, 0),
-        });
-        for (n, (_, ask)) in ready {
+        for (n, (_, ask)) in line(&can_start) {
             if after_activation(*n, ask) {
                 continue;
             }
@@ -297,12 +499,13 @@ impl Held {
             }
         }
         let starts: BTreeSet<_> = order.iter().map(|(n, _)| *n).collect();
-        // The others keep the order asked. A gate goes first only among those that wait
-        // for the same checkout.
+        // Preserve arrival order across blocked checkouts. Within one
+        // checkout show the order that would apply if it were free.
         let mut waits = Vec::new();
         let mut deferred = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (n, (turn, ask)) in &self.line {
+        for (n, entry) in &self.line {
+            let ask = &entry.1;
             if let Ask::Peer(id) = ask {
                 deferred.push((*n, For::Tree(id.clone())));
             } else if after_activation(*n, ask) {
@@ -315,12 +518,15 @@ impl Held {
                 waits.push(tree);
                 same.entry(tree)
                     .or_default()
-                    .push((*n, priority(*turn, ask)));
+                    .push((*n, self.place(entry, &BTreeMap::new(), now)));
             }
         }
         let mut same: BTreeMap<_, _> = same
             .into_iter()
-            .map(|(tree, line)| (tree, gates_first(line, |w| w.1).into_iter()))
+            .map(|(tree, mut line)| {
+                line.sort_by(|a, b| a.1.cmp(&b.1));
+                (tree, line.into_iter())
+            })
             .collect();
         for tree in waits {
             let next = same.get_mut(tree).and_then(|line| line.next());
@@ -454,11 +660,12 @@ impl Drop for Asker<'_> {
 
 impl Asker<'_> {
     /// Its place in the line, and what it waits for.
-    fn position(&self, held: &Held) -> (usize, For) {
-        let order = held.order();
+    fn position(&self, held: &Held, now: Time) -> (usize, For, String, Option<Time>) {
+        let order = held.order(Some(now));
         let at = order.iter().position(|(asked, _)| *asked == self.asked);
         let at = at.expect("it waits");
-        (at + 1, order[at].1.clone())
+        let (rule, deadline) = held.rule(self.asked, now);
+        (at + 1, order[at].1.clone(), rule, deadline)
     }
 
     /// The build that ended last of those with its checkout, and when, if each of them has
@@ -488,18 +695,18 @@ impl Asker<'_> {
                 || held.stopped > 0
                 || held.closed
                 || held.first != First::Over
-                || held.order().first() != Some(&own)
+                || held.order(held.clock.as_ref().map(|c| c.now())).first() != Some(&own)
             {
                 return false;
             }
             held.free -= 1;
             held.used += 1;
-            let (turn, ask) = held.line.remove(&self.asked).expect("next in line");
+            let (rank, ask) = held.line.remove(&self.asked).expect("next in line");
             if let Ask::Build(tree, build, _) = ask {
                 let reader = held.trees.contains_key(&tree);
                 held.enter(&tree, &build.id);
                 got = Some(What::Tree(tree, build.id.clone(), reader));
-                grant = Some(held.start(turn, build));
+                grant = Some(held.start(rank, *build));
             }
             true
         });
@@ -572,6 +779,8 @@ impl Drop for Attachment<'_> {
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
+            ranks: Order::default(),
+            clock: None,
             free: free.try_into().unwrap_or(isize::MAX),
             limit: free.try_into().unwrap_or(isize::MAX),
             used: 0,
@@ -593,12 +802,18 @@ impl Places {
         })))
     }
 
+    #[cfg(test)]
     pub(super) fn resize(&self, slots: u32, tests: BTreeMap<String, u32>) {
+        self.configure(slots, tests, Order::default());
+    }
+
+    pub(super) fn configure(&self, slots: u32, tests: BTreeMap<String, u32>, ranks: Order) {
         self.0.send_if_modified(|held| {
             let limit = slots as isize;
-            if limit == held.limit && tests == held.test_slots {
+            if limit == held.limit && tests == held.test_slots && held.ranks == ranks {
                 return false;
             }
+            held.ranks = ranks;
             held.test_slots = tests;
             held.free += limit - held.limit;
             held.limit = limit;
@@ -650,7 +865,7 @@ impl Places {
         let mut grant = 0;
         self.0.send_modify(|held| {
             held.free -= 1;
-            grant = held.start(turn(r), Build::of(id, r));
+            grant = held.start(rank::of_record(r), Build::of(id, r));
             if let Some(tree) = &tree {
                 held.enter(tree, id);
             }
@@ -676,6 +891,10 @@ impl Places {
     /// The checkouts are listed, so places can be removed.
     pub(super) fn listed(&self) {
         self.0.send_modify(|held| held.first = First::Landings);
+    }
+
+    pub(super) fn pending_removals(&self) -> Vec<(String, u64)> {
+        self.0.borrow().retiring.iter().flatten().cloned().collect()
     }
 
     /// A cleanup retry takes no slot. Check it in the same step that grants a checkout.
@@ -750,9 +969,9 @@ impl Places {
         paused.expect("the sender lives in self");
     }
 
-    fn ask(&self, asked: u64, turn: Turn, ask: Ask) -> Asker<'_> {
+    fn ask(&self, asked: u64, rank: Rank, ask: Ask) -> Asker<'_> {
         self.0.send_modify(|held| {
-            held.line.insert(asked, (turn, ask));
+            held.line.insert(asked, (rank, ask));
         });
         Asker {
             places: self,
@@ -765,7 +984,7 @@ impl Places {
     pub(super) async fn both(
         &self,
         asked: u64,
-        turn: Turn,
+        rank: Rank,
         tree: Tree,
         cancel: &Cancel,
     ) -> Result<(Option<Hold>, Hold)> {
@@ -775,9 +994,9 @@ impl Places {
                 .as_ref()
                 .map(|(repo, _)| repo.clone())
                 .unwrap_or_default(),
-            test_repo: None,
+            ..Build::default()
         };
-        self.ask(asked, turn, Ask::Build(tree, build, None))
+        self.ask(asked, rank, Ask::Build(tree, Box::new(build), None))
             .taken(cancel)
             .await
     }
@@ -785,12 +1004,16 @@ impl Places {
     fn build(&self, asked: u64, r: &Value) -> Result<Asker<'_>> {
         Ok(self.ask(
             asked,
-            turn(r),
-            Ask::Build(tree(r), Build::of(field(r, "id")?, r), Gate::of(r)),
+            rank::of_record(r),
+            Ask::Build(
+                tree(r),
+                Box::new(Build::of(field(r, "id")?, r)),
+                Gate::of(r),
+            ),
         ))
     }
 
-    #[cfg(test)]
+    /// Wait for the checkout and a place for `r`, which has no record on the hub.
     pub(super) async fn for_build(
         &self,
         r: &Value,
@@ -806,6 +1029,11 @@ impl Places {
                 .expect("gate has its checkout")
                 .offer = Some(offer);
         });
+    }
+
+    /// Wake whoever shows the line or waits in it.
+    pub(super) fn look_again(&self) {
+        self.0.send_modify(|_| {});
     }
 
     /// Hold the checkout independently of the slot until synchronous work has returned.
@@ -941,7 +1169,7 @@ impl Places {
 
     #[cfg(test)]
     pub(super) async fn acquire(&self) -> Result<Hold> {
-        let asker = self.ask(self.number(), Turn::Asked, Ask::Slot);
+        let asker = self.ask(self.number(), rank::of("main"), Ask::Slot);
         Ok(asker.taken(&Cancel::default()).await?.1)
     }
 
@@ -1059,19 +1287,80 @@ impl Worker {
         stop: impl Future<Output = ()>,
         peer_turn: Option<Hold>,
     ) -> Result<Option<(Option<Hold>, Hold)>> {
+        let label = pin!(maybe_done(self.label(h, &row.doc.value)));
+        self.wait_labelled(h, row, asked, cancel, stop, peer_turn, label)
+            .await
+    }
+
+    /// Whether the build's task has priority now.
+    fn label<'a>(&self, h: &'a dyn Hub, r: &Value) -> impl Future<Output = bool> + use<'a> {
+        let issue = r["asked"]["request"]["env"]["about"]["issue"]
+            .as_u64()
+            .or_else(|| r["issue"].as_u64())
+            .or_else(|| r["landing"].as_u64())
+            .filter(|n| *n > 0);
+        let repo = r["repo"].as_str().unwrap_or_default().to_owned();
+        async move { policy::priority(h, &repo, issue).await }
+    }
+
+    /// [`Self::wait_for_build`] with the `label` of its task, whose read may have begun.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_labelled(
+        &self,
+        h: &dyn Hub,
+        row: &mut Row<'_>,
+        asked: u64,
+        cancel: &Cancel,
+        stop: impl Future<Output = ()>,
+        peer_turn: Option<Hold>,
+        mut label: Pin<&mut MaybeDone<impl Future<Output = bool>>>,
+    ) -> Result<Option<(Option<Hold>, Hold)>> {
+        // What an earlier wait read of the priority counts no more.
+        let mut rank = rank::of_record(&row.doc.value);
+        rank.priority = false;
+        row.granted = None;
+        row.doc.value["rank"] = json!(rank);
+        self.slots.0.send_if_modified(|held| {
+            held.clock.get_or_insert_with(|| h.clock());
+            false
+        });
+        if let Some(pool) = self.lane.pool() {
+            pool.set_wall(|| h.clock());
+        }
         let asker = self.slots.build(asked, &row.doc.value)?;
         // Rejoin at the original number before releasing the unit. Even a
         // concurrently polled retry now sees this build ahead of it.
         drop(peer_turn);
+        let read = async {
+            label.as_mut().await;
+            if label
+                .as_mut()
+                .output_mut()
+                .is_some_and(|priority| *priority)
+            {
+                self.slots.0.send_modify(|held| {
+                    if let Some((rank, _)) = held.line.get_mut(&asked) {
+                        rank.priority = true;
+                    }
+                });
+            }
+            std::future::pending::<()>().await
+        };
         let taken = async {
             tokio::select! {
                 biased;
+                () = read => unreachable!(),
                 taken = asker.taken(cancel) => taken.map(Some),
                 () = stop => Ok(None),
                 error = self.never_freed(h, &asker) => Err(error),
             }
         };
-        self.wait_for(h, row, &asker, "", taken).await
+        let taken = self.wait_for(h, row, &asker, "", taken).await?;
+        // The steps of the build have the rank with which it got its place.
+        rank.priority = label.output_mut().is_some_and(|priority| *priority);
+        row.doc.value["rank"] = json!(rank);
+        row.granted = Some(rank);
+        Ok(taken)
     }
 
     /// Wait for `end`, and meanwhile state in the build record what the build waits for
@@ -1093,11 +1382,26 @@ impl Worker {
         let clock = h.clock();
         let mut line = self.slots.0.subscribe();
         loop {
-            let (position, what) = asker.position(&line.borrow_and_update());
+            let (position, what, rule, deadline) =
+                asker.position(&line.borrow_and_update(), clock.now());
+            let rank = json!(line.borrow().line[&asker.asked].0);
+            let aged = async {
+                if let Some(at) = deadline {
+                    clock.until(at).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
             let stated = {
                 let mut write = pin!(self.state(h, row, |r| {
                     r["queue_position"] = position.into();
-                    r["reason"] = self.wait_reason(what, r, input).into();
+                    r["rank"] = rank;
+                    let ranked = matches!(what, For::Slot | For::Tree(_));
+                    let mut reason = self.wait_reason(what, r, input);
+                    if ranked && !rule.is_empty() {
+                        reason.push_str(&format!(" (queue order: {rule})"));
+                    }
+                    r["reason"] = reason.into();
                 }));
                 // The hub may never answer the write, which must not hold up the end.
                 tokio::select! {
@@ -1123,6 +1427,7 @@ impl Worker {
                 biased;
                 got = &mut end => return got,
                 changed = line.changed() => changed?,
+                () = aged => self.slots.0.send_modify(|_| {}),
                 () = self.lane.cfg.waits.pause(clock.as_ref(), |w| w.owner_retry), if !stated => {}
             }
         }
@@ -1185,6 +1490,20 @@ impl Worker {
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
+    /// End the build of an author that has waited for a place too long. `false`: it has not.
+    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+        let Some(waited) = self.waited_out(h, &row.doc.value) else {
+            return Ok(false);
+        };
+        self.settle(h, row).await?;
+        let r = &mut row.doc.value;
+        waits_no_more(r);
+        let reason = authors::no_place(&self.lane.cfg.host, waited);
+        authors::answer(h, r, &reason);
+        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+        Ok(true)
+    }
+
     /// Take the checkout and a place for the queued build `d`, with its number `asked`.
     pub(super) async fn claim_as(
         &self,
@@ -1213,8 +1532,10 @@ impl Worker {
         {
             self.save(h, d).await?;
         }
-        let turn = turn(&d.value);
         let mut peer_turn = None;
+        let _author = self.author_waits(&d.value);
+        // The record changes below, and neither who asked nor when does.
+        let asked_for = d.value.clone();
         let mut row = Row::of(d);
         // Before the first look at `starts_none`: see `Worker::claimed`.
         let _claiming = handover::Claiming::new(self);
@@ -1223,7 +1544,19 @@ impl Worker {
             if self.starts_none() {
                 return Ok(None);
             }
-            if let Some(gate) = h.doc_get(&control).await? {
+            // Before a free place is looked for: it may have waited while no builder ran.
+            if self.end_without_place(h, &mut row).await? {
+                return Ok(None);
+            }
+            // Read beside the control document, so that a build which need not wait has the
+            // priority too. Only that document is waited for.
+            let mut label = pin!(maybe_done(self.label(h, &row.doc.value)));
+            let mut gate = pin!(h.doc_get(&control));
+            let gate = std::future::poll_fn(|cx| {
+                let _ = label.as_mut().poll(cx);
+                gate.as_mut().poll(cx)
+            });
+            if let Some(gate) = gate.await? {
                 match gate.value["state"].as_str() {
                     Some("active") => {}
                     Some("draining") => {
@@ -1235,13 +1568,16 @@ impl Worker {
                                 tokio::select! {
                                     _=stop.notified()=>return Ok(()),
                                     ()=self.slots.closed()=>return Ok(()),
+                                    ()=self.waits_out(h,&asked_for)=>return Ok(()),
                                     row=updates.next()=>{
                                         if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
                                 }
                             }
                         };
-                        let asker = self.slots.ask(asked, turn, Ask::Resume);
+                        let asker =
+                            self.slots
+                                .ask(asked, rank::of_record(&row.doc.value), Ask::Resume);
                         self.wait_for(h, &mut row, &asker, "", resumed).await?;
                         continue;
                     }
@@ -1258,24 +1594,41 @@ impl Worker {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
                         () = self.slots.closed() => Ok(()),
+                        () = self.waits_out(h, &asked_for) => Ok(()),
                     }
                 };
-                let asker = self.slots.ask(asked, turn, Ask::Inputs);
+                let asker = self
+                    .slots
+                    .ask(asked, rank::of_record(&row.doc.value), Ask::Inputs);
                 self.wait_for(h, &mut row, &asker, &input.id, ended).await?;
                 continue;
             }
             // A build waiting for its unit takes no place on the host.
-            let taken = self.wait_for_build(
+            let taken = self.wait_labelled(
                 h,
                 &mut row,
                 asked,
                 cancel,
-                self.none_starts(),
+                async {
+                    tokio::select! {
+                        () = self.none_starts() => {}
+                        () = self.waits_out(h, &asked_for) => {}
+                    }
+                },
                 peer_turn.take(),
+                label,
             );
             let Some((tree, slot)) = taken.await? else {
-                return Ok(None);
+                if self.starts_none() {
+                    return Ok(None);
+                }
+                continue;
             };
+            // A place can come free in the moment that the deadline is due, which goes first.
+            if self.waited_out(h, &asked_for).is_some() {
+                drop((tree, slot));
+                continue;
+            }
             deadline::start(h);
             if self.starts_none() {
                 return Ok(None);
@@ -1304,7 +1657,7 @@ impl Worker {
                     .remove("starting_unit");
                 match decision {
                     landing::UnitTurn::Superseded(by) => {
-                        let reason = format!("newer landing in build {by}");
+                        let reason = landing::replaced_reason(&by);
                         waits_no_more(&mut row.doc.value);
                         row.doc.value["superseded_by"] = by.into();
                         drop((tree, slot));
@@ -1332,7 +1685,11 @@ impl Worker {
                                 }
                             }
                         };
-                        let asker = self.slots.ask(asked, turn, Ask::Peer(id.clone()));
+                        let asker = self.slots.ask(
+                            asked,
+                            rank::of_record(&row.doc.value),
+                            Ask::Peer(id.clone()),
+                        );
                         self.wait_for(h, &mut row, &asker, "", ended).await?;
                         continue;
                     }
@@ -1357,7 +1714,7 @@ impl Worker {
             }
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();
-            deadline::progress(h, &mut row.doc.value, "prepare");
+            deadline::progress(h, &mut row.doc.value, deadline::CHECKOUT);
             self.save(h, row.doc).await?;
             let control = h.doc_get(&control).await?;
             let active = control.is_none_or(|v| v.value["state"] == "active");

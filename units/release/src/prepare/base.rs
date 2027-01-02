@@ -144,11 +144,39 @@ async fn recorded(hub: &dyn Hub, id: &str) -> Result<Option<Result<(), String>>>
     }))
 }
 
+/// Whether `id` already has an outcome in `record` or in the kit's override record.
+async fn already_decided(
+    hub: &dyn Hub,
+    record: &Record,
+    id: &str,
+) -> Result<Option<Result<(), String>>> {
+    if let Some(row) = record.decided.iter().rev().find(|row| row.request == id) {
+        return Ok(Some(row.refused.clone().map_or(Ok(()), Err)));
+    }
+    recorded(hub, id).await
+}
+
 impl Preparer {
+    /// [`cut::view`] for a start, with what the operator said and the revision of
+    /// `doc.release.base.REPO` that was read.
+    pub(super) async fn view_with_rev(
+        &self,
+        r: &Entry,
+        abandoned: &[String],
+    ) -> Result<(View, Option<Revision>)> {
+        let held = Held::read(self.hub.as_ref(), &r.repo).await?;
+        let view = self.look(r, None, abandoned, &held.record).await?;
+        Ok((view, held.revision))
+    }
+
+    /// The current revision of `doc.release.base.REPO`, without reading the forge or GitHub.
+    pub(super) async fn base_revision(&self, repo: &str) -> Result<Option<Revision>> {
+        Ok(Held::read(self.hub.as_ref(), repo).await?.revision)
+    }
+
     /// [`cut::view`] for a start, with what the operator said.
     pub(super) async fn view(&self, r: &Entry, abandoned: &[String]) -> Result<View> {
-        let held = Held::read(self.hub.as_ref(), &r.repo).await?;
-        self.look(r, None, abandoned, &held.record).await
+        Ok(self.view_with_rev(r, abandoned).await?.0)
     }
 
     /// [`cut::view`] for an open run, from the landing that it counts from.
@@ -262,31 +290,110 @@ impl Preparer {
         }
     }
 
+    /// Take away the rows of what is out in a repository that `serves` does not name, once for each
+    /// tick: no run of it does. Nothing waits for this.
+    pub(super) async fn prune_unserved(&self, r: &Entry) {
+        let repo = r.repo.as_str();
+        {
+            let mut unserved = self.unserved.lock().unwrap_or_else(PoisonError::into_inner);
+            if !unserved.remove(repo) {
+                return;
+            }
+        }
+        let prune = async {
+            let hub = self.hub.as_ref();
+            // A run that is open, or cannot be read, may still need them.
+            let run = self.run(repo).await?;
+            let over = run.as_ref().is_none_or(|run| run.state.over());
+            if !over || !reviews::any(hub, repo).await? {
+                return Ok(());
+            }
+            let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+            let held = Held::read(hub, repo).await?;
+            let from = From::Tag(held.record.said.as_ref().map(|said| &said.stands));
+            // The tag of one that was abandoned can still be there, and nothing of it is out.
+            let abandoned = run.iter().flat_map(|run| &run.abandoned);
+            let abandoned: Vec<_> = abandoned.map(|a| a.version.clone()).collect();
+            let view = cut::view(forge, github, r, None, &abandoned, from).await?;
+            self.prune_reviews(repo, &view).await;
+            anyhow::Ok(())
+        };
+        if let Err(e) = prune.await {
+            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
+        }
+    }
+
+    /// What was already decided on the hub for this `override base` request, without touching
+    /// the forge or GitHub.
+    pub(crate) async fn base_decided(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Option<Result<(), String>>> {
+        let hub = self.hub.as_ref();
+        let held = Held::read(hub, repo).await?;
+        already_decided(hub, &held.record, id).await
+    }
+
+    /// Decide and record `word` if it needs no forge or GitHub reads (already decided, or refused
+    /// by the release list, request order, or an open run). `None`: external reads are needed.
+    pub(crate) async fn base_fast(&self, word: &Word<'_>) -> Result<Option<Result<(), String>>> {
+        self.decide_base(word, false).await
+    }
+
     /// Take the operator's word, or say why not. Either is written down before it is said, so
     /// each delivery of the request says the same. An error is the hub's, and the request is to
     /// come again: what became of it is not known.
     pub async fn base(&self, word: &Word<'_>) -> Result<Result<(), String>> {
-        let _busy = self.busy.lock().await;
+        self.decide_base(word, true)
+            .await
+            .map(|outcome| outcome.expect("base with external reads always decides"))
+    }
+
+    /// Shared decision loop for `base` and `base_fast`. External reads run without holding the
+    /// repository's turn; the final revalidation and write take the turn and re-check both
+    /// `doc.release.base.REPO` and `doc.release.run.REPO`.
+    async fn decide_base(
+        &self,
+        word: &Word<'_>,
+        read_external: bool,
+    ) -> Result<Option<Result<(), String>>> {
         let (hub, repo) = (self.hub.as_ref(), word.repo);
         loop {
             // Before the run is read, and before what the kit recorded: a request leaves this
             // document only after that.
-            let mut held = Held::read(hub, repo).await?;
-            let decided = held.record.decided.iter();
-            if let Some(row) = decided.rev().find(|row| row.request == word.id) {
-                return Ok(row.refused.clone().map_or(Ok(()), Err));
+            let held = Held::read(hub, repo).await?;
+            if let Some(outcome) = already_decided(hub, &held.record, word.id).await? {
+                return Ok(Some(outcome));
             }
-            if let Some(outcome) = recorded(hub, word.id).await? {
-                return Ok(outcome);
-            }
-            let judged = match self.weigh(word, &held.record).await {
-                Err(e) if e.is::<HubError>() => return Err(e),
-                Err(e) => Err(format!("{e:#}. Nothing was changed: ask again")),
-                Ok(judged) => judged,
+            let (fast, run_rev) = self.weigh_fast(word, &held.record, read_external).await?;
+            let judged = match fast {
+                FastBase::Refused(why) => Err(why),
+                FastBase::NeedsExternal => return Ok(None),
+                FastBase::Check(r, abandoned) => {
+                    if !read_external {
+                        return Ok(None);
+                    }
+                    let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+                    match cut::on(forge, github, r, &abandoned, word.tag, word.commit).await {
+                        Err(e) if e.is::<HubError>() => return Err(e),
+                        Err(e) => Err(format!("{e:#}. Nothing was changed: ask again")),
+                        Ok(judged) => judged,
+                    }
+                }
             };
             let judged = judged.map_err(|why| line(&why));
+            let _turn = self.take(repo).await;
+            let mut latest = Held::read(hub, repo).await?;
+            if let Some(outcome) = already_decided(hub, &latest.record, word.id).await? {
+                return Ok(Some(outcome));
+            }
+            let latest_run = run::of(hub, repo).await?.map(|doc| doc.revision);
+            if latest.revision != held.revision || latest_run != run_rev {
+                continue;
+            }
             let mut open = Vec::new();
-            for row in std::mem::take(&mut held.record.decided) {
+            for row in std::mem::take(&mut latest.record.decided) {
                 if recorded(hub, &row.request).await?.is_none() {
                     open.push(row);
                 }
@@ -295,9 +402,9 @@ impl Preparer {
                 request: word.id.to_owned(),
                 refused: judged.as_ref().err().cloned(),
             });
-            held.record.decided = open;
+            latest.record.decided = open;
             if let Ok(on) = &judged {
-                held.record.said = Some(Said {
+                latest.record.said = Some(Said {
                     stands: Stands {
                         tag: word.tag.to_owned(),
                         on: on.clone(),
@@ -308,7 +415,7 @@ impl Preparer {
                     at: utc_stamp(self.now()),
                 });
             }
-            if !held.save(hub).await? {
+            if !latest.save(hub).await? {
                 continue;
             }
             if judged.is_ok() {
@@ -319,39 +426,68 @@ impl Preparer {
                 unknown.remove(repo);
                 let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
                 trouble.remove(repo);
+                drop((unknown, trouble));
+                self.wake_starts(repo);
             }
-            return Ok(judged.map(drop));
+            return Ok(Some(judged.map(drop)));
         }
     }
 
-    /// The commit that the tag is on, or why the word is not taken.
-    async fn weigh(&self, word: &Word<'_>, record: &Record) -> Result<Result<String, String>> {
+    /// Pre-checks that need no forge or GitHub reads (unless `read_external` is true for an open
+    /// run whose publication state requires checking the forge), together with the revision of
+    /// `doc.release.run.REPO` that was read.
+    async fn weigh_fast(
+        &self,
+        word: &Word<'_>,
+        record: &Record,
+        read_external: bool,
+    ) -> Result<(FastBase<'_>, Option<Revision>)> {
         let repo = word.repo;
+        let doc = run::of(self.hub.as_ref(), repo).await?;
+        let run_rev = doc.as_ref().map(|d| d.revision);
         let r = match self.released(repo) {
             Ok(r) => r,
-            Err(why) => return Ok(Err(why)),
+            Err(why) => return Ok((FastBase::Refused(why), run_rev)),
         };
         if let Some(said) = record.said.as_ref().filter(|said| said.seq > word.seq) {
-            return Ok(Err(format!(
-                "a later request, {}, said what {} stands for",
-                said.request, said.stands.tag
-            )));
+            return Ok((
+                FastBase::Refused(format!(
+                    "a later request, {}, said what {} stands for",
+                    said.request, said.stands.tag
+                )),
+                run_rev,
+            ));
         }
         let mut abandoned = Vec::new();
-        if let Some(doc) = run::of(self.hub.as_ref(), repo).await? {
+        if let Some(doc) = doc {
             match &doc.run {
                 Ok(run) if run.state.over() => {
                     abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
                 }
                 _ => {
-                    let way = run::way_past(repo, &doc.value);
-                    return Ok(Err(format!(
-                        "{repo} has a run that is not over: `{way}` ends it first"
-                    )));
+                    let checks_forge = !run::is_tagged_on_forge(repo, &doc.value)
+                        && (run::forge_tag_step(repo, &doc.value).is_some()
+                            || doc
+                                .run
+                                .as_ref()
+                                .is_ok_and(|run| run.state == run::State::Publishing)
+                            || (doc.run.is_err() && run::may_have_tag(&doc.value)));
+                    if !read_external && checks_forge {
+                        return Ok((FastBase::NeedsExternal, run_rev));
+                    }
+                    return Ok((
+                        FastBase::Refused(self.open_run_refusal(repo, &doc).await?),
+                        run_rev,
+                    ));
                 }
             }
         }
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        cut::on(forge, github, r, &abandoned, word.tag, word.commit).await
+        Ok((FastBase::Check(r, abandoned), run_rev))
     }
+}
+
+enum FastBase<'a> {
+    Refused(String),
+    NeedsExternal,
+    Check(&'a Entry, Vec<String>),
 }

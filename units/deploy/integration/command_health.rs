@@ -36,6 +36,13 @@ async fn main() -> Result<()> {
                 assert_eq!(env::var_os(key).unwrap(), probe.directory.as_os_str());
             }
             assert!(env::var_os("DEPLOY_TEST_PRIVATE").is_none());
+            if probe.directory.join("noisy").exists() {
+                use std::io::Write;
+                std::io::stdout().write_all(&vec![b'x'; 128 * 1024])?;
+                std::io::stdout().flush()?;
+                // The reader must stop the command before EOF.
+                std::future::pending::<()>().await;
+            }
             let mut health = hgl_ai_kit::way::health("probe", "1", &[]);
             health["running_commit"] = COMMIT.into();
             println!("{health}");
@@ -60,9 +67,14 @@ async fn main() -> Result<()> {
             let agent = options.agent.as_mut().unwrap();
             let health = agent.units["probe"].command_health().await?;
             assert_eq!(health["unit"], "probe");
+            let probe: Probe = settings::load_from(file.as_ref(), "probe")?;
+            let noisy = probe.directory.join("noisy");
+            std::fs::write(&noisy, "")?;
+            let error = agent.units["probe"].command_health().await.unwrap_err();
+            assert_eq!(error.to_string(), "too long an answer");
+            std::fs::remove_file(noisy)?;
             // While no agent ran, the unit left its settings and another program came.
             agent.units.clear();
-            let probe: Probe = settings::load_from(file.as_ref(), "probe")?;
             std::fs::write(probe.directory.join("fail"), "")?;
             let program = probe.directory.join("hgl-ai-probe");
             std::fs::copy(env::current_exe()?, &program)?;

@@ -235,6 +235,7 @@ mod tests {
         let demo = p.root.join("units/demo");
         symlink(p.root.join("later"), demo.join("later")).unwrap();
         let link = demo.join("link");
+        // One that leads to itself has no target, so it is no way out.
         // Below `later` the parent is that of the target, not of the link.
         for (target, inside) in [
             (p.root.join("new/file"), true),
@@ -244,12 +245,12 @@ mod tests {
             (PathBuf::from("later/../../new"), false),
             (PathBuf::from("../../../new"), false),
             (p.outside.join("new"), false),
-            (PathBuf::from("link/new"), false),
-            (PathBuf::from("new/../link"), false),
+            (PathBuf::from("link/new"), true),
+            (PathBuf::from("new/../link"), true),
             (PathBuf::from("later/../units/demo/later"), true),
         ] {
             symlink(&target, &link).unwrap();
-            let got = boundary.check_dangling(&link, &mut Ends::new());
+            let got = boundary.check_link(&link);
             assert_eq!(got.is_ok(), inside, "{target:?}: {got:?}");
             fs::remove_file(&link).unwrap();
         }

@@ -1,13 +1,10 @@
 //! Remote commands that outlive their SSH session, with the real executor, the real
 //! remote scripts and helper, and a stand-in for ssh (hgl-ai#3014).
 #![cfg(all(feature = "integration", target_os = "linux"))]
+use hgl_ai_builder as builder_crate;
 use hgl_ai_builder::{
-    build::Platform,
     container::nonce_carriers,
-    exec::{
-        Again, ArtifactTarget, Cancel, Executor, HostError, Spent, StepRun, StepSpec, Workspace,
-        ssh::{Conn, Dialect, Ssh, set_helper_source},
-    },
+    exec::{Again, ArtifactTarget, Cancel, Executor, HostError, Lines, Spent, StepRun, StepSpec},
     lane::Lane,
     service::Worker,
     waits::Live,
@@ -27,97 +24,16 @@ use std::{
 mod examples;
 #[path = "../tests/support/program.rs"]
 mod program;
+#[path = "../tests/support/remote.rs"]
+#[allow(dead_code)]
+mod remote;
 use program::executable;
+use remote::{Remote, mkfifo, support, waits};
 
 const ID: &str = "20261222-120000-4c2a25";
 const KEY: &str = "host-a=demo=31";
 
-struct Remote {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    place: PathBuf,
-}
-
 impl Remote {
-    fn new() -> Self {
-        let exe = Path::new("bin/hgl-ai-builder");
-        set_helper_source(if exe.is_file() {
-            exe.canonicalize().unwrap()
-        } else {
-            env!("CARGO_BIN_EXE_hgl-ai-builder").into()
-        });
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let place = root.join("place");
-        for dir in ["src", "build", "tmp"] {
-            fs::create_dir_all(place.join(dir)).unwrap();
-        }
-        for name in ["tree", "checks", "cap"] {
-            std::os::unix::fs::symlink(support(name), root.join(name)).unwrap();
-        }
-        mkfifo(&root.join("never"));
-        fs::write(root.join("host.toml"), waits("1s")).unwrap();
-        Self {
-            _tmp: tmp,
-            root,
-            place,
-        }
-    }
-
-    fn path(&self, name: &str) -> String {
-        self.root.join(name).to_str().unwrap().into()
-    }
-
-    /// Its steps wait for one second for the output that a lost command holds open.
-    fn unowned(&self) -> Ssh {
-        self.unowned_with(Live::of(self.root.join("host.toml")))
-    }
-
-    fn unowned_with(&self, waits: Live) -> Ssh {
-        self.unrecorded(waits).recorded()
-    }
-
-    fn unrecorded(&self, waits: Live) -> Ssh {
-        let proxy = self.root.join("proxy");
-        let alias = self.root.to_str().unwrap();
-        let conn = Conn::direct(
-            "host-a",
-            alias,
-            support("session-ssh"),
-            &proxy,
-            Dialect::Posix,
-        )
-        .unwrap();
-        assert!(conn.check());
-        Ssh::new(
-            Platform::Linux,
-            Dialect::Posix,
-            alias,
-            Default::default(),
-            conn,
-        )
-        .with_cap(&self.path("cap"))
-        .with_waits(waits)
-    }
-
-    fn ssh(&self, owner: i128) -> Ssh {
-        Self::owned(self.unowned(), owner)
-    }
-
-    fn owned(ssh: Ssh, owner: i128) -> Ssh {
-        ssh.set_owner(owner, 1).unwrap();
-        ssh.take_over(&Cancel::default()).unwrap();
-        ssh
-    }
-
-    fn settings(&self) -> hgl_ai_builder::lane::Settings {
-        let cfg = json!({"host":"host-a","root":self.root.join("proxy"),"tree":"unused","checks":"unused","toolchain":"example","remote":{
-                "alias":self.root,"root":self.root,"platform":"linux","arch":"x86_64",
-                "dialect":"sh","ssh":support("session-ssh"),"tree":self.path("tree"),
-                "checks":self.path("checks"),"cap":self.path("cap")}});
-        serde_json::from_value(cfg).unwrap()
-    }
-
     async fn lane(&self) -> Lane {
         let lane = Lane::new(self.settings()).await.unwrap();
         let write = |name: &str, value: Value| {
@@ -131,19 +47,6 @@ impl Remote {
                 "user":{"kind":"build","build":ID}}]),
         );
         lane
-    }
-
-    fn workspace(&self) -> Workspace {
-        let dir = |name: &str| self.place.join(name).to_str().unwrap().to_owned();
-        Workspace {
-            src: dir("src"),
-            build: dir("build"),
-            tmp: dir("tmp"),
-            job: Some(self.place.to_str().unwrap().into()),
-            clone: None,
-            base_sha: None,
-            slot: true,
-        }
     }
 
     /// A command that names itself, then waits for ever.
@@ -328,23 +231,6 @@ fn build(head: &str) -> Value {
         "started_at":"20261222T120000Z","steps":[],"log_dir":"","status":"running",
         "taking_tree":true,"asked":{"request":{"body":{"head":head},
         "env":{"about":{"repo":"demo","issue":31}}}}})
-}
-
-fn mkfifo(path: &Path) {
-    let made = Command::new("mkfifo").arg(path).status();
-    assert!(made.unwrap().success());
-}
-
-/// A host file whose steps wait this long for the rest of their output.
-fn waits(step_output: &str) -> String {
-    format!("[builder.waits]\nstep_output = '{step_output}'\n")
-}
-
-fn support(name: &str) -> PathBuf {
-    Path::new("tests/support")
-        .join(name)
-        .canonicalize()
-        .unwrap()
 }
 
 /// Of this run alone: a kill by nonce looks at every process of the host.
@@ -1005,6 +891,31 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     worker.shutdown_remote().await;
 }
 
+/// hgl-ai#8061: a recorded command reads what has no room in a command line.
+#[test]
+fn a_recorded_command_reads_the_questions_of_a_large_group() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let src = remote.place.join("src");
+    let head = remote.repo();
+    let src = src.to_str().unwrap();
+    let pairs = format!("{head} {head}\n").repeat(120);
+    assert!(pairs.len() > 8000);
+    let args = ["diff-tree", "--stdin", "--always"];
+    let out = ssh.git_input(src, &args, Lines::Read(&pairs)).unwrap();
+    assert_eq!(
+        (out.ok, out.stdout),
+        (true, format!("{head}\n").repeat(120))
+    );
+    let merges = vec![(&*head, &*head); 120];
+    let out = ssh.merge_trees(src, "hgl-ai", &merges).unwrap();
+    let tree = git(Path::new(src), &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(
+        (out.ok, out.stdout),
+        (true, format!("{tree}\n").repeat(120))
+    );
+}
+
 /// hgl-ai#3209: tree lists the checkout only after the reply was lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_make_ends_before_its_build_counts_as_without_a_checkout() {
@@ -1079,12 +990,12 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     remote.set("free.json", &json!({"error":"busy"}).to_string());
     remote.set("free.exit", "1");
     // The look at the landings comes after that at the checkouts.
-    let landing = "doc.builder.landing.demo.99";
-    hub.doc_create(landing, json!({"done":true})).await.unwrap();
-    let looked = player.hub.gate(&format!("get:{landing}"));
-    let running = worker.start(hub.clone()).await.unwrap();
-    looked.reached().await;
-    looked.open();
+    let looked = player.hub.gate("newest:doc.builder.landing.");
+    let mut running = worker.start(hub.clone()).await.unwrap();
+    tokio::select! {
+        () = looked.reached() => {}
+        ended = &mut running => panic!("the worker ended before looking at landings: {ended:?}"),
+    }
     // The takeover has ended the command, but tree has not taken the checkout back.
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(!runs(&nonce) && row["taking_tree"] == true && remote.freed());
@@ -1093,10 +1004,17 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     remote.set("free.json", &free);
     remote.unset("freed");
     let mut rows = hub.doc_watch(&name).await.unwrap();
+    // Keep the first look held while the owner task reaches its retry wait.
     tokio::task::yield_now().await;
     assert!(!remote.freed());
     player.clock.advance(chrono::Duration::seconds(30));
-    while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+    looked.open();
+    tokio::select! {
+        () = async {
+            while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+        } => {}
+        ended = &mut running => panic!("the worker ended before freeing the checkout: {ended:?}"),
+    }
     assert!(remote.freed());
     running.abort();
     worker.shutdown_remote().await;
@@ -1170,7 +1088,7 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
             let goes_on = matches!(row["status"].as_str(), Some("queued" | "running"));
             // The start looks at the checkouts first. Then it is this build's turn.
             let passes = |why: &str| {
-                why.ends_with("has looked at its checkouts")
+                why.starts_with("waits until host-a has looked at its checkouts")
                     || why.starts_with("waits for its turn")
             };
             let waits = row["reason"].as_str().is_some_and(|why| !passes(why));
@@ -1244,6 +1162,7 @@ fn a_copy_that_the_connection_fails_is_tried_again() {
     let collect = |pattern: &str, again: &mut Repair| {
         let target = ArtifactTarget {
             dir: &dir,
+            below: &[],
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),
@@ -1300,6 +1219,7 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
         let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
         let target = ArtifactTarget {
             dir: &dir,
+            below: &[],
             kept,
             spent: &mut spent,
             seen: &mut Default::default(),
@@ -1336,6 +1256,37 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
         ]
     );
     assert_eq!((spent.files, spent.bytes), (3, 149));
+}
+
+/// hgl-ai#8610: of two files with one path below their roots, the second is left out.
+#[test]
+fn a_remote_file_with_the_path_of_another_one_is_left_out() {
+    let remote = Remote::new();
+    let ssh = remote.unowned();
+    let ws = remote.workspace();
+    for root in [&ws.src, &ws.build] {
+        let bin = Path::new(root).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("tool"), root).unwrap();
+    }
+    let dir = remote.root.join("collected");
+    let target = ArtifactTarget {
+        dir: &dir,
+        below: &[ws.src.clone(), ws.build.clone()],
+        kept: &[],
+        spent: &mut Default::default(),
+        seen: &mut Default::default(),
+        limit: 4096,
+        again: &mut Repair(None),
+    };
+    let patterns = ["bin/*".to_owned(), format!("{}/bin/*", ws.build)];
+    let got = ssh.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
+    assert_eq!(got.files, [dir.join("bin/tool")]);
+    assert_eq!(
+        got.left_out,
+        ["tool has the path of another artifact, bin/tool"]
+    );
+    assert_eq!(fs::read(&got.files[0]).unwrap(), ws.src.as_bytes());
 }
 
 /// The background retry and the next build's preparation can free one build at a time. The

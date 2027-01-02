@@ -96,8 +96,44 @@ fn task_doc(issue: u64, landed: bool) -> Value {
     v
 }
 
+fn unsent_pr_ready_reminder(
+    id: &str,
+    key: &str,
+    pr: u64,
+    head: &str,
+    seq: u64,
+    created_at: &str,
+    next_at: &str,
+) -> Value {
+    let doc = json!({
+        "id": id,
+        "title": format!("stall still open: hgl-ai#{pr} waiting on landing since 20261218T203000Z"),
+        "priority": "urgent",
+        "link": format!("https://forge.example/o/hgl-ai/issues/{pr}"),
+        "stall": {
+            "key": key,
+            "event_id": "coord-ready-stalled-5d1c0a97",
+            "event_seq": seq,
+            "state_backed": true,
+            "target": {
+                "type": "pr_ready",
+                "doc_key": format!("doc.state.pr.hgl-ai.{pr}"),
+                "head": head,
+                "on": "landing",
+                "since": "20261218T203000Z"
+            }
+        },
+        "state": "unsent",
+        "failures": [{ "kind": "ntfy", "reason": "down" }],
+        "created_at": created_at,
+        "next_at": next_at,
+    });
+    assert!(schema::accepts("doc.notifier.item.v1", &doc));
+    doc
+}
+
 impl Fleet {
-    fn inject_stall(&self, event: &Value) -> hgl_ai_kit::Place {
+    pub fn inject_stall(&self, event: &Value) -> hgl_ai_kit::Place {
         let bytes = serde_json::to_vec(event).unwrap();
         self.bus.inject(stall::KIND, bytes)
     }
@@ -128,6 +164,66 @@ impl Fleet {
             Some(doc) => state.doc_update(name, value, doc.revision).await.unwrap(),
             None => state.doc_create(name, value).await.unwrap(),
         };
+    }
+
+    /// Inject a stall event, assert its initial push title, wait for handling and settle
+    /// delivery, returning the initial stream place for provenance checks.
+    async fn push_initial_stall(
+        &mut self,
+        up: &mut Up,
+        event: &Value,
+        want_title: &str,
+    ) -> hgl_ai_kit::Place {
+        let place = self.inject_stall(event);
+        let first = self.attempts.recv().await.unwrap();
+        assert_eq!(first.title, want_title);
+        let id = event["env"]["id"].as_str().unwrap();
+        assert_eq!(handled(up, id).await, Handled::Done);
+        self.settled(id, "sent", "").await;
+        place
+    }
+
+    /// Verify a single tracked stall stays active across an early `watch` tick (+5m) and
+    /// re-notifies with `want_title` on the due `watch` tick (+1h total).
+    async fn expect_early_then_due_reminder(
+        &mut self,
+        up: &mut Up,
+        early_tick: (&str, u64),
+        due_tick: (&str, u64),
+        event: &Value,
+        want_title: &str,
+    ) {
+        self.after(300);
+        self.stall_tick(early_tick.0, "watch", early_tick.1, 300)
+            .await;
+        assert_eq!(handled(up, early_tick.0).await, Handled::Done);
+        assert!(self.attempts.try_recv().is_err());
+        assert_eq!(
+            self.check("stalls").await,
+            (
+                Level::Ok,
+                "1 active stall tracked for re-notification".into()
+            )
+        );
+        self.after(3300);
+        self.stall_tick(due_tick.0, "watch", due_tick.1, 300).await;
+        let repush = self.attempts.recv().await.unwrap();
+        assert_eq!(repush.title, want_title);
+        assert_eq!(handled(up, due_tick.0).await, Handled::Done);
+        let rem_id = stall::reminder_id(due_tick.0, &stall::key(&event["body"]));
+        self.settled(&rem_id, "sent", "").await;
+    }
+
+    /// Advance 5m, run a `watch` tick, and verify no push fires and no active stall remains.
+    async fn expect_resolved_on_tick(&mut self, up: &mut Up, tick_id: &str, seq: u64) {
+        self.after(300);
+        self.stall_tick(tick_id, "watch", seq, 300).await;
+        assert_eq!(handled(up, tick_id).await, Handled::Done);
+        assert!(self.attempts.try_recv().is_err());
+        assert_eq!(
+            self.check("stalls").await,
+            (Level::Ok, "no active stall".into())
+        );
     }
 }
 
@@ -286,18 +382,20 @@ async fn reader_wait_after_quiet_cycle(narrow_urgency: bool) {
     up.stop().await;
 }
 
-/// Every `ok` example of `evt.watcher.stall.v2` is accepted and every `bad` example of
-/// `evt.watcher.stall.v2` and `evt.scheduler.tick.v1` is refused.
-#[tokio::test]
-async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
-    let fleet = Fleet::new(&[]).await;
-    let mut up = fleet.start().await;
-    let mut ok_count = 0_usize;
-    let mut bad_count = 0_usize;
-    for (name, text) in CONTRACTS.iter() {
-        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v2.examples/") else {
-            continue;
-        };
+/// Play each example of the stall contract `version`: an `ok` one is taken, and every other
+/// one is refused and leaves no item. The groups that there are.
+async fn play_stall_examples(fleet: &Fleet, up: &mut Up, version: &str) -> Vec<String> {
+    let prefix = format!("watcher/evt.watcher.stall.{version}.examples/");
+    let mut examples: Vec<_> = CONTRACTS
+        .iter()
+        .filter_map(|(name, text)| {
+            let (group, _) = name.strip_prefix(&prefix)?.split_once('/')?;
+            Some((group, name, text))
+        })
+        .collect();
+    // An `ok` example can share its id with a refused one, and would leave the item of that id.
+    examples.sort_by_key(|(group, ..)| *group == "ok");
+    for (group, name, text) in &examples {
         let value: Value = serde_json::from_str(text).unwrap();
         let place = fleet.inject_stall(&value);
         let status = up
@@ -306,9 +404,8 @@ async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
             .await;
         let mut found = status.handled.iter();
         let (_, _, outcome) = found.find(|(at, ..)| *at == place).unwrap();
-        if rest.starts_with("ok/") {
+        if *group == "ok" {
             assert_eq!(*outcome, Handled::Done, "{name}");
-            ok_count += 1;
         } else {
             assert!(
                 matches!(outcome, Handled::Refused(_)),
@@ -316,10 +413,22 @@ async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
             );
             let id = value["env"]["id"].as_str().unwrap_or_default();
             assert_eq!(fleet.item(id).await, None, "{name}");
-            bad_count += 1;
         }
     }
-    assert!(ok_count > 0 && bad_count > 0);
+    let mut groups: Vec<_> = examples.iter().map(|(g, ..)| (*g).to_owned()).collect();
+    groups.sort();
+    groups.dedup();
+    groups
+}
+
+/// Every `ok` example of `evt.watcher.stall.v2` is accepted and every `bad` example of
+/// `evt.watcher.stall.v2` and `evt.scheduler.tick.v1` is refused.
+#[tokio::test]
+async fn all_v2_stall_examples_are_accepted_and_bad_examples_rejected() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let groups = play_stall_examples(&fleet, &mut up, "v2").await;
+    assert_eq!(groups, ["bad", "ok"]);
     // Every produced item matches `doc.notifier.item.v1`.
     let hub = fleet.notifier();
     let keys = hub.doc_keys("doc.notifier.item.").await.unwrap();
@@ -459,18 +568,12 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
     let mut landing = stall_example("ready-stalled-landing");
 
     // t = 0: initial push.
-    let initial_place = fleet.inject_stall(&landing);
-    let first = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        first.title,
-        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
-        Handled::Done
-    );
-    fleet
-        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
+    let initial_place = fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
         .await;
 
     // t = 5m: watch tick within 1h repeat wait -> quiet; unrelated tick -> ignored.
@@ -549,6 +652,532 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
     assert_eq!(
         fleet.check("stalls").await,
         (Level::Ok, "no active stall".into())
+    );
+}
+
+/// A running gate on `doc.state.pr` (`waits.on == "gate"`) keeps a `ready_stalled`
+/// (`on == "landing"`) alarm active across `watch` ticks and clears it when the gate ends
+/// or the PR turns draft.
+#[tokio::test]
+async fn pr_gate_wait_keeps_landing_ready_stalled_active_and_clears_on_resolution() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let gate_wait = json!({ "on": "gate", "since": "20261218T203000Z" });
+    fleet
+        .set_state_doc(
+            pr_key,
+            pr_doc("hgl-ai", 2410, head, Some(gate_wait.clone())),
+        )
+        .await;
+    let mut up = fleet.start().await;
+    let mut landing = stall_example("ready-stalled-landing");
+
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-gate-1", 1),
+            ("tick-gate-2", 2),
+            &landing,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    // Turning the PR draft resolves the alarm cleanly with no extra push.
+    let mut draft_pr = pr_doc("hgl-ai", 2410, head, Some(gate_wait.clone()));
+    draft_pr["draft"] = json!(true);
+    assert!(schema::accepts("doc.state.pr.v1", &draft_pr));
+    fleet.set_state_doc(pr_key, draft_pr).await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-gate-3", 3)
+        .await;
+
+    // Re-entering a non-draft gate wait alerts again and clears once `waits` leaves gate/landing.
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, Some(gate_wait)))
+        .await;
+    landing["env"]["id"] = json!("coord-ready-stalled-gate-again");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    fleet
+        .set_state_doc(
+            pr_key,
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "review", "since": "20261218T203000Z" })),
+            ),
+        )
+        .await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-gate-4", 4)
+        .await;
+}
+
+/// Task-backed `gate` and `review` waits (`doc.state.task` `open_waits` and legacy `waits`)
+/// keep `ready_stalled` active across `watch` ticks even when `doc.state.pr` shows another
+/// wait or an older `since`, and clear once the task wait ends or the task lands.
+#[tokio::test]
+async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let task_key = "doc.state.task.hgl-ai.42";
+    let make_task = |open_waits: Option<Value>, waits: Option<Value>, landed: bool| {
+        let mut t = task_doc(42, landed);
+        t["pr"] = json!({ "number": 2410, "head": head });
+        if let Some(open_waits) = open_waits {
+            t["open_waits"] = open_waits;
+        }
+        if let Some(waits) = waits {
+            t["waits"] = waits;
+        }
+        assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
+        t
+    };
+
+    // Part A: `open_waits` carries both `review` and `gate` while `doc.state.pr` shows an
+    // older `review` wait and omits `task` (resolved via `doc.state.task.hgl-ai.*`).
+    let pr_old_review = pr_doc(
+        "hgl-ai",
+        2410,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    fleet.set_state_doc(pr_key, pr_old_review.clone()).await;
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                Some(json!([
+                    { "on": "review", "since": "20261218T200000Z" },
+                    { "on": "gate", "since": "20261218T203000Z" }
+                ])),
+                None,
+                false,
+            ),
+        )
+        .await;
+    let mut up = fleet.start().await;
+
+    let mut landing = stall_example("ready-stalled-landing");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-task-1", 1),
+            ("tick-task-2", 2),
+            &landing,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    // Removing the gate wait from `task.open_waits` clears the landing alarm cleanly.
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                Some(json!([{ "on": "review", "since": "20261218T200000Z" }])),
+                None,
+                false,
+            ),
+        )
+        .await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-task-3", 3)
+        .await;
+
+    // Part B: task-backed `review` wait with newer `since` than `pr.waits` (with `pr.task`
+    // link set) stays active, re-notifies, and clears once `open_waits` empties even if
+    // `pr.waits` still shows `review`.
+    let mut pr_linked = pr_old_review;
+    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
+    fleet.set_state_doc(pr_key, pr_linked).await;
+
+    let review = stall_example("ready-stalled");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &review,
+            "stall: hgl-ai#2410 waiting on review since 20261218T200000Z",
+        )
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-task-4", 4),
+            ("tick-task-5", 5),
+            &review,
+            "stall still open: hgl-ai#2410 waiting on review since 20261218T200000Z",
+        )
+        .await;
+
+    // Emptying `open_waits` clears the review alarm even while `pr.waits` still shows review.
+    fleet
+        .set_state_doc(task_key, make_task(Some(json!([])), None, false))
+        .await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-task-6", 6)
+        .await;
+
+    // Part C: legacy task without `open_waits` using `task.waits` (`on == "gate"`) while
+    // `pr.waits` shows `review` stays active, re-notifies, and clears once the task lands.
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                None,
+                Some(json!({ "on": "gate", "since": "20261218T210000Z" })),
+                false,
+            ),
+        )
+        .await;
+    landing["env"]["id"] = json!("coord-ready-stalled-legacy-task-gate");
+    landing["body"]["since"] = json!("20261218T210000Z");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T210000Z",
+        )
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-task-7", 7),
+            ("tick-task-8", 8),
+            &landing,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T210000Z",
+        )
+        .await;
+
+    // Once the task is landed, watcher ignores it and the task-backed landing alarm clears.
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                None,
+                Some(json!({ "on": "gate", "since": "20261218T210000Z" })),
+                true,
+            ),
+        )
+        .await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-task-9", 9)
+        .await;
+}
+
+/// Fault hooks returning persistent `HubError::Invalid` on scripted document keys,
+/// reproducing a corrupt JSON document in KV (`kit/src/hub/nats.rs:3305`).
+struct InvalidDocHooks(Arc<Mutex<std::collections::BTreeSet<String>>>);
+
+impl test_hub::Hooks for InvalidDocHooks {
+    fn before_doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<()> {
+        if self.0.lock().unwrap().contains(name) {
+            return Err(hgl_ai_kit::HubError::Invalid(format!(
+                "{name} at 1 is not JSON: unexpected EOF"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A failed or schema-invalid `doc.state.task.*` read scopes uncertainty to affected PRs
+/// (preserving active alarms and deferring active pushes, overdue restart retries, and
+/// retries becoming due between ticks) without aborting ticks or blocking healthy targets.
+#[tokio::test]
+async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_reminders_proceed() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let invalid = Arc::new(Mutex::new(std::collections::BTreeSet::from([
+        "doc.state.task.hgl-ai.99".to_owned(),
+    ])));
+    let hub = |fleet: &Fleet| -> Arc<dyn Hub> {
+        Arc::new(test_hub::FaultHub::wrap(
+            Arc::new(fleet.notifier()),
+            InvalidDocHooks(invalid.clone()),
+        ))
+    };
+
+    // Unlinked PR #2410 with a matching task #42 plus an unreadable unrelated task #99 in
+    // the same repo, alongside linked PR #2411 pointing directly to healthy task #43.
+    let make_gate_task = |issue: u64, pr: u64| {
+        let mut t = task_doc(issue, false);
+        t["pr"] = json!({ "number": pr, "head": head });
+        t["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
+        assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
+        t
+    };
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+            ),
+        )
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.42", make_gate_task(42, 2410))
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.99", task_doc(99, false))
+        .await;
+
+    let mut pr_linked = pr_doc(
+        "hgl-ai",
+        2411,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 43 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2411", pr_linked)
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.43", make_gate_task(43, 2411))
+        .await;
+
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    let landing_unlinked = stall_example("ready-stalled-landing");
+    let mut landing_linked = landing_unlinked.clone();
+    landing_linked["env"]["id"] = json!("coord-ready-stalled-linked-2411");
+    landing_linked["env"]["about"]["pr"] = json!(2411);
+    landing_linked["body"]["pr"] = json!(2411);
+
+    let place_unlinked = fleet
+        .push_initial_stall(
+            &mut up,
+            &landing_unlinked,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing_linked,
+            "stall: hgl-ai#2411 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    // At t = 1h both are due: corrupt `hgl-ai.99` defers unlinked #2410 (preserving its
+    // alarm), while linked #2411 proceeds and pushes its due reminder on the same tick.
+    fleet.after(3600);
+    fleet.stall_tick("tick-uncertain-1", "watch", 1, 300).await;
+    let pushed = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        pushed.title,
+        "stall still open: hgl-ai#2411 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-uncertain-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    let rem_2411 = stall::reminder_id("tick-uncertain-1", &stall::key(&landing_linked["body"]));
+    fleet.settled(&rem_2411, "sent", "").await;
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "2 active stalls tracked for re-notification".into()
+        )
+    );
+
+    // Overdue retries on restart during the fault: seed already-due reminders for uncertain
+    // #2410 and healthy #2411, plus a future reminder for linked #2412. On restart, #2411
+    // sends immediately while #2410 stays deferred without sending.
+    up.stop().await;
+    let now_stamp = utc_stamp(fleet.clock.now());
+    let future_retry = utc_stamp(fleet.clock.now() + Duration::seconds(3600));
+    let key_2410 = stall::key(&landing_unlinked["body"]);
+    let key_2411 = stall::key(&landing_linked["body"]);
+    let rem_2410 = stall::reminder_id("tick-queued-2410", &key_2410);
+    let rem_2411_due = stall::reminder_id("tick-queued-2411", &key_2411);
+    let rem_resolved = stall::reminder_id("tick-queued-2412", "ready_stalled:hgl-ai#2412");
+    let mut pr_2412 = pr_doc(
+        "hgl-ai",
+        2412,
+        head,
+        Some(json!({ "on": "gate", "since": "20261218T203000Z" })),
+    );
+    pr_2412["task"] = json!({ "repo": "hgl-ai", "issue": 44 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_2412));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2412", pr_2412)
+        .await;
+    let raw = fleet.notifier();
+    for (id, key, pr, next_at) in [
+        (&rem_2410, key_2410.as_str(), 2410, now_stamp.as_str()),
+        (&rem_2411_due, key_2411.as_str(), 2411, now_stamp.as_str()),
+        (
+            &rem_resolved,
+            "ready_stalled:hgl-ai#2412",
+            2412,
+            future_retry.as_str(),
+        ),
+    ] {
+        raw.doc_create(
+            &format!("doc.notifier.item.{id}"),
+            unsent_pr_ready_reminder(id, key, pr, head, place_unlinked.seq, &now_stamp, next_at),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Restart while `hgl-ai.99` is still corrupt: healthy overdue #2411 delivers at once,
+    // while uncertain overdue #2410 stays deferred and unsent.
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    let sent_2411 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent_2411.title,
+        "stall still open: hgl-ai#2411 waiting on landing since 20261218T203000Z"
+    );
+    fleet.settled(&rem_2411_due, "sent", "").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
+    assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "unsent");
+
+    // Resolve #2412 and tick while `hgl-ai.99` is still corrupt: `reconcile_reminders`
+    // drops #2412 while keeping overdue #2410 deferred and unsent.
+    let mut pr_2412_done = pr_doc("hgl-ai", 2412, head, None);
+    pr_2412_done["task"] = json!({ "repo": "hgl-ai", "issue": 44 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_2412_done));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2412", pr_2412_done)
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-uncertain-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-uncertain-2").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "dropped");
+    assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
+
+    // Once `hgl-ai.99` is readable again, tick 3 un-defers `rem_2410` and coalesces it
+    // with #2410's due active repeat into a single delivery (no duplicate item created).
+    invalid.lock().unwrap().remove("doc.state.task.hgl-ai.99");
+    fleet.after(300);
+    fleet.stall_tick("tick-uncertain-3", "watch", 3, 300).await;
+    let recovered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        recovered.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-uncertain-3").await, Handled::Done);
+    fleet.settled(&rem_2410, "sent", "").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    let rem_2410_due = stall::reminder_id("tick-uncertain-3", &key_2410);
+    assert!(fleet.item(&rem_2410_due).await.is_none());
+
+    // Retries becoming due BETWEEN ticks during a fault: link #2410 to healthy #42, enqueue
+    // two retries due in 60s while both #42 and #43 are healthy, then corrupt #43 BEFORE
+    // advancing 60s with no tick in between. Healthy #2410 sends; uncertain #2411 defers.
+    up.stop().await;
+    let mut pr_2410_linked = pr_doc(
+        "hgl-ai",
+        2410,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    pr_2410_linked["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_2410_linked));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_2410_linked)
+        .await;
+    let mid_now = utc_stamp(fleet.clock.now());
+    let mid_due = utc_stamp(fleet.clock.now() + Duration::seconds(60));
+    let rem_mid_2411 = stall::reminder_id("tick-mid-2411", &key_2411);
+    let rem_mid_2410 = stall::reminder_id("tick-mid-2410", &key_2410);
+    for (id, key, pr) in [
+        (&rem_mid_2411, key_2411.as_str(), 2411),
+        (&rem_mid_2410, key_2410.as_str(), 2410),
+    ] {
+        raw.doc_create(
+            &format!("doc.notifier.item.{id}"),
+            unsent_pr_ready_reminder(id, key, pr, head, place_unlinked.seq, &mid_now, &mid_due),
+        )
+        .await
+        .unwrap();
+    }
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    invalid
+        .lock()
+        .unwrap()
+        .insert("doc.state.task.hgl-ai.43".to_owned());
+    fleet.after(60);
+    let sent_mid_2410 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent_mid_2410.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    fleet.settled(&rem_mid_2410, "sent", "").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_mid_2411).await.unwrap()["state"], "unsent");
+
+    // Schema-invalid `{}` on linked #43 also defers #2411's due active push and queued
+    // retry while healthy #2410 proceeds on tick 4.
+    invalid.lock().unwrap().remove("doc.state.task.hgl-ai.43");
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.43", json!({}))
+        .await;
+    fleet.after(7200);
+    fleet.stall_tick("tick-uncertain-4", "watch", 4, 300).await;
+    let pushed_2410 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        pushed_2410.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-uncertain-4").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_mid_2411).await.unwrap()["state"], "unsent");
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "2 active stalls tracked for re-notification".into()
+        )
+    );
+
+    // Once #43 is readable again with its gate wait cleared, `rem_mid_2411` is dropped
+    // cleanly without ever pushing a stale alert during the fault.
+    let mut task_43_cleared = task_doc(43, false);
+    task_43_cleared["pr"] = json!({ "number": 2411, "head": head });
+    task_43_cleared["open_waits"] = json!([]);
+    assert!(schema::accepts("doc.state.task.v1", &task_43_cleared));
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.43", task_43_cleared)
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-uncertain-5", "watch", 5, 300).await;
+    assert_eq!(handled(&mut up, "tick-uncertain-5").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_mid_2411).await.unwrap()["state"], "dropped");
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
     );
 }
 
@@ -1974,31 +2603,7 @@ async fn uncommitted_failed_reminder_is_dropped_after_crash_and_resolution() {
     let now_stamp = utc_stamp(fleet.clock.now());
     let future_retry = utc_stamp(fleet.clock.now() + Duration::seconds(600));
     let make_reminder = |rem_id: &str, next_at: &str| {
-        let doc = json!({
-            "id": rem_id,
-            "title": "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
-            "priority": "urgent",
-            "link": "https://forge.example/o/hgl-ai/issues/2410",
-            "stall": {
-                "key": key,
-                "event_id": "coord-ready-stalled-5d1c0a97",
-                "event_seq": place.seq,
-                "state_backed": true,
-                "target": {
-                    "type": "pr_ready",
-                    "doc_key": pr_key,
-                    "head": head,
-                    "on": "landing",
-                    "since": "20261218T203000Z"
-                }
-            },
-            "state": "unsent",
-            "failures": [{ "kind": "ntfy", "reason": "down" }],
-            "created_at": now_stamp,
-            "next_at": next_at,
-        });
-        assert!(schema::accepts("doc.notifier.item.v1", &doc));
-        doc
+        unsent_pr_ready_reminder(rem_id, &key, 2410, head, place.seq, &now_stamp, next_at)
     };
 
     // Case 1: state resolves BEFORE restart while ledger still has the active stall ->
@@ -2488,4 +3093,711 @@ async fn an_instead_hold_blocks_tick_reminders_until_the_hold_ends() {
         repush.title,
         "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
     );
+}
+
+fn v6_example(name: &str) -> Value {
+    let path = format!("watcher/evt.watcher.stall.v6.examples/ok/{name}.json");
+    serde_json::from_str(&CONTRACTS[&path]).unwrap()
+}
+
+/// Every `ok` example of v6 is taken, and every `bad` and `reader-bad` one is refused.
+#[tokio::test]
+async fn the_v6_stall_examples_are_taken_or_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let groups = play_stall_examples(&fleet, &mut up, "v6").await;
+    assert_eq!(groups, ["bad", "ok", "reader-bad"]);
+}
+
+/// Every `ok` example of v9 is taken, and every `bad` and `reader-bad` one is refused.
+#[tokio::test]
+async fn the_v9_stall_examples_are_taken_or_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let groups = play_stall_examples(&fleet, &mut up, "v9").await;
+    assert_eq!(groups, ["bad", "ok", "reader-bad"]);
+}
+
+/// No unit writes v7 or v8, and they are not read as another version.
+#[tokio::test]
+async fn a_stall_of_v7_or_v8_is_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    for version in [7, 8] {
+        let id = format!("of-v{version}");
+        let mut event = v9_example("disk", &id);
+        event["env"]["v"] = json!(version);
+        fleet.inject_stall(&event);
+        let outcome = handled(&mut up, &id).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
+    }
+}
+
+fn v9_example(name: &str, id: &str) -> Value {
+    let mut event = example("watcher/evt.watcher.stall.v9", name);
+    event["env"]["id"] = json!(id);
+    event
+}
+
+const FORGE_KEYS: &str = "forge bucket has 283,566 keys (limit 150,000) since 20270101T080000Z";
+
+/// The title says the unit, the size and the limit. The unit and the limit's name are the key:
+/// another limit and another unit are told at once, and the same one is not told again.
+#[tokio::test]
+async fn a_large_bucket_is_told_for_each_unit_and_limit() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let keys = v9_example("bucket-size-keys", "forge-keys");
+    let mut gb = v9_example("bucket-size-gb", "forge-gb");
+    gb["body"]["unit"] = json!("forge");
+    // One byte past the limit is not shown as the limit.
+    gb["body"]["bytes"] = json!(40_000_000_001_u64);
+    let mut again = keys.clone();
+    again["env"]["id"] = json!("forge-keys-again");
+    again["body"]["keys"] = json!(290_000);
+    let state = v9_example("bucket-size-gb", "state-gb");
+    let forge_gb = "forge bucket has 40.1 GB (limit 40 GB) since 20270101T080000Z";
+    let state_gb = "state bucket has 41.5 GB (limit 40 GB) since 20270101T080000Z";
+    for (event, detail) in [
+        (&keys, Some(FORGE_KEYS)),
+        (&gb, Some(forge_gb)),
+        (&again, None),
+        (&state, Some(state_gb)),
+    ] {
+        fleet.inject_stall(event);
+        let id = event["env"]["id"].as_str().unwrap();
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        match detail {
+            Some(detail) => {
+                let sent = fleet.attempts.recv().await.unwrap();
+                assert_eq!(sent.title, format!("stall: {detail}"));
+            }
+            None => assert_eq!(fleet.item(id).await, None),
+        }
+    }
+}
+
+const TRACKED: &str = "1 active stall tracked for re-notification";
+
+impl Fleet {
+    /// Report the keys of forge's bucket as the event `id`, and expect this start of a title, or
+    /// no message.
+    async fn bucket(&mut self, up: &mut Up, id: &str, told: Option<&str>) {
+        self.inject_stall(&v9_example("bucket-size-keys", id));
+        assert_eq!(handled(up, id).await, Handled::Done);
+        match told {
+            Some(start) => {
+                let sent = self.attempts.recv().await.unwrap();
+                assert_eq!(sent.title, format!("{start}: {FORGE_KEYS}"), "{id}");
+            }
+            None => assert_eq!(self.item(id).await, None, "{id}"),
+        }
+    }
+
+    /// A `watch` tick, and what the health check `stalls` says after it.
+    async fn watched(&self, up: &mut Up, seq: u64, want: &str) {
+        let tick = format!("tick-{seq}");
+        self.stall_tick(&tick, "watch", seq, 300).await;
+        assert_eq!(handled(up, &tick).await, Handled::Done);
+        let check = self.check("stalls").await;
+        assert_eq!(check, (Level::Ok, want.into()), "{tick}");
+    }
+
+    async fn bucket_rule(&self, every: &str) {
+        let limits = json!({ "bucket_alert_every": every });
+        self.rule("stall_limits", limits).await;
+    }
+}
+
+/// The watcher reports a bucket once in each interval, with `watch` ticks in between. Each
+/// report is told, as still open, also one that comes some seconds early. One inside the
+/// interval is not, but it keeps the stall: that is over two intervals after the last report.
+#[tokio::test]
+async fn a_large_bucket_is_told_again_after_each_interval() {
+    const DAY: i64 = 86_400;
+    for (rule, every) in [(None, DAY), (Some("12h"), DAY / 2), (Some("30d"), 30 * DAY)] {
+        let mut fleet = Fleet::new(&[]).await;
+        if let Some(rule) = rule {
+            fleet.bucket_rule(rule).await;
+        }
+        let mut up = fleet.start().await;
+        fleet.bucket(&mut up, "first", Some("stall")).await;
+        for seq in [1, 2] {
+            fleet.after(every / 4);
+            fleet.watched(&mut up, seq, TRACKED).await;
+        }
+        fleet.after(every / 2 - 5);
+        let again = Some("stall still open");
+        fleet.bucket(&mut up, "second", again).await;
+        fleet.after(every / 2);
+        fleet.bucket(&mut up, "soon", None).await;
+
+        // Two and a half intervals less a second since the last message, two since the last
+        // report.
+        fleet.after(2 * every - 1);
+        fleet.watched(&mut up, 3, TRACKED).await;
+        fleet.after(1);
+        fleet.watched(&mut up, 4, "no active stall").await;
+        fleet.bucket(&mut up, "anew", Some("stall")).await;
+        assert!(fleet.attempts.try_recv().is_err());
+    }
+}
+
+/// A report is judged by the interval that the rules have then. A shorter one does not end the
+/// stall before the watcher has reported by it.
+#[tokio::test]
+async fn a_changed_interval_holds_for_the_next_report_of_a_bucket() {
+    const DAY: i64 = 86_400;
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.bucket_rule("30d").await;
+    let mut up = fleet.start().await;
+    fleet.bucket(&mut up, "first", Some("stall")).await;
+    fleet.after(3 * DAY);
+    fleet.bucket_rule("1d").await;
+    fleet.watched(&mut up, 1, TRACKED).await;
+    let again = Some("stall still open");
+    fleet.bucket(&mut up, "by-day", again).await;
+    fleet.after(DAY);
+    fleet.bucket_rule("30d").await;
+    fleet.bucket(&mut up, "longer", None).await;
+}
+
+/// The longest interval that the rules take ends at no stamp, and is not cut.
+#[tokio::test]
+async fn a_bucket_with_the_longest_interval_stays_tracked() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.bucket_rule("9999999d").await;
+    let mut up = fleet.start().await;
+    fleet.bucket(&mut up, "first", Some("stall")).await;
+    fleet.after(300 * 365 * 86_400);
+    fleet.watched(&mut up, 1, TRACKED).await;
+    fleet.bucket(&mut up, "centuries-later", None).await;
+}
+
+/// The title says the store, the level, the share, the limit, the growth, the time left and the
+/// largest streams, as far as the watcher knows them.
+#[tokio::test]
+async fn a_full_hub_store_says_how_full_it_is_and_what_fills_it() {
+    const THREE: &str = "; largest: KV_doc_state 21.5 GB, EVT 15.0 GB, KV_doc_forge 9.7 GB";
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    for (n, (name, want, largest)) in [
+        (
+            "file-high",
+            "file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left",
+            THREE,
+        ),
+        (
+            "file-critical",
+            "file store critical: 93% of 68.7 GB used, grows 11.8 GB an hour, less than 1h left",
+            THREE,
+        ),
+        (
+            "file-critical-below-the-first-share",
+            "file store critical: 50% of 68.7 GB used, grows 8.6 GB an hour, 4h left",
+            "; largest: KV_doc_state 21.5 GB, EVT 8.6 GB",
+        ),
+        (
+            "growth-rounded-up",
+            "file store critical: 99% of 68.7 GB used, grows 1 B an hour, 2h left",
+            THREE,
+        ),
+        (
+            "file-shrinks",
+            "file store high: 70% of 68.7 GB used, shrinks 1.1 GB an hour",
+            THREE,
+        ),
+        (
+            "growth-not-measured",
+            "file store high: 70% of 68.7 GB used, growth not measured yet",
+            THREE,
+        ),
+        (
+            "memory-critical-over-its-limit",
+            "memory store critical: 125% of 4.3 GB used, grows 1.1 GB an hour, full",
+            "; largest: KV_lease 5.4 GB",
+        ),
+        (
+            "memory-high-no-stream-known",
+            "memory store high: 75% of 4.3 GB used, not growing",
+            "",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = v9_example(&format!("hub-store-{name}"), name);
+        // Each is a crossing of its own.
+        event["body"]["since"] = json!(format!("20270101T16390{n}Z"));
+        fleet.inject_stall(&event);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(sent.title, format!("stall: hub {want}{largest}"), "{name}");
+    }
+}
+
+/// One message for a crossing of a store and level: none for a report of the same crossing with
+/// other figures, and no reminder. Another store, another level and a later crossing are told.
+#[tokio::test]
+async fn each_crossing_of_the_hub_store_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let first = v9_example("hub-store-file-high", "first");
+    let change = |id: &str, field: &str, value: Value| {
+        let mut event = first.clone();
+        event["env"]["id"] = json!(id);
+        event["body"][field] = value;
+        event
+    };
+    let figures = change("figures", "used_bytes", json!(50_000_000_000_u64));
+    for (event, told) in [
+        (&first, true),
+        (&figures, false),
+        (&change("memory", "store", json!("memory")), true),
+        (&v9_example("hub-store-file-critical", "critical"), true),
+        (&change("later", "since", json!("20270102T163900Z")), true),
+    ] {
+        let id = event["env"]["id"].as_str().unwrap();
+        fleet.inject_stall(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await.is_some(), told, "{id}");
+        if told {
+            assert!(fleet.attempts.recv().await.is_some());
+        }
+    }
+    for seq in [1, 2] {
+        fleet.after(86_400);
+        fleet.watched(&mut up, seq, "no active stall").await;
+    }
+
+    // Also after a restart.
+    up.stop().await;
+    let mut up = fleet.start().await;
+    let mut replay = first.clone();
+    replay["env"]["id"] = json!("replay");
+    fleet.inject_stall(&replay);
+    assert_eq!(handled(&mut up, "replay").await, Handled::Done);
+    assert_eq!(fleet.item("replay").await, None);
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// Stream names that do not fit in the title follow it whole, in the same message.
+#[tokio::test]
+async fn long_stream_names_of_the_hub_store_are_not_cut() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "long-names");
+    let mut names = Vec::new();
+    for (n, size) in ["21.5 GB", "15.0 GB", "9.7 GB"].into_iter().enumerate() {
+        let name = format!("{n}{}", "s".repeat(254));
+        event["body"]["largest"][n]["stream"] = json!(name);
+        names.push(format!("{name} {size}"));
+    }
+    fleet.inject_stall(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    let title = "stall: hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left";
+    let want = format!("{title}\nLargest streams: {}", names.join(", "));
+    assert_eq!(sent.title, want);
+}
+
+/// An event that waited in the watcher's outbox for longer than the hub holds one is told, once.
+/// Its record takes no field that the contract does not name.
+#[tokio::test]
+async fn a_late_hub_store_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "late");
+    event["body"]["since"] = json!("20261218T000000Z");
+    event["body"]["tasks"] = json!("not of this kind");
+    fleet.after(20 * 86_400);
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+    let hub = fleet.notifier();
+    let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
+    assert_eq!(told.len(), 1);
+    let record = hub.doc_get(&told[0]).await.unwrap().unwrap().value;
+    assert_eq!(record["key"], "hub_store:file:high");
+    assert_eq!(record.get("tasks"), None);
+
+    event["env"]["id"] = json!("late-again");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late-again").await, Handled::Done);
+    assert_eq!(fleet.item("late-again").await, None);
+}
+
+#[tokio::test]
+async fn a_hub_store_since_no_time_is_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "no-time");
+    event["body"]["since"] = json!("20261399T000000Z");
+    fleet.inject_stall(&event);
+    let outcome = handled(&mut up, "no-time").await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+}
+
+/// The spaces of a command can be part of an argument, and a secret in it is masked.
+#[tokio::test]
+async fn a_held_train_keeps_the_spaces_of_its_command() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let command = "hgl-ai rules set lander.figures.red_builds 63 --reason 'red  build'";
+    let mut event = v9_example("train-held", "spaces");
+    event["body"]["command"] = json!(command);
+    fleet.inject_stall(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(
+        title.ends_with(&format!("\nTo go on: {command}")),
+        "{title}"
+    );
+
+    let secret = ["ghp_", &"a1B2".repeat(9)].concat();
+    event["env"]["id"] = json!("secret");
+    event["body"]["command"] = json!(format!("hgl-ai rules set --token {secret}"));
+    event["body"]["since"] = json!("20270101T092300Z");
+    fleet.inject_stall(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(
+        title.contains("To go on: hgl-ai") && !title.contains(&secret),
+        "{title}"
+    );
+}
+
+/// Another figure is another stall, and the command is shown whole under the title.
+#[tokio::test]
+async fn a_held_train_is_told_with_its_command() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    for (name, limit) in [
+        ("train-held", 24),
+        ("train-held-figure-raised-too-little", 40),
+    ] {
+        let event = v9_example(name, name);
+        fleet.inject_stall(&event);
+        let want = format!(
+            "stall: demo train held by the red build limit since 20270101T082300Z: \
+             20 spent, next step 43, limit {limit}\nTo go on: {}",
+            event["body"]["command"].as_str().unwrap()
+        );
+        assert_eq!(fleet.attempts.recv().await.unwrap().title, want);
+    }
+}
+
+/// The checks are of v6: v4 lets a further field of a disk stall be anything.
+#[tokio::test]
+async fn a_v4_disk_stall_is_not_held_to_the_checks_of_v6() {
+    let path =
+        "watcher/evt.watcher.stall.v6.examples/reader-bad/disk-over-budget-within-budget.json";
+    let mut event: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
+    event["env"]["v"] = json!(4);
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "stall-disk-host-a-2").await, Handled::Done);
+}
+
+#[tokio::test]
+async fn the_new_kinds_of_v6_say_what_they_are_about() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    for (name, title) in [
+        (
+            "version-drift",
+            "stall: bridge versions differ since 20261230T201500Z: host-a 9f03a7e5, host-b 4be1c0d2",
+        ),
+        (
+            "test-queue-idle",
+            "stall: 12 test run(s) waiting on host-b beside 3 free slot(s) since 20261230T101500Z",
+        ),
+        (
+            "turns-at-limit",
+            "stall: 3 turn(s) on host-a ended at the time limit within 4h \
+             (number reached 20261231T104500Z): demo#12, demo#15",
+        ),
+    ] {
+        fleet.inject_stall(&v6_example(name));
+        assert_eq!(fleet.attempts.recv().await.unwrap().title, title);
+    }
+}
+
+/// Without tasks the title ends with the time.
+#[tokio::test]
+async fn turns_at_the_limit_without_tasks_name_none() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet.inject_stall(&v6_example("turns-at-limit-without-tasks"));
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(
+        title.ends_with("(number reached 20261231T104500Z)"),
+        "{title}"
+    );
+}
+
+/// One message for a crossing on a host: not for the same event, nor for another event of
+/// the same crossing, also after the repeat wait and quiet `watch` cycles.
+#[tokio::test]
+async fn turns_at_the_limit_are_told_once_for_each_host_and_crossing() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let first = v6_example("turns-at-limit");
+    let id = first["env"]["id"].as_str().unwrap();
+    fleet.inject_stall(&first);
+    assert_eq!(handled(&mut up, id).await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+
+    // The hub can store an event twice under its id.
+    let again = fleet.inject_stall(&first);
+    up.running
+        .wait(|s| s.handled.iter().any(|(at, ..)| *at == again))
+        .await;
+    let mut more = first.clone();
+    more["env"]["id"] = json!("same-crossing");
+    more["body"]["turns"] = json!(4);
+    fleet.inject_stall(&more);
+    assert_eq!(handled(&mut up, "same-crossing").await, Handled::Done);
+
+    for (n, tick) in ["turns-tick-1", "turns-tick-2"].into_iter().enumerate() {
+        fleet.after(30_000);
+        fleet.stall_tick(tick, "watch", n as u64 + 1, 300).await;
+        assert_eq!(handled(&mut up, tick).await, Handled::Done);
+    }
+    more["env"]["id"] = json!("same-crossing-later");
+    fleet.inject_stall(&more);
+    assert_eq!(handled(&mut up, "same-crossing-later").await, Handled::Done);
+    for quiet in ["same-crossing", "same-crossing-later"] {
+        assert_eq!(fleet.item(quiet).await, None);
+    }
+
+    // Another host, and another crossing on the first one in the same second.
+    let mut other = first.clone();
+    other["env"]["id"] = json!("other-host");
+    other["body"]["host"] = json!("host-b");
+    let mut crossing = first.clone();
+    crossing["env"]["id"] = json!("next-crossing");
+    crossing["body"]["turn"] = json!("20261231T084501Z-host-a-impl-demo-16-1-1");
+    for (id, event, host) in [
+        ("other-host", &other, "host-b"),
+        ("next-crossing", &crossing, "host-a"),
+    ] {
+        fleet.inject_stall(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        // The next message is this one, so nothing before it was sent twice.
+        let title = fleet.attempts.recv().await.unwrap().title;
+        assert!(
+            title.starts_with(&format!("stall: 3 turn(s) on {host} ")),
+            "{title}"
+        );
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// One that was not urgent is not told, so it is told where the rules make it urgent.
+#[tokio::test]
+async fn turns_at_the_limit_that_were_not_urgent_can_be_told_later() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let rules = fleet.bus.connect("rules");
+    let mut event = v6_example("turns-at-limit");
+    for (id, kind) in [("quiet", "disk"), ("told", "turns_at_limit")] {
+        let row = json!({ "event": stall::KIND, "when": { "kind": [kind] } });
+        let now = rules.doc_get(RULES).await.unwrap().unwrap();
+        let urgent = json!({ "urgent": [row] });
+        rules.doc_update(RULES, urgent, now.revision).await.unwrap();
+        event["env"]["id"] = json!(id);
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+    }
+    assert_eq!(fleet.item("quiet").await, None);
+    assert!(fleet.attempts.recv().await.is_some());
+    fleet.settled("told", "sent", "").await;
+}
+
+/// However many crossings came after it, and after a restart: the record of a crossing goes
+/// only when the hub has long dropped its event.
+#[tokio::test]
+async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v6_example("turns-at-limit");
+    event["body"]["since"] = json!("20261218T000000Z");
+    let first = event["body"]["turn"].clone();
+    for n in 0..300 {
+        let id = format!("crossing-{n}");
+        event["env"]["id"] = json!(id);
+        if n > 0 {
+            event["body"]["turn"] = json!(format!("20261231T084500Z-turn-{n}"));
+        }
+        fleet.inject_stall(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+        assert!(fleet.attempts.recv().await.is_some());
+    }
+    event["body"]["turn"] = first;
+    event["env"]["id"] = json!("replay");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "replay").await, Handled::Done);
+    assert_eq!(fleet.item("replay").await, None);
+    up.stop().await;
+
+    let hub = fleet.notifier();
+    for (days, kept) in [(27, 300), (2, 0)] {
+        fleet.after(days * 86_400);
+        fleet.start().await.stop().await;
+        let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
+        assert_eq!(told.len(), kept);
+    }
+}
+
+/// A replay is not told, however late it comes and is read. Up to 14 days after the crossing
+/// its record is there for as long as the hub holds the replay. After that it is too late.
+#[tokio::test]
+async fn a_replay_that_is_read_after_a_long_stop_is_not_told() {
+    // The days after the crossing on which the replay comes, and on which the unit starts.
+    for (comes, starts, kept) in [(14, 27, 1), (15, 28, 1), (28, 30, 0), (60, 60, 0)] {
+        let mut fleet = Fleet::new(&[]).await;
+        let mut up = fleet.start().await;
+        let mut event = v6_example("turns-at-limit");
+        event["env"]["id"] = json!("first");
+        event["body"]["since"] = json!("20261218T000000Z");
+        fleet.inject_stall(&event);
+        assert!(fleet.attempts.recv().await.is_some());
+        assert_eq!(handled(&mut up, "first").await, Handled::Done);
+        up.stop().await;
+
+        fleet.after(comes * 86_400);
+        event["env"]["id"] = json!("replay");
+        fleet.inject_stall(&event);
+        fleet.after((starts - comes) * 86_400);
+        let mut up = fleet.start().await;
+        assert_eq!(handled(&mut up, "replay").await, Handled::Done);
+        let told = fleet.notifier().doc_keys(stall::TOLD_PREFIX).await.unwrap();
+        assert_eq!(told.len(), kept, "{comes} {starts}");
+        assert_eq!(fleet.item("replay").await, None, "{comes} {starts}");
+        assert!(fleet.attempts.try_recv().is_err());
+        up.stop().await;
+    }
+}
+
+/// The watcher can count a turn again when its first end is no longer on record. A crossing at
+/// the same turn is then a new one, and is told once although the first is still recorded.
+#[tokio::test]
+async fn a_crossing_at_a_turn_that_counts_again_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let (mut first, _) = with_long_tasks(60);
+    first["env"]["id"] = json!("first");
+    first["body"]["turn"] = json!("20261217T220000Z-host-a-impl-demo-15-1-1");
+    first["body"]["since"] = json!("20261218T000000Z");
+    first["body"]["turns"] = json!(60);
+    first["body"]["limit"]["turns"] = json!(60);
+    let mut second = first.clone();
+    second["env"]["id"] = json!("second");
+    second["body"]["since"] = json!("20270102T000000Z");
+    second["body"]["tasks"][59]["issue"] = json!(8);
+
+    let mut ids = Vec::new();
+    for (event, days) in [(&first, 15), (&second, 1)] {
+        let id = event["env"]["id"].as_str().unwrap();
+        fleet.inject_stall(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert!(fleet.item(id).await.is_some(), "{id} is not told");
+        let sent = fleet.attempts.recv().await.unwrap();
+        ids.push(sent.title.rsplit(' ').next().unwrap().to_owned());
+
+        // The same event once more, and the same crossing under another event ID.
+        let again = fleet.inject_stall(event);
+        up.running
+            .wait(|s| s.handled.iter().any(|(at, ..)| *at == again))
+            .await;
+        let replay = format!("{id}-replay");
+        let mut copy = event.clone();
+        copy["env"]["id"] = json!(replay);
+        fleet.inject_stall(&copy);
+        assert_eq!(handled(&mut up, &replay).await, Handled::Done);
+        assert_eq!(fleet.item(&replay).await, None);
+
+        up.stop().await;
+        fleet.after(days * 86_400);
+        up = fleet.start().await;
+    }
+
+    // Late replays of both, after a restart.
+    for (event, replay) in [(&first, "first-late"), (&second, "second-late")] {
+        let mut copy = event.clone();
+        copy["env"]["id"] = json!(replay);
+        fleet.inject_stall(&copy);
+        assert_eq!(handled(&mut up, replay).await, Handled::Done);
+        assert_eq!(fleet.item(replay).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // Each message names its own tasks.
+    assert_ne!(ids[0], ids[1]);
+    for (id, event) in ids.iter().zip([&first, &second]) {
+        let all = stall::show_tasks(&fleet.notifier(), id).await.unwrap();
+        assert_eq!(all.unwrap().value["tasks"], event["body"]["tasks"]);
+    }
+}
+
+#[tokio::test]
+async fn turns_at_the_limit_since_no_time_are_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v6_example("turns-at-limit");
+    event["env"]["id"] = json!("no-time");
+    event["body"]["since"] = json!("20261399T000000Z");
+    fleet.inject_stall(&event);
+    let outcome = handled(&mut up, "no-time").await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+}
+
+/// `turns-at-limit` with `count` tasks of the longest repository names, and how each is shown.
+pub fn with_long_tasks(count: usize) -> (Value, Vec<String>) {
+    let repo = |n: usize| format!("{n:03}{}", "r".repeat(97));
+    let mut event = v6_example("turns-at-limit");
+    event["env"]["id"] = json!(format!("tasks-{count}"));
+    event["body"]["turn"] = json!(format!("20261231T084500Z-tasks-{count}"));
+    let task = |n| json!({ "repo": repo(n), "issue": 7 });
+    event["body"]["tasks"] = (0..count).map(task).collect();
+    (
+        event,
+        (0..count).map(|n| format!("{}#7", repo(n))).collect(),
+    )
+}
+
+/// Tasks that do not fit in the title follow it whole. Where they are too many for a channel,
+/// the message names the command that shows all.
+#[tokio::test]
+async fn the_tasks_of_turns_at_the_limit_are_not_cut() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    for (count, listed) in [(2, 2), (60, 22)] {
+        let (event, tasks) = with_long_tasks(count);
+        fleet.inject_stall(&event);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(
+            sent.headline(),
+            "stall: 3 turn(s) on host-a ended at the time limit within 4h \
+             (number reached 20261231T104500Z)"
+        );
+        let line = sent.title.lines().nth(1).unwrap();
+        let shown = format!("Tasks: {}", tasks[..listed].join(", "));
+        let rest = line.strip_prefix(&shown).unwrap();
+        if count == listed {
+            assert_eq!(rest, "");
+            continue;
+        }
+        let more = format!(", and {} more, see hgl-ai notifier tasks ", count - listed);
+        let id = rest.strip_prefix(&more).unwrap();
+        assert!(stall::is_told_id(id));
+        assert_eq!(
+            handled(&mut up, &format!("tasks-{count}")).await,
+            Handled::Done
+        );
+        let all = stall::show_tasks(&fleet.notifier(), id).await.unwrap();
+        let all = all.unwrap();
+        assert_eq!(all.text, tasks.join("\n"));
+        assert_eq!(all.value["tasks"], event["body"]["tasks"]);
+    }
+    let none = stall::show_tasks(&fleet.notifier(), "0123456789abcdef").await;
+    assert!(none.unwrap().is_none());
 }

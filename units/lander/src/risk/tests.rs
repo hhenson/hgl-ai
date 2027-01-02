@@ -30,6 +30,7 @@ impl At {
         let doc = example("asked-for-a-landing");
         let read = &doc["read"];
         Self {
+            gap: None,
             key: key("demo", 40).unwrap(),
             revision: Revision(1),
             issues: within(read, "acme/demo", 40).collect(),
@@ -44,10 +45,26 @@ fn all_issues() -> Issues {
         .into()
 }
 
+pub(crate) fn opened_read() -> Read<'static> {
+    static ISSUES: LazyLock<Issues> = LazyLock::new(all_issues);
+    static SEEN: Seen = Seen {
+        high: Issues::new(),
+        sensitive: Issues::new(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    Read {
+        events: &[],
+        issues: &ISSUES,
+        seen: &SEEN,
+    }
+}
+
 fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> Result<Labels> {
     let high = high.iter().map(|(repo, n)| (short(repo), *n)).collect();
     let seen = Seen {
         high,
+        sensitive: Issues::new(),
         stay,
         after: 0,
     };
@@ -67,7 +84,7 @@ fn plain(doc: &Value) -> Result<Labels> {
 
 fn any_high(labels: &Labels) -> bool {
     let all = [&labels.issue, &labels.pr].into_iter();
-    all.chain(&labels.closing).any(|s| s.high)
+    all.chain(&labels.closing).any(|s| s.high.is_some())
 }
 
 /// Every example of the contract, by what this reader makes of it.
@@ -136,7 +153,7 @@ fn each_contract_example_is_read_or_gives_no_credit() {
 fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
     let doc = example("second-closing-issue-high");
     let labels = plain(&doc).unwrap();
-    assert!(any_high(&labels) && !labels.issue.high && !labels.pr.high);
+    assert!(any_high(&labels) && labels.issue.high.is_none() && labels.pr.high.is_none());
     assert!(labels.subjects.contains(&("demo".into(), 41)));
     // The task counts by itself, also where the change closes nothing.
     let mut alone = example("closes-nothing");
@@ -146,7 +163,7 @@ fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
             s["transitions"]["latest"] = json!([]);
         }
     }
-    assert!(plain(&alone).unwrap().issue.high);
+    assert!(plain(&alone).unwrap().issue.high.is_some());
     // The pull request's own number is never its task.
     alone["read"]["task"] = Value::Null;
     alone["read"]["complete"] = json!(false);
@@ -176,6 +193,71 @@ fn every_closing_issue_but_the_task_is_named() {
         {"named":now,"is":"issue","to":now},
     ]);
     assert!(of(&doc).is_empty());
+}
+
+/// hgl-ai#7707: a second closing issue was `risk:sensitive` and is ordinary now.
+#[test]
+fn a_closing_issue_that_was_sensitive_once_still_counts() {
+    let mut base = example("asked-for-a-landing");
+    for s in base["read"]["subjects"].as_array_mut().unwrap() {
+        if s["number"] == 41 {
+            s["labels"]["names"] = json!(["risk:ordinary"]);
+            s["transitions"]["latest"] = json!([]);
+        }
+    }
+    let sensitive = |doc: &Value| {
+        let labels = plain(doc).unwrap();
+        assert!(!any_high(&labels) && labels.issue.sensitive.is_none());
+        assert!(labels.pr.sensitive.is_none());
+        labels.closing[0].sensitive.clone()
+    };
+    let said = |when: &str| {
+        let on = "closing issue #41, which no removal clears";
+        Some(format!("risk:sensitive {when} {on}"))
+    };
+    assert_eq!(sensitive(&base), None);
+    let mut on = base.clone();
+    on["read"]["subjects"][2]["labels"]["names"] = json!(["Risk:Sensitive"]);
+    assert_eq!(sensitive(&on), said("on"));
+    // Nobody takes it back, the owner neither.
+    for owner in [true, false] {
+        let mut doc = base.clone();
+        doc["read"]["subjects"][2]["transitions"]["latest"] = json!([{
+            "label":"Risk:Sensitive","action":"removed","id":9,
+            "at":"2026-12-21T12:00:00Z","actor":{"id":8,"login":"who","owner":owner}}]);
+        assert_eq!(sensitive(&doc), said("earlier on"), "{owner}");
+    }
+    let mut kept = base.clone();
+    let row = json!({"full_repo":"acme/demo","number":41,"label":"risk:sensitive"});
+    kept["seen"] = json!({"labels":[row],"whole":true});
+    assert_eq!(sensitive(&kept), said("earlier on"));
+    // An event showed it, and the document has no trace.
+    let issues = all_issues();
+    let seen = Seen {
+        high: Issues::new(),
+        sensitive: [("demo".to_owned(), 41)].into(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    let now: Read<'_> = Read {
+        events: &[],
+        issues: &issues,
+        seen: &seen,
+    };
+    let labels = judge(&base, target(), "acme/demo", &now).unwrap();
+    assert_eq!(labels.closing[0].sensitive, said("earlier on"));
+    assert!(labels.issue.sensitive.is_none());
+    // The memory left out a row of any label.
+    let mut cut = base.clone();
+    cut["seen"] = json!({"labels":[],"whole":false});
+    let labels = plain(&cut).unwrap();
+    assert_eq!(labels.closing[0].sensitive, said("possible earlier on"));
+    // An unknown history is one cause, not two.
+    let mut unread = base.clone();
+    unread["read"]["complete"] = json!(false);
+    unread["read"]["subjects"][2]["transitions"] = json!({"state":"unknown","reason":"cut"});
+    let labels = plain(&unread).unwrap();
+    assert!(labels.closing[0].high.is_some() && labels.closing[0].sensitive.is_none());
 }
 
 /// v2: only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
@@ -245,11 +327,11 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
     assert!(!any_high(&plain(&doc).unwrap()));
     doc["seen"] = json!({"labels":[],"whole":false});
     let labels = plain(&doc).unwrap();
-    assert!(labels.pr.high && labels.issue.high);
+    assert!(labels.pr.high.is_some() && labels.issue.high.is_some());
     // The owner's removal on record can be older than what did not fit, and
     // than a sighting that states no record. Other labels hold nothing back.
     let base = example("asked-for-a-landing");
-    assert!(!plain(&base).unwrap().closing[0].high);
+    assert!(plain(&base).unwrap().closing[0].high.is_none());
     let row = |label: &str| json!({"full_repo":"acme/demo","number":41,"label":label});
     for (seen, high) in [
         (json!({"labels":[],"whole":false}), true),
@@ -259,7 +341,7 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         let mut doc = base.clone();
         doc["seen"] = seen;
         let labels = plain(&doc).unwrap();
-        assert_eq!(labels.closing[0].high, high, "{}", doc["seen"]);
+        assert_eq!(labels.closing[0].high.is_some(), high, "{}", doc["seen"]);
     }
     // What did not fit has an order: a removal from there on is later. No
     // empty history clears anything then.
@@ -268,8 +350,8 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         let mut doc = since.clone();
         edit(&mut doc);
         let labels = plain(&doc).unwrap();
-        assert!(labels.pr.high && labels.issue.high);
-        labels.closing[0].high
+        assert!(labels.pr.high.is_some() && labels.issue.high.is_some());
+        labels.closing[0].high.is_some()
     };
     assert!(!from(&|_| {}));
     assert!(!from(&|d| d["seen"]["from"] = json!(344)));
@@ -281,7 +363,153 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         "linked-issue-high-by-a-webhook-after-a-restart",
         "seen-label-did-not-fit-after-a-restart",
     ] {
-        assert!(plain(&example(name)).unwrap().closing[0].high, "{name}");
+        assert!(
+            plain(&example(name)).unwrap().closing[0].high.is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// hgl-ai#7264: why risk-high counts on each subject, and what ends it.
+#[test]
+fn a_risk_that_counts_names_its_subject_and_its_end() {
+    let mut base = example("asked-for-a-landing");
+    for s in base["read"]["subjects"].as_array_mut().unwrap() {
+        s["labels"]["names"] = json!([]);
+        s["transitions"]["latest"] = json!([]);
+    }
+    let said = |number: u64, seen: bool, edit: &dyn Fn(&mut Value, usize)| {
+        let mut doc = base.clone();
+        let subjects = doc["read"]["subjects"].as_array().unwrap();
+        let at = subjects.iter().position(|s| s["number"] == number);
+        edit(&mut doc, at.unwrap());
+        let seen = seen.then_some(("demo", number));
+        let labels = judged(&doc, Stay::Opened, seen.as_slice(), &[]).unwrap();
+        assert_eq!(labels.task, "#12");
+        match number {
+            40 => labels.pr.high,
+            12 => labels.issue.high,
+            _ => labels.closing[0].high.clone(),
+        }
+    };
+    let on = |doc: &mut Value, at: usize| {
+        doc["read"]["subjects"][at]["labels"]["names"] = json!(["Risk-High"]);
+    };
+    let unread = |doc: &mut Value, at: usize| {
+        doc["read"]["complete"] = json!(false);
+        let unknown = json!({"state":"unknown","reason":"cut"});
+        doc["read"]["subjects"][at]["transitions"] = unknown;
+    };
+    let lost = |doc: &mut Value, _: usize| doc["seen"] = json!({"labels":[],"whole":false});
+    for (number, name) in [(40, "PR #40"), (12, "task #12"), (41, "closing issue #41")] {
+        let is = |seen, edit: &dyn Fn(&mut Value, usize), why: String| {
+            assert_eq!(said(number, seen, edit), Some(why));
+        };
+        assert_eq!(said(number, false, &|_, _| {}), None);
+        let why = format!("risk-high on {name}, until the owner removes it");
+        is(false, &on, why);
+        let earlier = format!("risk-high seen or possible earlier on {name}");
+        let why = format!("{earlier}, until the owner adds it and removes it again");
+        is(true, &|_, _| {}, why);
+        is(false, &lost, format!("{earlier}, which no removal clears"));
+        let unknown = format!("unknown label history of {name}");
+        let read = "the forge reads the history whole";
+        let why =
+            format!("{unknown}, until {read} with no risk-high that the owner did not remove");
+        is(false, &unread, why);
+        let recorded = "a removal of risk-high by the owner is on record";
+        is(
+            true,
+            &unread,
+            format!("{unknown}, until {recorded} and {read}"),
+        );
+        // The conditions add up.
+        let remembers = |doc: &mut Value, _: usize| {
+            let row = json!({"full_repo":"acme/demo","number":number,"label":"risk-high"});
+            doc["seen"] = json!({"labels":[row],"whole":true});
+        };
+        let cut = |doc: &mut Value, _: usize| {
+            doc["seen"] = json!({"labels":[],"whole":false,"from":345});
+        };
+        let both = |doc: &mut Value, at: usize| {
+            remembers(doc, at);
+            doc["seen"]["whole"] = json!(false);
+            doc["seen"]["from"] = json!(345);
+        };
+        let owner = "the owner removes it";
+        let again = "the owner adds it and removes it again";
+        let later = "(record 345 or later)";
+        let accounts = "a read accounts for the risk-high that it remembers";
+        let present = format!("risk-high on {name}");
+        type Edit<'a> = &'a dyn Fn(&mut Value, usize);
+        let cases: [(bool, bool, Edit, String); 9] = [
+            (
+                true,
+                false,
+                &cut,
+                format!("{present}, until {owner} {later}"),
+            ),
+            (
+                true,
+                true,
+                &|_, _| {},
+                format!("{present}, until {owner} and {read}"),
+            ),
+            (
+                true,
+                true,
+                &cut,
+                format!("{present}, until {owner} {later} and {read}"),
+            ),
+            (
+                true,
+                true,
+                &remembers,
+                format!("{present}, until {owner} and {read} and {accounts}"),
+            ),
+            (
+                true,
+                true,
+                &both,
+                format!("{present}, until {owner} {later} and {read} and {accounts}"),
+            ),
+            (
+                true,
+                true,
+                &lost,
+                format!("{present}, which no removal clears"),
+            ),
+            (
+                false,
+                false,
+                &cut,
+                format!("{earlier}, until {again} {later}"),
+            ),
+            (
+                false,
+                false,
+                &remembers,
+                format!("{earlier}, until {again} and {accounts}"),
+            ),
+            (
+                false,
+                true,
+                &both,
+                format!("{unknown}, until {recorded} {later} and {read} and {accounts}"),
+            ),
+        ];
+        for (there, unknown, memory, why) in cases {
+            let edit = |doc: &mut Value, at: usize| {
+                if there {
+                    on(doc, at);
+                }
+                if unknown {
+                    unread(doc, at);
+                }
+                memory(doc, at);
+            };
+            is(false, &edit, why);
+        }
     }
 }
 
@@ -351,10 +579,11 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
     }
     let seen = Seen {
         high: Issues::new(),
+        sensitive: Issues::new(),
         stay: Stay::Opened,
         after: 0,
     };
-    let unread = Read {
+    let unread: Read<'_> = Read {
         events: &[],
         issues: &Issues::new(),
         seen: &seen,
@@ -408,12 +637,13 @@ fn a_moved_issue_needs_the_events_under_both_names() {
     let doc = example("closing-issue-was-moved");
     let seen = Seen {
         high: Issues::new(),
+        sensitive: Issues::new(),
         stay: Stay::Opened,
         after: 0,
     };
     let both = [("demo".to_owned(), 17), ("tools".to_owned(), 5)];
     for one in &both {
-        let now = Read {
+        let now: Read<'_> = Read {
             events: &[],
             issues: &[one.clone()].into(),
             seen: &seen,
@@ -445,16 +675,7 @@ fn the_pull_request_is_never_its_own_task() {
     assert_eq!(why, "the task is the pull request itself");
     doc["read"]["task"] = Value::Null;
     doc["read"]["complete"] = json!(false);
-    let seen = Seen {
-        high: Issues::new(),
-        stay: Stay::Opened,
-        after: 0,
-    };
-    let now = Read {
-        events: &[],
-        issues: &all_issues(),
-        seen: &seen,
-    };
+    let now = opened_read();
     let t = Target {
         issue: 40,
         ..target()
@@ -622,17 +843,7 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
     let lander = hub.connect("lander");
     let doc = example("asked-for-a-landing");
     let name = "doc.forge.risk.demo.40";
-    let seen = Seen {
-        high: Issues::new(),
-        stay: Stay::Opened,
-        after: 0,
-    };
-    let issues = all_issues();
-    let read = Read {
-        events: &[],
-        issues: &issues,
-        seen: &seen,
-    };
+    let read = opened_read();
     let find =
         async |proof: Option<&Proof>| labels(&lander, target(), "acme/demo", &read, proof).await;
     assert!(find(None).await.is_err());
@@ -656,5 +867,119 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
     forge.doc_update(name, doc, revision).await?;
     assert!(find(Some(&good)).await.is_err());
     assert!(at.verify(&lander).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_matching_requested_gaps_hold_a_train_member() -> Result<()> {
+    const UNKNOWN: &str = "a label was seen here, and the history does not account for it";
+    const UNACCOUNTED: &str = "the history does not account for a label that was seen here, \
+        the first of this subject in seen.labels of doc.forge.risk. \
+        The owner has to add and remove that label again on the forge";
+    // `named` and `first` have the reason that means the first label. By any
+    // other reason the order of the labels says nothing.
+    for outcome in [
+        "same",
+        "order",
+        "named",
+        "first",
+        "changed",
+        "label",
+        "recovered",
+        "refused",
+    ] {
+        let clock = ScriptedClock::at_epoch();
+        let hub = MemoryHub::new(Arc::new(Patient(clock.clone())));
+        hub.rights(&toml::from_str(include_str!(
+            "../../../../contracts/forge/hub.toml"
+        ))?);
+        let forge = hub.connect("forge");
+        let lander = hub.connect("lander");
+        let read = opened_read();
+        let answer = async {
+            let mut requests = forge.requests("forge").await?;
+            let mut revision = None;
+            for n in 1..=2 {
+                let delivery = requests.next().await.unwrap()?;
+                let m = delivery.message.clone().unwrap();
+                delivery.ack().await?;
+                clock.advance(chrono::Duration::seconds(35));
+                if n == 2 && outcome == "refused" {
+                    forge
+                        .answer(&m, Reply::refused("unavailable").body(&m.env.id))
+                        .await?;
+                    break;
+                }
+                let mut doc = example("asked-for-a-landing");
+                if n == 1 || outcome != "recovered" {
+                    doc["read"]["complete"] = json!(false);
+                    let reason = if n == 2 && outcome == "changed" {
+                        "cut"
+                    } else if matches!(outcome, "named" | "first") {
+                        UNACCOUNTED
+                    } else {
+                        UNKNOWN
+                    };
+                    doc["read"]["subjects"][0]["transitions"] =
+                        json!({"state":"unknown","reason":reason});
+                    let [a, b] = match (n, outcome) {
+                        (2, "label") => ["tier-3", "other"],
+                        (2, "order" | "first") => ["other", "tier-2"],
+                        _ => ["tier-2", "other"],
+                    };
+                    // The first row of all is of another subject.
+                    doc["seen"] = json!({"whole":true,"labels":[
+                        {"full_repo":"acme/demo","number":41,"label":"bug"},
+                        {"full_repo":"acme/demo","number":40,"label":a},
+                        {"full_repo":"acme/demo","number":40,"label":b}
+                    ]});
+                }
+                let id = format!("rf-002{n}");
+                doc["read"]["refresh"]["id"] = json!(id);
+                doc["read"]["refresh"]["asks"] = json!([m.env.id]);
+                let name = "doc.forge.risk.demo.40";
+                let rev = match revision {
+                    None => forge.doc_create(name, doc).await?,
+                    Some(old) => forge.doc_update(name, doc, old).await?,
+                };
+                revision = Some(rev);
+                let reply = Reply::value(json!({"revision":rev.0,"refresh":id}));
+                forge.answer(&m, reply.body(&m.env.id)).await?;
+            }
+            std::future::pending::<Result<_>>().await
+        };
+        let lease = clock.now() + chrono::Duration::seconds(120);
+        let proof = train_proof(
+            &lander,
+            target(),
+            "acme/demo",
+            &read,
+            lease,
+            chrono::Duration::seconds(60),
+        );
+        let result = tokio::select! { found = proof => found, never = answer => never? };
+        if outcome == "recovered" {
+            assert_eq!(result?.refresh, "rf-0022");
+        } else {
+            let error = result.err().context("incomplete proof accepted")?;
+            let held = match outcome {
+                "same" | "order" => Some(("other, tier-2", UNKNOWN)),
+                "named" => Some(("tier-2", UNACCOUNTED)),
+                _ => None,
+            };
+            assert_eq!(error.is::<Persistent>(), held.is_some(), "{error:#}");
+            if let Some((names, reason)) = held {
+                let whole = format!(
+                    "PR #40 needs a complete risk read. acme/demo#40 ({names}) \
+                     after two refreshes: {reason}"
+                );
+                assert_eq!(error.to_string(), whole, "{outcome}");
+            } else if matches!(outcome, "changed" | "label" | "first") {
+                assert!(error.to_string().contains("still changing"));
+            } else {
+                assert!(error.to_string().contains("unavailable"));
+            }
+        }
+    }
     Ok(())
 }

@@ -102,11 +102,25 @@ impl Hub for FailOnce {
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_once(request, body).await
+    }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.call(&format!("fetch:{id}"), self.hub.fetch(id)).await
+    }
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
@@ -130,5 +144,8 @@ impl Hub for FailOnce {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<hgl_ai_kit::KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
     }
 }

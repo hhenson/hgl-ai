@@ -6,6 +6,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 pub use store::CxxStore;
 pub(crate) use store::Seed;
+pub use store::rust::RustSeed;
+pub(in crate::exec::local) use store::rust::incremental_bytes;
 
 use crate::build::{CxxStats, CxxUncacheable, Platform};
 use sha2::{Digest as _, Sha256};
@@ -32,7 +34,7 @@ impl Local {
         {
             let layout = self.fetch_layout()?;
             (
-                self.profiled_sources(&layout, sources, logs, cancel)?,
+                self.profiled_sources(ws, &layout, sources, logs, cancel)?,
                 layout.sources,
             )
         } else {
@@ -124,7 +126,7 @@ pub(crate) fn configure(
         env.push((key.into(), value));
     };
     env.retain(|(key, _)| !key.starts_with("CCACHE_"));
-    let Some(tools) = tools.filter(|_| ws.job.is_some()) else {
+    let Some((tools, job)) = tools.zip(ws.job.as_ref()) else {
         set(env, TOOL_ENV, String::new());
         set(env, "CCACHE_DISABLE", "1".into());
         set(env, "CMAKE_CXX_COMPILER_LAUNCHER", String::new());
@@ -155,6 +157,9 @@ pub(crate) fn configure(
         ("CCACHE_MAXSIZE", "32G".into()),
         ("CCACHE_NAMESPACE", format!("{repo}:{}", config.mode)),
         ("CCACHE_COMPILERCHECK", "content".into()),
+        // The checkout and the build folder are below the job, whose path carries the
+        // task's name. ccache makes paths below it relative to the working directory.
+        ("CCACHE_BASEDIR", job.clone()),
         ("CCACHE_TEMPDIR", scratch.into()),
         ("CCACHE_STATSLOG", format!("{scratch}/{LOG}")),
     ] {

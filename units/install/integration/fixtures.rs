@@ -20,6 +20,9 @@ mod mounted;
 mod pins;
 #[path = "tests/reload.rs"]
 mod reload;
+#[cfg(target_os = "linux")]
+#[path = "tests/swept.rs"]
+mod swept;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -62,6 +65,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         remove_hosts: vec![],
         deploy_agents: vec![],
         remove_deploy_agents: vec![],
+        sweep: None,
     };
     let paths = Paths::open(&p)?;
     Ok((dir, p, paths, nats_server(true).unwrap()))
@@ -221,6 +225,97 @@ async fn the_age_of_a_reply_changes_while_the_hub_runs() -> Result<()> {
     run(&p, &manager, Mode::Verify).await?;
     assert_eq!(ages().await?, [600; 3]);
     assert_eq!(manager.starts.get(), 1);
+    Ok(())
+}
+
+/// hgl-ai#8699
+#[tokio::test]
+async fn direct_reads_on_reply_are_enabled_and_verified_without_restart() -> Result<()> {
+    let (dir, mut p, _paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let paths = Paths::open(&p)?;
+    let layout = hub::contracts()?;
+    let keys = Plan::build(&p, &paths, &manager.server, &layout)?.keys;
+    let (_, js) = keys.admin(&manager.url()).await?;
+
+    let reply_cfg = async || -> Result<async_nats::jetstream::stream::Config> {
+        Ok(js.get_stream("REPLY").await?.cached_info().config.clone())
+    };
+    let disable_direct = async || -> Result<()> {
+        let mut cfg = reply_cfg().await?;
+        cfg.allow_direct = false;
+        js.update_stream(&cfg).await?;
+        assert!(!reply_cfg().await?.allow_direct);
+        Ok(())
+    };
+    assert!(reply_cfg().await?.allow_direct);
+
+    // An existing hub with running v3 services: prepare permits it, verify fails without
+    // repairing, and apply enables direct reads on REPLY without a restart or reload across
+    // ReplyAge::Keep (None), an unchanged age, and a changed age.
+    manager
+        .busy
+        .borrow_mut()
+        .push("hgl-v3-bridge.service".into());
+    for (setting, expected_age) in [(None, 7200u64), (Some(7200), 7200), (Some(14400), 14400)] {
+        disable_direct().await?;
+        p.reply_age_seconds = setting;
+
+        run(&p, &manager, Mode::Prepare).await?;
+        assert!(
+            !reply_cfg().await?.allow_direct,
+            "{setting:?}: prepare must not repair"
+        );
+
+        let error = run(&p, &manager, Mode::Verify).await.unwrap_err();
+        assert!(error.to_string().contains("run install apply"), "{error}");
+        assert!(
+            !reply_cfg().await?.allow_direct,
+            "{setting:?}: verify must not repair"
+        );
+
+        run(&p, &manager, Mode::Apply).await?;
+        let cfg = reply_cfg().await?;
+        assert!(
+            cfg.allow_direct,
+            "{setting:?}: apply must enable allow_direct"
+        );
+        assert_eq!(cfg.max_age.as_secs(), expected_age);
+        assert_eq!(cfg.duplicate_window.as_secs(), expected_age);
+        let req = js.get_stream("REQ").await?.cached_info().config.clone();
+        assert_eq!(req.duplicate_window.as_secs(), expected_age);
+
+        run(&p, &manager, Mode::Verify).await?;
+    }
+
+    // Missing::Refuse must fail without repairing even when ReplyAge::Set is passed.
+    disable_direct().await?;
+    let age = std::time::Duration::from_secs(14400);
+    assert!(
+        hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Set(age))
+            .await
+            .is_err()
+    );
+    assert!(!reply_cfg().await?.allow_direct);
+
+    // Missing::Add enables allow_direct even with ReplyAge::Keep, and direct reads work.
+    hub::provision(&js, &layout, Missing::Add(&BTreeSet::new()), ReplyAge::Keep).await?;
+    assert!(reply_cfg().await?.allow_direct);
+    let direct = js
+        .get_stream("REPLY")
+        .await?
+        .direct_get_last_for_subject("_reply.test.none")
+        .await;
+    assert!(
+        matches!(
+            direct,
+            Err(ref e) if e.kind() == async_nats::jetstream::stream::DirectGetErrorKind::NotFound
+        ),
+        "{direct:?}"
+    );
+    assert_eq!(manager.starts.get(), 1);
+    assert_eq!(manager.reloads.get(), 0);
     Ok(())
 }
 
@@ -514,7 +609,14 @@ fn store_files_cannot_replace_jetstream_directories() -> Result<()> {
         let error = Plan::build(&p, &paths, &server, &layout)
             .err()
             .context("accepted file collision")?;
-        assert_eq!(error.to_string(), "file in place of JetStream directory");
+        let at = path.canonicalize()?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unsafe store entry {}: it is a file in place of a JetStream directory",
+                at.display()
+            )
+        );
         assert_eq!(fs::read_to_string(&path)?, "preserve");
         fs::remove_file(&path)?;
         DirBuilder::new().mode(0o700).create(&path)?;
@@ -531,8 +633,12 @@ struct FixtureManager {
     starts: std::cell::Cell<usize>,
     reloads: std::cell::Cell<usize>,
     interrupt: std::cell::Cell<bool>,
+    /// How often the sweep was started.
+    sweeps: std::cell::Cell<usize>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
+    /// The bytes free on the store's disk, where a test states them.
+    free: std::cell::Cell<Option<u64>>,
     busy: std::cell::RefCell<Vec<String>>,
 }
 
@@ -546,8 +652,10 @@ impl FixtureManager {
             starts: Default::default(),
             reloads: Default::default(),
             interrupt: Default::default(),
+            sweeps: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
+            free: Default::default(),
             busy: Default::default(),
         }
     }
@@ -618,7 +726,7 @@ impl Manager for FixtureManager {
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {
-            for role in services() {
+            for role in services().filter(|role| *role != sweep::ROLE) {
                 ensure!(paths.unit(role).is_file(), "missing unit");
             }
         }
@@ -630,12 +738,17 @@ impl Manager for FixtureManager {
     fn capacity(&self, paths: &Paths, _: u64, storage: u64) -> Result<()> {
         paths.managed.check_store(&paths.root)?;
         self.credit.set(storage);
-        Ok(())
+        match self.free.get() {
+            Some(free) => crate::linux::store_fits(&self.profile, storage, free),
+            None => Ok(()),
+        }
     }
     fn control(&self, args: &[&str]) -> Result<String> {
         match args {
             ["daemon-reload"] => ensure!(!self.interrupt.replace(false), "interrupted"),
             ["enable", SERVICE] => self.enabled.set(true),
+            ["enable", sweep::SERVICE] => {}
+            ["start", "--no-block", sweep::SERVICE] => self.sweeps.set(self.sweeps.get() + 1),
             ["is-enabled", SERVICE] if self.enabled.get() => return Ok("enabled".into()),
             ["start" | "restart", SERVICE] => {
                 let paths = Paths::open(&self.profile)?;
@@ -755,8 +868,11 @@ async fn only_authenticated_jetstream_storage_reduces_required_space() -> Result
     run(&p, &manager, Mode::Apply).await?;
     assert_eq!(manager.credit.get(), expected);
     manager.hub.take().unwrap().stop_graceful();
+    crate::managed::BLOCKS.set(Some(u64::MAX));
     run(&p, &manager, Mode::Prepare).await?;
-    assert_eq!(manager.credit.get(), 0);
+    // A stopped hub states no figure, so what its messages occupy counts.
+    let held = manager.credit.get();
+    assert!(held >= expected && held < 2 << 20, "{held}");
     assert_eq!(other.metadata()?.len(), 2 << 20);
     Ok(())
 }
@@ -1007,11 +1123,17 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     assert!(intent.exists() && key.exists());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    // The installer that began the removal knew no sweep.
+    let unit = paths.unit(sweep::ROLE);
+    fs::remove_file(&unit)?;
+    p.sweep = Some(sweep::Settings::of(Some("marker_hours = 48"))?);
     run(&p, &manager, Mode::RecoverRemoval).await?;
+    assert!(!unit.exists() && !paths.root.join(sweep::FILE).exists());
     assert!(!intent.exists() && !key.exists());
     assert!(req.consumer_info("req_bridge~two").await.is_err());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 1);
     run(&p, &manager, Mode::Apply).await?;
+    assert!(unit.exists() && paths.root.join(sweep::FILE).exists());
     assert_eq!(manager.starts.get(), 2);
     Ok(())
 }
@@ -1268,6 +1390,7 @@ async fn running_services_stay_only_if_nothing_needs_a_stop() -> Result<()> {
     let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
     assert_eq!(generation, hub::checked_name(&conf)?);
     found.account = p.account.clone();
+    assert_eq!(found.sweep.take(), Some(Default::default()));
     assert_eq!(toml::to_string(&found)?, toml::to_string(&p)?);
     assert!(profile(dir.path()).is_err());
 
@@ -1572,13 +1695,15 @@ async fn the_consoles_key_can_ask_from_its_own_login() -> Result<()> {
         assert!(runs.get() && creds.join("console.cred").exists());
         drop(pending);
         // Root sets the login apart before this, so none begins until there is a service.
-        console::no_agent(&p.home, "page")?;
+        console::no_agent(&crate::root_of(&p.home), "page")?;
         let apart = by_root.join(hub::login_file("console"));
         fs::write(&apart, "page\n")?;
         fs::set_permissions(&apart, fs::Permissions::from_mode(0o644))?;
-        let said = console::no_agent(&p.home, "page").unwrap_err().to_string();
+        let said = console::no_agent(&crate::root_of(&p.home), "page")
+            .unwrap_err()
+            .to_string();
         assert!(said.contains("the own login of console"), "{said}");
-        console::no_agent(&p.home, "svc")?;
+        console::no_agent(&crate::root_of(&p.home), "svc")?;
         console::hand_over(&host, "console", &handover(&key), control)?;
         console::hand_over(&host, "console", &handover(&key), control)?;
     }
@@ -1760,7 +1885,7 @@ async fn the_releases_key_is_never_in_the_hubs_login_and_joins_a_running_hub() -
             Ok(crate::sys::Output::success(said))
         }
     }
-    let busy = crate::components::busy_beside(&Runs, &p.home)?;
+    let busy = crate::components::busy_beside(&Runs, &crate::root_of(&p.home), &p.home)?;
     assert!(
         busy.len() == 1 && busy[0].starts_with("release "),
         "{busy:?}"

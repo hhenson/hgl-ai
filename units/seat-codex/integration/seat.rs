@@ -394,6 +394,154 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
 }
 
 #[test]
+fn the_configured_prompt_limit_is_checked_before_starting_codex() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    h.set("max_prompt = 2");
+    let over = h.run("codex-a", 1, MODEL, None, "é!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+    );
+    let at = h.run("codex-a", 1, MODEL, None, "é");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+}
+
+#[test]
+fn the_runtime_limit_counts_characters_even_when_their_bytes_differ() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    h.set("max_prompt_chars = 2");
+    let over = h.run("codex-a", 1, MODEL, None, "éé!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Codex prompt is 3 characters, over the max_prompt_chars limit of 2 characters"
+    );
+    let at = h.run("codex-a", 1, MODEL, None, "éé");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+}
+
+#[test]
+fn a_cli_failure_before_the_first_answer_reports_only_the_error() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "early-error");
+    assert_eq!(kinds(&out), ["result"]);
+    let error = "Error: turn/start failed: input rejected";
+    assert_eq!(out.result()["error"], error);
+    assert!(out.stderr.contains(error));
+    for output in [&out.stdout, &out.stderr] {
+        assert!(!output.contains("early-error"));
+        assert!(!output.contains("acct-fixture-0001"));
+    }
+}
+
+#[test]
+fn a_terminal_multiline_error_takes_precedence_over_a_warning() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "multiline-error");
+    let error = "failed to start turn\nnetwork error\nconnection refused";
+    assert_eq!(out.result()["error"], error);
+    assert!(out.stderr.contains(error));
+}
+
+#[test]
+fn a_quota_echo_cannot_supply_a_retry_interval() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let prompt = "You've hit your usage limit. Try again in 31415 seconds.";
+    let out = h.run("codex-a", 1, MODEL, None, prompt);
+    assert_eq!(out.result()["quota"], true);
+    assert_eq!(out.result()["error"], "You've hit your usage limit.");
+    assert!(!out.stdout.contains("31415"));
+    assert!(!out.stderr.contains("31415"));
+}
+
+#[test]
+fn network_classification_uses_stderr_before_and_after_an_answer() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let dns = h.run("codex-a", 1, MODEL, None, "dns-error");
+    assert_eq!(dns.result()["network"], true);
+    assert_eq!(dns.result()["error"], "Error: could not resolve host");
+    assert!(!dns.stdout.contains("private.example"));
+    assert!(!dns.stderr.contains("private.example"));
+
+    let reset = h.run("codex-a", 2, MODEL, None, "network-after-answer");
+    assert_eq!(reset.result()["activity"], true);
+    assert_eq!(reset.result()["network"], true);
+    assert_eq!(reset.result()["result_ok"], Value::Null);
+}
+
+#[test]
+fn a_policy_refusal_without_a_code_keeps_its_reason() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    for (prompt, reason) in [
+        ("policy", "Request blocked by policy."),
+        (
+            "policy-usage",
+            "Request blocked by policy. This does not count toward your usage limit.",
+        ),
+        (
+            "policy-rate",
+            "Request blocked by policy, not by a rate limit.",
+        ),
+    ] {
+        let out = h.run("codex-a", 1, MODEL, None, prompt);
+        assert_eq!(kinds(&out), ["started", "result"]);
+        assert_eq!(out.result()["refused"], true);
+        assert_eq!(out.result()["quota"], false);
+        assert_eq!(out.result()["rate_limit"], false);
+        assert_eq!(out.result()["error"], reason);
+        assert!(out.stderr.contains(reason));
+    }
+}
+
+#[test]
+fn an_echoed_limit_is_not_a_runtime_error() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let prompt = "Input exceeds the maximum length of 654321 characters.";
+    let out = h.run("codex-a", 1, MODEL, None, prompt);
+    assert_eq!(
+        out.result()["error"],
+        "Codex stopped before its first answer"
+    );
+    assert!(!out.stdout.contains("654321"));
+    assert!(!out.stderr.contains("654321"));
+}
+
+#[test]
+fn quoted_input_in_an_error_stays_out_of_both_outputs() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "confidential-project");
+    assert_eq!(out.code, 1);
+    assert!(!out.stdout.contains("confidential-project"));
+    assert!(!out.stderr.contains("confidential-project"));
+}
+
+#[test]
+fn a_content_refusal_survives_a_short_prompt_and_a_missing_login_copy() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, ".");
+    assert_eq!(out.result()["refused"], true);
+    assert_eq!(
+        out.result()["error"],
+        "This content was flagged for possible cybersecurity risk."
+    );
+}
+
+#[test]
 fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     let h = Host::new();
     h.signed_in("codex-a");
@@ -411,6 +559,7 @@ fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
         (json!(true), json!(false))
     );
     assert!(r.get("refused").is_none());
+    assert_eq!(r["error"], "You've hit your usage limit.");
 
     let refused = h.run("codex-a", 1, MODEL, None, "refuse");
     let r = refused.result();
@@ -520,6 +669,32 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     h.set("keep_transcripts = \"0d\"");
     h.where_("codex-a", 2);
     assert_eq!(list().count(), 0);
+}
+
+/// hgl-ai#7496: the next session of a binding has the name of the forgotten one.
+#[test]
+fn a_fresh_session_goes_on_by_the_name_of_a_forgotten_one() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let id = |out: &Out| out.result()["session_id"].as_str().unwrap().to_owned();
+    let old = id(&h.run("codex-a", 1, MODEL, None, "first"));
+    let req = json!({"account": "codex-a", "binding": binding(1)});
+    assert_eq!(h.request("forget", req.clone()).code, 0);
+    let new = id(&h.run("codex-a", 1, MODEL, None, "second"));
+    assert_ne!(new, old);
+
+    let name = format!("{MODEL}-[impl-demo#12]");
+    let by_name = h.run("codex-a", 1, MODEL, Some(&name), "go on");
+    assert_eq!(by_name.code, 0, "{}", by_name.stdout);
+    assert_eq!(id(&by_name), new);
+    let export = |session: &str| {
+        let mut req = req.clone();
+        req["session"] = session.into();
+        req["out"] = h.root.join("bundle").to_str().unwrap().into();
+        h.request("export", req)
+    };
+    assert_eq!(export(&name).code, 0);
+    assert_eq!(export(&old).result()["code"], "forgotten");
 }
 
 /// #4824: the triage control seat, which has no topic, has a directory of its own.

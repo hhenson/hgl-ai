@@ -27,7 +27,69 @@ const TREE_CLONE: &str = r#"tree_clone() {
 if tree_clone 2>/dev/null; then set -- "$@" --readable "$common"; fi
 "#;
 
+/// Outcome of copying the installed checks program over SSH.
+pub(crate) enum CopyError {
+    /// The remote copy exited cleanly (`< 128`) with no live writer left behind.
+    Absent(String),
+    /// A transport, cancellation, or lost-reply error where a writer may still run.
+    Host(HostError),
+}
+
+/// The sum that `sha256sum` printed of its input.
+fn summed(out: &Out) -> Option<String> {
+    let sum = out.stdout.split_whitespace().next()?;
+    (out.ok && sum.len() == 64).then(|| sum.to_owned())
+}
+
 impl ShellExecutor {
+    fn health_command(&self, path: &str) -> String {
+        let path = self.dialect.quote(path);
+        match self.dialect {
+            Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
+            Dialect::Posix => format!("{path} health --json"),
+        }
+    }
+
+    /// Whether the program calls itself healthy, and its own answer on its health, which it
+    /// gives in either case.
+    fn health(&self, path: &str) -> Option<(bool, serde_json::Value)> {
+        let out = self.exec(&self.health_command(path), SHORT).ok()?;
+        Some((out.ok, serde_json::from_str(&out.stdout).ok()?))
+    }
+
+    /// What the program says its version is, also where a check of its health fails.
+    /// Recorded under `roots` when the executor is recorded so a build stop cancels it and
+    /// settles it before any caller removes `roots`.
+    fn version_in(&self, path: &str, roots: &[String]) -> Result<Option<String>, HostError> {
+        let command = self.health_command(path);
+        let out = if self.recorded.is_some() {
+            self.exec_recorded("checks", roots, &command, SHORT)?
+        } else {
+            let stop = crate::exec::build_stop().stop;
+            let cmdline = self.dialect.command(&command).map_err(HostError::Failed)?;
+            self.exec_raw(&cmdline, None, SHORT, None, Until::stop(&stop))?
+        };
+        Ok(serde_json::from_str::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v["version"].as_str().map(String::from)))
+    }
+
+    /// What the program at `path` (inside `dir`) says its version is, also where a check of
+    /// its health fails. Propagates host reachability errors and build stops.
+    pub(crate) fn version_at(&self, path: &str, dir: &str) -> Result<Option<String>, HostError> {
+        match self.version_in(path, &[dir.to_owned()]) {
+            Ok(version) => Ok(version),
+            Err(e @ HostError::Unreachable(_)) => Err(e),
+            Err(e) if crate::exec::build_stop().stop.is_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// What the program says its version is, also where a check of its health fails.
+    pub(crate) fn version(&self, path: &str) -> Option<String> {
+        self.version_in(path, &[]).ok().flatten()
+    }
+
     pub(crate) fn check_commands(&self, tree: &str, checks: &str) -> anyhow::Result<()> {
         let mut failed = Vec::new();
         for (unit, path) in [
@@ -35,19 +97,11 @@ impl ShellExecutor {
             ("checks", checks),
             ("cap", self.cap.as_str()),
         ] {
-            let path = self.dialect.quote(path);
-            let command = match self.dialect {
-                Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
-                Dialect::Posix => format!("{path} health --json"),
-            };
-            let healthy = self.exec(&command, SHORT).is_ok_and(|out| {
-                out.ok
-                    && serde_json::from_str::<serde_json::Value>(&out.stdout).is_ok_and(|v| {
-                        v["unit"] == unit
-                            && v["version"].is_string()
-                            && serde_json::from_value::<Vec<hgl_ai_kit::Check>>(v["checks"].clone())
-                                .is_ok_and(|checks| !hgl_ai_kit::way::any_fail(&checks))
-                    })
+            let healthy = self.health(path).is_some_and(|(ok, v)| {
+                ok && v["unit"] == unit
+                    && v["version"].is_string()
+                    && serde_json::from_value::<Vec<hgl_ai_kit::Check>>(v["checks"].clone())
+                        .is_ok_and(|checks| !hgl_ai_kit::way::any_fail(&checks))
             });
             if !healthy {
                 failed.push(unit);
@@ -157,6 +211,15 @@ impl ShellExecutor {
         };
         self.exec_recorded(unit, writes, &call, GIT_TIMEOUT)
     }
+
+    /// `checks change` on each line of `requests`, in one remote command
+    /// ([`crate::lane::CHECKS_EACH`]).
+    pub(crate) fn checks_each(&self, checks: &str, requests: &str) -> Result<Out, HostError> {
+        let checks = self.dialect.quote(checks);
+        let script = format!("set -- {checks}\n{}", crate::lane::CHECKS_EACH);
+        self.exec_fed("checks", &[], (&script, requests), GIT_TIMEOUT)
+    }
+
     pub(crate) fn prepare_tree(&self, build: &str, tmp: &str) -> Result<(), HostError> {
         supported(self.platform).map_err(|e| HostError::Failed(e.to_string()))?;
         self.reachable()?;
@@ -192,12 +255,62 @@ impl ShellExecutor {
             ))),
         }
     }
-    /// Of a file on the remote.
-    pub(crate) fn sha256(&self, path: &str) -> Result<String, HostError> {
-        let out = self.exec(&format!("sha256sum < {}", self.dialect.quote(path)), SHORT)?;
-        match out.stdout.split_whitespace().next() {
-            Some(sum) if out.ok && sum.len() == 64 => Ok(sum.to_owned()),
-            _ => Err(HostError::Failed(format!("cannot read {path}"))),
+    /// Copy `from` to a temporary path on the remote, read its SHA-256 and health version
+    /// from that copy, and remove the copy independently of any cancelled build stop.
+    pub(crate) fn inspect_program(
+        &self,
+        from: &str,
+    ) -> Result<(String, Option<String>), HostError> {
+        let nonce =
+            crate::exec::launch::new_nonce().map_err(|e| HostError::Failed(e.to_string()))?;
+        let dir = format!("{}/checks-{nonce}", self.work_dir);
+        let copy = format!("{dir}/hgl-ai-checks");
+        let result = self
+            .copy_program(from, &dir, "hgl-ai-checks")
+            .and_then(|sum| Ok((sum, self.version_at(&copy, &dir)?)));
+        self.clean_scratch(&dir, matches!(result, Err(HostError::Unreachable(_))));
+        result
+    }
+    /// Copy the program `from` into `dir` as `name`, both on the remote. Returns the SHA-256
+    /// of the copy.
+    pub(crate) fn copy_program(
+        &self,
+        from: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<String, HostError> {
+        self.copy_program_checked(from, dir, name)
+            .map_err(|e| match e {
+                CopyError::Absent(why) => HostError::Failed(why),
+                CopyError::Host(err) => err,
+            })
+    }
+
+    /// Copy the program `from` into `dir` as `name`, distinguishing a proven clean copy
+    /// failure (exit `< 128`, session proven empty) from a host or lost-reply error where a
+    /// remote writer may still be running.
+    pub(crate) fn copy_program_checked(
+        &self,
+        from: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<String, CopyError> {
+        let to = format!("{dir}/{name}");
+        let [source, parent, copy] = [from, dir, &to].map(|path| self.dialect.quote(path));
+        let script = format!(
+            "mkdir -p {parent} && rm -f -- {copy} && cp -- {source} {copy} && sha256sum < {copy}"
+        );
+        let out = self
+            .exec_recorded("checks", &[dir.to_owned()], &script, GIT_TIMEOUT)
+            .map_err(CopyError::Host)?;
+        if let Some(sum) = summed(&out) {
+            return Ok(sum);
+        }
+        let why = format!("cannot copy {from} to {to}: {}", failure(&out));
+        if out.code.is_some_and(|code| code < 128) {
+            Err(CopyError::Absent(why))
+        } else {
+            Err(CopyError::Host(HostError::Failed(why)))
         }
     }
     pub(crate) fn upload_tree(&self, src: &Path, dest: &str) -> Result<(), HostError> {

@@ -191,6 +191,34 @@ async fn a_test_named_twice_is_refused_before_the_build_is_accepted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pinned_kept_compile_with_no_test_producer_is_routed_and_recorded() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let ask = placement::split_ask(h);
+    let dir = snapshot(&site, ask.body["base"].as_str().unwrap());
+    fs::write(
+        dir.join("repository"),
+        RECIPE.replace("unit='demo'", "unit='repository'"),
+    )
+    .unwrap();
+    assert_eq!(
+        site.worker.route(h, &ask).await.unwrap().as_deref(),
+        Some(LINUX)
+    );
+    site.worker.request(site.h.clone(), &ask).await.unwrap();
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+    assert_eq!(
+        row["reason"], "recipe: no test executable producer",
+        "{row}"
+    );
+    assert_eq!(row["published"], true);
+    assert!(site.worker.active.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn unknown_and_wrong_platform_steps_are_request_errors() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
@@ -758,4 +786,56 @@ async fn a_share_that_outlasts_the_time_between_signs_is_finished() {
         () = worker.beats(h) => unreachable!(),
     }
     assert!(without.len() > 1, "{without:?}");
+}
+
+/// Recipe inventory and default `override recipe` selection remain independent of
+/// `[builder].judge_repository` (hgl-ai#8688).
+#[tokio::test(start_paused = true)]
+async fn recipe_inventory_and_default_activation_are_distinct_from_judge_selection() {
+    struct Record(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+    impl Admin for Record {
+        fn remove_place(&self, key: &str, _: &str, _: Option<u64>) -> Result<Value> {
+            Ok(json!({"key":key,"marked":true}))
+        }
+        fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+            self.0.lock().unwrap().push((repo.into(), unit.into()));
+            Ok(())
+        }
+    }
+
+    for judge in [None, Some("second")] {
+        let (memory, _) = fleet();
+        let mut site = Site::new(&memory, LINUX).await;
+        site.set_judge(judge).await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = site.worker.with_admin(Arc::new(Record(seen.clone())));
+        let cfg = &worker.lane.cfg;
+        let home = crate::unit::HOME;
+        assert_eq!(cfg.installed_recipes(home), cfg.root.join("placement"));
+        assert_eq!(
+            cfg.installed_recipes("second"),
+            cfg.root.join("placement/repo=second")
+        );
+        for repo in [home, "second"] {
+            let dir = cfg.installed_recipes(repo);
+            fs::create_dir_all(&dir).unwrap();
+            let text = format!("repo='{repo}'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n");
+            fs::write(dir.join("demo"), text).unwrap();
+        }
+        let inventory = worker.lane.buildable_recipes().unwrap();
+        assert!(inventory.contains_key(home), "{inventory:?}");
+        assert!(inventory.contains_key("second"), "{inventory:?}");
+        assert!(inventory.contains_key("demo"), "{inventory:?}");
+
+        let mut ask = placement::gate();
+        ask.env.host = Some(LINUX.into());
+        ask.body = json!({"way":"recipe","reason":"refresh","item":{"id":"demo","host":LINUX}});
+        let ov = serde_json::from_value(ask.body.clone()).unwrap();
+        let done = worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+        assert_eq!(done.after, Some(json!({"repo":home,"unit":"demo"})));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(home.to_owned(), "demo".to_owned())]
+        );
+    }
 }

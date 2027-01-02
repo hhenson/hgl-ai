@@ -12,20 +12,14 @@ pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
     {
         return Ok(None);
     }
-    let id = field(r, "build")?;
-    let Some(d) = h.doc_get(&format!("doc.lander.cancel.{id}")).await? else {
-        return Ok(None);
-    };
-    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-    ensure!(
-        d.value["id"] == id
-            && contracts
-                .check_value("doc.lander.cancel.v1", &d.value)
-                .is_empty(),
-        "invalid cancellation"
-    );
-    Ok(Some(field(&d.value, "reason")?.to_owned()))
+    hgl_ai_kit::landing::cancellation(h, field(r, "build")?).await
 }
+
+/// It is not known yet whether this cancel is on the hub, so the kit gives the request again,
+/// also after a restart. Neither yes nor no would be safe: the run can still pass.
+#[derive(Debug, thiserror::Error)]
+#[error("it is not known yet whether this run ends")]
+pub(super) struct Later;
 
 impl Worker {
     pub(super) async fn cancel_work(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
@@ -34,17 +28,36 @@ impl Worker {
             "only the lander can cancel work"
         );
         let id = field(&m.body, "id")?;
-        if let Some(d) = h.doc_get(&key(id)).await?
-            && pending(&d.value)
-        {
-            ensure!(self.owns(&d.value), "wrong tester");
-            ensure!(
-                reason(h, &d.value).await?.as_deref() == Some(field(&m.body, "reason")?),
-                "no matching cancellation"
-            );
-            // The job may already have committed its own result. Either outcome stands.
-            self.end(h, id).await?;
+        let beside = self.is_beside(id);
+        match self.cancel_run(h, id, field(&m.body, "reason")?).await {
+            Ok(()) => Ok(Reply::accepted()),
+            Err(e) if beside && !e.is::<Refusal>() && self.may_stand(id, &e) => {
+                tracing::warn!(%id, %e, "{Later}");
+                Err(Later.into())
+            }
+            Err(e) => Err(e),
         }
-        Ok(Reply::accepted())
+    }
+
+    async fn cancel_run(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+        let Some(d) = h.doc_get(&key(id)).await?.filter(|d| pending(&d.value)) else {
+            return Ok(());
+        };
+        if !self.owns(&d.value) {
+            return Err(Refusal("wrong tester".into()).into());
+        }
+        if reason(h, &d.value).await?.as_deref() != Some(why) {
+            return Err(Refusal("no matching cancellation".into()).into());
+        }
+        // An earlier tester that still runs it ends it, and reads the saved reason then.
+        if self.is_beside(id) {
+            self.cancel_beside(h, &d.value).await?;
+            // One that was let go meanwhile can have begun here without the mark.
+            if self.is_beside(id) {
+                return Ok(());
+            }
+        }
+        // The job may already have committed its own result. Either outcome stands.
+        self.end(h, id).await.map(drop)
     }
 }

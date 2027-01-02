@@ -13,15 +13,18 @@ publish = false
 [features]
 # The integration tier: a real nats-server (hgl-ai#2384).
 integration = []
+# Only readers and writers of schedule rows need the IANA time zone database.
+schedule = ["dep:chrono-tz"]
 
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = { version = "0.10", optional = true }
 futures = "0.3"
 libc = "0.2"
 regex = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 # Floats read back as written, so a request's binding is the same on both sides (r18).
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
@@ -40,6 +43,7 @@ time = "0.3"
 windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Services",
@@ -47,6 +51,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+chrono-tz = "0.10"
 tokio = { version = "1", features = ["full", "test-util"] }
 # Exercise the actual SCM status and control values on every test host.
 windows-sys = { version = "0.61", features = ["Win32_System_Services"] }

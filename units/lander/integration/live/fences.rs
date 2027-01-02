@@ -1,5 +1,6 @@
 //! Interleave changes after the fenced save and before receiver acceptance.
 use super::*;
+use anyhow::Context;
 
 pub(super) async fn ready(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
     let (msg, _, peers) = dispatch_inputs(r, hub).await?;
@@ -55,8 +56,15 @@ async fn another_pr_with_the_same_source_cannot_use_the_binding() -> Result<()> 
         .remote
         .stage(35, &r.staged.main, &r.staged.head, Time::UNIX_EPOCH)
         .await?;
-    let err = r.push(&r.remote, &other, &r.mark).await.unwrap_err();
-    assert!(err.to_string().contains("another visit"), "{err}");
+    let (_, nonce, pushed) = r.push_attempt(&r.remote, &other, &r.mark).await?;
+    assert!(
+        !pushed.taken,
+        "the receiver accepted PR 34's visit for PR 35"
+    );
+    let refusal = pushed
+        .refusal(&nonce)
+        .with_context(|| format!("no receiver refusal for attempt {nonce}: {}", pushed.output))?;
+    assert_eq!(refusal.reason, "the source branch is at another visit");
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
     Ok(())
@@ -571,8 +579,7 @@ async fn scan_race(replace: bool) -> Result<()> {
             "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
         })
     };
-    // The first key lets us interrupt the scan after listing and before
-    // reading A. Leave this key unchanged across both checks.
+    // Keep A unchanged. Interrupt the next collect before its catch-up barrier.
     owner
         .doc_create(
             "doc.owner.thread.q-0123abca",
@@ -596,7 +603,7 @@ async fn scan_race(replace: bool) -> Result<()> {
             } else {
                 None
             };
-            let gate = hub.gate("get:doc.owner.thread.q-0123abca");
+            let gate = hub.gate("newest:doc.owner.thread.");
             assert!(send.borrow_mut().take().unwrap().send((gate, rev)).is_ok());
         }
         Ok(last_event(&hub))

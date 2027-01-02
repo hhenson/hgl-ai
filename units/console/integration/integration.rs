@@ -3,6 +3,7 @@
 //! The contracts' examples play the other units.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
@@ -132,7 +133,7 @@ struct Page {
 
 impl Page {
     fn open(address: &str) -> Self {
-        let (status, lines) = ask(address, "/api/live", address);
+        let (status, lines) = ask(address, "/api/live/v2", address);
         assert_eq!(status, 200);
         Self {
             lines,
@@ -222,7 +223,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let name = "doc.state.timeline.demo.v3-building";
     state.doc_create(name, timeline.clone()).await.unwrap();
 
-    // What health and accounts read. A build or a run that has ended is not shown.
+    // What health, accounts and machine activity read.
     let mut others = Map::new();
     for (of, contract) in [
         ("doc.state.host", "doc.state.host.v1"),
@@ -235,6 +236,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
+        ("doc.usage.host", "doc.usage.host.v1"),
         ("doc.usage.seat.control", "doc.usage.seat.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
@@ -248,6 +250,14 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
             // Of a question's thread the page is not given who answered.
             if contract == "doc.owner.thread.v1" {
                 without_who(&mut doc);
+                for message in doc
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    message.as_object_mut().unwrap().remove("body");
+                }
             }
             // Of a thread only the title is shown.
             if contract == "doc.state.thread.v2" {
@@ -261,11 +271,34 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
                 continue;
             }
             let status = doc["status"].as_str();
-            if status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
+            let activity = matches!(contract, "doc.builder.build.v2" | "doc.tester.run.v2");
+            if activity || status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
                 others.insert(name, doc);
             }
         }
         assert!(others.len() > before, "{of}");
+    }
+    for prefix in ["doc.builder.build.", "doc.tester.run."] {
+        let mut by_host: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (name, doc) in &others {
+            if !name.starts_with(prefix)
+                || doc["status"]
+                    .as_str()
+                    .is_some_and(|s| ["queued", "paused", "running"].contains(&s))
+            {
+                continue;
+            }
+            by_host
+                .entry(doc["host"].as_str().unwrap().into())
+                .or_default()
+                .push((doc["ended_at"].as_str().unwrap_or("").into(), name.clone()));
+        }
+        for rows in by_host.values_mut() {
+            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, name) in rows.iter().skip(5) {
+                others.remove(name);
+            }
+        }
     }
     // Three that are one document each, which is its own name.
     let (_, acts) = examples("doc.owner.acts.v1")
@@ -422,6 +455,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
 fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
+        ("live.js", include_str!("../web/live.js")),
+        ("live.test.mjs", include_str!("../tests/live.test.mjs")),
         ("chat.js", include_str!("../web/chat.js")),
         ("chat.test.mjs", include_str!("../tests/chat.test.mjs")),
         ("drafts.js", include_str!("../web/drafts.js")),
@@ -439,6 +474,7 @@ fn the_pages_own_tests() {
     let run = Command::new("node")
         .args([
             "--test",
+            "live.test.mjs",
             "chat.test.mjs",
             "drafts.test.mjs",
             "find.test.mjs",
@@ -487,6 +523,7 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.css", include_str!("../web/app.css")),
         ("web/signin.css", include_str!("../web/signin.css")),
         ("web/app.js", include_str!("../web/app.js")),
+        ("web/live.js", include_str!("../web/live.js")),
         ("web/chat.js", include_str!("../web/chat.js")),
         ("web/drafts.js", include_str!("../web/drafts.js")),
         ("web/find.js", include_str!("../web/find.js")),

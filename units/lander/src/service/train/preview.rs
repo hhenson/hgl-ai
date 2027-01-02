@@ -1,10 +1,25 @@
 use super::*;
 
 impl Lander {
+    /// Run exactly one service round with live admission and scripted peers.
+    #[cfg(feature = "integration")]
+    pub async fn exercise_round(&self, repo: &str) -> Result<()> {
+        let mut lane = Lane::new(repo.to_owned());
+        let (_, trouble) = Box::pin(self.round(&mut lane)).await?;
+        ensure!(trouble.is_none(), "train round failed: {trouble:?}");
+        Ok(())
+    }
+
     /// Run one look in an isolated workspace without dispatch.
     #[cfg(feature = "integration")]
     pub async fn preview_train(&self, repo: &str) -> Result<Vec<Staged>> {
-        Ok(self.preview(repo, Train::default()).await?.members)
+        Ok(self
+            .preview(repo, Train::default())
+            .await?
+            .members
+            .into_iter()
+            .map(|m| m.staged)
+            .collect())
     }
 
     /// Exercise the real gate against scripted peers. No main update.
@@ -19,7 +34,10 @@ impl Lander {
                 },
             )
             .await?;
-        Ok((train.members, train.passed))
+        Ok((
+            train.members.into_iter().map(|m| m.staged).collect(),
+            train.passed,
+        ))
     }
 
     /// The test revision and initial request of every pair. Sends no gate and lands no
@@ -76,7 +94,7 @@ impl Lander {
     pub(super) async fn preview(&self, repo: &str, train: Train) -> Result<Train> {
         let mut lane = Lane::new(repo.to_owned());
         lane.train = Some(train);
-        let (again, trouble) = self.round(&mut lane).await?;
+        let (again, trouble) = Box::pin(self.round(&mut lane)).await?;
         ensure!(
             !again && trouble.is_none(),
             "train needs another look: {trouble:?}"

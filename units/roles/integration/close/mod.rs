@@ -81,6 +81,24 @@ fn a_run_that_outlived_its_role_ends_before_the_place_is_removed() {
 }
 
 #[test]
+fn a_reviewer_s_close_waits_for_the_locks_of_its_own_turns_too() {
+    let f = Fixture::new();
+    let mut review = closed(landed());
+    review["seat"]["role"] = json!("review");
+    review["role"] = json!("reviewer");
+    let dir = f.root.join("state/hgl-ai/roles");
+    fs::create_dir_all(&dir).unwrap();
+    let lock = fs::File::create(dir.join("host-a=demo=12=read-review.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(f.turn(&review)["outcome"], "busy");
+    assert!(f.removals().is_empty());
+    // Another worker's goes on: tree keeps a place that a reader has.
+    assert_eq!(f.turn(&landed())["place_removed"], true);
+    drop(lock);
+    assert_eq!(f.turn(&review)["place_removed"], true);
+}
+
+#[test]
 fn a_repeated_close_on_a_shared_host_is_a_safe_replay_with_the_same_lines() {
     let f = Fixture::new();
     let first = f.turn(&landed());
@@ -308,6 +326,10 @@ fn a_turn_level_end_stops_a_held_removal() {
         "control":{"out":[],"in":[end]}});
     let errors = check("cmd.roles.turn.v3", &record);
     assert!(errors.is_empty(), "{errors:?}");
+    let pid = fs::read_to_string(f.root.join("descendant")).unwrap();
+    assert!(!hgl_ai_kit::adaptor::proc::alive(
+        pid.trim().parse().unwrap()
+    ));
     drop(stdin);
 }
 

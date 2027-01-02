@@ -1,7 +1,8 @@
 //! `hgl-ai release status [REPO]`, `intake [REPO]`, `plan REPO`, `prepare REPO [VERSION]`,
 //! `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`
-//! ([`crate::way`]) and `github-proof REPO`. The first three only read; the last runs in the unit's login, which has the App's
-//! key ([`crate::github::proof`]). The others ask the service.
+//! ([`crate::way`]), `github-proof REPO` and `hosted STEP`. The first three only read; `github-proof`
+//! runs in the unit's login, which has the App's key ([`crate::github::proof`]), and `hosted` in the
+//! workflow on GitHub ([`crate::hosted`]). The others ask the service.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Duration;
@@ -16,6 +17,7 @@ use hgl_ai_kit::{
 use serde_json::json;
 
 use crate::{
+    hosted::Step,
     list::List,
     plan, run, status,
     way::{self, Order},
@@ -26,7 +28,8 @@ const TEXT: &str = "usage: hgl-ai release <serve|status [REPO] [--wait 10s] [--j
      |prepare REPO [VERSION] [--wait 15m]|sync REPO [--wait 15m]|again REPO [--wait 15m]\
      |withdraw REPO [--reason REASON] [--wait 15m]\
      |abandon REPO VERSION [--reason REASON] [--wait 15m]|override [WAY ITEM ...]\
-     |github-proof SCRATCH_REPO>";
+     |github-proof SCRATCH_REPO\
+     |hosted <plan|verify|publish|formula --out FILE|package TARGET|tap>>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd {
@@ -43,7 +46,9 @@ pub enum Cmd {
     Prepare {
         repo: String,
         version: Option<String>,
-        /// How long the service has to answer. The first run of a repository copies it.
+        /// How long the service has to answer. External reads run beside the messages and settle
+        /// on the kit's retry interval (30s by default), so `--wait` should allow at least one
+        /// retry interval; the default is 15m.
         wait: Duration,
     },
     Sync {
@@ -57,6 +62,8 @@ pub enum Cmd {
     Override(Order),
     /// Try the App's rights on a scratch repository.
     GithubProof(String),
+    /// A step of the workflow on GitHub.
+    Hosted(Step),
 }
 
 /// `again`, `withdraw` or `abandon`.
@@ -106,6 +113,9 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
         ["override", rest @ ..] => way::parse(rest).map(Cmd::Override),
         ["github-proof", repo] if is_repo(repo) => Ok(Cmd::GithubProof((*repo).to_owned())),
         ["github-proof", ..] => Err(usage("github-proof needs a scratch repository".into())),
+        ["hosted", rest @ ..] => Step::parse(rest).map(Cmd::Hosted).ok_or_else(|| {
+            usage("hosted needs one of its steps, with what it takes and no more".into())
+        }),
         [] => Err(usage("release needs a command".into())),
         _ => Err(usage("unknown command".into())),
     }

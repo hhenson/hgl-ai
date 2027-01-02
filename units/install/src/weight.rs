@@ -1,11 +1,10 @@
 //! The one thing that an operator may add to a v3 service: its CPU weight.
-use crate::{files, managed::Managed};
+use crate::{files, managed::Managed, refusal::Found};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::Dir;
 use std::{
     collections::BTreeMap,
     fs::File,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -79,11 +78,10 @@ fn check(dir: &File, name: &str, uid: u32) -> Result<String> {
     );
     let file = files::open_at(dir, name.as_ref())?;
     let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.uid() == uid && m.mode() & 0o022 == 0,
-        "it must be a plain file of this login that nobody else can write"
-    );
-    ensure!(m.nlink() == 1, "it has another hard link");
+    let found = Found::new(&m).file().owner(uid).closed().one_link();
+    if let Some(wrong) = found.wrong() {
+        bail!("it must be a plain file of this login that nobody else can write: {wrong}");
+    }
     let bytes = files::read_bounded(file, LIMIT)?.context("it is too large")?;
     let text = String::from_utf8(bytes)?;
     ensure!(
@@ -218,14 +216,20 @@ pub mod tests {
     #[test]
     fn each_drop_in_must_pass_and_be_the_users_own() {
         let (dir, unit, file) = weighted(WEIGHT);
-        let managed = Managed::new(dir.path(), dir.path().metadata().unwrap().uid());
+        let uid = std::os::unix::fs::MetadataExt::uid(&dir.path().metadata().unwrap());
+        let managed = Managed::new(dir.path(), uid);
         let drop_ins = |unit: &Path| super::drop_ins(&managed, unit);
         assert_eq!(drop_ins(&unit).unwrap(), std::slice::from_ref(&file));
         let bare = dir.path().join("none.service");
         assert!(drop_ins(&bare).unwrap().is_empty());
 
         mode(&file, 0o664);
-        assert!(drop_ins(&unit).is_err());
+        let err = format!("{:#}", drop_ins(&unit).unwrap_err());
+        let at = file.display().to_string();
+        assert!(
+            err.contains(&at) && err.contains(": its mode 0664 lets"),
+            "{err}"
+        );
         mode(&file, 0o600);
         let own = file.parent().unwrap();
         mode(own, 0o775);
@@ -243,7 +247,7 @@ pub mod tests {
         let outside = dir.path().join("outside.conf");
         fs::hard_link(&file, &outside).unwrap();
         let err = drop_ins(&unit).unwrap_err();
-        assert!(format!("{err:#}").contains("another hard link"));
+        assert!(format!("{err:#}").contains("it has 2 hard links"));
         fs::remove_file(&outside).unwrap();
         put(&outside, WEIGHT);
         symlink(&outside, &second).unwrap();

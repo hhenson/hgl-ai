@@ -1419,6 +1419,79 @@ mod flow_tests {
     }
 
     #[test]
+    fn joining_alone_still_warns_about_a_stale_review_or_signoff() {
+        let doc = json!({"flow":[{"id":"join","steps":{
+            "join":{"needs":["reviewed","signed","tested"]},
+            "land":{"needs":[]}}}]});
+        for item in [2, 3, 5] {
+            let mut s = Standing::default();
+            s.apply(push(&doc, 5, "head", Time::UNIX_EPOCH));
+            for other in (1..=7).filter(|&n| n != item) {
+                s.proof(other, Ok(()));
+            }
+            let why = crate::evidence::earlier(17);
+            s.proof::<()>(item, Err(on(item, &why)));
+            assert!(s.holds());
+            assert!(!s.can_join());
+            assert!(!s.needs(item));
+            let expected = format!("cannot join: {why}");
+            assert_eq!(s.stale_evidence(), (item != 5).then_some(expected.as_str()));
+        }
+    }
+
+    /// The missing review is judged before the tier and keeps line 9.
+    #[test]
+    fn a_low_tier_warns_where_another_reason_has_the_line() {
+        let low = || crate::tier::Shortfall {
+            minimum: 2,
+            actual: Some(1),
+            causes: Vec::new(),
+        };
+        let ask = crate::queue::LandAsk {
+            repo: "demo".into(),
+            pr: 8,
+            issue: Some(5),
+            head: "a".repeat(40),
+            asked_at: Time::UNIX_EPOCH,
+            request: "ask-8".into(),
+            revision: 1,
+            under_way: false,
+        };
+        for (step, line, said) in [
+            (
+                "join",
+                9,
+                "cannot join: PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less",
+            ),
+            (
+                "land",
+                2,
+                "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less",
+            ),
+        ] {
+            let mut steps = json!({"join":{"needs":[]},"land":{"needs":[]}});
+            steps[step]["needs"] = json!(["reviewed"]);
+            let doc = json!({"flow":[{"id":"row","steps":steps}]});
+            let mut s = Standing::default();
+            s.apply(push(&doc, 5, "head", Time::UNIX_EPOCH));
+            s.proof::<()>(2, Err(on(2, "missing receipt")));
+            assert_eq!(s.stale_evidence(), None);
+            crate::journal::unmet_tier(&mut s, &low().into());
+            let shown = s.status(&ask, None, &[], (1, 1));
+            let shown = shown["lines"][line - 1]["record"].as_str().unwrap();
+            assert!(shown.contains("missing receipt"), "{shown}");
+            assert_eq!(s.stale_evidence(), Some(said));
+        }
+        // A tier that no step needs is no reason to warn.
+        let doc = json!({"flow":[{"id":"row","steps":{
+            "join":{"needs":[]},"land":{"needs":["tested"]}}}]});
+        let mut s = Standing::default();
+        s.apply(push(&doc, 5, "head", Time::UNIX_EPOCH));
+        crate::journal::unmet_tier(&mut s, &low().into());
+        assert_eq!(s.stale_evidence(), None);
+    }
+
+    #[test]
     fn first_row_is_whole_and_join_does_not_supply_a_review() {
         let doc = json!({"flow":[
             {"id":"fast","when":{"labels":["urg*"]},"steps":{"join":{"needs":["pull-request","merges","no-hold"]}}},

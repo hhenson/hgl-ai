@@ -413,6 +413,17 @@ impl Closing {
         self.end.as_ref().is_some_and(|e| e.landing.is_none())
     }
 
+    /// The commit that this pull request landed as, if it ended the task.
+    pub(super) fn landed_pull(&self, pr: u64) -> Option<&str> {
+        let landing = self.end.as_ref()?.landing.as_ref()?;
+        (landing.pr == Some(pr)).then_some(landing.base.as_str())
+    }
+
+    /// Whether this pull request merged in an earlier lifetime.
+    pub(super) fn merged_pull(&self, pr: u64) -> bool {
+        self.merged.contains(&pr)
+    }
+
     pub(super) fn ended_at(&self, trigger: u64) -> bool {
         // A landing that was kept can have a later place than what let it end
         // the task. A row from before `by` has only the trigger.
@@ -438,7 +449,29 @@ pub(super) enum Taken {
     Settled,
 }
 
+/// How a task ended, for one that waits for it.
+pub(super) enum Ending<'a> {
+    /// The commit on `main`.
+    Landed(&'a str),
+    /// By the operator's word, with these pull requests merged.
+    Merged(String),
+    Closed,
+}
+
 impl Row {
+    /// None while the task goes on, also where its issue was opened again.
+    pub(super) fn ending(&self) -> Option<Ending<'_>> {
+        if !self.work.ended || self.reopens() {
+            return None;
+        }
+        let end = self.closing.end.as_ref()?;
+        Some(match (&end.landing, end.word()) {
+            (Some(landing), _) => Ending::Landed(&landing.base),
+            (None, Some(word)) if !word.merged.is_empty() => Ending::Merged(word.pulls()),
+            (None, _) => Ending::Closed,
+        })
+    }
+
     /// An issue opened again after the end starts the next lifetime, in
     /// whatever order the two come. A landing is itself the end. Otherwise
     /// the closure is, and the later event that let it end the task is not.
@@ -674,6 +707,8 @@ impl Journal {
         row.refused_builds = None;
         row.unbuilt = None;
         row.unjudged.clear();
+        row.waits.now = None;
+        row.waits.owed = None;
         row.labels_in = None;
         row.work = Work {
             ended: true,
@@ -796,7 +831,9 @@ impl Handling<'_> {
         if let Some(silent) = silent {
             self.bind_later(hub, task, at, silent.into()).await?;
         }
-        self.route_reviews(hub, at, None, None, None).await?;
+        self.route_reviews(hub, at, Look::waiting(), None, None)
+            .await?;
+        Box::pin(self.wake_waiting(hub, Some(task), at)).await?;
         Box::pin(self.fill_room(hub, at, false)).await?;
         Ok(Ok(set_aside))
     }
@@ -922,7 +959,7 @@ impl Handling<'_> {
         if evidence != Evidence::Unknown {
             return Ok(evidence);
         }
-        let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+        let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
         let answer = self.reading.ask(hub, bind.void(), until).await?;
         let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
@@ -1013,7 +1050,23 @@ impl Handling<'_> {
                 at = 0;
             }
             let kinds = TASK_EVENTS.map(str::to_owned);
+            // Checkpoint only after every fact at a place has been handled.
+            // Passed places, gaps and unrelated messages count towards the range.
+            let range = self.tuning.get().history_reads as u64;
+            let mut saved = at;
+            let mut folded = false;
             while at < tail.seq {
+                if folded || at.saturating_sub(saved) >= range {
+                    let (mut j, rev) = load().await?;
+                    if j.row.closing.began() != started || j.row.closing.replay.is_none() {
+                        return Ok(());
+                    }
+                    j.row.closing.replay = Some(at);
+                    j.row.closing.replay_in = Some(today);
+                    j.save(hub, rev).await?;
+                    saved = at;
+                    folded = false;
+                }
                 let step = hub
                     .event_next(&kinds, &Place::new(EVENTS, at), &tail)
                     .await?;
@@ -1042,17 +1095,13 @@ impl Handling<'_> {
                     }
                     self.boxed_fold_one(hub, &m, found.fact, task.clone(), found.staged, true)
                         .await?;
-                    let (mut j, rev) = load().await?;
-                    // A later opening has read the rest again itself.
-                    if j.row.closing.began() != started {
-                        return Ok(());
-                    }
-                    j.row.closing.replay = Some(at);
-                    j.row.closing.replay_in = Some(today);
-                    j.save(hub, rev).await?;
+                    folded = true;
                 }
             }
             let (mut j, rev) = load().await?;
+            if j.row.closing.began() != started || j.row.closing.replay.is_none() {
+                return Ok(());
+            }
             j.row.closing.replay = None;
             j.row.closing.replay_in = None;
             j.row.closing.replayed = trigger;

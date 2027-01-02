@@ -12,7 +12,8 @@ then done. The worker reads the recipes beside the service, saves which
 runs remain, and queues them. So a builder that is slow or away delays the
 night alone. Redelivery and a restart go on from that document even if
 newer artifacts have arrived.
-Named runs can repeat a test. Only release runs produce verdicts.
+Named runs can repeat a test. Only release runs and runs of a
+[fixed main](docs/main.md) produce verdicts.
 
 A gate or Ready build of the unit `repository` can have a `test_plan`
 (hgl-ai#3548). Its release run then follows that plan in place of each
@@ -86,8 +87,10 @@ twice or none, whose build record is missing or invalid, or that leaves no
 space for a result in a hub message, is refused: it starts no run and holds
 up no later event.
 A Ready merged onto main comes as `evt.builder.built.v4`. The run and
-`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. A Ready of the
-head alone, and every other purpose, keeps verdict v1.
+`evt.tester.verdict.v2` keep its `head`, `base_sha` and `tree`. The verdict
+of any other release run, also of a Ready of the head alone, is v1.
+A passing build of a fixed main comes as `evt.builder.built.v5` and reserves its one run ([Fixed main](docs/main.md)).
+If that run ends with a verdict, it is v3.
 Keep the builder's `waits.ready_mode` at `head` until the readers that
 contracts/README.md names under "Ready on current main" are deployed: this
 tester, state (hgl-ai#7392), release and deploy (hgl-ai#7506).
@@ -97,6 +100,21 @@ sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
+A run whose named tests cannot run ends as not run with the cause
+`invalid-request`, and asking again with the same names cannot succeed
+(hgl-ai#7431). That is so if a name is no step and no packed program, if its
+step is for another platform or processor, or if the run's trigger leaves out
+every named step. The reason names each step that gets no run and why, and
+lists the steps of this platform and processor. Where the run's record has no
+room for all of it, the reason is cut and the run's log has the whole, one name
+on each line. The reason then ends with the length of the whole and the first
+command to read it. One command shows at most 65,536 bytes, so ask for each
+further part by its range, up to that length:
+`hgl-ai test log RUN --bytes 0-65536`, then `--bytes 65536-131072` and so on.
+If the log could not be saved, the reason ends by saying so, and the rest is
+lost. The tester reads the recipe first, so a run with a wrong name fetches no
+other file.
+
 Failed test notes carry redacted excerpts from available failed step logs.
 Set `HGL_AI_FAILURE_LOG_BYTES` in the tester service environment to change
 the total excerpt budget. The default is 24 KiB, and 0 omits excerpts. The
@@ -104,6 +122,32 @@ message size limit can reduce the available budget. An excerpt starts with
 the reasons of the step's failed tests, in at most the lines that one test
 has for them, and ends with the end of its log. A test of an XML report has
 its reasons from there, as text without the tags. If the reports give none, the step's log is searched.
+
+On a coordinator retry of a partly completed run, the tester saves the
+remaining names in `retry_steps` when it binds `req.tester.again`. The
+request identifies the original run. Its frozen selectors stay unchanged.
+The tester checks the source record, build, head, platform, packed recipe
+revision and plan before counting earlier passes. It follows direct retry
+links through fetch and scratch failures before scheduling. A blocked dependent
+waits again. A dependency excluded by the plan keeps its consumers blocked
+without making their other inputs run again.
+The tester reruns prerequisites that changed files or whose
+file changes are unknown. It rechecks all consumers of regenerated inputs,
+including read-only checks.
+A failure survives compaction of oversized results and ends
+automatic retries.
+
+A carried row names its original execution in `carried_from` and retains
+its flakiness and reported case counts. Older passes with only a combined
+count carry together. If one must run again or unfinished output cannot
+be separated from that count, the group runs again. Only executed steps contribute
+timing and flake samples. Retry durations are compared within the same
+remaining step list.
+
+The verdict covers the whole plan in recipe order. Follow `retry_of` for
+the original passes and logs, including across successive retries. Landing
+and release still require their usual complete proof from that verdict.
+A kept gate still permits only one run. Manual `again` repeats the plan.
 
 The result event of an `again` names the run that it retries in `retry_of`. If
 that run came from `fresh`, or retries one that did, `replaces` names the
@@ -113,7 +157,9 @@ verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
-before answering. Failed successor creation keeps the reservation and
+before answering. If the revision is unchanged, it writes the original
+value conditionally at that revision. A refusal then rules out a late
+commit of the replacement. Failed successor creation keeps the reservation and
 retries the saved submission during service and on restart.
 
 Before `end` or `fresh` acts, the tester saves the original run under
@@ -141,14 +187,15 @@ a renewed request can replace the marker by revision.
 
 Before a binding write the tester indexes the key, host and expected
 revision in a private document. The index alone cannot start work.
-Startup discovery and retries share a limit of 16 concurrent binding
-reads. An intent can outlive its writer even if no binding was sent.
-The worker rechecks unresolved keys on the hub clock, backing off from
-one second to one minute until a write arrives or the worker stops.
-These reads need no JetStream pull consumers. Listing either fixed
-binding prefix does need a consumer, so the worker retries the listing
-on the hub clock if capacity runs out. Invalid binding contents are
-reported once per scan.
+Startup discovery and retries share a limit of 16 concurrent reads
+across bindings and their indexes. An intent can outlive its writer even if no binding was sent.
+Unresolved keys share one watch per binding prefix as discovery proceeds.
+A held queue write leaves other submissions free to start. The worker logs
+their count and oldest age. Reopening the watch recovers missed writes.
+While disconnected it also retries direct reads on the hub clock, backing
+off from one second to one minute and rotating past stalled reads.
+A newer binding revision retires the
+intent. The binding itself remains for replay.
 
 While a run create awaits acknowledgement, the tester reads the row to
 answer renewals and reject collisions. For an absent row, point reads
@@ -224,14 +271,17 @@ is worked out beside the program, so a run that ends at once can lack it.
 
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
+The first update, suite changes and final counts bypass the rate limit.
+Between those events, the newest ordinary update replaces earlier pending updates.
 A suite that ends without a start is counted out of `suites_left` too.
+Final counts that the last update already stated are not sent again.
 At the program's end each one left gets one attempt, all of them within
 `progress_wait_seconds`, and is then dropped. None of this can change the
 outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
-the hub clock. A stop waits for a send under way before it releases
-`tester.lock`, and leaves later retries to the next start. Restart restores
+the hub clock. A stop waits for a send under way before the tester lets
+the run go, and leaves later retries to the next start or to the tester that took over. Restart restores
 a saved final summary, finishes pending sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
 private result when the test may have started. Before authorizing the
@@ -247,13 +297,18 @@ joined by `&&`, and the last one is a program:
 - `cd DIR`
 - `tar -xf artifacts/PATH`, which unpacks the whole archive. Names of members after the
   path are not accepted: put what a step needs alone into an archive of its own.
+  A link in the workspace that leads out of it, or would if its target were there, is
+  refused before and after. The reason names the path and the cause, and the prerequisite
+  where one left it: a link of the pack or of the archive has none. Any other link stops no
+  step, also one that leads nowhere (hgl-ai#7509).
 - a program with a slash in its name, such as `tests/check` or `./check`, with its
   arguments. Quotes work as in a shell, but the word `&&` always joins two parts, also in
   quotes: no argument can be `&&`. Variables, patterns and pipes do not work.
 
 Each path is relative and has no `..`. Before the first step starts, the tester checks the
-command of every step that is due (hgl-ai#7140). If one cannot start, the run fails at once
-and no step runs. The reason of the step names the part that is not accepted, by its text
+command of every step that is due (hgl-ai#7140). If one cannot start, its step
+fails. A run of a [fixed main](docs/main.md) then goes on with the steps that do not need that
+one, and fails at its end. Any other run fails at once and no step runs. The reason of the step names the part that is not accepted, by its text
 or its number, and these forms. It is the number where the part can have an absolute path.
 That is a result as any other, and the run is not asked for again. In a request for
 [named programs](#named-programs-for-stack-diagnosis) such a program is `not_run` instead.
@@ -287,17 +342,100 @@ time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
 default systemd also signals each cap, which ends its step, and kills after 90
 seconds.
 
-One tester works in a `root` at a time, by `tester.lock`. One that starts while
-another has the lock is a standby: it sends its `up` and answers `health`, whose
+One tester takes work in a `root` at a time, by the lock on `tester.work` (on Windows
+`tester.lock`). One that starts while another has the lock is a standby: it sends its `up` and answers `health`, whose
 `standby` check says so, and takes no event and no other request. It gives such a
-request back, for the other tester or for itself later. Once the other has ended,
-however it ended, the standby takes the lock, ends the commands that were left,
-and only then takes work, first the runs that are still `queued`. In a roll the old
-tester thus sends the result of the test that it runs, and until its end the
-host starts no other. A signal ends a standby at once. A tester that is
+request back, for the other tester or for itself later. Once the lock is free the
+standby takes it, ends the commands that a dead tester left, and only then takes
+work, first the runs that are still `queued`. A signal ends a standby at once. A tester that is
 ending the commands that were left finishes that first, and keeps the lock until then
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
+
+**In a roll the new tester starts tests while the old one finishes its own**
+(hgl-ai#7288). The old one gives `tester.work` up once all that it still has are runs
+past their preparation. It keeps the file of each such run, `logs.live/<run>` below
+`root`, until the result is sent and the scratch is removed. The new tester:
+
+- counts those runs against the places of the host and shows them in `test resources`.
+  With one place the next run waits. With two, another one starts. Which kind of place
+  such a run has is not known, so it gets an ordinary one as soon as one is free. A run
+  whose steps have ended keeps no place while its result is still to be sent. The old
+  tester notes that end in the file of the run, and the new one looks there each second: the
+  hub can be away, and a result on it can be of another host that took the run over.
+  Without a memory pool no run starts beside one of these, whatever the places. The new
+  tester also writes that row from then on;
+- looks before each start of a run and of a step, and each second while such a run has
+  steps, whether the old tester lost one of its commands: a cap that ended without its
+  result. Then no test starts here either, as below. The step that finds it is refused;
+- leaves each of them alone and serves its log. When the old tester lets one go, also by
+  its death, the new one ends the commands that were left, frees the place, and ends the
+  run or finishes its sends as after a restart. It also starts the retry of a gate that the
+  old one queued for a withheld result, or ends it if the gate's run is closed. While it
+  cannot read what was left, no test starts, no step that waits for its permit gets it, `health` says so, and it looks again
+  each second. Where a command that was left may still run, the same holds until the host is
+  restarted. The other runs stay queued, but a release without a step to run settles;
+- has the old tester end them (hgl-ai#7289), as below. The output of a run whose task is over
+  is removed once that run is let go, by the next start where this tester has ended;
+- removes no scratch but that of the runs that it takes over, and mounts none. The next
+  start that finds no such run does both.
+
+A `cancel` of the lander, `override end` and the end of a task reach such a run through
+`doc.tester.end.RUN`. The new tester writes it, and the old one watches for it from when it
+gives the work up. It then stops the steps, saves the run as not run and removes the document.
+`ending` in the run's own record is written first. It makes a result that is still being written
+fail. It also holds where the document is not written or the host goes away, and keeps a placed
+Ready from being built again. A start removes the documents of runs that are over.
+
+- `cancel` is answered once the end is on the hub. `override end` is answered once the run has ended: until then
+  the kit gives the request again, and other requests go on. A version from before hgl-ai#7289
+  does not watch, so there the answer comes when the steps have ended.
+- A result that was saved before stands, and `override end` is then refused.
+- If the old tester dies first, the new one ends the run, also where a pass was left on the
+  disk. A run that went back to the queue does not start.
+- All testers of a host share one lock for each task, `logs.live/.task-<digest>`, or for the
+  run where it has no task. A close decision, a new assignment, an end and the save of a result
+  take it. A close decision marks the runs as closed before the task. So
+  after any of these no step of the run starts and no pass is saved, also once the task is open
+  again. A step that waits for the memory of the host is in the way of no end.
+- An end holds the lock `logs.live/.launch-RUN` while it leaves the file `.end-RUN` and writes
+  to the hub. Until the hub has answered, no step of the run starts. Where the hub refuses the
+  write, the file goes and the run goes on. Where no answer comes, or the new tester dies, the
+  file stays. The next step then reads the run and, if that goes on, writes it anew, so that a
+  late write of the end is refused. Then it removes the file and starts.
+- A step that finds such an end when its cap has started gives the cap back. It asks for a new
+  one once the matter is settled, so none of this counts as time of the step.
+- `override end` is refused only where nothing of it is on the hub or can still get there. Until
+  that is known the kit gives the request again. `cancel` is neither
+  accepted nor refused until then, and comes again in the same way. Other requests go on. The
+  reason that the lander has saved keeps each further step from starting meanwhile.
+- Where the file cannot be written, the end of this run is not written to the hub, and the
+  caller is told. A close decision can have ended other runs of its task by then. It is given
+  again.
+- Where the document cannot be written, `cancel` is accepted all the same, and the new tester
+  or the next one tries again until the old one hears of it.
+- After it gave the work up, the old tester asks the hub before each step whether the run goes
+  on, and before the time of the step counts. While the hub is away, such a step waits. Steps
+  that run go on.
+
+The old tester keeps the lock to its end, as before, where one of these is so:
+
+- there is no memory pool (`resources.concurrency` is 0) and more than one run at a time
+  is allowed, `short_slots` included. The pool counts the steps of both testers;
+- no standby waits that says that it can do this. An older version does not, also one from
+  before hgl-ai#8186, which does not say in turn that it lost a command. Nor does one
+  with another `scratch` directory, or with a pool where this one has none. Another
+  `scratch_memory_gib` keeps nothing: the new tester takes its own off the pool at once, or
+  the size of the disk in memory that is mounted there if that is larger, and a Mac makes a
+  disk that is not there yet at the next start that finds no such run;
+- a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
+- on Windows.
+
+Whoever takes work next looks for itself. A tester reads in `logs.live/<run>` whether it can
+work beside each run that goes on, and stays a standby until those that it cannot have ended.
+A version from before hgl-ai#7288 does not look. It needs `tester.lock` alone, and each newer
+tester holds that, shared, to its own end. So the older one starts nothing until no newer
+tester is left, also after a kill and in a roll back.
 
 When a fetch stops before its first step, the tester removes partial files
 and marks the run for return in the host index. It allows up to five seconds
@@ -315,10 +453,10 @@ every 10 seconds. After 30 seconds without a refresh, the commands show
 the run's own queue reason again.
 
 The host row records when a queue first has a free place and resets that
-time on a step start. It also reports the threshold for the queue alert.
-Set `queue_stall_seconds` under `[tester]` and restart to change the default
-of 180 seconds. The watcher work in #6292 covers raising and clearing the
-alert and treating zero as disabled.
+time on a step start. Its `queue_stall_seconds` field carries the effective
+alert threshold. The tester uses `tester.queue_stall_seconds.HOST` from rules
+when set, then `[tester]` on the host, then the default of 180 seconds.
+Zero disables the alert.
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
@@ -348,12 +486,23 @@ A `left:` and `right:` that are too long show the part around their first differ
 no block is found, the last lines are shown without warnings, and the closing line says so.
 If no failed test can be read, the step itself is the one failure, under its own name and
 with its own output.
-So `tests.failed` is never 0 in a run that failed by a step; for such a step it is the
-least that failed. A result names up to 20 tests of each step. `start` and `end` say where
-the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
-these lines first: the reasons after the others, then the closing line, and the names last.
-The closing line then says `shown at most`, as it is known how many lines are left and not
-which of them begin a block.
+In a run of a [fixed main](docs/main.md#the-result) that failure is only named in
+`tests.failures`: `tests.failed` counts the cases that the steps reported, and can be 0.
+In any other run it counts as one, so `tests.failed` is never 0 in a run that failed by a
+step; for such a step it is the least that failed. A result names up to 20 tests of each
+step. `start` and `end` say where the whole output is, for `hgl-ai test log`. A result too
+large for a hub message gives up these lines first: the reasons after the others, then the
+closing line, and the names last.
+
+For readers of saved messages (hgl-ai#7237), the final line begins, for example,
+`[reasons 5, shown 2; parser 1; block lines 3,1; left out:`. Skip the first line if
+`parser 1` (a separate parser message), none if `parser 0`. The next three lines form
+the first block and the next one the second. The counts describe the masked lines
+still present after each reduction, including a partial last block. `shown 0` gives
+`block lines -`. Any remaining lines before the footer are the last output with its
+marker. A `[no reason found; lines before these N; parser P; left out:` footer has
+the same parser flag and only last output, without a marker. A message reduced to
+its first line alone carries no block information.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -497,9 +646,15 @@ does not name is unknown there: that host would end its artifacts as not run.
   A saved claim ends the wait.
   The saved owner keeps it through replays and short stops. If no known tester can
   run the artifact, one of them ends the run as not run.
+  Testers also watch published passing gate builds with tests. After an
+  event expires, a missing run uses the original request and the same
+  claim and cancellation records as live delivery. The build finish time
+  (or start time) supplies only the run ID prefix if publication time is lost.
 - A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
   The owner saves its claim before scanning the build history. Only that
   tester selects the builds, resuming an interrupted selection on restart.
+  It refreshes a held copy of the builds for each new selection, checking
+  again for omissions and replacements.
   A tick that was planned under the one identity is not planned again.
 - A new `run` request without a host uses the same placement order. The kit
   routes `log` to the host with the log and `again` to the run's owner. If the
@@ -549,7 +704,9 @@ On ordinary takeover the run keeps its ID, original ask, retry links and start n
 The new owner runs interrupted tests from the beginning. A former owner's late
 result cannot replace the current attempt. Each attempt has its own progress IDs
 and logs. A former owner that missed task closure drains its old job and removes
-that run's output on reconnect or restart, even if the task has reopened.
+that run's output on reconnect or restart, even if the task has reopened. Its
+output of a gate retry whose gate run is closed goes on restart, or once an earlier
+tester lets the retry go, marked itself or not.
 Cleanup retries separately for each run so other claims can still transfer.
 
 A nightly plan keeps its saved selection. Older claims and selections too large
@@ -637,8 +794,8 @@ stay private. Tester copies new entries to staging and renames them under
 a lock. The first complete publication wins.
 
 The host keeps entries under `test-reuse` in the tester root, outside
-task and run cleanup. Set `reuse_seconds` in `[tester]` and restart to
-change the maximum age from seven days (604800 seconds). Zero disables
+task and run cleanup. The maximum age defaults to seven days (604800 seconds).
+Set `tester.reuse_seconds.HOST` in rules for new runs. Zero disables
 reuse and saving. Each opted-in step sweeps abandoned staging directories
 and expired entries across repositories. Expired entries miss for new
 readers. Each step lists the repository and keys it holds through retries.
@@ -657,7 +814,7 @@ and program names without the stack fields.
 
 Set `program_slots` in `[tester]` to limit concurrent requests on this host
 (default 2, range 1 to 16, applied at startup). Each uses an ordinary place
-behind waiting gates. Set `program_names` to limit names per request
+behind waiting gates. Use `tester.program_names.HOST` in rules to limit names per request
 (default 32, range 1 to 256).
 
 A request runs each selected program once with its prerequisites. Kept
@@ -707,29 +864,42 @@ existing work finish before filling a smaller limit. A free slot takes work
 regardless of processor use. Among eligible hosts with free slots, prefer
 the lowest one-minute load. Missing readings do not block work.
 
-When every ordinary slot is taken, a short run need not wait behind long ones
-(hgl-ai#6528). A host has `short_slots` extra slots (default 1) for waiting runs
-that usually take at most `short_minutes` there (default 6). A gate run goes first,
-then the oldest. An ordinary slot still goes to the first run in the line.
+A release that selects nothing settles without a slot after the tester verifies
+the packed recipe with the usual artifact retries. A Ready without an explicit
+plan checks for train-only steps after reuse lookup, while its queue entry leaves
+places available to other runs. Runnable work carries the verified recipe into
+pack preparation while the builder record still matches.
 
-- The usual time is the median of this host's passes of the same tests, as for
-  `usual_ms`: by the same `tests.toml`, which is read from the builder for this. It is
-  looked up once, when the run begins to wait.
-- A run without such a pass counts as long, so the first run after a change of its
-  `tests.toml` does. So does one whose `tests.toml` the builder does not give.
-- Until a run's time is looked up, no run behind it takes an extra slot. The whole
-  lookup, in the hub's records and at the builder, has `artifact_wait_seconds` (default
-  300). After that the run counts as long and those behind it go on.
-- Steps in an extra slot reserve memory like all others. Processors are not counted.
-- `short_slots` 0 turns this off. A run that is in an extra slot by then finishes there.
+[Hosts, places and order](../../design/v3/hosts.md#order) has the order in which waiting
+runs take places, and [what holds until it is built](../../design/v3/hosts.md#until-it-is-built).
 
-For the operator: when short tests wait behind long ones, look at
-`hgl-ai test resources HOST`, then raise `short_slots` or `short_minutes`, not `slots`.
-`EXTRA SLOTS` shows the extra slots taken and set, `EXTRA MIN` the limit in minutes, and
-the last column the runs in them. In JSON those are `running_short`. `USED` and `used`
-count the ordinary slots alone, and `running` has the runs of both. Until
-`doc.rules.v2` has the two figures, `rules set` refuses them. Set them in
-`[tester.resources]` of the host file, which is also read without a restart. After that:
+`short_slots` (default 1) adds places beside `slots` for runs that usually
+take at most `short_minutes` (default 6). The ordinary place count is independent
+of the short lane. The former single extra place could serve only one run at
+a time, and a recipe edit removed its earlier duration evidence.
+
+- Admission uses the median time of matching passes on this host. If there is
+  no pass for the current recipe revision, the tester checks available earlier
+  packs concurrently for the same selected steps and recipe-wide execution
+  settings. A silent pack does not discard times already verified.
+- A run without matching history or a readable recipe counts as long.
+- A higher-priority estimate can hold an extra place until the lookup ends
+  or reaches `artifact_wait_seconds` (default 300).
+- When a landing-group run has waited `short_wait_seconds` and all places
+  are full, its status records the runs occupying the extra places once.
+  The wait origin and warning survive tester restart and handover.
+  Set this in `[tester.resources]`. It reloads live and defaults to 180 seconds.
+  Set it to 0 to disable the status update. The maximum is 86400 seconds.
+- Places count runs. Steps use the same memory admission in either lane.
+  Processors are not counted.
+- Set `short_slots` to 0 to disable the extra places. Admitted runs keep their
+  places until they finish.
+
+`hgl-ai test resources HOST` shows ordinary capacity in `SLOTS` and its
+occupancy in `USED`. `SHORT SLOTS` shows occupied and configured extra places.
+`SHORT MIN` shows the duration threshold. In JSON, `running_short` lists the
+runs in extra places and `running` lists all admitted runs.
+Set the figures in `[tester.resources]` or update the short lane in live rules:
 
     hgl-ai rules set tester.short_slots.HOST 2 --reason TEXT
     hgl-ai rules set tester.short_minutes.HOST 10 --reason TEXT
@@ -748,11 +918,13 @@ The console and `hgl-ai test resources`
 show slots, slots in use, waiting, CPUs per step and load. JSON includes
 overrides. Waiting steps pick up the change. Running steps keep their count through completion. Without
 a pool, the tester resolves counts when it prepares the recipe.
-Gate runs take the next free place before ordinary runs. Their ready steps
-also go first within each pool. During handover ordinary steps in a new
-pool wait while an earlier live pool has a queued step. Gates can start
-as soon as memory is free. Both pools count running reservations under
-the pool lock. A custom selection from a gate build remains ordinary.
+Within each pool, steps of gate runs that are ready to start go before
+ordinary steps. During handover ordinary steps in a new pool wait while an
+earlier live pool has a queued step. Gates can start as soon as
+memory is free. Both pools count running reservations under the pool lock. A custom selection from a gate build remains ordinary.
+If a write of a pool's record fails, its tester tries again each second to the end
+of its last run. While the count of reserved bytes cannot be read, no other pool on
+the host starts a step, gates included.
 `test status` shows the first waiting step, the memory requested and
 available, or the earlier request holding it up.
 
@@ -799,13 +971,21 @@ On Linux and macOS, eligible `parallel_safe` steps in different Cargo groups
 can run together when their reservations fit. Dependencies and steps that require
 serial execution still govern when a step can start.
 
-- Before its first measured run a step reserves its recipe's `memcap_gb`, and without
-  one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
-  jobs is reserved instead (Linux).
+- Before its first measured run a step reserves its recipe's `memcap_gb`, or
+  `step_unmeasured_gib` capped at the pool size if the recipe omits the limit.
+  If the recipe has `memory_per_job_mib`, that times the jobs is reserved instead (Linux).
 - A peak counts with the jobs that its run had. With `memory_per_job_mib` each job more
   than those adds that much (hgl-ai#4461), and the step waits for that reservation.
-- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
-  more than it reserved goes on, and its new peak counts from the next run.
+- An explicit `memcap_gb` above the pool size is refused immediately. The
+  refusal names the step, both sizes and the setting in `tests.toml`.
+  An omitted `memcap_gb` gives the step the smaller of 32 GiB and the pool size.
+  A step can use memory up to its limit, and its new peak counts from the next run.
+- Before the first step starts, the tester checks each step that is due against the pool
+  (hgl-ai#8447). If one can never fit, no step runs and the run ends as `not-run`. Its
+  reason names the step with the largest `memcap_gb` above the pool, or else the one with
+  the largest estimate. Each step of the plan keeps its row: what was due is `not-run`,
+  and what the plan leaves out is `skipped` as ever. A fixed main and a request for named
+  programs still run the steps that fit.
 - The peaks come from the hub's records of the runs, read at the start, and then from
   each step that ends. So a restart or a closed task loses none.
 
@@ -818,8 +998,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
 | `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
 | `slots` | `concurrency` (at least 1) | 1 to 4294967295 | Runs at a time. |
-| `short_slots` | 1 | 0 to 1024 | Extra runs at a time, for short runs alone, when every one of `slots` is taken. 0: none. |
-| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra slot. |
+| `short_slots` | 1 | 0 to 1024 | Extra places for short runs when all ordinary places are taken. |
+| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra place. |
 | `step_jobs` | 8 | 1 to 1024 | Default CPUs per step. |
 | `step_count_percent` | 100 | 1 to 100 | Percentage of the measured reservation. Estimates for extra jobs stay whole. |
 | `step_small_mib` | 1024 | 0 to 1048576 | A measured peak at or below this many MiB before margin and scaling skips the memory wait. The grant still counts. Zero disables this. |
@@ -829,11 +1009,11 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
 | `after_failure` | `finish-running` | `finish-running`, `go-on`, `stop` | What a run does after a step fails for good (hgl-ai#5711). Host file: `[tester]`. `finish-running`: running steps finish, and waiting steps start only if their usual passing time on this host is at most `after_failure_minutes`. `go-on`: every step runs. `stop`: running steps stop too. Left-out steps are `not-run` (`not run: STEP failed before it`) and the run fails. A night's run, a release's run, and `test override fresh` always go on. |
 | `after_failure_minutes` | 5 | 0 to 1440 | Longest usual step duration, in minutes, that may start under `after_failure = "finish-running"`. 0: no waiting step starts. Host file: `[tester]`. |
-| `step_poll_ms` | 1000 | 100 to 60000 | Host file only. How often a waiting run looks again for what another process released. |
+| `step_memory_wait_minutes` | 5 | 0 to 1440 | The alarm below. Host file only. 0: none. |
+| `step_poll_ms` | 1000 | 100 to 60000 | How often a waiting run looks again for what another process released. |
 
 The ranges are those of the rules document. A host file may give `step_pool_gib` and
-`step_reserve_gib` up to 4294967295, as before there was a range. `doc.rules.v2` has no
-`tester` figure for those marked host file only, and one set there is shown as `unknown`.
+`step_reserve_gib` up to 4294967295.
 
 The `step_*` figures have the builder's names, defaults and meaning of 0 (hgl-ai#3191) and
 are set in `[tester.resources]` of the host file; `after_failure` and
@@ -845,6 +1025,23 @@ with a command, and that goes over the host file's figure:
 
     hgl-ai rules set tester.slots.HOST 4 --reason TEXT
     hgl-ai rules set tester.step_jobs.HOST 8 --reason TEXT
+
+The same `tester.<figure>.<host>` form applies to these operating figures.
+Absent overrides use the host file or the defaults in
+[the setting inventory](settings.tsv). The tester publishes effective values
+in the host resource document's `in_force.figures`.
+
+| Use | Figures |
+| --- | --- |
+| Scratch and queue | `scratch_memory_gib`, `scratch_free_gib`, `queue_stall_seconds`, `reuse_seconds` |
+| Diagnostics and failure reports | `program_names`, `failed_tests`, `failed_lines`, `failed_line_bytes` |
+| Artifact reads and sizes | `artifact_wait_seconds`, `artifact_tries`, `build_artifacts_gib`, `step_artifacts_mib` |
+| Progress and service timing | `progress_per_minute`, `progress_wait_seconds`, `rules_retry_seconds`, `peer_grace_seconds` |
+| CPU sharing | `cpu_weight` |
+
+Rules may set these bounded numbers. Filesystem paths, step environment access,
+trusted peers, SDKs and hub grants are configured separately by the administrator.
+Diagnostic concurrency (`program_slots`) sizes the semaphore at startup.
 
 `null` in place of the value brings the host file's figure back. The tester follows
 `doc.rules.rules` and applies a change to waiting steps at once, with no restart. A running
@@ -862,6 +1059,57 @@ since when and from which revision of the rules, what those `set`, the pool's by
 was refused of the rules and why, and the names there that this version does not know. A row
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
 change all the same. `health` shows the figures too, and whether the host file is refused.
+
+### Steps that wait for memory that is only reserved
+
+Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [HOST]` shows:
+
+| Column | `memory` in the JSON | |
+| --- | --- | --- |
+| `RESERVED` | `reserved_bytes` | What the running steps of all testers on the host reserve. |
+| `IN USE` | `in_use_bytes` | What their processes have in memory. |
+| `GROWTH` | `growth_bytes` | What is still kept free for them: for each step what it reserves above its use. |
+| `OLDEST WAIT` | `oldest_wait` | How long the step that waits longest has waited. The JSON names it. |
+
+The waits are those of all testers on the host, so a run that goes on in the outgoing tester after a
+handover still counts. Each writes its longest waits beside its ledger as they change.
+Where another tester's waits cannot be read, the look fails.
+
+`holders` has the ten largest reservations. A step whose processes could not be read, such as one
+that has just started or one of a tester whose details are torn, has no use and no growth there, and
+`IN USE` and `GROWTH` are then `-`. Admission counts its whole reservation. macOS gives no use for any
+step.
+
+An alarm is raised when memory alone has held a step up for longer than
+`step_memory_wait_minutes` while steps hold memory and the host is not under memory pressure. Time
+behind another step, such as a gate, does not count: `oldest_wait` has it, `oldest_memory_wait` does
+not. Under pressure means, on Linux, that `some avg10` in `/proc/pressure/memory` is 1 or more, and
+on macOS a pressure level above normal.
+
+The alarm names the steps that hold the reservations and the settings that can help:
+
+- First what makes the request of the waiting step less: `step_count_percent` for a measured step,
+  its jobs where it reserves `memory_per_job_mib` for each, or `step_unmeasured_gib` where its recipe
+  says nothing. With `memcap_gb` alone an unmeasured step reserves its hard limit. That is not for
+  tuning, and the alarm never names it.
+- Then what bounds its start: `step_pool_gib` where that holds the pool at its size, and
+  `step_reserve_gib` where the reserve does or the host has too little free. Where both hold the
+  pool, both have to change.
+- `step_count_percent` for measured steps that hold the memory. Running steps keep their grants, so
+  the alarm says that it is for steps that start later.
+- Where none of these helps, fewer `slots`. With one slot the alarm says that the step can start once
+  running steps end and enough memory is free.
+
+It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the warning `step memory`
+of `health`, and once in the log. No notification is sent for it yet. If a look fails, the last
+figures and their alarm stay, with `memory.unavailable`.
+
+While steps run, the log line `step memory` has these sums each minute. A run's record has only
+each step's own peak, which does not say what the steps use at the same time. `unscaled` is
+what the same steps had reserved with `step_count_percent` at 100, by their grants, and `fixed` the
+part of it from steps that the percentage does not change.
+
+### A step alone in the pool
 
 On Linux less than the pool may be free also when no step runs. A step that is alone in
 the pool therefore waits for no more than comes free (hgl-ai#4604):
@@ -891,18 +1139,29 @@ that a restart needs stay below `root`.
 | `scratch_free_gib` | 2 | What must be free there when a run starts. 0: no limit. |
 | `scratch_memory_gib` | 0 | How much of the host's memory the directory can take. 0: it is on no disk in memory. |
 
-These three are read at the start, so a change needs a restart. Without `scratch` the other
-two count for nothing, and all is as before.
+The scratch path and host-file memory reservation are read at startup. Rules
+can change the reservation used for step admission and the free-space threshold
+used when a run starts. Without a configured scratch path, both figures have
+no effect.
 
 - **On a Mac**, with `scratch_memory_gib` above zero, the tester tries to mount an APFS
   disk of that size in memory at `/Volumes/<name>` with mode 0700. It does this after
-  taking `tester.lock`, also when a standby takes over. It leaves an existing mount alone.
+  it has the lock on the work, also when a standby takes over, unless an earlier
+  tester still finishes runs. It leaves an existing mount alone.
   Other unmounted paths or a failed setup give a warning and the usual checks still apply.
+  Rules only change admission accounting. On macOS the reservation stays at
+  least as large as the startup setting while that disk can still occupy memory.
+  With a step pool it is also at least the size of the disk image that is mounted at the
+  path, or that holds it, when the tester takes the work, also an earlier tester's or one in
+  a file. To make
+  it smaller, unmount the disk while no tester runs. The tester does not start if that size
+  cannot be read or leaves no memory for steps.
 - **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
   `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,
   and `step_pool_gib` to what steps and scratch may take together: with 96 and 32 the steps
   get 64 GiB. `hgl-ai test resources` shows the pool's bytes that are left. It is taken off
-  also while the directory is missing. If nothing is left for steps, the start is refused.
+  also while the directory is missing. The tester refuses a configuration or
+  override that leaves no memory for steps.
 - **Checked** at the start, before each run and in `health` (`scratch`): the directory is
   there, can be written to and has room. If it is missing or cannot be written to, runs use
   the default. `health` has one line that says so and the log one warning, until the
@@ -958,11 +1217,15 @@ result. No answer in that time and a refusal of any kind count alike, and the
 run tells the last reason. While the hub
 is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events.
+`progress_per_minute` (positive, default 4) is the live per-run rate for ordinary
+progress events, set in `[tester]` on each host. The service checks for edits
+once a second and recalculates when a pending update can be sent.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
-again. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
+again. Standby reads this delay from `[tester]` because it starts following
+rules only after taking the tester lock. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
 is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show
 their output, `failed_lines` (1 to 1000, default 40) how many lines each, a quarter of them the last ones, and
 `failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most
@@ -1043,7 +1306,12 @@ A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
 Of the runs outside a task the last 100 that passed keep their logs. A former
 owner counts its output of such a run too, once the new owner's pass is published
-and its own job has drained (hgl-ai#6353). One that ages out
+and its own job has drained (hgl-ai#6353). Shared runs that end without
+a verdict release their work and scratch after publication and drain.
+The last 100 of these retain diagnostics separately. Takeover repairs
+missing publication markers before those directories can age out.
+In a roll it does that for a run of the earlier tester once that one lets the run go.
+A directory that ages out
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 

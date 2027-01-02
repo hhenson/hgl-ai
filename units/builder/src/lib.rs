@@ -12,18 +12,19 @@ pub mod lan;
 pub mod live;
 pub mod lock;
 pub mod log;
+mod operating;
 pub mod parse;
 pub mod placement;
 pub mod procs;
 #[cfg(all(test, feature = "integration"))]
 #[path = "../tests/support/program.rs"]
 mod program;
+mod rank;
 pub mod render;
 pub mod request;
 pub mod selection;
 pub mod store;
 pub mod summary;
-mod turn;
 pub mod waits;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -48,6 +49,10 @@ crate::integration_items! {
     #[cfg(all(test, feature = "integration"))]
     #[path = "../integration/engine/integration.rs"]
     mod integration;
+    #[cfg(all(test, feature = "integration", target_os = "linux"))]
+    #[allow(dead_code)]
+    #[path = "../tests/support/remote.rs"]
+    pub(crate) mod remote;
 }
 pub mod lane;
 #[cfg(test)]

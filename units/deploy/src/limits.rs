@@ -1,8 +1,5 @@
-//! `[deploy.limits]` of the host file: the figures that keep both documents
-//! small, and those of the orders and the health check after a hand-over. The
-//! file is read again at each use, so a change needs no restart.
-//! The document that the figures act on holds those in force. They are shown
-//! there, and outlive a restart with a file that is refused.
+//! Effective deployment limits from the host file and the shared rules record.
+//! The set and host reports retain the last usable figures.
 use super::*;
 use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::settings::{ConfigError, load_from};
@@ -80,6 +77,11 @@ pub struct Limits {
     /// The least time to ask a version already put back, for an agent that
     /// was away. A roll never gets more than its deadline.
     pub health_restored_seconds: u64,
+    /// How long a healthy process may stand by until the old one hands over to it. The roll
+    /// is then taken back. Keep it above the unit's own limit for a handoff.
+    ///
+    /// setting: 10800 | file | move: service policy #7618
+    pub takeover_seconds: u64,
     /// The least time for an agent to see its new program and end: a few of its
     /// looks. A roll waits this long, or `health_seconds` if that is more.
     pub own_end_seconds: u64,
@@ -141,6 +143,7 @@ impl Default for Limits {
             health_every_seconds: 2,
             health_seconds: 300,
             health_restored_seconds: 30,
+            takeover_seconds: 10_800,
             own_end_seconds: 120,
             authorisation_seconds: 30,
             missing_round_seconds: 900,
@@ -251,6 +254,7 @@ impl Limits {
                 self.missing_round_seconds,
             ),
             ("ready_seconds", self.ready_seconds, day),
+            ("takeover_seconds", self.takeover_seconds, day),
             ("behind_seconds", self.behind_seconds, day),
             ("exit_poll_milliseconds", self.exit_poll_milliseconds, 1000),
         ] {
@@ -287,7 +291,7 @@ impl Limits {
         Ok(())
     }
 
-    fn read(path: &Path) -> Result<Self> {
+    fn read(file: Option<&Path>, rules: Option<&Value>) -> Result<Self> {
         #[derive(Deserialize)]
         struct Table {
             #[serde(rename = "host")]
@@ -295,25 +299,43 @@ impl Limits {
             #[serde(default)]
             limits: toml::Table,
         }
-        let table: Table = load_table(path)?;
         let mut all = json!(Self::default());
-        let mut limits = Self::default();
-        for (key, value) in table.limits {
-            let slot = all
-                .get_mut(&key)
-                .with_context(|| format!("unknown limit {key}"))?;
-            *slot = json!(value);
-            limits = serde_json::from_value(all.clone())
-                .ok()
-                .with_context(|| format!("wrong type of value for {key}"))?;
+        if let Some(path) = file {
+            let table: Table = load_table(path)?;
+            for (key, value) in table.limits {
+                let slot = all
+                    .get_mut(&key)
+                    .with_context(|| format!("unknown limit {key}"))?;
+                *slot = json!(value);
+                serde_json::from_value::<Self>(all.clone())
+                    .ok()
+                    .with_context(|| format!("wrong type of value for {key}"))?;
+            }
         }
+        if let Some(rules) = rules {
+            let overrides = rules
+                .as_object()
+                .context("rules deploy.limits must be an object")?;
+            for (key, value) in overrides {
+                let Some(slot) = all.get_mut(key) else {
+                    continue;
+                };
+                ensure!(
+                    value.as_u64().is_none_or(|n| n <= u32::MAX.into()),
+                    "rules deploy.limits.{key} exceeds its maximum"
+                );
+                *slot = value.clone();
+            }
+        }
+        let limits: Self = serde_json::from_value(all)
+            .map_err(|_| anyhow::anyhow!("wrong type of value in rules deploy.limits"))?;
         limits.check()?;
         Ok(limits)
     }
 }
 
 /// The figures in force in one process, for the parts of it that hold no document. Who
-/// reads the host file again sets them.
+/// refreshes the effective limits sets them.
 #[derive(Clone)]
 pub struct Live(Arc<watch::Sender<Limits>>);
 impl Default for Live {
@@ -343,7 +365,7 @@ impl Live {
 pub struct InForce {
     #[serde(flatten)]
     pub values: Limits,
-    /// Why the file's present figures are not the ones in force.
+    /// Why the current settings were refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
@@ -354,12 +376,29 @@ impl std::ops::Deref for InForce {
     }
 }
 impl InForce {
-    /// Take the file's figures, or keep the last good ones. True means that
+    /// Take the effective figures, or keep the last good ones. True means that
     /// the document no longer shows what is in force.
     #[must_use]
-    pub(crate) fn refresh(&mut self, file: Option<&Path>) -> bool {
+    pub(crate) fn refresh(
+        &mut self,
+        file: Option<&Path>,
+        rules: Result<Option<hgl_ai_kit::Doc>, HubError>,
+    ) -> bool {
         let before = self.clone();
-        match file.map_or_else(|| Ok(Limits::default()), Limits::read) {
+        let limits = rules
+            .map_err(|_| anyhow::anyhow!("cannot read deployment rules"))
+            .and_then(|doc| {
+                let deploy = doc.as_ref().and_then(|d| d.value.get("deploy"));
+                let overrides = match deploy {
+                    Some(value) => value
+                        .as_object()
+                        .context("rules deploy must be an object")?
+                        .get("limits"),
+                    None => None,
+                };
+                Limits::read(file, overrides)
+            });
+        match limits {
             Ok(values) => {
                 if values != self.values {
                     tracing::info!(%values, "new limits are in force");
@@ -393,7 +432,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("host.toml");
         std::fs::write(&path, format!("[deploy]\nhost = 'demo'\n{limits}")).unwrap();
-        Limits::read(&path)
+        Limits::read(Some(&path), None)
     }
 
     #[test]
@@ -486,6 +525,11 @@ mod tests {
             ("rights_seconds = 0", "0 < rights_seconds 0"),
             ("rights_seconds = 901", "rights_seconds 901 <= 900"),
             ("ready_seconds = 0", "0 < ready_seconds 0"),
+            ("takeover_seconds = 0", "0 < takeover_seconds 0"),
+            (
+                "takeover_seconds = 86401",
+                "takeover_seconds 86401 <= 86400",
+            ),
             ("behind_seconds = 0", "0 < behind_seconds 0"),
             (
                 "binary_every_seconds = 151",
@@ -526,7 +570,7 @@ mod tests {
         let write = |text: &str| std::fs::write(&path, text).unwrap();
         let mut limits = InForce::default();
         write("[deploy]\nhost = 'demo'\nlimits = { asks = 3 }\n");
-        assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
+        assert!(limits.refresh(Some(&path), Ok(None)) && !limits.refresh(Some(&path), Ok(None)));
         assert_eq!((limits.asks, &limits.refused), (3, &None));
         for (text, why) in [
             ("", "missing key `host`"),
@@ -539,20 +583,22 @@ mod tests {
             write(text);
             // As after a restart: only the document is left.
             limits = serde_json::from_value(json!(limits)).unwrap();
-            assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
+            assert!(
+                limits.refresh(Some(&path), Ok(None)) && !limits.refresh(Some(&path), Ok(None))
+            );
             assert_eq!(limits.asks, 3);
             let refused = limits.refused.as_ref().unwrap();
             assert!(refused.contains(why), "{refused}");
             assert!(!refused.contains("secret") && !refused.contains("host.toml"));
         }
         std::fs::remove_file(&path).unwrap();
-        assert!(limits.refresh(Some(&path)));
+        assert!(limits.refresh(Some(&path), Ok(None)));
         assert!(limits.refused.as_ref().unwrap().contains("cannot read"));
         limits.values.asks = 0;
-        assert!(limits.refresh(Some(&path)));
+        assert!(limits.refresh(Some(&path), Ok(None)));
         assert_eq!(limits.values, Limits::default());
         write("[deploy]\nhost = 'demo'\n");
-        assert!(limits.refresh(Some(&path)));
+        assert!(limits.refresh(Some(&path), Ok(None)));
         assert_eq!(limits, InForce::default());
     }
 
@@ -612,7 +658,7 @@ mod tests {
             let err = load_table::<Typed>(&path).unwrap_err().to_string();
             check(&err, why);
             let mut limits = InForce::default();
-            assert!(limits.refresh(Some(&path)));
+            assert!(limits.refresh(Some(&path), Ok(None)));
             check(limits.refused.as_ref().unwrap(), why);
         }
 
@@ -651,7 +697,7 @@ mod tests {
         ] {
             write(text);
             let mut limits = InForce::default();
-            assert!(limits.refresh(Some(&path)));
+            assert!(limits.refresh(Some(&path), Ok(None)));
             check(limits.refused.as_ref().unwrap(), why);
         }
 

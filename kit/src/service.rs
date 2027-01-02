@@ -12,6 +12,7 @@
 //! on. The build stamp, the start time and the stop between units of work are v2's
 //! (`crates/bus/src/upgrade.rs`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
@@ -19,10 +20,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
+use crate::hub::ack_wait;
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
@@ -32,17 +34,24 @@ use crate::hub::{
 use crate::settings;
 use crate::way::{
     self, Alive, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part,
-    Record, Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
+    Record, Reply, SKIP, Side, Sign, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 pub(crate) mod alive;
+mod bucket;
+mod cost;
+mod keep;
+mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
 pub mod scm;
+mod standby;
 mod stopping;
 
+pub use cost::{Cost, Worked};
 pub(crate) use ready::omit_socket;
 pub use ready::{take_socket, tell_ready};
+pub use stopping::asked;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -163,7 +172,8 @@ pub trait Unit: Send + Sync + 'static {
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
     /// after its `until` where it was first given in time, unless it only reads
     /// ([`Service::read_only`]): key the work by its id, and answer what was done.
-    /// [`Message::accepted_at`] gives the REQ record's original hub time.
+    /// [`Message::accepted_at`] gives the REQ record's original hub time, and
+    /// [`Message::original_accepted_at`] that of the request before it was passed here.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
@@ -211,6 +221,9 @@ pub trait Unit: Send + Sync + 'static {
 pub struct Status {
     /// Each consumed message's place, id and what the unit did, in order.
     pub handled: Vec<(Place, String, Handled)>,
+    /// Each run of [`Unit::handle`] with what it cost, in order: a message tried again has
+    /// one for each try, and one that the kit settled without the unit has none.
+    pub worked: Vec<Worked>,
     /// The message that the unit cannot get past, with why.
     pub stuck: Option<(String, String)>,
     /// The ids of the requests answered.
@@ -226,6 +239,8 @@ pub struct Status {
     /// The ids of deliveries returned for retry. A reply can be deferred by
     /// [`Unit::answer_or_later`], and an override can wait for its claim or way.
     pub deferred: Vec<String>,
+    /// How many reads of the bucket's size for `health` have ended, answered or failed.
+    pub bucket_reads: u64,
 }
 
 impl Status {
@@ -236,6 +251,7 @@ impl Status {
             }
         }
         last(&mut self.handled, keep);
+        last(&mut self.worked, keep);
         last(&mut self.answered, keep);
         last(&mut self.unread, keep);
         last(&mut self.passed, keep);
@@ -259,10 +275,11 @@ pub struct Service {
     boot_id: Option<String>,
     host: Option<String>,
     started: Option<crate::Time>,
-    retry: chrono::Duration,
+    retry: Option<chrono::Duration>,
     history: usize,
     host_file: Option<PathBuf>,
     notify: Option<ready::Target>,
+    standby: Option<watch::Receiver<bool>>,
 }
 
 impl Service {
@@ -281,10 +298,11 @@ impl Service {
             boot_id: None,
             host: way::host(),
             started: None,
-            retry: chrono::Duration::seconds(30),
+            retry: None,
             history: 1024,
             host_file: settings::process_path().ok(),
             notify: ready::target(),
+            standby: None,
         }
     }
 
@@ -358,9 +376,9 @@ impl Service {
     }
 
     /// How long a stuck message, a deferred reply, or an override left waiting takes
-    /// before it is tried again, on the hub's clock.
+    /// before it is tried again, on the hub's clock, in place of `[kit] retry`.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
-        self.retry = every;
+        self.retry = Some(every);
         self
     }
 
@@ -384,28 +402,66 @@ impl Service {
         self
     }
 
+    /// Start beside the service that this one replaces. Until `open` is true it takes no
+    /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
+    /// own, gives every other request that it can read back to the hub, and opens no consumer of
+    /// events. A request given back comes again after the live rule `kit.return_after_s` of the
+    /// host, or where there is none after `[kit] return_after_s` of the host file. Once seen
+    /// true it stays open. A sender that is dropped before that leaves it a standby.
+    pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
+        self.standby = Some(open);
+        self
+    }
+
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
-    pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
+    /// First it raises this process's soft limit on open files (kit/README.md, "Open files").
+    pub async fn start<U: Unit>(mut self, unit: U) -> Result<Running> {
+        let open_files = open_files::OpenFiles::raise();
         let ctx = Ctx {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
         };
-        let requests = match self.addressed_only {
-            true => self.hub.addressed_requests(&self.unit).await?,
-            false => self.hub.requests(&self.unit).await?,
-        };
+        let waits = keep::Waits::read(self.host_file.clone());
+        let timing = self.hub.kit_timing();
+        let standby = self.standby.take();
+        let standby =
+            standby.map(|open| standby::Standby::new(open, self.host_file.clone(), timing.clone()));
+        let standby = standby.filter(|s| !s.is_open());
         let former = Former::default();
-        let messages = match self.filters.is_empty() {
-            true => futures::stream::pending().boxed(),
-            false => {
-                let opened = self.hub.consume_with_start(
-                    &self.unit,
-                    &self.filters,
-                    self.start_back.as_ref(),
-                );
-                former.of(opened).await?
-            }
-        };
+        let (requests, messages) = settings::SERVICE_TIMING
+            .scope(timing.clone(), async {
+                let requests = match self.addressed_only {
+                    true => self.hub.addressed_requests(&self.unit),
+                    false => self.hub.requests(&self.unit),
+                };
+                let requests = ack_wait::of(waits.ack_wait, requests).await?;
+                let requests = match &standby {
+                    Some(standby) => standby.requests(&self.unit, requests),
+                    None => requests,
+                };
+                let messages = match (&standby, self.filters.is_empty()) {
+                    (_, true) => futures::stream::pending().boxed(),
+                    // Opened on the runner's pull, which `former` and the timing cover too.
+                    (Some(standby), false) => {
+                        let (hub, unit) = (self.hub.clone(), self.unit.clone());
+                        let (filters, start) = (self.filters.clone(), self.start_back.clone());
+                        standby.messages(async move {
+                            hub.consume_with_start(&unit, &filters, start.as_ref())
+                                .await
+                        })
+                    }
+                    (None, false) => {
+                        let opened = self.hub.consume_with_start(
+                            &self.unit,
+                            &self.filters,
+                            self.start_back.as_ref(),
+                        );
+                        former.of(opened).await?
+                    }
+                };
+                Ok::<_, HubError>((requests, messages))
+            })
+            .await?;
         let boot_id = self.boot_id.clone();
         let boot_id = boot_id.or_else(|| self.boot.is_none().then(way::boot_id)?);
         let boot = self
@@ -439,10 +495,21 @@ impl Service {
         let clock = hub.clock();
         let now = clock.now();
         let file = self.host_file.clone();
-        let stop_for = stopping::StopFor::new(file.clone());
-        let ready = self.notify.map(|to| ready::Ready::new(to, file, now));
+        let stop_for = stopping::StopFor::new(file.clone(), timing.clone());
+        let bucket = bucket::Bucket::new(&self.unit, hub.clone(), file.clone(), status.clone());
+        let ready = self
+            .notify
+            .map(|to| ready::Ready::with_timing(to, file, now, timing.clone()));
         let not_ready = ready.as_ref().map(|r| r.trouble.clone());
-        let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
+        let beats = alive::start(
+            &self.unit,
+            &up,
+            hub.clone(),
+            self.host_file,
+            trouble.clone(),
+            timing.clone(),
+        );
+        let host = up.host.clone();
         let unit = Arc::new(unit);
         let telling = ready.map(|ready| Telling {
             ctx: ctx.clone(),
@@ -459,7 +526,7 @@ impl Service {
             ways: self.ways,
             read_only: self.read_only,
             overrides: self.overrides,
-            retry: self.retry,
+            retry: self.retry.unwrap_or(waits.retry),
             history: self.history.max(1),
             stuck: None,
             status,
@@ -468,8 +535,18 @@ impl Service {
             not_ready,
             former: former.clone(),
             stop_for: stop_for.clone(),
+            timing: timing.clone(),
+            standby,
+            open_files,
+            bucket: Arc::new(std::sync::Mutex::new(bucket)),
         };
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(settings::SERVICE_TIMING.scope(timing.clone(), async move {
+            #[cfg(windows)]
+            let _windows_timing = timing.for_windows_jobs();
+            let mut rules = tokio::task::JoinSet::new();
+            if let Some(host) = host {
+                rules.spawn(async move { timing.follow(hub.as_ref(), &host).await });
+            }
             // A dropped sender is no stop.
             let sent = async |by: oneshot::Receiver<()>| {
                 if by.await.is_err() {
@@ -508,7 +585,7 @@ impl Service {
                     ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
-            // A standby may open its consumer on the first pull, after start returns.
+            // A standby opens its consumer on a pull of the runner.
             let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
@@ -518,7 +595,7 @@ impl Service {
                 beats.end().await;
             }
             ended
-        });
+        }));
         Ok(Running {
             filters,
             status: rx,
@@ -544,6 +621,11 @@ pub struct Running {
 }
 
 impl Running {
+    #[cfg(test)]
+    pub(crate) fn stop_seconds(&self) -> u64 {
+        self.stop_for.now().0
+    }
+
     /// The subjects the service consumes.
     pub fn filters(&self) -> &[String] {
         &self.filters
@@ -658,7 +740,7 @@ impl Running {
     /// [`stop_in_time_unless`](Self::stop_in_time_unless). It may call this once the service
     /// has ended ([`wait`](Self::wait)): the signal then stays as the program has it.
     pub async fn join(self) -> Result<()> {
-        self.join_or(stopping::asked()).await
+        self.join_or(asked()).await
     }
 
     async fn join_or(mut self, asked: impl Future<Output = ()>) -> Result<()> {
@@ -688,11 +770,13 @@ impl Running {
 }
 
 struct Stuck {
-    delivery: Delivery,
+    delivery: Arc<Delivery>,
     message: Message,
     why: String,
     /// When it is tried again, on the hub's clock.
     again: crate::Time,
+    /// When its delivery is extended next, where that is before.
+    beat: crate::Time,
 }
 
 /// Where the delivery of a message that the unit could not get past stands.
@@ -731,6 +815,20 @@ struct Held {
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skip: Option<String>,
+    /// Renewed by the kit while it is handing the event back to the unit.
+    /// Older holds and retries owned by a unit's own queue lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_until: Option<crate::Time>,
+}
+
+/// The consumer and place that must have settled before maintenance can trim this key.
+pub(crate) fn past_delivery(id: &str, bytes: &[u8]) -> Option<(String, Place)> {
+    let held: Held = serde_json::from_slice(bytes).ok()?;
+    (held.hold == Hold::Past
+        && held.message.pointer("/env/id")?.as_str()? == id
+        && held.place.seq != 0
+        && crate::hub::is_sender(&held.consumer))
+    .then_some((held.consumer, held.place))
 }
 
 /// How the unit has a delivery, by its stuck document as [`Runner::begin`] read it.
@@ -748,7 +846,8 @@ enum Had {
 enum Begin {
     /// The unit has it.
     Hand(Had),
-    Ack,
+    Retry(Revision, Held),
+    Ack(Revision),
     /// Terminated; then, at the revision where it is still aside, termed.
     Term(Option<(Revision, Held)>),
 }
@@ -772,6 +871,10 @@ struct At {
 }
 
 impl Route {
+    /// Keep at most this many later original records per request id so the route document
+    /// stays bounded.
+    const MAX_ORIGINS: usize = 64;
+
     fn to(self) -> To {
         match self.refused {
             Some(refused) => To::Refused(refused.why),
@@ -782,6 +885,43 @@ impl Route {
             },
             None => To::Here,
         }
+    }
+
+    /// Record when the hub took an original other than [`Self::from`] before passing it
+    /// on this choice. Returns whether the route changed.
+    fn record_origin(&mut self, m: &Message) -> bool {
+        let Some(at) = m.accepted_at() else {
+            return false;
+        };
+        if self.from.as_ref() == Some(&m.place) {
+            return false;
+        }
+        if self.origins.get(&m.place.seq) == Some(&at) {
+            return false;
+        }
+        if self.origins.len() >= Self::MAX_ORIGINS
+            && self
+                .origins
+                .first_key_value()
+                .is_some_and(|(&oldest, _)| m.place.seq < oldest)
+        {
+            return false;
+        }
+        self.origins.insert(m.place.seq, at);
+        while self.origins.len() > Self::MAX_ORIGINS {
+            self.origins.pop_first();
+        }
+        true
+    }
+
+    /// When the hub took the original record at `origin` (`Message::env.origin`), if this
+    /// route recorded it.
+    fn accepted_at_for(&self, origin: Option<u64>) -> Option<crate::Time> {
+        let seq = origin?;
+        if self.from.as_ref().is_some_and(|from| from.seq == seq) {
+            return self.accepted_at;
+        }
+        self.origins.get(&seq).copied()
     }
 }
 
@@ -803,6 +943,12 @@ struct Runner<U> {
     /// What a former process of the unit still holds.
     former: Former,
     stop_for: stopping::StopFor,
+    timing: settings::Timing,
+    /// It started as a standby.
+    standby: Option<standby::Standby>,
+    open_files: open_files::OpenFiles,
+    /// A reader has it too and asks for none.
+    bucket: Arc<std::sync::Mutex<bucket::Bucket>>,
 }
 
 /// The service manager is still to be told that the unit is ready.
@@ -873,6 +1019,14 @@ struct Route {
     /// record under the id. An earlier kit did not write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from: Option<Place>,
+    /// When the hub took that original, which its place does not write. An earlier kit did
+    /// not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<crate::Time>,
+    /// When the hub took other originals forwarded on this choice, by REQ sequence. Kept
+    /// separate from `from` so an untaken copy of an earlier record is not dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    origins: BTreeMap<u64, crate::Time>,
     /// No host has it: refused, as the one that it is for is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<Unserved>,
@@ -942,6 +1096,7 @@ enum Work {
     Request(Delivery),
     Message(Delivery),
     Retry,
+    Beat,
 }
 
 impl<U: Unit> Runner<U> {
@@ -959,6 +1114,7 @@ impl<U: Unit> Runner<U> {
             })
             .collect();
         let returns = tokio::sync::Semaphore::new(MAX_RETURNS);
+        let mut saturated = std::collections::HashSet::new();
         let mut reads =
             futures::stream::FuturesUnordered::<futures::future::BoxFuture<'_, Result<()>>>::new();
         let mut result = Ok(());
@@ -1013,22 +1169,38 @@ impl<U: Unit> Runner<U> {
             let Work::Request(mut d) = work else {
                 unreachable!()
             };
-            let Ok(permit) = slots.try_acquire() else {
+            let msg = d.message.as_ref().expect("read request");
+            let (permit, expired) = if let Ok(permit) = slots.try_acquire() {
+                saturated.remove(&msg.env.kind);
+                (permit, false)
+            } else {
                 // Only this loop takes permits, and it checked before pulling.
                 let permit = returns.try_acquire().expect("room to return a read");
-                let id = d.message.as_ref().expect("read request").env.id.clone();
-                self.note(|s| s.deferred.push(id));
-                // An immediate return can put this same request first forever.
-                let delay = self
-                    .retry
-                    .to_std()
-                    .unwrap_or_default()
-                    .max(std::time::Duration::from_secs(1));
-                reads.push(Box::pin(async move {
-                    let _unit = (guard, permit);
-                    d.nak(delay).await
-                }));
-                continue;
+                if saturated.insert(msg.env.kind.clone()) {
+                    tracing::warn!(unit = %self.ctx.unit, kind = %msg.env.kind, "all read slots occupied");
+                }
+                if msg
+                    .env
+                    .until
+                    .is_some_and(|t| t <= self.ctx.hub.clock().now())
+                {
+                    // Use bounded return capacity for routing and a late answer only.
+                    (permit, true)
+                } else {
+                    let id = msg.env.id.clone();
+                    self.note(|s| s.deferred.push(id));
+                    // An immediate return can put this same request first forever.
+                    let delay = self
+                        .retry
+                        .to_std()
+                        .unwrap_or_default()
+                        .max(std::time::Duration::from_secs(1));
+                    reads.push(Box::pin(async move {
+                        let _unit = (guard, permit);
+                        d.nak(delay).await
+                    }));
+                    continue;
+                }
             };
             // A read has its own delivery identity and never handles a stuck event.
             let mut reader = Runner {
@@ -1047,13 +1219,17 @@ impl<U: Unit> Runner<U> {
                 not_ready: self.not_ready.clone(),
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
+                timing: self.timing.clone(),
+                standby: self.standby.clone(),
+                open_files: self.open_files.clone(),
+                bucket: self.bucket.clone(),
             };
             if let Some(hub) = d.instance.take() {
                 reader.ctx.hub = hub;
             }
             reads.push(Box::pin(async move {
                 let _unit = (guard, permit);
-                reader.request(d).await
+                reader.request(d, expired).await
             }));
         }
         // Only a clean stream end drains reads. On failure the active serial
@@ -1073,17 +1249,21 @@ impl<U: Unit> Runner<U> {
         pull: bool,
     ) -> Option<Result<Work>> {
         let clock = self.ctx.hub.clock();
-        let again = self.stuck.as_ref().map(|s| s.again);
-        let retry = async {
-            match again {
-                Some(t) => clock.until(t).await,
-                None => futures::future::pending().await,
+        let stuck = self.stuck.as_ref().map(|s| (s.again, s.beat));
+        let held = async {
+            let Some((again, beat)) = stuck else {
+                return futures::future::pending().await;
+            };
+            clock.until(again.min(beat)).await;
+            match clock.now() >= again {
+                true => Work::Retry,
+                false => Work::Beat,
             }
         };
         tokio::select! {
             r = requests.next(), if pull => r.map(|d| d.map(Work::Request)),
             m = messages.next(), if self.stuck.is_none() => m.map(|d| d.map(Work::Message)),
-            () = retry => Some(Ok(Work::Retry)),
+            work = held => Some(Ok(work)),
         }
     }
 
@@ -1094,13 +1274,29 @@ impl<U: Unit> Runner<U> {
                     .instance
                     .take()
                     .map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
-                let result = self.request(d).await;
+                // A stuck message waits out the request, however long that runs.
+                let held = self.stuck.as_ref().map(|s| s.delivery.clone());
+                let clock = self.ctx.hub.clock();
+                let request = self.request(d, false);
+                let result = match &held {
+                    Some(held) => keep::kept(&*clock, held, request).await,
+                    None => request.await,
+                };
                 if let Some(hub) = original {
                     self.ctx.hub = hub;
                 }
                 result
             }
             Work::Message(d) => self.message(d).await,
+            Work::Beat => {
+                let now = self.ctx.hub.clock().now();
+                let stuck = self.stuck.as_mut().expect("stuck");
+                stuck.beat = now + keep::BEAT;
+                if let Err(error) = stuck.delivery.in_progress().await {
+                    tracing::warn!(%error, "could not keep a stuck message");
+                }
+                Ok(())
+            }
             Work::Retry => {
                 let Stuck {
                     delivery, message, ..
@@ -1118,9 +1314,20 @@ impl<U: Unit> Runner<U> {
         });
     }
 
+    /// One run of the unit's handler for `m`. `until`: the end of its lease, where a retry or
+    /// an `unskip` gives the message.
+    fn run_of(&self, m: &Message, until: Option<crate::Time>) -> cost::Run {
+        let hub = self.ctx.hub.clone();
+        let fence = match until {
+            Some(until) => Fence::new(hub, until),
+            None => Fence::free(hub),
+        };
+        cost::Run::new(&self.ctx.unit, fence, m, self.status.clone(), self.history)
+    }
+
     async fn message(&mut self, d: Delivery) -> Result<()> {
         match d.message.clone() {
-            Ok(m) => self.handle(d, m).await,
+            Ok(m) => self.handle(Arc::new(d), m).await,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
                     "a message the kit cannot read");
@@ -1137,9 +1344,35 @@ impl<U: Unit> Runner<U> {
     /// One message, given or tried again. Where its stuck document is at its place, the
     /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
-    async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
-        let at = match self.begin(&m).await? {
-            Begin::Hand(at) => at,
+    async fn handle(&mut self, d: Arc<Delivery>, m: Message) -> Result<()> {
+        let clock = self.ctx.hub.clock();
+        // From the first read of the hub through the settlement.
+        let work = self.handle_kept(&d, &m);
+        if let Some(why) = keep::kept(&*clock, &d, work).await? {
+            let now = clock.now();
+            self.stuck = Some(Stuck {
+                delivery: d,
+                message: m,
+                why,
+                again: now + self.retry,
+                beat: now + keep::BEAT,
+            });
+        }
+        Ok(())
+    }
+
+    /// Why the unit cannot get past the message, which is then held; `None`: it has its end
+    /// here.
+    async fn handle_kept(&mut self, d: &Delivery, m: &Message) -> Result<Option<String>> {
+        let (at, handled) = match self.begin(m).await? {
+            Begin::Hand(at) => {
+                let run = self.run_of(m, None);
+                (at, run.handle(&*self.unit, m).await)
+            }
+            Begin::Retry(revision, held) => match self.try_again(m, revision, held).await {
+                Some(result) => result,
+                None => return self.lost(d).await.map(|()| None),
+            },
             settled => {
                 let handled = match settled {
                     Begin::Term(aside) => {
@@ -1154,58 +1387,92 @@ impl<U: Unit> Runner<U> {
                         }
                         Handled::Refused("set aside".into())
                     }
-                    _ => {
+                    Begin::Ack(past) => {
                         d.ack().await?;
+                        self.trim_past(m, past).await;
                         Handled::Done
                     }
+                    Begin::Hand(_) | Begin::Retry(..) => unreachable!(),
                 };
                 self.note(|s| {
                     s.stuck = None;
                     s.handled.push((m.place.clone(), m.env.id.clone(), handled));
                 });
-                return Ok(());
+                return Ok(None);
             }
         };
-        let handled = self.unit.handle(&self.ctx, &m).await;
         if let Handled::Stuck(why) = &handled {
+            let why = short_refusal(why);
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            if !self.mark(&m, at, Hold::Stuck, why).await? {
+            if self.mark(m, at, Hold::Stuck, &why).await?.is_none() {
                 // Another instance took it, given again: it comes again, and is not held.
-                return self.lost(d).await;
+                return self.lost(d).await.map(|()| None);
             }
             let stuck = (m.env.id.clone(), why.clone());
             self.note(|s| s.stuck = Some(stuck));
-            self.stuck = Some(Stuck {
-                delivery: d,
-                message: m,
-                why: why.clone(),
-                again: self.ctx.hub.clock().now() + self.retry,
-            });
-            return Ok(());
+            return Ok(Some(why));
         }
         if let Handled::Refused(why) = &handled {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
-        let taken = matches!(at, Had::Taken(_));
-        if taken && !self.mark(&m, at, Hold::Past, "got past it").await? {
-            // Another instance took it: acknowledged only where it is past.
-            let held = self.read::<Held>(&self.held_name(&m.env.id)).await?;
-            if !held.is_some_and(|h| h.place == m.place && h.hold == Hold::Past) {
-                return self.lost(d).await;
+        let mut past = None;
+        if matches!(at, Had::Taken(_)) {
+            past = self.mark(m, at, Hold::Past, "got past it").await?;
+            if past.is_none() {
+                let held = self.read_at::<Held>(&self.held_name(&m.env.id)).await?;
+                let Some((h, revision)) = held else {
+                    return self.lost(d).await.map(|()| None);
+                };
+                if h.place != m.place
+                    || h.hold != Hold::Past
+                    || h.consumer != self.ctx.hub.identity()
+                {
+                    return self.lost(d).await.map(|()| None);
+                }
+                past = Some(revision);
             }
         }
         d.ack().await?;
+        if let Some(revision) = past {
+            self.trim_past(m, revision).await;
+        }
         self.note(|s| {
             s.stuck = None;
-            s.handled.push((m.place, m.env.id.clone(), handled));
+            s.handled.push((m.place.clone(), m.env.id.clone(), handled));
         });
-        Ok(())
+        Ok(None)
+    }
+
+    // Only after confirmed settlement. Cleanup failure cannot undo the ack.
+    async fn trim_past(&self, m: &Message, past: Revision) {
+        let id = &m.env.id;
+        let name = self.held_name(id);
+        let hub = &self.ctx.hub;
+        let trim = async {
+            let created = hub.stream_state(&name).await?.created;
+            // Even the acknowledged sequence could now belong to a different bucket.
+            let Some(doc) = hub.doc_get_at(&name, past).await? else {
+                return Ok(());
+            };
+            if serde_json::from_value::<Held>(doc.value).is_ok_and(|h| {
+                h.hold == Hold::Past
+                    && h.place == m.place
+                    && h.consumer == hub.identity()
+                    && h.message == m.to_json()
+            }) {
+                hub.doc_purge_before(&name, past, created).await?;
+            }
+            Ok::<_, HubError>(())
+        };
+        if let Err(error) = trim.await {
+            tracing::warn!(%id, %past, %error, "could not purge old stuck revisions");
+        }
     }
 
     /// A delivery whose stuck document another instance moved on: left to come again.
-    async fn lost(&self, d: Delivery) -> Result<()> {
+    async fn lost(&self, d: &Delivery) -> Result<()> {
         self.note(|s| s.stuck = None);
         d.nak(self.retry.to_std().unwrap_or_default()).await
     }
@@ -1236,19 +1503,76 @@ impl<U: Unit> Runner<U> {
                 });
             }
             match held.hold {
-                Hold::Past => return Ok(Begin::Ack),
+                Hold::Past => return Ok(Begin::Ack(doc.revision)),
                 Hold::Termed => return Ok(Begin::Term(None)),
                 Hold::Aside => return Ok(Begin::Term(Some((doc.revision, held)))),
                 Hold::Stuck | Hold::Trying => {}
             }
-            let value = to_value(&Held {
+            let trying = Held {
                 hold: Hold::Trying,
+                why: short_refusal(&held.why),
+                retry_until: Some(hub.clock().now() + self.retry_window()),
                 ..held
-            });
-            match hub.doc_update(&name, value, doc.revision).await {
-                Ok(r) => return Ok(Begin::Hand(Had::Taken(r))),
+            };
+            match hub.doc_update(&name, to_value(&trying), doc.revision).await {
+                Ok(r) => return Ok(Begin::Retry(r, trying)),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn retry_window(&self) -> chrono::Duration {
+        // Even a service set to retry immediately must not renew in a busy loop.
+        (self.retry * 2).max(chrono::Duration::from_std(hub::nats::ACK_WAIT).expect("ack wait"))
+    }
+
+    /// Keep a long retry distinguishable from a crash even if the event ages out.
+    /// Finish any renewal before marking the result at its new revision.
+    async fn try_again(
+        &self,
+        m: &Message,
+        mut revision: Revision,
+        mut trying: Held,
+    ) -> Option<(Had, Handled)> {
+        let clock = self.ctx.hub.clock();
+        let name = self.held_name(&m.env.id);
+        let window = self.retry_window();
+        let mut until = trying.retry_until.expect("kit retry");
+        let run = self.run_of(m, Some(until));
+        let work = run.handle(&*self.unit, m);
+        tokio::pin!(work);
+        loop {
+            // The initial take or a renewal can itself arrive too late.
+            if clock.now() >= until {
+                return None;
+            }
+            run.resume();
+            tokio::select! {
+                biased;
+                () = clock.until(until) => return None,
+                done = &mut work => return (clock.now() < until).then_some((Had::Taken(revision), done)),
+                () = clock.until(until - window / 2) => {}
+            }
+            // The handler does not run while the kit renews: that wait is none of its time.
+            run.pause();
+            let next = clock.now() + window;
+            trying.retry_until = Some(next);
+            tokio::select! {
+                biased;
+                () = clock.until(until) => return None,
+                renewed = self.put_at(&name, &trying, revision) => match renewed {
+                    Ok(Some(r)) if clock.now() < until => {
+                        revision = r;
+                        until = next;
+                        run.fence.renew(until);
+                    }
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::warn!(%name, %error, "could not renew retry");
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -1257,9 +1581,9 @@ impl<U: Unit> Runner<U> {
     /// or, first stuck, over a document of another place or that another consumer is
     /// past, at the revision that [`Self::begin`] read. A revision that moved on is
     /// another instance's or delivery's, which took the message given again or held it
-    /// since, and one that another consumer holds is its own: `false`, this one leaves its
+    /// since, and one that another consumer holds is its own: `None`, this one leaves its
     /// delivery unsettled.
-    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<bool> {
+    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<Option<Revision>> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
@@ -1268,6 +1592,7 @@ impl<U: Unit> Runner<U> {
             hold,
             consumer: self.ctx.hub.identity().to_owned(),
             skip: None,
+            retry_until: None,
         });
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
         let theirs = |doc: &Doc| {
@@ -1277,15 +1602,15 @@ impl<U: Unit> Runner<U> {
         };
         let written = match (at, hub.doc_get(&name).await?) {
             (Had::Taken(r), _) => hub.doc_update(&name, held, r).await,
-            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(false),
+            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(None),
             // A hold written since begin read the document: another delivery's.
-            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(false),
+            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(None),
             (Had::Read(_), Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
             (Had::Read(_), None) => hub.doc_create(&name, held).await,
         };
         match written {
-            Ok(_) => Ok(true),
-            Err(HubError::Conflict { .. }) => Ok(false),
+            Ok(r) => Ok(Some(r)),
+            Err(HubError::Conflict { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -1311,8 +1636,8 @@ impl<U: Unit> Runner<U> {
 
     /// Claim before acting or forwarding. Even the chosen host may get the
     /// original again after a pass. Only its addressed copy may then answer.
-    /// One that only reads (`read_only`) has no claim: the hub stores its pass once for
-    /// its kind and id, and an original given again may be answered too.
+    /// A read-only request has no claim. Within the duplicate window the hub stores
+    /// one pass per original request record. A redelivered original may also be answered.
     ///
     /// A host that went down before it took its copy would leave the request unanswered,
     /// and to ask again under the id stores nothing new at the hub. So the original is
@@ -1344,7 +1669,13 @@ impl<U: Unit> Runner<U> {
                 Some(refused) if refused.place >= m.place => return Ok(route.to()),
                 Some(_) => self.choose(m, here, route.moves + 1).await?,
                 None if route.passed => match self.moved(m, here, &route).await? {
-                    Some(next) => next,
+                    Some(mut next) => {
+                        if next.refused.is_none() {
+                            next.record_origin(m);
+                        }
+                        next
+                    }
+                    None if route.record_origin(m) => route,
                     None => return Ok(route.to()),
                 },
                 None if route.host == here => return Ok(To::Here),
@@ -1354,6 +1685,7 @@ impl<U: Unit> Runner<U> {
                 // It may have acted, so its copy counts as taken.
                 None => {
                     route.passed = true;
+                    route.record_origin(m);
                     route
                 }
             };
@@ -1380,6 +1712,8 @@ impl<U: Unit> Runner<U> {
             host,
             moves,
             from: Some(m.place.clone()),
+            accepted_at: m.accepted_at(),
+            origins: BTreeMap::new(),
             refused: None,
         })
     }
@@ -1456,21 +1790,18 @@ impl<U: Unit> Runner<U> {
         let Some(last) = sign(host).await? else {
             return away("no sign of life".into());
         };
-        // Not `alive.v1`: a document of the unit's own.
-        let Ok(alive) = serde_json::from_value::<Alive>(last.value) else {
-            return Ok(None);
-        };
-        match alive.holds_until(last.created) {
-            Some(end) if end < now => away(format!("last seen {}", utc_stamp(last.created))),
-            _ => Ok(None),
+        match Alive::sign(&last.value, last.created, now) {
+            Sign::Silent { since } => away(format!("last seen {}", utc_stamp(since))),
+            // Unreadable: a document of the unit's own.
+            Sign::Alive | Sign::Unreadable => Ok(None),
         }
     }
 
     /// Whether this host acts on its copy of a request passed to it: it says so before it
-    /// does, at the revision that it read. `false`: the request was moved meanwhile, or the
-    /// copy is of an earlier record under its id, which was refused before a later one was
-    /// passed here.
-    async fn take(&self, m: &Message, here: &str) -> Result<bool> {
+    /// does, at the revision that it read, and gets the choice as it stands then. `None`: the
+    /// request was moved meanwhile, or the copy is of an earlier record under its id, which
+    /// was refused before a later one was passed here.
+    async fn take(&self, m: &Message, here: &str) -> Result<Option<Route>> {
         let key = self.route_name(m);
         loop {
             let found = self.read_at::<Route>(&key).await?;
@@ -1480,16 +1811,21 @@ impl<U: Unit> Runner<U> {
                 taken: true,
                 moves: found.as_ref().map_or(0, |(route, _)| route.moves),
                 from: found.as_ref().and_then(|(route, _)| route.from.clone()),
+                accepted_at: found.as_ref().and_then(|(route, _)| route.accepted_at),
+                origins: found
+                    .as_ref()
+                    .map(|(route, _)| route.origins.clone())
+                    .unwrap_or_default(),
                 refused: None,
             };
             let written = match found {
                 Some((route, _)) if route.host != here || route.refused.is_some() => {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 Some((route, _)) if route.from.as_ref().is_some_and(|from| m.place <= *from) => {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                Some((route, _)) if route.taken => return Ok(true),
+                Some((route, _)) if route.taken => return Ok(Some(route)),
                 Some((_, revision)) => self.put_at(&key, &own, revision).await?.is_some(),
                 None => match self.ctx.hub.doc_create(&key, to_value(&own)).await {
                     Ok(_) => true,
@@ -1498,13 +1834,19 @@ impl<U: Unit> Runner<U> {
                 },
             };
             if written {
-                return Ok(true);
+                return Ok(Some(own));
             }
         }
     }
 
-    async fn request(&mut self, d: Delivery) -> Result<()> {
-        let m = match d.message.clone() {
+    async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
+        let clock = self.ctx.hub.clock();
+        // From the first read of the hub through the settlement.
+        keep::kept(&*clock, &d, self.request_kept(&d, expired)).await
+    }
+
+    async fn request_kept(&mut self, d: &Delivery, expired: bool) -> Result<()> {
+        let mut m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
@@ -1518,7 +1860,8 @@ impl<U: Unit> Runner<U> {
         };
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
-        let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
+        let kind = m.env.kind.clone();
+        let name = kind.strip_prefix(&own).unwrap_or_default();
         let kit = matches!(name, "override" | "health");
         let read_only = self.read_only.iter().any(|r| r == name);
         let here = self.ctx.hub.host();
@@ -1562,16 +1905,23 @@ impl<U: Unit> Runner<U> {
             && !read_only
             && m.env.passed
             && let Some(here) = here
-            && !self.take(&m, here).await?
         {
-            tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
-            d.ack().await?;
-            self.note(|s| s.settled.push(m.place));
-            return Ok(());
+            let Some(route) = self.take(&m, here).await? else {
+                tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
+                d.ack().await?;
+                self.note(|s| s.settled.push(m.place));
+                return Ok(());
+            };
+            if let Some(at) = route.accepted_at_for(m.env.origin) {
+                m = m.with_original_accepted_at(at);
+            }
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
-        let late = m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
+        let late = expired || m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
+        // A standby asks its unit for nothing but its checks. Decided once, for what health
+        // says and for how it is answered: it may be opened while the unit is asked.
+        let waits = self.standby.clone().filter(|s| !s.is_open());
         // The kit's own by their exact subject and major version.
         // An override is read at each version the unit provides; health at the kit's own.
         let reads: &[u32] = match name {
@@ -1605,7 +1955,8 @@ impl<U: Unit> Runner<U> {
             },
             "health" if late => Reply::refused(LATE),
             "health" => {
-                let checks = self.checks().await;
+                let all = m.body["handled"] == true;
+                let checks = self.checks(waits.as_ref(), all).await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
@@ -1622,7 +1973,14 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
+            let sent = match waits {
+                Some(_) => {
+                    let body = reply.body(&m.env.id);
+                    self.ctx.hub.answer(&m, body).await.map(|()| true)
+                }
+                None => self.unit.answer_or_later(&self.ctx, &m, reply).await,
+            };
+            match sent {
                 Ok(true) => {}
                 Ok(false) => {
                     self.note(|s| s.deferred.push(id));
@@ -1700,7 +2058,9 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    async fn checks(&self) -> Vec<Check> {
+    /// `waits`: this service, where it is a standby that is not open yet. `all`: the row
+    /// `handled` names every message kept.
+    async fn checks(&self, waits: Option<&standby::Standby>, all: bool) -> Vec<Check> {
         let stuck = self.stuck.as_ref();
         let stuck = stuck.map(|s| (s.message.env.id.clone(), s.why.clone()));
         let messages = match (&stuck, self.former.until().await) {
@@ -1720,10 +2080,19 @@ impl<U: Unit> Runner<U> {
             _ => messages_check(&self.ctx.unit, stuck),
         };
         let mut checks = vec![messages];
+        checks.extend(waits.iter().flat_map(|s| s.checks()));
         checks.extend(self.unit.checks(&self.ctx).await);
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks.extend(self.stop_for.check());
+        if let Some(why) = self.timing.refusal() {
+            checks.push(Check::warn("kit_rules", why, "mend the kit timing rules"));
+        }
+        checks.extend(self.open_files.check());
+        let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        checks.push(bucket.check());
+        drop(bucket);
+        checks.push(cost::check(&self.status.borrow().worked, all));
         checks
     }
 
@@ -2188,8 +2557,30 @@ impl<U: Unit> Runner<U> {
             match held.hold {
                 Hold::Aside | Hold::Termed if held.skip.as_deref() == Some(request) => break held,
                 Hold::Aside | Hold::Termed => return refused(format!("{id} is set aside")),
-                // Tried again now: asked again once that try is over.
-                Hold::Trying => return Ok(Way::Later),
+                Hold::Trying => {
+                    let until = held
+                        .retry_until
+                        .unwrap_or_else(|| doc.created + self.retry_window());
+                    if held.place.stream != hub::EVENTS
+                        || held.message["env"]["id"] != id
+                        || hub.clock().now() < until
+                        || hub.read_at(&held.place).await?.is_some()
+                        // A unit can take over a settled delivery in its own queue.
+                        || (held.retry_until.is_none()
+                            && hub.settled(&held.consumer, &self.ctx.unit, &held.place).await?)
+                    {
+                        return Ok(Way::Later);
+                    }
+                    // A concurrent renewal or completion invalidates this observation.
+                    if hub
+                        .doc_get(&name)
+                        .await?
+                        .is_none_or(|now| now.revision != doc.revision)
+                    {
+                        continue;
+                    }
+                    return refused(format!("{id}: interrupted retry, source event is gone"));
+                }
                 Hold::Past => return refused(not_stuck),
                 Hold::Stuck => {
                     if !self.act(at).await? {
@@ -2401,18 +2792,10 @@ impl<U: Unit> Runner<U> {
             return Ok(Way::Later);
         }
         // The unit's effects go through a hub that refuses those that start once the lease
-        // is over, also from work that outlives the handler.
-        let fence = Arc::new(Fence {
-            hub: self.ctx.hub.clone(),
-            until: std::sync::Mutex::new(Some(taken.until)),
-        });
-        // Closed however this attempt ends: also where it is dropped, as by a stop that
-        // ends the running work, so that no effect starts once it is gone.
-        let _closing = Closing(fence.clone());
-        let ctx = Ctx {
-            unit: self.ctx.unit.clone(),
-            hub: fence.clone(),
-        };
+        // is over, also from work that outlives the handler. It is closed however this attempt
+        // ends: also where it is dropped, as by a stop that ends the running work, so that no
+        // effect starts once it is gone.
+        let run = self.run_of(&message, Some(taken.until));
         let this = &*self;
         let keep = async {
             let (mut at, mut kept) = (revision, aside.clone());
@@ -2429,7 +2812,7 @@ impl<U: Unit> Runner<U> {
                     renewed = this.put_at(&name, &kept, at) => match renewed {
                         Ok(Some(r)) if clock.now() < until => {
                             at = r;
-                            fence.renew(next);
+                            run.fence.renew(next);
                         }
                         // Taken over, or come back too late: the unit's work stops here.
                         Ok(_) => return Ok(()),
@@ -2442,13 +2825,13 @@ impl<U: Unit> Runner<U> {
         let handled = tokio::select! {
             biased;
             kept = keep => {
-                fence.close();
+                run.fence.close();
                 tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is over");
                 return kept.map(|()| Way::Later);
             }
-            handled = this.unit.handle(&ctx, &message) => handled,
+            handled = run.handle(&*this.unit, &message) => handled,
         };
-        fence.close();
+        drop(run);
         let unit = &self.ctx.unit;
         match &handled {
             Handled::Done => taken.given = true,
@@ -2491,9 +2874,12 @@ impl<U: Unit> Runner<U> {
     }
 }
 
-/// The hub that a unit given a message by `unskip` has: its effects (publish, note,
+/// The hub that a unit has for one message. It counts the calls ([`Cost`]).
+///
+/// Given by retry or `unskip`, it is a fence too: the unit's effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
-/// has ended, by its return or by being dropped; its reads go through.
+/// has ended, by its return or by being dropped; its reads go through. The open of a note
+/// reader is an effect too: it sets or takes away the reader's inactivity limit.
 ///
 /// The fence is checked when a call starts, not where the hub applies it: the hub's
 /// compare-and-set covers one document, so a unit's write cannot be tied to the
@@ -2504,19 +2890,56 @@ impl<U: Unit> Runner<U> {
 /// that was stopped.
 struct Fence {
     hub: Arc<dyn Hub>,
+    /// The end of the lease; `None`, it is over.
     until: std::sync::Mutex<Option<crate::Time>>,
-}
-
-/// Closes its fence when it is dropped.
-struct Closing(Arc<Fence>);
-
-impl Drop for Closing {
-    fn drop(&mut self) {
-        self.0.close();
-    }
+    /// It has no lease and refuses nothing, also once the handler has returned.
+    free: bool,
+    /// The calls passed on, and the writes among them: under one lock, so that work beside
+    /// the handler never shows a write that is no call yet.
+    count: std::sync::Mutex<(u32, u32)>,
 }
 
 impl Fence {
+    fn new(hub: Arc<dyn Hub>, until: crate::Time) -> Self {
+        Self {
+            hub,
+            until: std::sync::Mutex::new(Some(until)),
+            free: false,
+            count: std::sync::Mutex::default(),
+        }
+    }
+
+    fn free(hub: Arc<dyn Hub>) -> Self {
+        Self {
+            free: true,
+            ..Self::new(hub, crate::Time::UNIX_EPOCH)
+        }
+    }
+
+    /// The calls passed on so far, and the writes among them.
+    fn counted(&self) -> (u32, u32) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn count(&self, more: u32) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (calls, writes) = *count;
+        *count = (calls.saturating_add(1), writes.saturating_add(more));
+    }
+
+    /// The hub, for one call that writes nothing.
+    fn call(&self) -> &dyn Hub {
+        self.count(0);
+        &*self.hub
+    }
+
+    /// The hub, for one call that writes `what`, where the fence is open.
+    fn write(&self, what: &str) -> Result<&dyn Hub> {
+        self.open(what)?;
+        self.count(1);
+        Ok(&*self.hub)
+    }
+
     fn renew(&self, until: crate::Time) {
         if let Some(t) = self.until.lock().expect("fence").as_mut() {
             *t = until;
@@ -2528,12 +2951,23 @@ impl Fence {
     }
 
     fn open(&self, what: &str) -> Result<()> {
+        if self.free {
+            return Ok(());
+        }
         let until = *self.until.lock().expect("fence");
         match until {
             Some(t) if self.hub.clock().now() < t => Ok(()),
             _ => Err(HubError::Invalid(format!(
-                "{what}: the unskip that gave this message is over"
+                "{what}: the retry or unskip that gave this message is over"
             ))),
+        }
+    }
+
+    /// [`Self::open`] where `filters` open a note reader; a reader of events alone is a read.
+    fn open_notes(&self, durable: &str, filters: &[String]) -> Result<()> {
+        match filters.iter().any(|f| f.starts_with("note.")) {
+            true => self.open(durable),
+            false => Ok(()),
         }
     }
 }
@@ -2549,8 +2983,7 @@ impl Hub for Fence {
     }
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-        self.open(&request.env.kind)?;
-        self.hub.pass(request, host).await
+        self.write(&request.env.kind)?.pass(request, host).await
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
@@ -2558,46 +2991,58 @@ impl Hub for Fence {
     }
 
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.open(&event.kind)?;
-        self.hub.publish(event).await
+        self.write(&event.kind)?.publish(event).await
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        self.open(&note.kind)?;
-        self.hub.send_note(seat, note).await
+        self.write(&note.kind)?.send_note(seat, note).await
     }
 
     async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        self.open(&note.kind)?;
-        self.hub.send_note_to(seat, note).await
+        self.write(&note.kind)?.send_note_to(seat, note).await
     }
 
     async fn request(&self, request: Draft, until: crate::Time) -> Result<Answer> {
-        self.open(&request.kind)?;
-        self.hub.request(request, until).await
+        self.write(&request.kind)?.request(request, until).await
     }
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.hub.requests(unit).await
+        self.call().requests(unit).await
+    }
+
+    async fn addressed_requests(&self, unit: &str) -> Result<Deliveries> {
+        self.call().addressed_requests(unit).await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer(request, body).await
+        self.write(&request.env.kind)?.answer(request, body).await
+    }
+
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.write(&request.env.kind)?
+            .answer_once(request, body)
+            .await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_if_empty(request, body).await
+        self.write(&request.env.kind)?
+            .answer_if_empty(request, body)
+            .await
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
-        self.open(&target.kind)?;
-        self.hub.replace_reply(target, body).await
+        self.write(&target.kind)?.replace_reply(target, body).await
+    }
+
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.write(&request.env.kind)?
+            .answer_first(request, body)
+            .await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        self.hub.consume(durable, filters).await
+        self.open_notes(durable, filters)?;
+        self.call().consume(durable, filters).await
     }
 
     async fn consume_with_start(
@@ -2606,31 +3051,78 @@ impl Hub for Fence {
         filters: &[String],
         start: Option<&crate::StartBack>,
     ) -> Result<Deliveries> {
-        self.hub.consume_with_start(durable, filters, start).await
+        self.open_notes(durable, filters)?;
+        self.call()
+            .consume_with_start(durable, filters, start)
+            .await
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
-        self.hub.note_inbox(durable, seat).await
+        self.open(durable)?;
+        self.call().note_inbox(durable, seat).await
     }
 
     async fn control_inbox(&self, durable: &str, name: &str) -> Result<crate::NoteInbox> {
-        self.hub.control_inbox(durable, name).await
+        self.open(durable)?;
+        self.call().control_inbox(durable, name).await
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
+        self.call().expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> Result<crate::NoteInbox> {
+        self.open(durable)?;
+        self.call()
+            .expiring_control_inbox(durable, name, idle)
+            .await
+    }
+
+    async fn note_readers(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.call().note_readers().await
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: std::time::Duration,
+        empty_only: bool,
+    ) -> Result<bool> {
+        self.open(durable)?;
+        self.call()
+            .retire_note_reader(durable, after, empty_only)
+            .await
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.hub.fetch(id).await
+        self.call().fetch(id).await
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
-        self.hub.read_at(place).await
+        self.call().read_at(place).await
     }
 
     async fn events_tail(&self) -> Result<Place> {
-        self.hub.events_tail().await
+        self.call().events_tail().await
+    }
+
+    async fn events_fence(&self, marker: Draft) -> Result<crate::EventsFence> {
+        self.write(&marker.kind)?.events_fence(marker).await
     }
 
     async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
-        self.hub.stream_state(of).await
+        self.call().stream_state(of).await
     }
 
     async fn event_next(
@@ -2639,7 +3131,19 @@ impl Hub for Fence {
         after: &Place,
         through: &Place,
     ) -> Result<crate::EventStep> {
-        self.hub.event_next(filters, after, through).await
+        self.call().event_next(filters, after, through).await
+    }
+
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Vec<crate::EventStep>> {
+        self.call()
+            .event_batch(filters, after, through, limit)
+            .await
     }
 
     async fn reader_state(
@@ -2648,50 +3152,78 @@ impl Hub for Fence {
         durable: &str,
         stream: &str,
     ) -> Result<Option<crate::ReaderState>> {
-        self.hub.reader_state(identity, durable, stream).await
+        self.call().reader_state(identity, durable, stream).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-        self.hub.settled(identity, durable, place).await
+        self.call().settled(identity, durable, place).await
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        self.hub.doc_get(name).await
+        self.call().doc_get(name).await
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        self.hub.doc_get_at(name, revision).await
+        self.call().doc_get_at(name, revision).await
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.open(name)?;
-        self.hub.doc_create(name, value).await
+        self.write(name)?.doc_create(name, value).await
+    }
+
+    async fn doc_create_new(&self, name: &str, value: Value) -> Result<Revision> {
+        self.write(name)?.doc_create_new(name, value).await
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.open(name)?;
-        self.hub.doc_update(name, value, revision).await
+        self.write(name)?.doc_update(name, value, revision).await
     }
 
     async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
-        self.open(name)?;
-        self.hub.doc_delete(name, revision).await
+        self.write(name)?.doc_delete(name, revision).await
+    }
+
+    async fn doc_purge_before(
+        &self,
+        name: &str,
+        keep: Revision,
+        created: crate::Time,
+    ) -> Result<()> {
+        self.write(name)?
+            .doc_purge_before(name, keep, created)
+            .await
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        self.call().doc_watch(name).await
     }
 
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
-        self.hub.doc_watch_all(prefix).await
+        self.call().doc_watch_all(prefix).await
     }
 
     async fn doc_hold(&self, prefix: &str) -> Result<crate::Held> {
-        self.hub.doc_hold(prefix).await
+        self.call().doc_hold(prefix).await
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> Result<crate::HeldKeys> {
+        self.call().doc_hold_keys(prefix).await
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
+        self.call().doc_keys(prefix).await
+    }
+
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
+        self.call().doc_keys_from(prefix, from).await
+    }
+
+    async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+        self.call().doc_list(prefix, reads).await
+    }
+
+    async fn doc_rows<'a>(&'a self, prefix: &str, reads: usize) -> Result<crate::DocRows<'a>> {
+        self.call().doc_rows(prefix, reads).await
     }
 }
 
@@ -2710,12 +3242,15 @@ fn unread(e: HubError) -> Result<Option<Reply>> {
     }
 }
 
+/// The answer that `record` gives, also when it is asked again. Done, it names what the
+/// way set aside, as the record does.
 fn answer_of(record: &Record) -> Reply {
     match record.outcome {
         Outcome::Refused => {
             Reply::refused(record.refusal.clone().unwrap_or_default()).with_reason()
         }
-        Outcome::Done => Reply::done(),
+        Outcome::Done if record.changed.set_aside.is_empty() => Reply::done(),
+        Outcome::Done => Reply::value(json!({ "set_aside": record.changed.set_aside })),
     }
 }
 
@@ -2764,17 +3299,14 @@ mod tests {
     async fn only_an_open_fence_allows_conditional_and_replacement_replies() {
         let (hub, clock) = MemoryHub::scripted();
         let until = clock.now() + chrono::Duration::minutes(1);
-        let fence = Fence {
-            hub: Arc::new(hub.connect("worker")),
-            until: std::sync::Mutex::new(Some(until)),
-        };
+        let fence = Fence::new(Arc::new(hub.connect("worker")), until);
         let mut requests = fence.requests("worker").await.unwrap();
         let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
         let delivery = requests.next().await.unwrap().unwrap();
         let request = delivery.message.as_ref().unwrap();
         let target = request.reply_target().unwrap();
         let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
-        fence.answer_if_empty(request, body("first")).await.unwrap();
+        fence.answer_once(request, body("first")).await.unwrap();
         fence
             .answer_if_empty(request, body("ignored"))
             .await
@@ -2789,6 +3321,7 @@ mod tests {
 
         fence.close();
         for refused in [
+            fence.answer_once(request, body("closed")).await,
             fence.answer_if_empty(request, body("closed")).await,
             fence.replace_reply(&target, body("closed")).await,
         ] {
@@ -2896,6 +3429,10 @@ mod tests {
             async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
                 Reply::value(msg.env.id.clone().into())
             }
+
+            fn late_request(&self, _: &Message) -> Option<Reply> {
+                Some(Reply::value("late hook".into()))
+            }
         }
 
         let (hub, clock) = MemoryHub::scripted();
@@ -2950,6 +3487,11 @@ mod tests {
             clock.advance(chrono::Duration::milliseconds(100));
         }
         assert!(clock.now() < deadline);
+        let (expired, subject) =
+            inject_request(&hub, &clock, "req.worker.artifact", "expired", clock.now());
+        hub.until(|m| !m.events(&expired).is_empty()).await;
+        assert_eq!(hub.events(&expired), [Ev::Ack]);
+        assert_eq!(hub.take_reply(&subject).unwrap().body["value"], "late hook");
         if let Some(gate) = returning {
             assert!(hub.events(&extra).is_empty());
             gate.open();
@@ -3066,13 +3608,105 @@ mod tests {
         assert_eq!(hub.take_reply(&on_time).unwrap().body["value"], "in time");
     }
 
+    #[test]
+    fn a_full_count_stays_and_never_has_more_writes_than_calls() {
+        let (hub, clock) = MemoryHub::scripted();
+        let fence = Fence::new(Arc::new(hub.connect("worker")), clock.now());
+        *fence.count.lock().unwrap() = (u32::MAX - 1, 7);
+        fence.count(0);
+        assert_eq!(fence.counted(), (u32::MAX, 7));
+        fence.count(1);
+        assert_eq!(fence.counted(), (u32::MAX, 8));
+        *fence.count.lock().unwrap() = (u32::MAX, u32::MAX);
+        fence.count(1);
+        assert_eq!(fence.counted(), (u32::MAX, u32::MAX));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_once_and_doc_keys_from_are_counted_and_fenced() {
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let client: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        client
+            .doc_create("doc.worker.a", Value::Null)
+            .await
+            .unwrap();
+        let mut requests = client.requests("worker").await.unwrap();
+        let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let request = delivery.message.as_ref().unwrap();
+        let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
+
+        let fence = Fence::new(client.clone(), until);
+        assert_eq!(fence.counted(), (0, 0));
+        let part = fence.doc_keys_from("doc.worker.", None).await.unwrap();
+        assert_eq!(part.names, ["doc.worker.a"]);
+        assert_eq!(fence.counted(), (1, 0));
+        fence.answer_once(request, body("first")).await.unwrap();
+        assert_eq!(fence.counted(), (2, 1));
+        assert_eq!(hub.take_reply(&subject).unwrap().body, body("first"));
+
+        fence.close();
+        assert!(matches!(
+            fence.answer_once(request, body("closed")).await,
+            Err(HubError::Invalid(reason)) if reason.contains("unskip")
+        ));
+        assert_eq!(fence.counted(), (2, 1));
+        assert!(hub.take_reply(&subject).is_none());
+        let part = fence.doc_keys_from("doc.worker.", None).await.unwrap();
+        assert_eq!(part.names, ["doc.worker.a"]);
+        assert_eq!(fence.counted(), (3, 1));
+        delivery.ack().await.unwrap();
+
+        struct UsesBoth(Message);
+
+        #[async_trait]
+        impl Unit for UsesBoth {
+            async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+                let part = ctx.hub.doc_keys_from("doc.worker.", None).await.unwrap();
+                assert_eq!(part.names, ["doc.worker.a"]);
+                let reply = Reply::value("handled".into()).body(&self.0.env.id);
+                ctx.hub.answer_once(&self.0, reply).await.unwrap();
+                Handled::Done
+            }
+        }
+
+        let (_, handled_subject) = inject_worker_request(&hub, &clock, "worked", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let pending = delivery.message.clone().unwrap();
+        drop(requests);
+        let mut running = Service::new("worker", "v1", client.clone())
+            .boot(clock.now(), None)
+            .consume(&["evt.worker.x"])
+            .start(UsesBoth(pending))
+            .await
+            .unwrap();
+        let draft = Draft::new("evt.worker.x", Value::Null).id("m1");
+        client.publish(draft).await.unwrap();
+        let status = running.wait(|s| s.handled.len() == 1).await;
+        assert_eq!(
+            status.worked[0].cost,
+            Cost {
+                ms: 0,
+                hub_calls: 2,
+                writes: 1,
+            }
+        );
+        assert_eq!(
+            hub.take_reply(&handled_subject).unwrap().body,
+            Reply::value("handled".into()).body("worked")
+        );
+        running.stop().await.unwrap();
+        delivery.ack().await.unwrap();
+    }
+
     #[tokio::test]
     async fn only_an_open_fence_allows_deletion() {
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
-        let fence = Fence {
-            hub: Arc::new(hub.connect("worker")),
-            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
-        };
+        let fence = Fence::new(
+            Arc::new(hub.connect("worker")),
+            clock.now() + chrono::Duration::seconds(1),
+        );
         let name = "doc.worker.part";
         let first = fence.doc_create(name, Value::Null).await.unwrap();
         fence.doc_delete(name, first).await.unwrap();
@@ -3089,10 +3723,7 @@ mod tests {
     async fn a_fence_passes_on_the_state_of_a_stream() {
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
         let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
-        let fence = Fence {
-            hub: hub.clone(),
-            until: std::sync::Mutex::new(Some(clock.now())),
-        };
+        let fence = Fence::new(hub.clone(), clock.now());
         hub.doc_create("doc.worker.part", Value::Null)
             .await
             .unwrap();
@@ -3103,6 +3734,54 @@ mod tests {
         // A read, so also once the fence is closed.
         fence.close();
         assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_open_fence_takes_a_fence_of_the_events() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence::new(hub.clone(), clock.now() + chrono::Duration::seconds(1));
+        let marker = || Draft::new("evt.worker.fence", Value::Null);
+        let taken = fence.events_fence(marker()).await.unwrap();
+        assert_eq!(taken.seq, hub.events_tail().await.unwrap().seq);
+        fence.close();
+        assert!(fence.events_fence(marker()).await.is_err());
+        assert_eq!(hub.events_tail().await.unwrap().seq, taken.seq);
+    }
+
+    /// Each open of a note reader changes its limit, so a newer owner's retirement could be
+    /// undone by an attempt that is over.
+    #[tokio::test]
+    async fn a_closed_fence_opens_and_retires_no_note_reader() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence::new(hub.clone(), clock.now() + chrono::Duration::seconds(1));
+        let seat = Seat::from_key("control.desk").unwrap();
+        let (notes, events) = (seat.note_filters().unwrap(), ["evt.>".to_owned()]);
+        let idle = std::time::Duration::from_secs(60);
+        let calls = async || {
+            [
+                fence.note_inbox("a", &seat).await.map(drop),
+                fence.control_inbox("b", "desk").await.map(drop),
+                fence.expiring_note_inbox("c", &seat, idle).await.map(drop),
+                (fence.expiring_control_inbox("d", "desk", idle).await).map(drop),
+                fence.consume("e", &notes).await.map(drop),
+                (fence.consume_with_start("f", &notes, None).await).map(drop),
+                fence.retire_note_reader("a", idle, false).await.map(drop),
+            ]
+        };
+        assert_eq!(calls().await, [const { Ok(()) }; 7]);
+        let before = hub.note_readers().await.unwrap();
+        assert_eq!(before.len(), 6);
+        fence.close();
+        for refused in calls().await {
+            assert!(matches!(refused, Err(HubError::Invalid(why)) if why.contains("unskip")));
+        }
+        // Reads go on.
+        assert_eq!(fence.note_readers().await.unwrap(), before);
+        fence.consume("events", &events).await.map(drop).unwrap();
+        let started = fence.consume_with_start("events", &events, None).await;
+        started.map(drop).unwrap();
     }
 
     /// A request that is refused as late, the refusal held at the hub while it is asked
@@ -3120,10 +3799,10 @@ mod tests {
         const REPLY: &str = "_INBOX.operator.again";
         let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
         let start = async || {
-            let wrapper = Fence {
-                hub: Arc::new(hub.connect("worker")),
-                until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::days(1))),
-            };
+            let wrapper = Fence::new(
+                Arc::new(hub.connect("worker")),
+                clock.now() + chrono::Duration::days(1),
+            );
             let service = Service::new("worker", "v1", Arc::new(wrapper)).boot(clock.now(), None);
             service.start(Does).await.unwrap()
         };
@@ -3508,6 +4187,69 @@ mod tests {
         assert_eq!(
             until_stopped(&gate, async { 7 }, std::future::pending()).await,
             Some(7)
+        );
+    }
+
+    #[test]
+    fn route_origins_match_by_origin_round_trip_and_stay_bounded() {
+        let base = crate::Time::UNIX_EPOCH + chrono::Duration::nanoseconds(123_456_789);
+        let msg = |seq: u64, at: Option<crate::Time>| {
+            let mut place = Place::new("REQ", seq);
+            if let Some(t) = at {
+                place = place.with_accepted_at(t);
+            }
+            let wire = json!({
+                "env": {
+                    "id": "r1",
+                    "kind": "req.worker.work",
+                    "v": 1,
+                    "time": utc_stamp(base),
+                    "sender": "asker",
+                },
+                "body": {},
+            });
+            Message::from_value(wire, place).unwrap()
+        };
+        let mut route = Route {
+            host: "host-a".into(),
+            passed: true,
+            taken: true,
+            moves: 0,
+            from: Some(Place::new("REQ", 1)),
+            accepted_at: Some(base),
+            origins: BTreeMap::new(),
+            refused: None,
+        };
+        // `from` itself is not duplicated into `origins`, and a missing time makes no write.
+        assert!(!route.record_origin(&msg(1, Some(base))));
+        assert!(!route.record_origin(&msg(2, None)));
+        assert!(route.origins.is_empty());
+        assert_eq!(route.accepted_at_for(Some(1)), Some(base));
+        assert_eq!(route.accepted_at_for(Some(2)), None);
+        assert_eq!(route.accepted_at_for(None), None);
+
+        // Recording later originals is idempotent and survives JSON round-trip.
+        let t5 = base + chrono::Duration::seconds(5);
+        assert!(route.record_origin(&msg(5, Some(t5))));
+        assert!(!route.record_origin(&msg(5, Some(t5))));
+        let encoded = serde_json::to_value(&route).unwrap();
+        let decoded: Route = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, route);
+        assert_eq!(decoded.accepted_at_for(Some(1)), Some(base));
+        assert_eq!(decoded.accepted_at_for(Some(5)), Some(t5));
+
+        // Filling past `MAX_ORIGINS` evicts the oldest kept sequences and ignores older ones.
+        for n in 10..(10 + Route::MAX_ORIGINS as u64 + 5) {
+            let t = base + chrono::Duration::seconds(n as i64);
+            assert!(route.record_origin(&msg(n, Some(t))));
+        }
+        assert_eq!(route.origins.len(), Route::MAX_ORIGINS);
+        assert_eq!(route.accepted_at_for(Some(5)), None);
+        assert!(!route.record_origin(&msg(5, Some(t5))));
+        let newest = 10 + Route::MAX_ORIGINS as u64 + 4;
+        assert_eq!(
+            route.accepted_at_for(Some(newest)),
+            Some(base + chrono::Duration::seconds(newest as i64))
         );
     }
 }

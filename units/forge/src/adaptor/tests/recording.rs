@@ -28,6 +28,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         landings: landings::Landings::new(LandedFigures::default(), None),
         decisions: decisions::Decisions::new(decided(), None),
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
+        comments: Default::default(),
         find,
         later: Default::default(),
         writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
@@ -53,11 +54,14 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         ]
         .map(String::from)
         .into(),
+        rules: Arc::default(),
         review_bot: "advisory".into(),
         repos,
         hub,
         order: std::array::from_fn(|_| Mutex::new(())),
         deferred: Default::default(),
+        snapshots: Default::default(),
+        anchors: Default::default(),
         kept: Default::default(),
         stats: Arc::default(),
     })

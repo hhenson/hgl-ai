@@ -1,6 +1,6 @@
 #### Compiling ahead
 
-Off unless the repository has its own table. First roll out Builder with
+Off unless the repository has its own table or a rule. First roll out Builder with
 kept compilation, full gate admission and pack release, Tester with
 recovery of admitted runs, and the Forge receiver that verifies kept
 gate evidence. Then roll out Lander on every holder. Use the [shared train
@@ -20,7 +20,11 @@ checks = false
 Set `checks = true` for hgl-ai, where the ordinary builder runs the four
 built-in checks. Leave it false elsewhere. The defaults are one concurrent
 change, 16 members, six hours of retention, one hour for a missing builder
-or unfinished compile, and no built-in checks. The table is live. The batch
+or unfinished compile, and no built-in checks. The table is live.
+The rule `lander.compile_ahead.demo` goes before it: a whole entry with the same
+five fields, or `off`. With `off`, or without a table and a rule, the next look
+ends what is being built ahead, also a test of it that is under way, and the
+group goes on with one ordinary build. The batch
 limit still caps length. Lowering either limit leaves pinned work in place.
 Zero concurrency holds new compiles. Retention is 1 to 86400 seconds and
 applies to new requests. The normal `figures.ask_seconds`, `retry_seconds`
@@ -30,8 +34,12 @@ Each member compiles on the previous merge. Its place counts once across
 all units and platforms. While the current train runs, the next one uses
 its predicted tip as the comparison base. The journal keeps request ids,
 pack generations and pending releases across restarts. An append keeps
-the generation within a stack. Restacking releases the affected suffix
-before admitting its replacement. Settlement releases the landed packs.
+the generation within a stack. Restacking stops the affected suffix and
+admits its replacement once each old compile has ended or has its saved
+stop. A compile that outlives its pack gets that stop too (#8630).
+Restacking waits for no host and no pack release. The release of a pack
+whose compile was retried is kept and asked for again in the same way.
+Settlement releases the landed packs.
 A matching predicted tip keeps the waiting builds. A changed base requires
 fresh compiles.
 
@@ -43,12 +51,14 @@ Ready or an operator request. Capacity failures and missing builders
 retry the affected pair within the red train budget. A missing failure
 event gets the same timeout as a missing builder. A pending admission
 needs a recorded end or a recovered run even after the deadline.
-A kept build ending `not-run` with `no test executable producer` holds
-the stack across lease changes. Check the recipe or disable compiling
-ahead. The lander reports the build in health and sends no replacement.
-Invalid requests and repeated refusals appear on line 5 and in health.
+A build whose plan the builder refuses (`invalid-request`, such as
+`no test executable producer`) stops compiling ahead for this entry, also
+after a restart. Its work ends as with `off`, and groups go on with one build
+each. Health names the build and the reason while the stop lasts. Correct the
+recipe, then set `off` and the entry again, or change the entry.
+Repeated refusals of a request appear on line 5 and in health.
 The full gate
 tests the kept tip and requires a release verdict for each target. An
 admission remains valid after the reservation expires. Failed tests use
-the existing [red train search below](trains-red.md#a-red-train). For rollback, drain with the [train
-procedure above](trains.md#shared-trains-6010) before removing the table or reverting the readers.
+the existing [red train search below](trains-red.md#a-red-train). For rollback of the programs, drain with
+the [train procedure above](trains.md#shared-trains-6010) before reverting the readers.

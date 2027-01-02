@@ -5,12 +5,16 @@
 //! and takes only the files that it shares: `image`, `pair`, `slots` and `windows`.
 #![cfg(unix)]
 
+mod admit;
 pub mod agent;
 mod end;
 mod files;
 pub mod health;
+mod held;
 mod image;
+mod kits;
 pub mod limits;
+pub mod line;
 pub mod local;
 pub mod mac;
 mod marker;
@@ -26,10 +30,12 @@ pub mod round;
 mod service;
 pub mod slots;
 pub mod status;
+mod takeover;
 pub mod upgrade;
 mod ways;
 pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
+pub use held::{Hold, Would};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
 use image::build_id;
@@ -172,6 +178,16 @@ impl Schemas {
         self.check(id, &d.value)?;
         Ok(d)
     }
+
+    async fn order_rules(&self, h: &dyn Hub) -> Result<hgl_ai_kit::Doc> {
+        let mut doc = h.doc_get(RULES).await?.context("missing rules")?;
+        // The limits reader validates and reports on the deploy section independently.
+        if let Some(rules) = doc.value.as_object_mut() {
+            rules.remove("deploy");
+        }
+        self.check("doc.rules.v2", &doc.value)?;
+        Ok(doc)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -279,6 +295,10 @@ pub struct Record {
     /// deploy's own roll is still to be removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelling: Option<String>,
+    /// Path-free helper failure for the current order while its install
+    /// reservation can still outlive the command. Only inspection decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_failure: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     /// When the helper last said that work goes on in a roll-back, Unix microseconds. The
@@ -289,6 +309,9 @@ pub struct Record {
     /// the unit than that of the version put back. It says nothing for another order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alone: Option<String>,
+    /// The healthy process of the order under way stands by, and the old one still serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<takeover::Takeover>,
     pub rollback: Option<Value>,
     /// The order that this unit is in the middle of. The service takes it from here where
     /// the set no longer has it.

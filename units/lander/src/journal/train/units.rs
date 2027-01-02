@@ -141,7 +141,7 @@ impl TrainGate {
 
     pub(super) fn matches_targets(&self, train: &attempt::Train) -> bool {
         let Some(gate) = &train.land.gate else {
-            return matches!(train.v, 2 | 5 | 7) && train.needs_gate() && !self.unit_train();
+            return matches!(train.v, 2 | 5 | 7 | 9) && train.needs_gate() && !self.unit_train();
         };
         matches!(train.v, 4 | 5 | 7)
             && self.unit_train()
@@ -172,16 +172,15 @@ pub(super) fn mark_rows(proofs: &[Proved]) -> Vec<attempt::GatePass> {
 
 impl TrainWork {
     /// The scoped mark that the receiver can prove this work for. A stack has
-    /// individual gates. Of a repository gate it takes two members or more, and
-    /// for work that was compiled ahead it needs the events, which only v5 cites.
+    /// individual gates. For a repository gate that was compiled ahead it needs the
+    /// events, which only v5 cites. [Gate::takes_train] says whether it is written.
     pub(super) fn scope(&self) -> Option<attempt::Mode> {
-        if self.stack {
+        if self.stack.is_some() {
             None
         } else if self.gate.unit_train() {
             Some(attempt::Mode::Units)
         } else {
-            (self.gate.members.len() > 1 && !self.passes.iter().any(|p| p.kept))
-                .then_some(attempt::Mode::Repository)
+            (!self.passes.iter().any(|p| p.kept)).then_some(attempt::Mode::Repository)
         }
     }
 
@@ -254,7 +253,7 @@ impl SavedTrain {
             gate
         } else {
             ensure!(
-                matches!(train.v, 2 | 5 | 7)
+                matches!(train.v, 2 | 5 | 7 | 9)
                     && self.prefix.iter().all(|m| m.unit.is_none())
                     && record.unit.unit == plan::REPOSITORY
                     && record.proofs.len() == record.unit.platforms.len(),

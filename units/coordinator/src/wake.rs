@@ -8,11 +8,15 @@
 //! before the task's document, so neither stands for the other.
 use crate::{Kept, Live, Task, evt::Origin, timeline};
 use anyhow::Result;
-use futures::{StreamExt, stream::SelectAll};
+use futures::{
+    StreamExt,
+    future::{AbortHandle, Abortable},
+    stream::{self, SelectAll},
+};
 use hgl_ai_kit::{About, Check, Doc, Draft, Hub, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 pub(crate) const WAITS: &str = "doc.coordinator.waits";
 const TIMELINE_RULE: &str = "timeline-caught-up";
@@ -257,6 +261,7 @@ pub(crate) async fn once(
 pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     crate::allowance::wakes(hub).await?;
     crate::question::wakes(hub).await?;
+    crate::waits_for::wakes(hub).await?;
     let Some(doc) = hub.doc_get(WAITS).await? else {
         return Ok(());
     };
@@ -298,15 +303,23 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
 
 /// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance or for the owner.
-pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result<()> {
+pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Infallible {
+    use crate::{again, allowance, question, waits_for, watcher::supervise};
+    let shared = hub.as_ref();
+    let retry = |list: &'static again::List| {
+        supervise(shared, &tuning, list.doc, move || {
+            again::watch(list, shared)
+        })
+    };
     tokio::select! {
-        ended = folds(hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::BIND, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::RUN, hub.clone()) => ended,
-        ended = crate::question::watch(hub.clone(), tuning, kept.clone()) => ended,
-        ended = crate::allowance::watch(hub, kept) => ended,
+        never = supervise(shared, &tuning, WAITS, || folds(hub.clone())) => match never {},
+        never = retry(&again::LAND) => match never {},
+        never = retry(&again::STEP) => match never {},
+        never = retry(&again::BIND) => match never {},
+        never = retry(&again::RUN) => match never {},
+        never = supervise(shared, &tuning, question::HELD, || question::watch(hub.clone(), &tuning, kept.clone())) => match never {},
+        never = supervise(shared, &tuning, allowance::WAITS, || allowance::watch(hub.clone(), kept.clone())) => match never {},
+        never = supervise(shared, &tuning, waits_for::PREFIX, || waits_for::watch(hub.clone())) => match never {},
     }
 }
 
@@ -316,27 +329,49 @@ pub async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result<()> {
 /// restart resumes from the persisted list.
 async fn folds(hub: Arc<dyn Hub>) -> Result<()> {
     let mut waits_doc = hub.doc_watch(WAITS).await?;
-    let mut waits = BTreeMap::new();
+    let mut waits = Listed::new();
+    let mut readers = BTreeMap::<_, AbortHandle>::new();
     let mut docs = SelectAll::new();
     let mut current = hub.doc_get(WAITS).await?;
     loop {
         if let Some(doc) = current.take() {
-            waits = if doc.is_deleted() {
+            let next = if doc.is_deleted() {
                 BTreeMap::new()
             } else {
                 list(doc.value)?
             };
-            docs = SelectAll::new();
-            for (wait, through) in &waits {
+            readers.retain(|wait, handle| {
+                let keep = next.contains_key(wait);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for (wait, through) in &next {
+                if waits.get(wait) == Some(through) {
+                    continue;
+                }
                 let (task, on) = wait;
-                let watched = hub.doc_watch(&on.key(task)).await?;
-                let owned = wait.clone();
-                docs.push(watched.map(move |d| (owned.clone(), d)).boxed());
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    readers.entry(wait.clone())
+                {
+                    let key = on.key(task);
+                    let watched = hub.doc_watch(&key).await?;
+                    let owned = wait.clone();
+                    let end = stream::once(async move {
+                        Err(HubError::Invalid(format!("watch ended for {key}")))
+                    });
+                    let changes = watched.chain(end).map(move |d| (owned.clone(), d));
+                    let (handle, registration) = AbortHandle::new_pair();
+                    entry.insert(handle);
+                    docs.push(Abortable::new(changes, registration).boxed());
+                }
                 let folded = on.folded(hub.as_ref(), task).await?;
                 if folded.is_some_and(|f| f >= *through) {
                     publish(hub.as_ref(), task, *on, *through).await?;
                 }
             }
+            waits = next;
         }
         tokio::select! {
             doc = waits_doc.next() => {

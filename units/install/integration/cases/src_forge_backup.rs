@@ -8,6 +8,23 @@ mod fixtures {
 
     const REPO: &str = "repos/example/active.git";
 
+    #[test]
+    fn restore_cannot_discard_an_interrupted_holder() {
+        let dir = OwnedDir::new("restore-held").unwrap();
+        let root = private(dir.path().join(".local/share/hgl-v3/nats"));
+        let held = crate::maintenance::shared(dir.path()).unwrap();
+        assert!(files::DirectoryLock::acquire(files::directory(&root, false).unwrap()).is_err());
+        drop(held);
+        let _exclusive =
+            files::DirectoryLock::acquire(files::directory(&root, false).unwrap()).unwrap();
+        assert!(crate::maintenance::shared(dir.path()).is_err());
+        let lock = private(root.join("store/jetstream/HUB/streams/MAINT_doc_builder"));
+        let stage = private(root.join(".restore-test"));
+        let err = place(&stage, &root).unwrap_err();
+        assert!(err.to_string().contains("MAINT_doc_builder"));
+        assert!(lock.exists());
+    }
+
     fn put(path: &Path, data: &str) {
         fs::write(path, data).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();

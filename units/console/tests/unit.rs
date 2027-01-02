@@ -548,22 +548,23 @@ async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
         json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
     ];
     let turns = Turns::default();
-    let read = turns.count(&console, &rows).await.unwrap();
+    let live = Live::default();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
     assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
 
     // An event that was read is not asked for again: this hub has none of them.
     let empty = MemoryHub::scripted().0.connect("console");
-    assert_eq!(turns.count(&empty, &rows).await.unwrap(), read);
-    let anew = Turns::default().count(&empty, &rows).await.unwrap();
+    assert_eq!(turns.count(&empty, &rows, &live).await.unwrap(), read);
+    let anew = Turns::default().count(&empty, &rows, &live).await.unwrap();
     assert_eq!(anew, json!({ "ended": 0, "limited": 0, "unread": 8 }));
 
     // One that the hub no longer has, and one whose place has another event now.
     rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
     rows[1]["id"] = json!("e-9");
     rows[2]["id"] = json!("e-9");
-    let read = turns.count(&console, &rows).await.unwrap();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
     assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
-    let none = turns.count(&console, &[]).await.unwrap();
+    let none = turns.count(&console, &[], &live).await.unwrap();
     assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
 }
 
@@ -617,7 +618,7 @@ async fn a_task_has_its_reviews_and_no_comment() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_build_is_held_until_it_has_ended() {
+async fn a_build_stays_for_machine_activity_after_it_has_ended() {
     let page = Page::new();
     let builder = page.hub.connect("builder");
     let running = example("builder/doc.builder.build.v2.examples/ok/running-handed-off.json");
@@ -628,7 +629,6 @@ async fn a_build_is_held_until_it_has_ended() {
         let name = format!("doc.builder.build.old-{n}");
         builder.doc_create(&name, ended.clone()).await.unwrap();
     }
-    // What is over is not read, so it is not named as bad.
     let bad = json!({ "status": "pass" });
     let old = "doc.builder.build.old-bad";
     builder.doc_create(old, bad).await.unwrap();
@@ -641,15 +641,27 @@ async fn a_build_is_held_until_it_has_ended() {
         reader.until(followed).await;
         let mut new = reader.reader();
         let all = new.until(followed).await;
-        assert_eq!(all["status"]["refused"], json!([odd]));
+        assert_eq!(all["status"]["refused"], json!([odd, old]));
         let docs = all["docs"].as_object().unwrap();
-        assert_eq!(docs.keys().collect::<Vec<_>>(), [live]);
+        assert_eq!(
+            docs.keys().collect::<Vec<_>>(),
+            [
+                live,
+                "doc.builder.build.old-0",
+                "doc.builder.build.old-1",
+                "doc.builder.build.old-2"
+            ]
+        );
         assert_eq!(docs[live]["steps"], running["steps"]);
         assert!(docs[live].get("handoff").is_none());
+        assert_eq!(
+            docs["doc.builder.build.old-0"]["ended_at"],
+            ended["ended_at"]
+        );
 
-        builder.doc_update(live, ended, at).await.unwrap();
-        let update = new.until(|u| u["docs"].is_object()).await;
-        assert_eq!(update["docs"], json!({ live: null }));
+        builder.doc_update(live, ended.clone(), at).await.unwrap();
+        let update = new.until(|u| u["docs"][live]["status"] == "pass").await;
+        assert_eq!(update["docs"][live]["ended_at"], ended["ended_at"]);
     })
     .await;
 }
@@ -709,10 +721,69 @@ async fn the_page_is_told_which_first_tests_failed() {
         let update = reader.until(|u| u.get("first_tests").is_some()).await;
         let both = json!([first(30, false), first(1, true)]);
         assert_eq!(update["first_tests"], both);
-        // The run itself is over, and a new page has the first tests too.
-        assert_eq!(update["docs"], json!({ "doc.tester.run.1": null }));
+        // The run itself stays for its machine's activity, and a new page has the first tests too.
+        assert_eq!(update["docs"]["doc.tester.run.1"]["status"], "fail");
+        assert_eq!(update["docs"]["doc.tester.run.1"]["ended_at"], ended(1));
         reader.from = 0;
         assert_eq!(reader.until(|_| true).await["first_tests"], both);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_is_told_up_to_which_commit_main_is_tested() {
+    let page = Page::new();
+    let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
+    let lander = page.hub.connect("lander");
+    let mut build = example("builder/doc.builder.build.v5.examples/ok/passed.json");
+    build["asked"]["request"]["body"]["matrix"] =
+        json!([{ "unit": "cli", "platform": "linux", "arch": "x86_64", "id": build["id"] }]);
+    let run = example("tester/doc.tester.run.v3.examples/ok/passed.json");
+    let waiting = example("tester/doc.tester.run.v3.examples/ok/main.json");
+    let id = |doc: &Value| doc["id"].as_str().unwrap().to_owned();
+    let name = format!("doc.builder.build.{}", id(&build));
+    builder.doc_create(&name, build.clone()).await.unwrap();
+    let tests = format!("doc.tester.run.{}", id(&run));
+    let at = tester.doc_create(&tests, waiting).await.unwrap();
+    let land = async |from: char, to: char| {
+        let sha = |c: char| c.to_string().repeat(40);
+        let example = example("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+        let mut body = example["body"].clone();
+        body["merge"] = json!({
+            "merge_commit": sha(to), "resulting_main": sha(to), "previous_main": sha(from),
+        });
+        let about = json!({ "repo": "demo", "issue": 7, "pr": 8, "head": sha('9') });
+        let event =
+            Draft::new("evt.lander.landed", body).about(serde_json::from_value(about).unwrap());
+        lander.publish(event).await.unwrap();
+    };
+    land('a', '1').await;
+    land('1', '2').await;
+
+    let head = &build["head"];
+    let tested = |later: u64| {
+        json!([{ "repo": "demo", "tested": [{
+            "head": head, "later": later, "more": false, "unordered": false,
+            "ran": [{ "unit": "cli", "platform": "linux-x86_64" }],
+        }], "others": [] }])
+    };
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let all = reader.reader().until(followed).await;
+        // A test run of main that waits is shown as any other, and none is refused.
+        assert_eq!(all["status"]["refused"], json!([]));
+        assert_eq!(all["docs"][&tests]["purpose"], "main");
+        let running = json!([{ "head": head, "state": "running", "of": [], "missing": [] }]);
+        let going = json!([{ "repo": "demo", "tested": [], "others": [], "newest": running }]);
+        assert_eq!(all["main_tests"], going);
+
+        tester.doc_update(&tests, run, at).await.unwrap();
+        let told = |u: &Value| u.get("main_tests").is_some();
+        assert_eq!(reader.until(told).await["main_tests"], tested(1));
+        // The next landing is counted without a change of a document.
+        land('2', '3').await;
+        assert_eq!(reader.until(told).await["main_tests"], tested(2));
     })
     .await;
 }
@@ -760,12 +831,13 @@ async fn the_page_is_not_given_who_answered() {
     let mut reader = page.reader();
     page.beside(async {
         let all = reader.until(|u| u["docs"].get(name).is_some()).await;
-        // All else stays: the answer, and what each side wrote.
+        // Keep the answer and message metadata. Load the words on demand.
         let mut named = 0;
         let messages = thread["messages"].as_array_mut().unwrap();
         for said in messages.iter_mut() {
             let said = said.as_object_mut().unwrap();
             named += usize::from(said.remove("user").is_some());
+            said.remove("body");
             said.remove("handle");
         }
         let answer = thread["answer"].as_object_mut().unwrap();
@@ -798,7 +870,7 @@ async fn the_page_has_usual_step_durations() {
         assert_eq!(update["docs"], json!({ name: { "rows": usual["rows"] } }));
 
         // A document that breaks its contract is refused and removed from the page.
-        let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
+        let bad = example("state/doc.state.usual.v1.examples/bad/no-folded.json");
         let at = state.doc_update(name, bad, at).await.unwrap();
         let update = reader
             .until(|u| u["status"]["refused"] == json!([name]))
@@ -809,6 +881,38 @@ async fn the_page_has_usual_step_durations() {
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
         assert!(update["docs"][name]["rows"].is_array());
         assert_eq!(update["status"]["refused"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_of_either_version_gives_the_page_the_same() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let shown = json!({
+        "host": "host-a",
+        "units": [{ "unit": "bridge", "version": "3.0.1" }],
+    });
+    // Each is good as its own version alone.
+    for version in ["v1", "v2"] {
+        let mut host = example(&format!(
+            "state/doc.state.host.{version}.examples/ok/from-bridge-host.json"
+        ));
+        for field in ["host", "units"] {
+            host[field] = shown[field].clone();
+        }
+        let name = format!("doc.state.host.{version}");
+        state.doc_create(&name, host).await.unwrap();
+    }
+    let bad = example("state/doc.state.host.v2.examples/bad/tree-without-size.json");
+    state.doc_create("doc.state.host.bad", bad).await.unwrap();
+    page.beside(async {
+        let update = page.reader().until(followed).await;
+        assert_eq!(
+            update["docs"],
+            json!({ "doc.state.host.v1": shown, "doc.state.host.v2": shown })
+        );
+        assert_eq!(update["status"]["refused"], json!(["doc.state.host.bad"]));
     })
     .await;
 }
@@ -840,22 +944,23 @@ async fn usual_step_durations_enforce_reader_checks() {
             .await;
         assert_eq!(update["docs"], json!({ name: null }));
 
-        // Exactly 50 recent durations is accepted.
-        let mut fifty = valid.clone();
-        fifty["rows"][0]["recent_s"] = json!(vec![600; 50]);
-        let at = state.doc_update(name, fifty, at).await.unwrap();
+        let mut mixed = valid.clone();
+        mixed["rows"][0]["count"] = json!(51);
+        mixed["rows"][0]["recent_s"] = json!(vec![2400; 51]);
+        mixed["rows"][1]["count"] = json!(4);
+        mixed["rows"][2]["recent_s"] = json!([]);
+        mixed["rows"].as_array_mut().unwrap().push(json!({
+            "state": "WAITING", "usual_s": 600, "count": 1, "recent_s": [600]
+        }));
+        let expected = json!([mixed["rows"][0]]);
+        assert_eq!(
+            feed::read("doc.state.usual.v1", mixed.clone()).unwrap()["rows"],
+            expected
+        );
+        state.doc_update(name, mixed, at).await.unwrap();
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
-        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["docs"][name]["rows"], expected);
         assert_eq!(update["status"]["refused"], json!([]));
-
-        // More than 50 recent durations is refused.
-        let mut fifty_one = valid.clone();
-        fifty_one["rows"][0]["recent_s"] = json!(vec![600; 51]);
-        state.doc_update(name, fifty_one, at).await.unwrap();
-        let update = reader
-            .until(|u| u["status"]["refused"] == json!([name]))
-            .await;
-        assert_eq!(update["docs"], json!({ name: null }));
 
         // Duplicate repo-wide rows (without unit) are refused too, also via feed::read.
         let mut dup_repo = valid;
@@ -869,4 +974,305 @@ async fn usual_step_durations_enforce_reader_checks() {
         assert!(feed::read("doc.state.usual.v1", dup_repo).is_err());
     })
     .await;
+}
+
+mod swept_prefix {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use futures::StreamExt;
+    use hgl_ai_kit::{
+        Answer, Clock, Deliveries, Doc, EventStep, Hub, Message, Place, Revision, Revisions, Seat,
+        SendReceipt, Time,
+        hub::{Draft, Result as HubResult, memory::MemoryClient},
+    };
+    use serde_json::Value;
+    use tokio::sync::{Notify, oneshot};
+
+    pub struct Race {
+        pub armed: bool,
+        pub calls: usize,
+        pub delete: Option<(String, Revision)>,
+        pub create: Option<(String, Value)>,
+        pub swept_key: Option<String>,
+        pub markers_dropped: usize,
+        pub end_first_watch: Option<oneshot::Receiver<()>>,
+    }
+
+    pub struct SweptPrefix {
+        pub inner: MemoryClient,
+        pub writer: MemoryClient,
+        pub prefix: &'static str,
+        pub race: Arc<Mutex<Race>>,
+        pub after_pair: Arc<Notify>,
+    }
+
+    impl SweptPrefix {
+        async fn between_calls(&self, prefix: &str) -> bool {
+            if prefix != self.prefix {
+                return false;
+            }
+            let action = {
+                let mut race = self.race.lock().unwrap();
+                if !race.armed {
+                    return false;
+                }
+                race.calls += 1;
+                if race.calls == 2 {
+                    race.armed = false;
+                    let delete = race.delete.take();
+                    let create = race.create.take();
+                    if let Some((name, _)) = &delete {
+                        race.swept_key = Some(name.clone());
+                    }
+                    Some((delete, create))
+                } else {
+                    None
+                }
+            };
+            if let Some((delete, create)) = action {
+                if let Some((name, rev)) = delete {
+                    self.writer.doc_delete(&name, rev).await.unwrap();
+                }
+                if let Some((name, value)) = create {
+                    self.writer.doc_create(&name, value).await.unwrap();
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    #[async_trait]
+    impl Hub for SweptPrefix {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.inner.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.inner.clock()
+        }
+        async fn publish(&self, event: Draft) -> HubResult<SendReceipt> {
+            self.inner.publish(event).await
+        }
+        async fn send_note(&self, seat: &str, note: Draft) -> HubResult<SendReceipt> {
+            self.inner.send_note(seat, note).await
+        }
+        async fn send_note_to(&self, seat: &Seat, note: Draft) -> HubResult<SendReceipt> {
+            self.inner.send_note_to(seat, note).await
+        }
+        async fn request(&self, request: Draft, until: Time) -> HubResult<Answer> {
+            self.inner.request(request, until).await
+        }
+        async fn requests(&self, unit: &str) -> HubResult<Deliveries> {
+            self.inner.requests(unit).await
+        }
+        async fn pass(&self, request: &Message, host: &str) -> HubResult<SendReceipt> {
+            self.inner.pass(request, host).await
+        }
+        async fn answer(&self, request: &Message, body: Value) -> HubResult<()> {
+            self.inner.answer(request, body).await
+        }
+        async fn consume(&self, durable: &str, filters: &[String]) -> HubResult<Deliveries> {
+            self.inner.consume(durable, filters).await
+        }
+        async fn fetch(&self, id: &str) -> HubResult<Option<Message>> {
+            self.inner.fetch(id).await
+        }
+        async fn events_tail(&self) -> HubResult<Place> {
+            self.inner.events_tail().await
+        }
+        async fn event_next(
+            &self,
+            filters: &[String],
+            after: &Place,
+            through: &Place,
+        ) -> HubResult<EventStep> {
+            self.inner.event_next(filters, after, through).await
+        }
+        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> HubResult<bool> {
+            self.inner.settled(identity, durable, place).await
+        }
+        async fn doc_get(&self, name: &str) -> HubResult<Option<Doc>> {
+            self.inner.doc_get(name).await
+        }
+        async fn doc_get_at(&self, name: &str, revision: Revision) -> HubResult<Option<Doc>> {
+            self.inner.doc_get_at(name, revision).await
+        }
+        async fn doc_create(&self, name: &str, value: Value) -> HubResult<Revision> {
+            self.inner.doc_create(name, value).await
+        }
+        async fn doc_update(
+            &self,
+            name: &str,
+            value: Value,
+            revision: Revision,
+        ) -> HubResult<Revision> {
+            self.inner.doc_update(name, value, revision).await
+        }
+        async fn doc_watch(&self, name: &str) -> HubResult<Revisions> {
+            self.inner.doc_watch(name).await
+        }
+        async fn doc_watch_all(&self, prefix: &str) -> HubResult<Revisions> {
+            let finished_pair = self.between_calls(prefix).await;
+            let stream = self.inner.doc_watch_all(prefix).await?;
+            let end_first = if prefix == self.prefix {
+                self.race.lock().unwrap().end_first_watch.take()
+            } else {
+                None
+            };
+            let race = self.race.clone();
+            let stream: Revisions = if let Some(end) = end_first {
+                stream
+                    .take_until(async move {
+                        let _ = end.await;
+                    })
+                    .boxed()
+            } else if prefix == self.prefix {
+                stream
+                    .filter_map(move |item| {
+                        let race = race.clone();
+                        async move {
+                            if let Ok(doc) = &item
+                                && doc.is_deleted()
+                            {
+                                let mut r = race.lock().unwrap();
+                                if r.swept_key.as_deref() == Some(doc.name.as_str()) {
+                                    r.markers_dropped += 1;
+                                    return None;
+                                }
+                            }
+                            Some(item)
+                        }
+                    })
+                    .boxed()
+            } else {
+                stream
+            };
+            if finished_pair {
+                self.after_pair.notify_one();
+            }
+            Ok(stream)
+        }
+        async fn doc_keys(&self, prefix: &str) -> HubResult<Vec<String>> {
+            let finished_pair = self.between_calls(prefix).await;
+            let keys = self.inner.doc_keys(prefix).await?;
+            if finished_pair {
+                self.after_pair.notify_one();
+            }
+            Ok(keys)
+        }
+    }
+}
+
+async fn run_swept_prefix_race(with_sibling: bool) {
+    use std::sync::Mutex;
+
+    use swept_prefix::{Race, SweptPrefix};
+    use tokio::sync::{Notify, oneshot};
+
+    const PREFIX: &str = "doc.state.task.";
+    const KEPT: &str = "doc.state.task.hgl-ai.2449";
+    const ADDED: &str = "doc.state.task.hgl-ai.2450";
+    const AFTER: &str = "doc.state.task.hgl-ai.2451";
+
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let task_rev = state.doc_create(TASK, building()).await.unwrap();
+    if with_sibling {
+        state.doc_create(KEPT, building()).await.unwrap();
+    }
+
+    let (end_tx, end_rx) = oneshot::channel();
+    let race = Arc::new(Mutex::new(Race {
+        armed: false,
+        calls: 0,
+        delete: None,
+        create: None,
+        swept_key: None,
+        markers_dropped: 0,
+        end_first_watch: Some(end_rx),
+    }));
+    let after_pair = Arc::new(Notify::new());
+    let hub = SweptPrefix {
+        inner: page.hub.connect("console"),
+        writer: page.hub.connect("state"),
+        prefix: PREFIX,
+        race: race.clone(),
+        after_pair: after_pair.clone(),
+    };
+    let source = feed::sources().find(|s| s.of == PREFIX).unwrap();
+    let live = Live::fixed(Settings::default());
+    let mut reader = page.reader();
+
+    let follow = pin!(page.feed.follow(&hub, &live, &source));
+    let test = async {
+        reader
+            .until(|u| u["status"]["sources"][PREFIX] == Value::Null)
+            .await;
+        let before_race = reader.from;
+        let now = hub.clock().now();
+        let initial = page.feed.since(0, now).1;
+        assert_eq!(initial["docs"][TASK], building());
+        if with_sibling {
+            assert_eq!(initial["docs"][KEPT], building());
+        }
+
+        // Delete `TASK` and remove its deletion marker between watching and listing on reconnect.
+        {
+            let mut r = race.lock().unwrap();
+            r.armed = true;
+            r.delete = Some((TASK.to_owned(), task_rev));
+            if with_sibling {
+                r.create = Some((ADDED.to_owned(), building()));
+            }
+        }
+        end_tx.send(()).unwrap();
+        reader
+            .until(|u| u["status"]["sources"][PREFIX].is_string())
+            .await;
+        after_pair.notified().await;
+
+        // Write a follow-up document so we observe the feed after initial replay without a sleep.
+        state.doc_create(AFTER, building()).await.unwrap();
+        reader.until(|u| u["docs"].get(AFTER).is_some()).await;
+
+        let now = hub.clock().now();
+        let (_, delta) = page.feed.since(before_race, now);
+        assert_eq!(delta["docs"].get(TASK), Some(&Value::Null));
+        assert_eq!(delta["status"]["sources"][PREFIX], Value::Null);
+
+        let (_, whole) = page.feed.since(0, now);
+        assert!(whole["docs"].get(TASK).is_none());
+        assert_eq!(whole["docs"][AFTER], building());
+        if with_sibling {
+            assert_eq!(whole["docs"][KEPT], building());
+            assert_eq!(whole["docs"][ADDED], building());
+        }
+        assert_eq!(whole["status"]["sources"][PREFIX], Value::Null);
+        assert!(
+            !page
+                .feed
+                .check()
+                .detail
+                .contains(&format!("{PREFIX} is not followed"))
+        );
+        assert_eq!(race.lock().unwrap().markers_dropped, 1);
+    };
+    tokio::select! {
+        () = follow => panic!("the feed ended"),
+        () = test => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_swept_prefix_key_is_dropped_and_the_source_becomes_ready() {
+    run_swept_prefix_race(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_swept_last_prefix_key_clears_the_cache_and_marks_the_source_ready() {
+    run_swept_prefix_race(false).await;
 }

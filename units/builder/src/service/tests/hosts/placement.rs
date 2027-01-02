@@ -363,8 +363,12 @@ async fn a_reserved_check_cannot_mask_a_missing_sdk_at_either_consumer() {
 async fn unsupported_manual(repo: &str, recipe: &str) {
     for arm_first in [false, true] {
         let (memory, _) = fleet();
-        let a = Site::new(&memory, LINUX).await;
-        let b = Site::new(&memory, MAC).await;
+        let mut a = Site::new(&memory, LINUX).await;
+        let mut b = Site::new(&memory, MAC).await;
+        if repo == crate::unit::HOME {
+            a.set_judge(Some(repo)).await;
+            b.set_judge(Some(repo)).await;
+        }
         let x86 = pair(&a, "aarch64").await;
         let mut lane = Lane::for_shell(b.worker.lane.cfg.clone()).await.unwrap();
         lane.arch = "aarch64".into();
@@ -500,29 +504,35 @@ async fn local_choice_survives_a_load_change_before_admission() {
     worker.drained().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
-    let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
-    up(&memory, MAC).await;
-    let worker = pair(&site, "aarch64").await;
-    let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
-    fs::create_dir(&dir).unwrap();
+fn reserved_check_request(dir: &std::path::Path, repo: &str) -> Message {
     fs::write(
         dir.join("demo"),
         format!(
             "{}[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
-            RECIPE.replace("repo='demo'", "repo='hgl-ai'")
+            RECIPE.replace("repo='demo'", &format!("repo='{repo}'"))
         ),
     )
     .unwrap();
     let mut ask = role_request(FIRST);
-    ask.body["repo"] = "hgl-ai".into();
-    ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+    ask.body["repo"] = repo.into();
+    ask.env.about.as_mut().unwrap().repo = Some(repo.into());
     ask.body["purpose"] = "iterate".into();
     ask.body["worktree_trigger"] = "manual".into();
     ask.body["steps"] = json!(["checks-units"]);
     ask.body.as_object_mut().unwrap().remove("arch");
+    ask
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
+    let (memory, _) = fleet();
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
+    up(&memory, MAC).await;
+    let worker = pair(&site, "aarch64").await;
+    let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    let mut ask = reserved_check_request(&dir, "hgl-ai");
     assert_eq!(
         worker
             .route(site.h.as_ref(), &ask)
@@ -566,7 +576,8 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
 #[tokio::test(start_paused = true)]
 async fn an_explicit_artifact_check_uses_the_declared_sdk() {
     let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
     up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
@@ -611,7 +622,8 @@ async fn an_explicit_artifact_check_uses_the_declared_sdk() {
 #[tokio::test(start_paused = true)]
 async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
     up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
@@ -645,6 +657,92 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_configured_second_judge_repository_gets_generated_checks_and_reserved_name_routing() {
+    let (memory, _) = fleet();
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("second")).await;
+    up(&memory, MAC).await;
+    let worker = pair(&site, "aarch64").await;
+    let h = site.h.as_ref();
+    let head = "a".repeat(40);
+    let dir = worker.lane.cfg.root.join("placement").join(&head);
+    fs::create_dir(&dir).unwrap();
+
+    // Explicit generated check names and compile-only quick checks follow judge_repository.
+    for (repo, expect_judge) in [("second", true), ("hgl-ai", false)] {
+        let recipe = format!(
+            "repo='{repo}'\nunit='demo'\n[[step]]\nname='compile'\nrun='cargo test --no-run --message-format=json'\nparser='cargo'\n"
+        );
+        fs::write(dir.join("demo"), &recipe).unwrap();
+
+        let mut manual = ready(FIRST).body;
+        manual["repo"] = repo.into();
+        manual["purpose"] = "iterate".into();
+        manual["worktree_trigger"] = "manual".into();
+        manual["steps"] = json!(["checks-units"]);
+        assert_eq!(
+            worker
+                .select(h, &manual, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            expect_judge.then_some(LINUX),
+            "manual generated check for {repo}"
+        );
+
+        let mut compile = gate().body;
+        compile["repo"] = repo.into();
+        compile["unit"] = "demo".into();
+        compile["base"] = head.clone().into();
+        compile["head"] = head.clone().into();
+        compile["platform"] = "linux".into();
+        compile["arch"] = "x86_64".into();
+        compile["compile_only"] = json!({"quick_steps":["checks-change","checks-units"]});
+        assert_eq!(
+            worker
+                .select(h, &compile, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            expect_judge.then_some(LINUX),
+            "compile-only quick checks for {repo}"
+        );
+
+        // Reserved check name conflict screening applies only to the configured judge.
+        let ask = reserved_check_request(&dir, repo);
+        assert_eq!(
+            worker.route(h, &ask).await.unwrap().as_deref(),
+            Some(if expect_judge { MAC } else { LINUX }),
+            "reserved name conflict routing for {repo}"
+        );
+    }
+
+    // Without judge_repository configured, neither repository receives generated checks.
+    site.set_judge(None).await;
+    let h = site.h.as_ref();
+    let unjudged = pair(&site, "aarch64").await;
+    for repo in ["second", "hgl-ai"] {
+        fs::write(
+            dir.join("demo"),
+            RECIPE.replace("repo='demo'", &format!("repo='{repo}'")),
+        )
+        .unwrap();
+        let mut manual = ready(FIRST).body;
+        manual["repo"] = repo.into();
+        manual["purpose"] = "iterate".into();
+        manual["worktree_trigger"] = "manual".into();
+        manual["steps"] = json!(["checks-units"]);
+        assert!(
+            unjudged
+                .select(h, &manual, None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 const SPLIT: &str = r#"
 repo="demo"
 unit="repository"
@@ -666,24 +764,47 @@ on=["nightly"]
 needs=["sdk:night"]
 "#;
 
-pub(super) async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
-    let mut cfg = site.worker.lane.cfg.clone();
-    let peer = cfg.peers.values_mut().next().unwrap();
-    peer.platform = Platform::Linux;
-    peer.arch = "x86_64".into();
-    peer.sdks.insert(there.into());
-    let dir = cfg.root.join("placement").join("b".repeat(40));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("repository"), SPLIT).unwrap();
-    if comparison {
-        cfg.placement_sources.insert("demo".into(), "source".into());
+/// Two Linux builders, the one at hand on x86_64, and what placement knows of a commit.
+struct Pool<'a> {
+    unit: &'a str,
+    head: String,
+    recipe: &'static str,
+    /// Without it there is no copy of the repository here.
+    tests: Option<&'static str>,
+    /// The SDKs here, and of the peer.
+    sdks: [&'a [&'a str]; 2],
+    /// The CPU of the peer.
+    arch: &'a str,
+}
+
+impl Pool<'_> {
+    async fn worker(&self, site: &Site) -> Worker {
+        let mut cfg = site.worker.lane.cfg.clone();
+        let peer = cfg.peers.values_mut().next().unwrap();
+        peer.platform = Platform::Linux;
+        peer.arch = self.arch.into();
+        let [here, there] = self.sdks.map(|sdks| sdks.iter().map(|s| s.to_string()));
+        peer.sdks.extend(there);
+        let dir = cfg.root.join("placement").join(&self.head);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(self.unit), self.recipe).unwrap();
+        if self.tests.is_some() {
+            cfg.placement_sources.insert("demo".into(), "source".into());
+        }
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = Arc::new(crate::selection::tests::FakeExec {
+            sdks: here.collect(),
+            placement: self.tests.map(|tests| (self.recipe, tests)),
+            tree: Some(vec!["releases/new"]),
+            ..Default::default()
+        });
+        lane.arch = "x86_64".into();
+        Worker::new(lane)
     }
-    let mut lane = Lane::for_shell(cfg).await.unwrap();
-    lane.exec = Arc::new(crate::selection::tests::FakeExec {
-        sdks: vec![here.into()],
-        placement: comparison.then_some((
-            SPLIT,
-            r#"repo="demo"
+}
+
+pub(super) async fn split_worker(site: &Site, here: &str, there: &str, comparison: bool) -> Worker {
+    const TESTS: &str = r#"repo="demo"
 unit="repository"
 [[step]]
 name="suite"
@@ -692,13 +813,16 @@ on=["nightly","release"]
 [release]
 paths=["releases"]
 steps=["suite"]
-"#,
-        )),
-        tree: Some(vec!["releases/new"]),
-        ..Default::default()
-    });
-    lane.arch = "x86_64".into();
-    Worker::new(lane)
+"#;
+    let pool = Pool {
+        unit: "repository",
+        head: "b".repeat(40),
+        recipe: SPLIT,
+        tests: comparison.then_some(TESTS),
+        sdks: [&[here], &[there]],
+        arch: "x86_64",
+    };
+    pool.worker(site).await
 }
 
 pub(super) fn split_ask(h: &dyn Hub) -> Message {
@@ -710,6 +834,108 @@ pub(super) fn split_ask(h: &dyn Hub) -> Message {
         "platform":"linux","arch":"x86_64","full":true,
         "compile_only":{"keep":{"stack":FIRST,"until":utc_stamp(h.clock().now() + chrono::Duration::minutes(5))},"quick_steps":[]}});
     ask
+}
+
+/// hgl-ai#7846
+#[tokio::test(start_paused = true)]
+async fn a_named_test_is_placed_by_the_step_that_makes_its_file_or_refused() {
+    const BUILD: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n\
+        [[step]]\nname='programs'\nrun='true'\non=['main']\nneeds=['sdk:maker']\nartifacts=['t.tar']\n";
+    const TESTS: &str = "repo='demo'\nunit='demo'\n\
+        [[step]]\nname='unit'\nrun='tar -xf artifacts/programs/t.tar && tests/unit'\n\
+        [[step]]\nname='lost'\nrun='tar -xf artifacts/gone/u.tar && tests/unit'\n";
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let _peer = Site::new(&memory, MAC).await;
+    let pool = Pool {
+        unit: "demo",
+        head: "a".repeat(40),
+        recipe: BUILD,
+        tests: Some(TESTS),
+        sdks: [&[], &["maker"]],
+        arch: "x86_64",
+    };
+    let worker = pool.worker(&site).await;
+    let h = site.h.as_ref();
+    let ask = |more: Value| {
+        let mut ask = role_request(FIRST);
+        ask.body["purpose"] = "iterate".into();
+        ask.body["platform"] = "linux".into();
+        ask.body["arch"] = "x86_64".into();
+        for (key, value) in more.as_object().unwrap() {
+            ask.body[key] = value.clone();
+        }
+        ask
+    };
+    let steps = json!({"steps":["programs"],"worktree_trigger":"manual"});
+    for named in [json!({"test":{"steps":["unit"]}}), steps] {
+        let host = worker.route(h, &ask(named)).await.unwrap();
+        assert_eq!(host.as_deref(), Some(MAC));
+    }
+
+    let lost = ask(json!({"test":{"steps":["lost"]}}));
+    let mut row = worker.initial(h, FIRST, json!({"request":lost.to_json()}));
+    worker.admit_request(h, &lost, &mut row).await.unwrap();
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "invalid-request");
+    let why = row["reason"].as_str().unwrap();
+    assert!(
+        why.contains("test step lost") && why.contains("artifacts/gone/u.tar"),
+        "{why}"
+    );
+}
+
+/// hgl-ai#7846: the checkout finds the step, which main alone runs, so a builder that can
+/// run it comes first, on each CPU.
+#[tokio::test(start_paused = true)]
+async fn a_named_test_that_cannot_be_read_here_still_gets_a_builder() {
+    const BUILD: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='programs'\nrun='true'\n\
+        on=['main']\nneeds=['sdk:maker']\nartifacts=['t.tar']\n\
+        [[step]]\nname='lint'\nrun='true'\non=['main']\n";
+    for tests in [None, Some("no plan")] {
+        for arch in ["x86_64", "aarch64"] {
+            for (sdks, best) in [([&["maker"][..], &[]], LINUX), ([&[], &["maker"][..]], MAC)] {
+                let (memory, _) = fleet();
+                let site = Site::new(&memory, LINUX).await;
+                let _peer = Site::new(&memory, MAC).await;
+                let pool = Pool {
+                    unit: "demo",
+                    head: "a".repeat(40),
+                    recipe: BUILD,
+                    tests,
+                    sdks,
+                    arch,
+                };
+                let worker = pool.worker(&site).await;
+                let mut ask = role_request(FIRST);
+                ask.body["purpose"] = "iterate".into();
+                ask.body["platform"] = "linux".into();
+                ask.body["test"] = json!({"steps":["unit"]});
+                ask.body.as_object_mut().unwrap().remove("arch");
+                let h = site.h.as_ref();
+                let host = worker.route(h, &ask).await.unwrap();
+                assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
+                // Later choices do not know the sender.
+                let host = worker.select(h, &ask.body, None, None).await.unwrap();
+                assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
+                // The step is not among those that the author names.
+                let mut named = ask.clone();
+                named.body["steps"] = json!(["lint"]);
+                named.body["worktree_trigger"] = "manual".into();
+                let host = worker.select(h, &named.body, None, None).await.unwrap();
+                assert_eq!(host.as_deref(), Some(best), "{arch} {tests:?}");
+                // Without the test the change has nothing to run.
+                ask.body.as_object_mut().unwrap().remove("test");
+                assert!(
+                    worker
+                        .select(h, &ask.body, None, None)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
 }
 
 fn split_steps(
@@ -1268,11 +1494,12 @@ async fn placement_uses_local_grants_and_only_the_current_peer_row() {
     let mut test = b.clone();
     test["purpose"] = "iterate".into();
     test["steps"] = json!(["lint"]);
+    // Raw rules alone do not count until the builder puts them in force.
     let rules = memory.connect("rules");
     rules
         .doc_create(
             "doc.rules.rules",
-            json!({"builder":{"test_slots":{MAC:{"demo":1}}}}),
+            json!({"builder":{"test_slots":{LINUX:{"demo":2},MAC:{"demo":1}}}}),
         )
         .await
         .unwrap();
@@ -1282,7 +1509,115 @@ async fn placement_uses_local_grants_and_only_the_current_peer_row() {
             .await
             .unwrap()
             .as_deref(),
+        Some(LINUX)
+    );
+    let mut in_force = row(2, 1);
+    in_force["in_force"]["set"] = json!({"test_slots":{"demo":1}});
+    owner::replace(&peer, name, in_force).await.unwrap();
+    assert_eq!(
+        worker
+            .select(h, &test, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
         Some(MAC)
     );
     assert_eq!(choose().await.unwrap().as_deref(), Some(LINUX));
+}
+
+#[tokio::test(start_paused = true)]
+async fn iterate_placement_uses_in_force_test_slots_ignores_unplaced_and_excludes_debugger() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
+    let worker = pair(&site, "x86_64").await;
+    let h = site.h.as_ref();
+    let peer = memory.connect("builder.host-b");
+    peer.doc_create(&owner::owner_doc(MAC), json!({"epoch":2}))
+        .await
+        .unwrap();
+    let peer_row = |slots: u32, used: u32, test_slots: u32| {
+        json!({
+            "owner": 2,
+            "in_force": {
+                "figures": {"slots": slots},
+                "set": {"test_slots": {"demo": test_slots}}
+            },
+            "used": used
+        })
+    };
+    let name = "doc.builder.resources.host-b";
+    peer.doc_create(name, peer_row(2, 1, 1)).await.unwrap();
+    let rules = memory.connect("rules");
+    // host-a refused this update and still has 0 test_slots in force.
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({"builder":{"test_slots":{LINUX:{"demo":2},MAC:{"demo":1}}}}),
+        )
+        .await
+        .unwrap();
+
+    let mut ask = role_request(FIRST);
+    ask.body["purpose"] = "iterate".into();
+    ask.body["steps"] = json!(["lint"]);
+    // One busy iterate build of another task on host-b so host-b is (true, false) without change affinity.
+    let mut busy_b = worker.initial(h, SECOND, json!({"request":ask.to_json()}));
+    busy_b["host"] = MAC.into();
+    busy_b["status"] = "running".into();
+    busy_b["issue"] = 99.into();
+    busy_b["asked"]["request"]["env"]["about"]["issue"] = 99.into();
+    busy_b["asked"]["request"]["body"]["issue"] = 99.into();
+    h.doc_create(&key(SECOND), busy_b).await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+
+    // Even when host-b refuses checkouts on the same platform, 0-slot host-a does not take it.
+    let sign_b = format!("doc.builder.sign.{MAC}");
+    owner::replace(
+        &peer,
+        &sign_b,
+        json!({"host":MAC,"owner":2,"holds_secs":120,"runs":true,"refuses":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+    owner::replace(
+        &peer,
+        &sign_b,
+        json!({"host":MAC,"owner":2,"holds_secs":120,"runs":true}),
+    )
+    .await
+    .unwrap();
+
+    // Debugger iterate builds need no TEST slot, so idle host-a wins over busy host-b.
+    let mut dbg = ask.clone();
+    dbg.env.role = Some("debugger".into());
+    assert_eq!(worker.route(h, &dbg).await.unwrap().as_deref(), Some(LINUX));
+
+    // Give host-a 1 test_slot in force and remove busy_b so host-b has a free test_slot.
+    // With host-b's general load higher (1/2 vs 0/2), an unplaced record accepted by host-a
+    // without a choice must not charge host-a (charging host-a would pick host-b instead).
+    worker
+        .slots
+        .resize(2, BTreeMap::from([("demo".to_owned(), 1)]));
+    h.doc_delete(&key(SECOND), get(h, SECOND).await.unwrap().revision)
+        .await
+        .unwrap();
+    let mut unplaced = worker.initial(h, THIRD, json!({"request":ask.to_json()}));
+    unplaced["host"] = LINUX.into();
+    unplaced["placing"] = json!({});
+    let rev = h.doc_create(&key(THIRD), unplaced.clone()).await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+
+    // Now make general load favor host-b (host-b 0/2 vs host-a 1/2): without a choice,
+    // both have a free test_slot so host-b wins; once the unplaced record chooses host-b,
+    // host-b's test_slot is charged and routing flips to host-a.
+    owner::replace(&peer, name, peer_row(2, 0, 1))
+        .await
+        .unwrap();
+    let _busy_a = worker.slots.acquire().await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+    unplaced["placing"] = json!({"choice":{"host":MAC,"reason":"room"}});
+    h.doc_update(&key(THIRD), unplaced, rev).await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
 }

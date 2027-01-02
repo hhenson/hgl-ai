@@ -170,6 +170,31 @@ impl Lane {
         }
     }
 
+    /// What the checks program at `path` says its version is, if it does. Its exit does not
+    /// matter, here and over SSH: it says so also where a check of its health fails.
+    pub(super) fn installed_version(&self, path: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(script) = &self.cfg.script {
+            let wait = script.health.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+            return fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|health| health["version"].as_str().map(String::from));
+        }
+        if let Some(ssh) = &self.ssh {
+            return ssh.version(path);
+        }
+        let mut command = Command::new(path);
+        command.args(["health", "--json"]);
+        let launcher = self.exec.unit_launcher()?;
+        let out = launcher.unit_output("checks", &[], &mut command).ok()?;
+        let health: Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some(health["version"].as_str()?.to_owned())
+    }
+
     pub(super) fn logs(&self, ws: &Workspace, id: &str, task: bool) -> Result<PathBuf> {
         if task && self.ssh.is_none() {
             Ok(Path::new(&ws.src)
@@ -349,61 +374,74 @@ impl Lane {
         Ok((out.status.code(), out.stdout))
     }
 
-    /// `checks change`, by the program `checks`, on the trees of `request`: its exit and its result. The
-    /// request is a file on the execution site, since a large change has no room in a
-    /// remote command line.
-    pub(super) fn checks_change(
+    /// `checks change`, by the program `checks`, on the trees of each request: the exit and
+    /// the result of each. One guarded process asks them all. It reads the requests, since
+    /// those of a large change have no room in a command line.
+    pub(super) fn checks_changes(
         &self,
         ws: &Workspace,
         checks: &str,
-        request: &Value,
-    ) -> Result<(Option<i32>, Value)> {
+        requests: &[&Value],
+    ) -> Result<Vec<(Option<i32>, Value)>> {
         #[cfg(test)]
         if let Some(script) = &self.cfg.script {
-            if request["tree"]["units/second/change"] == "after" {
-                return Ok((Some(0), json!({"areas":["units/second"],"findings":[]})));
-            }
-            assert!(
-                request["tree"][script.changed_path()] == "after"
-                    || request["base"][script.changed_path()] == "before"
-            );
-            if request["tree"]["kit/change"] == "after" {
-                return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));
-            }
-            if script.unit() == crate::unit::REPOSITORY {
-                return Ok((Some(0), json!({"areas":["other"],"findings":[]})));
-            }
-            let area = crate::unit::dir(script.unit());
-            return Ok((Some(0), json!({"areas":[area],"findings":[]})));
+            return Ok(script.checks_changes(requests));
         }
-        const FILE: &str = "change.json";
-        let staged = tempfile::tempdir_in(&self.cfg.root)?;
-        let file = staged.path().join(FILE);
-        fs::write(&file, serde_json::to_vec(request)?)?;
-        let (code, stdout) = if let Some(ssh) = &self.ssh {
-            let dir = format!("{}/change-{}", ws.tmp, crate::build::new_build_id());
-            let args = ["--request", &format!("{dir}/{FILE}")];
+        let lines: String = requests
+            .iter()
+            .map(|request| format!("{request}\n"))
+            .collect();
+        let (ok, stdout) = if let Some(ssh) = &self.ssh {
             let out = ssh
-                .upload_tree(staged.path(), &dir)
-                .and_then(|()| ssh.unit_command("checks", checks, "change", &args, None))
+                .checks_each(checks, &lines)
                 .map_err(|e| anyhow::anyhow!("checks change: {e:?}"))?;
-            ssh.remove(&dir)
-                .map_err(|e| anyhow::anyhow!("checks change: {e:?}"))?;
-            (out.code, out.stdout.into_bytes())
+            (out.ok, out.stdout.into_bytes())
         } else {
-            let mut command = Command::new(checks);
-            command.args(["change", "--json", "--request"]).arg(&file);
+            let mut file = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
+            file.write_all(lines.as_bytes())?;
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &format!("exec <\"$2\" || exit\n{CHECKS_EACH}")])
+                .args(["sh", checks])
+                .arg(file.path());
             let root = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
             let launcher = self
                 .exec
                 .unit_launcher()
                 .context("missing local launcher")?;
             let out = launcher.unit_output("checks", &[root], &mut command)?;
-            (out.status.code(), out.stdout)
+            (out.status.success(), out.stdout)
         };
-        // Without a result it can judge nothing, whatever its exit.
-        Ok((code, serde_json::from_slice(&stdout).unwrap_or(Value::Null)))
+        checks_answers(ok, &stdout, requests.len())
     }
+}
+
+/// Runs the program `$1` with `change` on each line of the input in turn. After each result
+/// come a NUL, its exit and a NUL. The program gets no newline: a request can have the whole
+/// size that it takes.
+pub(crate) const CHECKS_EACH: &str = r#"while IFS= read -r request; do
+  printf %s "$request" | "$1" change --json --request -
+  printf '\0%s\0' "$?"
+done"#;
+
+/// The answers of [`CHECKS_EACH`] to `asked` requests. Its own exit says nothing of them, but
+/// they count only if it ended well: a remote command can fail after the last one.
+fn checks_answers(ok: bool, stdout: &[u8], asked: usize) -> Result<Vec<(Option<i32>, Value)>> {
+    ensure!(ok, "checks change did not end well");
+    let fields: Vec<_> = stdout.split(|b| *b == 0).collect();
+    let (answers, rest) = fields.as_chunks::<2>();
+    ensure!(
+        // What follows the last NUL.
+        matches!(rest, [rest] if rest.is_empty()) && answers.len() == asked,
+        "checks change did not answer each request"
+    );
+    let answers = answers.iter().map(|[result, exit]| {
+        let exit = std::str::from_utf8(exit)?.parse()?;
+        // Without a result it can judge nothing, whatever its exit.
+        let result = serde_json::from_slice(result).unwrap_or(Value::Null);
+        Ok((Some(exit), result))
+    });
+    answers.collect()
 }
 
 #[cfg(test)]
@@ -487,6 +525,26 @@ mod tests {
             Some("the builder's roots directory changed")
         );
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn each_request_has_its_exit_and_its_result() {
+        let two = b"{\"areas\":[]}\n\x003\0lost\x00127\0";
+        assert_eq!(
+            checks_answers(true, two, 2).unwrap(),
+            [(Some(3), json!({"areas":[]})), (Some(127), Value::Null)]
+        );
+        for (ok, stdout, asked) in [
+            // All answers are there, and the command around them failed.
+            (false, &two[..], 2),
+            (true, two, 1),
+            (true, two, 3),
+            (true, &two[..two.len() - 1], 2),
+            (true, b"{}\n\0\0", 1),
+        ] {
+            assert!(checks_answers(ok, stdout, asked).is_err(), "{ok} {asked}");
+        }
+        assert_eq!(checks_answers(true, b"", 0).unwrap(), []);
     }
 
     async fn serial_lane(root: &Path) -> Lane {

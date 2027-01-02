@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "tick-precheck-harvest-1796115600123456789-g1-4",
+    "kind": "evt.scheduler.tick",
+    "v": 1,
+    "time": "20261218T170002Z",
+    "sender": "scheduler"
+  },
+  "body": {
+    "schedule": "precheck-harvest",
+    "seq": 4,
+    "due": "20261218T170002Z",
+    "not_after": "20261218T170202Z",
+    "manual": true,
+    "manual_id": "manual-bb44ca62b243cbc07e1ee5085ae724898989afbeb1a474194797b18d9e306171",
+    "by": "operator",
+    "reason": "service down"
+  }
+}

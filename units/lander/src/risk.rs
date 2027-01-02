@@ -12,11 +12,15 @@ use crate::{
     tier::{LabelHistory, Labels, Seen, has_label},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use hgl_ai_kit::{About, Answer, Doc, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-const HIGH: &str = "risk-high";
+pub(crate) const HIGH: &str = "risk-high";
+pub(crate) const SENSITIVE: &str = "risk:sensitive";
 
 /// Issues by repository, as an event names it, and number.
 pub type Issues = BTreeSet<(String, u64)>;
@@ -29,7 +33,7 @@ pub(crate) fn short(repo: &str) -> String {
 }
 
 /// The stay at the head: since the pull request was opened, or since a push.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Stay {
     Opened,
     Push(u64),
@@ -44,7 +48,7 @@ impl Stay {
     }
 }
 
-fn key(repo: &str, pr: u64) -> Result<String> {
+pub(crate) fn key(repo: &str, pr: u64) -> Result<String> {
     let repo = hub::key_token(repo).map_err(anyhow::Error::msg)?;
     Ok(format!("doc.forge.risk.{repo}.{pr}"))
 }
@@ -80,6 +84,22 @@ pub(crate) async fn ask(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -
     };
     ensure!(hub.clock().now() < until, "the risk refresh came too late");
     proof(&m, id)
+}
+
+/// Give a quiet held PR another read. This request supplies no dispatch
+/// proof. Formation judges the new document against its own event history.
+pub(crate) async fn recheck(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -> Result<bool> {
+    let Some(doc) = hub.doc_get(&key(t.repo, t.pr)?).await? else {
+        return Ok(false);
+    };
+    let read = &doc.value["read"];
+    if doc.value["state"] != "read" || read["head"] != t.head || read["complete"] != false {
+        return Ok(false);
+    }
+    // A failed timeline read can leave the current visit unknown. Ask
+    // about the stay validated by both reads that established the hold.
+    ask(hub, t, stay, until).await?;
+    Ok(true)
 }
 
 fn proof(m: &Message, id: String) -> Result<Proof> {
@@ -119,8 +139,12 @@ pub(crate) async fn issues(
     pr: u64,
 ) -> Result<(Issues, BTreeSet<u64>)> {
     let doc = hub.doc_get(&key(repo, pr)?).await?;
-    let value = doc.map(|d| d.value).unwrap_or_default();
-    Ok((named(&value), within(&value["read"], full, pr).collect()))
+    Ok(subjects(doc.as_ref(), full, pr))
+}
+
+pub(crate) fn subjects(doc: Option<&Doc>, full: &str, pr: u64) -> (Issues, BTreeSet<u64>) {
+    let value = doc.map_or(&Value::Null, |d| &d.value);
+    (named(value), within(&value["read"], full, pr).collect())
 }
 
 /// The subjects in the repository `full` beside the pull request, which the
@@ -151,8 +175,8 @@ pub(crate) fn named(doc: &Value) -> Issues {
 }
 
 /// The events read so far, against which a document is current or not.
-pub(crate) struct Read<'a> {
-    pub events: &'a [Message],
+pub(crate) struct Read<'a, M = Arc<Message>> {
+    pub events: &'a [M],
     /// The issues whose events are among them.
     pub issues: &'a Issues,
     pub seen: &'a Seen,
@@ -161,6 +185,7 @@ pub(crate) struct Read<'a> {
 /// The document as it was found. The attempt binds its key and revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct At {
+    gap: Option<Gap>,
     pub key: String,
     pub revision: Revision,
     /// The issues that it names in the pull request's own repository.
@@ -170,6 +195,10 @@ pub(crate) struct At {
 }
 
 impl At {
+    pub(crate) fn complete(&self) -> bool {
+        self.gap.is_none()
+    }
+
     /// The receiver answers for the issues that it was asked about. A newer
     /// document can name more, whose labels no part of the attempt covers.
     pub fn covered(&self, asked: &[u64]) -> Result<()> {
@@ -208,15 +237,29 @@ impl At {
 
 /// The labels by the latest document. Without a proof this only tells where
 /// the ask stands: no landing rests on it.
-pub(crate) async fn labels(
+pub(crate) async fn labels<M: Borrow<Message>>(
     hub: &dyn Hub,
     t: Target<'_>,
     full: &str,
-    read: &Read<'_>,
+    read: &Read<'_, M>,
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
-    let key = key(t.repo, t.pr)?;
-    let doc = hub.doc_get(&key).await?;
+    let doc = document(hub, t.repo, t.pr).await?;
+    from_doc(doc.as_ref(), t, full, read, proof)
+}
+
+pub(crate) async fn document(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Option<Doc>> {
+    Ok(hub.doc_get(&key(repo, pr)?).await?)
+}
+
+/// The labels by this one read of the document.
+pub(crate) fn from_doc<M: Borrow<Message>>(
+    doc: Option<&Doc>,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_, M>,
+    proof: Option<&Proof>,
+) -> Result<(At, Labels)> {
     let doc = doc.context("the forge has no risk evidence for the pull request")?;
     if let Some(proof) = proof {
         let refresh = &doc.value["read"]["refresh"];
@@ -231,12 +274,128 @@ pub(crate) async fn labels(
     }
     let labels = judge(&doc.value, t, full, read)?;
     let at = At {
-        key,
+        gap: gap(&doc.value),
+        key: key(t.repo, t.pr)?,
         revision: doc.revision,
         issues: within(&doc.value["read"], full, t.pr).collect(),
         others: others(&doc.value["read"], full)?,
     };
     Ok((at, labels))
+}
+
+// Compare the unknown histories, not the refresh metadata or unrelated labels.
+// judge has already checked the visit, task, closing issues and current names.
+type Gap = BTreeMap<Identity, Unknown>;
+
+/// The part of the forge's fixed reason that says which label it means. The
+/// committed read that a proof names has that label first.
+const FIRST: &str = "the first of this subject in seen.labels";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unknown {
+    reason: String,
+    /// The one label that the reason means, where it means one.
+    first: Option<String>,
+    labels: BTreeSet<String>,
+}
+
+fn gap(doc: &Value) -> Option<Gap> {
+    let read = &doc["read"];
+    if read["complete"] == true {
+        return None;
+    }
+    let mut gaps = Gap::new();
+    for s in read["subjects"].as_array().into_iter().flatten() {
+        if let Some(reason) = s["transitions"]["reason"].as_str()
+            && let Ok(id) = identity(s)
+        {
+            let mut labels = doc["seen"]["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| identity(r).as_ref().ok() == Some(&id))
+                .filter_map(|r| r["label"].as_str().map(str::to_owned))
+                .peekable();
+            let first = labels.peek().filter(|_| reason.contains(FIRST)).cloned();
+            let labels = labels.collect();
+            let reason = reason.to_owned();
+            gaps.insert(
+                id,
+                Unknown {
+                    reason,
+                    first,
+                    labels,
+                },
+            );
+        }
+    }
+    Some(gaps)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Persistent {
+    pub stay: Stay,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Persistent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Persistent {}
+
+/// Only two distinct requested reads can displace a passed train member.
+/// A failed request, stale document or changed gap leaves the gate in place.
+pub(crate) async fn train_proof<M: Borrow<Message>>(
+    hub: &dyn Hub,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_, M>,
+    lease: Time,
+    wait: chrono::Duration,
+) -> Result<Proof> {
+    let refresh = async || {
+        let until = lease.min(hub.clock().now() + wait);
+        let proof = ask(hub, t, read.seen.stay, until).await?;
+        let (at, _) = labels(hub, t, full, read, Some(&proof)).await?;
+        anyhow::Ok((proof, at.gap))
+    };
+    let (first, gap) = refresh().await?;
+    let Some(gap) = gap else { return Ok(first) };
+    let (second, next) = refresh().await?;
+    ensure!(
+        first.refresh != second.refresh && second.revision.0 > first.revision.0,
+        "risk refresh was repeated"
+    );
+    let Some(next) = next else { return Ok(second) };
+    ensure!(
+        gap == next,
+        "risk evidence for PR #{} is still changing",
+        t.pr
+    );
+    let ((repo, number), unknown) = gap
+        .first_key_value()
+        .context("incomplete risk evidence without an unknown history")?;
+    let names = match &unknown.first {
+        Some(first) => first.clone(),
+        None => Vec::from_iter(unknown.labels.iter().cloned()).join(", "),
+    };
+    let names = if names.is_empty() {
+        names
+    } else {
+        format!(" ({names})")
+    };
+    let reason = format!(
+        "PR #{} needs a complete risk read. {repo}#{number}{names} after two refreshes: {}",
+        t.pr, unknown.reason
+    );
+    Err(Persistent {
+        stay: read.seen.stay,
+        reason,
+    }
+    .into())
 }
 
 /// The issues that the pull request closes beside its task, each where it is
@@ -265,7 +424,12 @@ fn identity(v: &Value) -> Result<Identity> {
 }
 
 /// What the schema leaves to the reader, then the rule for `risk-high`.
-pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> Result<Labels> {
+pub(crate) fn judge<M: Borrow<Message>>(
+    doc: &Value,
+    t: Target<'_>,
+    full: &str,
+    now: &Read<'_, M>,
+) -> Result<Labels> {
     ensure!(
         schema::accepts("doc.forge.risk.v1", doc) && doc["repo"] == t.repo && doc["pr"] == t.pr,
         "invalid risk evidence"
@@ -339,6 +503,7 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
     if let Some(m) = now
         .events
         .iter()
+        .map(Borrow::borrow)
         .find(|m| m.place.seq > through && begins(m, t, &about))
     {
         anyhow::bail!("risk evidence is older than EVT {}", m.place.seq);
@@ -358,18 +523,45 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
             id.0,
             id.1
         );
-        let high = |r: &Value| {
-            let label = r["label"].as_str().unwrap_or_default();
-            label.eq_ignore_ascii_case(HIGH) && identity(r).is_ok_and(|r| names.contains(&r))
+        let remembered = |name: &str| {
+            all().any(|r| {
+                let label = r["label"].as_str().unwrap_or_default();
+                label.eq_ignore_ascii_case(name) && identity(r).is_ok_and(|r| names.contains(&r))
+            })
         };
-        let remembered = all().any(high);
-        let mut events = names.iter().map(own_events);
-        let seen = events.any(|name| now.seen.high.contains(&name));
-        found.insert(id.clone(), subject(s, remembered, seen, left_out)?);
+        let shown = |seen: &Issues| {
+            names
+                .iter()
+                .map(own_events)
+                .any(|name| seen.contains(&name))
+        };
+        let what = match id {
+            id if *id == own => "PR",
+            id if *id == task => "task",
+            _ => "closing issue",
+        };
+        let name = format!("{what} {}", closing::name(full, &id.0, id.1));
+        let high = shown(&now.seen.high);
+        let mut labels = subject(s, &name, remembered(HIGH), high, left_out)?;
+        let on = has_label(&labels.current, SENSITIVE);
+        let once =
+            row(s, SENSITIVE).is_some() || remembered(SENSITIVE) || shown(&now.seen.sensitive);
+        // A memory that is not whole can have left out any label. An unknown
+        // history can hide one too: `high` always counts that, with what ends it.
+        labels.sensitive = (on || once || left_out.is_some()).then(|| {
+            let when = match (on, once) {
+                (true, _) => "on",
+                (false, true) => "earlier on",
+                (false, false) => "possible earlier on",
+            };
+            format!("{SENSITIVE} {when} {name}, which no removal clears")
+        });
+        found.insert(id.clone(), labels);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
     Ok(Labels {
+        task: closing::name(full, &task.0, task.1),
         issue,
         pr,
         closing: found
@@ -427,9 +619,10 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
 /// history does not clear it. An unknown history clears nothing either.
 /// Unknown labels can also hide an owner question. `left_out`: the memory is
 /// not whole, so any label may have been seen, and only a removal with at
-/// least this id is later. With no id, none is.
+/// least this id is later. With no id, none is. `name` is for the reason.
 fn subject(
     s: &Value,
+    name: &str,
     remembered: bool,
     seen: bool,
     left_out: Option<Option<u64>>,
@@ -462,9 +655,49 @@ fn subject(
             Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true && later(r),
             None => !seen && left_out.is_none(),
         };
-    let high = has_label(&current, HIGH) || !cleared;
-    Ok(LabelHistory { current, high })
+    let on = has_label(&current, HIGH);
+    let high = (on || !cleared).then(|| {
+        let whole = known(&s["transitions"]);
+        let fact = match (on, whole) {
+            (true, _) => format!("{HIGH} on {name}"),
+            (false, true) => format!("{HIGH} seen or possible earlier on {name}"),
+            (false, false) => format!("unknown label history of {name}"),
+        };
+        if left_out == Some(None) {
+            return format!("{fact}, which no removal clears");
+        }
+        // Each condition of `cleared` that is still to be met.
+        let mut ends = Vec::new();
+        let removal = on || whole || remembered || seen || left_out.is_some();
+        if removal {
+            let by = match (on, whole) {
+                (true, _) => "the owner removes it",
+                (false, true) => "the owner adds it and removes it again",
+                (false, false) => "a removal of risk-high by the owner is on record",
+            };
+            let from = left_out
+                .flatten()
+                .map(|id| format!(" (record {id} or later)"));
+            ends.push(format!("{by}{}", from.unwrap_or_default()));
+        }
+        if !whole {
+            let only = match removal {
+                true => "",
+                false => " with no risk-high that the owner did not remove",
+            };
+            ends.push(format!("the forge reads the history whole{only}"));
+        }
+        if remembered {
+            ends.push("a read accounts for the risk-high that it remembers".into());
+        }
+        format!("{fact}, until {}", ends.join(" and "))
+    });
+    Ok(LabelHistory {
+        current,
+        high,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

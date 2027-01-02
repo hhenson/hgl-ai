@@ -5,6 +5,46 @@ use futures::FutureExt;
 use std::sync::Mutex;
 
 #[test]
+fn worker_diagnostics_redact_before_reporting() {
+    let failure = anyhow::anyhow!("password=pretend-value\nfailed");
+    assert_eq!(
+        worker_exit(Err(failure), |line| {
+            assert!(!line.contains("pretend-value"));
+            assert!(!line.contains('\n'));
+        }),
+        None
+    );
+    assert_eq!(
+        worker_exit(Ok(Exit::Returned), |_| panic!("successful worker")),
+        Some(Exit::Returned)
+    );
+}
+
+#[test]
+fn a_worker_failure_reports_its_chain_once_before_stopped() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let status = tx.clone();
+    let (mut host, _) = Host::start(
+        Box::new(move |s| {
+            if s.dwCurrentState == SERVICE_STOPPED {
+                status.send("stopped".to_owned()).unwrap();
+            }
+            Ok(())
+        }),
+        None,
+    )
+    .unwrap();
+    let failure = anyhow::anyhow!("missing field").context("loading settings");
+    let exit = worker_exit(Err(failure), |line| tx.send(line.to_owned()).unwrap());
+    assert_eq!(exit, None);
+    host.finish(exit).unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["loading settings: missing field", "stopped"]
+    );
+}
+
+#[test]
 fn healthy_standby_reports_running_then_drains_exactly_once() {
     let (tx, rx) = std::sync::mpsc::channel();
     let (host, stop) = Host::start(
@@ -54,14 +94,14 @@ fn healthy_standby_reports_running_then_drains_exactly_once() {
     assert_eq!(drain.dwWaitHint, 60_000);
     host.progress().unwrap();
     assert!(rx.try_recv().unwrap().dwCheckPoint > drain.dwCheckPoint);
-    host.finish(true).unwrap();
+    host.finish(Some(Exit::Returned)).unwrap();
     let end = rx.try_recv().unwrap();
     assert_eq!(end.dwCurrentState, SERVICE_STOPPED);
     assert_eq!(
         (end.dwWin32ExitCode, end.dwCheckPoint, end.dwWaitHint),
         (0, 0, 0)
     );
-    host.finish(false).unwrap();
+    host.finish(None).unwrap();
     host.running().unwrap();
     host.progress().unwrap();
     host.control(SERVICE_CONTROL_STOP);
@@ -69,11 +109,39 @@ fn healthy_standby_reports_running_then_drains_exactly_once() {
 }
 
 #[test]
+fn only_explicit_retirement_ends_startup_cleanly() {
+    for (exit, code) in [
+        (Exit::Retired, NO_ERROR),
+        (Exit::Returned, ERROR_SERVICE_SPECIFIC_ERROR),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut host, _) = Host::start(
+            Box::new(move |s| {
+                tx.send(*s).unwrap();
+                Ok(())
+            }),
+            None,
+        )
+        .unwrap();
+        let exit = worker_exit(Ok(exit), |_| panic!("unexpected diagnostic"));
+        host.finish(exit).unwrap();
+        host.finish(None).unwrap();
+        assert_eq!(rx.try_recv().unwrap().dwCurrentState, SERVICE_START_PENDING);
+        let end = rx.try_recv().unwrap();
+        assert_eq!(end.dwCurrentState, SERVICE_STOPPED);
+        assert_eq!(end.dwWin32ExitCode, code);
+        assert_eq!(end.dwServiceSpecificExitCode, u32::from(code != NO_ERROR));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn startup_error_lost_runner_and_failed_drain_all_request_recovery() {
-    for (running, drain, success) in [
-        (false, false, false),
-        (true, false, true),
-        (true, true, false),
+    for (running, drain, exit) in [
+        (false, false, None),
+        (true, false, Some(Exit::Returned)),
+        (true, false, Some(Exit::Retired)),
+        (true, true, None),
     ] {
         let (tx, rx) = std::sync::mpsc::channel();
         let (mut host, _) = Host::start(
@@ -92,8 +160,8 @@ fn startup_error_lost_runner_and_failed_drain_all_request_recovery() {
         if drain {
             host.control(SERVICE_CONTROL_STOP);
         }
-        host.finish(success).unwrap();
-        host.finish(success).unwrap();
+        host.finish(exit).unwrap();
+        host.finish(exit).unwrap();
         let end = rx.try_recv().unwrap();
         assert_eq!(end.dwWin32ExitCode, ERROR_SERVICE_SPECIFIC_ERROR);
         assert_ne!(end.dwServiceSpecificExitCode, 0);
@@ -115,8 +183,8 @@ fn failed_terminal_report_propagates_and_never_reuses_the_handle() {
         None,
     )
     .unwrap();
-    assert_eq!(host.finish(false).unwrap_err().raw_os_error(), Some(6));
-    host.finish(false).unwrap();
+    assert_eq!(host.finish(None).unwrap_err().raw_os_error(), Some(6));
+    host.finish(None).unwrap();
     host.progress().unwrap();
     assert_eq!(
         rx.try_iter().collect::<Vec<_>>(),
@@ -175,7 +243,7 @@ fn configured_hints_survive_progress_and_host_file_removal() {
     host.running().unwrap();
     assert_eq!(host.control(SERVICE_CONTROL_STOP), NO_ERROR);
     host.progress().unwrap();
-    host.finish(true).unwrap();
+    host.finish(Some(Exit::Returned)).unwrap();
     assert_eq!(
         rx.try_iter().collect::<Vec<_>>(),
         [120_000, 120_000, 0, 10_800_000, 10_800_000, 0]

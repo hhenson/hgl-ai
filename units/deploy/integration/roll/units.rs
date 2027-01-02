@@ -1,7 +1,8 @@
 //! A unit is taken out of the agent's settings, and comes back.
 use super::*;
 
-const OTHER: &str = "3333333333333333333333333333333333333333";
+// It landed before OLD.
+const OTHER: &str = FIRST_MAIN;
 const OTHER_BUILD: &str = "20261218-162000-333333";
 
 fn image(version: &str, build: &str) -> Image {
@@ -34,6 +35,7 @@ fn holds(helper: &Fake, installed: Image, previous: Option<Image>) {
 #[tokio::test(start_paused = true)]
 async fn a_unit_that_was_out_comes_back_with_another_version_and_rolls() {
     let (f, running) = memory().await;
+    inputs::land(&f, FIRST, OTHER, "builder").await;
     f.seed().await;
     let (builder, deploy) = (Fake::new(false), Fake::new(false));
     let first = f.tick().await;
@@ -79,6 +81,7 @@ async fn a_unit_that_was_out_comes_back_with_another_version_and_rolls() {
     let p = f.tick().await;
     assert!(p.flight.is_none(), "no order for a unit that is out");
 
+    f.record("builder", OTHER, OTHER_BUILD, FIRST).await;
     // Another version was installed by hand. The agent reads it, and the unit rolls.
     let dir = f.dir.path().join(OTHER).join("builder");
     std::fs::create_dir_all(&dir).unwrap();

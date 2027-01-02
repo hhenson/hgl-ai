@@ -1,6 +1,5 @@
 //! Read the history beside the writer, for a build that is to take over from it. The
-//! writer goes on as if nobody read: this claims nothing, and writes only the saved
-//! picture of its own fold.
+//! reader saves its own picture and updates its fold's row in `doc.state.picture.folds`.
 use super::*;
 
 /// What a round of [`Projector::read_beside`] came to.
@@ -21,16 +20,17 @@ pub struct Round {
 
 impl Projector {
     /// Fold what the index has now, beside the running writer, and save that under
-    /// this build's own fold. The next round adds what came since. It writes no other
-    /// document. After an error the next round begins at the saved picture.
+    /// this build's own fold. The next round adds what came since. After an error
+    /// the next round begins at the saved picture.
     ///
     /// The picture stays in memory without the writer. It has every document only
     /// where this instance read the whole history. One that began at a saved picture
-    /// has those that changed since. The first event that this
-    /// instance then handles claims it, and begins at the saved picture.
+    /// has those that changed since. On takeover the service claims the writer
+    /// and adds the last entries to this picture.
     pub async fn read_beside(&self, hub: &dyn Hub) -> Result<Round> {
         let mut slot = self.0.slot.lock().await;
-        let reading = &self.0.reading;
+        let reading = self.limits(hub, true).await;
+        let reading = &reading;
         ensure!(
             slot.as_ref().is_none_or(|p| p.writer == 0),
             "this instance is the writer, and reads nothing beside itself"
@@ -46,7 +46,8 @@ impl Projector {
             Some(picture) if picture.epoch != epoch => {
                 Err("a skip, an unskip or a rebuild came after the picture".into())
             }
-            Some(picture) => {
+            Some(mut picture) => {
+                picture.trim_points(reading.policy.points);
                 if let Some(place) = picture.unsettled {
                     if unfinished(hub, place, reading).await? {
                         let round = picture.round(0);
@@ -64,7 +65,7 @@ impl Projector {
                 .await?
                 .map(|picture| (picture.saved, picture)),
         };
-        let (before, mut picture) = match known {
+        let (mut before, mut picture) = match known {
             Ok(known) => known,
             Err(why) => {
                 reading.whole(&why, None);
@@ -80,19 +81,53 @@ impl Projector {
             }
         };
         picture.epoch = epoch;
+        // Save marks only for documents this fold would publish.
+        if timeline::retain(hub, &mut picture, reading, None, None).await? {
+            before = 0;
+        }
         if picture.unsettled.is_none() {
             picture.unsettled = given_again(hub, &picture, reading).await?;
         }
-        self.save_beside(hub, &mut picture).await;
+        self.save_beside(hub, &mut picture, reading).await;
         let round = picture.round(picture.entries - before);
         *slot = Some(picture);
         Ok(round)
     }
 
-    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture) {
-        let reading = &self.0.reading;
+    /// How far the round in work is. It reads the rules again, so a round
+    /// that goes on has their pace from now on.
+    pub(super) async fn progress(&self, hub: &dyn Hub) -> Option<reading::Progress> {
+        self.limits(hub, true).await.progress()
+    }
+
+    // The round may have spent minutes reading or saving after its listing.
+    // Count the tail now and reject insertions inside the folded prefix.
+    pub(super) async fn caught_up(&self, hub: &dyn Hub) -> Result<bool> {
+        let slot = self.0.slot.lock().await;
+        let picture = slot.as_ref().context("missing standby picture")?;
+        let reading = self.limits(hub, false).await;
+        let pace = reading.policy.beside.per_second();
+        let writer = hub.doc_get(WRITER).await?.context("missing writer")?;
+        // Counting a prefix that ends inside a part reads that part.
+        let _beside = reading.beside();
+        let past = past::History::list(hub, &reading).await?;
+        if text(&writer.value["epoch"]) != picture.epoch
+            || past.count(picture.through).await? != picture.entries
+        {
+            return Ok(false);
+        }
+        // Count each place once even while both the index and a part hold it.
+        match past.last() {
+            Some(last) if last > picture.through => {
+                Ok(past.count(last).await? - picture.entries <= pace)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    async fn save_beside(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
         let first = picture.saved == 0 && picture.entries > 0;
-        let due = first || picture.resave || picture.entries >= picture.saved + self.0.every.0;
+        let due = self.is_due(hub, picture, first, reading);
         reading.unsettled(picture.unsettled);
         if !due || picture.unsettled.is_some() {
             return;
@@ -105,7 +140,8 @@ impl Projector {
         } else {
             picture.stored.extend(marks);
         }
-        // The save sets the picture from before aside, so until it is done none is saved.
+        // The writer can remove the picture from before. So until this one is saved, none
+        // is known to be.
         (picture.saved, picture.saved_through) = (0, 0);
         let failed = match saved::save_beside(hub, picture, reading).await {
             Ok(true) => {
@@ -117,6 +153,7 @@ impl Projector {
             Ok(false) => None,
             Err(e) => Some(e.to_string()),
         };
+        *self.saved_at() = Some(hub.clock().now());
         reading.saved(failed);
     }
 }
@@ -127,20 +164,19 @@ async fn add(
     picture: Picture,
     reading: &Reading,
 ) -> Result<Result<Picture, String>> {
-    let index = places(hub).await?;
-    let covered = index.partition_point(|&seq| seq <= picture.through);
-    if covered as u64 != picture.entries {
+    let past = past::History::list(hub, reading).await?;
+    if past.count(picture.through).await? != picture.entries {
         return Ok(Err(
             "the index has another event before the end of the picture".into(),
         ));
     }
-    saved::follow(hub, picture, &index, None, true, reading).await
+    saved::follow(hub, picture, &past, u64::MAX, None, true, reading).await
 }
 
 /// Whether the writer still has to finish the event at `place`. The end of one that an
 /// unskip gave again begins an epoch.
 async fn unfinished(hub: &dyn Hub, place: u64, reading: &Reading) -> Result<bool> {
-    let entry = Entry::read(hub, place, reading).await?;
+    let entry = past::entry(hub, place, reading).await?;
     Ok(entry.pending || entry.retried.is_some())
 }
 
@@ -153,4 +189,36 @@ impl Picture {
             waits: self.unsettled,
         }
     }
+}
+
+// The consumer has drained. Claim before listing the tail, exactly as on
+// a cold start. An invalidated prefix goes through normal recovery.
+pub(super) async fn take_over(
+    hub: &dyn Hub,
+    picture: Picture,
+    reading: &Reading,
+) -> Result<Picture> {
+    let claim = rebuild::claim_writer(hub, Some(&reading.fold)).await?;
+    if picture.epoch == claim.epoch
+        && picture.unsettled.is_none()
+        && given_again(hub, &picture, reading).await?.is_none()
+        && let Ok(mut p) = add(hub, picture, reading).await?
+    {
+        p.writer = claim.revision.0;
+        if (p.whole || p.pending_tail.is_some())
+            && repair_partial(hub, &mut p, &BTreeMap::new(), reading).await?
+        {
+            return restore(hub, None, None, reading).await;
+        }
+        // Expired timelines may still be stored by the old writer, even
+        // when this process folded every event. Let publication remove them.
+        if (p.whole && !p.timelines.has_expired()
+            || mend_other(hub, &mut p, reading).await?.is_none())
+            && builds::ended(hub, &p, p.through, false).await?.is_empty()
+        {
+            p.resave = true;
+            return Ok(p);
+        }
+    }
+    restore(hub, None, None, reading).await
 }

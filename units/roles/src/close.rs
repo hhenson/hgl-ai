@@ -25,6 +25,8 @@ pub struct Closing {
     host: String,
     handoff: Option<Value>,
     unpaid: bool,
+    /// The locks that the turns of a reviewer had ([`crate::job::Job::locks`]).
+    reader: Option<String>,
 }
 
 /// Whether the request carries a closing note for a worker. Such a request is
@@ -176,6 +178,7 @@ impl Closing {
             host: host.into(),
             handoff,
             unpaid,
+            reader: (role == "reviewer").then(|| format!("{host}={repo}={issue}=read-{worker}")),
         })
     }
 
@@ -370,8 +373,16 @@ pub async fn turn(
     let key = c.key();
     // Fence this account's own turns on the task, as a turn does. A
     // deferred turn comes again, with the same drafts.
-    let _claim = match crate::turn::claim_lock(env, &key) {
-        Ok(lock) => lock,
+    let locks: Vec<_> = [Some(&key), c.reader.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let claims: Result<Vec<_>> = locks
+        .iter()
+        .map(|name| crate::turn::claim_lock(env, name))
+        .collect();
+    let _claims = match claims {
+        Ok(claims) => claims,
         Err(e) if e.to_string() == "in-use" => {
             return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
         }
@@ -380,7 +391,9 @@ pub async fn turn(
     let mut ended = None;
     // First end a run that outlived its role: it could still write there.
     let settle = async {
-        crate::run_lock::RunLock::new(env, &key)?.settle().await?;
+        for name in &locks {
+            crate::run_lock::RunLock::new(env, name)?.settle().await?;
+        }
         anyhow::Ok(())
     };
     let settled = c.beside(settle, &mut replies, &mut ended).await;
@@ -422,16 +435,17 @@ pub async fn turn(
     }
     // Never `--salvage`: work not on the forge keeps the place (#2609).
     // The place is the task's whole place, by its unsuffixed key.
-    let remove = crate::launch::remove(env, &key);
+    let stop = crate::child::Stop::new(env);
+    let remove = crate::launch::remove(env, &key, &stop);
     tokio::pin!(remove);
     let answer = loop {
         tokio::select! {
             biased;
             answer = &mut remove => break answer,
             Some(line) = replies.recv() => {
-                // An applied end drops the command, which kills tree. Its
-                // removal is whole or none; a replay answers `gone`.
                 if let Some(reason) = c.ended(&line) {
+                    stop.set(true);
+                    let _ = remove.await;
                     let (why, ending) = controller_ended(&reason);
                     return c.failed(&why, ending);
                 }

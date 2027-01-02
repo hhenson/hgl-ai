@@ -50,6 +50,16 @@ pub(crate) enum Owner {
     Nobody,
 }
 
+/// A PR as its own record has it.
+pub(crate) struct Seen {
+    pub task: Option<Task>,
+    pub merged: bool,
+    /// Closed without a merge.
+    pub gone: bool,
+    /// The commit of a landing that came before its task was proved.
+    pub landed: Option<String>,
+}
+
 impl Observation {
     pub fn read(m: &Message) -> Result<Self> {
         let a = m.env.about.as_ref().context("missing PR identity")?;
@@ -225,6 +235,31 @@ impl Observation {
         })
     }
 
+    /// What was kept of this PR by the time that its task was proved, or by now if
+    /// none is. None if the number is of no PR that the forge has stated.
+    pub async fn seen(hub: &dyn Hub, (repo, pr): (&str, u64)) -> Result<Option<Seen>> {
+        let key = stage_key(repo, pr)?;
+        let staged = crate::evidence::recover::<Stage>(hub, &key).await?;
+        let Some((s, _)) = staged else {
+            return Ok(None);
+        };
+        // One that the forge contradicts ends nothing.
+        let landed = s.landings.all().into_iter().rev().map(|(_, l)| l);
+        let holds = |l: &Landing| s.pull.merged.as_ref().is_none_or(|head| *head == l.head);
+        let landed = landed.into_iter().find(holds).map(|l| l.base);
+        // An answer of the lander alone can have made the record.
+        let stated = s.pull.number == pr || landed.is_some();
+        Ok(stated.then(|| Seen {
+            task: s.issue.map(|issue| Task {
+                repo: repo.into(),
+                issue,
+            }),
+            landed: landed.filter(|_| s.issue.is_none()),
+            merged: s.pull.merged.is_some(),
+            gone: s.pull.gone(),
+        }))
+    }
+
     async fn owner(
         hub: &dyn Hub,
         (repo, pr): (&str, u64),
@@ -253,10 +288,16 @@ impl Observation {
     /// that proof and the task's row leaves one known only here.
     pub async fn proved(hub: &dyn Hub, task: &Task) -> Result<Vec<Staged>> {
         let mut found = Vec::new();
-        for key in hub.doc_keys(&stage_prefix(&task.repo)?).await? {
-            if let Some((s, _)) = crate::evidence::recover::<Stage>(hub, &key).await?
-                && s.issue == Some(task.issue)
-            {
+        backfill(hub, &task.repo).await?;
+        let prefix = format!("doc.coordinator.pull-owner.{}.", task.key());
+        for candidate in hub.doc_keys(&prefix).await? {
+            let number = candidate
+                .strip_prefix(&prefix)
+                .context("wrong owner key")?
+                .parse()?;
+            let key = stage_key(&task.repo, number)?;
+            let belongs = |s: &Value| s["issue"] == task.issue && s["pull"]["number"] == number;
+            if let Some(s) = crate::evidence::recover_if::<Stage>(hub, &key, belongs).await? {
                 found.push(s.into());
             }
         }
@@ -283,6 +324,11 @@ impl Observation {
                 staged.issue = current
                     .issue
                     .filter(|&issue| !current.awaiting_push && current.agrees(issue));
+                // A cut before the stage CAS leaves only a candidate. A cut
+                // after it must never hide an owner from issue closure.
+                if let Some(issue) = staged.issue {
+                    index(hub, &self.repo, issue, self.number).await?;
+                }
             }
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -292,6 +338,51 @@ impl Observation {
         });
         Ok(Ok(task.map(|task| (task, staged.into()))))
     }
+}
+
+async fn mark(hub: &dyn Hub, key: &str) -> Result<()> {
+    match hub.doc_create(key, Value::Bool(true)).await {
+        Ok(_) | Err(hgl_ai_kit::HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn index(hub: &dyn Hub, repo: &str, issue: u64, number: u64) -> Result<()> {
+    let task = Task {
+        repo: repo.into(),
+        issue,
+    };
+    mark(
+        hub,
+        &format!("doc.coordinator.pull-owner.{}.{number}", task.key()),
+    )
+    .await
+}
+
+// Only old stages can lack a candidate. New owners index before committing,
+// so a concurrent proof needs no second pass over the repository.
+async fn backfill(hub: &dyn Hub, repo: &str) -> Result<()> {
+    let prefix = stage_prefix(repo)?;
+    let token = hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?;
+    let done = format!("doc.coordinator.pull-indexed.{token}");
+    if hub.doc_get(&done).await?.is_some_and(|d| d.value == true) {
+        return Ok(());
+    }
+    for key in hub.doc_keys(&prefix).await? {
+        let number = key
+            .strip_prefix(&prefix)
+            .context("wrong stage key")?
+            .parse()?;
+        let Some(doc) = hub.doc_get(&key).await? else {
+            continue;
+        };
+        let record = crate::evidence::metadata(hub, doc.value).await?;
+        let issue: Option<u64> = serde_json::from_value(record["issue"].clone())?;
+        if let Some(issue) = issue {
+            index(hub, repo, issue, number).await?;
+        }
+    }
+    mark(hub, &done).await
 }
 
 fn stage_prefix(repo: &str) -> Result<String> {

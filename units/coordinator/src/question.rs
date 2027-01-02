@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
 };
 
-const HELD: &str = "doc.coordinator.held";
+pub(crate) const HELD: &str = "doc.coordinator.held";
 const THREADS: &str = "doc.owner.thread.";
 const TEXTS: &str = "doc.state.thread.";
 /// The rule of the decision that says what a task waits for.
@@ -448,7 +448,7 @@ impl Texts {
 /// a text that names a question, or did, needs a look. A watch gives the
 /// current text first, and a restart resumes from the list. A pull request that
 /// becomes the task's is an event of the coordinator, which lists the hold.
-pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result<()> {
+pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: &Live, kept: Kept) -> Result<()> {
     let mut lists = hub.doc_watch(HELD).await?;
     let mut threads = hub.doc_watch_all(THREADS).await?;
     let mut texts = hub.doc_watch_all(TEXTS).await?;
@@ -465,7 +465,7 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>, tuning: Live, kept: Kept) -> Result
             let Some(thread) = thread else { return Ok(()) };
             thread?;
         }
-        tuning.refresh();
+        tuning.refresh_from(hub.as_ref()).await;
         let reading = Reading::new(&kept, tuning.get());
         look(hub.as_ref(), &reading, &list).await?;
         tell_asked(hub.as_ref(), &reading, &list, &mut told).await?;

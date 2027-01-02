@@ -16,7 +16,16 @@ mod native;
 #[cfg(windows)]
 pub(super) use native::host;
 #[cfg(windows)]
-pub use native::{dispatch, progress};
+pub use native::{dispatch, dispatch_with_exit, progress};
+
+/// A successful return from the service worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Ordinary return. SCM must have requested a stop.
+    Returned,
+    /// The pair's journal retired this slot at startup.
+    Retired,
+}
 
 /// The first stop or preshutdown, even if it arrived before the worker
 /// started waiting. A second wait stays pending: it must never force a stop.
@@ -39,6 +48,17 @@ impl Stop {
 }
 
 type Report = Box<dyn Fn(&SERVICE_STATUS) -> io::Result<()> + Send>;
+
+fn worker_exit(result: anyhow::Result<Exit>, record: impl FnOnce(&str)) -> Option<Exit> {
+    match result {
+        Ok(exit) => Some(exit),
+        Err(error) => {
+            let line = crate::redact::escape(&crate::redact::redact(&format!("{error:#}")));
+            record(&crate::way::short_refusal(&line));
+            None
+        }
+    }
+}
 
 pub(super) struct Host {
     status: SERVICE_STATUS,
@@ -125,13 +145,16 @@ impl Host {
         Ok(())
     }
 
-    fn finish(&mut self, success: bool) -> io::Result<()> {
+    fn finish(&mut self, exit: Option<Exit>) -> io::Result<()> {
         let phase = self.status.dwCurrentState;
         if phase == SERVICE_STOPPED {
             return Ok(());
         }
-        // Losing the runner without a stop is a failure even if it returned Ok.
-        let failed = !success || phase != SERVICE_STOP_PENDING;
+        let failed = match exit {
+            Some(Exit::Retired) => phase != SERVICE_START_PENDING,
+            Some(Exit::Returned) => phase != SERVICE_STOP_PENDING,
+            None => true,
+        };
         self.status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: SERVICE_STOPPED,

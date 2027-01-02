@@ -1,4 +1,4 @@
-//! The built front with an isolated install root. No hub or other unit is linked.
+//! The built front with an isolated install root and a live JetStream health case.
 
 mod closed_stdout;
 mod non_utf8_args;
@@ -8,6 +8,7 @@ mod support;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -30,7 +31,10 @@ fn binary() -> PathBuf {
 
 fn cli(root: &Path) -> Command {
     let mut command = Command::new(binary());
-    command.env("HGL_AI_ROOT", root).env_remove("HGL_AI_CONFIG");
+    command
+        .env("HGL_AI_ROOT", root)
+        .env_remove("HGL_AI_CONFIG")
+        .env_remove("HGL_AI_ROLES_CLIENT");
     command
 }
 
@@ -76,6 +80,42 @@ fn managed_worker_dispatch_preserves_the_seat_wrapper() {
         output.stderr,
         b"Only status and log are available on this seat\n"
     );
+}
+
+#[test]
+fn a_turn_s_client_serves_its_unit_and_only_a_failed_start_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    script(&install(root, "roles", &["note"]), "echo installed");
+    script(&install(root, "forge", &["issues"]), "echo forge");
+    let client = root.join("client");
+    script(&client, r#"echo "client $*"; exit 7"#);
+    let run = |args: &[&str]| {
+        let mut command = cli(root);
+        let output = command.env("HGL_AI_ROLES_CLIENT", &client).args(args);
+        let output = output.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    // As the front reads the words, also after a `--`. The client's failure is its own.
+    for args in [&["--json", "note", "send"][..], &["--", "note", "send"]] {
+        let said = format!("client {}\n", args.join(" "));
+        assert_eq!(run(args), (Some(7), said, "".into()));
+    }
+    assert_eq!(run(&["issues"]), (Some(0), "forge\n".into(), "".into()));
+    let falls_back = || {
+        let (code, out, err) = run(&["note"]);
+        assert_eq!((code, out.as_str()), (Some(0), "installed\n"));
+        assert!(err.contains("cannot run the serving roles client"), "{err}");
+    };
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o600)).unwrap();
+    falls_back();
+    fs::remove_file(&client).unwrap();
+    falls_back();
 }
 
 #[test]
@@ -245,4 +285,70 @@ fn unreachable_hub_is_status_10() {
         assert_eq!(o.status.code(), Some(10), "{err}");
         assert!(err.contains("hub unreachable"), "{err}");
     }
+}
+
+#[tokio::test]
+async fn operator_health_counts_retained_jetstream_events() {
+    use std::sync::Arc;
+
+    use hgl_ai_kit::testing::layout::{LaidOut, Layout};
+    use hgl_ai_kit::{Draft, Hub, UtcClock};
+
+    let layout = Layout::built().unwrap();
+    let live = LaidOut::start(&layout, &["builder.test", "operator"]).await;
+    let writer = live
+        .connect("builder.test", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    for kind in [
+        "evt.builder.progress",
+        "evt.builder.built",
+        "evt.builder.progress",
+    ] {
+        writer.publish(Draft::new(kind, json!({}))).await.unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let credential = root.path().join("operator.cred");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let settings = root.path().join("operator.toml");
+    fs::write(
+        &settings,
+        toml::to_string(&json!({
+            "hub": {"url": live.url(), "credential": credential}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = cli(root.path())
+        .env("HGL_AI_HOST_FILE", &settings)
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env_remove("HGL_AI_RELAY")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"][1]["level"], "ok", "{report}");
+    let minutes = report["events_per_minute"].as_array().unwrap();
+    assert_eq!(minutes.len(), 10);
+    for (kind, expected) in [("evt.builder.progress", 2), ("evt.builder.built", 1)] {
+        let count: u64 = minutes
+            .iter()
+            .filter_map(|minute| minute["counts"][kind].as_u64())
+            .sum();
+        assert_eq!(count, expected);
+    }
+
+    let output = cli(root.path())
+        .env("HGL_AI_HOST_FILE", settings)
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env("HGL_AI_RELAY", "127.0.0.1:9")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"].as_array().unwrap().len(), 1);
+    assert!(report.get("events_per_minute").is_none());
 }

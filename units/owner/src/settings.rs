@@ -1,7 +1,4 @@
-//! The unit's settings: `[owner]` of the host file, read again before each message, each
-//! request and each health check, so a change needs no restart. A bad value keeps the last
-//! good one of its own key, and the health check names both. After the notifier's
-//! `settings.rs`.
+//! Host settings with live operating overrides from the owner section of the rules.
 
 use std::{
     ops::RangeInclusive,
@@ -9,10 +6,15 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use hgl_ai_kit::{Check, hub::nats::MAX_MESSAGE_BYTES, settings};
+use hgl_ai_kit::{Check, Hub, hub::nats::MAX_MESSAGE_BYTES, settings};
+use serde_json::Value as Json;
 use toml::{Table, Value};
 
-use crate::{find::Bounds, model::Limits, store::ENVELOPE_ROOM};
+use crate::{
+    find::Bounds,
+    model::Limits,
+    store::{ENVELOPE_ROOM, RULES},
+};
 
 /// The console's address, for the link to a thread in a task that the deputy files.
 const CONSOLE: &str = "console_url";
@@ -54,7 +56,8 @@ pub struct Tuning {
     pub find_slow_ms: u32,
     /// The lines of `hgl-ai thread since` at most.
     pub since_lines: u32,
-    /// Seconds until the lines of the day are followed again, where the hub ended that.
+    /// Seconds until the lines of the day are followed again, where the hub ended that, and until the
+    /// first read of the threads goes on, where the hub gave no answer.
     pub days_again_seconds: u32,
     /// Seconds for which the unit waits for the reply to an act's request, and until it asks
     /// again.
@@ -95,6 +98,16 @@ struct Key {
     name: &'static str,
     range: RangeInclusive<u32>,
     slot: fn(&mut Tuning) -> &mut u32,
+}
+
+impl Key {
+    fn set(&self, tuning: &mut Tuning, number: Option<u32>) -> bool {
+        let Some(number) = number.filter(|n| self.range.contains(n)) else {
+            return false;
+        };
+        *(self.slot)(tuning) = number;
+        true
+    }
 }
 
 const KEYS: [Key; 19] = [
@@ -218,15 +231,15 @@ impl Tuning {
                 return bad;
             }
         };
-        for Key { name, range, slot } in &KEYS {
+        for key in &KEYS {
+            let Key { name, range, slot } = key;
             let given = match table.get(*name) {
                 None => {
                     *slot(self) = *slot(&mut Self::default());
                     continue;
                 }
                 Some(Value::Integer(n)) => {
-                    if let Some(n) = u32::try_from(*n).ok().filter(|n| range.contains(n)) {
-                        *slot(self) = n;
+                    if key.set(self, u32::try_from(*n).ok()) {
                         continue;
                     }
                     n.to_string()
@@ -243,6 +256,32 @@ impl Tuning {
             bad.push(format!("unknown key {name:?}"));
         }
         bad
+    }
+
+    fn with_rules(mut self, rules: &Json) -> Result<Self, String> {
+        let Some(rules) = rules.as_object() else {
+            return Err("the rules document is not an object".into());
+        };
+        let Some(owner) = rules.get("owner") else {
+            return Ok(self);
+        };
+        let owner = owner.as_object().ok_or("owner is not an object")?;
+        // The outbox admits words before contacting the hub.
+        for key in KEYS.iter().filter(|key| key.name != "waiting_kib") {
+            let Some(value) = owner.get(key.name) else {
+                continue;
+            };
+            let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
+            if !key.set(&mut self, number) {
+                return Err(format!(
+                    "owner.{} needs an integer from {} to {}",
+                    key.name,
+                    key.range.start(),
+                    key.range.end()
+                ));
+            }
+        }
+        Ok(self)
     }
 
     pub fn limits(&self) -> Limits {
@@ -318,11 +357,18 @@ fn address(table: &Table, key: &str) -> Result<Option<String>, String> {
         .ok_or_else(|| format!("{key} is not an http(s) address"))
 }
 
-/// The settings in force, kept with the file that they come from.
+#[derive(Default)]
+struct Operating {
+    last: Option<Tuning>,
+    problem: Option<String>,
+}
+
+/// The settings in force, with their local fallbacks.
 #[derive(Default)]
 pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<(Tuning, Vec<String>)>,
+    operating: tokio::sync::Mutex<Operating>,
     console: Mutex<Option<String>>,
     forge: Mutex<Option<String>>,
 }
@@ -386,16 +432,67 @@ impl Live {
         state.0
     }
 
+    async fn read_rules(&self, hub: &dyn Hub, operating: &mut Operating) -> Tuning {
+        let local = self.refresh();
+        let candidate = match hub.doc_get(RULES).await {
+            Ok(Some(doc)) => local.with_rules(&doc.value),
+            Ok(None) => Ok(local),
+            Err(_) => Err("the rules document could not be read".into()),
+        };
+        match candidate {
+            Ok(tuning) => {
+                operating.last = Some(tuning);
+                operating.problem = None;
+                tuning
+            }
+            Err(why) => {
+                operating.problem = Some(why);
+                Tuning {
+                    waiting_kib: local.waiting_kib,
+                    ..operating.last.unwrap_or(local)
+                }
+            }
+        }
+    }
+
+    /// Use the current rules at an operation boundary.
+    pub async fn effective(&self, hub: &dyn Hub) -> Tuning {
+        let mut operating = self.operating.lock().await;
+        self.read_rules(hub, &mut operating).await
+    }
+
+    pub async fn check_effective(&self, hub: &dyn Hub) -> (Tuning, Check) {
+        let mut operating = self.operating.lock().await;
+        let tuning = self.read_rules(hub, &mut operating).await;
+        (
+            tuning,
+            self.report(tuning.shown(), operating.problem.as_deref()),
+        )
+    }
+
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
         let shown = self.refresh().shown();
-        match &self.state().1[..] {
-            [] => Check::ok("settings", shown),
-            bad => Check::warn(
+        self.report(shown, None)
+    }
+
+    fn report(&self, shown: String, rules_problem: Option<&str>) -> Check {
+        let state = self.state();
+        let mut bad: Vec<_> = state.1.iter().map(String::as_str).collect();
+        bad.extend(rules_problem);
+        if bad.is_empty() {
+            Check::ok("settings", shown)
+        } else {
+            let fix = if rules_problem.is_some() {
+                "check the owner section with hgl-ai rules show and check hub access"
+            } else {
+                FIX
+            };
+            Check::warn(
                 "settings",
                 format!("{}; in force: {shown}", bad.join("; ")),
-                FIX,
-            ),
+                fix,
+            )
         }
     }
 }
@@ -432,6 +529,62 @@ mod tests {
         // Taken out of the file, a value is the default again.
         assert!(apply(&mut t, "").is_empty());
         assert_eq!(t, Tuning::default());
+    }
+
+    #[tokio::test]
+    async fn rules_replace_and_restore_local_values_and_reject_a_bad_update() {
+        use hgl_ai_kit::hub::memory::MemoryHub;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        std::fs::write(&path, "[owner.tuning]\nfind_rows = 25").unwrap();
+        let live = Live::at(&path);
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("owner");
+        let rules = bus.connect("rules");
+        assert_eq!(live.effective(&hub).await.find_rows, 25);
+
+        let revision = rules
+            .doc_create(
+                RULES,
+                json!({"owner": {
+                    "find_rows": 100, "answer_wait_seconds": 15, "waiting_kib": "ignored"
+                }}),
+            )
+            .await
+            .unwrap();
+        let (applied, check) = live.check_effective(&hub).await;
+        assert_eq!(applied.find_rows, 100);
+        assert_eq!(applied.answer_wait_seconds, 15);
+        assert_eq!(applied.waiting_kib, Tuning::default().waiting_kib);
+        assert!(check.detail.contains("find_rows 100 (default 50)"));
+
+        let revision = rules
+            .doc_update(
+                RULES,
+                json!({"owner": {
+                    "find_rows": 1001, "answer_wait_seconds": 20
+                }}),
+                revision,
+            )
+            .await
+            .unwrap();
+        let (kept, check) = live.check_effective(&hub).await;
+        assert_eq!(kept, applied);
+        assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+        assert!(check.detail.contains("owner.find_rows"));
+
+        rules.doc_update(RULES, json!({}), revision).await.unwrap();
+        let (restored, check) = live.check_effective(&hub).await;
+        assert_eq!(
+            restored,
+            Tuning {
+                find_rows: 25,
+                ..Tuning::default()
+            }
+        );
+        assert_eq!(check.level, hgl_ai_kit::Level::Ok);
     }
 
     #[test]

@@ -164,6 +164,54 @@ async fn a_request_given_again_while_it_is_open_asks_for_no_other_read() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn answer_once_passes_through_both_hubs_except_for_a_held_request() {
+    use futures::StreamExt;
+
+    let rig = rig().await;
+    let faults = Arc::new(FailReads::new(rig.ingress.hub.clone()));
+    let ingress = service_on(faults, &rig.world);
+    risk::load(&ingress).await.unwrap();
+    let wrapped = later::LaterHub::new(ingress.clone());
+    let asking = sent(&rig, "lander", "ask-1");
+    let mut requests = wrapped.requests(ROLE).await.unwrap();
+    let delivery = requests.next().await.unwrap().unwrap();
+    let msg = delivery.message.as_ref().unwrap().clone();
+    assert_eq!(
+        risk::answer(&ingress, ingress.hub.as_ref(), &msg)
+            .await
+            .state,
+        ReplyState::Accepted
+    );
+    let body = hgl_ai_kit::Reply::value(json!("forwarded")).body("ask-1");
+    wrapped.answer_once(&msg, body.clone()).await.unwrap();
+    assert!(rig.bus.replies().is_empty());
+
+    drop(delivery);
+    drop(requests);
+    wrapped.answer_once(&msg, body.clone()).await.unwrap();
+    assert_eq!(asking.await.unwrap().body, body);
+}
+
+#[tokio::test(start_paused = true)]
+async fn doc_keys_from_passes_through_both_hubs_without_a_whole_listing() {
+    let rig = rig().await;
+    let faults = Arc::new(FailReads::new(rig.ingress.hub.clone()));
+    let ingress = service_on(faults.clone(), &rig.world);
+    let wrapped = later::LaterHub::new(ingress.clone());
+    for suffix in ["a", "b", "c"] {
+        let key = format!("doc.forge.paged.{suffix}");
+        ingress.hub.doc_create(&key, json!({})).await.unwrap();
+    }
+
+    let part = wrapped
+        .doc_keys_from("doc.forge.paged.", Some("doc.forge.paged.b"))
+        .await
+        .unwrap();
+    assert_eq!(part.names, ["doc.forge.paged.b", "doc.forge.paged.c"]);
+    assert!(faults.listings.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_is_removed_once_its_time_has_passed() {
     let rig = rig().await;
     let hub = rig.bus.connect(ROLE);
@@ -288,4 +336,41 @@ async fn nothing_ends_well_under_a_fence_that_the_attempt_began_after() {
         assert_eq!(reply.value.unwrap()["revision"], doc.revision.0);
         assert_eq!(doc.value["read"]["refresh"]["asks"], json!(["ask-1"]));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_lookup_releases_the_handler_at_expiry() {
+    let rig = rig().await;
+    let hub = FailReads::new(rig.ingress.hub.clone());
+    let key = format!("{KEPT}ask-1");
+    hub.reads.lock().unwrap().extend([key.clone(), key]);
+    let mut msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    msg.env.until = Some(hub.clock().now() + chrono::Duration::seconds(1));
+    let mut answer = std::pin::pin!(risk::answer(&rig.ingress, &hub, &msg));
+    assert!(futures::poll!(answer.as_mut()).is_pending());
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let reply = futures::poll!(answer.as_mut());
+    assert!(matches!(reply, std::task::Poll::Ready(r) if r.state == ReplyState::Refused));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_create_reply_still_schedules_removal_after_the_startup_sweep() {
+    let rig = rig().await;
+    let mut hub = FailReads::new(rig.ingress.hub.clone());
+    let key = "doc.forge.refreshed.ask-1";
+    hub.lose_create = Some(key.into());
+    // Run the initial sweep before this answer exists.
+    let mut work = std::pin::pin!(later::work(rig.ingress.clone()));
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    let mut msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    msg.env.until = Some(hub.clock().now() + chrono::Duration::minutes(1));
+    let (reply, ()) = tokio::join!(risk::answer(&rig.ingress, &hub, &msg), async {
+        hub.failed.notified().await;
+        rig.clock.advance(chrono::Duration::seconds(1));
+    });
+    assert_eq!(reply.state, ReplyState::Done);
+    assert!(hub.doc_get(key).await.unwrap().is_some());
+    rig.clock.advance(chrono::Duration::minutes(1));
+    assert!(futures::poll!(work.as_mut()).is_pending());
+    assert!(hub.doc_get(key).await.unwrap().is_none());
 }

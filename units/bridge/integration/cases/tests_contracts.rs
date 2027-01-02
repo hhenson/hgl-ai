@@ -242,9 +242,11 @@ async fn a_stopped_answer_survives_a_clear_and_a_bridge_restart_for_that_boot() 
     h.state("stopped", None).await;
     h.change(rules(json!([]))).await;
     let place = h.send("later").await;
-    let running_before = h.events("evt.bridge.seat").len();
     h.p.hub
-        .until(|hub| messages(hub, "evt.bridge.seat").len() > running_before)
+        .until(|hub| {
+            let notes = messages(hub, "evt.bridge.note");
+            notes.iter().any(|m| m.body["note"] == "later")
+        })
         .await;
     running.stop().await.unwrap();
     let n = h.events("evt.bridge.seat").len();
@@ -358,18 +360,18 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     let mut h = H::new(json!([])).await;
     let root = h.opts.data_dir.join("roles-examples");
     copy_fixtures(&contracts().join("roles"), &root);
-    let path = root.join("cmd.roles.turn.v2.examples/ok/failed.json");
+    let path = root.join("cmd.roles.turn.v3.examples/ok/failed.json");
     let mut example: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     example["result"]["failure"]["ending"] = json!({"kind":"unexpected"});
     assert!(
         h.p.contracts
-            .check_value("cmd.roles.turn.v2", &example)
+            .check_value("cmd.roles.turn.v3", &example)
             .is_empty()
     );
     std::fs::write(path, example.to_string()).unwrap();
     let roles = CommandPlayer::new(
         &[root],
-        "cmd.roles.turn.v2",
+        "cmd.roles.turn.v3",
         &h.opts.data_dir.join("malformed"),
     )
     .unwrap();
@@ -464,6 +466,39 @@ async fn a_request_wait_fails_when_a_turns_command_does_not_start() {
     let _running = h.start().await;
     h.send("first").await;
     h.next_delivery(&mut requests).await;
+}
+
+/// hgl-ai#8587: a command that fails ends its turn with the error that it printed, in the event
+/// and in the log. One that printed none ends it with no reason.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_command_that_fails_ends_its_turn_with_the_error_that_it_printed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (log, _logging) = workers::Log::start();
+    for (print, error) in [
+        (
+            r#"echo '{"error":"the tree is gone"}'"#,
+            Some("roles turn failed: the tree is gone"),
+        ),
+        ("", None),
+    ] {
+        let mut h = H::new(json!([])).await;
+        let fails = h._dir.path().join("fails");
+        std::fs::write(&fails, format!("#!/usr/bin/env bash\n{print}\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&fails, std::fs::Permissions::from_mode(0o755)).unwrap();
+        h.opts.roles = fails;
+        let running = h.start().await;
+        let place = h.send("first").await;
+        h.ack(&place).await;
+        let end = h.events("evt.bridge.turn").pop().unwrap().body;
+        assert_eq!(end["ending"], json!({"kind":"crashed"}));
+        assert_eq!(end.get("error").and_then(Value::as_str), error);
+        running.stop().await.unwrap();
+        h.check();
+        let said = log.take();
+        let line = format!("gave no result: {}\n", error.unwrap_or("roles turn failed"));
+        assert!(said.contains(&line), "{said}");
+    }
 }
 
 #[cfg(feature = "integration")]
@@ -855,6 +890,51 @@ async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text(
     assert_eq!(request["role"], "controller");
     assert_eq!(request["rules"]["text"], config["runbook"]["text"]);
     assert!(request["rules"]["revision"].is_u64());
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// What roles gets for the controller's note of a failure of main, as the bridge delivers it
+/// (contracts/README.md, "The controller's note of a failure").
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_main_reaches_roles_as_the_controllers_own_turn() {
+    let mut h = H::new(json!([])).await;
+    let mut config = rules(json!([]));
+    config["seat"][0]["role"] = json!("controller");
+    h.change(config).await;
+    let (examples, _) = h.p.contracts.examples("note.main-failure.v1").unwrap();
+    assert!(!examples.is_empty());
+    let running = h.start().await;
+    for (n, example) in examples.into_iter().enumerate() {
+        let note = example.value;
+        let (env, body) = (&note["env"], &note["body"]);
+        let draft = Draft::new("note.main-failure", body.clone())
+            .id(env["id"].as_str().unwrap())
+            .about(serde_json::from_value(env["about"].clone()).unwrap());
+        let hub = h.p.connect("coordinator");
+        let place = hub.send_note("desk", draft).await.unwrap().place;
+        h.ack(&place).await;
+        let runs = h.roles.runs();
+        assert_eq!(runs.len(), n + 1);
+        let request = &runs[n]["request"];
+        assert_eq!(request["seat"], json!({"kind":"control","name":"desk"}));
+        assert_eq!(request["role"], "controller");
+        assert_eq!(request["target"], json!({"kind":"inbox"}));
+        for none in ["topic", "thread", "life"] {
+            assert!(request.get(none).is_none(), "{none}: {request}");
+        }
+        assert!(request["binding"].get("number").is_none());
+        let topics = request.get("topics").and_then(Value::as_array);
+        assert!(topics.is_none_or(Vec::is_empty), "{request}");
+        assert_eq!(request["notes"].as_array().unwrap().len(), 1);
+        let given = &request["notes"][0];
+        assert_eq!(given["seq"], place.seq);
+        for key in ["id", "kind", "v", "sender", "about"] {
+            assert_eq!(given["note"]["env"][key], env[key], "{key}");
+        }
+        assert_eq!(given["note"]["body"], *body);
+    }
     running.stop().await.unwrap();
     h.check();
 }

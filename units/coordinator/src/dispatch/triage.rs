@@ -51,7 +51,8 @@ struct Passes {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Pass {
     note: String,
-    to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
     cause: String,
     at: String,
     /// The EVT place of the event that started it.
@@ -155,14 +156,16 @@ async fn settled(hub: &dyn Hub) -> Result<(BTreeSet<String>, Option<Revision>)> 
 
 /// List these repositories as settled. Their early openings go first, so that a
 /// redelivery ends what a restart cut.
-async fn settle(hub: &dyn Hub, repos: impl IntoIterator<Item = String>) -> Result<()> {
+async fn settle(
+    hub: &dyn Hub,
+    repos: impl IntoIterator<Item = String>,
+    reads: usize,
+) -> Result<()> {
     let (mut list, revision) = settled(hub).await?;
     let before = list.len();
     for repo in repos {
-        for key in hub.doc_keys(&early_prefix(&repo)?).await? {
-            if let Some(doc) = hub.doc_get(&key).await? {
-                hub.doc_delete(&key, doc.revision).await?;
-            }
+        for doc in hub.doc_list(&early_prefix(&repo)?, reads).await? {
+            hub.doc_delete(&doc.name, doc.revision).await?;
         }
         list.insert(repo);
     }
@@ -235,9 +238,22 @@ impl Passes {
         Ok(format!("{DOCS}{repo}"))
     }
 
+    fn decode(key: &str, value: Value) -> Result<Self> {
+        let passes: Self =
+            serde_json::from_value(value).map_err(|error| anyhow::anyhow!("{key}: {error}"))?;
+        if let Some(pass) = &passes.pass {
+            ensure!(
+                pass.ended.is_some() || pass.to.as_ref().is_some_and(|to| !to.is_empty()),
+                "{key}: unfinished pass requires a seat in `to`"
+            );
+        }
+        Ok(passes)
+    }
+
     async fn read(hub: &dyn Hub, repo: &str) -> Result<(Self, Option<Revision>)> {
-        Ok(match hub.doc_get(&Self::key(repo)?).await? {
-            Some(doc) => (serde_json::from_value(doc.value)?, Some(doc.revision)),
+        let key = Self::key(repo)?;
+        Ok(match hub.doc_get(&key).await? {
+            Some(doc) => (Self::decode(&key, doc.value)?, Some(doc.revision)),
             None => {
                 let new = Self {
                     repo: repo.to_owned(),
@@ -249,12 +265,10 @@ impl Passes {
         })
     }
 
-    async fn all(hub: &dyn Hub) -> Result<Vec<(Self, Revision)>> {
+    async fn all(hub: &dyn Hub, reads: usize) -> Result<Vec<(Self, Revision)>> {
         let mut all = Vec::new();
-        for key in hub.doc_keys(DOCS).await? {
-            if let Some(doc) = hub.doc_get(&key).await? {
-                all.push((serde_json::from_value(doc.value)?, doc.revision));
-            }
+        for doc in hub.doc_list(DOCS, reads).await? {
+            all.push((Self::decode(&doc.name, doc.value)?, doc.revision));
         }
         Ok(all)
     }
@@ -385,13 +399,12 @@ impl Handling<'_> {
                 continue;
             }
             let mut new = BTreeSet::new();
-            for key in hub.doc_keys(&early_prefix(&repo)?).await? {
-                if let Some(doc) = hub.doc_get(&key).await? {
-                    let kept: Early = serde_json::from_value(doc.value)?;
-                    // Stamps of one form, as above.
-                    let kept = kept.into_iter().filter(|(_, made)| *made >= at);
-                    new.extend(kept.map(|(issue, _)| issue));
-                }
+            let reads = self.reading.document_reads();
+            for doc in hub.doc_list(&early_prefix(&repo)?, reads).await? {
+                let kept: Early = serde_json::from_value(doc.value)?;
+                // Stamps of one form, as above.
+                let kept = kept.into_iter().filter(|(_, made)| *made >= at);
+                new.extend(kept.map(|(issue, _)| issue));
             }
             late.insert(repo, new);
         }
@@ -419,13 +432,13 @@ impl Handling<'_> {
                 .await?;
         }
         // Last, so that a redelivery finds what is not counted yet.
-        settle(hub, late.into_keys()).await
+        settle(hub, late.into_keys(), self.reading.document_reads()).await
     }
 
     /// Send each note that an earlier delivery of this event saved, unless it
     /// is out. The rules have no say in it: the pass has started.
     async fn send_owed(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
-        for (passes, _) in Passes::all(hub).await? {
+        for (passes, _) in Passes::all(hub, self.reading.document_reads()).await? {
             if let Some(pass) = &passes.pass
                 && pass.ended.is_none()
                 && pass.place == m.place.seq
@@ -439,7 +452,7 @@ impl Handling<'_> {
     async fn send_pass(&self, hub: &dyn Hub, repo: &str, pass: &Pass) -> Result<()> {
         let note = pass.note(repo);
         let to = Seat::Control {
-            name: pass.to.clone(),
+            name: pass.to.clone().context("no seat for triage note")?,
         };
         // The note can outlive JetStream's duplicate window.
         if routing::published(hub, &note, Some(&to)).await?.is_none() {
@@ -513,7 +526,7 @@ impl Handling<'_> {
 
     /// End the pass of each of these notes.
     async fn over(&self, hub: &dyn Hub, m: &Message, notes: &[&str], how: &str) -> Result<()> {
-        for (before, revision) in Passes::all(hub).await? {
+        for (before, revision) in Passes::all(hub, self.reading.document_reads()).await? {
             let mut passes = before.clone();
             let Some(pass) = &mut passes.pass else {
                 continue;
@@ -591,7 +604,7 @@ impl Handling<'_> {
         if let Ok(to) = seat(&rules)
             && rules.triage.repos.contains(repo)
         {
-            pass.to = to;
+            pass.to = Some(to);
             pass.note = note_id(&m.env.id, repo);
             pass.retry_of = Some(pass.place);
             pass.place = m.place.seq;
@@ -637,7 +650,7 @@ impl Handling<'_> {
         let opened = std::mem::take(&mut passes.opened).len();
         let pass = Pass {
             note: note_id(&m.env.id, &passes.repo),
-            to,
+            to: Some(to),
             cause: cause.to_owned(),
             at: utc_stamp(hub.clock().now()),
             place: m.place.seq,
@@ -660,10 +673,13 @@ impl Handling<'_> {
 }
 
 /// Wake due retries through the normal EVT consumer, which owns pass writes.
-pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> std::convert::Infallible {
+pub async fn watch_retries(
+    hub: std::sync::Arc<dyn Hub>,
+    tuning: crate::Live,
+) -> std::convert::Infallible {
     let clock = hub.clock();
     loop {
-        if let Err(error) = follow_retries(hub.as_ref()).await {
+        if let Err(error) = follow_retries(hub.as_ref(), &tuning).await {
             let why = crate::redact::single_line(&format!("{error:#}"), 512);
             eprintln!("coordinator: triage retry watch failed: {why}");
         }
@@ -673,14 +689,15 @@ pub async fn watch_retries(hub: std::sync::Arc<dyn Hub>) -> std::convert::Infall
     }
 }
 
-async fn follow_retries(hub: &dyn Hub) -> Result<()> {
+async fn follow_retries(hub: &dyn Hub, tuning: &crate::Live) -> Result<()> {
     let mut changes = hub.doc_watch_all(DOCS).await?;
     let clock = hub.clock();
     let mut sent = BTreeSet::new();
     loop {
         let mut next: Option<hgl_ai_kit::clock::Time> = None;
         let mut current = BTreeSet::new();
-        for (passes, _) in Passes::all(hub).await? {
+        tuning.refresh();
+        for (passes, _) in Passes::all(hub, tuning.get().document_reads).await? {
             let Some(pass) = passes.pass.as_ref() else {
                 continue;
             };

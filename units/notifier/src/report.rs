@@ -30,6 +30,7 @@ use crate::{
 pub const NAME: &str = "doc.notifier.report";
 const TASKS: &str = "doc.state.task.";
 const HOSTS: &str = "doc.state.host.";
+const HOST_VERSIONS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
 const DAYS: &str = "doc.state.day.";
 const RULES: &str = "doc.rules.rules";
 const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
@@ -286,9 +287,10 @@ async fn window(hub: &dyn Hub, prior: &Report, tail: &Place) -> hub::Result<Wind
     Ok(window)
 }
 
-fn accepts_event(m: &Message) -> bool {
+pub(crate) fn accepts_event(m: &Message) -> bool {
     contract(&m.env.kind, m.env.v)
         .is_some_and(|(id, v)| m.env.v == v && schema::accepts(&id, &m.body))
+        && (m.env.kind != stall::KIND || stall::reader_check(m).is_ok())
 }
 
 /// Keep the newest `most` of `list`. How many went.
@@ -909,7 +911,8 @@ impl TaskSection {
 }
 
 fn parse_paused_host(v: &Value) -> HostDoc {
-    if !schema::accepts("doc.state.host.v1", v) {
+    // State writes either version under the same key, and what is read here is in both.
+    if !HOST_VERSIONS.iter().any(|id| schema::accepts(id, v)) {
         return HostDoc::Unreadable;
     }
     let Some(host) = v["host"].as_str() else {

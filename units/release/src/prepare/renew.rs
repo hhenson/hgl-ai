@@ -18,7 +18,7 @@ impl Preparer {
         let mut unread = met.clone();
         let changes = run.changes.iter();
         let changes: Vec<_> = changes.map(|c| (c.pr, c.commit.as_str())).collect();
-        unread.join(reviews::unread(self.hub.as_ref(), repo, &changes).await?);
+        unread.join(reviews::unread(&self.rows(repo).await?, &changes).await?);
         let renew = unread.rows.iter();
         let renew = renew.map(|(key, at)| format!("`{}`", way::renewing(repo, name_of(key), *at)));
         let renew = renew.collect::<Vec<_>>().join(", ");
@@ -33,16 +33,16 @@ impl Preparer {
     /// Replace a row that cannot be read, or say why not. An error is the hub's, and the request
     /// is to come again: how far it came is not known.
     pub async fn renew(&self, asked: &Renew<'_>) -> Result<Result<Renewed, String>> {
-        let _busy = self.busy.lock().await;
+        let _turn = self.take(asked.repo).await;
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
         let held_up = match self.released(repo) {
             Err(why) => Some(why),
-            Ok(_) => run::of(hub, repo).await?.and_then(|doc| {
-                // What it waits for still names the old issue.
-                let over = doc.run.as_ref().is_ok_and(|run| run.state.over());
-                let way = run::way_past(repo, &doc.value);
-                (!over).then(|| format!("{repo} has a run that is not over: `{way}` ends it first"))
-            }),
+            Ok(_) => match run::of(hub, repo).await? {
+                Some(doc) if !doc.run.as_ref().is_ok_and(|run| run.state.over()) => {
+                    Some(self.open_run_refusal(repo, &doc).await?)
+                }
+                _ => None,
+            },
         };
         reviews::renew(hub, asked, held_up).await
     }

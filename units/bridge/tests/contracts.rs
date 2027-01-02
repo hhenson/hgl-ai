@@ -1,5 +1,5 @@
 // The contract harness and its process cases share the player fixtures.
-use hgl_ai_bridge::{Bridge, Login, Options, Played, Tuning};
+use hgl_ai_bridge::{Bridge, Login, Options, Played, PlayedCommand, Tuning};
 use hgl_ai_kit::{
     self as kit, Clock, Draft, Message, Place, Running,
     hub::memory::{Ev, MemoryHub},
@@ -13,6 +13,7 @@ use hgl_ai_kit::{
 use replies::{builder_wrote, direct_wrote, ready_pass, tester_wrote};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 kit::command_player_test!();
 
@@ -22,6 +23,8 @@ mod bounds;
 #[path = "contracts/outage.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod outage;
+#[path = "support/paging.rs"]
+mod paging;
 #[path = "contracts/place.rs"]
 mod place;
 #[path = "contracts/replies.rs"]
@@ -29,6 +32,9 @@ mod place;
 mod replies;
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod scope;
+#[cfg(feature = "integration")]
+#[path = "../integration/stand_ins.rs"]
+mod stand_ins;
 #[path = "contracts/standby.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod standby;
@@ -60,7 +66,12 @@ fn rules(holds: Value) -> Value {
 
 /// The user of every login here: a turn runs under the bridge's own only.
 fn own() -> String {
-    hgl_ai_bridge::own_user().unwrap()
+    played_user().unwrap_or_else(|| hgl_ai_bridge::own_user().unwrap())
+}
+
+/// The user that the bridge of a gate test runs as. The integration tier looks it up.
+fn played_user() -> Option<String> {
+    (!cfg!(feature = "integration")).then(|| "played-user".into())
 }
 
 /// The text of a task, as state folds it: a new session starts from it.
@@ -74,28 +85,17 @@ fn hold() -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z","host":PLAYED_HOST,"seats":["desk"]})
 }
 
-/// The played command, as a topic's session runs it: it prepares first
-/// (cmd.bridge.prepared.v1). A control seat's own turn does not.
-fn preparing(dir: &Path, roles: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let text = r#"#!/usr/bin/env bash
-exec 2>> "${0%/*}/stderr"
-request=$(cat "$3")
-if [ "$5" = --prepared-v1 ]; then
-  [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
-  [[ $request =~ '"binding":{'[^}]*'"number":'([0-9]+) ]] && number=${BASH_REMATCH[1]}
-  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}"
-  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"prepared\":{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":false,\"start_head\":null,\"session\":\"new\"}}" >&3
-  IFS= read -r reply <&3
-  exec 3>&-
-  [[ $reply == '{"accepted":'* ]] || exit 1
-fi
-exec "ROLES" "$@"
-"#;
-    let program = dir.join("preparing");
-    std::fs::write(&program, text.replace("ROLES", roles.to_str().unwrap())).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program
+/// What a gate test plays for each command that the bridge would start: none is there.
+/// The integration tier has the real ones. `turns` counts the turns that it would start.
+fn no_command(turns: &std::sync::Arc<AtomicUsize>) -> Option<PlayedCommand> {
+    let turns = turns.clone();
+    let none = move |command: &str, _: &Value| {
+        if command == "turn" {
+            turns.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(std::io::ErrorKind::NotFound.into())
+    };
+    (!cfg!(feature = "integration")).then(|| std::sync::Arc::new(none) as PlayedCommand)
 }
 
 /// What the adaptor of each login says: signed in, with figures that stay young
@@ -177,6 +177,8 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
+        played_command: no_command(&Default::default()),
+        played_user: played_user(),
     }
 }
 
@@ -393,6 +395,15 @@ async fn service() {
     let found = report.findings.len();
     report.findings.retain(|finding| finding != own);
     assert_eq!(report.findings.len() + 1, found);
+    // The seat here is a designer's, and a wake is for the deputy alone: each is refused.
+    let wakes = contracts().join("roles/note.wake.v1.examples/ok");
+    let found = report.findings.len();
+    report.findings.retain(|finding| {
+        !(finding.contains("/note.wake.v1.examples/ok/")
+            && finding.ends_with("bridge refuses a note it takes by its envelope"))
+    });
+    let refused = found - report.findings.len();
+    assert_eq!(refused, std::fs::read_dir(wakes).unwrap().count());
     report.assert_clean();
     for file in ["end-wait.json", "seat-renew-long-key.json"] {
         assert!(report.played.iter().any(|f| f.ends_with(file)), "{file}");
@@ -429,7 +440,7 @@ fn not_started(hub: &MemoryHub) -> Option<String> {
 }
 
 /// The failure reason where a turn crashed with no command result (either the command did
-/// not start or it exited without giving a result).
+/// not start or it exited without giving a result). One that exited can have said why.
 fn turn_crashed(hub: &MemoryHub) -> Option<String> {
     not_started(hub).or_else(|| {
         let stored = hub.stored().into_iter();
@@ -437,11 +448,15 @@ fn turn_crashed(hub: &MemoryHub) -> Option<String> {
             let Ok(turn) = turn.decode() else {
                 continue;
             };
-            if turn.body["phase"] == "failed"
-                && turn.body["ending"] == json!({"kind": "crashed"})
-                && turn.body.get("error").is_none()
-            {
-                return Some(format!("turn {} crashed with no result", turn.body["id"]));
+            if turn.body["phase"] == "failed" && turn.body["ending"] == json!({"kind": "crashed"}) {
+                let id = &turn.body["id"];
+                match turn.body.get("error").map(Value::as_str) {
+                    None => return Some(format!("turn {id} crashed with no result")),
+                    Some(Some(error)) if error.starts_with("roles turn failed") => {
+                        return Some(format!("turn {id} crashed with no result: {error}"));
+                    }
+                    Some(_) => {}
+                }
             }
         }
         None
@@ -496,6 +511,8 @@ struct H {
     trees: Vec<std::sync::Arc<scope::Shared>>,
     p: Player,
     roles: CommandPlayer,
+    /// The turns that the bridge tried to start, where [`no_command`] plays them.
+    turns: std::sync::Arc<AtomicUsize>,
     opts: Options,
 }
 
@@ -525,13 +542,19 @@ impl H {
         }
         let roles = CommandPlayer::new(
             &[contracts()],
-            "cmd.roles.turn.v2",
+            "cmd.roles.turn.v3",
             &dir.path().join("player"),
         )
         .unwrap();
         roles.answer(CLEAN).unwrap();
-        let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
+        #[cfg(not(feature = "integration"))]
+        let program = roles.program().into();
+        #[cfg(feature = "integration")]
+        let program = stand_ins::preparing(dir.path(), roles.program());
+        let mut opts = options(dir.path(), program);
         opts.tree = Some(single);
+        let turns = Default::default();
+        opts.played_command = no_command(&turns);
         let reasons = Reasons {
             hub: p.hub.clone(),
             dir: dir.path().into(),
@@ -542,7 +565,16 @@ impl H {
             trees: vec![shared],
             p,
             roles,
+            turns,
             opts,
+        }
+    }
+    /// How many turns the bridge started, or tried to start where none can.
+    fn ran(&self) -> usize {
+        if cfg!(feature = "integration") {
+            self.roles.runs().len()
+        } else {
+            self.turns.load(Ordering::Relaxed)
         }
     }
     async fn start(&self) -> Running {
@@ -716,6 +748,87 @@ async fn a_served_bridge_ends_with_an_error_when_its_seat_loop_stops() {
     served.await.unwrap().unwrap();
 }
 
+/// A pass of the loop comes with any seat's work, and each statement costs every reader
+/// of it (hgl-ai#7582). The `roles` program is not there, so each turn ends at once.
+#[tokio::test(start_paused = true)]
+async fn an_idle_control_seat_is_stated_once_while_another_works() {
+    const PASSES: usize = 100;
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("no-roles");
+    h.opts.tuning.seat_alive_s = 60;
+    let mut both = rules(json!([]));
+    let mut other = both["seat"][0].clone();
+    other["name"] = json!("other");
+    both["seat"].as_array_mut().unwrap().push(other);
+    h.change(both).await;
+    let stated = |hub: &MemoryHub, name: &str| -> Vec<Value> {
+        let seats = messages(hub, "evt.bridge.seat").into_iter();
+        let own = seats.filter(|m| m.body["seat"]["name"] == name);
+        own.map(|m| m.body).collect()
+    };
+    let desk = |hub: &MemoryHub| stated(hub, "desk");
+    let idle = |hub: &MemoryHub| desk(hub).last().is_some_and(|b| b["state"] == "idle");
+    let over = |hub: &MemoryHub| {
+        let notes = messages(hub, "evt.bridge.note").into_iter();
+        notes.filter(|m| m.body["state"] == "ended").count()
+    };
+    let mut running = h.start().await;
+    // The logins are read: nothing more is to change for the desk.
+    h.p.hub
+        .until(|hub| idle(hub) && messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    h.check_loop(&mut running).await;
+    // The start states each seat once.
+    for name in ["desk", "other"] {
+        let own = stated(&h.p.hub, name);
+        assert_eq!(own.len(), 1, "{name}: {own:?}");
+        assert_eq!(own[0]["state"], "idle");
+    }
+    let before = desk(&h.p.hub);
+    let coordinator = h.p.connect("coordinator");
+    for n in 0..PASSES {
+        let note = Draft::new("note.assign", json!({"text":"work"})).id(format!("work-{n}"));
+        coordinator.send_note("other", note).await.unwrap();
+    }
+    h.p.hub.until(|hub| over(hub) == PASSES).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(desk(&h.p.hub), before);
+
+    // The end of its own turn is news.
+    h.send("own").await;
+    let ended = |body: &Value| body["activity"]["last_turn_ended_at"].is_string();
+    h.p.hub
+        .until(|hub| idle(hub) && desk(hub).last().is_some_and(ended))
+        .await;
+    h.check_loop(&mut running).await;
+    let after = desk(&h.p.hub);
+
+    // With no change it is stated again after `seat_alive_s`, and not at each beat.
+    let refreshes = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
+    let written = refreshes(&h.p.hub);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| refreshes(hub) > written).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(desk(&h.p.hub), after);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| desk(hub).len() > after.len()).await;
+    h.check_loop(&mut running).await;
+    let again = desk(&h.p.hub);
+    assert_eq!(again.len(), after.len() + 1);
+    assert_eq!(again.last(), after.last());
+
+    // A clock that is set back does not keep the repeat away.
+    h.p.clock.advance(chrono::Duration::hours(-1));
+    h.check_loop(&mut running).await;
+    h.p.hub.until(|hub| desk(hub).len() > again.len()).await;
+    h.check_loop(&mut running).await;
+    let back = desk(&h.p.hub);
+    assert_eq!(back.len(), again.len() + 1);
+    assert_eq!(back.last(), after.last());
+    running.stop().await.unwrap();
+    h.check();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unfinished_drain_protects_the_boot_that_stops() {
     let mut h = H::new(json!([restart()])).await;
@@ -869,7 +982,8 @@ async fn a_drain_record_that_cannot_be_read_is_kept_and_written_again() {
 }
 
 /// A stopped answer of this boot is on the hub alone. It is found there, is not stated
-/// again, and no turn starts. One of the boot before stops nothing.
+/// again, and no turn starts. An inactive answer of the boot before
+/// stops nothing and leaves a receipt before it leaves the outbox.
 #[tokio::test(start_paused = true)]
 async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
     let _tree = scope::shared(&contracts(), false);
@@ -889,13 +1003,29 @@ async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
         answered(&h, "drain-seven", 7, &boot).await;
         let key = format!("doc.bridge.drains.{PLAYED_HOST}");
         let bridge = h.p.connect(&h.p.identity("bridge"));
-        bridge.doc_create(&key, bad).await.unwrap();
+        let damaged = bridge.doc_create(&key, bad).await.unwrap();
         let running = h.start().await;
         h.state(state, None).await;
-        let record = h.doc(&key).await;
-        assert_eq!(record["7"]["id"], "drain-seven");
-        assert_eq!(record["7"]["published"], true);
-        assert!(record.get("9").is_none());
+        let writes = h.p.hub.writes();
+        let rebuilt = writes
+            .iter()
+            .find(|w| w.name == key && w.revision > damaged)
+            .expect("the damaged outbox was rebuilt");
+        assert!(rebuilt.value.get("9").is_none());
+        let record = bridge.doc_get(&key).await.unwrap().unwrap();
+        let receipt = format!("doc.bridge.drain-receipt.{PLAYED_HOST}.7");
+        if of_this_boot {
+            assert_eq!(rebuilt.value["7"]["id"], "drain-seven");
+            assert_eq!(rebuilt.value["7"]["published"], true);
+            assert_eq!(record.value, rebuilt.value);
+            assert!(bridge.doc_get(&receipt).await.unwrap().is_none());
+        } else {
+            let mark = bridge.doc_get(&receipt).await.unwrap().unwrap();
+            assert_eq!(mark.value, 7);
+            assert!(damaged < mark.revision && mark.revision < rebuilt.revision);
+            assert_eq!(rebuilt.value, json!({}));
+            assert_eq!(record.value, json!({}));
+        }
         assert_eq!(h.events("evt.bridge.drain").len(), 1);
         running.stop().await.unwrap();
         h.check();
@@ -914,6 +1044,13 @@ async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
     let key = format!("doc.bridge.drains.{PLAYED_HOST}");
     let bridge = h.p.connect(&h.p.identity("bridge"));
     bridge.doc_create(&key, json!("broken")).await.unwrap();
+    bridge
+        .doc_create(
+            &format!("doc.bridge.drain-receipt.{PLAYED_HOST}.8"),
+            json!(8),
+        )
+        .await
+        .unwrap();
     // The clock is set between the two starts.
     for set in [0, 1] {
         let seen = h.events("evt.bridge.seat").len();
@@ -925,8 +1062,32 @@ async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
         let last = h.events("evt.bridge.seat").pop().unwrap();
         assert_eq!(last.body["state"], "stopped");
         running.stop().await.unwrap();
-        assert!(h.doc(&key).await["8"].is_object());
+        assert!(h.doc(&key).await.get("8").is_none());
+        assert_eq!(
+            h.doc(&format!("doc.bridge.drain-receipt.{PLAYED_HOST}.8"))
+                .await,
+            8
+        );
     }
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_preserves_a_prior_answer_until_the_holds_are_known() {
+    let mut h = H::new(json!([])).await;
+    h.change(rules(json!([restart(), "broken"]))).await;
+    answered(&h, "drain-seven", 7, "20250101T000000Z").await;
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(&key, json!("broken")).await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert_eq!(h.doc(&key).await["7"]["id"], "drain-seven");
+    h.change(rules(json!([restart()]))).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(h.doc(&key).await["7"]["id"], "drain-seven");
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    running.stop().await.unwrap();
     h.check();
 }
 
@@ -967,7 +1128,7 @@ async fn a_lost_note_comparison_takes_the_seat_write_back() {
     gate.open();
     h.ack(&place).await;
     assert!(h.record().await.get("turn").is_none());
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -1050,7 +1211,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     h.ack(&end).await;
     h.ack(&place).await;
     // The closure ends the topic with no turn, so both notes are dropped.
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     for note in ["closed", "queued"] {
         let end = &h.doc(&format!("doc.bridge.note.{note}")).await["end"];
         assert_eq!(end["kind"], "drop");
@@ -1093,28 +1254,138 @@ async fn the_first_control_inbox_settles_a_drop_by_the_destination_alone() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_rules_reply_ready_during_renewal_admits_the_waiting_note() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("no-roles");
+    let running = h.start().await;
+    let hub = &h.p.hub;
+    hub.until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
+    let note = hub.gate("get:doc.bridge.note.slow-rules");
+    h.send("slow-rules").await;
+    note.reached().await;
+    let rules = hub.gate(&format!("get:{RULES}"));
+    h.p.clock.advance(chrono::Duration::seconds(20));
+    note.open();
+    rules.reached().await;
+    let renewal = hub.gate(&format!("put:{SEAT}"));
+    h.p.clock.advance(chrono::Duration::seconds(10));
+    renewal.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(5));
+    rules.open();
+    let basis = hub.gate(&format!("get:{RULES}"));
+    h.p.clock.advance(chrono::Duration::seconds(15));
+    renewal.open();
+    // The next read must check the written turn, not restart admission.
+    basis.reached().await;
+    assert!(h.record().await["turn"]["id"].is_string());
+    basis.open();
+    hub.until(|hub| {
+        messages(hub, "evt.bridge.note")
+            .iter()
+            .any(|m| m.body["state"] == "ended")
+    })
+    .await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
+async fn start_controls(h: &H, count: usize) -> Running {
+    let mut config = rules(json!([]));
+    for i in 1..count {
+        let mut row = config["seat"][0].clone();
+        row["name"] = json!(format!("desk-{i}"));
+        config["seat"].as_array_mut().unwrap().push(row);
+    }
+    h.change(config).await;
+    let running = h.start().await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() >= count)
+        .await;
+    running
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_beat_writes_still_let_the_loop_read_rules() {
+    let _tree = scope::shared(&contracts(), false);
+    let mut h = H::new(json!([])).await;
+    let running = start_controls(&h, 1).await;
+    let hub = &h.p.hub;
+    let writes: Vec<_> = (0..4).map(|_| hub.gate(&format!("put:{SEAT}"))).collect();
+    // A keeper can write concurrently with the first rules read.
+    let read = hub.gate(&format!("get:{RULES}"));
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    writes[0].reached().await;
+    let next = hub.gate(&format!("put:{SEAT}"));
+    for gate in writes {
+        gate.reached().await;
+        h.p.clock.advance(chrono::Duration::seconds(30));
+        gate.open();
+    }
+    tokio::select! {
+        biased;
+        ()=read.reached()=>{},
+        ()=next.reached()=>panic!("reconciliation lost its whole allowance"),
+    }
+    read.open();
+    next.open();
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_renewal_runs_while_the_rules_read_is_still_pending() {
+    let _tree = scope::shared(&contracts(), false);
+    let mut h = H::new(json!([])).await;
+    let running = start_controls(&h, 4).await;
+    let hub = &h.p.hub;
+    let keys = std::iter::once(SEAT.to_owned())
+        .chain((1..4).map(|i| format!("{SEAT}-{i}")))
+        .collect::<Vec<_>>();
+    let gates = || {
+        keys.iter()
+            .map(|key| hub.gate(&format!("put:{key}")))
+            .collect::<Vec<_>>()
+    };
+    let first = gates();
+    // A keeper can write concurrently with the first rules read.
+    let read = hub.gate(&format!("get:{RULES}"));
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    for gate in &first {
+        gate.reached().await;
+    }
+    let second = gates();
+    h.p.clock.advance(chrono::Duration::seconds(8));
+    for gate in first {
+        gate.open();
+    }
+    read.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(22));
+    for gate in &second {
+        gate.reached().await;
+    }
+    h.p.clock.advance(chrono::Duration::seconds(8));
+    for gate in second {
+        gate.open();
+    }
+    read.open();
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
     let _tree = scope::shared(&contracts(), false);
     for count in [1, 3, 20] {
         let mut h = H::new(json!([])).await;
-        let mut config = rules(json!([]));
-        for i in 1..count {
-            let mut row = config["seat"][0].clone();
-            row["name"] = json!(format!("desk-{i}"));
-            config["seat"].as_array_mut().unwrap().push(row);
-        }
-        h.change(config).await;
-        let running = h.start().await;
-        h.p.hub
-            .until(|hub| messages(hub, "evt.bridge.seat").len() >= count)
-            .await;
+        let running = start_controls(&h, count).await;
         let gate = h.p.hub.gate(&format!("put:{SEAT}"));
         h.p.clock.advance(chrono::Duration::seconds(30));
         gate.reached().await;
         h.p.clock.advance(chrono::Duration::seconds(60));
         let ended = running.join().await.unwrap_err();
         assert!(ended.to_string().contains("overdue"), "{ended}");
-        assert!(h.roles.runs().is_empty());
+        assert_eq!(h.ran(), 0);
         h.check();
     }
 }
@@ -1137,7 +1408,7 @@ async fn a_lost_seat_lease_stops_the_seat() {
     assert!(matches!(ended, kit::HubError::Conflict { .. }), "{ended}");
     assert!(h.p.hub.events(&place).is_empty());
     assert_eq!(h.record().await["serving"], "other");
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     h.check();
 }
 
@@ -1249,7 +1520,7 @@ fn event_turn(h: &mut H, message: Value) {
 /// has the runs; `h.roles` stays as it was.
 #[cfg(feature = "integration")]
 fn turn_result(h: &mut H, field: &str, value: Value) -> CommandPlayer {
-    let id = "cmd.roles.turn.v2";
+    let id = "cmd.roles.turn.v3";
     let root = h._dir.path().join("event");
     let ok = root.join(format!("{id}.examples/ok"));
     std::fs::create_dir_all(&ok).unwrap();
@@ -1567,7 +1838,7 @@ async fn retire_without_saved_start(helped: bool) {
         if helped { json!("claude") } else { Value::Null }
     );
     assert_eq!(turns[1].body["task"], task);
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }

@@ -14,6 +14,37 @@ const LIMIT: u64 = 128 * 1024;
 /// In the stage of a service on a Mac: the PID of the process that the agent proved healthy.
 /// The drain keeps that process and no other.
 pub(crate) const PROVED: &str = "proved";
+/// In the stage of a service on Linux: the next drain asks the old process once more to hand
+/// over, which the switch alone does once. No other unit may get a second stop signal: it
+/// would cut the work of its old process short.
+const AGAIN: &str = "again";
+
+/// What a call of the helper needs of the host. A test gives the time and plays the helper.
+pub(crate) trait System: Send + Sync {
+    /// Each deadline of a call is counted from it.
+    fn now(&self) -> Instant;
+    /// Run a command until its own deadline. An install holds its reservation meanwhile.
+    fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output>;
+}
+
+struct Native;
+
+impl System for Native {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output> {
+        match reservation {
+            Some(file) => sys::run_reserved(cmd, file),
+            None => sys::run_command(cmd),
+        }
+    }
+}
+
+/// The host that this process runs on.
+pub(crate) fn host() -> Arc<dyn System> {
+    Arc::new(Native)
+}
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -37,6 +68,8 @@ pub struct Local {
     /// Those in force, which the agent reads again at each pass.
     #[serde(skip)]
     pub(crate) live: Live,
+    #[serde(skip, default = "host")]
+    pub(crate) system: Arc<dyn System>,
 }
 /// The program of a unit that the agent only observes.
 #[derive(Deserialize)]
@@ -51,7 +84,6 @@ impl Watched {
     pub(crate) async fn health(&self) -> Result<Value> {
         ensure!(self.binary.is_absolute(), "`binary` must be absolute");
         let out = ask_health(&self.binary, &self.host_file).await?;
-        ensure!(out.stdout.len() < LIMIT as usize, "too long an answer");
         serde_json::from_slice(&out.stdout).context("no health answer")
     }
 }
@@ -223,6 +255,15 @@ pub trait Helper: Send + Sync {
     }
     /// End the hand-over, by the new version or by the one put back.
     async fn settle(&self, success: bool) -> Result<Settled>;
+    /// The new process still stands by after the switch: ask the old one again to hand over.
+    /// It does not wait for that, and tells nothing of the old one.
+    async fn ask_again(&self) -> Result<()> {
+        Ok(())
+    }
+    /// The roll of this unit is over only once its new process says that it took over.
+    fn takes_over(&self, unit: &str) -> bool {
+        takeover::UNITS.contains(&unit)
+    }
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
@@ -237,7 +278,8 @@ pub trait Helper: Send + Sync {
     }
 }
 
-pub(crate) async fn invoke(
+async fn invoke(
+    system: &Arc<dyn System>,
     path: &Path,
     verb: &str,
     reservation: Option<File>,
@@ -262,25 +304,51 @@ pub(crate) async fn invoke(
         .bounded_output(LIMIT)
         .exit_poll(limits.exit_poll())
         .finish_by(until.into_std());
+    let system = system.clone();
     let out = tokio::task::spawn_blocking(move || {
         // After the wait for a thread: the last look before the program starts.
         if let Some(authority) = &authority {
             authority.permit()?;
         }
-        Ok::<_, anyhow::Error>(match reservation {
-            Some(file) => sys::run_reserved(&cmd, file),
-            None => sys::run_command(&cmd),
-        }?)
+        Ok::<_, anyhow::Error>(system.run(&cmd, reservation)?)
     })
     .await??;
     supervised(verb, out)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CommandFailure(String);
+
+// Only fixed helper messages may be logged. Other stderr can contain
+// paths, command arguments or private output from a service manager.
+fn diagnostic(stderr: &str) -> &str {
+    match stderr.trim() {
+        s @ ("deploy: busy"
+        | "deploy: check required"
+        | "deploy: standby busy"
+        | "deploy: incomplete transaction"
+        | "deploy: executable reservation required"
+        | "deploy: digest mismatch or incomplete deployment"
+        | "deploy: no install to roll back") => s,
+        "" => "no diagnostic",
+        s if s.contains("No space left on device") => "no space left on device",
+        s if s.contains("Permission denied") => "permission denied",
+        _ => "diagnostic redacted",
+    }
+}
+
 fn supervised(verb: &str, out: sys::Output) -> Result<String> {
-    ensure!(
-        out.ok() && !out.stdout_invalid && !out.timed_out && out.stdout.len() < LIMIT as usize,
-        "deploy command failed"
-    );
+    if out.timed_out || !out.ok() || out.stdout_invalid || out.stdout.len() >= LIMIT as usize {
+        let reason = match (out.timed_out, out.code) {
+            (true, _) => format!("{verb} timed out"),
+            (_, None) => format!("{verb} terminated by signal"),
+            (_, Some(0)) => format!("{verb} returned invalid output"),
+            (_, Some(code)) => format!("{verb} exited with code {code}"),
+        };
+        tracing::warn!(%verb, %reason, diagnostic = diagnostic(&out.stderr), "deploy command failed");
+        return Err(CommandFailure(reason).into());
+    }
     if matches!(verb, "status" | "check") {
         ensure!(
             out.stderr.lines().any(|s| s == "deploy: supervised"),
@@ -288,6 +356,30 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
         );
     }
     Ok(out.stdout)
+}
+
+/// The command can fail after the switch. Keep only a path-free diagnostic
+/// until the journal establishes what happened.
+pub(crate) fn switch_cause(verb: &str, error: &anyhow::Error) -> Option<String> {
+    if let Some(cause) = error.downcast_ref::<CommandFailure>() {
+        return Some(cause.to_string());
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        tracing::warn!(%verb, kind = ?io.kind(), "deploy command error");
+        if io.kind() == std::io::ErrorKind::TimedOut {
+            return Some(format!("{verb} timed out"));
+        }
+        return Some(format!("{verb} I/O error ({:?})", io.kind()));
+    }
+    tracing::warn!(%verb, "deploy command failed, diagnostic redacted");
+    None
+}
+
+pub(crate) fn switch_reason(verb: &str, summary: &str, result: Result<()>) -> String {
+    match result.err().and_then(|error| switch_cause(verb, &error)) {
+        Some(cause) => format!("{summary}: {cause}"),
+        None => summary.into(),
+    }
 }
 
 /// The host that keeps the artifacts of a verified build: that of the work it states, where
@@ -302,8 +394,8 @@ fn artifact_host(build: &Value) -> Result<&str> {
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
         let limits = self.live.get();
-        let until = Instant::now() + limits.helper_wait();
-        invoke(&self.helper, verb, None, until, None, &limits).await
+        let until = self.system.now() + limits.helper_wait();
+        invoke(&self.system, &self.helper, verb, None, until, None, &limits).await
     }
     pub async fn verify_helper(&self) -> Result<()> {
         ensure!(
@@ -312,8 +404,22 @@ impl Local {
         );
         Ok(())
     }
+    // The agent holds the host lock. Unlink first so even a stale hard
+    // link cannot cause a write to the published file.
+    fn staging_file(&self, name: &str) -> Result<tempfile::NamedTempFile> {
+        let next = format!("{name}.next");
+        match std::fs::remove_file(self.stage.join(&next)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(tempfile::Builder::new()
+            .prefix(&next)
+            .rand_bytes(0)
+            .tempfile_in(&self.stage)?)
+    }
     fn note_proved(&self, pid: u32) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut file = self.staging_file(PROVED)?;
         writeln!(file, "{pid}")?;
         file.persist(self.stage.join(PROVED))?;
         Ok(())
@@ -379,7 +485,7 @@ impl Local {
             "missing program artifact"
         );
         let host = artifact_host(build)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut file = self.staging_file("program")?;
         let mut offset = 0;
         let mut size = None;
         let mut taken: Option<String> = None;
@@ -412,7 +518,7 @@ impl Local {
         }
         file.as_file().sync_all()?;
         file.persist(self.stage.join("program"))?;
-        let mut ticket = tempfile::NamedTempFile::new_in(&self.stage)?;
+        let mut ticket = self.staging_file("commit")?;
         writeln!(ticket, "{}", main.stamp())?;
         ticket.persist(self.stage.join("commit"))?;
         Ok(hex::encode(hash.finalize()))
@@ -422,13 +528,22 @@ impl Local {
 #[async_trait::async_trait]
 impl Helper for Local {
     async fn inspect(&self) -> Result<Inspection> {
-        self.inspect_before(Instant::now() + self.live.get().inspect_once())
+        self.inspect_before(self.system.now() + self.live.get().inspect_once())
             .await
     }
     async fn inspect_before(&self, deadline: Instant) -> Result<Inspection> {
         let limits = self.live.get();
-        let until = deadline.min(Instant::now() + limits.inspect_once());
-        let s = invoke(&self.helper, "status", None, until, None, &limits).await?;
+        let until = deadline.min(self.system.now() + limits.inspect_once());
+        let s = invoke(
+            &self.system,
+            &self.helper,
+            "status",
+            None,
+            until,
+            None,
+            &limits,
+        )
+        .await?;
         parse(&s)
     }
     async fn check(
@@ -463,8 +578,9 @@ impl Helper for Local {
         let reservation = File::open(&self.binary)?;
         reservation.try_lock()?;
         let limits = self.live.get();
-        let until = Instant::now() + limits.helper_wait();
+        let until = self.system.now() + limits.helper_wait();
         invoke(
+            &self.system,
             &self.helper,
             "install",
             Some(reservation),
@@ -502,7 +618,7 @@ impl Helper for Local {
                 // save began, and no service round can end the flight for a report that
                 // has just been saved before then (hgl-ai#4658, ruling).
                 let limits = self.live.get();
-                let until = Instant::now() + limits.helper_wait();
+                let until = self.system.now() + limits.helper_wait();
                 report.before_start().await?;
                 // Its end goes with the request, and the start itself asks it again.
                 let authority = report.authority()?;
@@ -510,7 +626,16 @@ impl Helper for Local {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
                 };
-                invoke(&self.helper, verb, None, until, Some(authority), &limits).await?;
+                invoke(
+                    &self.system,
+                    &self.helper,
+                    verb,
+                    None,
+                    until,
+                    Some(authority),
+                    &limits,
+                )
+                .await?;
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
@@ -538,22 +663,28 @@ impl Helper for Local {
             _ => Settled::Done,
         })
     }
+    async fn ask_again(&self) -> Result<()> {
+        // launchd signals a service that it unloads once. The helper of a Mac has no other way.
+        if self.service && cfg!(target_os = "linux") {
+            self.staging_file(AGAIN)?.persist(self.stage.join(AGAIN))?;
+            self.helper("drain").await?;
+        }
+        Ok(())
+    }
     async fn command_health(&self) -> Result<Value> {
         let most = self.live.get().command_health();
         let answer = ask_health(&self.binary, &self.host_file);
         let out = tokio::time::timeout(most, answer).await??;
-        ensure!(
-            out.status.success() && out.stdout.len() < LIMIT as usize,
-            "command health failed"
-        );
+        ensure!(out.status.success(), "command health failed");
         Ok(serde_json::from_slice(&out.stdout)?)
     }
 }
 
 /// `PROGRAM --json health`, with this host file and only the lookup variables. It is
 /// ended once nobody waits for it.
-async fn ask_health(program: &Path, host_file: &Path) -> std::io::Result<std::process::Output> {
-    Command::new(program)
+async fn ask_health(program: &Path, host_file: &Path) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = Command::new(program)
         .args(["--json", "health"])
         .env_clear()
         .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
@@ -563,19 +694,52 @@ async fn ask_health(program: &Path, host_file: &Path) -> std::io::Result<std::pr
                 .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
         )
         .kill_on_drop(true)
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pipe = child.stdout.take().context("missing health pipe")?;
+    let stdout = match health_answer(pipe).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            child.kill().await?;
+            return Err(error);
+        }
+    };
+    Ok(std::process::Output {
+        status: child.wait().await?,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
-pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
-    let until = Instant::now() + limits.reboot_wait();
-    invoke(path, "reboot", None, until, None, limits).await?;
+async fn health_answer(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    pipe.take(LIMIT).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() < LIMIT as usize, "too long an answer");
+    Ok(bytes)
+}
+
+pub(crate) async fn reboot(system: &Arc<dyn System>, path: &Path, limits: &Limits) -> Result<()> {
+    let until = system.now() + limits.reboot_wait();
+    invoke(system, path, "reboot", None, until, None, limits).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_answer_is_rejected_without_reading_the_rest() {
+        let data = vec![b'x'; LIMIT as usize + 1];
+        let mut pipe = data.as_slice();
+        assert!(health_answer(&mut pipe).await.is_err());
+        assert_eq!(pipe, b"x");
+        assert_eq!(health_answer(pipe).await.unwrap(), b"x");
+    }
     const A: &str = "1111111111111111111111111111111111111111.20261218-160000-000000";
     const B: &str = "2222222222222222222222222222222222222222.20261218-160001-000001";
     fn status(text: String) -> sys::Output {
@@ -599,10 +763,173 @@ mod tests {
         let path = Path::new("/no/such/helper");
         let limits = Limits::default();
         let until = Instant::now() + limits.helper_wait();
-        let error = invoke(path, "start-a", None, until, Some(authority), &limits)
-            .await
-            .unwrap_err();
+        let error = invoke(
+            &host(),
+            path,
+            "start-a",
+            None,
+            until,
+            Some(authority),
+            &limits,
+        )
+        .await
+        .unwrap_err();
         assert!(error.is::<Deferred>(), "{error:#}");
+    }
+    /// The time moves only as a test says, and each call of the helper gets the next answer.
+    struct Played {
+        now: Mutex<Instant>,
+        /// How far each read moves the time on, for the next one.
+        tick: Mutex<Duration>,
+        answers: Mutex<VecDeque<String>>,
+        calls: Mutex<Vec<Call>>,
+    }
+    /// The verb, the deadline that its command got and whether it held a reservation.
+    type Call = (String, Instant, bool);
+    fn call(verb: &str, until: Instant) -> Call {
+        (verb.into(), until, verb == "install")
+    }
+    impl Played {
+        fn new(answers: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                now: Mutex::new(Instant::now()),
+                tick: Mutex::default(),
+                answers: Mutex::new(answers.iter().map(|s| s.to_string()).collect()),
+                calls: Mutex::default(),
+            })
+        }
+        fn advance(&self, by: Duration) {
+            *self.now.lock().unwrap() += by;
+        }
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+        /// A service whose helper is played.
+        fn local(self: &Arc<Self>, binary: &Path) -> Local {
+            Local {
+                helper: "/helper".into(),
+                stage: "/stage".into(),
+                binary: binary.into(),
+                artifact: "program".into(),
+                service: true,
+                host_file: PathBuf::new(),
+                live: Live::default(),
+                system: self.clone(),
+            }
+        }
+    }
+    impl System for Played {
+        fn now(&self) -> Instant {
+            let now = *self.now.lock().unwrap();
+            self.advance(*self.tick.lock().unwrap());
+            now
+        }
+        fn run(&self, cmd: &sys::Cmd, reservation: Option<File>) -> std::io::Result<sys::Output> {
+            let verb = cmd.args.last().unwrap().clone();
+            let until = Instant::from_std(cmd.deadline.unwrap());
+            let call = (verb, until, reservation.is_some());
+            self.calls.lock().unwrap().push(call);
+            let answer = self.answers.lock().unwrap().pop_front();
+            Ok(status(answer.expect("a call without an answer")))
+        }
+    }
+    fn clean() -> String {
+        format!("installed {A}\nprevious {B}\n")
+    }
+    #[tokio::test(start_paused = true)]
+    async fn each_call_has_its_whole_wait_from_the_given_time() {
+        let binary = tempfile::NamedTempFile::new().unwrap();
+        let system = Played::new(&[&clean(), "", "", "pending\n", ""]);
+        let (local, limits) = (system.local(binary.path()), Limits::default());
+        // A day after the start of the test: only the given time counts.
+        system.advance(Duration::from_secs(86_400));
+        local.inspect().await.unwrap();
+        local.install().await.unwrap();
+        local.rollback().await.unwrap();
+        assert_eq!(local.settle(true).await.unwrap(), Settled::Pending);
+        let given: Arc<dyn System> = system.clone();
+        reboot(&given, Path::new("/reboot"), &limits).await.unwrap();
+        let from = system.now();
+        let want = [
+            call("status", from + limits.inspect_once()),
+            call("install", from + limits.helper_wait()),
+            call("rollback", from + limits.helper_wait()),
+            call("drain", from + limits.helper_wait()),
+            call("reboot", from + limits.reboot_wait()),
+        ];
+        assert_eq!(system.calls(), want);
+    }
+    /// hgl-ai#8557: only the note tells the helper that a second signal is wanted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_is_noted_as_a_repeat_only_if_the_old_process_is_asked_again() {
+        let stage = tempfile::tempdir().unwrap();
+        let system = Played::new(&["", ""]);
+        let mut local = system.local(Path::new("/binary"));
+        local.stage = stage.path().into();
+        local.settle(true).await.unwrap();
+        assert!(!stage.path().join(AGAIN).exists());
+        local.ask_again().await.unwrap();
+        assert!(stage.path().join(AGAIN).exists());
+        let until = system.now() + Limits::default().helper_wait();
+        assert_eq!(system.calls(), vec![call("drain", until); 2]);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_inspection_ends_at_its_own_wait_or_the_deadline_of_the_caller() {
+        let system = Played::new(&[&clean(), &clean(), &clean()]);
+        let local = system.local(Path::new("/binary"));
+        let second = Duration::from_secs(1);
+        let own = system.now() + Limits::default().inspect_once();
+        let deadline = own + second;
+        // The deadline of the caller is the later one, then the same, then the earlier one.
+        for _ in 0..3 {
+            local.inspect_before(deadline).await.unwrap();
+            system.advance(second);
+        }
+        let want = [own, deadline, deadline].map(|until| call("status", until));
+        assert_eq!(system.calls(), want);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_inspection_keeps_the_deadline_of_its_first_read_of_the_time() {
+        let system = Played::new(&[&clean()]);
+        let local = system.local(Path::new("/binary"));
+        let (from, tick) = (system.now(), Duration::from_secs(1));
+        *system.tick.lock().unwrap() = tick;
+        local.inspect().await.unwrap();
+        // It read the time twice, and the later read did not move its end.
+        assert_eq!(system.now(), from + 2 * tick);
+        let until = from + Limits::default().inspect_once();
+        assert_eq!(system.calls(), [call("status", until)]);
+    }
+    /// Its save and its look at the set take this long.
+    struct Slow(Arc<Played>, Duration);
+    #[async_trait::async_trait]
+    impl Report for Slow {
+        async fn before_wait(&mut self) -> Result<()> {
+            self.0.advance(self.1);
+            Ok(())
+        }
+        async fn while_waiting(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn authority(&self) -> Result<Authority> {
+            let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+            let until = hgl_ai_kit::clock::Clock::now(&clock);
+            Ok(Authority::new(until, Arc::new(clock)))
+        }
+    }
+    /// hgl-ai#4658
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_of_a_start_counts_from_before_the_save_of_the_report() {
+        let system = Played::new(&["a\n", ""]);
+        let local = system.local(Path::new("/binary"));
+        let (from, takes) = (system.now(), Duration::from_secs(20));
+        let mut report = Slow(system.clone(), takes);
+        local.hand_over(&mut report).await.unwrap();
+        assert_eq!(system.now(), from + takes);
+        let until = from + Limits::default().helper_wait();
+        let want = ["selection", "start-b"].map(|verb| call(verb, until));
+        assert_eq!(system.calls(), want);
     }
     #[derive(Default)]
     struct Parts(usize);
@@ -656,13 +983,15 @@ mod tests {
     /// in their order, and those after the last play get their bytes. A request without an
     /// address would reach the builder on `host-b`, which gets none.
     async fn fetch_of(build: &Value, plays: &[Play]) -> Fetched {
+        fetch_into(build, plays, tempfile::tempdir().unwrap()).await
+    }
+    async fn fetch_into(build: &Value, plays: &[Play], stage: tempfile::TempDir) -> Fetched {
         use futures::StreamExt;
         let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.only("req.builder.artifact", &["deploy"]);
         hub.unit("builder", "builder", true);
         let deploy = hub.connect("deploy");
         let (builder, peer) = (hub.connect("builder.host-a"), hub.connect("builder.host-b"));
-        let stage = tempfile::tempdir().unwrap();
         let local = Local {
             helper: "/helper".into(),
             stage: stage.path().into(),
@@ -671,6 +1000,7 @@ mod tests {
             service: false,
             host_file: PathBuf::new(),
             live: Live::default(),
+            system: host(),
         };
         let mut asks = builder.addressed_requests("builder").await.unwrap();
         let mut others = peer.requests("builder").await.unwrap();
@@ -744,6 +1074,21 @@ mod tests {
         let commit = std::fs::read_to_string(fetched.stage.path().join("commit")).unwrap();
         assert_eq!(commit, format!("{A}\n"));
     }
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_reclaims_the_partial_program_of_a_killed_agent() {
+        let stage = tempfile::tempdir().unwrap();
+        let partial = stage.path().join("program.next");
+        let prior = stage.path().join("prior");
+        std::fs::write(&prior, b"prior").unwrap();
+        std::fs::hard_link(&prior, &partial).unwrap();
+        std::fs::write(stage.path().join("commit.next"), b"interrupted ticket").unwrap();
+        let fetched = fetch_into(&built(json!({"host":"host-a"})), &[], stage).await;
+        check_whole(&fetched);
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(prior).unwrap(), b"prior");
+        assert!(!fetched.stage.path().join("commit.next").exists());
+    }
+
     /// A fetch has no limit of its own, so the report can be saved between its parts.
     #[tokio::test(start_paused = true)]
     async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
@@ -826,6 +1171,35 @@ mod tests {
         }
     }
     #[test]
+    fn helper_failures_report_the_verb_and_exit_without_private_output() {
+        for (verb, code, timed_out, why) in [
+            ("install", None, true, "install timed out"),
+            ("rollback", Some(7), false, "rollback exited with code 7"),
+        ] {
+            let out = sys::Output {
+                code,
+                timed_out,
+                stderr: "failed at /stage/program".into(),
+                ..Default::default()
+            };
+            let error = supervised(verb, out).unwrap_err();
+            assert_eq!(error.to_string(), why);
+            assert_eq!(
+                switch_reason(verb, "failed", Err(error)),
+                format!("failed: {why}")
+            );
+        }
+        assert_eq!(
+            diagnostic("failed at /stage/program"),
+            "diagnostic redacted"
+        );
+        assert_eq!(
+            diagnostic("/stage/program: No space left on device"),
+            "no space left on device"
+        );
+    }
+
+    #[test]
     fn the_reason_of_a_failed_check_holds_no_path_of_the_host() {
         let e = anyhow::anyhow!("no space at /stage/program");
         assert_eq!(check_refused(&e), "check refused");
@@ -841,6 +1215,7 @@ mod tests {
             service: true,
             host_file: PathBuf::new(),
             live: Live::default(),
+            system: host(),
         };
         for pid in [471, 99_998] {
             local.note_proved(pid).unwrap();
@@ -859,6 +1234,7 @@ mod tests {
             service: false,
             host_file: PathBuf::new(),
             live: Live::default(),
+            system: host(),
         };
         assert!(local.runs_here());
         // The same bytes in another file: the version put back, or a new one.

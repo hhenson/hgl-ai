@@ -1,5 +1,6 @@
 //! hgl-ai#5108: every session that runs a model starts with the context layers, and one that
 //! goes on is told what changed. The bridge is played, and the forge is a directory.
+use super::busy::again;
 use super::lines::rules;
 use super::prepared::{ARGS, accept, serve};
 use super::relay::Taken;
@@ -422,7 +423,7 @@ fn a_layer_that_the_rules_moved_comes_whole_though_nothing_landed() {
     assert!(prompt.starts_with("You are seat"), "{prompt}");
 
     // Where the session had its layers from is lost, so each comes whole.
-    let state = f.root.join("state/hgl-ai/roles");
+    let state = f.root.join("state/hgl-ai/roles/expiring");
     let mut lost = 0;
     for entry in fs::read_dir(state).unwrap() {
         let entry = entry.unwrap();
@@ -495,16 +496,59 @@ fn a_resumed_session_without_versions_gets_skills_but_no_layers() {
     assert!(r.get("layers").is_none(), "{r}");
 }
 
+fn denied(read: Taken) {
+    assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+    read.answer(&json!({"error":"denied"}).to_string());
+}
+
+fn readable(read: Taken) {
+    assert_eq!(read.1["read"], json!({"doc":"doc.rules"}));
+    read.answer(&json!({"ok":{"revision":7,"value":{"context":{}}}}).to_string());
+}
+
+impl Fixture {
+    /// Run `req`, whose rules cannot be read at its start. `last` answers the read at its end.
+    fn gap(&self, req: &Value, last: fn(Taken)) -> (Value, String) {
+        let r = self.while_held_with(
+            req,
+            &ARGS,
+            |bridge| {
+                denied(Taken::next(bridge));
+                assert!(serve(bridge, accept).is_some());
+            },
+            |held| {
+                std::thread::spawn(move || last(held.taken()));
+            },
+        );
+        for name in ["held", "go"] {
+            fs::remove_file(self.root.join(name)).unwrap();
+        }
+        (r, self.text("prompt"))
+    }
+}
+
+/// hgl-ai#7933: the turn is clean, its work is pushed, and the journal keeps its Ready.
+fn unsent(f: &Fixture, r: &Value) {
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(r.get("failure").is_none(), "{r}");
+    let why = "Cannot check review size for Ready: the rules were not read: denied";
+    assert_eq!(r["why"], why, "{r}");
+    assert_eq!(r["record"]["error"], why, "{r}");
+    assert_eq!(r["record"]["phase"], "ended", "{r}");
+    assert_eq!(r["round_end"]["pushed"], true, "{r}");
+    assert_eq!(r["round_end"]["head"], f.head(), "{r}");
+    assert!(find(r, "req.builder.run").is_none(), "{r}");
+    assert!(f.journal_has("unsent"));
+    assert_eq!(f.run.runs().len(), 1);
+}
+
 #[test]
 fn a_worker_whose_rules_cannot_be_read_still_runs() {
     let f = Fixture::implementor();
     let [_, project] = f.layered();
     let mut req = assign();
     req.as_object_mut().unwrap().remove("layers");
-    let (r, prompt) = f.run_told(&req, &ARGS, |bridge| {
-        Taken::next(bridge).answer(&json!({"error":"denied"}).to_string());
-        assert!(serve(bridge, accept).is_some());
-    });
+    let (r, prompt) = f.gap(&req, denied);
     ordered(
         &prompt,
         &[
@@ -515,4 +559,78 @@ fn a_worker_whose_rules_cannot_be_read_still_runs() {
         ],
     );
     assert_eq!(r["layers"], json!({ "project": project }));
+    unsent(&f, &r);
+
+    // The same order again, still without the rules: no model runs, and the Ready stays.
+    let r = f.while_held_with(
+        &again(&req, 2),
+        &ARGS,
+        |bridge| {
+            assert!(serve(bridge, accept).is_some());
+            denied(Taken::next(bridge));
+        },
+        |_| panic!("a model ran"),
+    );
+    unsent(&f, &r);
+
+    // Once the rules can be read, the same Ready goes out.
+    f.sends_kept(3);
+}
+
+#[test]
+fn a_gap_of_the_rules_that_is_over_by_the_end_of_the_turn_holds_up_no_ready() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (r, _) = f.gap(&assign(), readable);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(r.get("why").is_none(), "{r}");
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert!(!f.journal_has("unsent"));
+}
+
+/// What `hgl-ai coordinator again` sends is an assignment with a text of its own.
+#[test]
+fn a_new_assignment_tells_the_model_that_the_kept_ready_did_not_go_out() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (r, prompt) = f.gap(&assign(), denied);
+    unsent(&f, &r);
+    let told = "The Ready that an earlier turn asked for did not go out";
+    assert!(!prompt.contains(told), "{prompt}");
+
+    let mut next = again(&assign(), 2);
+    next["notes"][0]["note"]["body"]["text"] =
+        "[coord] Assign demo#12, by the controller's word: the rules are back".into();
+
+    // Its run does not start, so no model was told and the turn after it is.
+    let not_started = f.root.join("not-started");
+    fs::write(&not_started, "").unwrap();
+    let (r, _) = f.bound(&next, accept);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+    assert!(!f.journal_has("unsent") && f.journal_has("untold"));
+    fs::remove_file(not_started).unwrap();
+    next = again(&next, 3);
+
+    let (r, prompt) = f.placed(&next, &json!({}));
+    assert!(prompt.contains(told), "{prompt}");
+    assert!(prompt.contains("Its headline was: Sooner."), "{prompt}");
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert!(!f.journal_has("unsent") && !f.journal_has("untold"));
+}
+
+/// The assignment before it is in the journal, and its replay must not send this Ready.
+#[test]
+fn a_ready_of_a_turn_without_an_order_is_refused_where_the_rules_cannot_be_read() {
+    let f = Fixture::implementor();
+    f.layered();
+    let (r, _) = f.placed(&assign(), &json!({}));
+    assert!(find(&r, "req.builder.run").is_some(), "{r}");
+    let mut next = again(&assign(), 2);
+    next["notes"][0]["note"]["env"]["kind"] = "note.said".into();
+    let (r, _) = f.gap(&next, denied);
+    refused_ready(&f, &r, "the rules were not read: denied");
+    refused_ready(&f, &r, "the request of this turn cannot send it later");
+    assert!(!f.journal_has("unsent"));
 }

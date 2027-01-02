@@ -11,7 +11,7 @@ pub mod local;
 mod memory;
 #[cfg(target_os = "linux")]
 pub(crate) mod mounts;
-pub use local::ccache::CxxStore;
+pub use local::ccache::{CxxStore, RustSeed};
 pub mod record;
 pub(crate) mod resource;
 pub use crate::cap::remote_helper;
@@ -22,8 +22,7 @@ pub mod ssh;
 pub(crate) mod toolchain;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::build::Platform;
@@ -78,7 +77,9 @@ pub struct Cancel(Arc<CancelGate>, Option<Arc<CancelGate>>);
 
 #[derive(Default)]
 struct CancelGate {
-    requested: AtomicBool,
+    /// The first stop, and the build of a newer landing if that is why. One write has both, and
+    /// needs no lock: see [`Cancel::request_stop`].
+    stopped: OnceLock<Option<String>>,
     state: Mutex<CancelState>,
 }
 
@@ -129,7 +130,7 @@ impl Cancel {
     /// subsequent launches now. The hook registered by the current spawn
     /// is collected under the usual lock once that spawn returns.
     pub(crate) fn request_stop(&self) -> bool {
-        let already = self.0.requested.swap(true, Ordering::SeqCst);
+        let already = self.0.stopped.set(None).is_err();
         let cancel = self.clone();
         tokio::task::spawn_blocking(move || cancel.cancel());
         already
@@ -140,12 +141,29 @@ impl Cancel {
         run_hooks();
     }
 
+    /// [`Self::cancel`] for the build `by` of a newer landing. A stop that came before this
+    /// one keeps its own reason.
+    pub(crate) fn cancel_for(&self, by: &str) {
+        let run_hooks = self.begin_stop(Some(by.into()));
+        run_hooks();
+    }
+
+    /// The build that the first stop named, if that was [`Self::cancel_for`].
+    pub(crate) fn replaced_by(&self) -> Option<String> {
+        self.0.stopped.get().cloned().flatten()
+    }
+
     /// Close the launch gate before sending the verdict. Run hooks after
     /// releasing the coordinator lock since a hook may block.
     pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
+        self.begin_stop(None)
+    }
+
+    fn begin_stop(&self, by: Option<String>) -> impl FnOnce() + use<> {
         let hooks = {
             let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.0.requested.store(true, Ordering::SeqCst);
+            // An earlier stop stands.
+            let _ = self.0.stopped.set(by);
             std::mem::take(&mut s.hooks)
         };
         move || {
@@ -171,8 +189,8 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.1
             .as_ref()
-            .is_some_and(|build| build.requested.load(Ordering::SeqCst))
-            || self.0.requested.load(Ordering::SeqCst)
+            .is_some_and(|build| build.stopped.get().is_some())
+            || self.0.stopped.get().is_some()
     }
 
     /// The scheduler forwards build stops to the child, but an earlier hook
@@ -218,7 +236,7 @@ impl Cancel {
         let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = s.next;
         s.next += 1;
-        if self.0.requested.load(Ordering::SeqCst) {
+        if self.0.stopped.get().is_some() {
             drop(s);
             f();
         } else {
@@ -548,6 +566,8 @@ pub struct Spent {
     pub bytes: u64,
     /// Each file has the whole limit of bytes for itself.
     pub each: bool,
+    /// By its place the file that was last copied there.
+    pub sources: std::collections::BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Spent {
@@ -558,7 +578,8 @@ impl Spent {
             ..Self::default()
         }
     }
-    fn add(&mut self, bytes: u64) {
+    fn add(&mut self, bytes: u64, from: &Path, to: &Path) {
+        self.sources.insert(to.into(), from.into());
         self.files += 1;
         if !self.each {
             self.bytes += bytes;
@@ -570,6 +591,9 @@ impl Spent {
 /// copies separately. Never unlink a recipe's files in the checkout.
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
+    /// A file below one of these directories, the first that has it, keeps its directories
+    /// from there. Any other is saved by its name alone, as all are where this is empty.
+    pub below: &'a [String],
     /// What this attempt has saved in `dir` already. It keeps its names.
     pub kept: &'a [PathBuf],
     /// What this attempt has used of its limits.
@@ -707,7 +731,31 @@ fn first(files: &[String]) -> Option<String> {
     (!shown.is_empty()).then(|| format!("{}{more}", shown.join("; ")))
 }
 
+/// Whether `file` is one of `files`. Their directory may take two spellings for one name, so
+/// the files are compared and not the names.
+fn is_one_of<'a>(file: &Path, mut files: impl Iterator<Item = &'a PathBuf>) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+    id(file).is_ok_and(|file| files.any(|f| id(f).is_ok_and(|f| f == file)))
+}
+
 impl ArtifactTarget<'_> {
+    /// Where the files of the directory `from` are saved.
+    fn place(&self, from: &str) -> PathBuf {
+        let parts = |path: &str| -> Vec<String> {
+            let path = path.replace('\\', "/");
+            let named = path.split('/').filter(|part| !matches!(*part, "" | "."));
+            named.map(str::to_owned).collect()
+        };
+        let from = parts(from);
+        let roots = self.below.iter().filter(|root| !root.is_empty());
+        let rest = roots
+            .filter(|_| !from.iter().any(|part| part == ".."))
+            .find_map(|root| from.strip_prefix(&parts(root)[..]));
+        let mut place = self.dir.to_path_buf();
+        place.extend(rest.into_iter().flatten());
+        place
+    }
     /// How many bytes a file of `size` may take, or why it does not fit.
     fn room(&self, size: u64) -> Result<u64, String> {
         let show = crate::cap::format_size;
@@ -731,12 +779,21 @@ impl ArtifactTarget<'_> {
         }
         Ok(room)
     }
-    /// Whether `to` is one of the kept files. `dir` may take two spellings for one name,
-    /// so the files are compared and not the names.
+    /// Whether `to` is one of the kept files.
     fn keeps(&self, to: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let file = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
-        file(to).is_ok_and(|to| self.kept.iter().any(|k| file(k).is_ok_and(|k| k == to)))
+        is_one_of(to, self.kept.iter())
+    }
+    /// Why `from` cannot be saved at `to`: this attempt has saved another file there, and
+    /// files with their directories are asked for by their paths. Where all are saved by
+    /// their names alone, the later one replaces the first.
+    fn taken(&self, from: &Path, to: &Path) -> Option<String> {
+        let others = self.spent.sources.iter().filter(|(_, of)| *of != from);
+        if self.below.is_empty() || !is_one_of(to, others.map(|(to, _)| to)) {
+            return None;
+        }
+        let path = to.strip_prefix(self.dir).unwrap_or(to).to_string_lossy();
+        let path = crate::redact::single_line(&path, 200);
+        Some(format!("has the path of another artifact, {path}"))
     }
 }
 
@@ -755,17 +812,55 @@ fn conflict_args<'a>(base: &'a str, head: &'a str) -> [&'a str; 8] {
     ]
 }
 
-fn with_merge_tree_args<T>(
-    start: &str,
-    head: &str,
-    attributes: Option<&str>,
-    run: impl FnOnce(&[&str]) -> T,
-) -> T {
-    let attr = attributes.map(|at| format!("--attr-source={at}"));
-    let mut args = vec!["--no-replace-objects"];
-    args.extend(attr.as_deref());
-    args.extend(["merge-tree", "--write-tree", "--no-messages", start, head]);
-    run(&args)
+fn merge_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
+    [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        start,
+        head,
+    ]
+}
+
+pub(crate) const MERGES: &[&str] = &["--no-replace-objects"];
+
+/// The rest of [`MERGES`] for each merge. Git takes the attributes of one commit for a whole
+/// command, so each merge has a command of its own.
+pub(crate) fn merge_lines(merges: &[(&str, &str)]) -> String {
+    let lines = merges.iter().map(|(start, head)| {
+        format!("--attr-source={start} merge-tree --write-tree --no-messages {start} {head}\n")
+    });
+    lines.collect()
+}
+
+/// What a Git command gets besides its arguments. A command line has no room for a whole
+/// group (hgl-ai#8061).
+#[derive(Clone, Copy, Debug)]
+pub enum Lines<'a> {
+    /// One command reads them all.
+    Read(&'a str),
+    /// One command for each, with its words as the last arguments, all in one guarded
+    /// process. The first failure ends it.
+    Each(&'a str),
+}
+
+impl<'a> Lines<'a> {
+    pub(crate) fn text(self) -> &'a str {
+        match self {
+            Self::Read(text) | Self::Each(text) => text,
+        }
+    }
+
+    /// The shell command that takes the lines on its standard input for `command`.
+    fn shell(self, command: &str) -> String {
+        match self {
+            Self::Read(_) => command.into(),
+            Self::Each(_) => {
+                format!("while read -r line; do {command} $line </dev/null || exit; done")
+            }
+        }
+    }
 }
 
 /// The directories to grant for running `program`: where it is and where its link leads.
@@ -807,6 +902,24 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    fn resource_rust(
+        &self,
+        _checkout: &Path,
+        _locked: Option<(&Path, &Path)>,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<crate::cache::fetch_env::Rust, String> {
+        Err("no local Rust toolchain".into())
+    }
+    fn resource_git(
+        &self,
+        _dir: &Path,
+        _args: &[&str],
+        _remote: Option<&Path>,
+        _cancel: &Cancel,
+    ) -> std::io::Result<Out> {
+        Err(std::io::Error::other("no local resource transport"))
+    }
     fn resource_sdks(&self) -> std::io::Result<ResourceSdks> {
         Err(std::io::Error::other("no local SDK grants"))
     }
@@ -839,6 +952,16 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// Run Git on this executor's host, preserving raw stdout bytes.
+    fn git_bytes(&self, _cwd: &str, _args: &[&str]) -> Result<RawOut, HostError> {
+        Err(HostError::Failed(
+            "this executor gives Git no raw output".into(),
+        ))
+    }
+    /// [`Executor::git`] with `lines`, so that one guarded process answers many questions.
+    fn git_input(&self, _cwd: &str, _args: &[&str], _lines: Lines<'_>) -> Result<Out, HostError> {
+        Err(HostError::Failed("this executor gives Git no input".into()))
+    }
     /// [`Executor::git`] for a fetch, which writes only `cwd`. It has the limit
     /// `waits.fetch_main`, and a cancel ends it: no command of it writes there then.
     fn git_until(&self, cwd: &str, args: &[&str], _cancel: &Cancel) -> Result<Out, HostError> {
@@ -848,16 +971,25 @@ pub trait Executor: Send + Sync {
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
     }
-    /// Replay a checkout merge, using the first parent's attributes for a Batch member.
+    /// Replay a checkout merge.
     fn merge_tree(
         &self,
         src: &str,
         _repo: &str,
         start: &str,
         head: &str,
-        attributes: Option<&str>,
     ) -> Result<Out, HostError> {
-        with_merge_tree_args(start, head, attributes, |args| self.git(src, args))
+        self.git(src, &merge_args(start, head))
+    }
+    /// Replay these merges in one guarded process, each with the attributes of its first
+    /// commit. Each clean one prints its tree on a line. One that is not fails them all.
+    fn merge_trees(
+        &self,
+        src: &str,
+        _repo: &str,
+        merges: &[(&str, &str)],
+    ) -> Result<Out, HostError> {
+        self.git_input(src, MERGES, Lines::Each(&merge_lines(merges)))
     }
     /// Diagnose a refused merge without parsing Git's human-readable messages.
     fn conflict_paths(
@@ -932,6 +1064,22 @@ pub trait Executor: Send + Sync {
     ) -> Option<CxxStore> {
         None
     }
+    /// The trial of a seed for Rust output. Only a native builder lane has it. It changes the
+    /// times of the sources. An error: the build folder is not fit for a build.
+    fn rust_seed(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: Option<&str>,
+        _gib: u32,
+        _cancel: &Cancel,
+    ) -> Result<Option<RustSeed>, HostError> {
+        Ok(None)
+    }
+    /// The bytes that incremental compiling keeps for this build, where they can be seen.
+    fn incremental_bytes(&self, _ws: &Workspace) -> Option<u64> {
+        None
+    }
     /// Optional compiler cache. Foreground and remote executors default to off.
     fn stage_ccache(
         &self,
@@ -1002,6 +1150,12 @@ pub trait Executor: Send + Sync {
     fn unsettled(&self) -> bool {
         false
     }
+    /// From now until the cleanup of `ws`, its dependencies and sources are downloaded into
+    /// its own output directory: it reads none that another build's fetch has stored.
+    /// Nothing to do for an executor that shares none.
+    fn keep_apart(&self, _ws: &Workspace) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Its `changed` returns when `unsettled` may have changed, where that is told.
     fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
@@ -1056,6 +1210,10 @@ pub trait Executor: Send + Sync {
     fn end_left(&self, _owner: u32) -> Result<bool, HostError> {
         Ok(false)
     }
+    /// Sweep retired local roots alongside active builds.
+    fn clean_older(&self, _keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Remove every job directory left by an earlier run of this builder, but those named
     /// in `keep` (an outgoing builder's, hgl-ai#1122).
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;
@@ -1078,6 +1236,26 @@ pub struct Out {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// What a finished command printed, with raw stdout bytes.
+#[derive(Debug, Clone, Default)]
+pub struct RawOut {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl From<RawOut> for Out {
+    fn from(o: RawOut) -> Self {
+        Self {
+            ok: o.ok,
+            code: o.code,
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: o.stderr,
+        }
+    }
 }
 
 /// Only the objects and a pinned branch enter the workspace. In particular, Git
@@ -1567,6 +1745,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_saved_file_keeps_its_directories_from_the_first_root_that_has_it() {
+        let below = ["/job/src/units/demo/.", "/job/build/id", "/job/src"].map(String::from);
+        let place = |below: &[String], from: &str| {
+            let target = ArtifactTarget {
+                dir: Path::new("/saved"),
+                below,
+                kept: &[],
+                spent: &mut Default::default(),
+                seen: &mut Default::default(),
+                limit: 0,
+                again: &mut Tries::new(Default::default()),
+            };
+            target.place(from).display().to_string()
+        };
+        for (from, to) in [
+            ("/job/src/units/demo/./out/bin", "/saved/out/bin"),
+            ("/job/src/units/demo", "/saved"),
+            ("/job/build/id/target/release", "/saved/target/release"),
+            ("/job/src/units/demonstration", "/saved/units/demonstration"),
+            ("/job/tmp/out", "/saved"),
+            ("/job/src/units/demo/../other", "/saved"),
+        ] {
+            assert_eq!(place(&below, from), to, "{from}");
+            assert_eq!(place(&[], from), "/saved");
+        }
+    }
+
+    /// A deadline does not wait for a launch under way, and a newer landing's stop does.
+    #[tokio::test]
+    async fn the_first_stop_decides_why_also_during_a_launch() {
+        let cancel = Cancel::default();
+        let (entered, launching) = std::sync::mpsc::channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let (stopped, hook) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let launcher = &cancel;
+            scope.spawn(move || {
+                let launched = launcher.launch(|| {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                    Ok::<_, ()>(((), move || stopped.send(()).unwrap()))
+                });
+                // Its hook stays until the stop has run it.
+                std::mem::forget(launched.unwrap().unwrap().1);
+            });
+            launching.recv().unwrap();
+            let newer = scope.spawn(|| cancel.cancel_for("newer"));
+            let already = cancel.request_stop();
+            // Before any assertion, so that a failure leaves no thread waiting.
+            go.send(()).unwrap();
+            newer.join().unwrap();
+            assert!(!already, "the deadline is the first");
+        });
+        hook.recv().unwrap();
+        assert_eq!(cancel.replaced_by(), None);
+
+        let cancel = Cancel::default();
+        cancel.cancel_for("newer");
+        assert!(cancel.request_stop(), "the landing was the first");
+        cancel.cancel();
+        cancel.cancel_for("newest");
+        assert_eq!(cancel.replaced_by().as_deref(), Some("newer"));
+
+        let cancel = Cancel::default();
+        cancel.cancel();
+        cancel.cancel_for("newer");
+        assert_eq!(cancel.replaced_by(), None);
+    }
+
+    #[test]
     fn vars_and_wildcards() {
         let env = vec![("B".to_string(), "/b".to_string())];
         assert_eq!(expand_vars("$B/x.xml", &env), "/b/x.xml");
@@ -1600,5 +1848,14 @@ mod tests {
         });
         assert_eq!(n.load(Ordering::SeqCst), 101);
         drop(h);
+    }
+
+    #[test]
+    fn default_git_bytes_refuses_lossy_fallback() {
+        let exec = crate::selection::tests::FakeExec::default();
+        let err = exec
+            .git_bytes(".", &["cat-file", "blob", "HEAD:pack.sh"])
+            .unwrap_err();
+        assert!(matches!(err, HostError::Failed(_)), "{err:?}");
     }
 }

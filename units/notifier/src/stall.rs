@@ -2,19 +2,25 @@
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
+use chrono::Duration;
 use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Place, Revision, Time,
     adaptor::stamp::sha256_hex,
-    clock::compact,
+    clock::{compact, parse_stamp, utc_stamp},
+    command::Done,
     hub::{self, EVENTS, key_token, nats::MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Row, StallRef, canonical_token, short, shown},
+    item::{Row, SAID_BYTES, StallRef, canonical_token, short, shown},
+    release::MOST_BYTES as MOST_TEXT_BYTES,
     settings::Tuning,
     wake::Hold,
 };
@@ -26,18 +32,30 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
+/// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by
+/// [`told_id`]. `at` is when it was told. Only `turns_at_limit` has `tasks`.
+pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
+/// Days for which the hub holds an event.
+const HUB_DAYS: i64 = 14;
 
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_IDS: usize = 64;
+const GB: u64 = 1_000_000_000;
+const BUCKET: &str = "bucket_size";
+pub(crate) const HUB_STORE: &str = "hub_store";
+/// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
+const BUCKET_EVERY_SECS: u64 = 86_400;
+/// The watcher counts from its own clock, so its repeat can come this much early.
+const BUCKET_EARLY_SECS: u64 = 60;
 
 /// Core short scalar identifiers retained alongside fields explicitly named in
 /// `doc.rules.urgent`, so rule narrowing (e.g. filtering by `level`, `host`, `on`, or
 /// `target`) keeps working while unrelated or arbitrary extra fields stay bounded out.
-const CORE_FIELDS: [&str; 14] = [
+const CORE_FIELDS: [&str; 15] = [
     "kind", "level", "on", "target", "host", "repo", "platform", "role", "state", "problem",
-    "schedule", "seat", "builder", "priority",
+    "schedule", "seat", "builder", "priority", "unit",
 ];
 
 /// Current state backing an active stall, checked on `watch` ticks so reminders rely on
@@ -127,6 +145,9 @@ pub enum StateCheck {
     },
     /// Current state confirms the stall has resolved.
     Resolved,
+    /// Evidence for this stall could not be read reliably: preserve the active alarm
+    /// (never resolve on silence) and defer pushing reminders until state is readable.
+    Uncertain,
     /// No state document is available to decide; rely on fresh watcher events.
     Unknown,
 }
@@ -168,9 +189,14 @@ pub struct ActiveStall {
     #[serde(with = "compact")]
     pub last_seen: Time,
     pub seen_in_cycle: bool,
+    /// Of a `bucket_size`: the interval of the rules, in seconds, at its last report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
     pub pushed: u32,
     #[serde(with = "compact")]
     pub last_pushed: Time,
+    /// No push before this. For a `bucket_size` it is only the end of a hold, and its interval
+    /// is taken from the rules at each report ([`ActiveStall::is_due`]).
     #[serde(with = "compact")]
     pub next_push: Time,
 }
@@ -194,7 +220,8 @@ pub struct Ledger {
 /// What the notifier should do when an `evt.watcher.stall` arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// This exact event id was already committed to the ledger.
+    /// This exact event id was already committed to the ledger, or its stall is told once
+    /// and the owner has it, or it comes too late to be told.
     Duplicate,
     /// Do not push to the owner (not urgent, or active within its repeat wait).
     Suppress,
@@ -270,8 +297,40 @@ fn push_capped(list: &mut Vec<String>, id: String, limit: usize) {
     }
 }
 
-fn add_wait(at: Time, wait: chrono::Duration) -> Time {
+fn add_wait(at: Time, wait: Duration) -> Time {
     at.checked_add_signed(wait).unwrap_or(at)
+}
+
+/// Whole seconds from `from` to `to`. Intervals are compared as such: the rules take some
+/// whose end is no stamp.
+fn seconds_between(from: Time, to: Time) -> u64 {
+    (to - from).num_seconds().max(0) as u64
+}
+
+impl ActiveStall {
+    /// Whether a fresh report at `at` is pushed again. The interval of a bucket does not double
+    /// and has no cut: the watcher reports it once in each, and after a report that is not
+    /// pushed none comes for as long again.
+    fn is_due(&self, at: Time, rules: &Value) -> bool {
+        let waited = self.kind != BUCKET || {
+            let every = bucket_every_secs(rules);
+            let early = BUCKET_EARLY_SECS.min(every / 10);
+            seconds_between(self.last_pushed, at) >= every - early
+        };
+        waited && at >= self.next_push
+    }
+
+    /// Whether the silence of the watcher says at the tick `at` that a stall without a state
+    /// document is over. Most are reported in each `watch` cycle. A bucket is reported once in
+    /// each interval, and no event says that it is over: it is, two intervals after its last
+    /// report, pushed or not. Where the rules changed since, the longer interval counts.
+    pub fn is_quiet(&self, at: Time, rules: &Value) -> bool {
+        if self.kind != BUCKET {
+            return !self.seen_in_cycle;
+        }
+        let every = bucket_every_secs(rules).max(self.every_secs.unwrap_or_default());
+        seconds_between(self.last_seen, at) >= every.saturating_mul(2)
+    }
 }
 
 impl Ledger {
@@ -427,6 +486,249 @@ pub(crate) fn gate_ids(b: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What the schemas from v6 on cannot say (`contracts/README.md`). An older version has none
+/// of it.
+pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
+    if msg.env.v < 6 {
+        return Ok(());
+    }
+    let b = &msg.body;
+    let rows = |field: &str| b[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    match text(b, "kind") {
+        "version_drift" => {
+            let hosts: BTreeSet<_> = rows("hosts").iter().map(|h| text(h, "host")).collect();
+            let versions: BTreeSet<_> = rows("hosts").iter().map(|h| text(h, "version")).collect();
+            if hosts.len() != rows("hosts").len() {
+                return Err("a host is named twice");
+            }
+            if hosts.len() < 2 || versions.len() < 2 {
+                return Err("no two hosts differ");
+            }
+        }
+        "disk" => {
+            let budget = b["target_budget_gb"].as_u64().unwrap_or_default();
+            let budget = budget.saturating_mul(GB);
+            let within = |row: &Value| row["build_bytes"].as_u64().is_some_and(|n| n <= budget);
+            if rows("over_budget").iter().any(within) {
+                return Err("a tree in over_budget is within the budget");
+            }
+        }
+        "turns_at_limit" => {
+            if b["turns"].as_u64() < b["limit"]["turns"].as_u64() {
+                return Err("fewer turns than the limit");
+            }
+            let tasks: BTreeSet<_> = rows("tasks").iter().map(task_display).collect();
+            if tasks.len() != rows("tasks").len() {
+                return Err("a task is named twice");
+            }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
+        }
+        "train_held" => {
+            let members: BTreeSet<_> = rows("members").iter().map(Value::as_u64).collect();
+            if members.len() != rows("members").len() {
+                return Err("a member is named twice");
+            }
+            let [spent, next, figure] =
+                ["spent", "next", "figure"].map(|f| b[f].as_u64().unwrap_or_default());
+            if figure != 0 && spent.saturating_add(next) <= figure {
+                return Err("the next step fits in the figure");
+            }
+        }
+        BUCKET => {
+            let limit = &b["limit"];
+            let (size, most) = match text(limit, "name") {
+                "bucket_keys" => (b["keys"].as_u64(), limit["keys"].as_u64()),
+                _ => {
+                    let gb = limit["gb"].as_u64();
+                    (b["bytes"].as_u64(), gb.map(|n| n.saturating_mul(GB)))
+                }
+            };
+            if size <= most {
+                return Err("the bucket is within the limit");
+            }
+            if b["messages"].as_u64() < b["keys"].as_u64() {
+                return Err("fewer messages than keys");
+            }
+        }
+        HUB_STORE => {
+            let largest = rows("largest");
+            if largest.len() > 3 {
+                return Err("more than three streams");
+            }
+            if !largest.is_sorted_by_key(|s| Reverse(s["bytes"].as_u64())) {
+                return Err("the streams are not largest first");
+            }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Each crossing of these is told once, and has no reminder. A count that was reached is no
+/// state that lasts, and the watcher reports the next one after the count was below the number,
+/// mostly under another key ([`told_id`]). A level of the hub's store is reported once while it
+/// holds, and no document and no event says when it is over.
+pub(crate) fn is_told_once(b: &Value) -> bool {
+    matches!(text(b, "kind"), "turns_at_limit" | HUB_STORE)
+}
+
+/// The ID of one crossing, by its key and `since`. The key of a store's level is the same at each
+/// crossing. That of `turns_at_limit` is the host and the turn, but a turn whose end the watcher
+/// no longer has on record can count again, and then reach the number again (ruling on
+/// hgl-ai#7400): the hub took the second end later. Each report of one crossing has the same
+/// `since`. It is no key alone, as two turns can end in one second.
+fn told_id_of(key: &str, since: &str) -> String {
+    sha256_hex(format!("{key}\0{since}").as_bytes())[..16].to_owned()
+}
+
+fn told_id(b: &Value) -> String {
+    told_id_of(&key(b), text(b, "since"))
+}
+
+pub(crate) fn told_name_of(key: &str, since: &str) -> String {
+    format!("{TOLD_PREFIX}{}", told_id_of(key, since))
+}
+
+pub(crate) fn told_name(b: &Value) -> String {
+    format!("{TOLD_PREFIX}{}", told_id(b))
+}
+
+/// Whether a `turns_at_limit` that the hub took at `at` is too late to be told: the hub no longer
+/// holds the end of the turn that it is about. So no event of a crossing is told that comes after
+/// this, and a record has to outlast only those that came before ([`prune_told`]). A level of the
+/// hub's store is never too late: an event that waited in the watcher's outbox is its only alarm.
+fn is_late(b: &Value, at: Time) -> bool {
+    text(b, "kind") == "turns_at_limit"
+        && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
+}
+
+/// Record a crossing as told so no later report of the same key and `since` is told again.
+async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let since = text(body, "since");
+    let now = hub.clock().now();
+    // Never before `since`, by which `is_late` judges.
+    let at = parse_stamp(since).map_or(now, |since| since.max(now));
+    let mut value = json!({ "key": key, "since": since, "at": utc_stamp(at) });
+    // Another kind can have a field of this name that its schema does not bound.
+    if text(body, "kind") == "turns_at_limit" {
+        value["tasks"] = body["tasks"].clone();
+    }
+    match hub.doc_create(&told_name_of(key, since), value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Mark an existing `doc.notifier.stall-told.<digest>` record as delivered by `item_id`
+/// if no earlier sender already recorded delivery. Returns `false` if the record does not exist.
+pub(crate) async fn mark_told_delivered(
+    hub: &dyn Hub,
+    told: &str,
+    item_id: &str,
+) -> hub::Result<bool> {
+    loop {
+        let Some(mut doc) = hub.doc_get(told).await? else {
+            return Ok(false);
+        };
+        if doc.value.get("delivered_by").is_some() {
+            return Ok(true);
+        }
+        doc.value["delivered_by"] = json!(item_id);
+        match hub.doc_update(told, doc.value, doc.revision).await {
+            Ok(_) => return Ok(true),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Record a `hub_store` crossing delivered by `item_id` (a digest) so neither a later digest
+/// nor an urgent item queued while delivery was in flight sends it again.
+pub(crate) async fn record_hub_store_delivered(
+    hub: &dyn Hub,
+    key: &str,
+    since: &str,
+    item_id: &str,
+) -> hub::Result<()> {
+    let name = told_name_of(key, since);
+    let now = hub.clock().now();
+    let at = parse_stamp(since).map_or(now, |s| s.max(now));
+    let value = json!({
+        "key": key,
+        "since": since,
+        "at": utc_stamp(at),
+        "delivered_by": item_id,
+    });
+    loop {
+        match hub.doc_create(&name, value.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {
+                if mark_told_delivered(hub, &name, item_id).await? {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether another item (such as an in-flight digest) already delivered this crossing.
+pub(crate) async fn delivered_by_other(
+    hub: &dyn Hub,
+    told: &str,
+    item_id: &str,
+) -> hub::Result<bool> {
+    let Some(doc) = hub.doc_get(told).await? else {
+        return Ok(false);
+    };
+    Ok(doc.value["delivered_by"]
+        .as_str()
+        .is_some_and(|by| by != item_id))
+}
+
+/// Delete the records that no event can need. One of `turns_at_limit` that is not late came at
+/// most `HUB_DAYS` after `at`, and the hub holds it for as long again, read or not. The watcher
+/// reports a level of the hub's store once, so its event came before `at`.
+pub(crate) async fn prune_told(hub: &dyn Hub) -> hub::Result<()> {
+    let old = hub.clock().now() - Duration::days(2 * HUB_DAYS);
+    for name in hub.doc_keys(TOLD_PREFIX).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        if parse_stamp(text(&doc.value, "at")).is_some_and(|at| at < old) {
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `hgl-ai notifier tasks ID`: all tasks of a message that counts some of them. `None` where
+/// there is no such record.
+pub async fn show_tasks(hub: &dyn Hub, id: &str) -> hub::Result<Option<Done>> {
+    let Some(doc) = hub.doc_get(&format!("{TOLD_PREFIX}{id}")).await? else {
+        return Ok(None);
+    };
+    let tasks = doc.value["tasks"].as_array().cloned().unwrap_or_default();
+    let lines: Vec<_> = tasks
+        .iter()
+        .map(|task| shown(&task_display(task), usize::MAX))
+        .collect();
+    Ok(Some(Done::new(json!({ "tasks": tasks }), lines.join("\n"))))
+}
+
+/// The ID in `hgl-ai notifier tasks ID`.
+pub fn is_told_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
     let ids = gate_ids(b);
     !ids.is_empty() && ids.iter().any(|id| !named_ids.contains(id))
@@ -438,9 +740,15 @@ pub(crate) async fn decide(
     msg: &Message,
     urgent: bool,
     at: Time,
+    rules: &Value,
 ) -> hub::Result<(Decision, Observation)> {
     let (ledger, _) = load(hub).await?;
     let observation = ledger.observation(msg, urgent);
+    if is_told_once(&msg.body)
+        && (is_late(&msg.body, at) || hub.doc_get(&told_name(&msg.body)).await?.is_some())
+    {
+        return Ok((Decision::Duplicate, observation));
+    }
     if ledger.seen_events.contains(&msg.env.id) {
         return Ok((Decision::Duplicate, observation));
     }
@@ -456,7 +764,7 @@ pub(crate) async fn decide(
             repeat: false,
             state_backed: entry.state_backed,
         },
-        Some(entry) if at >= entry.next_push => Decision::Push {
+        Some(entry) if entry.is_due(at, rules) => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
         },
@@ -559,6 +867,21 @@ pub fn summary_for(msg: &Message, title_chars: usize) -> String {
 pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = input.key;
+    if is_told_once(&msg.body) {
+        // Record only urgent pushes here; a non-urgent `hub_store` crossing gets its record when a
+        // digest delivers its warning, so omitted warnings stay eligible and carry forward.
+        if input.pushed {
+            record_told(hub, k, &msg.body).await?;
+        }
+        let seen = change(hub, None, |ledger| {
+            if ledger.seen_events.contains(&msg.env.id) {
+                return false;
+            }
+            push_capped(&mut ledger.seen_events, msg.env.id.clone(), KEPT);
+            true
+        });
+        return seen.await.map(drop);
+    }
     let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
@@ -576,8 +899,13 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     };
     let kind = text(&msg.body, "kind").to_owned();
     let rule_every = rule_every_secs(input.rules, &kind);
+    let every_secs = (kind == BUCKET).then(|| bucket_every_secs(input.rules));
     let ids = gate_ids(&msg.body);
     let base = input.hold.map_or(input.at, |h| h.until.max(input.at));
+    let next_push = |pushed| match kind == BUCKET {
+        true => base,
+        false => add_wait(base, input.tuning.stall_backoff(pushed, rule_every)),
+    };
     change(hub, Some(k), |ledger| {
         if ledger.seen_events.contains(&msg.env.id) {
             return false;
@@ -606,6 +934,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 entry.state_backed |= state_backed;
                 entry.last_seen = input.at;
                 entry.seen_in_cycle = true;
+                entry.every_secs = every_secs;
                 if input.pushed {
                     entry.event_id = msg.env.id.clone();
                     entry.event_seq = Some(msg.place.seq);
@@ -622,8 +951,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         entry.pushed = entry.pushed.saturating_add(1);
                     }
                     entry.last_pushed = input.at;
-                    let wait = input.tuning.stall_backoff(entry.pushed, rule_every);
-                    entry.next_push = add_wait(base, wait);
+                    entry.next_push = next_push(entry.pushed);
                 } else if !matches!(entry.target, StateTarget::PrGate { .. }) {
                     // Refresh live readings (e.g. current disk free_gb or custom tags) even
                     // inside backoff, while leaving gate subsets untouched.
@@ -637,7 +965,6 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
             }
             None => {
                 let count = u32::from(input.pushed).max(1);
-                let wait = input.tuning.stall_backoff(count, rule_every);
                 ledger.active.insert(
                     k.to_owned(),
                     ActiveStall {
@@ -657,9 +984,10 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         first_seen: input.at,
                         last_seen: input.at,
                         seen_in_cycle: true,
+                        every_secs,
                         pushed: count,
                         last_pushed: input.at,
-                        next_push: add_wait(base, wait),
+                        next_push: next_push(count),
                     },
                 );
             }
@@ -818,6 +1146,113 @@ pub async fn check_state(
     .await
 }
 
+/// The open wait on `on`, matching `watcher`'s `check_ready_stalled`: `task.open_waits`
+/// lists every current wait (empty means none), while a legacy task without `open_waits`
+/// falls back to the summaries `task.waits` and `pr.waits`.
+fn open_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
+    let is_on = |wait: &&Value| wait["on"] == on;
+    match task["open_waits"].as_array() {
+        Some(open) => open.iter().find(is_on),
+        None => [&task["waits"], &pr["waits"]].into_iter().find(is_on),
+    }
+}
+
+/// Active `ready_stalled` wait backing `on` (`"review"` or `"landing"`), matching
+/// `watcher`'s `check_ready_stalled` precedence between `doc.state.task` and `doc.state.pr`.
+fn ready_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
+    let gate = open_wait(pr, task, "gate");
+    match on {
+        "review" => gate
+            .is_none()
+            .then(|| open_wait(pr, task, "review"))
+            .flatten(),
+        "landing" => {
+            let pr_landing = matches!(pr["waits"]["on"].as_str(), Some("landing" | "gate"))
+                .then_some(&pr["waits"]);
+            if task["open_waits"].is_array() {
+                gate.or(pr_landing)
+            } else {
+                pr_landing.or(gate)
+            }
+        }
+        other => (pr["waits"]["on"].as_str() == Some(other)).then_some(&pr["waits"]),
+    }
+}
+
+fn task_matches_pr(task: &Value, repo: &str, number: u64, head: &str, issue: Option<u64>) -> bool {
+    task["closed_at"].is_null()
+        && task["landed"].is_null()
+        && task["repo"].as_str() == Some(repo)
+        && task["pr"]["number"].as_u64() == Some(number)
+        && task["pr"]["head"].as_str() == Some(head)
+        && issue.is_none_or(|i| task["issue"].as_u64() == Some(i))
+}
+
+enum PrTask {
+    Known(Option<Value>),
+    Uncertain,
+}
+
+async fn pr_task(hub: &dyn Hub, pr: &Value, head: &str) -> PrTask {
+    let (Some(repo), Some(number)) = (pr["repo"].as_str(), pr["number"].as_u64()) else {
+        return PrTask::Known(None);
+    };
+    let Ok(repo_key) = key_token(repo) else {
+        return PrTask::Known(None);
+    };
+    if let Some(issue) = pr["task"]["issue"].as_u64() {
+        let key = format!("doc.state.task.{repo_key}.{issue}");
+        return match hub.doc_get(&key).await {
+            Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
+                PrTask::Known(
+                    task_matches_pr(&doc.value, repo, number, head, Some(issue))
+                        .then_some(doc.value),
+                )
+            }
+            Ok(Some(_)) => {
+                tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
+                PrTask::Uncertain
+            }
+            Ok(None) => PrTask::Known(None),
+            Err(why) => {
+                tracing::warn!(doc = key, "could not read PR task state: {why}");
+                PrTask::Uncertain
+            }
+        };
+    }
+    let prefix = format!("doc.state.task.{repo_key}.");
+    let mut keys = match hub.doc_keys(&prefix).await {
+        Ok(keys) => keys,
+        Err(why) => {
+            tracing::warn!(prefix, "could not list PR task state: {why}");
+            return PrTask::Uncertain;
+        }
+    };
+    keys.sort();
+    let mut matched = None;
+    for key in keys {
+        match hub.doc_get(&key).await {
+            Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
+                if task_matches_pr(&doc.value, repo, number, head, None) {
+                    matched = Some(doc.value);
+                }
+            }
+            Ok(Some(_)) => {
+                // Without `pr.task.issue`, any invalid or unreadable task in the repo could
+                // carry this PR number and head (matching `watcher`'s uncertainty scope).
+                tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
+                return PrTask::Uncertain;
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::warn!(doc = key, "could not read PR task state: {why}");
+                return PrTask::Uncertain;
+            }
+        }
+    }
+    PrTask::Known(matched)
+}
+
 /// Check current `doc.state.*` evidence for a stall target (used for both active ledger
 /// entries and queued reminders reconciled independently of `doc.notifier.stalls`).
 pub async fn check_target(
@@ -830,12 +1265,20 @@ pub async fn check_target(
     let Some(doc_key) = target.doc_key() else {
         return Ok(StateCheck::Unknown);
     };
-    let Some(doc) = hub.doc_get(doc_key).await? else {
-        return Ok(if state_backed {
-            StateCheck::Resolved
-        } else {
-            StateCheck::Unknown
-        });
+    let doc = match hub.doc_get(doc_key).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            return Ok(if state_backed {
+                StateCheck::Resolved
+            } else {
+                StateCheck::Unknown
+            });
+        }
+        Err(HubError::Invalid(why)) => {
+            tracing::warn!(doc = doc_key, "could not read stall state: {why}");
+            return Ok(StateCheck::Uncertain);
+        }
+        Err(e) => return Err(e),
     };
     let v = &doc.value;
     let active_plain = || StateCheck::Active {
@@ -846,14 +1289,23 @@ pub async fn check_target(
         StateTarget::PrReady {
             head, on, since, ..
         } => {
-            let same_since = since.is_empty() || v["waits"]["since"].as_str() == Some(since);
-            if v["head"].as_str() == Some(head.as_str())
-                && v["waits"]["on"].as_str() == Some(on.as_str())
-                && same_since
-            {
-                active_plain()
-            } else {
+            if v["head"].as_str() != Some(head.as_str()) || v["draft"].as_bool() == Some(true) {
                 StateCheck::Resolved
+            } else {
+                match pr_task(hub, v, head).await {
+                    PrTask::Uncertain => StateCheck::Uncertain,
+                    PrTask::Known(task) => {
+                        let task = task.as_ref().unwrap_or(&Value::Null);
+                        let same_since = |w: &Value| {
+                            since.is_empty() || w["since"].as_str() == Some(since.as_str())
+                        };
+                        if ready_wait(v, task, on).is_some_and(same_since) {
+                            active_plain()
+                        } else {
+                            StateCheck::Resolved
+                        }
+                    }
+                }
             }
         }
         StateTarget::PrGate {
@@ -1108,9 +1560,14 @@ pub fn rule_every_secs(rules: &Value, kind: &str) -> Option<u64> {
     let field = match kind {
         "disk" => "disk_alert_every",
         "unread_inbox" => "controller_inbox_alert_every",
+        BUCKET => "bucket_alert_every",
         _ => return None,
     };
     parse_duration(limits.get(field)?.as_str()?)
+}
+
+fn bucket_every_secs(rules: &Value) -> u64 {
+    rule_every_secs(rules, BUCKET).unwrap_or(BUCKET_EVERY_SECS)
 }
 
 fn raw_scalar(v: &Value) -> Option<String> {
@@ -1433,7 +1890,8 @@ fn seat_parts_display(v: &Value) -> String {
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
 /// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
 /// `reader_stopped` and `not_run_wait` build/run so a fresh wait alerts immediately;
-/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`.
+/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`. `turns_at_limit` keys
+/// by the turn that reached the number.
 pub fn key(b: &Value) -> String {
     let raw = match text(b, "kind") {
         "nightly" => format!(
@@ -1548,6 +2006,20 @@ pub fn key(b: &Value) -> String {
             seat_parts_key(&b["worker"]),
             num(b, "binding")
         ),
+        "version_drift" => format!("version_drift:{}:{}", text(b, "unit"), text(b, "since")),
+        "test_queue_idle" => format!("test_queue_idle:{}:{}", text(b, "host"), text(b, "since")),
+        "train_held" => format!(
+            "train_held:{}:{}:{}:{}:{}",
+            text(b, "repo"),
+            text(b, "since"),
+            num(b, "spent"),
+            num(b, "next"),
+            num(b, "figure")
+        ),
+        BUCKET => format!("{BUCKET}:{}:{}", text(b, "unit"), text(&b["limit"], "name")),
+        HUB_STORE => format!("{HUB_STORE}:{}:{}", text(b, "store"), text(b, "level")),
+        // Two crossings can fall in one second, so `since` is no key.
+        "turns_at_limit" => format!("turns_at_limit:{}:{}", text(b, "host"), text(b, "turn")),
         other => format!("other:{other}"),
     };
     short(raw)
@@ -1557,6 +2029,47 @@ pub fn key(b: &Value) -> String {
 pub fn title(on: &str, b: &Value, repeat: bool) -> String {
     let prefix = if repeat { "stall still open" } else { "stall" };
     format!("{prefix}: {}", detail(on, b))
+}
+
+/// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
+/// `turns_at_limit` or the streams of `hub_store` do not fit there, they follow whole on a line
+/// of their own, as many as a channel takes with `link` and the longest message of the deputy.
+/// The rest is counted, for tasks with the command that shows all. The command of a `train_held`
+/// has its own line, whole.
+pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
+    let line = title(on, b, repeat);
+    let (field, heading, show, all): (_, _, fn(&Value) -> String, _) = match text(b, "kind") {
+        "train_held" => {
+            // One line by its schema. Its spaces can be part of an argument.
+            let command = hgl_ai_kit::redact::redact(text(b, "command"));
+            return format!("{}\nTo go on: {command}", shown(&line, max));
+        }
+        "turns_at_limit" => {
+            let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
+            ("tasks", "Tasks", task_display, all)
+        }
+        HUB_STORE => ("largest", "Largest streams", stream_display, "more".into()),
+        _ => return shown(&line, max),
+    };
+    let items = b[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() || shown(&line, usize::MAX).chars().count() <= max {
+        return shown(&line, max);
+    }
+    let mut bare = b.clone();
+    bare[field] = json!([]);
+    let mut out = format!("{}\n{heading}: ", shown(&title(on, &bare, repeat), max));
+    // With the blank line under the deputy's message, and "and N " before `all`.
+    let most = MOST_TEXT_BYTES.saturating_sub(link.len() + SAID_BYTES + 2 + all.len() + 30);
+    for (n, item) in items.iter().enumerate() {
+        let item = shown(&show(item), usize::MAX);
+        let comma = if n == 0 { "" } else { ", " };
+        if out.len() + comma.len() + item.len() > most {
+            out += &format!("{comma}and {} {all}", items.len() - n);
+            break;
+        }
+        out += &format!("{comma}{item}");
+    }
+    out
 }
 
 fn detail(on: &str, b: &Value) -> String {
@@ -1783,8 +2296,156 @@ fn detail(on: &str, b: &Value) -> String {
             num(b, "binding"),
             text(b, "since")
         ),
+        "version_drift" => {
+            let runs = |h: &Value| format!("{} {}", text(h, "host"), text(h, "version"));
+            format!(
+                "{} versions differ since {}: {}",
+                text(b, "unit"),
+                text(b, "since"),
+                joined(&b["hosts"], runs)
+            )
+        }
+        "test_queue_idle" => format!(
+            "{} test run(s) waiting on {} beside {} free slot(s) since {}",
+            num(b, "waiting"),
+            text(b, "host"),
+            num(b, "free"),
+            text(b, "since")
+        ),
+        "turns_at_limit" => {
+            let mut s = format!(
+                "{} turn(s) on {} ended at the time limit within {} (number reached {})",
+                num(b, "turns"),
+                text(b, "host"),
+                period(b["limit"]["seconds"].as_u64().unwrap_or_default()),
+                text(b, "since")
+            );
+            let tasks = joined(&b["tasks"], task_display);
+            if !tasks.is_empty() {
+                s += &format!(": {tasks}");
+            }
+            s
+        }
+        "train_held" => format!(
+            "{} train held by the red build limit since {}: {} spent, next step {}, limit {}",
+            text(b, "repo"),
+            text(b, "since"),
+            num(b, "spent"),
+            num(b, "next"),
+            num(b, "figure")
+        ),
+        BUCKET => {
+            let limit = &b["limit"];
+            let count = |v: &Value| grouped(v.as_u64().unwrap_or_default());
+            let (size, most) = match text(limit, "name") {
+                "bucket_keys" => (format!("{} keys", count(&b["keys"])), count(&limit["keys"])),
+                _ => {
+                    // Rounded up, so that it is never shown as the limit itself.
+                    let tenths = b["bytes"].as_u64().unwrap_or_default().div_ceil(GB / 10);
+                    (
+                        format!("{}.{} GB", grouped(tenths / 10), tenths % 10),
+                        format!("{} GB", count(&limit["gb"])),
+                    )
+                }
+            };
+            format!(
+                "{} bucket has {size} (limit {most}) since {}",
+                text(b, "unit"),
+                text(b, "since")
+            )
+        }
+        HUB_STORE => hub_store(b),
         other => format!("{other} on {on}"),
     }
+}
+
+fn stream_display(stream: &Value) -> String {
+    let (name, size) = stream_size(stream);
+    format!("{name} {size}")
+}
+
+/// A stream's name, and its size as it is shown.
+pub(crate) fn stream_size(stream: &Value) -> (String, String) {
+    let bytes = stream["bytes"].as_u64().unwrap_or_default();
+    (text(stream, "stream").to_owned(), size(bytes))
+}
+
+fn hub_store(b: &Value) -> String {
+    let mut out = hub_store_use(b);
+    let largest = joined(&b["largest"], stream_display);
+    if !largest.is_empty() {
+        out += &format!("; largest: {largest}");
+    }
+    out
+}
+
+/// A level of the hub's store without its streams.
+pub(crate) fn hub_store_use(b: &Value) -> String {
+    let count = |field: &str| b[field].as_u64().unwrap_or_default();
+    let (used, limit) = (count("used_bytes"), count("limit_bytes"));
+    // Rounded down, so that it never shows a share that is not reached.
+    let percent = u128::from(used) * 100 / u128::from(limit.max(1));
+    let growth = &b["growth_bytes_per_hour"];
+    let growth = match (growth.as_u64(), growth.as_i64()) {
+        (Some(0), _) => "not growing".to_owned(),
+        (Some(n), _) => format!("grows {} an hour", size(n)),
+        (None, Some(n)) => format!("shrinks {} an hour", size(n.unsigned_abs())),
+        (None, None) => "growth not measured yet".to_owned(),
+    };
+    let mut out = format!(
+        "hub {} store {}: {percent}% of {} used, {growth}",
+        text(b, "store"),
+        text(b, "level"),
+        size(limit)
+    );
+    match b["hours_left"].as_u64() {
+        Some(_) if used >= limit => out += ", full",
+        Some(0) => out += ", less than 1h left",
+        Some(hours) => out += &format!(", {}h left", grouped(hours)),
+        None => {}
+    }
+    out
+}
+
+/// `bytes` in the largest decimal unit that it fills, to the nearest tenth.
+fn size(bytes: u64) -> String {
+    let units = [(GB, "GB"), (1_000_000, "MB"), (1000, "kB")];
+    let Some((unit, name)) = units.into_iter().find(|(unit, _)| bytes >= *unit) else {
+        return format!("{bytes} B");
+    };
+    let tenths = bytes.saturating_add(unit / 20) / (unit / 10);
+    format!("{}.{} {name}", grouped(tenths / 10), tenths % 10)
+}
+
+/// `n` with a comma before each group of three digits.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn task_display(task: &Value) -> String {
+    format!("{}#{}", text(task, "repo"), num(task, "issue"))
+}
+
+/// Seconds in the largest unit that has them whole, as `parse_duration` reads them.
+fn period(seconds: u64) -> String {
+    match seconds {
+        s if s > 0 && s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s > 0 && s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+fn joined(v: &Value, show: impl Fn(&Value) -> String) -> String {
+    let items = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    items.iter().map(show).collect::<Vec<_>>().join(", ")
 }
 
 fn joined_list(v: &Value) -> String {
@@ -1832,6 +2493,35 @@ mod tests {
         assert_eq!(rule_every_secs(&rules, "unread_inbox"), Some(7200));
         assert_eq!(rule_every_secs(&rules, "ready_stalled"), None);
         assert_eq!(rule_every_secs(&json!({}), "disk"), None);
+    }
+
+    #[test]
+    fn numbers_are_grouped_by_thousands() {
+        for (n, want) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (283_566, "283,566"),
+            (2_021_160, "2,021,160"),
+        ] {
+            assert_eq!(grouped(n), want);
+        }
+    }
+
+    #[test]
+    fn sizes_are_in_the_largest_unit_that_they_fill() {
+        for (bytes, want) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1000, "1.0 kB"),
+            (1_250_000, "1.3 MB"),
+            (68_719_476_736, "68.7 GB"),
+            (1_234_000_000_000, "1,234.0 GB"),
+            // 18,446,744,073.7096 GB.
+            (u64::MAX, "18,446,744,073.7 GB"),
+        ] {
+            assert_eq!(size(bytes), want);
+        }
     }
 
     #[test]
@@ -2018,7 +2708,7 @@ mod tests {
         let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
         let mut ledger = Ledger::default();
         for n in 0..10_i64 {
-            let at = start + chrono::Duration::minutes(n);
+            let at = start + Duration::minutes(n);
             ledger.active.insert(
                 format!("k-{n:02}"),
                 ActiveStall {
@@ -2041,9 +2731,10 @@ mod tests {
                     first_seen: at,
                     last_seen: at,
                     seen_in_cycle: true,
+                    every_secs: None,
                     pushed: 1,
                     last_pushed: at,
-                    next_push: at + chrono::Duration::hours(1),
+                    next_push: at + Duration::hours(1),
                 },
             );
         }
@@ -2051,5 +2742,88 @@ mod tests {
         assert!(bytes(&ledger) <= 2500);
         assert!(ledger.active.contains_key("k-00"));
         assert!(ledger.dropped > 0);
+    }
+
+    #[test]
+    fn ready_wait_matches_watcher_pr_and_task_precedence() {
+        let none = Value::Null;
+        let pr_gate = json!({ "waits": { "on": "gate", "since": "20261220T115000Z" } });
+        let pr_review = json!({ "waits": { "on": "review", "since": "20261220T110000Z" } });
+        let pr_landing = json!({ "waits": { "on": "landing", "since": "20261220T113000Z" } });
+        let pr_none = json!({});
+
+        // Running PR gate backs a `landing` ready_stalled alarm and suppresses `review`.
+        assert_eq!(
+            ready_wait(&pr_gate, &none, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
+        assert_eq!(ready_wait(&pr_gate, &none, "review"), None);
+
+        // Task `open_waits` gate takes precedence over PR gate/review, and suppresses review.
+        let task_open_both = json!({
+            "open_waits": [
+                { "on": "review", "since": "20261220T120000Z" },
+                { "on": "gate", "since": "20261220T115900Z" }
+            ]
+        });
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_both, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115900Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_review, &task_open_both, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115900Z")
+        );
+        assert_eq!(ready_wait(&pr_review, &task_open_both, "review"), None);
+
+        // Task `open_waits` review uses its own `since` once the gate clears.
+        let task_open_review = json!({
+            "open_waits": [{ "on": "review", "since": "20261220T120000Z" }]
+        });
+        assert_eq!(
+            ready_wait(&pr_review, &task_open_review, "review").and_then(|w| w["since"].as_str()),
+            Some("20261220T120000Z")
+        );
+        assert_eq!(ready_wait(&pr_review, &task_open_review, "landing"), None);
+
+        // Empty `open_waits` clears review even when PR/task summaries name it, while PR
+        // landing/gate still counts for `landing`.
+        let task_open_empty = json!({
+            "waits": { "on": "review", "since": "20261220T110000Z" },
+            "open_waits": []
+        });
+        assert_eq!(ready_wait(&pr_review, &task_open_empty, "review"), None);
+        assert_eq!(
+            ready_wait(&pr_landing, &task_open_empty, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T113000Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_empty, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
+
+        // Legacy task without `open_waits`: task summary backs gate/review, PR gate takes
+        // precedence over task gate, and unrelated task wait does not hide PR review.
+        let task_legacy_gate = json!({ "waits": { "on": "gate", "since": "20261220T121000Z" } });
+        let task_legacy_review =
+            json!({ "waits": { "on": "review", "since": "20261220T110500Z" } });
+        let task_legacy_build = json!({ "waits": { "on": "build", "since": "20261220T111000Z" } });
+        assert_eq!(
+            ready_wait(&pr_review, &task_legacy_gate, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T121000Z")
+        );
+        assert_eq!(ready_wait(&pr_review, &task_legacy_gate, "review"), None);
+        assert_eq!(
+            ready_wait(&pr_gate, &task_legacy_gate, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_none, &task_legacy_review, "review").and_then(|w| w["since"].as_str()),
+            Some("20261220T110500Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_review, &task_legacy_build, "review").and_then(|w| w["since"].as_str()),
+            Some("20261220T110000Z")
+        );
     }
 }

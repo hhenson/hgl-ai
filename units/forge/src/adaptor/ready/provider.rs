@@ -43,6 +43,7 @@ pub(super) async fn tip(repo: &ForgejoForge, branch: &str, gone: Cause) -> Resul
     let rows = repo
         .get_opt("branch ref", &format!("{api}/git/refs/{suffix}"), MAX_JSON)
         .await
+        .inspect_err(crate::adaptor::read::remember)
         .map_err(|_| unread("a branch"))?
         .ok_or_else(absent)?;
     // Forgejo returns a prefix search, even for a full branch name.
@@ -453,7 +454,7 @@ impl Ready<'_> {
         }
         let body = json!({
             "title": format!("Task #{}",intent.issue),
-            "body":intent.body(closing),
+            "body":intent.body(closing, self.work.said.as_deref()),
             "head":intent.branch,
             "base":intent.base
         });

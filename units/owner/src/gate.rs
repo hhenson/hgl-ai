@@ -57,7 +57,7 @@ use crate::{
 /// `<thread>.<proposal>` ([`Proposed`]).
 pub(crate) const PROPOSED: &str = "doc.owner.proposed.";
 /// `<thread>.<proposal>`: an act on its way ([`Doing`]).
-const DOING: &str = "doc.owner.doing.";
+pub(crate) const DOING: &str = "doc.owner.doing.";
 /// `<thread>.<proposal>`: an act that the operator's close ended ([`Gone`]).
 const GONE: &str = "doc.owner.gone.";
 /// `<act>`: what was done at once today ([`Count`]).
@@ -209,10 +209,6 @@ enum Out {
     Decision {
         decision: Decision,
         event: Value,
-        /// The last place among the events before the decision's event was first published: it is
-        /// looked for after it ([`store::published`]). `None`: written before this was kept.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after: Option<u64>,
     },
 }
 
@@ -538,7 +534,7 @@ pub(crate) async fn whole(hub: &dyn Hub, t: &mut Thread) -> Result<()> {
 // ---- What the deputy proposes ----
 
 /// Refused unless `msg` is from the bridge of the deputy's host, sent for that role.
-fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refused> {
+pub(crate) fn from_deputy(rules: &Value, msg: &Message) -> std::result::Result<String, Refused> {
     let env = &msg.env;
     let name = store::deputy_name(rules).ok_or_else(|| refuse("the rules have no deputy"))?;
     let host = rules["deputy"]["host"].as_str().unwrap_or_default();
@@ -1013,11 +1009,7 @@ async fn decision(hub: &dyn Hub, t: &Thread, s: &Proposed, id: &str) -> Result<O
     after.decisions.push(decision.clone());
     let event = store::decided(hub, &ev, t, &after).await?;
     let event = event.ok_or_else(|| refuse("it is no decision"))?;
-    Ok(Out::Decision {
-        decision,
-        event,
-        after: None,
-    })
+    Ok(Out::Decision { decision, event })
 }
 
 /// Show the card of the landing `s` again with the head `now`: a new proposal that waits for a
@@ -1129,10 +1121,7 @@ async fn begin(
                             body["tapped"] = json!(true);
                         }
                     }
-                    if let Out::Decision { after, .. } = &mut out {
-                        *after = Some(hub.events_tail().await?.seq);
-                    }
-                    let mut doing = Doing {
+                    let doing = Doing {
                         by,
                         user,
                         id: act,
@@ -1144,9 +1133,6 @@ async fn begin(
                     } else if let Some(there) = read::<Doing>(hub, &name).await? {
                         (there, true)
                     } else {
-                        if let Out::Decision { after, .. } = &mut doing.out {
-                            *after = None;
-                        }
                         (doing, true)
                     }
                 }
@@ -1178,8 +1164,11 @@ async fn begin(
     };
     let now = step(hub, thread, id, &Step::Begin(made), limits).await?;
     if now.state != ProposalState::Doing {
-        // It has its end, so nothing goes out any more.
-        forget(hub, &name).await?;
+        // It has its end, so nothing goes out any more. The question of its tap can be open, and
+        // [`send`] deletes the document after that.
+        if !(resumed && was_taken(now.state) && judged_by_its_tap(s, &doing)) {
+            forget(hub, &name).await?;
+        }
         return Ok(not_asked(thread, &now));
     }
     tell(hub, thread, id, &doing, resumed, limits).await?;
@@ -1245,7 +1234,6 @@ async fn tell(
                 answer: false,
                 model: None,
                 proposal: Some(id.to_owned()),
-                after: None,
             };
             create(hub, &format!("{NOTE}{}", doing.id), &carried).await?;
             let mut draft = Draft::new("note.said", note.body.clone()).id(&doing.id);
@@ -1254,11 +1242,7 @@ async fn tell(
             }
             hub.send_note_to(&note.seat, draft).await?;
         }
-        Out::Decision {
-            decision,
-            event,
-            after,
-        } => {
+        Out::Decision { decision, event } => {
             if let Some(older) = &decision.replaces {
                 let newer = DecisionRef {
                     thread: thread.to_owned(),
@@ -1267,9 +1251,8 @@ async fn tell(
                 store::replace(hub, older, &newer, limits).await?;
             }
             let event_id = derived("event", &doing.id);
-            let after = after.unwrap_or_default();
             let seq = match resumed {
-                true => store::published(hub, DECIDED, &event_id, after).await?,
+                true => store::published(hub, DECIDED, &event_id).await?,
                 false => None,
             };
             let seq = match seq {
@@ -1302,6 +1285,36 @@ async fn end(
     how: std::result::Result<Option<Change>, String>,
     limits: &Limits,
 ) -> Result<()> {
+    record_end(hub, thread, id, doing, how, limits).await?;
+    forget(hub, &doing_name(thread, id)).await
+}
+
+/// [`end`] of what [`send`] sent. The document of a rule that is [`judged_by_its_tap`] stays until
+/// the question of its tap is over: by it another instance asks that again after a stop.
+async fn end_sent(
+    hub: &dyn Hub,
+    thread: &str,
+    s: &Proposed,
+    doing: &Doing,
+    how: std::result::Result<Option<Change>, String>,
+    limits: &Limits,
+) -> Result<()> {
+    let id = &s.proposal.id;
+    match judged_by_its_tap(s, doing) {
+        true => record_end(hub, thread, id, doing, how, limits).await,
+        false => end(hub, thread, id, doing, how, limits).await,
+    }
+}
+
+/// Write the end of an act on the record.
+async fn record_end(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    doing: &Doing,
+    how: std::result::Result<Option<Change>, String>,
+    limits: &Limits,
+) -> Result<()> {
     let (state, change, reason) = match how {
         Ok(change) => (ProposalState::Done, change, None),
         Err(why) => (ProposalState::Refused, None, Some(why)),
@@ -1315,7 +1328,7 @@ async fn end(
         change,
     };
     step(hub, thread, id, &Step::End(&end), limits).await?;
-    forget(hub, &doing_name(thread, id)).await
+    Ok(())
 }
 
 /// Delete the document of an act that has its end.
@@ -1614,7 +1627,7 @@ async fn stale(
     let leave = match row(&rules, s).and_then(|leave| free.map(|()| leave)) {
         Ok(leave) => leave,
         Err(why) => {
-            end(hub, thread, id, doing, Err(why.0), limits).await?;
+            end_sent(hub, thread, s, doing, Err(why.0), limits).await?;
             return Ok(Sent::Ended);
         }
     };
@@ -2174,7 +2187,8 @@ impl Work {
                     }
                     Err(e) => {
                         self.late().insert(LIST.into(), e.to_string());
-                        held.insert(LIST.into(), clock.now() + live.refresh().act_wait());
+                        let wait = live.effective(hub).await.act_wait();
+                        held.insert(LIST.into(), clock.now() + wait);
                     }
                 }
             }
@@ -2195,7 +2209,8 @@ impl Work {
                     };
                     if let Some(why) = why {
                         tracing::warn!(act = name, %why, "an act has no end yet");
-                        held.insert(name.clone(), clock.now() + live.refresh().act_wait());
+                        let wait = live.effective(hub).await.act_wait();
+                        held.insert(name.clone(), clock.now() + wait);
                         self.late().insert(name, why);
                     } else {
                         self.late().remove(&name);
@@ -2320,17 +2335,17 @@ fn is_late(reply: &Reply) -> bool {
 
 /// Send what is on its way, as it was written down.
 async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent> {
-    let tuning = live.refresh();
+    let tuning = live.effective(hub).await;
     let limits = &tuning.limits();
+    let until = hub.clock().now() + tuning.act_wait();
     // The state before the act: one that is left over is then seen as that also where the
     // owner taps again meanwhile.
     let now = thread_doc(hub, thread).await?;
     let now = now.and_then(|(t, _)| t.proposal(id).map(|p| p.state));
     let name = doing_name(thread, id);
-    // An end is final. The document goes unread, since one that cannot be read is ended so.
-    if now.is_some_and(ProposalState::ended) {
-        forget(hub, &name).await?;
-        return Ok(Sent::Ended);
+    // An end is final. The document goes, also one that cannot be read.
+    if let Some(now) = now.filter(|now| now.ended()) {
+        return clear_up(hub, thread, id, now, until).await;
     }
     let doing = match read::<Doing>(hub, &name).await {
         Ok(Some(doing)) => doing,
@@ -2369,11 +2384,8 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         Some(ProposalState::Doing) => {}
         // The record does not say so yet: what let it through comes again, and goes on with it.
         None | Some(ProposalState::Waiting) => return Ok(Sent::Ended),
-        // The unit was stopped before the document went. Nothing goes out any more.
-        Some(_) => {
-            forget(hub, &name).await?;
-            return Ok(Sent::Ended);
-        }
+        // The unit was stopped before the document went. The act goes out no more.
+        Some(now) => return clear_up(hub, thread, id, now, until).await,
     }
     let (draft, body) = match &doing.out {
         Out::Write { body } => (Draft::new(WRITE, body.clone()).v(WRITE_V), body),
@@ -2393,26 +2405,78 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
             return Ok(Sent::Ended);
         }
     };
-    let until = hub.clock().now() + tuning.act_wait();
     let act = asks(hub, thread, &s, &doing, draft, until, limits);
-    let tapped = doing.by == Leave::Tap && s.proposal.act == Act::Rule;
-    // A button has no card that is counted.
-    if !tapped || s.button || s.since.free.is_some() {
+    if !judged_by_its_tap(&s, &doing) {
         return act.await;
     }
     // Only the cards are counted by it, so the act waits for no part of it.
-    let question = needs_a_tap(hub, thread, id, &doing, body, until);
+    let question = async {
+        match s.since.free {
+            None => needs_a_tap(hub, thread, id, &doing, body, until).await,
+            Some(_) => None,
+        }
+    };
     tokio::pin!(act, question);
-    let sent = tokio::select! {
+    let (sent, refused) = tokio::select! {
         // The question goes first: after the change it has no answer.
         biased;
-        () = &mut question => return act.await,
-        sent = &mut act => sent?,
+        refused = &mut question => (act.await?, Some(refused)),
+        sent = &mut act => (sent?, None),
     };
     if matches!(sent, Sent::Ended) {
-        question.await;
+        let refused = match refused {
+            Some(refused) => refused,
+            None => question.await,
+        };
+        if let Some(at) = refused {
+            // The record has the change by now.
+            refused_before(hub, thread, id, &doing, body, at).await;
+        }
+        forget(hub, &name).await?;
     }
     Ok(sent)
+}
+
+/// Whether the card of `doing` is counted by whether its change needed the tap. A button has no
+/// card that is counted.
+fn judged_by_its_tap(s: &Proposed, doing: &Doing) -> bool {
+    doing.by == Leave::Tap && s.proposal.act == Act::Rule && !s.button
+}
+
+/// Whether an act in the state `now` was let through and has its end.
+fn was_taken(now: ProposalState) -> bool {
+    matches!(now, ProposalState::Done | ProposalState::Refused)
+}
+
+/// Delete the document of an act that has its end, `now`. Where a stop came before it was written
+/// down whether a rule needed its tap, that is asked again first, until `until`. It is the same
+/// request, so the hub gives the reply from before the change. One that goes out only now is answered
+/// by later rules, and says nothing ([`needs_a_tap`]).
+async fn clear_up(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    now: ProposalState,
+    until: Time,
+) -> Result<Sent> {
+    let name = doing_name(thread, id);
+    if was_taken(now) {
+        let doing = match read::<Doing>(hub, &name).await {
+            Err(Error::Hub(HubError::Invalid(_))) => None,
+            doing => doing?,
+        };
+        if let Some(doing) = doing
+            && let Out::Rule { body } = &doing.out
+            && let Some(s) = known(hub, thread, id).await?
+            && judged_by_its_tap(&s, &doing)
+            && s.since.free.is_none()
+            && s.tries <= doing.tries
+        {
+            needs_a_tap(hub, thread, id, &doing, body, until).await;
+        }
+    }
+    forget(hub, &name).await?;
+    Ok(Sent::Ended)
 }
 
 /// Send the request `draft` of `doing`, and go on with its answer.
@@ -2480,12 +2544,14 @@ async fn asks(
         },
         State::Done => change(doing, body, &value, at).map(Some),
     };
-    end(hub, thread, id, doing, how, limits).await?;
+    end_sent(hub, thread, s, doing, how, limits).await?;
     Ok(Sent::Ended)
 }
 
 /// Ask whether the change `body` of `doing` needs the owner's tap, and write that down. Where that
-/// fails it is not known, and nothing else comes of it.
+/// fails it is not known, and nothing else comes of it. `Some`: when the hub took a refusal of which
+/// it is not shown yet that it is of the rules that the change was made for. The end of the act can
+/// show it.
 async fn needs_a_tap(
     hub: &dyn Hub,
     thread: &str,
@@ -2493,14 +2559,77 @@ async fn needs_a_tap(
     doing: &Doing,
     body: &Value,
     until: Time,
-) {
+) -> Option<Time> {
     match without_a_tap(hub, doing, body, until).await {
-        Ok(Some(free)) => judged(hub, thread, id, doing, free).await,
-        Ok(None) => {}
+        Ok(Said::Free) => judged(hub, thread, id, doing, true).await,
+        Ok(Said::Needs(at)) => {
+            if !refused_before(hub, thread, id, doing, body, at).await {
+                return Some(at);
+            }
+        }
+        Ok(Said::Nothing) => {}
+        Err(e) => not_known(thread, id, &e),
+    }
+    None
+}
+
+fn not_known(thread: &str, id: &str, e: &Error) {
+    tracing::warn!(thread, proposal = id, %e, "whether a rule needs a tap is not known");
+}
+
+/// Write down that the change of `doing` needs the tap, where the refusal that the hub took at `at`
+/// is shown to be of the rules that it was made for; whether it is.
+async fn refused_before(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    doing: &Doing,
+    body: &Value,
+    at: Time,
+) -> bool {
+    match before_a_change(hub, thread, doing, body, at).await {
+        Ok(true) => judged(hub, thread, id, doing, false).await,
+        Ok(false) => return false,
         Err(e) => {
-            tracing::warn!(thread, proposal = id, %e, "whether a rule needs a tap is not known");
+            not_known(thread, id, &e);
+            return false;
         }
     }
+    true
+}
+
+/// Whether the reply that the hub took at `at` is of the rules at the revision that `body` names. A
+/// refusal does not say of which it is. It is of those where they are the rules of now still, or
+/// where the change of `doing`, which only they could take, came after it. The two are in streams of
+/// their own, so only the hub's times order them, and one and the same time says nothing.
+async fn before_a_change(
+    hub: &dyn Hub,
+    thread: &str,
+    doing: &Doing,
+    body: &Value,
+    at: Time,
+) -> Result<bool> {
+    let (_, now) = rules(hub).await?;
+    if body["if_revision"].as_u64() == Some(now) {
+        return Ok(true);
+    }
+    let Some((t, _)) = thread_doc(hub, thread).await? else {
+        return Ok(false);
+    };
+    let change = t.changes.iter().find(|c| c.id == doing.id);
+    let Some(revision) = change.and_then(|c| c.revision) else {
+        return Ok(false);
+    };
+    let made = hub.doc_get_at(RULES, Revision(revision)).await?;
+    Ok(made.is_some_and(|made| at < made.created))
+}
+
+/// What unit rules says of a change without the owner's tap.
+enum Said {
+    Free,
+    /// It needs one. When the hub took that reply.
+    Needs(Time),
+    Nothing,
 }
 
 /// Write down whether unit rules takes the change of `doing` without a tap, unless its card was
@@ -2514,19 +2643,14 @@ async fn judged(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, free: bool
     mark_for_the_count(hub, thread, id, set).await;
 }
 
-/// Whether unit rules would take the change `body` without the owner's tap; `None` where it does
-/// not say. It alone knows, and says so only of a request without one. So it is asked for the
-/// same change without the tap, on a revision that is over: it looks at the rights first, and
-/// then changes no rule, as the revision is stale.
-async fn without_a_tap(
-    hub: &dyn Hub,
-    doing: &Doing,
-    body: &Value,
-    until: Time,
-) -> Result<Option<bool>> {
+/// Whether unit rules would take the change `body` without the owner's tap. It alone knows, and says
+/// so only of a request without one. So it is asked for the same change without the tap, on a
+/// revision that is over: it looks at the rights first, and then changes no rule, as the revision is
+/// stale.
+async fn without_a_tap(hub: &dyn Hub, doing: &Doing, body: &Value, until: Time) -> Result<Said> {
     let read = body["if_revision"].as_u64();
     let Some(over) = read.and_then(|n| n.checked_sub(1)) else {
-        return Ok(None);
+        return Ok(Said::Nothing);
     };
     let mut body = body.clone();
     body["if_revision"] = json!(over);
@@ -2536,23 +2660,25 @@ async fn without_a_tap(
     let id = format!("{}{UNTAPPED}", doing.request());
     let draft = Draft::new(SET, body).v(SET_V).id(id);
     let Answer::Reply(m) = hub.request(draft, until).await? else {
-        return Ok(None);
+        return Ok(Said::Nothing);
     };
     let Some((_, reply)) = Reply::of(&m.body) else {
-        return Ok(None);
+        return Ok(Said::Nothing);
     };
     let value = reply.value.unwrap_or_default();
     Ok(match reply.state {
-        State::Refused if value["needs"] == "tap" => Some(false),
+        State::Refused if value["needs"] == "tap" => {
+            m.accepted_at().map_or(Said::Nothing, Said::Needs)
+        }
         // Of the rules that the change was made for, and no later ones.
         State::Done if value["state"] == "stale" && value["stale"]["current"].as_u64() == read => {
-            Some(true)
+            Said::Free
         }
         // The key had the value already. At a later revision it can be from the change itself.
         State::Done if value["state"] == "unchanged" && value["revision"].as_u64() == read => {
-            Some(true)
+            Said::Free
         }
-        _ => None,
+        _ => Said::Nothing,
     })
 }
 

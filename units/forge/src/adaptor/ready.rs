@@ -22,6 +22,7 @@ mod queue;
 mod refusals;
 mod refused;
 mod rows;
+mod said;
 mod unproved;
 mod worker;
 pub(super) use claims::Claims;
@@ -86,6 +87,9 @@ struct Intent {
     marker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing_edit: Option<closing::Edit>,
+    /// Of the parts with the author's words.
+    #[serde(default, skip_serializing_if = "said::Numbers::none")]
+    numbers: said::Numbers,
     // A missing flag (including an older claim) is uncertain. Only the
     // claimant can restore it, with proof that no PR was created.
     #[serde(default)]
@@ -279,16 +283,17 @@ impl Intent {
         Some(Rejected { ready, refusal })
     }
 
-    /// Of the create that is sent now, with the Ready's closing block if it names one. The
-    /// landing closes the task's issue if the pull request still says so then.
-    fn body(&self, closing: Option<&str>) -> String {
+    /// Of the create that is sent now, with the Ready's closing block if it names one and
+    /// its author's words. The landing closes the task's issue if the pull request still
+    /// says so then.
+    fn body(&self, closing: Option<&str>, said: Option<&str>) -> String {
         let generated = self.text("Closes", self.starts.len());
-        match closing {
-            Some(block) => {
-                let marker = generated.lines().last().unwrap_or_default();
-                format!("{block}{marker}")
-            }
-            None => generated,
+        let (block, marker) = generated.split_once("\n\n").unwrap_or_default();
+        let block = closing.map_or_else(|| format!("{block}\n\n"), str::to_owned);
+        let after = format!("\n\n{marker}");
+        match said.and_then(|said| self.part(said::FIRST, said, &block, &after)) {
+            Some(part) => format!("{block}{part}{after}"),
+            None => format!("{block}{marker}"),
         }
     }
 
@@ -584,6 +589,9 @@ struct Work {
     pr: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing: Option<Vec<String>>,
+    /// What its author wrote ([`said::of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
     /// Its place in EVT. One queued before this was saved has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<u64>,
@@ -734,6 +742,7 @@ async fn checked(
             ),
         ));
     }
+    let text = msg.body["text"].as_str().unwrap_or_default();
     let mut work = Work {
         repo: repo.clone(),
         issue,
@@ -744,7 +753,11 @@ async fn checked(
         id: msg.env.id.clone(),
         head: head.to_owned(),
         pr: about.pr,
-        closing: closing::lines(msg.body["text"].as_str().unwrap_or_default(), issue),
+        closing: closing::lines(text, issue),
+        // A pin updater writes nothing.
+        said: (sender == IMPL)
+            .then(|| said::of(&msg.body, head, issue))
+            .flatten(),
         place: (msg.place.stream == EVENTS).then_some(msg.place.seq),
     };
     work.assignment = assignment_id(ingress, &work, row.writer_id);
@@ -839,6 +852,36 @@ pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u
     Ok(bound.collect())
 }
 
+pub(super) async fn indexed(ingress: &Ingress) -> crate::Result<Vec<(String, u64, u64)>> {
+    if let Some(bound) = ingress.claims.bindings() {
+        return Ok(bound);
+    }
+    // Risk can load independently. Only Ready starts tracking claimed branches.
+    bindings(ingress.hub.as_ref()).await
+}
+
+pub(super) async fn bound_issue(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+) -> crate::Result<Option<u64>> {
+    let full = repo.full(&repo.repo);
+    let issue = match ingress.claims.issue(full.clone(), pr) {
+        Some(issue) => issue,
+        None => bindings(hub)
+            .await?
+            .into_iter()
+            .find(|b| b.0 == full && b.1 == pr)
+            .map(|b| b.2),
+    };
+    let Some(issue) = issue else { return Ok(None) };
+    let verified = is_bound(hub, repo, pr, issue)
+        .await
+        .map_err(|_| crate::invalid("cannot verify landing binding"))?;
+    Ok(verified.then_some(issue))
+}
+
 /// Before the first event: the tasks in hand and their queued Readies.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     claims::load(ingress).await?;
@@ -852,14 +895,15 @@ pub(super) async fn is_bound(
     pr: u64,
     issue: u64,
 ) -> std::result::Result<bool, hgl_ai_kit::HubError> {
-    let doc = hub.doc_get(&binding_key(&repo.repo, issue)).await?;
-    Ok(doc.is_some_and(|doc| {
-        serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
-            intent.repository == repo.full(&repo.repo)
-                && intent.issue == issue
-                && intent.prs().any(|own| own == pr)
-        })
-    }))
+    let key = binding_key(&repo.repo, issue);
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    let intent = serde_json::from_value::<Intent>(doc.value)
+        .map_err(|_| hgl_ai_kit::HubError::Invalid(format!("invalid task binding {key}")))?;
+    Ok(intent.repository == repo.full(&repo.repo)
+        && intent.issue == issue
+        && intent.prs().any(|own| own == pr))
 }
 
 // Publication commits after the PR binding. Use the original task only
@@ -1370,11 +1414,18 @@ async fn publish(
             if let Some(block) = closing.as_deref() {
                 intent.create_closing(block);
             }
+            if work.said.is_some() {
+                intent.known_edit();
+            }
             let last_sent = intent.sent.replace(hub.clock().now());
             let last_dispatched = intent.dispatched_at.take();
             if again {
                 // The first one can still have made a pull request, so its tips stay.
                 intent.starts.push(intent.tips.len());
+            }
+            if let Some(said) = work.said.as_deref() {
+                let body = intent.body(closing.as_deref(), Some(said));
+                intent.created(&body);
             }
             let claim = match hub.doc_update(&key, json!(intent), available).await {
                 Ok(claim) => {
@@ -1528,29 +1579,53 @@ async fn publish(
             "main, the branch and the pull request are not at one state yet",
         ));
     }
-    if let Some(block) = closing.as_deref()
-        && let Some((edit, body)) = intent.edit_closing(&pull, block)?
+    let change = intent.edited(&pull, closing.as_deref(), work.said.as_deref())?;
+    if let Some(closing::Change {
+        edit,
+        numbers,
+        body,
+    }) = change
     {
-        intent.closing_edit = Some(edit);
-        revision = hub
-            .doc_update(&key, json!(intent), revision)
-            .await
-            .map_err(|_| hub_away())?;
+        let changed = edit.is_some() || numbers.is_some();
+        if edit.is_some() {
+            intent.closing_edit = edit;
+        }
+        let earlier = numbers.map(|numbers| std::mem::replace(&mut intent.numbers, numbers));
+        if !intent.known_edit() || changed {
+            revision = hub
+                .doc_update(&key, json!(intent), revision)
+                .await
+                .map_err(|_| hub_away())?;
+        }
         // The forge has no conditional edit: no hub round trip between this read and
         // the write.
         if let Some(held) = held.as_deref_mut() {
             held.writing().await?;
         }
-        let current = ready.current(&intent, number).await?;
-        if current["body"] != pull["body"]
-            || current["base"]["sha"] != base
-            || current["head"]["sha"] != head
-        {
-            return Err(retry(
+        let current = ready.current(&intent, number).await;
+        let unsent = match current {
+            Ok(current)
+                if current["body"] == pull["body"]
+                    && current["base"]["sha"] == base
+                    && current["head"]["sha"] == head =>
+            {
+                None
+            }
+            Ok(_) => Some(retry(
                 "the pull request changed before updating its description",
-            ));
+            )),
+            Err(stop) => Some(stop),
+        };
+        if let Some(stop) = unsent {
+            // Nothing was sent, so the part that is there stays the last one. If this is
+            // lost, the next attempt adds the words.
+            if let Some(earlier) = earlier {
+                intent.numbers = earlier;
+                let _ = hub.doc_update(&key, json!(intent), revision).await;
+            }
+            return Err(stop);
         }
-        ready.write_closing(number, &body).await?;
+        ready.write_body(number, &body).await?;
         if let Some(held) = held.as_deref_mut() {
             held.written().await?;
         }
@@ -1589,6 +1664,8 @@ async fn publish(
         intent.starts.clear();
         intent.rejected = None;
         intent.passing = passing;
+        // Include a commit whose reply is lost. Landings verify the document.
+        ingress.claims.index(&intent);
         revision = hub
             .doc_update(&key, json!(intent), revision)
             .await
@@ -1596,8 +1673,19 @@ async fn publish(
     }
     // Where the save failed, the next attempt at the evidence asks the hub.
     binding.saved();
+    let waiting = if progress.anchor.is_none() {
+        ingress.anchors.waiting((name.clone(), number))
+    } else {
+        Ok(false)
+    };
+    if waiting == Ok(true) {
+        return Err(retry("the first read of the branch history is pending"));
+    }
     *proving = true;
-    let found = sync::current_position(repo, number, &pull, &progress, moved, None).await;
+    let found = match waiting {
+        Ok(_) => sync::current_position(repo, number, &pull, &progress, moved, None).await,
+        Err(failure) => Err(failure),
+    };
     let sync::Position {
         push: position,
         updates,

@@ -4,6 +4,8 @@
 mod adaptor;
 #[path = "live/dates.rs"]
 mod dates;
+#[path = "../src/service/tests/forward.rs"]
+mod forward;
 #[path = "live/jetstream.rs"]
 mod jetstream;
 #[path = "live/pending.rs"]
@@ -16,7 +18,7 @@ mod service;
 use anyhow::Result;
 use hgl_ai_kit::clock::Time;
 use hgl_ai_lander::{
-    git::{CommitIdentity, GitEndpoint, GitWorkspace},
+    git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed},
     landing::{MAIN, MARK, Remotes, Staged},
 };
 
@@ -147,44 +149,44 @@ impl Rig {
 
     /// The push of an attempt that binds one place, without the journal.
     async fn push(&self, remote: &Remotes, staged: &Staged, mark: &str) -> Result<String> {
-        push(remote, staged, mark, &self.receiver, &self.visit).await
+        let (next, _, pushed) = self.push_attempt(remote, staged, mark).await?;
+        anyhow::ensure!(pushed.taken, "{}", pushed.output);
+        Ok(next)
     }
-}
 
-async fn push(
-    remote: &Remotes,
-    staged: &Staged,
-    mark: &str,
-    receiver: &str,
-    visit: &str,
-) -> Result<String> {
-    let bound = Bound {
-        stream: "EVT".into(),
-        subject: "evt.forge.pr".into(),
-        after: 9,
-        created: Time::UNIX_EPOCH,
-    };
-    let land = Land {
-        repo: None,
-        issue: None,
-        pr: staged.pr,
-        base: staged.main.clone(),
-        head: staged.head.clone(),
-        visit: visit_of(visit, 34),
-        by: By::Rules,
-        evidence: Some(Evidence {
-            issues: vec![],
-            facts: "f".repeat(64),
-            hub: vec![bound],
-            settings: "0".repeat(64),
-        }),
-    };
-    remote.ready(staged, mark).await?;
-    let attempt = Attempt::new(receiver, &hgl_ai_kit::hub::new_id(), Some(land));
-    let next = remote.mark(mark, &attempt).await?;
-    let pushed = remote.land(staged, mark, &next).await?;
-    anyhow::ensure!(pushed.taken, "{}", pushed.output);
-    Ok(next)
+    async fn push_attempt(
+        &self,
+        remote: &Remotes,
+        staged: &Staged,
+        mark: &str,
+    ) -> Result<(String, String, Pushed)> {
+        let bound = Bound {
+            stream: "EVT".into(),
+            subject: "evt.forge.pr".into(),
+            after: 9,
+            created: Time::UNIX_EPOCH,
+        };
+        let land = Land {
+            repo: None,
+            issue: None,
+            pr: staged.pr,
+            base: staged.main.clone(),
+            head: staged.head.clone(),
+            visit: visit_of(&self.visit, 34),
+            by: By::Rules,
+            evidence: Some(Evidence {
+                issues: vec![],
+                facts: "f".repeat(64),
+                hub: vec![bound],
+                settings: "0".repeat(64),
+            }),
+        };
+        remote.ready(staged, mark).await?;
+        let attempt = Attempt::new(&self.receiver, &hgl_ai_kit::hub::new_id(), Some(land));
+        let next = remote.mark(mark, &attempt).await?;
+        let pushed = remote.land(staged, mark, &next).await?;
+        Ok((next, attempt.nonce, pushed))
+    }
 }
 
 #[tokio::test]
@@ -332,10 +334,11 @@ struct Peers {
 }
 static NO_ISSUES: std::sync::LazyLock<hgl_ai_lander::risk::Issues> =
     std::sync::LazyLock::new(Default::default);
+static NO_REPOSITORIES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 static HOLD_LABELS: std::sync::LazyLock<[String; 2]> =
     std::sync::LazyLock::new(|| ["hold", "freeze"].map(String::from));
 impl Peers {
-    fn gate(&self) -> Gate<'_> {
+    fn gate(&self) -> Gate<'_, Message> {
         *self.given.lock().unwrap() = self.events.clone();
         Gate {
             asked: Ok(&self.asked),
@@ -348,7 +351,10 @@ impl Peers {
             risk_wait: chrono::Duration::seconds(30),
             write_v5: false,
             write_scoped: false,
+            write_v9: &NO_REPOSITORIES,
             hold_labels: &|| HOLD_LABELS.to_vec(),
+            wait_labels: &[],
+            started: false,
             limits: Limits::default(),
             unit: "demo",
             rows: None,
@@ -522,7 +528,7 @@ trait Attempts {
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, Message>,
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()>;
 }
@@ -533,7 +539,7 @@ impl Attempts for Journal {
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, Message>,
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
         let read = gate.events.iter().map(|m| m.place.seq).max().unwrap();
@@ -542,7 +548,7 @@ impl Attempts for Journal {
             .await?
             .wait(gate)
             .await?;
-        self.dispatch(remote, staged, mark, gate, &proof, current, || read)
+        self.dispatch(remote, staged, mark, gate, &proof, || current(), || read)
             .await
     }
 }
@@ -987,16 +993,20 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             .await?;
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-        let first = std::cell::Cell::new(true);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let first = AtomicBool::new(true);
         let mut gate = peers.gate();
         // Simulate a changed exclusion on the second check, after saving
         // the attempt. The protected settings reader awaits #2645.
         let revoked = |sender: &str, seq| {
-            change == "revocation" && !first.get() && sender == "bridge.host-a" && seq <= 6
+            change == "revocation"
+                && !first.load(Ordering::Relaxed)
+                && sender == "bridge.host-a"
+                && seq <= 6
         };
         gate.revoked = &revoked;
         let position = async || {
-            if !first.replace(false) {
+            if !first.swap(false, Ordering::Relaxed) {
                 match change {
                     "tail" => return Ok(10),
                     "freeze" => {

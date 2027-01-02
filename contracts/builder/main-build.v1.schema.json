@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Common main build fields. Main_head is the primary main tip observed at admission. Checkout_sha equals head when present. Steps include reasons for skipped work.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/id"
+    },
+    "host": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/host"
+    },
+    "status": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/status"
+    },
+    "recipe_rev": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/recipe_rev"
+    },
+    "checkout_sha": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/checkout_sha"
+    },
+    "tree": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/tree"
+    },
+    "not_run_cause": {
+      "enum": [
+        "invalid-request",
+        "no-builder",
+        "ended"
+      ]
+    },
+    "main_head": {
+      "$ref": "../builder/summary.v1.schema.json#/properties/head"
+    },
+    "main_place": {
+      "description": "Where head and main_head stand on main's first-parent line, as the builder found it at admission. It is written with the admission and never added or changed later. Without it the order is unknown. See The place of a tested commit on main.",
+      "type": "object",
+      "properties": {
+        "line": {
+          "description": "The line on which the places count, from doc.builder.main-line.v1. Places of different lines are not comparable.",
+          "$ref": "../common/envelope.v1.schema.json#/properties/id"
+        },
+        "head": {
+          "description": "The place of head. Left out where head is an ancestor of main_head but not on its first-parent line. Reader check: at most main_head, equal to it if and only if both are the same commit, and never left out then.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "main_head": {
+          "description": "The place of main_head: the number of commits on its first-parent line from the root up to and with itself.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "line",
+        "main_head"
+      ]
+    },
+    "ask": {
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "$ref": "../builder/summary.v1.schema.json#/properties/steps/items",
+        "properties": {
+          "selection": {
+            "enum": []
+          },
+          "left_for": {
+            "enum": []
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "running",
+                  "pass",
+                  "fail"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "skipped",
+                  "not-run",
+                  "stopped"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          }
+        ]
+      }
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "handoff": {
+      "type": "object",
+      "properties": {
+        "run": {
+          "$ref": "../builder/summary.v1.schema.json#/properties/id"
+        },
+        "test_plan": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "../builder/summary.v1.schema.json#/properties/steps/items/properties/name"
+              },
+              "status": {
+                "enum": [
+                  "planned",
+                  "skipped"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "name",
+              "status"
+            ],
+            "oneOf": [
+              {
+                "properties": {
+                  "status": {
+                    "const": "planned"
+                  },
+                  "reason": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "status": {
+                    "const": "skipped"
+                  }
+                },
+                "required": [
+                  "reason"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "run",
+        "test_plan"
+      ]
+    },
+    "proof": {
+      "enum": []
+    },
+    "reused": {
+      "enum": []
+    },
+    "test": {
+      "enum": []
+    },
+    "tests": {
+      "enum": []
+    },
+    "worktree": {
+      "enum": []
+    },
+    "worktree_trigger": {
+      "enum": []
+    },
+    "packed": {
+      "$ref": "evt.builder.built.v2.schema.json#/properties/packed"
+    },
+    "resources": {
+      "$ref": "summary.v1.schema.json#/properties/resources"
+    }
+  },
+  "required": [
+    "id",
+    "host",
+    "status",
+    "ask",
+    "main_head",
+    "steps"
+  ],
+  "$ref": "main-scope.v1.schema.json"
+}

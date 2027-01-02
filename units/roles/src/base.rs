@@ -122,12 +122,12 @@ impl Base {
             places[key] = origin(commit, place);
         }
         let write = || -> anyhow::Result<()> {
-            let dir = state_dir(env)?;
-            crate::distil::prune(&dir);
             let file = kept_file(env, j)?;
+            let dir = file.parent().expect("layer file has a parent");
+            crate::distil::prune(env, dir);
             // Where the write fails, no older one may stand for this session.
             let _ = std::fs::remove_file(&file);
-            let mut new = tempfile::NamedTempFile::new_in(&dir)?;
+            let mut new = tempfile::NamedTempFile::new_in(dir)?;
             serde_json::to_writer(&mut new, &places)?;
             new.persist(file)?;
             Ok(())
@@ -165,7 +165,7 @@ fn kept_file(env: &Env, j: &Job) -> anyhow::Result<PathBuf> {
     let b = &j.binding;
     let session = json!([b.host, b.account, b.model, j.copy()]);
     let digest = Sha256::digest(session.to_string());
-    Ok(state_dir(env)?.join(format!("layers-{digest:x}.json")))
+    crate::distil::record_file(&state_dir(env)?, &format!("layers-{digest:x}.json"))
 }
 
 /// Null where nothing is kept: the session then has each layer from a place not known.
@@ -179,9 +179,19 @@ fn kept(env: &Env, j: &Job) -> Value {
 
 /// The base of a turn that has not read the rules yet.
 pub async fn start(env: &Env, j: &Job, control: &mut Control<'_>) -> Base {
+    let rules = read_rules(env, j, control).await;
+    load(env, j, rules, &[], control).await
+}
+
+pub async fn read_rules(
+    env: &Env,
+    j: &Job,
+    control: &mut Control<'_>,
+) -> std::result::Result<Value, String> {
     crate::groups::read(env, j, control).await;
-    let rules = crate::lines::rules(control).await;
-    load(env, j, rules.map_err(|e| e.to_string()), &[], control).await
+    crate::lines::rules(control)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn begin(j: &Job) -> Base {
@@ -223,11 +233,11 @@ pub async fn load(
     // The turn runs once, so nothing was set before.
     let _ = j.figures.set(rules["roles"].clone());
     if !rules.is_null() {
-        let hosts = rules["builder"]["test_slots"].as_object();
-        let mut hosts = hosts.into_iter().flat_map(|hosts| hosts.values());
-        let _ = j
-            .places
-            .set(hosts.any(|repos| repos[j.repo()].as_u64().is_some_and(|n| n > 0)));
+        let slots = &rules["builder"]["test_slots"];
+        let has = |repos: &Value| repos[j.repo()].as_u64().is_some_and(|n| n > 0);
+        let mut hosts = slots.as_object().into_iter().flat_map(|all| all.values());
+        let _ = j.places.set(hosts.any(has));
+        let _ = j.own_places.set(has(&slots[&j.binding.host]));
     }
     if !base.unknown() {
         base.layers = wanted(j, &rules, extra);
@@ -671,6 +681,7 @@ mod tests {
         assert_eq!(one.0, two.0);
         assert_ne!(one.1, two.1);
         let first = file(&|_| ()).1;
+        assert!(first.parent().unwrap().ends_with("expiring"));
         for other in [
             file(&|j| j.binding.host = "other".into()),
             file(&|j| j.binding.account = "other".into()),

@@ -33,6 +33,9 @@ enum Limit {
     Own(Option<Duration>),
 }
 
+/// How much of a command's stderr is kept, where its caller asks for it.
+const STDERR_KEPT: u64 = 4 << 10;
+
 /// A command line with optional environment, directory and input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
@@ -42,6 +45,7 @@ pub struct Cmd {
     pub cwd: Option<PathBuf>,
     output_limit: u64,
     time_limit: Limit,
+    keep_stderr: bool,
     pub input: Input,
 }
 
@@ -54,6 +58,7 @@ impl Cmd {
             cwd: None,
             output_limit: u64::MAX,
             time_limit: Limit::Usual,
+            keep_stderr: false,
             input: Input::Null,
         }
     }
@@ -77,7 +82,13 @@ impl Cmd {
         self.cwd = Some(d.into());
         self
     }
-    /// Maximum stdout and stderr retained per pipe.
+    /// Keep the start of its stderr, which is else dropped. It is anybody's text: the caller
+    /// shows only what it knows.
+    pub fn keep_stderr(mut self) -> Self {
+        self.keep_stderr = true;
+        self
+    }
+    /// The bytes that it may print on stdout. More is an error.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
         self
@@ -146,6 +157,7 @@ pub struct Output {
     pub stdout: String,
     /// Stdout was not UTF-8; `stdout` is its lossy representation.
     pub stdout_invalid: bool,
+    /// Empty unless the command keeps it ([`Cmd::keep_stderr`]).
     pub stderr: String,
 }
 
@@ -196,7 +208,11 @@ impl Cmd {
                 Input::Secret(_) => Stdio::piped(),
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if self.keep_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         if let Some(d) = &self.cwd {
             c.current_dir(d);
         }
@@ -277,6 +293,7 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
         .unwrap()
         .take(cmd.output_limit.saturating_add(1));
     let input = child.stdin.take();
+    let stderr = child.stderr.take();
     let mut bytes = vec![];
     let run = async {
         let write = async {
@@ -292,8 +309,17 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
             }
             child.wait().await
         };
-        let (status, ()) = tokio::try_join!(collect, write)?;
-        Ok::<_, io::Error>(status)
+        let keep = async {
+            let mut said = vec![];
+            if let Some(mut pipe) = stderr {
+                (&mut pipe).take(STDERR_KEPT).read_to_end(&mut said).await?;
+                // Read on, or the command waits for a reader.
+                tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+            }
+            Ok(said)
+        };
+        let (status, (), said) = tokio::try_join!(collect, write, keep)?;
+        Ok::<_, io::Error>((status, said))
     };
     let limit = match cmd.time_limit {
         Limit::Usual => Some(TIME_LIMIT),
@@ -304,10 +330,11 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
         None => Ok(run.await),
     };
     match result {
-        Ok(Ok(status)) => Ok(Output {
+        Ok(Ok((status, said))) => Ok(Output {
             code: status.code(),
             stdout_invalid: std::str::from_utf8(&bytes).is_err(),
             stdout: String::from_utf8_lossy(&bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&said).into_owned(),
             ..Output::default()
         }),
         other => {

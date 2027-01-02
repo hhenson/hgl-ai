@@ -1,6 +1,7 @@
 //! What a run's platform, processor and trigger leave out, and what that does
 //! to the steps that remain.
 use super::*;
+use crate::build::NotRunCause;
 use serde_json::json;
 
 const OTHER_ARCH: &str = if cfg!(target_arch = "x86_64") {
@@ -151,14 +152,89 @@ fn a_named_step_that_the_trigger_leaves_out_has_a_row() {
 fn a_named_step_for_another_processor_or_platform_is_refused() {
     let arch = format!("arch = ['{OTHER_ARCH}']");
     let this = std::env::consts::ARCH;
-    for (line, place) in [(arch.as_str(), this), ("platforms = ['macos']", "linux")] {
+    for (line, places) in [
+        (arch.as_str(), format!("not on {this} but on {OTHER_ARCH}")),
+        (
+            "platforms = ['macos', 'windows']",
+            "not on linux but on macos or windows".into(),
+        ),
+    ] {
         let s = named(line, Trigger::Full);
         assert_eq!(s.status, BuildStatus::NotRun);
         assert!(s.steps.is_empty());
-        let reason = s.reason.unwrap();
-        let want = format!("step \"night\" does not run on {place}");
-        assert!(reason.contains(&want), "{reason}");
+        assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
+        // `unit` is right, so only the list has it.
+        let want = format!(
+            "asking again with the same names cannot succeed: {places}: night; \
+             steps on linux {this}: unit"
+        );
+        assert_eq!(s.reason.unwrap(), want);
     }
+}
+
+/// hgl-ai#7431: `unit`, `night` by its trigger, `mac` elsewhere, and `names` asked for.
+fn asked(names: &[&str]) -> Summary {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n[[step]]\nname = 'unit'\nrun = 'unit'\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n\
+             [[step]]\nname = 'mac'\nrun = 'mac'\nplatforms = ['macos']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.only = Some(names.iter().map(|n| (*n).to_owned()).collect());
+    run(&build)
+}
+
+#[test]
+fn a_run_refuses_wrong_names_by_name_and_for_good() {
+    let here = format!(
+        "steps on linux {}: unit; only on nightly: night",
+        std::env::consts::ARCH
+    );
+    for (names, wrong) in [
+        (&["unti"][..], "no step unti"),
+        (&["mac"], "not on linux but on macos: mac"),
+        (&["unit", "unti"], "no step unti"),
+        (
+            &["unti", "unit", "mac", "nihgt"],
+            "no step unti, nihgt; not on linux but on macos: mac",
+        ),
+        (
+            &["night", "unti"],
+            "no step unti; left out by this run's trigger: night",
+        ),
+        (&["night"], "left out by this run's trigger: night"),
+    ] {
+        let s = asked(names);
+        assert_eq!(s.status, BuildStatus::NotRun, "{names:?}");
+        assert!(s.steps.is_empty(), "{names:?}");
+        assert_eq!(s.not_run_cause, Some(NotRunCause::InvalidRequest));
+        let want = format!("asking again with the same names cannot succeed: {wrong}; {here}");
+        assert_eq!(s.reason.unwrap(), want);
+    }
+    for names in [&["unit"][..], &["unit", "night"]] {
+        let s = asked(names);
+        assert_eq!((s.status, s.not_run_cause), (BuildStatus::Pass, None));
+    }
+}
+
+#[test]
+fn a_run_without_names_that_has_no_step_here_blames_no_request() {
+    let mut build = scoped("platforms = ['macos']");
+    build.recipe.steps.truncate(1);
+    let s = run(&build);
+    assert_eq!((s.status, s.not_run_cause), (BuildStatus::NotRun, None));
+    assert_eq!(
+        s.reason.as_deref(),
+        Some("no matching test plan for this platform")
+    );
+
+    // An explicit empty plan is complete, with a known count of zero.
+    build.opts.plan = Some(Vec::new());
+    let s = run(&build);
+    assert_eq!((s.status, s.total_steps), (BuildStatus::Pass, Some(0)));
+    assert!(s.steps.is_empty());
 }
 
 #[test]
@@ -477,4 +553,64 @@ fn ready_records_train_work_and_gate_reports_its_failure() {
         assert_eq!(s.status, BuildStatus::NotRun);
         assert!(s.reason.unwrap().contains(reason));
     }
+}
+
+#[test]
+fn a_fixed_main_has_a_row_for_each_step_and_counts_only_cases_that_it_saw() {
+    use StepStatus::{Fail, Pass, Skipped};
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n\
+             [[step]]\nname = 'crash'\nrun = 'crash'\nparser = 'cargo'\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n\
+             [[step]]\nname = 'mac'\nrun = 'mac'\nplatforms = ['macos']\n\
+             [[step]]\nname = 'cases'\nrun = 'cases'\nparser = 'cargo'\non = ['main']\n\
+             [[step]]\nname = 'quiet'\nrun = 'quiet'\n",
+        )
+        .unwrap(),
+    );
+    build.opts.release = true;
+    build.opts.keep_going = true;
+    build.opts.main = serde_json::from_value(json!([
+        {"name":"crash","status":"planned"},
+        {"name":"night","status":"skipped","reason":"for the night"},
+        {"name":"mac","status":"skipped","reason":"for a Mac"},
+        {"name":"cases","status":"planned"},
+        {"name":"quiet","status":"planned"},
+    ]))
+    .unwrap();
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        let text = match step.name.as_str() {
+            "cases" => "test a ... ok\ntest b ... ignored\n",
+            _ => "no case here\n",
+        };
+        std::fs::write(log, text).unwrap();
+        let mut run = pass();
+        if step.name == "crash" {
+            run.exit = Some(1);
+        }
+        run
+    });
+    let mut shown = Vec::new();
+    let s = build
+        .run::<2>(&exec, &Cancel::default(), |s| shown.push(s.tests.failed))
+        .summary;
+    assert_eq!(s.status, BuildStatus::Fail);
+    assert_eq!(statuses(&s), [Fail, Skipped, Skipped, Pass, Pass]);
+    // Progress has the totals of the verdict.
+    assert!(shown.iter().all(|failed| *failed == 0), "{shown:?}");
+    assert_eq!((s.tests.passed, s.tests.failed, s.tests.skipped), (1, 0, 1));
+    assert_eq!(s.steps[1].reason.as_deref(), Some("for the night"));
+    assert_eq!(s.steps[2].reason.as_deref(), Some("for a Mac"));
+    let counts: Vec<_> = s.steps.iter().map(|st| json!(st.tests)).collect();
+    let cases = json!({"passed":1,"failed":0,"skipped":1});
+    let none = || serde_json::Value::Null;
+    assert_eq!(counts, [none(), none(), none(), cases, none()]);
+    assert_eq!(s.tests.failures[0].name, "crash");
+
+    // A plan that the recipe does not bear out runs nothing.
+    build.opts.main.as_mut().unwrap().swap(0, 3);
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.steps.is_empty());
 }

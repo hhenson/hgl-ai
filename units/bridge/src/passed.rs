@@ -21,6 +21,10 @@ pub(super) const UNREAD: &str = "the rules could not be read";
 /// What the documents of a seat's waiting notes last said, by the notes' ids.
 #[derive(Default)]
 pub(super) struct Known {
+    // The current pass owns a fixed set of note ids. Keep deliveries in
+    // pending until that pass finishes, even if the beat interrupts a read.
+    sweep: Option<BTreeSet<String>>,
+    over: BTreeSet<String>,
     at: BTreeMap<String, u64>,
     delivers: BTreeSet<String>,
     /// Moved to another seat, which has not started its turn yet.
@@ -41,6 +45,7 @@ pub(super) fn readable(bus: &Bus, id: &str, value: &Value) -> bool {
 
 impl Known {
     pub fn read(&mut self, bus: &Bus, name: &str, id: &str, doc: Option<&Doc>) {
+        self.over.remove(id);
         self.at.remove(id);
         self.delivers.remove(id);
         self.away.remove(id);
@@ -197,17 +202,29 @@ impl Known {
     /// The sequence at which the hub still holds what brought `d` here: the note
     /// itself, or the `moved` note that it came by. Read after an inbox was opened,
     /// one that is there was there at the opening.
-    pub async fn stored(&self, bus: &Bus, d: &Delivery) -> Result<Option<u64>> {
-        let Some(id) = id_of(d) else {
-            return Ok(None);
-        };
-        let place = self.moved.get(id).unwrap_or_else(|| d.place());
-        // A stream that was made again can have another record there.
-        let found = bus.hub.read_at(place).await?.filter(|m| {
-            let of = m.env.about.as_ref().and_then(|a| a.note.as_deref());
-            m.env.id == id || (m.env.kind == ways::MOVED && of == Some(id))
+    pub fn stored(
+        &self,
+        bus: &Bus,
+        d: &Delivery,
+    ) -> futures::future::BoxFuture<'static, Result<Option<u64>>> {
+        let source = id_of(d).map(|id| {
+            (
+                id.to_owned(),
+                self.moved.get(id).unwrap_or_else(|| d.place()).clone(),
+            )
         });
-        Ok(found.map(|_| place.seq))
+        let hub = bus.hub.clone();
+        Box::pin(async move {
+            let Some((id, place)) = source else {
+                return Ok(None);
+            };
+            // A stream that was made again can have another record there.
+            let found = hub.read_at(&place).await?.filter(|m| {
+                let of = m.env.about.as_ref().and_then(|a| a.note.as_deref());
+                m.env.id == id || (m.env.kind == ways::MOVED && of == Some(id.as_str()))
+            });
+            Ok(found.map(|_| place.seq))
+        })
     }
 
     /// The note of `held` came again: by its own redelivery, which replaces the
@@ -249,34 +266,42 @@ impl Known {
         pending: &mut VecDeque<Delivery>,
         held: impl Iterator<Item = &Delivery>,
     ) -> Result<Vec<Delivery>> {
-        let mut gone = Vec::new();
-        let mut ids: BTreeSet<_> = held.filter_map(id_of).map(str::to_owned).collect();
-        let mut i = 0;
-        while let Some(d) = pending.get(i) {
-            let Some(id) = id_of(d).map(str::to_owned) else {
-                i += 1;
-                continue;
-            };
+        let mut held_ids: BTreeSet<_> = held.filter_map(id_of).map(str::to_owned).collect();
+        let ids: BTreeSet<_> = pending
+            .iter()
+            .filter_map(id_of)
+            .map(str::to_owned)
+            .collect();
+        let remaining = self.sweep.get_or_insert_with(|| ids.clone());
+        remaining.retain(|id| ids.contains(id));
+        while let Some(id) = self.sweep.as_ref().and_then(|s| s.first()).cloned() {
             let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
             self.read(bus, name, &id, doc.as_ref());
-            // The end of a turn here, or at a clearing, has its own path. Only a
-            // document that can be read says that this note has an end.
-            let over = !self.unread.contains(&id)
+            self.sweep.as_mut().unwrap().remove(&id);
+            if !self.unread.contains(&id)
                 && doc.is_some_and(|doc| {
                     doc.value.get("end").is_some_and(|end| {
                         self.away.contains(&id)
                             || (end["kind"] == "drop" && end.get("cleared").is_none())
                     })
-                });
-            if over {
-                ids.insert(id);
+                })
+            {
+                self.over.insert(id);
+            }
+        }
+        self.sweep = None;
+        let over = std::mem::take(&mut self.over);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while let Some(d) = pending.get(i) {
+            if id_of(d).is_some_and(|id| over.contains(id)) {
                 gone.extend(pending.remove(i));
             } else {
-                ids.insert(id);
                 i += 1;
             }
         }
-        self.keep(&ids);
+        held_ids.extend(ids);
+        self.keep(&held_ids);
         Ok(gone)
     }
 
@@ -317,6 +342,7 @@ impl Known {
         &self,
         name: &str,
         pending: &VecDeque<Delivery>,
+        refusals: &refusals::Refusals,
         held: impl Fn(&Message) -> Option<String>,
     ) -> Vec<String> {
         let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -328,7 +354,9 @@ impl Known {
             let why = if self.unread.contains(id) {
                 Some(NOTE_UNREAD.into())
             } else {
-                held(msg).or_else(|| self.why.get(id).cloned())
+                held(msg)
+                    .or_else(|| self.why.get(id).cloned())
+                    .or_else(|| refusals.of(id))
             };
             if let Some(why) = why {
                 let at = self.at.get(id).map_or("none".into(), u64::to_string);
@@ -374,6 +402,7 @@ pub(super) struct Waiting(
     Arc<Mutex<Runs>>,
     /// Held by the seat loop while it starts turns, until it has listed them.
     Arc<tokio::sync::Mutex<()>>,
+    Arc<std::sync::atomic::AtomicUsize>,
 );
 
 /// The seats whose turns run: a topic by its record, any other by its name.
@@ -403,6 +432,10 @@ impl Waiting {
         runs.names.contains(name) || runs.topics.iter().any(|run| Arc::ptr_eq(run, &doc))
     }
 
+    pub fn seat_count(&self) -> usize {
+        self.4.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn check_seats(&self, host: &str) -> Check {
         seat::health(&self.1.lock().unwrap(), host)
     }
@@ -416,7 +449,9 @@ impl Waiting {
             "notes",
             rows.join("; "),
             "end the cause, or take one note past it: `hgl-ai bridge override \
-             deliver|move|drop NOTE --at REVISION --reason REASON`",
+             deliver|move|drop NOTE --at REVISION --reason REASON`. Where a reply of a \
+             build or a test is not proven, `hgl-ai bridge status` names the command that ends \
+             its wait. The wait for a helper's report ends by itself after `helper_report_s`",
         )
     }
 }
@@ -424,6 +459,15 @@ impl Waiting {
 impl Bridge {
     /// Look at the notes that are kept back, for health.
     pub(super) async fn list_waiting(&mut self) {
+        let seats = self
+            .bound
+            .values()
+            .filter(|seat| seat.worker_here(&self.opts.host))
+            .count();
+        self.waiting.4.store(
+            self.seats.len() + self.desks_elsewhere().len() + seats,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let docs: Vec<_> = (self.seats.values())
             .map(|seat| (seat.cfg.clone(), seat.doc.clone()))
             .collect();
@@ -434,9 +478,13 @@ impl Bridge {
             due.insert(cfg.name, of);
         }
         let (state, now) = (&self.state, self.bus.hub.clock().now());
+        let refusals = &self.bus.bound.refusals;
+        let pending = (self.seats.values().flat_map(|seat| &seat.pending))
+            .chain(self.bound.values().flat_map(|bound| &bound.pending));
+        refusals.keep(&pending.filter_map(id_of).collect());
         let mut rows = Vec::new();
         for (name, seat) in &self.seats {
-            rows.extend(seat.known.list(name, &seat.pending, |msg| {
+            rows.extend(seat.known.list(name, &seat.pending, refusals, |msg| {
                 // It waits for its tick, whatever else there is.
                 if due.get(name).is_some_and(|due| due.waits(msg)) {
                     return None;
@@ -459,7 +507,7 @@ impl Bridge {
             }));
         }
         for bound in self.bound.values() {
-            rows.extend(bound.list_waiting(state, now));
+            rows.extend(bound.list_waiting(state, refusals, now));
         }
         self.waiting.set(rows);
     }

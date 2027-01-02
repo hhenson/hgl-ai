@@ -44,7 +44,10 @@ a search of the threads, which changes nothing.
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
     states it, which is `doctor`'s. The machine also shows load and the builder and tester
     queues, with slots in use, total slots, work waiting and CPUs per step from
-    `doc.builder.resources` and `doc.tester.resources`.
+    `doc.builder.resources` and `doc.tester.resources`. Its running builds and test runs and
+    the last five finished of each come from `doc.builder.build` and `doc.tester.run`, also
+    without a bridge or an AI worker. It says where no load reading or AI-worker usage report
+    (`doc.usage.host`) exists.
 - **Themes**, `#themes`: what is in work, in the queue, open and not started, and landed, by
   repository and theme. An issue's theme is its label `theme:<id>`, from `labels` of
   `doc.state.task`, and the page shows the id as words. Of two such labels the first by name counts.
@@ -145,7 +148,10 @@ they ended: the last 24 hours, and the 7 days before.
 - One whose record states no end is in no span. The line of its repository says how many there are.
 - A record that is not as its contract has it is not taken.
 
-But for that the page derives nothing. A row is put in a group by its own fields and in the queue in the order
+**Main tested in full** (hgl-ai#7985): up to which commit, and how many landings ago, is in
+[docs/tested-main.md](docs/tested-main.md).
+
+But for these two the page derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
@@ -157,9 +163,10 @@ from “Not ready” when the state is `QUEUED` or absent. Eligibility can chang
 without a state change. History shows `QUEUED` as “Idle” and counts only
 the recorded waits toward Waiting.
 `for: owner` is one for a person, with a worker or
-without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
-"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
-nobody can tell here whether other work or a person ends it. It is not counted for a person.
+without, and `state.detail` stands beside it. With `state.origin` `report` it is
+"Reported as blocked", with the report's text where state has it: nobody can tell here whether
+other work or a person ends it, so it is not counted for a person. Any other origin is for a
+person, whatever the text. Without an origin, the detail `blocked` alone marks a report.
 With an open question about the task it waits for the answer. Open issues that are not labelled
 ready are counted on the first screen, and listed only on "Themes". A state, a reason or an event that this version does not know is
 shown as it is stated. A document that is not as its contract has it is named on the page and
@@ -265,11 +272,16 @@ hgl-ai#3963; `design/v3/9-chat.md`, "The deputy" and "When something fails". The
 
 ## Live
 
-The service follows the documents with one watch for each source and holds them in memory,
-a build or a test run until it has ended. Of each Ready build and Ready test it keeps what the
-first tests need, and a page is given those of the last eight days (`first_tests`).
-`api/live` is one stream (server-sent events) for each open page: all there is, then each
-change. A slow page is given the last of several changes. A beat comes where nothing changes.
+The service follows the documents with one watch for each source and holds them in memory.
+Of builds and test runs it holds live work and the last five finished on each host, of each kind.
+Of each Ready build and Ready test it keeps what the first tests need, and a page is given those
+of the last eight days (`first_tests`).
+`api/live/v2` is one stream (server-sent events) for each open page: all there is, then each
+change. The service keeps the names of the last `feed_changes` changes, including removals.
+A slow page gets the latest value of each changed name or a fresh snapshot if it fell behind.
+A beat comes where nothing changes. An owner thread carries message metadata. The page reads
+the masked words from `GET api/threads/<id>` when a view needs them. Tabs opened before the upgrade
+reconnect to `api/live`, which still carries the masked words.
 
 - **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
   when, and keeps what it had.
@@ -280,7 +292,7 @@ change. A slow page is given the last of several changes. A beat comes where not
   is. The list under the pointer, or with what he writes or has selected, keeps its rows and
   their places until he leaves it; the header says that something waits.
 - **The console is lost:** no beat for three times `beat_seconds`, or the connection ended.
-  The page says so and connects again by itself.
+  The page replaces a silent stream even before its first message.
 
 ## Reach
 
@@ -467,7 +479,8 @@ takes one out, each with one tap.
 - **Taking a change back** is a change like any other: an earlier version is put back as it
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
-  of it is kept in memory.
+  of it is shared. After the first read the service checks for additions every
+  `hub_check_seconds` and tells open pages when history catches up.
 - **A lost reply:** the next tap compares what is written with the line that stands. Where they
   are the same it was taken. Else nothing is sent, and what is written becomes a correction.
 - **The caps,** 60 lines of 200 characters, are those of unit rules, and said before a tap.
@@ -575,11 +588,25 @@ are `https`, or on this host.
 defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of its
 `token_url`, Google's that of its `authorize_url`.
 
+The running console follows `doc.rules.rules`. Set the tuning keys defined by
+`doc.rules.v2` under `console` and sign-in figures under `console.sign_in.figures`.
+Set `feed_changes` and `question_reads` in the host file.
+Rules take precedence over the host file. Removing a key restores the latest local
+value, or the default below. An invalid revision keeps the last usable overrides
+and the service's documents check reports the refusal. The service's settings check
+shows effective values and defaults. Local `console health` reads only the host file.
+
+The listen port, URLs, user grants, sign-in storage, provider configuration and
+secrets come from the host file. Timing changes apply where the service next reads
+a figure. Issued sessions keep their stored expiry.
+
 | `[console.tuning]` | Default | Range | |
 | --- | --- | --- | --- |
 | `landed_hours` | 168 | 1 to 720 | How long a task that landed is shown |
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
+| `question_reads` | 4 | 1 to 32 | Concurrent thread reads when searching answered questions |
+| `feed_changes` | 4096 | 1 to 1000000 | Document changes retained for slow pages |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a message, a tap, a change or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
@@ -600,6 +627,12 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
 | `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+| Rules-only limit under `console` | Default | What it controls |
+| --- | --- | --- |
+| `first_days` | 8 | Days of first-test results shown |
+| `reads` | 16 | Concurrent event reads per turn-history request |
+| `kept` | 20000 | Cached turn events, trimmed on the next turn-history request or cache write |
 
 ## Health of a host
 

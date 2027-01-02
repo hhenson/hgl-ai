@@ -137,7 +137,7 @@ async fn the_next_builder_has_a_build_ended_by_the_one_that_runs_it() {
         let ownership = next.start(site.h.clone()).await.unwrap();
         assert!(next.held_beside(FIRST));
         assert_eq!(site.saved(FIRST).await["status"], "running");
-        let ended = next.end(h, FIRST).await.unwrap().value;
+        let ended = next.end(h, FIRST, None).await.unwrap().value;
         assert_eq!(ended["status"], "not-run", "{ended}");
         assert_eq!(ended["reason"], "ended", "{ended}");
         assert!(!next.held_beside(FIRST));
@@ -161,7 +161,7 @@ async fn a_queued_build_whose_end_was_asked_for_does_not_start() {
         let site = Site::new(LINT).await;
         let h = site.h.as_ref();
         h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
-        site.worker.ask_end(h, FIRST).await.unwrap();
+        site.worker.ask_end(h, FIRST, None).await.unwrap();
         if start {
             site.worker.reconcile_runs(site.h.clone()).await.unwrap();
         } else {
@@ -188,7 +188,7 @@ async fn the_wish_to_end_a_build_stays_until_its_end_is_written() {
     h.doc_create(&key(FIRST), row).await.unwrap();
     let beside = site.worker.look_beside(h).await.unwrap();
     {
-        let mut end = std::pin::pin!(site.worker.end(h, FIRST));
+        let mut end = std::pin::pin!(site.worker.end(h, FIRST, None));
         let mut follows = std::pin::pin!(site.worker.follow_beside(&site.h, beside));
         tokio::select! {
             ended = &mut end => panic!("{ended:?}"),
@@ -423,7 +423,7 @@ async fn a_late_wake_starts_no_job_once_the_builder_hands_over() {
     let h = site.h.as_ref();
     h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
     // A job would write this end at once.
-    site.worker.ask_end(h, FIRST).await.unwrap();
+    site.worker.ask_end(h, FIRST, None).await.unwrap();
     let read = site.memory.gate(&format!("newest:{PREFIX}"));
     let (looked, looks) = oneshot::channel();
     let (worker, hub) = (site.worker.clone(), site.h.clone());

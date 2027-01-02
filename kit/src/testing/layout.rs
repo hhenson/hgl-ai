@@ -41,13 +41,13 @@ use async_nats::jetstream::{
 use serde::Deserialize;
 
 use crate::clock::Clock;
+use crate::contract::built;
 use crate::hub::cred::{Credential, inbox_of};
 use crate::hub::nats::{
     API_PREFIX, HISTORY, HOST_MARK, IDENTITY_MARK, MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub,
     READ_MARK, REPLIES, REPLY_PREFIX, REQUESTS, USER_INFO, bucket, host_consumer, request_consumer,
 };
 use crate::hub::{HOST_PREFIX, HubError, covers, host_subject, is_host, is_sender};
-use crate::testing::built;
 use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
 use crate::testing::player::{UnitToml, reads_of, split_version};
 
@@ -510,9 +510,15 @@ impl Layout {
     /// This layout with the reads of each unit those of its `unit.toml`, of `files`, each a
     /// name, for errors, and the text. A unit with an identity and no file here, as the
     /// forge's receiver, reads what its `access` rows name and its own bucket. A file of a
-    /// unit with no identity gives nothing.
+    /// unit with no identity gives nothing. Kit services also read the single rules
+    /// document for host timing.
     pub fn with_units(mut self, files: &[(String, String)]) -> Result<Self, String> {
         let mut consumed = BTreeMap::new();
+        let timing = crate::settings::TIMING_RULES;
+        let has_rules = self
+            .units
+            .iter()
+            .any(|unit| unit.unit == "rules" && unit.identity.is_some());
         for (name, text) in files {
             let unit: UnitToml = toml::from_str(text).map_err(|e| format!("{name}: {e}"))?;
             if !is_unit(&unit.name) {
@@ -521,7 +527,10 @@ impl Layout {
             if let Some(id) = unit.consumes.iter().find(|id| !is_contract(id)) {
                 return Err(format!("{name}: consumes {id:?}, not a contract's id"));
             }
-            let reads = reads_of(&unit);
+            let mut reads = reads_of(&unit);
+            if has_rules && unit.name != "rules" && !reads.iter().any(|read| covers(read, timing)) {
+                reads.push(timing.to_owned());
+            }
             if consumed.insert(unit.name.clone(), reads).is_some() {
                 return Err(format!("{name}: a second unit.toml of {}", unit.name));
             }
@@ -683,6 +692,10 @@ impl Layout {
         }
         // A per-host key's second consumer is added when the layout knows the key.
         if let Some(u) = unit {
+            // Only the answering unit can compare and set its own replies.
+            out.insert(api_stream(&format!(
+                "DIRECT.GET.{REPLIES}.{REPLY_PREFIX}.{account}.>"
+            )));
             let c = request_consumer(account);
             out.insert(api(&format!(
                 "CONSUMER.CREATE.{REQUESTS}.{c}.req.{account}.>"
@@ -843,6 +856,7 @@ impl Layout {
             ..stream(REQUESTS, vec!["req.>".into(), format!("{HOST_PREFIX}.>")])
         });
         streams.push(stream::Config {
+            allow_direct: true,
             max_messages_per_subject: 1,
             max_age: DUPLICATE_WINDOW,
             ..stream(REPLIES, vec![format!("{REPLY_PREFIX}.>")])
@@ -942,6 +956,12 @@ pub struct LaidOut {
 impl LaidOut {
     /// Start a server with `layout` for `identities`, and apply it.
     pub async fn start(layout: &Layout, identities: &[&str]) -> Self {
+        Self::start_denying(layout, identities, &[]).await
+    }
+
+    /// As [`Self::start`], where the hub refuses each of `identities` a publish to the
+    /// subjects `denied`, whatever the layout grants.
+    pub async fn start_denying(layout: &Layout, identities: &[&str], denied: &[&str]) -> Self {
         let dir = OwnedDir::new("kit-layout").expect("a scratch directory");
         let admin = Credential::generate("admin").expect("a credential");
         let credentials: BTreeMap<String, Credential> = identities
@@ -960,7 +980,13 @@ impl LaidOut {
         let accounts = layout.render_accounts(&[admin.public_key()], &users);
         let store = dir.path().join("store");
         std::fs::create_dir_all(&store).expect("the store's directory");
-        let conf = render_conf("127.0.0.1", 0, &store, &accounts.expect("the accounts"));
+        let mut accounts = accounts.expect("the accounts");
+        if !denied.is_empty() {
+            let denied: Vec<String> = denied.iter().map(|s| (*s).to_owned()).collect();
+            let publish = format!("publish: {{ deny: {}, allow:", conf_list(&denied));
+            accounts = accounts.replace("publish: { allow:", &publish);
+        }
+        let conf = render_conf("127.0.0.1", 0, &store, &accounts);
         let hub = HubOptions::conf(conf).dir(dir.path()).start();
         let (made, mut connected) = tokio::sync::mpsc::unbounded_channel();
         let admin = async_nats::ConnectOptions::new()
@@ -1143,6 +1169,7 @@ mod tests {
         for want in [
             "evt.lander.>",
             "_reply.lander.>",
+            "JS.HUB.API.DIRECT.GET.REPLY._reply.lander.>",
             "JS.HUB.API.$KV.doc_lander.>",
             "JS.HUB.API.CONSUMER.CREATE.REQ.req_lander.req.lander.>",
             "$JS.ACK.REQ.req_lander.>",
@@ -1153,7 +1180,10 @@ mod tests {
         }
         for never in [
             "req.lander.land",
+            "JS.HUB.API.DIRECT.GET.REPLY._reply.coordinator.>",
             "JS.HUB.API.$KV.doc_coordinator.>",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_coordinator",
+            "JS.HUB.API.STREAM.PURGE.KV_doc_lander",
             "JS.HUB.API.CONSUMER.CREATE.REQ.>",
             "JS.HUB.API.CONSUMER.CREATE.REQ",
         ] {
@@ -1247,6 +1277,16 @@ mod tests {
             (false, "state", "$JS.API.CONSUMER.CREATE.KV_doc_tester.>"),
             (false, "state", "$JS.API.STREAM.INFO.KV_doc_receiver"),
             (true, "tester", "$JS.API.STREAM.INFO.EVT"),
+            (
+                true,
+                "tester",
+                "$JS.API.CONSUMER.CREATE.KV_doc_rules.*.$KV.doc_rules.rules",
+            ),
+            (
+                false,
+                "tester",
+                "$JS.API.DIRECT.GET.KV_doc_rules.$KV.doc_rules.>",
+            ),
             (false, "tester", "$JS.API.STREAM.INFO.KV_doc_state"),
             (true, "receiver", "$JS.API.STREAM.MSG.GET.EVT"),
             (true, "receiver", "$JS.API.STREAM.MSG.GET.KV_doc_rules"),

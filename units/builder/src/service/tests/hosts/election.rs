@@ -178,7 +178,8 @@ async fn shared_consumer_uses_peers_exact_revision_for_sdk_placement() {
 #[tokio::test(start_paused = true)]
 async fn omitting_the_sole_step_keeps_the_generated_artifact_checks() {
     let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
     site.control("draining").await;
     let dir = site
         .worker
@@ -404,7 +405,7 @@ async fn a_new_landing_on_the_host_with_more_packages_waits_for_the_other_host()
     assert!(later.as_mut().now_or_never().is_none());
     assert_eq!(
         get(peer, FOURTH).await.unwrap().value["reason"],
-        format!("waits for build {THIRD} of the same unit")
+        format!("waits for build {THIRD} of the same unit (queue order: artifact)")
     );
     assert_eq!(second.slots.available_permits(), free);
 

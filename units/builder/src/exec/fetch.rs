@@ -519,7 +519,7 @@ impl Fetch {
     }
 }
 
-fn bounded_read(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn bounded_read(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{name}: {e}"))?;
@@ -733,9 +733,17 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
 /// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`, `fetch-cargo-N`,
 /// `fetch-npm-N` (each also with `-offline`), `fetch-cargo-repair`, `fetch-cargo-skipped`,
 /// `fetch-prepare`, and
-/// a source's `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611:
+/// a source's `fetch-download-NAME`, `fetch-list-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611:
 /// `build log` reads them).
 pub(crate) fn is_fetch_log(name: &str) -> bool {
+    if let Some(pair) = name
+        .strip_prefix("@fetch-")
+        .and_then(|s| s.strip_suffix(".log"))
+    {
+        return pair.split_once('-').is_some_and(|(name, mode)| {
+            crate::recipe::resource_name(name) && crate::recipe::name_ok(mode)
+        });
+    }
     let Some(stem) = name
         .strip_prefix("fetch-")
         .and_then(|s| s.strip_suffix(".log"))
@@ -747,6 +755,7 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     }
     if let Some(source) = stem
         .strip_prefix("download-")
+        .or_else(|| stem.strip_prefix("list-"))
         .or_else(|| stem.strip_prefix("extract-"))
     {
         return !source.is_empty()
@@ -1349,7 +1358,7 @@ pub(crate) fn link_step_cargo_home(step_home: &Path, fetch_home: &Path) -> Resul
     Ok(())
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::exec::Cancel;
     use std::cell::RefCell;

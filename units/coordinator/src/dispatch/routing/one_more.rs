@@ -253,7 +253,7 @@ impl Row {
     }
 
     /// The head that this worker works at now, as far as it is known.
-    fn head_of(&self, worker: &Worker) -> Option<&str> {
+    pub(super) fn head_of(&self, worker: &Worker) -> Option<&str> {
         if crate::worker::review(&worker.role) {
             return self
                 .requests_of(worker)
@@ -285,6 +285,8 @@ impl Row {
         if worker.role != "impl" && order.is_none() {
             return Decides::Control(Some(to));
         }
+        // The same words again stand under the escalation that told them first.
+        self.one_more.stalls.retain(|s| s.id != told.0);
         self.one_more.stalls.push(Stall {
             id: told.0,
             trigger: told.1.seq,
@@ -385,7 +387,7 @@ impl Handling<'_> {
             return Reply::refused(why);
         }
         let tuning = self.tuning.get();
-        let mut last = String::new();
+        let mut last = None;
         for _ in 0..tuning.step_tries {
             self.reading.end();
             match Box::pin(self.one_more(hub, &ask)).await {
@@ -399,9 +401,10 @@ impl Handling<'_> {
                 Ok(Err(why)) => {
                     return Reply::refused(single_line(&why, tuning.escalation_bytes));
                 }
-                Err(e) => last = e.to_string(),
+                Err(e) => last = Some(e),
             }
         }
+        let last = last.unwrap_or_else(|| anyhow::anyhow!("no try"));
         Reply::refused(self.no_outcome(hub, &ask.task, last).await)
     }
 
@@ -499,12 +502,13 @@ impl Handling<'_> {
             failed: j.row.failed_lead().filter(|_| worker.role == "impl"),
             over: false,
             keeps: None,
+            wait: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {
             let again = self.again(hub, &mut j.row, &s, (pr, head.as_str()), asked.clone());
             let order = match Box::pin(again).await? {
                 Ok(order) => order,
-                Err(why) => return refused(why),
+                Err(why) => return refused(why.into()),
             };
             let aside = order.set_aside().to_vec();
             let id = order.id.clone();

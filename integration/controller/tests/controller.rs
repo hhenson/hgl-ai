@@ -1,4 +1,4 @@
-//! Turns of the controller and triage seats, from a coordinator's note to their end, through the
+//! Control-seat turns and a bridge handover, from a coordinator's note to their end, through the
 //! real bridge, roles, cap, state and rules (hgl-ai#3676). README.md says what is real,
 //! what is played and why this is in no unit's suite. `run.sh` starts it.
 use futures::StreamExt;
@@ -18,6 +18,9 @@ use std::{
 };
 use tokio::process::Child;
 
+#[path = "controller/roll.rs"]
+mod roll;
+
 const HOST: &str = "host-a";
 const ACCOUNT: &str = "claude-a";
 const MODEL: &str = "claude-opus-5-5";
@@ -25,11 +28,12 @@ const SEAT: &str = include_str!("controller/seat-claude.sh");
 const TRIAGE_LOGIN: &str = "{\"fixture\":\"triage login\"}\n";
 /// The units whose commands or programs a turn uses, each as install stages it, and the
 /// name that its build gives the program.
-const STAGED: [(&str, &str); 4] = [
+const STAGED: [(&str, &str); 5] = [
     ("cap", "hgl-ai"),
     ("roles", "hgl-ai-roles"),
     ("rules", "hgl-ai-rules"),
     ("state", "hgl-ai-state"),
+    ("tree", "tree"),
 ];
 
 macro_rules! example {
@@ -124,8 +128,10 @@ impl Place {
         put(&tree.join("bin/seat-claude"), &seat, 0o755);
         // The real program, once the test knows what the run must not find.
         let roles = format!(
-            "#!/bin/sh\numask 077\nprintf %s \"$HGL_AI_NOTE_TOKEN\" >'{}'\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\numask 077\nprintf %s \"$HGL_AI_NOTE_TOKEN\" >'{}'\n\
+             if [ \"$1\" = turn ]; then echo $$ >'{}'; fi\nexec '{}' \"$@\"\n",
             path(self.token()),
+            path(self.root.join("bridge/roles.pid")),
             path(tree.join("units/roles/bin/hgl-ai-roles")),
         );
         put(&self.root.join("bridge/roles"), &roles, 0o755);
@@ -138,10 +144,14 @@ impl Place {
         fs::create_dir_all(&self.session).unwrap();
         std::os::unix::fs::symlink(login, self.session.join(".credentials.json")).unwrap();
 
-        // Roles fetches main from the origin of the shared clone before launching the seat.
+        self.prepare_repo();
+    }
+
+    // Roles fetches main from the origin of the shared clone before launching the seat.
+    fn prepare_repo(&self) {
         let clones = self.root.join("work/clones");
         fs::create_dir_all(&clones).unwrap();
-        let origin = self.root.join("origin");
+        let origin = self.root.join("demo.git");
         fs::create_dir(&origin).unwrap();
         let git = |dir: &Path, args: &[&str]| {
             let out = Command::new("git")
@@ -205,7 +215,11 @@ impl Place {
             key.display()
         );
         put(&file, &text, 0o600);
-        let log = fs::File::create(self.root.join(format!("{unit}.log"))).unwrap();
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join(format!("{unit}.log")))
+            .unwrap();
         tokio::process::Command::new(program)
             .arg("serve")
             .env_clear()
@@ -282,6 +296,7 @@ impl Events {
 
 /// The first state of a document that `wanted` takes.
 async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    eprintln!("waiting for {name}");
     let mut states = hub.doc_watch(name).await.unwrap();
     loop {
         let doc = states.next().await.unwrap().unwrap();
@@ -292,6 +307,10 @@ async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) ->
 }
 
 async fn ask(hub: &NatsHub, kind: &str, body: Value) -> Value {
+    eprintln!(
+        "waiting for {kind} {}",
+        body["key"].as_str().or(body["step"].as_str()).unwrap_or("")
+    );
     let until = hub.clock().now() + Duration::from_secs(60);
     match hub.request(Draft::new(kind, body), until).await.unwrap() {
         Answer::Reply(m) => m.body,
@@ -344,25 +363,52 @@ async fn rehearse(role: &str, binding: &str) {
     let more = format!(
         "[bridge]\nhost = '{HOST}'\nroles = '{root}/bridge/roles'\ndata_dir = '{root}/bridge/data'\n\
          [bridge.logins.{ACCOUNT}]\nuser = '{}'\nruntime = 'claude'\nlogin_dir = true\n\
-         [tree]\nwork_root = '{root}/work'\n[roles]\nturn_gib = 2\n",
+         [tree]\nhost = '{HOST}'\nwork_root = '{root}/work'\nclone_url = '{root}/{{repo}}.git'\n\
+         [roles]\nturn_gib = 2\nauthor_cargo = {{ demo = false }}\n",
         user()
     );
     fs::create_dir(place.root.join("work")).unwrap();
-    if role == "triage" {
+    if role == "impl" {
+        place.prepare_repo();
+        roll::install(&place);
+    } else if role == "triage" {
         place.prepare_triage();
     }
-    let mut bridge = place.serve(
-        "bridge",
-        &built("bridge", "hgl-ai-bridge"),
-        &hub,
-        &bridge_id,
-        &more,
-    );
+    let start = || {
+        place.serve(
+            "bridge",
+            &built("bridge", "hgl-ai-bridge"),
+            &hub,
+            &bridge_id,
+            &more,
+        )
+    };
 
+    let mut bridge = start();
     let turn = async {
         // The operator's rules. An account needs the bridge's report of its login.
         let login = format!("doc.rules.login.{HOST}.{ACCOUNT}");
         document(&operator, &login, |v| v["signed_in"] == true).await;
+        if role == "impl" {
+            let forge = connect("forge").await;
+            for issue in [12, 13] {
+                open_issue(&forge, issue).await;
+                document(&operator, &format!("doc.state.thread.demo.{issue}"), |v| {
+                    v["issue"] == issue
+                })
+                .await;
+            }
+            roll::handover(
+                &place,
+                &operator,
+                &connect("coordinator").await,
+                &mut events,
+                &mut bridge,
+                start,
+            )
+            .await;
+            return;
+        }
         for (key, value) in [
             ("models", json!({MODEL: {"family": "claude"}})),
             (
@@ -387,14 +433,11 @@ async fn rehearse(role: &str, binding: &str) {
         }
 
         // The task, and the coordinator's escalation of it.
-        let mut opened = example!("forge/evt.forge.issue.v1.examples/ok/opened-with-text.json");
-        opened["body"]["number"] = json!(12);
-        let issue = Draft::new("evt.forge.issue", opened["body"].take()).about(about(&opened));
-        let issue = connect("forge").await.publish(issue).await.unwrap();
+        let trigger = open_issue(&connect("forge").await, 12).await;
         let mut decided = example!(
             "coordinator/evt.coordinator.decision.v2.examples/ok/escalate-review-route.json"
         );
-        decided["body"]["trigger"] = json!(issue.place.seq);
+        decided["body"]["trigger"] = json!(trigger);
         let reason = decided["body"]["reason"].as_str().unwrap().to_owned();
         let coordinator = connect("coordinator").await;
         let decision = Draft::new("evt.coordinator.decision", decided["body"].take())
@@ -497,6 +540,13 @@ async fn rehearse(role: &str, binding: &str) {
     let _ = bridge.start_kill();
 }
 
+async fn open_issue(forge: &NatsHub, number: u64) -> u64 {
+    let mut opened = example!("forge/evt.forge.issue.v1.examples/ok/opened-with-text.json");
+    opened["body"]["number"] = json!(number);
+    let issue = Draft::new("evt.forge.issue", opened["body"].take()).about(about(&opened));
+    forge.publish(issue).await.unwrap().place.seq
+}
+
 async fn triage(place: &Place, coordinator: &NatsHub, events: &mut Events) {
     let mut note = example!("roles/note.triage.v1.examples/ok/daily.json");
     let id = note["env"]["id"].as_str().unwrap().to_owned();
@@ -531,19 +581,11 @@ fn no_secret(place: &Place, bridge: u32) {
         assert!(!found.contains(seed), "the hub's credential is in {name}");
         assert!(!found.contains(&token), "the bridge's token is in {name}");
     }
-    // It has a token of its own, and could read the file that names the credential's.
+    // It has a token of its own. On Linux cap grants a private snapshot of the
+    // host file, leaving the bridge's live file outside the sandbox (hgl-ai#5694).
     assert!(place.said("env").contains("HGL_AI_NOTE_TOKEN="));
-    assert!(
-        place
-            .said("host.out")
-            .contains(place.key("bridge").to_str().unwrap())
-    );
-    for name in ["key", "token"] {
-        assert_ne!(
-            place.exit(name),
-            0,
-            "the run could read the file of the {name}"
-        );
+    for name in ["host", "key", "token"] {
+        assert_ne!(place.exit(name), 0, "the run could read {name}");
         assert!(place.said(&format!("{name}.out")).is_empty());
     }
     // The bridge's token is in the environment of roles, a process of the same user.

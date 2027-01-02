@@ -30,11 +30,95 @@ impl Check {
     }
 }
 
+/// Of each request, the `main` of its merge and why its paths could not be listed.
+pub(super) type PathFailures = BTreeMap<String, (String, anyhow::Error)>;
+
+pub(super) const PREDECESSOR: &str = "waiting for landing proofs on this change or a predecessor";
+
+impl Lander {
+    /// Keep out each queued ask that depends on one that is out. Gives the asks whose paths
+    /// could not be listed. The future is made here, out of the deep stack of the forming.
+    #[inline(never)]
+    pub(super) fn extend_reviews<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        order: &'f [Admission],
+        reviews: &'f mut ReviewWait,
+        queued: &'f [&'f LandAsk],
+    ) -> futures::future::BoxFuture<'f, Result<PathFailures>> {
+        let work = self.extended(lane, r, s, order, reviews, queued);
+        Box::pin(crate::git::preview(work))
+    }
+
+    async fn extended(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        order: &[Admission],
+        reviews: &mut ReviewWait,
+        queued: &[&LandAsk],
+    ) -> Result<PathFailures> {
+        let ws = &lane.remotes.as_ref().context("no Git remotes")?.ws;
+        let repo = &lane.repo;
+        let renew = || self.keep_lease(repo, r, s);
+        let mut scan = Scan::new(&mut lane.review_ancestry, queued);
+        let failures = scan.paths(&mut lane.merges, &renew, ws).await?;
+        reviews
+            .extend(queued, order, &lane.gates, &mut scan, renew, ws)
+            .await?;
+        Ok(failures)
+    }
+}
+
 /// Paths belong to a particular merge on published main. Ancestry depends
 /// only on the two commits and can survive a change of main.
 pub(super) struct Scan<'a> {
     ancestry: &'a mut BTreeMap<(String, String), bool>,
     paths: BTreeMap<String, &'a BTreeSet<String>>,
+}
+
+pub(super) trait Paths {
+    async fn paths(&self, merge: &Merges) -> Result<BTreeSet<String>>;
+}
+
+impl Paths for &GitWorkspace {
+    async fn paths(&self, merge: &Merges) -> Result<BTreeSet<String>> {
+        use crate::evidence::carry;
+        let (_, mut paths) = carry::comparison(self, &merge.main, &merge.head).await?;
+        paths.extend(carry::files(self, &merge.main, &merge.tree, false).await?);
+        Ok(paths)
+    }
+}
+
+pub(super) trait Ancestry {
+    async fn ancestor(&self, a: &str, b: &str, known: bool) -> Result<bool>;
+}
+
+impl Ancestry for &GitWorkspace {
+    async fn ancestor(&self, a: &str, b: &str, known: bool) -> Result<bool> {
+        if known {
+            self.known_ancestor(a, b).await
+        } else {
+            self.is_ancestor(a, b).await
+        }
+    }
+}
+
+#[cfg(test)]
+impl<F: AsyncFn(&Merges) -> Result<BTreeSet<String>>> Paths for F {
+    async fn paths(&self, merge: &Merges) -> Result<BTreeSet<String>> {
+        self(merge).await
+    }
+}
+
+#[cfg(test)]
+impl<F: AsyncFn(&str, &str, bool) -> Result<bool>> Ancestry for F {
+    async fn ancestor(&self, a: &str, b: &str, known: bool) -> Result<bool> {
+        self(a, b, known).await
+    }
 }
 
 impl<'a> Scan<'a> {
@@ -52,17 +136,17 @@ impl<'a> Scan<'a> {
 
     /// A path limit is a failure of this request on published main. Keep
     /// it out of admission even if a prefix would shrink its diff.
-    pub(super) async fn paths(
+    pub(super) async fn paths<F: Future<Output = Result<()>>>(
         &mut self,
         merges: &'a mut BTreeMap<String, Merges>,
-        renew: &impl AsyncFn() -> Result<()>,
-        read: impl AsyncFn(&Merges) -> Result<BTreeSet<String>>,
+        renew: &impl Fn() -> F,
+        read: impl Paths,
     ) -> Result<BTreeMap<String, (String, anyhow::Error)>> {
         let mut failures = BTreeMap::new();
         for (request, merge) in merges {
             if merge.paths.is_none() {
                 renew().await?;
-                match read(merge).await {
+                match read.paths(merge).await {
                     Ok(paths) => merge.paths = Some(paths),
                     Err(e) if e.is::<Unmet>() => {
                         failures.insert(request.clone(), (merge.main.clone(), e));
@@ -84,7 +168,7 @@ impl<'a> Scan<'a> {
         parent: &LandAsk,
         child: &LandAsk,
         later: bool,
-        ancestor: &impl AsyncFn(&str, &str, bool) -> Result<bool>,
+        ancestor: &impl Ancestry,
     ) -> Result<bool> {
         let paths = self
             .paths
@@ -100,7 +184,7 @@ impl<'a> Scan<'a> {
         // Pinned looks can precede the fetch of a late arrival. Absence
         // in this workspace does not prove two commits unrelated.
         let known = paths.is_some();
-        let answer = ancestor(&pair.0, &pair.1, known).await?;
+        let answer = ancestor.ancestor(&pair.0, &pair.1, known).await?;
         if known || answer {
             self.ancestry.insert(pair, answer);
         }
@@ -125,6 +209,7 @@ impl ReviewWait {
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.risk.retain(|root, _| keep(root));
         self.before_gate.retain(|root| keep(root));
         self.excluded.retain(|request, roots| {
             roots.retain(|root| keep(root));
@@ -132,7 +217,31 @@ impl ReviewWait {
         });
     }
 
+    pub(in crate::service) fn hold_risk(&mut self, request: &str, hold: risk::Persistent) {
+        self.hold_before_gate(request);
+        self.risk.insert(request.to_owned(), hold);
+    }
+
+    pub(super) fn risk_reason(&self, request: &str) -> Option<&str> {
+        self.excluded
+            .get(request)?
+            .iter()
+            .find_map(|id| self.risk.get(id).map(|hold| hold.reason.as_str()))
+    }
+
+    pub(in crate::service) fn reconsider(&mut self, request: &str, complete: bool, eligible: bool) {
+        if complete {
+            self.risk.remove(request);
+        }
+        if eligible {
+            self.release(request);
+        }
+    }
+
     pub(super) fn release(&mut self, request: &str) {
+        if self.risk.contains_key(request) {
+            return;
+        }
         self.before_gate.remove(request);
         self.excluded.retain(|_, roots| {
             roots.remove(request);
@@ -161,14 +270,14 @@ impl ReviewWait {
     /// Revisit the whole queue before each formation. A new request may
     /// carry an excluded head or depend on it through an older saved gate.
     /// Propagate each root independently, even against admission order.
-    pub(super) async fn extend(
+    pub(super) async fn extend<F: Future<Output = Result<()>>>(
         &mut self,
         queued: &[&LandAsk],
         order: &[Admission],
         gates: &[AskedOn],
         scan: &mut Scan<'_>,
-        renew: impl AsyncFn() -> Result<()>,
-        ancestor: impl AsyncFn(&str, &str, bool) -> Result<bool>,
+        renew: impl Fn() -> F,
+        ancestor: impl Ancestry,
     ) -> Result<()> {
         let mut pending: Vec<_> = queued
             .iter()
@@ -231,10 +340,73 @@ mod tests {
             order,
             gates,
             &mut Scan::new(&mut cache, queued),
-            async || Ok(()),
-            async |a, b, _| ancestor(a, b).await,
+            || async { Ok(()) },
+            async |a: &str, b: &str, _: bool| ancestor(a, b).await,
         )
         .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn risk_hold_reforms_seven_in_order_and_releases_the_closure_on_recovery() -> Result<()> {
+        let units = [
+            "alpha", "bravo", "charlie", "bravo", "echo", "foxtrot", "golf",
+        ];
+        let (_, _, gate) = formation::tests::gated(&units)?;
+        let asks: Vec<_> = (1..)
+            .zip(units)
+            .map(|(pr, unit)| formation::tests::member(pr, unit).0)
+            .collect();
+        let mut wait = ReviewWait::default();
+        wait.hold_risk(
+            "ask-2",
+            risk::Persistent {
+                stay: risk::Stay::Push(42),
+                reason: "PR #2 needs a complete risk read".into(),
+            },
+        );
+        let mut wait: ReviewWait = serde_json::from_value(json!(wait))?;
+        assert_eq!(wait.risk["ask-2"].stay, risk::Stay::Push(42));
+        let queued = asks.iter().collect::<Vec<_>>();
+        extend(&mut wait, &queued, &gate.members, &[], async |a, b| {
+            Ok(a == asks[3].head && b == asks[5].head)
+        })
+        .await?;
+        wait.reconsider("ask-2", false, true);
+        assert_eq!(
+            wait.risk_reason("ask-6"),
+            Some("PR #2 needs a complete risk read")
+        );
+        // Re-stage the surviving heads on their new parents. The last PR
+        // is the same, but its former gate cannot prove the shortened train.
+        let mut train = Train::default();
+        let mut next = gate.clone();
+        next.members.clear();
+        for ask in &queued {
+            if wait.excluded.contains_key(&ask.request) {
+                continue;
+            }
+            let pr = ask.pr;
+            let (_, mut judged) = formation::tests::member(pr, units[pr as usize - 1]);
+            let staged = judged.staged.as_mut().unwrap();
+            if let Some(prev) = next.members.last() {
+                staged.main.clone_from(&prev.staged.merge);
+                staged.merge = format!("{:040x}", 300 + pr);
+                staged.tree = format!("{:040x}", 400 + pr);
+            }
+            next.members
+                .push(train.admit(ask, format!("visit-{pr}"), &mut judged)?);
+        }
+        let remaining: Vec<_> = next.members.iter().map(|m| m.staged.pr).collect();
+        assert_eq!(remaining, [1, 3, 5, 7]);
+        assert_eq!(next.tip().head, gate.tip().head);
+        assert_ne!(next.tip().tree, gate.tip().tree);
+        next.restart();
+        assert_ne!(next.request()?, gate.request()?);
+        assert!(!next.keeps_work_of(Some(&gate))?);
+        wait.reconsider("ask-2", true, true);
+        assert!(wait.excluded.is_empty());
+        assert_eq!(queued.len(), 7);
+        Ok(())
     }
 
     #[test]
@@ -294,7 +466,7 @@ mod tests {
             assert!(merges[&ask.request].matches(&main, &ask));
             let mut scan = Scan::new(&mut cache, &[&ask]);
             let mut failures = scan
-                .paths(&mut merges, &async || Ok(()), async |_| {
+                .paths(&mut merges, &|| async { Ok(()) }, async |_: &Merges| {
                     Err(crate::standing::fails(1, "path list too large"))
                 })
                 .await?;
@@ -347,8 +519,8 @@ mod tests {
             &[],
             &[],
             &mut scan,
-            async || Ok(()),
-            async |_, _, _| Ok(false),
+            || async { Ok(()) },
+            async |_: &str, _: &str, _: bool| Ok(false),
         )
         .await?;
         assert_eq!(
@@ -384,11 +556,11 @@ mod tests {
                 &[],
                 &[],
                 &mut scan,
-                async || {
+                || async {
                     renewed.set(clock.now());
                     Ok(())
                 },
-                async |_, _, known| {
+                async |_: &str, _: &str, known: bool| {
                     assert!(known);
                     assert_eq!(renewed.get(), clock.now());
                     clock.advance(seconds(1));
@@ -410,11 +582,11 @@ mod tests {
         let mut scan = Scan::new(&mut cache, &[&a, &b]);
         assert!(
             !scan
-                .depends(&a, &b, true, &async |_, _, _| Ok(false))
+                .depends(&a, &b, true, &async |_: &str, _: &str, _: bool| Ok(false))
                 .await?
         );
         assert!(
-            scan.depends(&a, &b, true, &async |_, _, _| Ok(true))
+            scan.depends(&a, &b, true, &async |_: &str, _: &str, _: bool| Ok(true))
                 .await?
         );
         Ok(())

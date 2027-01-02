@@ -229,95 +229,188 @@ impl Choice {
     }
 }
 
-impl Choice {
-    /// The build that an author asks for before the work is done, as the checkout would give
-    /// it now (hgl-ai#7356).
-    pub fn trial(&self, trees: &Trees, repo: &str, tests: &[String]) -> Result<Value> {
-        let checkout = &trees.checkout;
-        self.trial_of(
-            checkout_has_units(checkout)?,
-            |unit| in_checkout(checkout, unit),
-            |path| file_in_checkout(checkout, path),
-            &Platform::local(),
-            (repo, tests),
-        )
+/// The steps that an author names. The same choice makes the request and the platform that it
+/// needs (hgl-ai#8134).
+#[derive(Clone, Copy, Debug)]
+pub struct Named<'a> {
+    /// Steps of `recipe.toml`.
+    pub steps: &'a [String],
+    /// Steps of `tests.toml`.
+    pub tests: &'a [String],
+}
+
+/// A recipe with the steps of it that an ask is for.
+struct Picked<'a> {
+    path: String,
+    recipe: Steps,
+    /// None: each step that the platform has.
+    names: Option<&'a [String]>,
+    /// The option that names them.
+    option: &'static str,
+}
+
+impl Picked<'_> {
+    fn asked(&self) -> impl Iterator<Item = &Step> {
+        let asked = |step: &&Step| self.names.is_none_or(|all| all.contains(&step.name));
+        self.recipe.step.iter().filter(asked)
     }
 
-    /// The same at `head`.
-    pub fn trial_at(
-        &self,
-        trees: &Trees,
-        head: &str,
-        repo: &str,
-        tests: &[String],
-    ) -> Result<Value> {
-        self.trial_of(
-            !units_at(trees, head)?.is_empty(),
-            |unit| in_commit(trees, head, unit),
-            |path| file_in_commit(trees, head, path),
-            &Platform::local(),
-            (repo, tests),
-        )
-    }
-
-    /// Without `tests` it names each build step of the platform, as the builder refuses an
-    /// `iterate` build of an author that names nothing. `file` reads a path of the repository.
-    fn trial_of(
-        &self,
-        units: bool,
-        read: impl FnOnce(&str) -> Result<Option<String>>,
-        file: impl Fn(&str) -> Result<Option<String>>,
-        local: &Platform,
-        (repo, tests): (&str, &[String]),
-    ) -> Result<Value> {
-        let mut body = self.build(units, read, local)?;
-        // Those are for a Ready alone.
-        body.as_object_mut().unwrap().remove("ready_alternatives");
-        let unit = self.unit(units)?;
-        let compiles = tests.is_empty();
-        let name = if compiles {
-            "recipe.toml"
-        } else {
-            "tests.toml"
-        };
-        let mut path = match unit {
-            REPOSITORY => name.to_owned(),
-            unit => format!("units/{unit}/{name}"),
-        };
-        // The kit, the contracts and a new unit have a plan at the builder.
-        let mut text = if is_area(unit) { None } else { file(&path)? };
-        if text.is_none() && unit != REPOSITORY {
-            let plan = format!("units/builder/plans/{repo}/{unit}/{name}");
-            text = file(&plan)?;
-            if text.is_some() || is_area(unit) {
-                path = plan;
-            }
+    /// Refuse the named steps that the builder or the tester would not run for their `on`.
+    fn check_triggers(&self, unit: &str) -> Result<()> {
+        if self.names.is_none() {
+            return Ok(());
         }
-        let text = text.with_context(|| format!("there is no {path} with the steps to name"))?;
-        let all = steps(&text, &path)?;
+        let path = &self.path;
+        if self.option == "--steps" {
+            let off = self.asked().filter(|step| step.off_main());
+            let off: Vec<_> = off.map(Step::off_main_told).collect();
+            ensure!(
+                off.is_empty(),
+                "--steps names only steps of {path} without `on` or with `main` in it, so the \
+                 builder refuses {}. Nothing was asked for",
+                off.join("; ")
+            );
+            return Ok(());
+        }
         // The tester would skip them, and could pass the run on the others (hgl-ai#7437).
-        let left_out: Vec<_> = all
-            .iter()
-            .filter(|step| tests.contains(&step.name))
-            .filter_map(|step| step.left_out(unit))
-            .collect();
+        let left_out: Vec<_> = self.asked().filter_map(|s| s.left_out(unit)).collect();
         ensure!(
             left_out.is_empty(),
             "a run of named tests has only steps of {path} without `on` or with `main` in it, so \
              it leaves out {}. Nothing was asked for: name the other tests alone",
             left_out.join("; ")
         );
-        let asked = |step: &&Step| compiles || tests.contains(&step.name);
+        Ok(())
+    }
+
+    /// The names of the steps that run on `os` and `arch`, once each named one is there.
+    fn fit(&self, unit: &str, os: Option<&str>, arch: Option<&str>) -> Result<Vec<&str>> {
+        let (path, option) = (&self.path, self.option);
+        let here = self.recipe.step.iter().filter(|s| s.runs_on(os, arch));
+        let here: Vec<_> = here.collect();
+        let on = [os, arch].into_iter().flatten().collect::<Vec<_>>();
+        let on = match on.join("/") {
+            on if on.is_empty() => on,
+            on => format!(" for {on}"),
+        };
+        let barred = |step: &Step| match option {
+            "--steps" => self.recipe.barred(&step.name, os, arch),
+            _ => None,
+        };
+        for name in self.names.into_iter().flatten() {
+            let Some(step) = here.iter().find(|step| step.name == *name) else {
+                // No name that the next ask would be refused for.
+                let known = here.iter().filter(|step| match option {
+                    "--steps" => !step.off_main() && barred(step).is_none(),
+                    _ => step.left_out(unit).is_none(),
+                });
+                let known: Vec<_> = known.map(|step| step.name.as_str()).collect();
+                ensure!(
+                    !known.is_empty(),
+                    "{path} has no step {name}{on}, and none there that {option} can name"
+                );
+                bail!("{path} has no step {name}{on}, only: {}", known.join(", "));
+            };
+            if let Some(need) = barred(step) {
+                bail!(
+                    "step {name} of {path} needs a step that main does not run, so the builder \
+                     refuses {need}. Nothing was asked for"
+                );
+            }
+        }
+        ensure!(!here.is_empty(), "{path} has no step{on}");
+        Ok(here.iter().map(|step| step.name.as_str()).collect())
+    }
+}
+
+impl Choice {
+    /// The build that an author asks for before the work is done, as the checkout would give
+    /// it now (hgl-ai#7356).
+    pub fn trial(&self, trees: &Trees, repo: &str, named: Named) -> Result<Value> {
+        let checkout = &trees.checkout;
+        self.trial_of(
+            checkout_has_units(checkout)?,
+            |unit| in_checkout(checkout, unit),
+            |path| file_in_checkout(checkout, path),
+            &Platform::local(),
+            (repo, named),
+        )
+    }
+
+    /// The same at `head`.
+    pub fn trial_at(&self, trees: &Trees, head: &str, repo: &str, named: Named) -> Result<Value> {
+        self.trial_of(
+            !units_at(trees, head)?.is_empty(),
+            |unit| in_commit(trees, head, unit),
+            |path| file_in_commit(trees, head, path),
+            &Platform::local(),
+            (repo, named),
+        )
+    }
+
+    /// The unit and the platform for what is `named`. Where that is nothing, it names each
+    /// build step of the platform, and the builder runs those that their `on` allows. For
+    /// the same platform and processor, and without `worktree_trigger`, it runs the same ones for
+    /// an implementor's `iterate` request where `steps` and `test` are absent. It refuses an empty
+    /// list, so none is sent. `file` reads a path of the repository.
+    fn trial_of(
+        &self,
+        units: bool,
+        read: impl FnOnce(&str) -> Result<Option<String>>,
+        file: impl Fn(&str) -> Result<Option<String>>,
+        local: &Platform,
+        (repo, named): (&str, Named),
+    ) -> Result<Value> {
+        let mut body = self.build(units, read, local)?;
+        // Those are for a Ready alone.
+        body.as_object_mut().unwrap().remove("ready_alternatives");
+        let unit = self.unit(units)?;
+        let pick = |name: &str, names, option| -> Result<Picked> {
+            let mut path = match unit {
+                REPOSITORY => name.to_owned(),
+                unit => format!("units/{unit}/{name}"),
+            };
+            // The kit, the contracts and a new unit have a plan at the builder.
+            let mut text = if is_area(unit) { None } else { file(&path)? };
+            if text.is_none() && unit != REPOSITORY {
+                let plan = format!("units/builder/plans/{repo}/{unit}/{name}");
+                text = file(&plan)?;
+                if text.is_some() || is_area(unit) {
+                    path = plan;
+                }
+            }
+            let text =
+                text.with_context(|| format!("there is no {path} with the steps to name"))?;
+            Ok(Picked {
+                recipe: steps(&text, &path)?,
+                path,
+                names,
+                option,
+            })
+        };
+        let compiles = named.steps.is_empty() && named.tests.is_empty();
+        let mut picked = vec![];
+        if compiles || !named.steps.is_empty() {
+            let names = (!compiles).then_some(named.steps);
+            picked.push(pick("recipe.toml", names, "--steps")?);
+        }
+        if !named.tests.is_empty() {
+            picked.push(pick("tests.toml", Some(named.tests), "--tests")?);
+        }
+        for picked in &picked {
+            picked.check_triggers(unit)?;
+        }
+        let asked: Vec<_> = picked.iter().flat_map(Picked::asked).collect();
         // The builder places the rest of the repository by its recipe. Where the steps differ
         // by platform or processor, they are named for one that has to be named with them.
-        let split = |of: fn(&Step) -> bool| all.iter().filter(asked).any(of);
+        let split = |of: fn(&Step) -> bool| asked.iter().any(|step| of(step));
         if body["platform"].is_null() && (compiles || split(Step::is_limited)) {
             body["platform"] = json!(local.os);
         }
         if body["arch"].is_null() && split(|step| step.arch.is_some()) {
             let os = body["platform"].as_str();
             let runs_all = |arch: &str| {
-                let mut of_os = all.iter().filter(asked).filter(|s| s.runs_on(os, None));
+                let mut of_os = asked.iter().filter(|s| s.runs_on(os, None));
                 of_os.all(|step| step.runs_on(os, Some(arch)))
             };
             let arch = match ["x86_64", "aarch64"].map(runs_all) {
@@ -328,38 +421,30 @@ impl Choice {
                 // Of a recipe with a step for each processor, this host's part is a whole build.
                 // Nothing here says which part another platform's builder could run.
                 [false, false] if os == Some(&local.os) => Some(local.arch()),
-                [false, false] => bail!(
-                    "no one processor runs all of these steps of {path} for {}: name tests that \
-                     one processor runs",
-                    os.unwrap_or_default()
-                ),
+                [false, false] => {
+                    let paths: Vec<_> = picked.iter().map(|p| p.path.as_str()).collect();
+                    bail!(
+                        "no one processor runs all of these steps of {} for {}: name steps that \
+                         one processor runs",
+                        paths.join(" and "),
+                        os.unwrap_or_default()
+                    )
+                }
             };
             if let Some(arch) = arch {
                 body["arch"] = json!(arch);
             }
         }
         let (os, arch) = (body["platform"].as_str(), body["arch"].as_str());
-        let fit = all.iter().filter(|s| s.runs_on(os, arch));
-        let fit: Vec<_> = fit.map(|step| step.name.as_str()).collect();
-        let on = [os, arch].into_iter().flatten().collect::<Vec<_>>();
-        let on = match on.join("/") {
-            on if on.is_empty() => on,
-            on => format!(" for {on}"),
-        };
-        if let Some(test) = tests.iter().find(|t| !fit.contains(&t.as_str())) {
-            // No name that the next ask would be refused for.
-            let known = all.iter().filter(|s| s.runs_on(os, arch));
-            let known = known.filter(|step| step.left_out(unit).is_none());
-            let known: Vec<_> = known.map(|step| step.name.as_str()).collect();
-            ensure!(
-                !known.is_empty(),
-                "{path} has no step {test}{on}, and none there that --tests can name"
-            );
-            bail!("{path} has no step {test}{on}, only: {}", known.join(", "));
+        let mut each = None;
+        for picked in &picked {
+            let fit = picked.fit(unit, os, arch)?;
+            if compiles {
+                each = Some(json!(fit));
+            }
         }
-        ensure!(!fit.is_empty(), "{path} has no step{on}");
-        if compiles {
-            body["steps"] = json!(fit);
+        if let Some(each) = each {
+            body["steps"] = each;
         }
         Ok(body)
     }
@@ -373,9 +458,65 @@ struct Step {
     platforms: Option<Vec<String>>,
     arch: Option<Vec<String>>,
     on: Option<Vec<String>>,
+    needs: Option<Vec<String>>,
+    target: Option<String>,
+    package: Option<String>,
 }
 
 impl Step {
+    /// Whether main does not run it. The builder takes no such build step from an author
+    /// (hgl-ai#7846).
+    fn off_main(&self) -> bool {
+        let on = self.on.as_ref();
+        on.is_some_and(|on| on.iter().all(|t| t != "main"))
+    }
+
+    /// Such a build step with its `on` and what runs it.
+    fn off_main_told(&self) -> String {
+        let on = self.on.as_deref().unwrap_or_default();
+        let has = |name: &str| on.iter().any(|t| t == name);
+        let by = if has("pull-request") {
+            "`run-build` without --steps runs it"
+        } else if has("train") {
+            "the landing runs it"
+        } else {
+            "if the change needs it, ask the operator"
+        };
+        format!("{} (on: {}; {by})", self.name, on.join(", "))
+    }
+
+    /// The first step that this one needs, itself or through others, and that main does not
+    /// run. A need that is not among `here`, the steps of the platform, is none there. One that
+    /// `may_omit` takes is no fault, but what it needs still is.
+    fn needs_off_main<'a>(
+        &'a self,
+        here: &[&'a Step],
+        may_omit: impl Fn(&Step) -> bool,
+    ) -> Option<&'a Step> {
+        let mut seen = vec![];
+        let mut due = vec![self];
+        while let Some(step) = due.pop() {
+            for need in step.needs.iter().flatten() {
+                let name = match need.split_once(':') {
+                    None => need,
+                    Some(("step", name)) => name,
+                    Some(_) => continue,
+                };
+                let Some(needed) = here.iter().find(|s| s.name == name) else {
+                    continue;
+                };
+                if needed.off_main() && !may_omit(needed) {
+                    return Some(needed);
+                }
+                if !seen.contains(&name) {
+                    seen.push(name);
+                    due.push(needed);
+                }
+            }
+        }
+        None
+    }
+
     /// The step, its `on` and what runs it, where a run of named tests leaves it out. That run
     /// has the tester's trigger `full`, which selects what has no `on` or has `main` in it.
     fn left_out(&self, unit: &str) -> Option<String> {
@@ -428,16 +569,71 @@ impl Step {
     }
 }
 
-fn steps(text: &str, path: &str) -> Result<Vec<Step>> {
-    #[derive(serde::Deserialize)]
-    struct Recipe {
-        step: Vec<Step>,
+/// A build or test recipe, as far as an ask goes by it.
+#[derive(serde::Deserialize)]
+struct Steps {
+    step: Vec<Step>,
+    /// The decisions that leave out a step on a platform.
+    #[serde(default)]
+    left_out: Vec<Decision>,
+}
+
+#[derive(serde::Deserialize)]
+struct Decision {
+    what: Option<String>,
+    platform: Option<String>,
+    arch: Option<String>,
+    target: Option<String>,
+    package: Option<String>,
+}
+
+impl Decision {
+    /// Whether it leaves `step` out on `os` and `arch`, by the builder's rule (`omitted` in
+    /// `units/builder/src/lane/prepare.rs`), once main has the decision too.
+    fn may_omit(&self, step: &Step, (os, arch): (&str, &str)) -> bool {
+        let same = |own: &Option<String>, of: &Option<String>| own.is_some() && own == of;
+        self.platform.as_deref().is_none_or(|p| p == os)
+            && self.arch.as_deref().is_none_or(|a| a == arch)
+            && match self.what.as_deref() {
+                Some("target") => same(&self.target, &step.target),
+                Some("package") => same(&self.package, &step.package),
+                _ => false,
+            }
     }
+}
+
+impl Steps {
+    /// The need for which the builder refuses the build step `name` wherever it can run. Where
+    /// `os` or `arch` is not known the builder chooses, so one host that takes it is enough.
+    fn barred(&self, name: &str, os: Option<&str>, arch: Option<&str>) -> Option<String> {
+        let mut first = None;
+        for on in ["linux", "macos", "windows"] {
+            for cpu in ["x86_64", "aarch64"] {
+                if os.is_some_and(|os| os != on) || arch.is_some_and(|arch| arch != cpu) {
+                    continue;
+                }
+                let here = self.step.iter().filter(|s| s.runs_on(Some(on), Some(cpu)));
+                let here: Vec<_> = here.collect();
+                let Some(step) = here.iter().find(|step| step.name == name) else {
+                    continue;
+                };
+                let may_omit = |step: &Step| {
+                    let mut decisions = self.left_out.iter();
+                    decisions.any(|decision| decision.may_omit(step, (on, cpu)))
+                };
+                let need = step.needs_off_main(&here, may_omit)?;
+                first.get_or_insert_with(|| need.off_main_told());
+            }
+        }
+        first
+    }
+}
+
+fn steps(text: &str, path: &str) -> Result<Steps> {
     // The parser's own error quotes the file.
-    let recipe: Recipe = toml::from_str(text)
+    toml::from_str(text)
         .ok()
-        .with_context(|| format!("{path} is no list of steps"))?;
-    Ok(recipe.step)
+        .with_context(|| format!("{path} is no list of steps"))
 }
 
 /// Whether the checkout has a `units/*/unit.toml`, as a commit of it would.
@@ -477,14 +673,46 @@ fn checkout_has_units(checkout: &Path) -> Result<bool> {
 
 /// The units that `head` has.
 fn units_at(trees: &Trees, head: &str) -> Result<Vec<String>> {
-    let args = ["ls-tree", "-r", "-z", "--name-only", head, "--", "units"];
-    let files = trees.git.run(&trees.checkout, args)?;
-    Ok(files
-        .split('\0')
-        .filter_map(|path| path.strip_prefix("units/")?.strip_suffix("/unit.toml"))
-        .filter(|unit| is_unit(unit))
-        .map(Into::into)
-        .collect())
+    // Only a full commit ID is immutable. Keep just the last one for this turn.
+    let cacheable = crate::check_head(head).is_ok();
+    if cacheable
+        && let Some((id, units)) = &*trees.units.lock().unwrap()
+        && id == head
+    {
+        return Ok(units.clone());
+    }
+    let dirs = trees.git.run(
+        &trees.checkout,
+        ["ls-tree", "-d", "-z", "--name-only", head, "--", "units/"],
+    )?;
+    let paths: Vec<_> = dirs
+        .split_terminator('\0')
+        .filter(|path| path.strip_prefix("units/").is_some_and(is_unit))
+        .map(|path| format!("{path}/unit.toml"))
+        .collect();
+    let mut units = vec![];
+    for paths in paths.chunks(crate::work::PATH_BATCH) {
+        let args = ["--literal-pathspecs", "ls-tree", "-z", head, "--"];
+        let files = trees.git.run(
+            &trees.checkout,
+            args.into_iter().chain(paths.iter().map(String::as_str)),
+        )?;
+        for entry in files.split_terminator('\0') {
+            let (meta, path) = entry.split_once('\t').context("invalid unit entry")?;
+            if !meta.starts_with("040000 ")
+                && let Some(unit) = path
+                    .strip_prefix("units/")
+                    .and_then(|p| p.strip_suffix("/unit.toml"))
+                && is_unit(unit)
+            {
+                units.push(unit.to_owned());
+            }
+        }
+    }
+    if cacheable {
+        *trees.units.lock().unwrap() = Some((head.to_owned(), units.clone()));
+    }
+    Ok(units)
 }
 
 /// The model can write the checkout: never follow a link or wait on a FIFO.
@@ -764,6 +992,10 @@ mod tests {
         }
     }
 
+    fn tested(tests: &[String]) -> Named<'_> {
+        Named { steps: &[], tests }
+    }
+
     #[test]
     fn a_trial_names_the_steps_of_its_platform_or_known_tests() {
         const RECIPE: &str = "[[step]]\nname = 'fmt'\nrun = 'a'\n\
@@ -795,7 +1027,7 @@ mod tests {
             let local = Platform::parse("linux-x86_64").unwrap();
             let unit = |_: &str| Ok(Some(BOTH.to_owned()));
             choice
-                .trial_of(true, unit, read, &local, ("demo", &tests))
+                .trial_of(true, unit, read, &local, ("demo", tested(&tests)))
                 .map_err(|e| e.to_string())
         };
         let linux = |unit: &str| json!({"unit":unit,"platform":"linux","arch":"x86_64"});
@@ -829,7 +1061,7 @@ mod tests {
             let choice = Choice::new(Some(REPOSITORY.into()), os.map(str::to_owned)).unwrap();
             let read = |_: &str| Ok(Some(ARM.to_owned()));
             let local = Platform::parse(local).unwrap();
-            let body = choice.trial_of(true, |_| Ok(None), read, &local, ("demo", &[]));
+            let body = choice.trial_of(true, |_| Ok(None), read, &local, ("demo", tested(&[])));
             assert_eq!(
                 body.unwrap(),
                 json!({"unit":REPOSITORY,"platform":"linux","arch":"aarch64",
@@ -848,7 +1080,7 @@ mod tests {
             let choice = Choice::new(Some(REPOSITORY.into()), Some(os.into())).unwrap();
             let read = |_: &str| Ok(Some(other.to_owned()));
             let local = Platform::parse("linux-x86_64").unwrap();
-            let body = choice.trial_of(true, |_| Ok(None), read, &local, ("demo", &[]));
+            let body = choice.trial_of(true, |_| Ok(None), read, &local, ("demo", tested(&[])));
             body.unwrap()
         };
         assert_eq!(
@@ -908,7 +1140,7 @@ mod tests {
             let listed = |_: &str| Ok(Some(BOTH.to_owned()));
             let file = |_: &str| Ok(Some(text.to_owned()));
             choice
-                .trial_of(true, listed, file, &local, ("demo", &tests))
+                .trial_of(true, listed, file, &local, ("demo", tested(&tests)))
                 .map_err(|e| e.to_string())
         };
         let trial = |unit: &str, tests: &[&str]| trial_in(TESTS, unit, tests);
@@ -951,6 +1183,157 @@ mod tests {
         );
         // Without tests the steps are the builder's.
         assert!(trial("demo", &[]).is_ok());
+    }
+
+    #[test]
+    fn a_trial_takes_the_build_steps_that_the_builder_would_run_for_an_author() {
+        const RECIPE: &str = "[[step]]\nname = 'fmt'\nrun = 'a'\n\
+            [[step]]\nname = 'slow'\nrun = 'a'\non = ['main', 'nightly']\n\
+            needs = ['tool:cargo', 'step:fmt', 'step:elsewhere']\n\
+            [[step]]\nname = 'elsewhere'\nrun = 'a'\non = ['nightly']\nplatforms = ['macos']\n\
+            [[step]]\nname = 'mac'\nrun = 'a'\nplatforms = ['macos']\n\
+            [[step]]\nname = 'pull'\nrun = 'a'\non = ['pull-request']\n\
+            [[step]]\nname = 'train'\nrun = 'a'\non = ['train']\n\
+            [[step]]\nname = 'night'\nrun = 'a'\non = ['nightly']\n\
+            [[step]]\nname = 'middle'\nrun = 'a'\nneeds = ['night', 'top']\n\
+            [[step]]\nname = 'top'\nrun = 'a'\nneeds = ['step:middle']\n\
+            [[step]]\nname = 'x'\nrun = 'a'\narch = ['x86_64']\n\
+            [[step]]\nname = 'arm'\nrun = 'a'\narch = ['aarch64']\n";
+        const TESTS: &str = "[[step]]\nname = 'unit'\nrun = 'a'\n\
+            [[step]]\nname = 'mac-unit'\nrun = 'a'\nplatforms = ['macos']\n\
+            [[step]]\nname = 'arm-unit'\nrun = 'a'\narch = ['aarch64']\n";
+        let trial_in = |recipe: &str, unit: &str, os: Option<&str>, steps: &str, tests: &str| {
+            let choice = Choice::new(Some(unit.into()), os.map(Into::into)).unwrap();
+            let names = |text: &str| -> Vec<String> {
+                text.split_whitespace().map(str::to_owned).collect()
+            };
+            let (steps, tests) = (names(steps), names(tests));
+            let named = Named {
+                steps: &steps,
+                tests: &tests,
+            };
+            let file = |path: &str| {
+                let recipe = path.ends_with("recipe.toml").then_some(recipe);
+                Ok(Some(recipe.unwrap_or(TESTS).to_owned()))
+            };
+            let listed = |_: &str| Ok(Some(BOTH.to_owned()));
+            let local = Platform::parse("linux-x86_64").unwrap();
+            choice
+                .trial_of(true, listed, file, &local, ("demo", named))
+                .map_err(|e| e.to_string())
+        };
+        let trial = |unit: &str, os: Option<&str>, steps: &str, tests: &str| {
+            trial_in(RECIPE, unit, os, steps, tests)
+        };
+        let pair =
+            |unit: &str, os: &str, arch: &str| json!({"unit":unit,"platform":os,"arch":arch});
+        for unit in ["demo", "kit", "contracts"] {
+            // A need of another platform is none here.
+            for (steps, tests) in [("slow", ""), ("slow fmt", "unit"), ("x", "")] {
+                let got = trial(unit, None, steps, tests).unwrap();
+                assert_eq!(got, pair(unit, "linux", "x86_64"), "{steps}");
+            }
+            let got = trial(unit, Some("macos"), "mac", "mac-unit").unwrap();
+            assert_eq!(got, pair(unit, "macos", "aarch64"));
+        }
+        // Both lists decide where the rest of the repository has to run.
+        for (os, steps, tests, want) in [
+            (None, "slow", "unit", json!({"unit":REPOSITORY})),
+            (None, "x", "unit", pair(REPOSITORY, "linux", "x86_64")),
+            (
+                None,
+                "fmt",
+                "arm-unit",
+                pair(REPOSITORY, "linux", "aarch64"),
+            ),
+            (None, "arm", "", pair(REPOSITORY, "linux", "aarch64")),
+            (
+                Some("macos"),
+                "fmt",
+                "mac-unit",
+                json!({"unit":REPOSITORY,"platform":"macos"}),
+            ),
+        ] {
+            let got = trial(REPOSITORY, os, steps, tests).unwrap();
+            assert_eq!(got, want, "{steps} {tests}");
+        }
+        for (unit, os, steps, tests, why) in [
+            (
+                "demo",
+                None,
+                "other",
+                "",
+                "units/demo/recipe.toml has no step other for linux/x86_64, only: fmt, slow, x",
+            ),
+            ("demo", None, "mac", "", "no step mac for linux/x86_64"),
+            ("demo", None, "fmt unit", "", "no step unit for"),
+            ("demo", None, "fmt", "fmt", "tests.toml has no step fmt for"),
+            ("demo", None, "fmt", "mac-unit", "no step mac-unit for"),
+            (
+                "demo",
+                None,
+                "fmt pull train",
+                "",
+                "refuses pull (on: pull-request; `run-build` without --steps runs it); \
+                 train (on: train; the landing runs it). Nothing",
+            ),
+            ("demo", None, "night", "", "ask the operator"),
+            ("demo", None, "top", "", "refuses night (on: nightly;"),
+            ("demo", Some("macos"), "slow", "", "refuses elsewhere (on:"),
+            (REPOSITORY, None, "x", "arm-unit", "no step arm-unit for"),
+            (
+                REPOSITORY,
+                Some("macos"),
+                "x",
+                "arm-unit",
+                "steps of recipe.toml and tests.toml for macos",
+            ),
+        ] {
+            let got = trial(unit, os, steps, tests).unwrap_err();
+            assert!(got.contains(why), "{why}: {got}");
+        }
+        // Of a need, `more` says where it runs. The builder chooses the host of `repository`.
+        let needs = |more: &str, rest: &str, unit: &str, os: Option<&str>| {
+            let recipe = format!(
+                "[[step]]\nname = 'slow'\nrun = 'a'\nneeds = ['prep']\n\
+                 [[step]]\nname = 'prep'\non = ['nightly']\n{more}\n{rest}"
+            );
+            trial_in(&recipe, unit, os, "slow", "")
+        };
+        for (more, everywhere) in [
+            ("run.default = 'a'", true),
+            ("run = {linux = 'a', macos = 'a', windows = 'a'}", true),
+            ("run = 'a'\nplatforms = ['windows', 'macos', 'linux']", true),
+            ("run = 'a'\narch = ['aarch64', 'x86_64']", true),
+            ("run = {linux = 'a', macos = 'a'}", false),
+            ("run.default = 'a'\nplatforms = ['linux']", false),
+            ("run = 'a'\narch = ['aarch64']", false),
+        ] {
+            let got = needs(more, "", REPOSITORY, None);
+            assert_eq!(got.is_err(), everywhere, "{more}: {got:?}");
+        }
+        // A decision is of one need on its platform. What that need needs is judged too.
+        let decided = |platform: &str, what: &str, rest: &str| {
+            let rest = format!(
+                "[[left_out]]\nwhat = '{what}'\n{what} = 'musl'\nplatform = '{platform}'\n\
+                 arch = 'x86_64'\n{rest}"
+            );
+            needs("run = 'a'\ntarget = 'musl'", &rest, "demo", None)
+        };
+        assert!(decided("linux", "target", "").is_ok());
+        for (platform, what) in [("macos", "target"), ("linux", "package")] {
+            let why = decided(platform, what, "").unwrap_err();
+            assert!(why.contains("refuses prep (on: nightly;"), "{why}");
+        }
+        let deeper = "[[left_out]]\nwhat = 'target'\ntarget = 'musl'\nplatform = 'linux'\n\
+            arch = 'x86_64'\n[[step]]\nname = 'deep'\nrun = 'a'\non = ['train']\n";
+        let why = needs(
+            "run = 'a'\ntarget = 'musl'\nneeds = ['deep']",
+            deeper,
+            "demo",
+            None,
+        );
+        assert!(why.unwrap_err().contains("refuses deep (on: train;"));
     }
 
     #[test]
@@ -1228,4 +1611,26 @@ mod tests {
     }
 
     crate::integration_items!("src_target_tests.rs");
+
+    #[test]
+    fn only_immediate_unit_manifests_are_listed_once_per_commit() {
+        let f = crate::scripted::fixture();
+        let head = "a".repeat(40);
+        f.script.expect(&[
+            (
+                "ls-tree -d -z --name-only",
+                0,
+                "units/a\0units/b\0units/Bad\0",
+            ),
+            (
+                "-- units/a/unit.toml units/b/unit.toml",
+                0,
+                "100644 blob id\tunits/a/unit.toml\x00040000 tree id\tunits/b/unit.toml\0",
+            ),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(units_at(&f.trees, &head).unwrap(), ["a"]);
+        }
+        f.script.done();
+    }
 }

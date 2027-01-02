@@ -12,6 +12,8 @@ use crate::{
     Profile,
     managed::Managed,
     plan::{HUB, Manager, Paths, owned_dir},
+    refusal::{Found, above, look},
+    sweep::ROLE as SWEEP,
 };
 
 pub struct Host<'a> {
@@ -28,6 +30,22 @@ fn output(tool: &str, args: &[&str]) -> Result<String> {
         .output()?;
     ensure!(out.status.success(), "{tool} failed");
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// Refuse a `file_mib` that the store's disk cannot hold, by the bytes that the store uses
+/// and those that are free beside it.
+pub(crate) fn store_fits(profile: &Profile, used: u64, free: u64) -> Result<()> {
+    let most = used.saturating_add(free);
+    ensure!(
+        profile.file_bytes() <= most,
+        "file_mib is {} and may be at most {} on the store's disk: the store uses {} MiB now \
+         and {} MiB are free",
+        profile.file_mib,
+        most >> 20,
+        used >> 20,
+        free >> 20
+    );
+    Ok(())
 }
 
 fn resources(
@@ -50,28 +68,19 @@ fn resources(
         .context("disk availability")?
         .parse::<u64>()?;
     ensure!(
-        available.saturating_mul(1024) >= profile.memory_bytes().saturating_sub(used_memory)
-            && free.saturating_mul(1024) >= profile.file_bytes().saturating_sub(used_disk),
-        "insufficient free memory or disk for profile"
+        available.saturating_mul(1024) >= profile.memory_bytes().saturating_sub(used_memory),
+        "insufficient free memory for memory_mib"
     );
-    Ok(())
+    store_fits(profile, used_disk, free.saturating_mul(1024))
 }
 
-fn system_binary(path: &Path) -> Result<()> {
-    for p in path.ancestors() {
-        let m = p.symlink_metadata()?;
-        ensure!(
-            m.uid() == 0
-                && m.mode() & 0o022 == 0
-                && if p == path {
-                    m.is_file() && m.mode() & 0o111 != 0
-                } else {
-                    m.is_dir()
-                },
-            "unsafe system tool"
-        );
-    }
-    Ok(())
+/// A program of `uid`, root, in folders of root's up to `top`.
+fn system_binary(path: &Path, top: &Path, uid: u32) -> Result<()> {
+    let m = look(path)?;
+    let found = Found::new(&m).file().owner(uid).closed();
+    let found = found.any(0o111, "anybody run it");
+    found.accept("unsafe system tool", path)?;
+    above(path, top, uid, "unsafe folder of a system tool")
 }
 
 impl<'a> Host<'a> {
@@ -110,8 +119,9 @@ impl<'a> Host<'a> {
             .map(PathBuf::from)
             .find(|path| path.is_file())
             .context("nats-server missing")?;
-        system_binary(&server)?;
-        system_binary(Path::new("/usr/bin/curl"))?;
+        for tool in [&server, Path::new("/usr/bin/curl")] {
+            system_binary(tool, Path::new("/"), 0)?;
+        }
         ensure!(
             output(server.to_str().unwrap(), &["-v"])?.starts_with("nats-server: v2."),
             "expected nats-server v2"
@@ -216,7 +226,13 @@ impl crate::plan::Manager for Host<'_> {
                 "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,MainPID,\
                  UnitFileState,Id",
             ])?;
-            let (running, busy) = manager(&state, &path, &paths.managed, role == HUB, installed)?;
+            // A hub from before the sweep has its rights changed without it.
+            let there = installed && role != SWEEP;
+            let (running, busy) = manager(&state, &path, &paths.managed, role == HUB, there)?;
+            if role == SWEEP {
+                // It waits while an apply has the hub, and nobody needs it.
+                continue;
+            }
             if role == HUB {
                 pid = running;
             } else if busy
@@ -226,7 +242,8 @@ impl crate::plan::Manager for Host<'_> {
             }
         }
         let home = &self.profile.home;
-        let apart = crate::components::busy_beside(&crate::sys::RealSystem, home)?;
+        let apart =
+            crate::components::busy_beside(&crate::sys::RealSystem, &crate::root_of(home), home)?;
         self.busy.borrow_mut().extend(apart);
         let conf = paths.root.join("nats.conf");
         // Even a process that has not bound its sockets yet must not be duplicated.
@@ -430,6 +447,34 @@ fn listeners(p: &Profile, text: &str, pid: Option<u32>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_refused_system_tool_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, uid) = place();
+        let path = root.join("tool");
+        file(&path, "", 0o644);
+        let check = |uid| system_binary(&path, &root, uid);
+        let at = path.display();
+        assert_eq!(
+            why(check(uid + 1)),
+            format!(
+                "unsafe system tool {at}: UID {uid} owns it, not {}, and its mode 0644 does not \
+                 let anybody run it",
+                uid + 1
+            )
+        );
+        chmod(&path, 0o755);
+        check(uid).unwrap();
+        chmod(&root, 0o777);
+        assert_eq!(
+            why(check(uid)),
+            format!(
+                "unsafe folder of a system tool {}: its mode 0777 lets others write it",
+                root.display()
+            )
+        );
+    }
+
     fn profile() -> Profile {
         Profile {
             machine: "fixture".into(),
@@ -452,6 +497,7 @@ mod tests {
             remove_hosts: vec![],
             deploy_agents: vec![],
             remove_deploy_agents: vec![],
+            sweep: None,
         }
     }
 
@@ -558,19 +604,50 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p.memory_mib += 1;
         assert!(resources(&p, memory, disk, 0, 0).is_err());
         resources(&p, memory, disk, 1 << 20, 0).unwrap();
-        p.file_mib = 0;
-        assert!(p.validate().is_err());
-        p.memory_mib = 4096;
-        p.file_mib = 65536;
-        p.validate().unwrap();
-        p.memory_mib += 1;
-        assert!(p.validate().is_err());
-        p.memory_mib -= 1;
-        p.file_mib += 1;
-        assert!(p.validate().is_err());
         p = profile();
         p.home = "/srv/../elsewhere".into();
         assert!(p.validate().is_err());
+    }
+
+    /// hgl-ai#8401
+    #[test]
+    fn a_limit_out_of_range_is_named_with_its_value_and_range() {
+        let with = |memory_mib, file_mib| {
+            let mut p = profile();
+            (p.memory_mib, p.file_mib) = (memory_mib, file_mib);
+            p.validate().map_err(|e| e.to_string())
+        };
+        for (memory, file) in [(64, 64), (4096, 65536), (4096, 65537), (4096, 4_194_304)] {
+            with(memory, file).unwrap();
+        }
+        for file in [0, 63, 4_194_305] {
+            let why = format!("file_mib is {file} and must be 64 to 4194304");
+            assert_eq!(with(128, file), Err(why));
+        }
+        for memory in [63, 4097] {
+            let why = format!("memory_mib is {memory} and must be 64 to 4096");
+            assert_eq!(with(memory, 256), Err(why));
+        }
+    }
+
+    /// hgl-ai#8401
+    #[test]
+    fn a_store_larger_than_its_disk_is_refused_with_both_figures() {
+        let memory = "MemAvailable:  131072 kB";
+        // 3000 MiB are free, and the store uses 1000 MiB.
+        let disk = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                    fs 9000000 5928000 3072000 66% /srv";
+        let mut p = profile();
+        let used = 1000 << 20;
+        p.file_mib = 4000;
+        resources(&p, memory, disk, 0, used).unwrap();
+        p.file_mib += 1;
+        let why = resources(&p, memory, disk, 0, used).unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            "file_mib is 4001 and may be at most 4000 on the store's disk: the store uses \
+             1000 MiB now and 3000 MiB are free"
+        );
     }
 
     /// hgl-ai#2777

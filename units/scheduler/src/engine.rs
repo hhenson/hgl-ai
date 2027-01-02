@@ -25,7 +25,7 @@ use crate::wire::{
 };
 
 /// Upper bound on slots counted in a single catch-up step.
-const SLOT_CAP: u32 = 100_000;
+pub(crate) const SLOT_CAP: u32 = 100_000;
 
 /// An allocated tick persisted before publishing `evt.scheduler.tick`,
 /// so a crash/restart never loses or doubles a tick.
@@ -211,6 +211,15 @@ pub fn reconcile_schedule(
 ///   and `st.last_ran` is NOT updated.
 /// - Does nothing while `st.pending_tick` is still awaiting publication.
 pub fn step_due(st: &mut ScheduleState, created: Created, now: Secs) -> DueOutcome {
+    step_due_with_cap(st, created, now, SLOT_CAP)
+}
+
+pub(crate) fn step_due_with_cap(
+    st: &mut ScheduleState,
+    created: Created,
+    now: Secs,
+    slot_cap: u32,
+) -> DueOutcome {
     if st.pending_tick.is_some() {
         return DueOutcome::Idle;
     }
@@ -230,7 +239,7 @@ pub fn step_due(st: &mut ScheduleState, created: Created, now: Secs) -> DueOutco
             }
         }
         Schedule::Every { .. } | Schedule::Cron(_) | Schedule::Window(_) => {
-            let (count, newest) = st.spec.schedule.slots_due(next, now, SLOT_CAP);
+            let (count, newest) = st.spec.schedule.slots_due(next, now, slot_cap);
             let count = u64::from(count.max(1));
             let newest = newest.unwrap_or(next);
             st.next = st.spec.schedule.slot_after(now);

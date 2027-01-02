@@ -3,7 +3,20 @@ use super::*;
 impl Lander {
     /// Check published main independently of the proposed prefix, before even
     /// the visit sweep asks the receiver. Remove only entries we settled here.
-    pub(in super::super) async fn check_main(
+    #[inline(never)]
+    pub(in super::super) fn check_main<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        asks: &'f mut Vec<(LandAsk, (usize, usize))>,
+        conflicts: &'f mut BTreeSet<u64>,
+        scope: impl Fn(u64) -> bool + Send + Sync + 'f,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.check_main_inner(lane, r, s, asks, conflicts, scope))
+    }
+
+    async fn check_main_inner(
         &self,
         lane: &mut Lane,
         r: &Repo,
@@ -25,7 +38,7 @@ impl Lander {
         // A landing changes the base for everyone, but the workspace usually
         // has the new main and the waiting heads already. Fetch only missing
         // histories. The live refs are checked before refusal or admission.
-        if !remote.ws.commit_exists(main).await? {
+        if !crate::git::preview(remote.ws.commit_exists(main)).await? {
             let fetched = remote
                 .ws
                 .fetch_ref_history(&remote.forge, MAIN, "refs/hgl/main")
@@ -35,110 +48,119 @@ impl Lander {
                 "main moved during train formation"
             );
         }
-        for (ask, place) in asks.iter().filter(|(a, _)| scope(a.pr)) {
-            if main == &ask.head
-                || lane
-                    .merges
-                    .get(&ask.request)
-                    .is_some_and(|m| m.matches(main, ask))
-            {
-                continue;
-            }
+        let pending: Vec<_> = asks
+            .iter()
+            .filter(|(ask, _)| {
+                scope(ask.pr)
+                    && main != &ask.head
+                    && !lane
+                        .merges
+                        .get(&ask.request)
+                        .is_some_and(|m| m.matches(main, ask))
+            })
+            .collect();
+        for group in pending.chunks(s.figures.train_reads as usize) {
             self.keep_lease(&lane.repo, r, s).await?;
-            let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            let ws = &remote.ws;
-            let pull = pull_ref(ask.pr);
-            let probe = async {
-                if !ws.commit_exists(&ask.head).await? {
-                    let fetched = ws
-                        .fetch_ref_history(&remote.forge, &pull, "refs/hgl/head")
-                        .await?;
-                    ensure!(
-                        fetched.as_ref() == Some(&ask.head),
-                        "head moved during train formation"
-                    );
-                }
-                ws.batch_tree(main, &ask.head).await
-            }
-            .await;
-            if let Ok(Some(tree)) = probe {
-                lane.merges.insert(
-                    ask.request.clone(),
-                    Merges {
-                        main: main.clone(),
-                        head: ask.head.clone(),
-                        tree,
-                        staged: None,
-                        paths: None,
-                    },
-                );
-                continue;
-            }
-
-            if ws.remote_ref(&remote.forge, &pull).await?.as_ref() != Some(&ask.head) {
-                // Even a locally present object can be unrelated to this pull.
-                // Let the usual judgement give a moved head its own reason.
-                continue;
-            }
-            probe?;
-            self.same_evt().await?;
-            let (issues, _) =
-                risk::issues(self.hub.as_ref(), &ask.repo, &s.full(&ask.repo), ask.pr).await?;
-            // Merge conflict reporting does not judge visit-bound evidence.
-            let (mut view, task) = self.read_change(lane, s, ask, issues, false).await?;
-            ensure!(!lane.unread, "incomplete train history");
-            let mut judged = Judged {
-                batch: Some(lane.batch),
-                main: Some(main.clone()),
-                fetched: true,
-                ..Default::default()
+            let results = {
+                let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                let ws = &remote.ws;
+                let fetch = Mutex::new(());
+                let probe = async |ask: &LandAsk| {
+                    if !ws.commit_exists(&ask.head).await? {
+                        // Only fetch writes the shared scratch ref and FETCH_HEAD.
+                        let _fetch = fetch.lock().await;
+                        self.keep_lease(&lane.repo, r, s).await?;
+                        let fetched = ws
+                            .fetch_ref_history(&remote.forge, &pull_ref(ask.pr), "refs/hgl/head")
+                            .await?;
+                        ensure!(
+                            fetched.as_ref() == Some(&ask.head),
+                            "head moved during train formation"
+                        );
+                    }
+                    ws.batch_tree(main, &ask.head).await
+                };
+                crate::git::preview(join_all(group.iter().map(|(ask, _)| probe(ask)))).await
             };
-            if let Some(reason) = over(ask, &view, task) {
-                judged.standing.take::<()>(1, Err(reason));
-            } else {
-                judged
-                    .standing
-                    .take::<()>(6, Err(gone("CONFLICT", "the head conflicts with main")));
-            }
-            let (end, why) = judged.standing.end().context("missing conflict decision")?;
-            let mut wait = self.unsure(lane, ask, &judged).await?;
-            if wait.is_none() {
-                self.tell(ask, &judged.status(ask, *place)?).await?;
-                ensure!(
-                    !view.extend(self.hub.as_ref(), self.newest().await?).await?,
-                    "news during conflict decision"
-                );
-                wait = self.unsure(lane, ask, &judged).await?;
-            }
-            if let Some(reason) = wait {
+            // Apply results in queue order. Refusal still checks the live refs.
+            for (&(ask, place), probe) in group.iter().zip(results) {
+                if let Ok(Some(tree)) = probe {
+                    lane.merges.insert(
+                        ask.request.clone(),
+                        Merges {
+                            main: main.clone(),
+                            head: ask.head.clone(),
+                            tree,
+                            staged: None,
+                            paths: None,
+                        },
+                    );
+                    continue;
+                }
+
+                let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                let pull = pull_ref(ask.pr);
+                if remote.ws.remote_ref(&remote.forge, &pull).await?.as_ref() != Some(&ask.head) {
+                    // Even a locally present object can be unrelated to this pull.
+                    // Let the usual judgement give a moved head its own reason.
+                    continue;
+                }
+                probe?;
+                self.same_evt().await?;
+                let (issues, _) =
+                    risk::issues(self.hub.as_ref(), &ask.repo, &s.full(&ask.repo), ask.pr).await?;
+                // Merge conflict reporting does not judge visit-bound evidence.
+                let (mut view, task) = self.read_change(lane, ask, issues, false, None).await?;
                 ensure!(!lane.unread, "incomplete train history");
-                lane.main_wait
-                    .insert(ask.request.clone(), (main.clone(), reason));
+                let mut judged = Judged {
+                    batch: Some(lane.batch),
+                    main: Some(main.clone()),
+                    fetched: true,
+                    ..Default::default()
+                };
+                if let Some(reason) = over(ask, &view, task) {
+                    judged.standing.take::<()>(1, Err(reason));
+                } else {
+                    judged
+                        .standing
+                        .take::<()>(6, Err(gone("CONFLICT", "the head conflicts with main")));
+                }
+                let (end, why) = judged.standing.end().context("missing conflict decision")?;
+                let mut wait = self.unsure(lane, ask, &judged).await?;
+                if wait.is_none() {
+                    self.tell(ask, &judged.status(ask, *place)?).await?;
+                    ensure!(
+                        !view.extend(self.hub.as_ref(), self.newest().await?).await?,
+                        "news during conflict decision"
+                    );
+                    wait = self.unsure(lane, ask, &judged).await?;
+                }
+                if let Some(reason) = wait {
+                    ensure!(!lane.unread, "incomplete train history");
+                    lane.main_wait
+                        .insert(ask.request.clone(), (main.clone(), reason));
+                    conflicts.insert(ask.pr);
+                    continue;
+                }
+                let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                ensure!(
+                    remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main)
+                        && remote.ws.remote_ref(&remote.forge, &pull).await?.as_ref()
+                            == Some(&ask.head),
+                    "head or main moved"
+                );
+                if lane.train.as_ref().is_none_or(|train| train.live.is_some()) {
+                    self.check_train_enabled(&lane.repo, lane.batch)?;
+                }
+                ensure!(
+                    self.terminal(r, s, ask, &judged, end, &why).await?,
+                    "train queue changed"
+                );
                 conflicts.insert(ask.pr);
-                continue;
-            }
-            let remote = lane.remotes.as_ref().context("no Git remotes")?;
-            ensure!(
-                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main)
-                    && remote.ws.remote_ref(&remote.forge, &pull).await?.as_ref()
-                        == Some(&ask.head),
-                "head or main moved"
-            );
-            if lane.train.as_ref().is_none_or(|train| train.live.is_some()) {
-                self.check_train_enabled(&lane.repo, lane.batch)?;
-            }
-            self.terminal(r, s, ask, &judged, end, &why).await?;
-            conflicts.insert(ask.pr);
-            removed.insert(ask.request.clone());
-        }
-        if !removed.is_empty() {
-            asks.retain(|(a, _)| !removed.contains(&a.request));
-            // Keep the original snapshot for the queue guard, minus our own removals.
-            let total = asks.len();
-            for (index, (_, place)) in asks.iter_mut().enumerate() {
-                *place = (index + 1, total);
+                removed.insert(ask.request.clone());
             }
         }
+        compact(asks, &removed);
         Ok(())
     }
 
@@ -179,7 +201,7 @@ impl Lander {
         if self
             .cancellations
             .train_ended(
-                self.hub.as_ref(),
+                &self.hub,
                 repo,
                 &gate,
                 j.train_jobs(),
@@ -213,5 +235,17 @@ impl Lander {
         }
         let j = self.journal(slot, repo, figures).await?;
         self.drain_train(j, repo).await
+    }
+}
+
+/// Keep the original queue snapshot, minus only our own refusals.
+pub(super) fn compact(asks: &mut Vec<(LandAsk, (usize, usize))>, removed: &BTreeSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    asks.retain(|(a, _)| !removed.contains(&a.request));
+    let total = asks.len();
+    for (index, (_, place)) in asks.iter_mut().enumerate() {
+        *place = (index + 1, total);
     }
 }

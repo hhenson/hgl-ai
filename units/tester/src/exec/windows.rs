@@ -62,6 +62,15 @@ impl Launcher {
     pub fn fenced(&self) -> bool {
         self.fenced.load(Ordering::Acquire)
     }
+    pub fn why(&self) -> Option<super::Why> {
+        self.fenced().then_some(super::Why::Unproven)
+    }
+
+    /// An error while no command may start.
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.fenced(), RECOVERY);
+        Ok(())
+    }
 
     // Windows rolls use side-by-side programs. Pin this one until the
     // last owner finishes, even if the active service changes.
@@ -148,6 +157,12 @@ impl Launcher {
         let markers = self.markers()?;
         let (tx, rx) = mpsc::channel();
         let stop = tx.clone();
+        if !cancel.goes_on() {
+            return Ok(StepRun {
+                stopped: true,
+                ..Default::default()
+            });
+        }
         let started = cancel.launch(|| -> Result<_> {
             let mut child = command.spawn()?;
             let job = job::assign(&child, step.mem_bytes)?;
@@ -173,7 +188,7 @@ impl Launcher {
         drop(command);
         let Some(((mut child, job, start, marker), _hook)) = started else {
             return Ok(StepRun {
-                stopped: true,
+                held_back: true,
                 ..Default::default()
             });
         };

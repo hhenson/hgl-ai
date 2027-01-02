@@ -34,6 +34,11 @@ fn an_omission_cannot_enable_a_trigger_excluded_platform() {
         .left_out
         .push(serde_json::json!({"what":"package","package":"demo"}));
     assert!(!runnable(&recipe, &plan, &host));
+    plan.trigger = Trigger::Full;
+    assert!(!runnable(&recipe, &plan, &host));
+    plan.purpose = "main".into();
+    assert!(runnable(&recipe, &plan, &host));
+    plan.purpose = Default::default();
     plan.trigger = Trigger::ReleaseTag;
     assert!(runnable(&recipe, &plan, &host));
 }
@@ -626,7 +631,7 @@ needs=["sdk:extra","tool:cmake"]
     let mut request = serde_json::json!({"purpose":"gate","unit":"repository","full":true,"compile_only":{"keep":{},"quick_steps":["night"]}});
     let mut selected = recipe.clone();
     assert!(
-        crate::lane::compile::select(&mut selected, &request, Platform::Macos, None)
+        crate::lane::compile::select(&mut selected, &request, Platform::Macos, None, false)
             .unwrap()
             .is_none()
     );
@@ -651,7 +656,7 @@ needs=["sdk:extra","tool:cmake"]
     let mut pr_only = no_sdk.clone();
     pr_only.missing_toolchains.insert("cmake".into());
     let choose = |r: &mut Recipe, cut| {
-        crate::lane::compile::select(r, &request, Platform::Macos, cut).unwrap()
+        crate::lane::compile::select(r, &request, Platform::Macos, cut, false).unwrap()
     };
     let mut pr = conditional.clone();
     let night = choose(&mut pr, None).unwrap();

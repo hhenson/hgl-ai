@@ -1,0 +1,7 @@
+{
+  "lander": {
+    "compile_ahead": {
+      "bad/repo": "off"
+    }
+  }
+}

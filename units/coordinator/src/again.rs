@@ -2,8 +2,9 @@
 //! try it again (#3407). The asks document lists each such task with the time
 //! of its next try. The watcher publishes one decision for it at that time,
 //! which the coordinator consumes in EVT order and routes the task by. An
-//! ask without an answer holds back all others until then, so a lander that
-//! is down costs the coordinator one wait for a reply, not one per change.
+//! ask without an answer holds back the others of its repository until then, so
+//! a lander that is down costs the coordinator one wait for a reply for each
+//! repository, not one per change.
 //!
 //! An operator's step whose bind no bridge answered is the same (#3585): it
 //! holds a place in N, and a request that came too late has no event. It is
@@ -21,7 +22,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_kit::{Check, Hub, HubError, Revision, Time};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What waits for an answer, and how it is tried again.
 pub(crate) struct List {
@@ -79,14 +80,16 @@ pub(crate) const RUN: List = List {
 };
 
 /// Why an ask is tried again, and when.
-#[derive(Clone, Copy)]
 pub(crate) enum Later {
-    /// The lander did not answer. No other ask goes out before this time.
+    /// The lander did not answer. No other ask of the repository goes out before
+    /// this time.
     Unanswered(Time),
     /// Another ask had no answer, so this one was not sent.
     Held(Time),
     /// The lander's record has yet to move on.
     Record(Time),
+    /// The same request remains eligible once its producer or fold catches up.
+    Waiting(Time, String, &'static str),
     /// The lander could not take it for a fault of its own: `failing` if that
     /// was its answer to the try before as well.
     Fault { at: Time, failing: bool },
@@ -95,21 +98,37 @@ pub(crate) enum Later {
 }
 
 impl Later {
-    pub fn at(self) -> Time {
-        match self {
-            Self::Unanswered(at) | Self::Held(at) | Self::Record(at) | Self::NotRun(at) => at,
+    fn at(&self) -> Time {
+        match *self {
+            Self::Unanswered(at)
+            | Self::Held(at)
+            | Self::Record(at)
+            | Self::Waiting(at, ..)
+            | Self::NotRun(at) => at,
             Self::Fault { at, .. } => at,
         }
     }
 }
 
+/// The place in [`Asks::quiet`] of a time that an earlier version kept for all
+/// repositories. No repository has this name.
+const ALL: &str = "";
+
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 struct Asks {
-    /// No ask goes out before this time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    quiet_until: Option<Time>,
+    /// No ask of this repository goes out before this time. An earlier version kept one
+    /// time for all, in `quiet_until`. Land asks drop it, and reruns still wait for it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quiet: BTreeMap<String, Time>,
     #[serde(default)]
     asks: Vec<Ask>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Wait {
+    cause: String,
+    since: Time,
+    repeated: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -132,7 +151,10 @@ struct Ask {
     /// Nothing runs until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     not_run: bool,
-    /// What gave no answer, for the health check.
+    /// Consecutive waits by request ID, independent of which wake is first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waits: BTreeMap<String, Wait>,
+    /// What gave no answer or prevented completion, for the health check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     /// The host whose bridge gave no answer. New picks pass it over.
@@ -143,7 +165,7 @@ struct Ask {
 impl Ask {
     /// It waits for a seat document that can be read, and for no answer.
     fn unread(&self) -> bool {
-        !self.unanswered && self.reason.is_some()
+        self.step_after.is_none() && !self.unanswered && self.reason.is_some()
     }
 }
 
@@ -151,7 +173,17 @@ impl Asks {
     async fn read(list: &List, hub: &dyn Hub) -> Result<(Self, Option<Revision>)> {
         Ok(match hub.doc_get(list.doc).await? {
             Some(d) if d.is_deleted() => (Self::default(), Some(d.revision)),
-            Some(d) => (serde_json::from_value(d.value)?, Some(d.revision)),
+            Some(mut d) => {
+                let old = d.value.get_mut("quiet_until").map(serde_json::Value::take);
+                let mut asks: Self = serde_json::from_value(d.value)?;
+                if let Some(old) = old
+                    && list.rule == RUN.rule
+                    && let Some(until) = serde_json::from_value(old)?
+                {
+                    asks.quiet.insert(ALL.into(), until);
+                }
+                (asks, Some(d.revision))
+            }
             None => (Self::default(), None),
         })
     }
@@ -160,10 +192,11 @@ impl Asks {
         &mut self,
         task: &Task,
         trigger: u64,
-        later: Option<Later>,
+        pending: &[Later],
         now: Time,
         step_after: Option<Revision>,
     ) -> Option<&mut Ask> {
+        let later = pending.iter().min_by_key(|l| l.at());
         let old = self.asks.iter().position(|a| a.task == *task);
         if let Some(pool) = step_after
             && let Some(after) = old.and_then(|i| self.asks[i].step_after)
@@ -177,16 +210,33 @@ impl Asks {
             }
             return None;
         };
-        let (at, unanswered, failing) = match later {
+        let (at, unanswered, failing) = match *later {
             Later::Unanswered(at) => {
-                self.quiet_until = Some(at);
+                self.quiet.insert(task.repo.clone(), at);
                 (at, true, false)
             }
             Later::Held(at) => (at, true, false),
-            Later::Record(at) | Later::NotRun(at) => (at, false, false),
+            Later::Record(at) | Later::Waiting(at, ..) | Later::NotRun(at) => (at, false, false),
             Later::Fault { at, failing } => (at, false, failing),
         };
-        let since = old.map_or(now, |i| self.asks[i].since);
+        let previous = old.map(|i| &self.asks[i]);
+        let since = previous.map_or(now, |a| a.since);
+        let mut waits = BTreeMap::new();
+        for item in pending {
+            if let Later::Waiting(_, request, cause) = item {
+                let prior = previous
+                    .and_then(|a| a.waits.get(request))
+                    .filter(|w| w.cause == *cause);
+                waits.insert(
+                    request.clone(),
+                    Wait {
+                        cause: (*cause).to_owned(),
+                        since: prior.map_or(now, |w| w.since),
+                        repeated: prior.is_some(),
+                    },
+                );
+            }
+        }
         let ask = Ask {
             task: task.clone(),
             step_after,
@@ -196,6 +246,7 @@ impl Asks {
             unanswered,
             failing,
             not_run: matches!(later, Later::NotRun(_)),
+            waits,
             reason: None,
             host: None,
         };
@@ -242,10 +293,15 @@ impl Asks {
     }
 }
 
-/// Until when no ask of this list goes out, if one was left without an answer.
-pub(crate) async fn quiet(list: &List, hub: &dyn Hub) -> Result<Option<Time>> {
+/// Until when no ask of this list goes out for this repository, if one of its own was
+/// left without an answer. Without a repository, one of any holds back all.
+pub(crate) async fn quiet(list: &List, hub: &dyn Hub, repo: Option<&str>) -> Result<Option<Time>> {
     let (asks, _) = Asks::read(list, hub).await?;
-    Ok(asks.quiet_until.filter(|at| *at > hub.clock().now()))
+    let until = match repo {
+        Some(repo) => asks.quiet.get(repo).copied(),
+        None => asks.quiet.into_values().max(),
+    };
+    Ok(until.filter(|at| *at > hub.clock().now()))
 }
 
 /// Record when this task's ask is tried again, or that none is due.
@@ -256,11 +312,35 @@ pub(crate) async fn set(
     trigger: u64,
     later: Option<Later>,
 ) -> Result<()> {
+    set_all(list, hub, task, trigger, later.as_slice()).await
+}
+
+/// Schedule the earliest wake while retaining every pending request's health.
+pub(crate) async fn set_all(
+    list: &List,
+    hub: &dyn Hub,
+    task: &Task,
+    trigger: u64,
+    pending: &[Later],
+) -> Result<()> {
     let now = hub.clock().now();
-    update(list, hub, |asks| {
-        let _ = asks.set(task, trigger, later, now, None);
+    let result = update(list, hub, |asks| {
+        let _ = asks.set(task, trigger, pending, now, None);
     })
-    .await
+    .await;
+    // Clearing an obsolete wake can wait for repair. The watcher and health
+    // check still see the original document. Never lose a required retry or
+    // acknowledge a failed hub operation.
+    match result {
+        Err(e)
+            if pending.is_empty()
+                && e.downcast_ref::<serde_json::Error>()
+                    .is_some_and(serde_json::Error::is_data) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// A step is listed before its pool save. A completion at revision R
@@ -275,7 +355,26 @@ pub(crate) async fn step(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(&STEP, hub, |asks| {
-        let _ = asks.set(task, trigger, later, now, Some(pool));
+        let _ = asks.set(task, trigger, later.as_slice(), now, Some(pool));
+    })
+    .await
+}
+
+/// A timer hit a delivery or storage error. Keep the pool fence and retry
+/// without marking a bridge silent.
+pub(crate) async fn failed_step(
+    hub: &dyn Hub,
+    task: &Task,
+    pool: Revision,
+    trigger: u64,
+    at: Time,
+    reason: String,
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(&STEP, hub, |asks| {
+        if let Some(ask) = asks.set(task, trigger, &[Later::Record(at)], now, Some(pool)) {
+            ask.reason = Some(reason.clone());
+        }
     })
     .await
 }
@@ -302,7 +401,7 @@ pub(crate) async fn unanswered(
         } else if let Some(known) = asks.asks.iter_mut().filter(on_host).map(|a| a.at).max() {
             at = known;
         }
-        if let Some(ask) = asks.set(task, trigger, Some(Later::Unanswered(at)), now, None) {
+        if let Some(ask) = asks.set(task, trigger, &[Later::Unanswered(at)], now, None) {
             ask.reason = Some(reason.to_owned());
             ask.host = Some(host.to_owned());
         }
@@ -321,7 +420,7 @@ pub(crate) async fn unread(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(&BIND, hub, |asks| {
-        if let Some(ask) = asks.set(task, trigger, Some(Later::Record(at)), now, None) {
+        if let Some(ask) = asks.set(task, trigger, &[Later::Record(at)], now, None) {
             ask.reason = Some(reason.to_owned());
         }
     })
@@ -383,11 +482,12 @@ pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<boo
     Ok(asks.asks.iter().any(|a| a.task == *task))
 }
 
-/// Mark that this task's entry, if it has one, got no answer.
-pub(crate) async fn silent(list: &List, hub: &dyn Hub, task: &Task) -> Result<()> {
-    update(list, hub, |asks| {
+/// Keep the last error of an open step after its initial tries.
+pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String>) -> Result<()> {
+    update(&STEP, hub, |asks| {
         if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
-            ask.unanswered = true;
+            ask.unanswered = reason.is_none();
+            ask.reason.clone_from(&reason);
         }
     })
     .await
@@ -397,13 +497,15 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
     loop {
         let (before, revision) = Asks::read(list, hub).await?;
         let mut asks = Asks {
-            quiet_until: before.quiet_until,
+            quiet: before.quiet.clone(),
             asks: before.asks.clone(),
         };
         edit(&mut asks);
         if asks == before {
             return Ok(());
         }
+        let now = hub.clock().now();
+        asks.quiet.retain(|_, until| *until > now);
         let value = serde_json::to_value(&asks)?;
         let written = match revision {
             Some(r) => hub.doc_update(list.doc, value, r).await,
@@ -420,12 +522,12 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
 
 /// Follow the list's document and wake each ask at its time. As in `wake`, a
 /// read follows the opened watch, and a restart resumes from the document.
-pub(crate) async fn watch(list: &List, hub: Arc<dyn Hub>) -> Result<()> {
+pub(crate) async fn watch(list: &List, hub: &dyn Hub) -> Result<()> {
     let mut docs = hub.doc_watch(list.doc).await?;
     let clock = hub.clock();
-    let (mut asks, _) = Asks::read(list, hub.as_ref()).await?;
+    let (mut asks, _) = Asks::read(list, hub).await?;
     loop {
-        let next = asks.wake(list, hub.as_ref()).await?;
+        let next = asks.wake(list, hub).await?;
         let due = async {
             match next {
                 Some(at) => clock.until(at).await,
@@ -482,6 +584,18 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         (list.unanswered, found)
     } else if let Some(found) = first(|a| a.failing) {
         ("the lander could not take an ask", found)
+    } else if let Some((_, at, count)) = first(|a| a.waits.values().any(|w| w.repeated)) {
+        let since = asks
+            .iter()
+            .flat_map(|a| a.waits.values())
+            .filter(|w| w.repeated)
+            .map(|w| w.since)
+            .min()
+            .unwrap_or(at);
+        ("retry still waiting", (since, at, count))
+    } else if let Some(found) = first(|a| a.step_after.is_some() && a.reason.is_some()) {
+        fix = "check the step error and the hub";
+        ("step failed", found)
     } else if let Some(found) = first(|a| a.unread()) {
         fix = "put the named seat document right";
         ("a seat document cannot be read", found)
@@ -494,9 +608,136 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         at.format("%FT%TZ")
     );
     for a in &asks {
+        for wait in a.waits.values().filter(|w| w.repeated) {
+            let age = (hub.clock().now() - wait.since).num_seconds().max(0);
+            said += &format!(
+                "; {}#{}: {} for {age}s",
+                a.task.repo, a.task.issue, wait.cause
+            );
+        }
         if let Some(reason) = &a.reason {
             said += &format!("; {}#{}: {reason}", a.task.repo, a.task.issue);
         }
     }
     Check::warn(list.check, said, fix)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_malformed_list_cannot_acknowledge_a_required_retry() {
+    let (bus, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let bad = serde_json::json!({"asks":[{}]});
+    let revision = hub.doc_create(LAND.doc, bad.clone()).await.unwrap();
+    let due = Later::Record(Time::UNIX_EPOCH);
+    assert!(set(&LAND, &hub, &task, 1, Some(due)).await.is_err());
+    let kept = hub.doc_get(LAND.doc).await.unwrap().unwrap();
+    assert_eq!((kept.revision, kept.value), (revision, bad));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_silent_ask_holds_back_its_own_repository_alone() {
+    let (bus, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let retry = chrono::Duration::seconds(300);
+    let at = hub.clock().now() + retry;
+    // An earlier version kept one time for all. It is dropped.
+    let old = serde_json::json!({"quiet_until": at, "asks": []});
+    hub.doc_create(LAND.doc, old).await.unwrap();
+    assert_eq!(quiet(&LAND, &hub, None).await.unwrap(), None);
+
+    let silent = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let later = Some(Later::Unanswered(at));
+    set(&LAND, &hub, &silent, 1, later).await.unwrap();
+    let kept = hub.doc_get(LAND.doc).await.unwrap().unwrap().value;
+    assert!(kept.get("quiet_until").is_none(), "{kept}");
+    for (repo, until) in [
+        (Some("demo"), Some(at)),
+        (Some("other"), None),
+        (None, Some(at)),
+    ] {
+        assert_eq!(quiet(&LAND, &hub, repo).await.unwrap(), until, "{repo:?}");
+    }
+
+    // The silence of another one later leaves the time of the first as it is.
+    clock.advance(retry / 2);
+    let next = hub.clock().now() + retry;
+    let other = Task {
+        repo: "other".into(),
+        issue: 14,
+    };
+    let later = Some(Later::Unanswered(next));
+    set(&LAND, &hub, &other, 2, later).await.unwrap();
+    clock.advance(retry / 2);
+    for (repo, until) in [(Some("demo"), None), (Some("other"), Some(next))] {
+        assert_eq!(quiet(&LAND, &hub, repo).await.unwrap(), until, "{repo:?}");
+    }
+
+    // A time that is over goes with the next change of the list.
+    set(&LAND, &hub, &silent, 3, None).await.unwrap();
+    let kept = hub.doc_get(LAND.doc).await.unwrap().unwrap().value;
+    assert_eq!(kept["quiet"], serde_json::json!({"other": next}));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reruns_keep_the_time_that_an_earlier_version_set_for_all() {
+    let (bus, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let retry = chrono::Duration::seconds(300);
+    let at = hub.clock().now() + retry;
+    // It could also say that there is none.
+    let none = serde_json::json!({"quiet_until": null, "asks": []});
+    let first = hub.doc_create(RUN.doc, none).await.unwrap();
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), None);
+    let old = serde_json::json!({"quiet_until": at, "asks": []});
+    hub.doc_update(RUN.doc, old, first).await.unwrap();
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), Some(at));
+    // Another change of the list keeps it as well.
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let held = Some(Later::Held(at));
+    set(&RUN, &hub, &task, 1, held).await.unwrap();
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), Some(at));
+    clock.advance(retry);
+    assert_eq!(quiet(&RUN, &hub, None).await.unwrap(), None);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_replacement_starts_its_own_wait_even_with_the_same_cause() {
+    use hgl_ai_kit::Level;
+    let (bus, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let retry = chrono::Duration::seconds(300);
+    for list in [&LAND, &RUN] {
+        for (trigger, request, expected) in [
+            (1, "first", Level::Ok),
+            (2, "next", Level::Ok),
+            (3, "next", Level::Warn),
+        ] {
+            let late = Later::Waiting(hub.clock().now() + retry, request.into(), "late reply");
+            set(list, &hub, &task, trigger, Some(late)).await.unwrap();
+            let health = check(list, &hub).await;
+            assert_eq!(health.level, expected, "{}", health.detail);
+            if expected == Level::Warn {
+                assert!(health.detail.contains("300s"), "{}", health.detail);
+            }
+            clock.advance(retry);
+        }
+    }
 }

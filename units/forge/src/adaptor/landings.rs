@@ -7,6 +7,7 @@
 use super::{
     ForgejoForge, Ingress,
     closes::{Closes, Turn},
+    comments,
     due::{Due, Job, Trouble},
     figures::Source,
     missed::{Missed, Which, create},
@@ -188,7 +189,7 @@ struct Last {
 
 /// What is not settled. A start finds it in the documents again.
 pub(super) struct Landings {
-    figures: Source<Figures>,
+    pub(in crate::adaptor) figures: Source<Figures>,
     due: Due,
     /// A try and an unskip of one landing take turns, by its key.
     turns: ready::Turns,
@@ -374,7 +375,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         return Handled::Done;
     }
     if landed.issue.is_none() {
-        let Ok(issue) = bound_issue(hub, repo, landed.pr).await else {
+        let Ok(issue) = ready::bound_issue(ingress, hub, repo, landed.pr).await else {
             return away();
         };
         landed.issue = issue;
@@ -413,13 +414,6 @@ fn copy(ingress: &Ingress, landed: &Landed) {
     }
 }
 
-async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Result<Option<u64>> {
-    let full = repo.full(&repo.repo);
-    let bound = ready::bindings(hub).await?;
-    let own = bound.iter().find(|b| b.0 == full && b.1 == pr);
-    Ok(own.map(|b| b.2))
-}
-
 // A landing that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Result<()> {
     let unsaved = |_| crate::invalid("the hub could not be read or written");
@@ -436,7 +430,7 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
         landed.issue = landed.issue.or(doc.value["issue"].as_u64());
     } else {
         if landed.issue.is_none() {
-            landed.issue = bound_issue(hub, repo, landed.pr).await?;
+            landed.issue = ready::bound_issue(ingress, hub, repo, landed.pr).await?;
         }
         let saved = create(hub, &key, json!(landed)).await;
         saved.map_err(unsaved)?;
@@ -450,9 +444,8 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
 /// among its filters (#3469), and gives the others only after the scan.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the landings");
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let doc = hub.doc_get(&key).await.map_err(unread)?;
+    for key in ingress.list(PREFIX).await? {
+        let doc = ingress.get(&key).await?;
         let Some(doc) = doc else { continue };
         if doc.value["settled"] == true {
             if let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) {
@@ -473,16 +466,23 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 
 /// Save each landing in EVT since the last one that was saved.
 pub(super) async fn catch_up(ingress: &Ingress, which: Which) -> crate::Result<()> {
-    let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the landings");
-    let scan = ingress.landings.missed.scan(hub, which).await;
-    let Some(mut scan) = scan.map_err(unread)? else {
+    let hub = &super::later::ServiceHub::startup(ingress);
+    let unread = |error: hgl_ai_kit::HubError| {
+        hub.failure(format!(
+            "save landings recovery progress: {}",
+            hgl_ai_kit::redact::redact(&error.to_string())
+        ))
+    };
+    let scan = ingress.landings.missed.scan(ingress, which).await?;
+    let Some(mut scan) = scan else {
         return Ok(());
     };
-    while let Some(msg) = scan.next().await.map_err(unread)? {
+    while let Some(msg) = scan.next().await? {
         // One that is not valid is refused when it is delivered.
         if let Ok(landed) = landed(&msg) {
-            save(ingress, hub, landed).await?;
+            save(ingress, hub, landed)
+                .await
+                .map_err(|err| hub.failure(err))?;
         }
     }
     scan.finish().await.map_err(unread)
@@ -673,6 +673,13 @@ async fn close(
 ) -> Result<Task, String> {
     const PULL: &str = "the pull request could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
+    let by = By {
+        hub,
+        repo,
+        writer,
+        settle_s: ingress.writes.settle_s(),
+        accepted: &ingress.comments,
+    };
     let path = format!("{api}/pulls/{}", landed.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
     let Some(pull) = pull.map_err(|_| PULL)? else {
@@ -689,7 +696,7 @@ async fn close(
         || landed.by_override().is_some()
         || landed.judged().is_some()
     {
-        comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
+        comment(by, main, landed, head, held.as_deref_mut()).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
         let what = format!("#{}", landed.pr);
@@ -821,16 +828,14 @@ async fn settle_extra(
         "Settled by pull request #{} in merge {}.",
         landed.pr, landed.merge
     );
-    comment_once(
+    let by = By {
+        hub,
         repo,
-        &api,
         writer,
-        issue,
-        &text,
-        &marker,
-        held.as_deref_mut(),
-    )
-    .await?;
+        settle_s: ingress.writes.settle_s(),
+        accepted: &ingress.comments,
+    };
+    comment_once(by, issue, &text, &marker, held.as_deref_mut()).await?;
     shut_issue(&turn, repo, writer, landed, issue, held).await?;
     finish_extra(hub, &key).await
 }
@@ -849,9 +854,7 @@ fn is_open(row: &Value) -> Option<bool> {
 }
 
 async fn comment(
-    repo: &ForgejoForge,
-    api: &str,
-    writer: u64,
+    by: By<'_>,
     main: &str,
     landed: &Landed,
     live: &str,
@@ -870,31 +873,58 @@ async fn comment(
     if let Some(j) = landed.judged() {
         text += &judgement(j);
     }
-    comment_once(repo, api, writer, landed.pr, &text, &landed.marker(), held).await
+    comment_once(by, landed.pr, &text, &landed.marker(), held).await
 }
 
-/// The text and then its marker, unless the adaptor has written that comment already.
+/// Where a comment is written, and as whom.
+#[derive(Clone, Copy)]
+pub(super) struct By<'a> {
+    pub hub: &'a dyn Hub,
+    pub repo: &'a ForgejoForge,
+    pub writer: u64,
+    /// So long a write with no answer can still arrive.
+    pub settle_s: u32,
+    pub accepted: &'a comments::Accepted,
+}
+
+/// The text and then its marker, unless the adaptor has written that comment already. An
+/// error also while an earlier send of it can still arrive.
 pub(super) async fn comment_once(
-    repo: &ForgejoForge,
-    api: &str,
-    writer: u64,
-    pr: u64,
+    by: By<'_>,
+    number: u64,
     text: &str,
     marker: &str,
     held: Option<&mut ready::Held<'_>>,
 ) -> Result<(), String> {
-    let path = format!("{api}/issues/{pr}/comments");
+    let By {
+        hub,
+        repo,
+        writer,
+        settle_s,
+        accepted,
+    } = by;
+    let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
+    let path = format!("{api}/issues/{number}/comments");
+    let read_at = hub.clock().now();
     let rows = repo.list("issue comments", &path).await;
     let rows = rows.map_err(|_| "the comments could not be read")?;
     // Only the adaptor's own, and only at the end: anyone can write the marker, and a
     // review that the adaptor shows can quote one.
     let ends = |body: &str| body.trim_end().ends_with(marker);
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(ends);
+    let on = (repo.repo.as_str(), number);
     if rows.iter().any(told) {
-        return Ok(());
+        return comments::Record::confirm(hub, accepted, on, marker).await;
     }
-    let body = json!({"body":format!("{text}\n\n{marker}")});
-    let write = write(repo, Method::Post, &path, &body, "the comment");
+    let record = comments::Record::missing(hub, accepted, on, marker, read_at, settle_s).await?;
+    let Some(record) = record else {
+        return Ok(());
+    };
+    let text = format!("{text}\n\n{marker}");
+    let write = async {
+        let sent = record.send(repo, &path, &text, "the comment").await;
+        sent.map(drop).map_err(comments::Failed::why)
+    };
     alone(held, write).await
 }
 
@@ -976,23 +1006,12 @@ pub(super) async fn write(
     body: &Value,
     what: &str,
 ) -> Result<(), String> {
-    taken(send(repo, method, path, body, what).await?, what)
-}
-
-/// The status of the forge's answer.
-pub(super) async fn send(
-    repo: &ForgejoForge,
-    method: Method,
-    path: &str,
-    body: &Value,
-    what: &str,
-) -> Result<u16, String> {
     let url = repo.url(path);
     let authorization = repo.read_authorization();
     let write = Request::write(method, &url, Some(body), Some(&authorization), MAX_JSON);
     let reply = repo.transport.send(write).await;
     let reply = reply.map_err(|_| format!("no answer to the write: {what}"))?;
-    Ok(reply.status)
+    taken(reply.status, what)
 }
 
 pub(super) fn taken(status: u16, what: &str) -> Result<(), String> {

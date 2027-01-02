@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Operator-only request for one recipe platform at a fixed commit on main. Require main-envelope.v1 on the wire. Verify the authenticated sender, matrix membership and main membership before accepting. See Full runs of a fixed main.",
+  "type": "object",
+  "properties": {
+    "matrix": {
+      "description": "Added (hgl-ai#8012): every (unit, platform, arch) of the batch, this request's own among them, each once with the build ID that its request carries. The same list in each request of the batch. The build record keeps it in `asked.request.body`. The schema cannot say these, so the builder checks them, and that the list is whole at `head`. Absent: nobody knows what the batch should hold, so it never counts as complete. See Full runs of a fixed main.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "$ref": "req.builder.run.v2.schema.json#/properties/unit"
+          },
+          "platform": {
+            "$ref": "req.builder.run.v2.schema.json#/properties/platform"
+          },
+          "arch": {
+            "$ref": "req.builder.run.v2.schema.json#/properties/arch"
+          },
+          "id": {
+            "$ref": "req.builder.run.v2.schema.json#/properties/id"
+          }
+        },
+        "required": [
+          "unit",
+          "platform",
+          "arch",
+          "id"
+        ]
+      }
+    },
+    "id": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/id"
+    },
+    "steps": {
+      "enum": []
+    },
+    "test": {
+      "enum": []
+    },
+    "host": {
+      "enum": []
+    },
+    "tree": {
+      "enum": []
+    },
+    "worktree_trigger": {
+      "enum": []
+    },
+    "full": {
+      "enum": []
+    },
+    "measurement": {
+      "enum": []
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "$ref": "main-scope.v1.schema.json"
+}

@@ -2594,7 +2594,7 @@ async fn a_topics_busy_close_runs_again_under_the_seat_and_holds_later_notes() {
     let mut config = worker_rules();
     config["context"] = json!({"distil":["designer"]});
     w.h.change(config).await;
-    let running = w.start().await;
+    let mut running = w.start().await;
     let open = w.h.send_task("open").await;
     w.h.ack(&open).await;
     w.roles.answer(
@@ -2610,23 +2610,10 @@ async fn a_topics_busy_close_runs_again_under_the_seat_and_holds_later_notes() {
     let doc = w.until(TOPIC, |d| d["closing"].is_object()).await;
     assert!(doc.get("ended").is_none());
     // A later note of the task waits for the close, then goes with the topic.
-    // The seat's beat after the note is taken ends the step that admits it.
+    // A request that is answered after the note is taken ends the step that admits it.
     let late = w.h.send_task("late").await;
-    w.h.p
-        .hub
-        .until(|hub| {
-            let kinds: Vec<_> = hub
-                .stored()
-                .into_iter()
-                .filter_map(|s| s.decode().ok())
-                .map(|m| (m.env.kind.clone(), m.body.to_string()))
-                .collect();
-            kinds
-                .iter()
-                .position(|(k, b)| k == "evt.bridge.note" && b.contains("\"late\""))
-                .is_some_and(|at| kinds[at..].iter().any(|(k, _)| k == "evt.bridge.seat"))
-        })
-        .await;
+    w.taken("late").await;
+    w.h.check_loop(&mut running).await;
     assert_eq!(w.roles.runs().len(), 2);
     w.h.p.clock.advance(chrono::Duration::seconds(31));
     let doc = w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
@@ -3951,7 +3938,7 @@ async fn releasing_a_gate_fails_when_the_command_does_not_start() {
 /// What the bridge of a test logs, for the reason where a wait of [`within`] ends too late.
 #[cfg(feature = "integration")]
 #[derive(Clone, Default)]
-struct Log(std::sync::Arc<LogText>);
+pub(super) struct Log(std::sync::Arc<LogText>);
 
 #[cfg(feature = "integration")]
 #[derive(Default)]
@@ -3963,7 +3950,17 @@ struct LogText {
 #[cfg(feature = "integration")]
 impl Log {
     /// Take what this thread logs until the guard goes.
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+    ///
+    /// Another test's thread has the global subscriber, so that a log line it reaches first is
+    /// not switched off for this one.
+    pub(super) fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        static OTHERS: std::sync::Once = std::sync::Once::new();
+        OTHERS.call_once(|| {
+            let silent = tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(silent);
+        });
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -3971,6 +3968,12 @@ impl Log {
             .with_writer(move || writer.clone())
             .finish();
         (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// What was logged since the last call.
+    pub(super) fn take(&self) -> String {
+        let said = std::mem::take(&mut *self.0.said.lock().unwrap());
+        String::from_utf8(said).unwrap()
     }
 }
 

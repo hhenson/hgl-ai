@@ -1,7 +1,8 @@
 //! A hub that goes away under a control seat (#3021): the seat loop waits up
 //! to its lease deadline, and past it the service ends in the loop's error.
 use super::*;
-use hgl_ai_kit::hub::{self, Acker, Revision, Revisions, Seat, SendReceipt};
+use crate::paging::{PagedOnce, ScriptedRequest};
+use hgl_ai_kit::hub::{self, Acker, KeyPart, Revision, Revisions, Seat, SendReceipt};
 use hgl_ai_kit::{Answer, Deliveries, Delivery, Doc, Hub, HubError, Time};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -27,6 +28,15 @@ pub(super) struct Away {
     reads: Arc<Mutex<usize>>,
     /// The kit's `up`: it goes through, is to be kept back, or is.
     up: Arc<watch::Sender<Up>>,
+    retirement: Option<Arc<Retirement>>,
+}
+
+#[derive(Default)]
+struct Retirement {
+    reader: &'static str,
+    sent: tokio::sync::Notify,
+    apply: tokio::sync::Notify,
+    applied: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,6 +61,7 @@ impl Away {
             listed: Arc::new(watch::Sender::new(0)),
             reads: Default::default(),
             up: Arc::new(watch::Sender::new(Up::Goes)),
+            retirement: None,
         }
     }
     /// How often a build record was read since this was last asked.
@@ -145,6 +156,25 @@ impl Away {
             reason: format!("{point}: timed out"),
         })
     }
+
+    async fn list_call<T>(
+        &self,
+        prefix: &str,
+        call: impl Future<Output = hub::Result<T>>,
+    ) -> hub::Result<T> {
+        let builds = prefix == "doc.builder.build.";
+        if builds {
+            self.lists.send_modify(|(begun, _)| *begun += 1);
+            let mut lists = self.lists.subscribe();
+            let n = lists.borrow().0;
+            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
+        }
+        let names = self.call(prefix, &Value::Null, call).await;
+        if builds {
+            self.listed.send_modify(|ended| *ended += 1);
+        }
+        names
+    }
 }
 
 struct AwayAck(Away, String, Box<dyn Acker>);
@@ -207,9 +237,56 @@ impl Hub for Away {
     async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.hub.answer_once(request, body).await
+    }
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
         Ok(self.held(self.hub.consume(durable, filters).await?))
     }
+    async fn note_readers(&self) -> hub::Result<Vec<(String, Vec<String>)>> {
+        self.hub.note_readers().await
+    }
+
+    async fn retire_note_reader(
+        &self,
+        durable: &str,
+        after: std::time::Duration,
+        empty_only: bool,
+    ) -> hub::Result<bool> {
+        let update = self.hub.retire_note_reader(durable, after, empty_only);
+        if let Some(gate) = &self.retirement
+            && durable == gate.reader
+        {
+            gate.sent.notify_one();
+            gate.apply.notified().await;
+            let applied = update.await?;
+            gate.applied
+                .store(applied, std::sync::atomic::Ordering::Relaxed);
+            return Ok(applied);
+        }
+        update.await
+    }
+
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> hub::Result<hub::NoteInbox> {
+        self.hub.expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> hub::Result<hub::NoteInbox> {
+        let mut inbox = self.hub.expiring_control_inbox(durable, name, idle).await?;
+        inbox.deliveries = self.held(inbox.deliveries);
+        Ok(inbox)
+    }
+
     async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<hub::NoteInbox> {
         let mut inbox = self.hub.control_inbox(durable, name).await?;
         inbox.deliveries = self.held(inbox.deliveries);
@@ -268,20 +345,68 @@ impl Hub for Away {
         self.hub.doc_watch_all(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        let builds = prefix == "doc.builder.build.";
-        if builds {
-            self.lists.send_modify(|(begun, _)| *begun += 1);
-            let mut lists = self.lists.subscribe();
-            let n = lists.borrow().0;
-            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
-        }
-        let names = self.call(prefix, &Value::Null, self.hub.doc_keys(prefix));
-        let names = names.await;
-        if builds {
-            self.listed.send_modify(|ended| *ended += 1);
-        }
-        names
+        self.list_call(prefix, self.hub.doc_keys(prefix)).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> hub::Result<KeyPart> {
+        self.list_call(prefix, self.hub.doc_keys_from(prefix, from))
+            .await
+    }
+}
+
+pub(crate) async fn check_forwarded_once_and_paging(
+    wrap: impl FnOnce(Arc<dyn Hub>) -> Arc<dyn Hub>,
+) {
+    let scripted = ScriptedRequest::new().await;
+    let wrapped = wrap(PagedOnce::new(scripted.inner.clone()));
+    let request = scripted.request();
+    let first = kit::Reply::value(json!("first")).body(&request.env.id);
+    let second = kit::Reply::value(json!("second")).body(&request.env.id);
+    wrapped.answer_once(request, first.clone()).await.unwrap();
+    wrapped.answer_once(request, second).await.unwrap();
+    assert_eq!(
+        scripted.memory.take_reply(&scripted.subject).unwrap().body,
+        first
+    );
+    scripted.delivery.ack().await.unwrap();
+
+    let part = wrapped
+        .doc_keys_from("doc.demo.", Some("doc.demo.b"))
+        .await
+        .unwrap();
+    assert_eq!(
+        part,
+        KeyPart {
+            names: vec!["doc.demo.b".into()],
+            next: Some("doc.demo.next".into()),
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn away_forwards_answer_once_and_doc_keys_from() {
+    let mut captured: Option<Away> = None;
+    check_forwarded_once_and_paging(|inner| {
+        let away = Away::over(inner, false);
+        captured = Some(away.clone());
+        Arc::new(away)
+    })
+    .await;
+    let away = captured.unwrap();
+    away.at(|point, _| point == "doc.demo.");
+    assert!(matches!(
+        away.doc_keys_from("doc.demo.", Some("doc.demo.b")).await,
+        Err(HubError::Unreachable { .. })
+    ));
+    away.back();
+    assert_eq!(
+        away.doc_keys_from("doc.demo.", Some("doc.demo.b"))
+            .await
+            .unwrap(),
+        KeyPart {
+            names: vec!["doc.demo.b".into()],
+            next: Some("doc.demo.next".into()),
+        }
+    );
 }
 
 impl H {
@@ -334,6 +459,183 @@ impl H {
             .filter(|e| e.body["note"] == note && e.body["state"] == state)
             .count()
     }
+}
+
+const BUILD: &str = "20261217-000000-aaaaaa";
+
+async fn waiting_desk(h: &H) {
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    hub.doc_create(
+        SEAT,
+        json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"build","id":"old","ref":BUILD}]}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_initial_read_does_not_age_a_new_claim() {
+    let mut h = H::new(json!([])).await;
+    let gate = h.p.hub.gate(&format!("get:{SEAT}"));
+    let mut running = h.start().await;
+    gate.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(95));
+    gate.open();
+    h.state("idle", None).await;
+    h.check_loop(&mut running).await;
+    let before = h.revision().await;
+    h.beat();
+    h.refreshed(before).await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_interrupts_a_request_that_never_answers() {
+    let mut h = H::new(json!([])).await;
+    waiting_desk(&h).await;
+    let (send, signals) = tokio::sync::mpsc::unbounded_channel();
+    let signals = futures::stream::unfold(signals, |mut rx| async move {
+        rx.recv().await.map(|()| ((), rx))
+    });
+    let served = tokio::spawn(Bridge::serve_signals(
+        h.p.connect(&h.p.identity("bridge")),
+        h.opts.clone(),
+        h.p.clock.now(),
+        None,
+        signals,
+    ));
+    h.state("waiting", None).await;
+    let read = h.p.hub.gate(&format!("get:doc.builder.build.{BUILD}"));
+    h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
+    read.reached().await;
+    send.send(()).unwrap();
+    send.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    h.check();
+}
+
+async fn two_desks(h: &H) {
+    let mut config = rules(json!([]));
+    let mut row = config["seat"][0].clone();
+    row["name"] = json!("other");
+    config["seat"].as_array_mut().unwrap().push(row);
+    h.change(config).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forced_stop_keeps_the_lock_through_retirement_before_rebinding() {
+    stop_during_retirement("old", "control-old").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_renewal_cannot_cancel_an_idle_desks_retirement() {
+    stop_during_retirement("desk", "control-desk").await;
+}
+
+async fn stop_during_retirement(name: &str, reader: &'static str) {
+    use futures::StreamExt;
+    let mut h = H::new(json!([])).await;
+    let mut hub = Away::new(&h, false);
+    let gate = Arc::new(Retirement {
+        reader,
+        ..Default::default()
+    });
+    hub.retirement = Some(gate.clone());
+    let direct = name == "desk";
+    if direct {
+        two_desks(&h).await;
+    } else {
+        drop(hub.control_inbox(reader, name).await.unwrap());
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (cut, cutting) = tokio::sync::oneshot::channel();
+    let failure = hub.clone();
+    let signals = futures::stream::once(async { stopped.await.unwrap() }).chain(
+        futures::stream::once(async move {
+            if direct {
+                failure.fails(1).await;
+            }
+            cut.send(()).unwrap()
+        }),
+    );
+    let served = tokio::spawn(Bridge::serve_signals(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        None,
+        signals,
+    ));
+    if direct {
+        h.p.hub
+            .until(|hub| messages(hub, "evt.bridge.seat").len() >= 2)
+            .await;
+        stop.send(()).unwrap();
+        gate.sent.notified().await;
+        // The first signal is releasing desk. With no running turn,
+        // the other keeper ends the step on its first unreachable write.
+        hub.at(|point, value| point == "doc.bridge.seat.control.other" && value.is_object());
+        h.beat();
+    } else {
+        h.state("idle", None).await;
+        gate.sent.notified().await;
+        stop.send(()).unwrap();
+    }
+    cutting.await.unwrap();
+    let free = || workers::handover::seat_free(&h.opts.data_dir, name);
+    assert!(!free());
+    gate.apply.notify_one();
+    served.await.unwrap().unwrap();
+    assert!(free());
+    assert!(gate.applied.load(std::sync::atomic::Ordering::Relaxed));
+    let idle = std::time::Duration::from_secs(600);
+    let _rebound = hub
+        .expiring_control_inbox(reader, name, idle)
+        .await
+        .unwrap();
+    h.p.clock.advance(chrono::Duration::seconds(11));
+    assert!(
+        hub.note_readers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == reader)
+    );
+    h.check();
+}
+
+/// The run request holds the desk record through a read of an unrelated
+/// build. Even that desk keeps its lease while another renewal is stuck.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_request_and_a_slow_desk_do_not_delay_other_renewals() {
+    let mut h = H::new(json!([])).await;
+    two_desks(&h).await;
+    waiting_desk(&h).await;
+    let mut running = h.start().await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() >= 2)
+        .await;
+    h.check_loop(&mut running).await;
+    let read = h.p.hub.gate(&format!("get:doc.builder.build.{BUILD}"));
+    let id = h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
+    read.reached().await;
+    let slow = h.p.hub.gate("put:doc.bridge.seat.control.other");
+    let before = h.revision().await;
+    h.beat();
+    slow.reached().await;
+    h.refreshed(before).await;
+    slow.open();
+    for _ in 0..4 {
+        let before = h.revision().await;
+        h.beat();
+        h.refreshed(before).await;
+    }
+    assert!(h.p.reply(&id).is_none());
+    read.open();
+    running.wait(|s| s.answered.contains(&id)).await;
+    running.stop().await.unwrap();
+    h.check();
 }
 
 /// The refresh falls into an outage that ends inside the lease. The same

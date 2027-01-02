@@ -1,6 +1,8 @@
 //! The watcher service: reads `doc.rules.v2`, `doc.scheduler.heartbeat.v1`, and
-//! `doc.state.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
-//! Between ticks it keeps only the deadline of [`crate::heartbeat`].
+//! `doc.state.*` and `doc.tester.resources.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
+//! Turn ends use the same ledger and are evaluated as they arrive.
+
+mod state;
 
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use serde_json::Value;
 
 use crate::checks::{
     self, check_forge_aside, check_not_run_wait, check_ready_stalled, check_restart_and_reboot,
-    check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_v3_workers, idle,
+    check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_workers_scoped, idle,
 };
 use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
@@ -21,103 +23,134 @@ use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
+use crate::test_queue;
+use crate::turns;
 
-pub const TICK_KIND: &str = "evt.scheduler.tick";
+pub(crate) const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
+const HOST_V2: &str = "doc.state.host.v2";
+/// State writes either under one key. Neither names its version, and a value can pass both.
+const HOST_CONTRACTS: [&str; 2] = ["doc.state.host.v1", HOST_V2];
 const SEAT_PREFIX: &str = "doc.state.seat.";
 const TASK_PREFIX: &str = "doc.state.task.";
 const PR_PREFIX: &str = "doc.state.pr.";
+const TESTER_PREFIX: &str = "doc.tester.resources.";
 
-/// Schedules whose ticks trigger a full watcher scan.
+/// Schedules whose ticks trigger watcher checks.
 const WATCH_SCHEDULES: [&str; 3] = ["watch", "watcher", "fleet-health"];
 
 /// Everything read from the hub for one evaluation round.
 #[derive(Debug, Default)]
 pub struct Picture {
-    pub rules: Rules,
-    pub heartbeat: Option<Value>,
+    unknown: state::Unknown,
+    pub(crate) rules: Rules,
+    pub(crate) heartbeat: Option<Value>,
     pub hosts: Vec<Value>,
-    pub seats: Vec<Value>,
-    pub tasks: Vec<Value>,
-    pub prs: Vec<Value>,
-    pub readers: Observations,
-    pub forge_unit: Option<Value>,
+    pub(crate) seats: Vec<Value>,
+    pub(crate) tasks: Vec<Value>,
+    pub(crate) prs: Vec<Value>,
+    pub(crate) testers: Vec<Value>,
+    pub(crate) readers: Observations,
+    pub(crate) forge_unit: Option<Value>,
 }
 
 impl Picture {
-    /// Largest trees and over-budget trees across all hosts, from `doc.state.host.trees`.
-    pub fn tree_sizes(&self) -> Vec<HostTree> {
-        self.hosts.iter().flat_map(disk::trees_from_host).collect()
+    pub(crate) fn warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.unknown
+            .faults
+            .iter()
+            .map(|(key, why)| format!("{key}: {why}"))
+    }
+
+    /// The trees of each host whose document passes `doc.state.host.v2` and leaves no tree
+    /// out, for the largest and the over-budget ones, and a fault for each row that those
+    /// lists leave out.
+    pub(crate) fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
+        let (mut trees, mut faults) = (Vec::new(), Vec::new());
+        for host in &self.hosts {
+            if disk::lists_every_tree(host) && schema::accepts(HOST_V2, host) {
+                let (rows, bad) = disk::trees_from_host(host);
+                trees.extend(rows);
+                let doc = format!("{HOST_PREFIX}{}", host["host"].as_str().unwrap_or(""));
+                faults.extend(
+                    bad.iter()
+                        .map(|key| format!("{doc}: tree key {key} names another tree")),
+                );
+            }
+        }
+        (trees, faults)
     }
 }
 
-/// Read every consumed document from `hub`. Fails on hub errors or missing/invalid rules.
-async fn read_picture(hub: &dyn Hub, placements: &Placements) -> Result<Picture, HubError> {
+async fn read_picture(
+    hub: &dyn Hub,
+    fallback: &Placements,
+    cache: &mut state::Cache,
+    live: bool,
+    now: DateTime<Utc>,
+) -> Result<(), HubError> {
     let rules_doc = hub
         .doc_get(RULES_KEY)
         .await?
         .ok_or_else(|| HubError::Invalid(format!("{RULES_KEY} is not there")))?;
-    let rules = Rules::from_value(&rules_doc.value).map_err(HubError::Invalid)?;
+    let mut rules = Rules::from_value(&rules_doc.value).map_err(HubError::Invalid)?;
+    rules.watcher.with_placement_fallback(fallback);
     let heartbeat = heartbeat::read(hub).await?;
-    let hosts = read_prefixed(hub, HOST_PREFIX, "doc.state.host.v1").await?;
-    let seats = read_prefixed(hub, SEAT_PREFIX, "doc.state.seat.v2").await?;
-    let tasks = read_prefixed(hub, TASK_PREFIX, "doc.state.task.v1").await?;
-    let prs = read_prefixed(hub, PR_PREFIX, "doc.state.pr.v1").await?;
-    let forge_unit = ledger::read_unit_doc(hub, "forge").await?;
-    let readers = if rules.limits().reader_stopped.is_some() {
-        readers::read(hub, placements).await
+    cache.refresh(hub, live).await;
+    let picture = &mut cache.picture;
+    let limits = rules.limits();
+    picture
+        .unknown
+        .index_rounds(&picture.tasks, &picture.seats, now, limits.round_end_owed);
+    picture.readers = if limits.reader_stopped.is_some() {
+        readers::read(hub, &rules.watcher.placements).await
     } else {
         Observations::default()
     };
-    Ok(Picture {
-        readers,
-        rules,
-        heartbeat,
-        hosts,
-        seats,
-        tasks,
-        prs,
-        forge_unit,
-    })
-}
-
-async fn read_prefixed(
-    hub: &dyn Hub,
-    prefix: &str,
-    contract_id: &str,
-) -> Result<Vec<Value>, HubError> {
-    let keys = hub.doc_keys(prefix).await?;
-    let mut docs = Vec::with_capacity(keys.len());
-    for key in &keys {
-        let Some(doc) = hub.doc_get(key).await? else {
-            continue;
-        };
-        if schema::accepts(contract_id, &doc.value) {
-            docs.push(doc.value);
-        } else {
-            return Err(HubError::Invalid(format!("{key} is not {contract_id}")));
-        }
+    picture.rules = rules;
+    picture.heartbeat = heartbeat;
+    for warning in picture.warnings() {
+        tracing::warn!("incomplete watcher state: {warning}");
     }
-    Ok(docs)
+    Ok(())
 }
 
 /// Evaluate all watcher checks on `picture` at `now`, updating the ledger observations.
-pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Utc>) -> Vec<Stall> {
+pub(crate) fn evaluate_picture(
+    picture: &Picture,
+    ledger: &mut Ledger,
+    now: DateTime<Utc>,
+) -> Vec<Stall> {
     let limits = picture.rules.limits();
     let health_limits = HealthLimits::from(&limits);
-    let snapshot = fleet_health::snapshot_from_state(
+    let unknown = &picture.unknown;
+    let idle_known =
+        !unknown.any(TASK_PREFIX) && !unknown.any(SEAT_PREFIX) && !unknown.any(HOST_PREFIX);
+    let before = (!unknown.faults.is_empty()).then(|| ledger.first_seen.clone());
+    let mut snapshot = fleet_health::snapshot_from_state(
         &picture.hosts,
         &picture.tasks,
         &picture.seats,
         &picture.rules,
     );
+    // Any host could serve the assignment. Other tasks cannot change
+    // its activity, and only the assigned seat can supply missing fields.
+    snapshot
+        .priority
+        .retain(|a| !unknown.any(HOST_PREFIX) && unknown.seat_known(&a.seat));
     let mut stalls = Vec::new();
     for finding in fleet_health::evaluate(&picture.rules.fleet, &health_limits, &snapshot, now) {
-        stalls.push(finding.to_stall(&health_limits, now));
+        // A missing input cannot establish that a bridge is missing.
+        if !matches!(finding, fleet_health::Finding::MissingBridge { .. })
+            || unknown.reconciles(&finding.incident_key())
+        {
+            stalls.push(finding.to_stall(&health_limits, now));
+        }
     }
     stalls.extend(disk::check_hosts(&picture.hosts, &limits, now));
+    stalls.extend(test_queue::check(&picture.testers, now));
     stalls.extend(check_ready_stalled(
-        &picture.prs,
+        picture.prs.iter().filter(|pr| unknown.ready_known(pr)),
         &picture.tasks,
         &picture.rules,
         &limits,
@@ -164,22 +197,32 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         &limits,
         now,
     ));
-    stalls.extend(check_v3_workers(
+    stalls.extend(check_workers_scoped(
         &picture.tasks,
         &picture.seats,
         &picture.rules,
         &limits,
         now,
         &mut ledger.first_seen,
+        |key| unknown.reconciles(key),
     ));
-    stalls.extend(idle::check_dispatch_idle(
-        &mut ledger.idle,
-        &snapshot.bridges,
-        &picture.tasks,
-        &picture.rules,
-        &limits,
-        now,
-    ));
+    if idle_known {
+        stalls.extend(idle::check_dispatch_idle(
+            &mut ledger.idle,
+            &snapshot.bridges,
+            &picture.tasks,
+            &picture.rules,
+            &limits,
+            now,
+        ));
+    }
+    if let Some(before) = before {
+        for (key, stamp) in before {
+            if !unknown.reconciles(&key) {
+                ledger.first_seen.entry(key).or_insert(stamp);
+            }
+        }
+    }
     stalls.extend(readers::evaluate(
         &picture.readers,
         &mut ledger.readers,
@@ -194,12 +237,14 @@ pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError
     check_once_with_placements(hub, &Placements::new()).await
 }
 
-pub async fn check_once_with_placements(
+pub(crate) async fn check_once_with_placements(
     hub: &dyn Hub,
-    placements: &Placements,
+    fallback: &Placements,
 ) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
-    let picture = read_picture(hub, placements).await?;
+    let mut cache = state::Cache::default();
+    read_picture(hub, fallback, &mut cache, false, now).await?;
+    let picture = cache.picture;
     let (mut ledger, _) = ledger::load(hub).await?;
     let stalls = evaluate_picture(&picture, &mut ledger, now);
     Ok((stalls, picture))
@@ -212,28 +257,30 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{name} is not there"))?;
-    let id = if name == RULES_KEY || name.starts_with("doc.rules.") {
-        "doc.rules.v2"
+    let ids: &[&str] = if name == RULES_KEY || name.starts_with("doc.rules.") {
+        &["doc.rules.v2"]
     } else if name == HEARTBEAT_KEY || name.starts_with("doc.scheduler.heartbeat.") {
-        "doc.scheduler.heartbeat.v1"
+        &["doc.scheduler.heartbeat.v1"]
     } else if name.starts_with(TASK_PREFIX) {
-        "doc.state.task.v1"
+        &["doc.state.task.v1"]
     } else if name.starts_with(PR_PREFIX) {
-        "doc.state.pr.v1"
+        &["doc.state.pr.v1"]
     } else if name.starts_with(SEAT_PREFIX) {
-        "doc.state.seat.v2"
+        &["doc.state.seat.v2"]
     } else if name.starts_with(HOST_PREFIX) {
-        "doc.state.host.v1"
+        &HOST_CONTRACTS
+    } else if name.starts_with(TESTER_PREFIX) {
+        &["doc.tester.resources.v1"]
     } else if name.starts_with(readers::DEPLOY_PREFIX) {
-        "doc.deploy.host.v1"
+        &["doc.deploy.host.v1"]
     } else if name.starts_with("doc.state.unit.") {
-        "doc.state.unit.v1"
+        &["doc.state.unit.v1"]
     } else {
         return Err(format!("{name} is not consumed by watcher"));
     };
-    if !schema::accepts(id, &doc.value) {
-        return Err(format!("{name} is not {id}"));
-    }
+    let Some(id) = schema::first(ids, &doc.value) else {
+        return Err(format!("{name} is not {}", ids.join(" or ")));
+    };
     if id == "doc.rules.v2" {
         Rules::from_value(&doc.value)?;
     }
@@ -243,20 +290,22 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
 /// The watcher [`Unit`] implementation.
 struct Watcher {
     placements: Placements,
+    state: tokio::sync::Mutex<state::Cache>,
     /// Held for each round on the ledger: a tick's, and the deadline's.
     round: Arc<tokio::sync::Mutex<()>>,
     _deadline: Deadline,
 }
 
 impl Watcher {
-    async fn run_tick(&self, ctx: &Ctx, body: &Value) -> Result<(), HubError> {
+    async fn run_tick(&self, ctx: &Ctx, msg: &Message) -> Result<(), HubError> {
         let _guard = self.round.lock().await;
+        let body = &msg.body;
         let hub = ctx.hub.as_ref();
         let now = hub.clock().now();
         let schedule = body["schedule"].as_str().unwrap_or("");
         let due_stamp = body["due"].as_str().unwrap_or("");
         let (mut ledger, revision) = ledger::open(hub).await?;
-        let mut meta_changed = false;
+        let mut meta_changed = turns::seed(hub, &mut ledger, &msg.place).await?;
         if !schedule.is_empty() && !due_stamp.is_empty() {
             let prev = ledger.schedules.get(schedule).map(String::as_str);
             if prev.is_none_or(|p| p < due_stamp) {
@@ -266,19 +315,25 @@ impl Watcher {
                 meta_changed = true;
             }
         }
-        if !WATCH_SCHEDULES.contains(&schedule) {
+        let expired = body["not_after"]
+            .as_str()
+            .and_then(checks::parse_time)
+            .is_some_and(|until| now > until);
+        if expired || !WATCH_SCHEDULES.contains(&schedule) {
             if meta_changed {
                 let _ = ledger::save(hub, &ledger, revision).await?;
             }
             return Ok(());
         }
-        let picture = read_picture(hub, &self.placements).await?;
+        let mut cache = self.state.lock().await;
+        read_picture(hub, &self.placements, &mut cache, true, now).await?;
+        let picture = &cache.picture;
         let before_meta = (
             ledger.first_seen.clone(),
             ledger.idle.clone(),
             ledger.readers.clone(),
         );
-        let stalls = evaluate_picture(&picture, &mut ledger, now);
+        let stalls = evaluate_picture(picture, &mut ledger, now);
         let state_changed = ledger.first_seen != before_meta.0
             || ledger.idle != before_meta.1
             || ledger.readers != before_meta.2;
@@ -290,7 +345,12 @@ impl Watcher {
             &stalls,
             now,
             force_save,
-            |key| picture.readers.reconciles(key),
+            |key| {
+                !key.starts_with(turns::PREFIX)
+                    && !test_queue::goes_on(&picture.testers, key)
+                    && picture.unknown.reconciles(key)
+                    && picture.readers.reconciles(key)
+            },
         )
         .await?;
         Ok(())
@@ -298,35 +358,40 @@ impl Watcher {
 }
 
 /// The watcher's own health checks, of the service and of `hgl-ai watcher health`.
-pub async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    health_checks_with_placements(hub, Some(&Placements::new())).await
-}
-
 pub async fn health_checks_with_placements(
     hub: &dyn Hub,
-    placements: Option<&Placements>,
+    fallback: Option<&Placements>,
 ) -> Vec<Check> {
+    let mut cache = state::Cache::default();
+    cache.refresh(hub, false).await;
+    health(hub, fallback, &cache.picture).await
+}
+
+async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture) -> Vec<Check> {
     let mut out = Vec::new();
     match hub.doc_get(RULES_KEY).await {
         Ok(Some(doc)) => match Rules::from_value(&doc.value) {
-            Ok(rules) => {
+            Ok(mut rules) => {
+                if let Some(fallback) = fallback {
+                    rules.watcher.with_placement_fallback(fallback);
+                }
                 out.push(Check::ok("rules", "doc.rules.rules loaded"));
-                if rules.limits().reader_stopped.is_some() {
-                    match placements {
-                        Some(placements) if readers::placements_missing(placements) => {
-                            out.push(Check::fail(
-                                "reader-placements",
-                                readers::MISSING_PLACEMENTS,
-                                "configure expected readers in [watcher.placements] in the host file",
-                            ));
-                        }
-                        None => out.push(Check::warn(
+                if rules.limits().reader_stopped.is_some()
+                    && readers::placements_missing(&rules.watcher.placements)
+                {
+                    out.push(if fallback.is_some() {
+                        Check::fail(
                             "reader-placements",
-                            "placement inventory is unavailable through the relay",
+                            readers::MISSING_PLACEMENTS,
+                            "set watcher.placements in doc.rules.rules or the host file",
+                        )
+                    } else {
+                        Check::warn(
+                            "reader-placements",
+                            "host placement inventory is unavailable through the relay",
                             "supply the Watcher host file with --host-file",
-                        )),
-                        Some(_) => {}
-                    }
+                        )
+                    });
                 }
             }
             Err(why) => out.push(Check::warn("rules", why, "see hgl-ai rules show")),
@@ -357,24 +422,46 @@ pub async fn health_checks_with_placements(
             "inspect doc.watcher.ledger",
         )),
     }
+    out.extend(picture.warnings().map(|warning| {
+        Check::warn(
+            "state",
+            warning,
+            "inspect the state document and its publisher",
+        )
+    }));
     out
 }
 
 #[async_trait]
 impl Unit for Watcher {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        health_checks_with_placements(ctx.hub.as_ref(), Some(&self.placements)).await
+        let cache = self.state.lock().await;
+        health(ctx.hub.as_ref(), Some(&self.placements), &cache.picture).await
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
-        if msg.env.kind != TICK_KIND {
-            return Handled::Refused(format!("{} is not read here", msg.env.kind));
-        }
-        if msg.env.v != 1 || !schema::accepts("evt.scheduler.tick.v1", &msg.body) {
-            return Handled::Refused("not evt.scheduler.tick.v1".into());
+        let contract = match (msg.env.kind.as_str(), msg.env.v) {
+            (TICK_KIND, 1) => "evt.scheduler.tick.v1",
+            (turns::KIND, 2) => "evt.bridge.turn.v2",
+            (turns::KIND, 3) => "evt.bridge.turn.v3",
+            _ => {
+                return Handled::Refused(format!(
+                    "{}.v{} is not read here",
+                    msg.env.kind, msg.env.v
+                ));
+            }
+        };
+        if !schema::accepts(contract, &msg.body) {
+            return Handled::Refused(format!("not {contract}"));
         }
         loop {
-            return match self.run_tick(ctx, &msg.body).await {
+            let result = if msg.env.kind == turns::KIND {
+                let _guard = self.round.lock().await;
+                turns::record(ctx.hub.as_ref(), msg).await
+            } else {
+                self.run_tick(ctx, msg).await
+            };
+            return match result {
                 Ok(()) => Handled::Done,
                 // Another instance wrote the ledger first: again, from what it wrote.
                 Err(HubError::Conflict { .. }) => continue,
@@ -396,16 +483,12 @@ pub async fn start_with_placements(
     let round = Arc::new(tokio::sync::Mutex::new(()));
     let watcher = Watcher {
         placements,
+        state: Default::default(),
         _deadline: heartbeat::keep(hub.clone(), round.clone()),
         round,
     };
     Service::new("watcher", env!("CARGO_PKG_VERSION"), hub)
-        .consume(&[TICK_KIND])
+        .consume(&[TICK_KIND, turns::KIND])
         .start(watcher)
         .await
-}
-
-/// Re-export for unit tests that validate helper functions directly.
-pub fn parse_stamp_str(s: &str) -> Option<DateTime<Utc>> {
-    checks::parse_time(s)
 }

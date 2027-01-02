@@ -55,6 +55,8 @@ const MAX_LABEL: usize = 200;
 /// The largest file whose separators are labeled, in bytes: it is held in memory. A merge
 /// with a conflict in a larger one is not kept. The files that a commit takes are far smaller.
 const MAX_LABELED: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// Keep batches of explicit paths within the command line limit.
+pub(crate) const PATH_BATCH: usize = 200;
 /// Git settings for every write: no repository hook or file monitor runs in the bridge.
 const SAFE: [&str; 6] = [
     "-c",
@@ -147,20 +149,36 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The order whose turn asked for that Ready, until another writer begins. Only this order
+    /// again sends a Ready that waits with its pass, with no model (hgl-ai#8155).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_order: Option<String>,
     /// The last passing Ready run by its head, as the author's later turns are shown it
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<(String, String)>,
+    /// The run and the build of that pass, by which a later Ready at its head goes out
+    /// (hgl-ai#8155). A journal from before it has `passed` alone, and that text proves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<crate::note_send::Pass>,
     /// The build that the author last asked for before its work was done (hgl-ai#7356).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::run_build::Asked>,
+    /// The results of earlier commits that the author asked for with `run-build --at`, for the
+    /// text of each later Ready (hgl-ai#8521).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<crate::run_build::Shown>,
     /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
     /// A Ready whose build was not asked for, as another git held up the commit
-    /// (hgl-ai#4258). The next writer drops it.
+    /// (hgl-ai#4258) or the rules were not read (hgl-ai#7933). The next writer drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<Unsent>,
+    /// The headline of a Ready that a writer dropped from `unsent`, until a prompt that says
+    /// so is delivered (hgl-ai#7933).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
     /// The task's pull request, as the last note that names one has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
@@ -183,7 +201,7 @@ pub type Given = BTreeMap<String, String>;
 /// The commit at which each submodule's directory was left, by its path.
 pub type Behind = BTreeMap<String, String>;
 
-/// The Ready of a turn that could not commit. Only the same `order` again sends it.
+/// The Ready of a turn that could not commit or had no rules. Only the same `order` again sends it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsent {
     pub order: String,
@@ -205,9 +223,27 @@ impl WorkRecord {
         kept.map(|(_, text)| text.as_str())
     }
 
+    /// No Ready waits with a pass any more: one went out, or another takes its place. The
+    /// pass stays for a Ready that an author asks for.
+    pub(crate) fn settle_pass(&mut self) {
+        if let Some(pass) = &mut self.pass {
+            pass.unsent = None;
+        }
+    }
+
+    /// The release pass at `head`, for a Ready of a later turn. Its pull request is the one
+    /// that the task has by now.
+    pub(crate) fn pass(&self, head: &str) -> Option<crate::note_send::Pass> {
+        let mut pass = self.pass.clone().filter(|pass| pass.head == head)?;
+        pass.pr = self.pr.or(pass.pr);
+        Some(pass)
+    }
+
     pub fn activate(&mut self, next: Successor) {
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
+        // Its order comes before the one of a Ready that waits.
+        self.ready_order = None;
     }
 
     /// Settle what became of a `prepared` whose answer never came. The bridge saved it where
@@ -1757,7 +1793,7 @@ impl Trees {
         ];
         let out = (|| -> Result<bool> {
             self.stage_all(src, &env[..1], behind)?;
-            for chunk in paths.chunks(200) {
+            for chunk in paths.chunks(PATH_BATCH) {
                 let mut a: Vec<std::ffi::OsString> = args(&[
                     "diff",
                     "--cached",
@@ -2139,7 +2175,7 @@ impl Trees {
         env: &[(&str, &OsStr)],
     ) -> Result<std::collections::HashMap<Vec<u8>, usize>> {
         let mut sizes = std::collections::HashMap::new();
-        for chunk in paths.chunks(200) {
+        for chunk in paths.chunks(PATH_BATCH) {
             let mut a: Vec<std::ffi::OsString> =
                 args(&["check-attr", "-z", "--cached", "conflict-marker-size", "--"])
                     .into_iter()
@@ -2213,7 +2249,7 @@ impl Trees {
             sizes: None,
         };
         let mut files = vec![];
-        for paths in self.unmerged(src)?.chunks(200) {
+        for paths in self.unmerged(src)?.chunks(PATH_BATCH) {
             let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--"]);
             list.extend(paths.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;
@@ -2428,7 +2464,7 @@ impl Trees {
         let mut prefix = std::ffi::OsString::from("--prefix=");
         prefix.push(dir);
         prefix.push("/");
-        for chunk in changed.chunks(200) {
+        for chunk in changed.chunks(PATH_BATCH) {
             let mut checkout = os_args(&["--literal-pathspecs", "checkout-index"]);
             checkout.push(prefix.clone());
             checkout.push("--".into());
@@ -2722,7 +2758,7 @@ impl Trees {
             }
         }
         let mut named = Named::default();
-        for chunk in there.into_iter().collect::<Vec<_>>().chunks(200) {
+        for chunk in there.into_iter().collect::<Vec<_>>().chunks(PATH_BATCH) {
             let mut a: Vec<std::ffi::OsString> =
                 args(&["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
                     .into_iter()
@@ -3448,7 +3484,7 @@ impl Trees {
         let mut out: BTreeMap<Vec<u8>, Option<String>> =
             paths.iter().map(|p| (p.to_vec(), None)).collect();
         let mut present = Vec::new();
-        for chunk in paths.chunks(200) {
+        for chunk in paths.chunks(PATH_BATCH) {
             let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--"]);
             list.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
             let listed = self.git.run_bytes_env(src, list, &[])?;

@@ -14,6 +14,9 @@ pub(super) struct SavedTrain {
     /// One individual gate proved the stack. There is no shared train job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stack: bool,
+    /// Original individual merges on the mirror. Older stack records lack these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_refs: Vec<(u64, String)>,
     pub attempt: attempt::Train,
     pub prefix: Vec<Reviewed>,
     /// Earlier and later PR of each pair that touched the same path.
@@ -46,6 +49,17 @@ impl SavedTrain {
             "inconsistent train version"
         );
         train.check_repo(&record.ask.repo)?;
+        ensure!(
+            self.mirror_refs.is_empty()
+                || self.stack
+                    && self.mirror_refs.len() == train.land.members.len()
+                    && self.mirror_refs.iter().zip(&train.land.members).all(
+                        |((pr, merge), member)| {
+                            *pr == member.pr && crate::git::full_head(merge)
+                        }
+                    ),
+            "invalid saved stack mirror refs"
+        );
         if train.v == 5 {
             ensure!(
                 self.remaining && !self.stack && record.review.revision == train.land.rules_rev,
@@ -64,7 +78,7 @@ impl SavedTrain {
             }
         }
         ensure!(
-            train.v != 7 || self.remaining && !self.stack,
+            !train.is_scoped() || self.remaining && !self.stack,
             "invalid saved scoped train"
         );
         self.validate_units(record)?;
@@ -258,6 +272,15 @@ fn reserves(raw: &Value) -> bool {
         || raw["train_sent"]["train_gate"].is_object()
 }
 
+/// Whether compiles are left to end or to release. A stop of compiling ahead alone is none.
+fn owns_compiles(raw: &Value) -> bool {
+    match part::<crate::ahead::Book>(raw, "compile_ahead") {
+        Ok(None) => false,
+        Ok(Some(book)) => !book.rows.is_empty() || !book.retired.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// [reserves] of a whole dispatch document. One without a mark has to read, its lease too:
 /// without that a damaged one can pass for an empty journal.
 fn reserved(repo: &str, doc: Doc) -> Result<bool> {
@@ -293,7 +316,7 @@ impl Journal {
         let doc = hub.doc_get(&name).await?;
         Ok(doc.is_some_and(|d| {
             reserves(&d.value)
-                || d.value.get("compile_ahead").is_some()
+                || owns_compiles(&d.value)
                 || part::<bool>(&d.value, "train_place").is_err()
         }))
     }
@@ -368,6 +391,7 @@ impl Journal {
                     repo,
                     members,
                     refused_attempts: part(&doc.value, "train_refusals")?.unwrap_or_default(),
+                    held: part(&doc.value, "train_held")?,
                 });
             }
         }
@@ -712,7 +736,8 @@ impl Record {
 /// The passes are for the ordered membership and the exact proposed tip: one for each
 /// unit and platform of the gate, in its order.
 pub(crate) struct TrainWork {
-    pub stack: bool,
+    /// Individual gate stack, with each verified mirror ref in landing order.
+    pub stack: Option<Vec<(u64, String)>>,
     pub gate: TrainGate,
     pub passes: Vec<DispatchPass>,
 }
@@ -725,17 +750,28 @@ pub(crate) struct MemberCheck<'a> {
     pub through: u64,
 }
 
-/// Only the interval immediately following the common first read was checked.
-fn bind_turns(bounds: &mut [attempt::Bound], read: u64, through: u64) -> Result<()> {
-    let mut turns = bounds
-        .iter_mut()
-        .filter(|b| b.stream == hub::EVENTS && b.subject == "evt.bridge.turn");
-    let bound = turns.next().context("missing train turn bound")?;
+/// The tail checked every intervening event against every member. Strict
+/// marks need that read on every EVT subject. Scoped marks leave other
+/// subjects for the receiver to judge against its own scope.
+fn bind_tail(bounds: &mut [attempt::Bound], read: u64, through: u64, strict: bool) -> Result<()> {
+    let mut events = bounds.iter().filter(|b| b.stream == hub::EVENTS);
     ensure!(
-        turns.next().is_none() && bound.after == read && through > read,
-        "turn interval does not follow the train decision"
+        events
+            .clone()
+            .filter(|b| b.subject == "evt.bridge.turn")
+            .count()
+            == 1,
+        "missing or repeated train turn bound"
     );
-    bound.after = through;
+    ensure!(
+        through > read && events.all(|b| b.after == read),
+        "event interval does not follow the train decision"
+    );
+    for bound in bounds {
+        if bound.stream == hub::EVENTS && (strict || bound.subject == "evt.bridge.turn") {
+            bound.after = through;
+        }
+    }
     Ok(())
 }
 
@@ -764,12 +800,13 @@ fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
 
 impl Kept {
     fn narrow(&mut self, gate: &TrainGate, next: TrainGate) {
+        // One that went back without a probe counts as one, so that a red main ends too.
+        let unprobed = self.refusal.is_some() && !self.spent().1;
         self.replace_gate((self.refusal.is_none() || next.members.len() > 1).then_some(next));
-        // From here on each build is extra, also those of what a refusal leaves.
-        let back = self.refusal.as_ref().map(|r| r.ask.request.clone());
         let red = self.red(gate);
+        red.builds += usize::from(unprobed);
+        // Each build of a probe is extra. Once a refusal is stated, the rest begins anew.
         red.charged = true;
-        red.back = back;
     }
 }
 
@@ -831,13 +868,13 @@ impl Journal {
     }
 
     /// Use the same lease, receiver questions and recovery as singles.
-    pub(crate) async fn dispatch_train(
+    pub(crate) async fn dispatch_train<F: Future<Output = Result<(u64, bool)>>>(
         &mut self,
         remote: &Remotes,
         mark: String,
         work: TrainWork,
         checks: &[MemberCheck<'_>],
-        tail: impl AsyncFn() -> Result<(u64, bool)>,
+        tail: impl Fn() -> F,
         allowed: impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.sent = Sent::No;
@@ -851,7 +888,7 @@ impl Journal {
             !self.outstanding() && self.overriding().is_none(),
             UNSETTLED
         );
-        let current = if work.stack {
+        let current = if work.stack.is_some() {
             self.train_gate().is_none() && members.len() >= 2 && work.gate.unit_train()
         } else if work.passes.is_empty() {
             self.train_gate().is_none() && self.train().starts_with(members)
@@ -874,6 +911,7 @@ impl Journal {
         let mut decisions = Vec::new();
         let mut reviewed = Vec::new();
         let mut entries = Vec::new();
+        let owners = gate::Owners::default();
         let mut observations = Vec::new();
         for (member, check) in members.iter().zip(checks) {
             let staged = &member.staged;
@@ -914,7 +952,8 @@ impl Journal {
                     &mark,
                     &check.proof,
                     Some((base, &work)),
-                    async || Ok(check.through),
+                    &owners,
+                    std::future::ready(Ok(check.through)),
                 )
                 .await?;
             ensure!(
@@ -960,15 +999,24 @@ impl Journal {
         let nonce = hub::new_id();
         let v5 = decisions.iter().any(|d| d.flow.mark.is_some());
         ensure!(v5 || !proofs.is_empty(), "cannot skip a legacy gate");
-        ensure!(!v5 || !work.stack, "flow landing needs a fresh train");
+        ensure!(
+            !v5 || work.stack.is_none(),
+            "flow landing needs a fresh train"
+        );
         // Individual gate repositories use the v2 atomic push. The v4 receiver
         // requires jobs requested for the batch commit itself.
-        let gate = (work.gate.unit_train() && !work.stack && !proofs.is_empty())
+        let gate = (work.gate.unit_train() && work.stack.is_none() && !proofs.is_empty())
             .then(|| units::mark_rows(&proofs));
-        let mode = work.scope().filter(|_| !v5 && last.gate.write_scoped);
-        let (train, single) = if !v5 && reviewed.len() == 1 && gate.is_none() {
-            // One member of a repository-only train uses the single-landing contract.
-            // Its gate ran on the merge. v6 proves work on the head of the PR only.
+        let full = decisions.iter().all(|d| d.full_train);
+        let takes = |mode| {
+            let gate = &last.gate;
+            gate.takes_train(&self.repo, mode, members.len(), full)
+        };
+        let mode = work.scope().filter(|mode| !v5 && takes(*mode));
+        let (train, single) = if !v5 && mode.is_none() && reviewed.len() == 1 && gate.is_none() {
+            // One member of a repository-only train uses the single-landing contract
+            // where v9 is not written. Its gate ran on the merge, and v6 proves work
+            // on the head of the PR only.
             let entry = entries.pop().context("missing member")?;
             let land = Land {
                 repo: None,
@@ -990,8 +1038,8 @@ impl Journal {
             let mut attempt = attempt::Train {
                 v: if v5 {
                     5
-                } else if mode.is_some() {
-                    7
+                } else if let Some(mode) = mode {
+                    mode.version(members.len())
                 } else if gate.is_some() {
                     4
                 } else {
@@ -1017,7 +1065,8 @@ impl Journal {
                 flow::fill(&mut attempt, &self.repo, &decisions, &mut reviewed, &proofs)?;
             }
             let saved = SavedTrain {
-                stack: work.stack,
+                stack: work.stack.is_some(),
+                mirror_refs: work.stack.clone().unwrap_or_default(),
                 attempt,
                 prefix: reviewed.drain(..reviewed.len() - 1).collect(),
                 overlaps: work.gate.overlaps(),
@@ -1061,6 +1110,8 @@ impl Journal {
         }
         // Recheck every member after saving. All observations predate this
         // second collect, including the bounds on sets of documents.
+        let owners = owners.next();
+        let acceptance = owners.next();
         let mut policies = Vec::new();
         for ((member, check), decision) in members.iter().zip(checks).zip(&decisions) {
             let (current, facts) = check
@@ -1073,43 +1124,45 @@ impl Journal {
                     &record.mark,
                     &check.proof,
                     Some((base, &work)),
-                    async || Ok(check.through),
+                    &owners,
+                    std::future::ready(Ok(check.through)),
                 )
                 .await?;
             ensure!(&current == decision, "train decision changed");
             remote.ready(&member.staged, &record.mark).await?;
             policies.push(
                 current
-                    .before_acceptance(hub.as_ref(), &facts, check.gate.settings)
+                    .before_acceptance(hub.as_ref(), &facts, check.gate.settings, &acceptance)
                     .await?,
             );
         }
         self.refresh().await?;
-        // All members have now been judged again. The tail reader checked
-        // every intervening place against every member. Bind that common
-        // read for turns only, leaving the other observations untouched.
+        // All members have now been judged again.
         let (through, turns) = tail().await?;
         let message = if let Some(mut land) = single {
-            if turns {
+            if through > read {
                 let evidence = land.evidence.as_mut().context("missing single evidence")?;
-                bind_turns(&mut evidence.hub, read, through)?;
+                bind_tail(&mut evidence.hub, read, through, true)?;
             }
             Attempt::new(&record.primary, &record.nonce, Some(land)).message()?
         } else {
             let saved = record.train.as_mut().context("missing train")?;
-            if turns {
-                bind_turns(&mut saved.attempt.land.evidence.hub, read, through)?;
+            let strict = matches!(saved.attempt.v, 2 | 4);
+            let advance = if strict { through > read } else { turns };
+            if advance {
+                bind_tail(&mut saved.attempt.land.evidence.hub, read, through, strict)?;
             }
             let message = saved.attempt.message()?;
-            if turns {
+            if advance {
                 allowed()?;
                 self.save_mark(&record).await?;
             }
             message
         };
         let next = remote.mark_message(&record.mark, &message).await?;
+        let final_read = owners.next();
         for decision in &decisions {
-            decision.unchanged(hub.as_ref()).await?;
+            decision.unchanged(hub.as_ref(), &final_read).await?;
         }
         if v5 {
             gate::same_revision(hub.as_ref(), record.review.revision).await?;
@@ -1152,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_contiguous_read_can_extend_the_turn_proof() -> Result<()> {
+    fn only_a_contiguous_read_can_extend_the_event_bounds() -> Result<()> {
         let bound = |subject: &str| attempt::Bound {
             stream: hub::EVENTS.into(),
             subject: subject.into(),
@@ -1162,11 +1215,15 @@ mod tests {
         let turns = bound("evt.bridge.turn");
         let receipt = bound("evt.roles.receipt");
         let mut proof = [turns.clone(), receipt.clone()];
-        assert!(bind_turns(&mut proof, 18, 217).is_err());
-        assert!(bind_turns(&mut proof, 17, 16).is_err());
-        assert!(bind_turns(&mut proof[1..], 17, 217).is_err());
-        assert!(bind_turns(&mut [turns.clone(), turns.clone()], 17, 217).is_err());
-        bind_turns(&mut proof, 17, 217)?;
+        assert!(bind_tail(&mut proof, 18, 217, true).is_err());
+        assert!(bind_tail(&mut proof, 17, 16, true).is_err());
+        assert!(bind_tail(&mut proof[1..], 17, 217, true).is_err());
+        assert!(bind_tail(&mut [turns.clone(), turns.clone()], 17, 217, true).is_err());
+        proof[1].after = 16;
+        assert!(bind_tail(&mut proof, 17, 217, true).is_err());
+        assert_eq!(proof[0], turns);
+        proof[1].after = 17;
+        bind_tail(&mut proof, 17, 217, false)?;
         assert_eq!(
             proof,
             [
@@ -1177,6 +1234,29 @@ mod tests {
                 receipt
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn strict_marks_advance_every_event_bound_but_keep_document_revisions() -> Result<()> {
+        let mut proof: Vec<_> = crate::history::kinds(true, true)
+            .map(|subject| attempt::Bound {
+                stream: hub::EVENTS.into(),
+                subject: subject.into(),
+                created: Time::UNIX_EPOCH,
+                after: 17,
+            })
+            .collect();
+        let document = attempt::Bound {
+            stream: "KV_doc_forge".into(),
+            subject: "$KV.doc_forge.risk.demo.1".into(),
+            created: Time::UNIX_EPOCH,
+            after: 12,
+        };
+        proof.push(document.clone());
+        bind_tail(&mut proof, 17, 18, true)?;
+        assert_eq!(proof.pop(), Some(document));
+        assert!(proof.iter().all(|b| b.after == 18));
         Ok(())
     }
 

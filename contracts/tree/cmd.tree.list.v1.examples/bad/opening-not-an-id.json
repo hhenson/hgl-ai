@@ -1,0 +1,16 @@
+{
+  "args": ["--json"],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12",
+      "task": {"repo": "demo", "issue": 12},
+      "kind": "task",
+      "path": "work/demo-12",
+      "created_at": "20261219T101500Z",
+      "life": 7,
+      "opening": "two openings"
+    }
+  ]
+}

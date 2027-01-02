@@ -382,6 +382,15 @@ async function howYouWork(t, lines, settings = {}) {
   return page;
 }
 
+test("the archive catches up after the live ways", options, async (t) => {
+  let lines = { tables: PAST.tables };
+  const page = await howYouWork(t, { short: SHORT }, { past: () => [200, { lines }] });
+  lines = PAST;
+  const { now, status } = whole({ draw_ms: 0, archive: 1 });
+  page.say({ now, status });
+  await page.run(() => until(() => document.querySelector('[data-row="short"] details')));
+});
+
 test("a line is corrected, and one that somebody else changed is shown again first", options, async (t) => {
   const page = await howYouWork(t, { short: SHORT });
   await page.run(() => tap("edit-way-short"));
@@ -635,7 +644,7 @@ test("an active task shows its usual step duration and marks late tasks", option
   assert.doesNotMatch(await textOf("demo.3"), /usually|late/);
   assert.equal(await isOverdue("demo.6"), false);
 
-  // In whole(), demo.3 and demo.6 are both `builder` in `CODING`, started 30 min and 60 min ago.
+  // In whole(), demo.3 and demo.6 both have the label `unit:builder` and are in `CODING`, started 30 min and 60 min ago.
   page.say(update({
     "doc.state.usual.demo": {
       rows: [

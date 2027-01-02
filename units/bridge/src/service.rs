@@ -12,6 +12,39 @@ pub(super) struct RunRequest {
 
 const UNCONFIRMED: &str = "cannot confirm outcome at serving bridge";
 
+/// A read may span several passes. Only the seat loop polls it, and
+/// each reply is consumed once for the revision it was started against.
+#[derive(Default)]
+pub(super) struct RulesCheck {
+    revision: u64,
+    read: Option<futures::future::BoxFuture<'static, Result<bool>>>,
+}
+
+impl RulesCheck {
+    async fn current(&mut self, bus: &Bus, revision: u64, until: Option<Time>) -> Result<bool> {
+        if self.revision != revision {
+            self.read = None;
+            self.revision = revision;
+        }
+        let read = self.read.get_or_insert_with(|| {
+            let bus = bus.clone();
+            Box::pin(async move { dispatch::current(&bus, revision).await })
+        });
+        let result = if let Some(until) = until {
+            let clock = bus.hub.clock();
+            tokio::select! {
+                biased;
+                result = read => result,
+                () = clock.until(until) => return Ok(false),
+            }
+        } else {
+            read.await
+        };
+        self.read = None;
+        result
+    }
+}
+
 /// The lock file that a bridge holds while it ends its last turns beside a new one
 /// (hgl-ai#4089).
 const FINISHING: &str = "bridge.finishing";
@@ -64,6 +97,24 @@ impl Unit for Inbox {
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
+        let seats = self.waiting.seat_count();
+        match self.bus.hub.note_readers().await {
+            Ok(readers) => {
+                let readers = readers
+                    .iter()
+                    .filter(|(reader, filter)| bound::reader_seat(reader, filter).is_some())
+                    .count();
+                checks.push(Check::ok(
+                    "note-readers",
+                    format!("{readers} seat note readers, {seats} seats"),
+                ));
+            }
+            Err(error) => checks.push(Check::warn(
+                "note-readers",
+                format!("{seats} seats, reader count unavailable: {error}"),
+                "check access to the note stream",
+            )),
+        }
         checks.extend(self.programs.formatter().await);
         match follow::health(&self.bus.direct()).await {
             Ok(check) => checks.extend(check),
@@ -75,6 +126,7 @@ impl Unit for Inbox {
         }
         checks.extend(self.accounts.checks());
         checks.extend(self.flow.warning());
+        checks.extend(self.bus.link.as_ref().and_then(outage::Link::room_check));
         checks.extend(self.rebuilt.as_ref().map(|what| {
             let fix = "nothing for the record itself: it can be read again";
             Check::warn("drains", what, fix)
@@ -181,11 +233,15 @@ pub(super) async fn serve(
         // Before the service's own end, which the loop's end brings about.
         why = started.link.ended() => {
             // A request that still runs is cut short: its loop is gone.
+            started.link.cut();
             started.running.stop_unless(std::future::ready(())).await;
+            let _ = started.ended.await;
             return Err(stopped(why));
         }
         // The service's end closes its status channel, which ends this wait.
         _ = started.running.wait(|_| false) => {
+            started.link.cut();
+            let _ = started.ended.await;
             started.running.join().await.context("the request service stopped")?;
             anyhow::bail!("the request service stopped")
         }
@@ -213,6 +269,7 @@ impl Started {
             link,
             stops,
             task: _task,
+            documents,
             ended,
         } = self;
         // Where no turn runs, a hub that does not answer is not waited for any more: the
@@ -224,10 +281,17 @@ impl Started {
             // At once, beside the loop's own step: what the service would still take, that
             // loop answers no more. A request that takes long goes back to the hub, for the
             // next bridge.
-            let (let_go, service) = tokio::join!(given, running.stop_in_time());
+            let (let_go, service) = tokio::join!(given, running.stop_in_time_unless(link.forced()));
             // While a third bridge still ends its turns, the next one stays a standby.
             if let_go.is_ok() && locks.finishing.is_some() {
-                locks.serving = None;
+                // The next one may be of a version that knows only a seat's own lock file.
+                match documents.locks.leave() {
+                    Ok(()) => locks.serving = None,
+                    Err(error) => tracing::warn!(
+                        "bridge.lock stays until the last turn has ended: a seat's file is not \
+                         taken: {error}"
+                    ),
+                }
             }
             let _ = stops.send(Stop::Alone).await;
             if !ended.await.unwrap_or(false) {
@@ -238,17 +302,24 @@ impl Started {
                 }
                 return Err(stopped(why));
             }
-            Ok(service?)
+            Ok(service.unwrap_or(Ok(()))?)
         };
         tokio::pin!(leaves);
         tokio::select! {
             biased;
-            done = &mut leaves => return done,
+            done = &mut leaves => {
+                // The successor may already serve other trees. Keep the
+                // runtime alive for commands and cleanup on this boot.
+                tokio::select! {
+                    () = documents.sessions.finish() => {}
+                    () = asked(&mut signals) => tracing::warn!("forced stop during follow cleanup"),
+                }
+                return done;
+            }
             () = asked(&mut signals) => {}
         }
         tracing::info!("asked to stop again: the running turns are cut short");
         link.cut();
-        let _ = stops.send(Stop::Cut).await;
         leaves.await
     }
 }
@@ -277,6 +348,7 @@ pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: &Boot, host: &str) -> Service {
 /// The service and its seat loop.
 pub(super) struct Started {
     pub running: kit::Running,
+    documents: Arc<bound::Documents>,
     /// Tells when and why the loop ended.
     link: outage::Link,
     stops: mpsc::Sender<Stop>,
@@ -324,6 +396,9 @@ pub(super) async fn start(
         senders: senders.map_err(kit::HubError::Invalid)?,
         link: Some(link.clone()),
     };
+    if let Some(played) = &opts.played_command {
+        bus.bound.sessions.play(played.clone());
+    }
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
     let drain = Drain::load(&bus, &host, &boot).await?;
@@ -345,8 +420,9 @@ pub(super) async fn start(
         opts.file.clone(),
         &state.repositories,
         &shown,
+        opts.played_command.clone(),
     );
-    let claims = claims::Claims::new(&opts, &shown, listed);
+    let claims = claims::Claims::new(&bus, &opts, &shown, listed);
     let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
@@ -357,7 +433,7 @@ pub(super) async fn start(
     let accounts = reports.shown();
     state.logins = accounts.clone();
     let flow = state.flow.clone();
-    let bridge = Bridge {
+    let mut bridge = Bridge {
         opts,
         bus: bus.clone(),
         boot: boot.clone(),
@@ -388,15 +464,45 @@ pub(super) async fn start(
         if started.await.is_err() {
             return false;
         }
-        let served = tokio::select! {
-            served = bridge.serve_inbox(rules, rx, stopped) => served,
-            replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
+        let shutdown = bridge.bus.link.clone().expect("serving bridge");
+        let sweep_bus = bridge.bus.clone();
+        let sweep_data = bridge.opts.data_dir.clone();
+        bridge.retune();
+        let sweep_settings = bridge.shown.clone();
+        let (stop_sweep, sweep_stopped) = tokio::sync::watch::channel(());
+        // Dropping the sender stops the sweep between readers, even if this task is
+        // aborted. The sweep still holds the seat lock through an active update.
+        let sweep = tokio::spawn(async move {
+            bound::sweep_readers(&sweep_bus, &sweep_data, &sweep_settings, sweep_stopped).await;
+        });
+        let serve = async {
+            let served = tokio::select! {
+                served = bridge.serve_inbox(rules, rx, stopped) => served,
+                replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
+            };
+            drop(stop_sweep);
+            if let Some(leaving) = served? {
+                leaving.run(&mut bridge).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         };
-        // The next bridge answers the replays from here on.
-        let result = match served {
-            Ok(Some(leaving)) => leaving.run().await,
-            served => served.map(|_| ()),
+        let result = tokio::select! {
+            biased;
+            () = shutdown.forced() => {
+                // Give back what can be returned immediately. A blocked
+                // settlement is recovered from the hub after this exit.
+                let _ = futures::FutureExt::now_or_never(bridge.give_back());
+                Ok(())
+            }
+            result = serve => result,
         };
+        bridge.cut_short().await;
+        // No step can start another retirement. A cancelled step may
+        // still have an update in flight with its own seat lock.
+        drop(bridge.bus.bound.retiring_reader.lock().await);
+        if let Err(error) = sweep.await {
+            tracing::warn!(%error, "note reader sweep stopped");
+        }
         if let Err(e) = result {
             tracing::error!("seat loop stopped: {e:#}");
             serving.failed(e);
@@ -406,6 +512,7 @@ pub(super) async fn start(
     });
     let task = Arc::new(SeatTask(ended.abort_handle()));
     // The service ends with the seat loop, in its error: joining it joins both.
+    let documents = bus.bound.clone();
     let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
         .override_versions(&[1, 2])
@@ -428,6 +535,7 @@ pub(super) async fn start(
         .await?;
     let _ = go.send(());
     Ok(Started {
+        documents,
         running,
         link,
         stops,
@@ -560,10 +668,34 @@ impl Drain {
                 && m.env.sender == bus.hub.identity()
                 && m.body["host"] == host
         };
+        // Rebuilding must fit in a single value even if years of old
+        // answers are still on the stream. Only this boot and live holds
+        // need their full published answers.
+        let rules = match bus.hub.doc_get(RULES).await {
+            Ok(doc) => doc,
+            Err(kit::HubError::Invalid(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let active = rules.and_then(|doc| {
+            bus.check("doc.rules.v2", &doc.value).ok()?;
+            Some((doc.revision.0, dispatch_hold::holds(&doc.value).ok()?))
+        });
         for answer in feed.events.iter().filter(own) {
             if let Some(hold) = answer.body["hold"].as_u64() {
                 // A later answer to the same hold takes its row.
                 self.stopped |= boot.stopped_in(&answer.body);
+                if !boot.is_in(&answer.body) {
+                    if receipted(bus, host, hold).await? {
+                        continue;
+                    }
+                    if let Some((revision, holds)) = &active
+                        && answer.body["rules"].as_u64().is_none_or(|r| r <= *revision)
+                        && !holds.iter().any(|h| h.id == hold && h.restart_for(host))
+                    {
+                        keep_receipt_id(bus, host, hold).await?;
+                        continue;
+                    }
+                }
                 let row = json!({"id":answer.env.id,"body":answer.body,"published":true});
                 self.rows.insert(hold, row);
             }
@@ -623,13 +755,66 @@ impl Drain {
     }
 }
 
+/// A hold ID is never reused. Write its receipt before removing the
+/// answer by revision, so a stale rules reader cannot recreate the row.
+fn receipt(host: &str, id: u64) -> String {
+    format!("doc.bridge.drain-receipt.{host}.{id}")
+}
+
+async fn receipted(bus: &Bus, host: &str, id: u64) -> kit::hub::Result<bool> {
+    match bus.hub.doc_get(&receipt(host, id)).await? {
+        None => Ok(false),
+        Some(doc) if doc.value == id => Ok(true),
+        Some(_) => Err(kit::HubError::Invalid("invalid drain receipt".into())),
+    }
+}
+
+async fn keep_receipt_id(bus: &Bus, host: &str, id: u64) -> kit::hub::Result<()> {
+    match bus.hub.doc_create(&receipt(host, id), json!(id)).await {
+        Err(kit::HubError::Conflict { .. }) if receipted(bus, host, id).await? => Ok(()),
+        result => result.map(drop),
+    }
+}
+
 impl Bridge {
     pub(super) async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         loop {
             let mut changed = false;
+            let active: std::collections::BTreeSet<_> = self
+                .state
+                .holds
+                .iter()
+                .filter(|h| h.restart_for(host))
+                .map(|h| h.id)
+                .collect();
+            // A rebuilt record can protect this boot even where the
+            // event that stopped it is missing. Leave it intact until reboot.
+            if !self.drain.stopped {
+                let mut old = Vec::new();
+                for (&id, row) in &self.drain.rows {
+                    if row["published"] == true
+                        && !active.contains(&id)
+                        && !self.boot.is_in(&row["body"])
+                        && row["body"]["rules"]
+                            .as_u64()
+                            .is_none_or(|r| r <= self.state.revision)
+                    {
+                        keep_receipt_id(&bus, host, id).await?;
+                        old.push(id);
+                    }
+                }
+                for id in old {
+                    self.drain.rows.remove(&id);
+                    changed = true;
+                }
+            }
             for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
+                if !self.drain.rows.contains_key(&hold.id) && receipted(&bus, host, hold.id).await?
+                {
+                    continue;
+                }
                 self.drain.rows.entry(hold.id).or_insert_with(|| {
                     changed = true;
                     let mut body = json!({"hold":hold.id,"rules":self.state.revision,"host":host,
@@ -654,7 +839,13 @@ impl Bridge {
                 || self.bound.get(name).is_some_and(|b| b.unread.is_some())
         };
         let mut retiring = self.state.retiring_docs.iter();
-        self.astray.iter().all(|name| unread(name))
+        !self.state.discovering
+            && self
+                .state
+                .maintenance
+                .iter()
+                .all(|name| self.bound.contains_key(name) || unread(name))
+            && self.astray.iter().all(|name| unread(name))
             && self.state.unavailable.iter().all(|s| unread(&s.name))
             && retiring.all(|key| unread(seat::name_of(key)))
     }
@@ -753,10 +944,64 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
-        let _pass = self.waiting.pass().await;
+        self.reconcile_with(None, &mut RulesCheck::default()).await
+    }
+
+    // A keeper never suspends this read. Bound the wait from its own
+    // start, even when the local beat is already due. Only an inline
+    // write interrupts polling and requires a new observation afterward.
+    async fn confirm_restart(
+        &mut self,
+        bus: &Bus,
+        leases: &bound::Leases,
+        revision: u64,
+    ) -> Result<bool> {
+        let clock = bus.hub.clock();
+        let until = if self.has_inline_renewal() {
+            tokio::select! {
+                biased;
+                () = clock.until(leases.due()) => self.renew_due(Some(leases)).await?,
+                result = dispatch::current(bus, revision) => return result,
+            }
+            leases.expiry() - tuning::beat()
+        } else {
+            bound::Leases::cutoff(clock.now())
+        };
+        tokio::select! {
+            biased;
+            () = clock.until(until) => Ok(false),
+            result = dispatch::current(bus, revision) => result,
+        }
+    }
+
+    pub(super) async fn reconcile_with(
+        &mut self,
+        leases: Option<&bound::Leases>,
+        rules: &mut RulesCheck,
+    ) -> Result<()> {
         let bus = self.bus.waiting();
+        let waiting = self.waiting.clone();
+        // Renewal can extend the lease, but a stuck pass or rules read
+        // must give the loop back to completions and the next full beat.
+        let clock = bus.hub.clock();
+        let valid = !self.state.invalid;
+        let revision = self.state.revision;
+        let carried = rules.read.is_some() && rules.revision == revision;
+        let before = leases.map(bound::Leases::expiry);
+        let check = async {
+            let until = clock.now() + tuning::beat();
+            let pass = tokio::select! {
+                biased;
+                pass = waiting.pass() => pass,
+                () = clock.until(until), if leases.is_some() => return Ok(None),
+            };
+            let current = valid && rules.current(&bus, revision, leases.map(|_| until)).await?;
+            Ok(Some((pass, current)))
+        };
+        let Some((_pass, mut current)) = self.with_renewals(leases, check).await? else {
+            return Ok(());
+        };
         self.free_left();
-        let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         if !bus.stopping() {
             self.forget_sessions().await;
         }
@@ -777,13 +1022,13 @@ impl Bridge {
             self.finish_retirement(s).await?;
         }
         // Advertise the held seats before answering stopped.
-        if self
+        let restarting = self
             .state
             .holds
             .iter()
             .any(|h| h.restart_for(&self.opts.host))
-            && !self.state.stopped
-        {
+            && !self.state.stopped;
+        if restarting {
             for s in self.seats.values_mut().filter(|s| s.held.is_none()) {
                 if let Err(error) = s.beat(&bus, &self.state).await {
                     s.failed(&bus, error).await?;
@@ -791,13 +1036,23 @@ impl Bridge {
             }
             self.advertise_bound().await;
         }
+        // The watch may still be behind a clear that followed a parked
+        // reply. A stopped decision, unlike a turn, has no later rollback.
+        if current
+            && restarting
+            && let Some(leases) = leases
+            && (carried || Some(leases.expiry()) != before)
+        {
+            current = self.confirm_restart(&bus, leases, revision).await?;
+        }
         // Invalid rules block new decisions, never replay of a durable one.
         self.drain(current).await?;
-        self.judge_bound().await;
+        self.judge_after_renewal(leases).await?;
         let names: Vec<_> = self.seats.keys().cloned().collect();
         for name in names {
             // Read for each seat: one before it can have taken a tree.
             let trees = self.trees().await;
+            self.renew_due(leases).await?;
             let seat = self.seats.get_mut(&name).unwrap();
             if seat.held.is_some() {
                 continue;
@@ -822,7 +1077,9 @@ impl Bridge {
                 bound.refuse_ways(&bus, &self.opts).await;
             }
         }
-        self.reconcile_bound(current && !self.state.stopped).await;
+        self.reconcile_bound(current && !self.state.stopped, leases)
+            .await?;
+        self.claims.ask_holders(&self.bus);
         self.list_unread();
         Ok(())
     }
@@ -835,7 +1092,11 @@ impl Bridge {
         seat.replays.shutdown().await;
         // Cancellation can drop a save between the commit and its reply.
         // Keep the local lock and use the hub's matching value and revision.
+        seat.keeper = None;
         let mut doc = seat.doc.lock().await;
+        if let Some(lease) = doc.lease.take() {
+            drop(lease.lock().await);
+        }
         let live = match bus.hub.doc_get(&doc.name).await {
             Ok(live) => live,
             Err(error) => {
@@ -869,6 +1130,14 @@ impl Bridge {
         doc.revision = Some(live.revision);
         doc.writing = None;
         drop(doc);
+        bound::retire_reader(
+            &bus,
+            name,
+            format!("control-{name}"),
+            true,
+            seat._lock.clone(),
+        )
+        .await;
         self.retire(seat.doc, seat._lock).await
     }
 
@@ -1167,8 +1436,698 @@ impl RunningTurn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use kit::Clock;
+
+    pub(crate) async fn maintenance() -> (Bridge, kit::testing::player::Player) {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            ..Bus::test_bus()
+        };
+        let boot = Boot::new(bus.hub.clock().now(), None);
+        let opts =
+            serde_json::from_value(json!({"host":PLAYED_HOST,"roles":"roles","data_dir":"."}))
+                .unwrap();
+        (empty_bridge(bus, opts, boot).await, p)
+    }
+
+    async fn empty_bridge(bus: Bus, opts: Options, boot: Boot) -> Bridge {
+        Bridge {
+            drain: Drain::load(&bus, &opts.host, &boot).await.unwrap(),
+            opts,
+            bus,
+            boot,
+            shown: Default::default(),
+            waiting: Default::default(),
+            accounts: Default::default(),
+            claims: Default::default(),
+            seats: Default::default(),
+            state: Default::default(),
+            bound: Default::default(),
+            astray: Default::default(),
+            binds: Vec::new(),
+            chores: Default::default(),
+            turns: Turns::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_stop_waits_for_follow_cleanup_between_retries() -> Result<()> {
+        let (mut successor, player) = maintenance().await;
+        let data = tempfile::tempdir()?;
+        successor.opts.data_dir = data.path().into();
+        let hub = player.connect(&player.identity("bridge"));
+        let started = start(
+            hub.clone(),
+            successor.opts.clone(),
+            Boot::new(hub.clock().now(), None),
+        )
+        .await?;
+        let task = json!({"repo":"demo","issue":40});
+        let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
+        let admission = successor.trees().await.admission(&seat::author(&task), &[]);
+        let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
+        let active = started.documents.sessions.register()?;
+        let mut closing = active.clone();
+        let (first, expired) = oneshot::channel();
+        let clock = hub.clock();
+        let until = clock.now() + tuning::beat();
+        tokio::spawn(chores::keep_reserved(
+            (reservation, active),
+            first,
+            async { anyhow::bail!("cleanup expired") },
+            async move { clock.until(until).await },
+        ));
+        assert!(expired.await?.is_err());
+        let mut locks = Locks::default();
+        let stop = started.leave(&mut locks, futures::stream::pending());
+        tokio::pin!(stop);
+        tokio::select! {
+            result = &mut stop => panic!("left during cleanup: {result:?}"),
+            signal = closing.changed() => signal?,
+        }
+        drop(closing);
+        assert!(futures::poll!(&mut stop).is_pending());
+        assert!(admission.hold(&successor.bus).await.is_none());
+        player.clock.advance(tuning::beat());
+        stop.await?;
+        assert!(admission.hold(&successor.bus).await.unwrap().tree.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_renewal_polls_the_admission_before_another_pass() {
+        let (bridge, p) = maintenance().await;
+        let bus = &bridge.bus;
+        let doc = bus.bound.open("desk");
+        let key = seat::document("desk");
+        let value = json!({"seat":{"kind":"control","name":"desk"}});
+        bus.hub.doc_create(&key, value).await.unwrap();
+        seat::read(bus, &mut *doc.lock().await).await.unwrap();
+        let admission = bound::Admission::with_control(doc.clone());
+        let controls = [("desk".into(), doc)];
+        let now = p.clock.now();
+        let leases = bound::Leases::new(now, bound::Leases::cutoff(now));
+        let first = p.hub.gate(&format!("put:{key}"));
+        let second = p.hub.gate(&format!("put:{key}"));
+        let pass = admission.during(bus, &leases, &controls, admission.hold(bus));
+        tokio::pin!(pass);
+        tokio::select! { ()=first.reached()=>{}, _=&mut pass=>panic!("missed renewal") }
+        p.clock.advance(tuning::beat());
+        first.open();
+        tokio::select! {
+            ()=second.reached()=>panic!("renewal starved the admission"),
+            result=&mut pass=>assert!(result.unwrap().is_some()),
+        }
+    }
+
+    pub(crate) async fn control(bridge: &Bridge, name: &str) -> SeatRt {
+        let cfg = SeatConfig {
+            name: name.into(),
+            role: "designer".into(),
+            text: String::new(),
+            binding: json!({"host":bridge.opts.host,"account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+        };
+        SeatRt::take_seat(&bridge.opts, &bridge.bus, cfg)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rules_read_survives_a_beat_only_for_the_same_revision() {
+        for changed in [false, true] {
+            let (bridge, p) = maintenance().await;
+            let writer = p.connect("rules");
+            let first = writer.doc_create(RULES, json!({})).await.unwrap();
+            let mut check = RulesCheck::default();
+            let gate = p.hub.gate(&format!("get:{RULES}"));
+            let until = p.clock.now() + tuning::beat();
+            {
+                let read = check.current(&bridge.bus, first.0, Some(until));
+                tokio::pin!(read);
+                tokio::select! {
+                    () = gate.reached() => {},
+                    _ = &mut read => panic!("missed rules read"),
+                }
+                p.clock.set(until);
+                assert!(!read.await.unwrap());
+            }
+            let revision = if changed {
+                writer.doc_update(RULES, json!({}), first).await.unwrap()
+            } else {
+                first
+            };
+            gate.open();
+            let repeated = p.hub.gate(&format!("get:{RULES}"));
+            let read = check.current(&bridge.bus, revision.0, Some(until + tuning::beat()));
+            tokio::pin!(read);
+            tokio::select! {
+                () = repeated.reached() => {
+                    assert!(changed);
+                    repeated.open();
+                    assert!(read.await.unwrap());
+                }
+                done = &mut read => {
+                    assert!(!changed);
+                    assert!(done.unwrap());
+                }
+            }
+        }
+    }
+
+    async fn park_restart_read(
+        bridge: &mut Bridge,
+        player: &kit::testing::player::Player,
+        writer: &dyn Hub,
+    ) -> (Revision, bound::Leases, RulesCheck) {
+        let holds = json!([{"id":7,"host":bridge.opts.host,"restart":true,"reason":"restart"}]);
+        let first = writer
+            .doc_create(RULES, json!({"dispatch_hold":{"holds":holds}}))
+            .await
+            .unwrap();
+        bridge.state.revision = first.0;
+        bridge.state.holds = serde_json::from_value(holds).unwrap();
+        bridge.remember_holds().await.unwrap();
+        let beat = player.clock.now() + tuning::beat();
+        let leases = bound::Leases::new(beat, bound::Leases::cutoff(beat));
+        let mut check = RulesCheck::default();
+        let gate = player.hub.gate(&format!("get:{RULES}"));
+        {
+            let pass = bridge.reconcile_with(Some(&leases), &mut check);
+            tokio::pin!(pass);
+            tokio::select! {
+                () = gate.reached() => {},
+                _ = &mut pass => panic!("missed rules read"),
+            }
+            player.clock.set(beat);
+            pass.await.unwrap();
+        }
+        assert!(!bridge.state.stopped);
+        player.clock.advance(chrono::Duration::seconds(1));
+        gate.open();
+        (first, leases, check)
+    }
+
+    pub(crate) async fn install_keeper(bridge: &mut Bridge) {
+        let link = outage::Link::new(bridge.bus.hub.clone(), Default::default());
+        link.serves();
+        bridge.bus.link = Some(link);
+        let desk = control(bridge, "desk").await;
+        assert!(desk.keeper.is_some());
+        bridge.seats.insert("desk".into(), desk);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_restart_confirmation_yields_without_authorizing_a_stop() {
+        let (mut bridge, p) = maintenance().await;
+        let now = p.clock.now();
+        let leases = bound::Leases::new(now, bound::Leases::cutoff(now));
+        let gate = p.hub.gate(&format!("get:{RULES}"));
+        let bus = bridge.bus.waiting();
+        let confirmation = bridge.confirm_restart(&bus, &leases, 1);
+        tokio::pin!(confirmation);
+        tokio::select! {
+            () = gate.reached() => {},
+            _ = &mut confirmation => panic!("missed restart confirmation"),
+        }
+        p.clock.set(bound::Leases::cutoff(now));
+        assert!(!confirmation.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_keeper_renews_while_the_final_restart_read_crosses_a_beat() {
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        install_keeper(&mut bridge).await;
+        let writer = p.connect("rules");
+        let (_, _, mut check) = park_restart_read(&mut bridge, &p, &*writer).await;
+        let due = p.clock.now() + tuning::beat();
+        let leases = bound::Leases::new(due, bound::Leases::cutoff(due));
+        let read = p.hub.gate(&format!("get:{RULES}"));
+        {
+            let pass = bridge.reconcile_with(Some(&leases), &mut check);
+            tokio::pin!(pass);
+            tokio::select! {
+                () = read.reached() => {},
+                _ = &mut pass => panic!("missing fresh check of the carried reply"),
+            }
+            let renewal = p.hub.gate(&format!("put:{}", seat::document("desk")));
+            let repeated = p.hub.gate(&format!("get:{RULES}"));
+            p.clock.set(due);
+            renewal.reached().await;
+            assert!(futures::poll!(&mut pass).is_pending());
+            renewal.open();
+            p.clock.advance(chrono::Duration::seconds(1));
+            read.open();
+            tokio::select! {
+                biased;
+                () = repeated.reached() => panic!("keeper interrupted the final read"),
+                result = &mut pass => result.unwrap(),
+            }
+        }
+        assert!(bridge.state.stopped);
+        assert_eq!(bridge.drain.rows[&7]["body"]["outcome"], "stopped");
+        assert_eq!(bridge.drain.rows[&7]["published"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_carried_rules_reply_cannot_stop_after_a_clear_before_the_watch() {
+        for during in [false, true] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            let writer = p.connect("rules");
+            let (first, leases, mut check) = park_restart_read(&mut bridge, &p, &*writer).await;
+            let cleared = if during {
+                let desk = control(&bridge, "desk").await;
+                bridge.seats.insert("desk".into(), desk);
+                let next = p.clock.now() + chrono::Duration::seconds(1);
+                let leases = bound::Leases::new(next, bound::Leases::cutoff(next));
+                let read = p.hub.gate(&format!("get:{RULES}"));
+                let write = p.hub.gate(&format!("put:{}", seat::document("desk")));
+                let pass = bridge.reconcile_with(Some(&leases), &mut check);
+                tokio::pin!(pass);
+                tokio::select! {
+                    ()=read.reached()=>{},
+                    _=&mut pass=>panic!("missing final hold check"),
+                }
+                p.clock.set(next);
+                tokio::select! {
+                    ()=write.reached()=>{},
+                    _=&mut pass=>panic!("missed renewal"),
+                }
+                read.open();
+                let cleared = writer.doc_update(RULES, json!({}), first).await.unwrap();
+                p.clock.advance(chrono::Duration::seconds(29));
+                write.open();
+                pass.await.unwrap();
+                cleared
+            } else {
+                let cleared = writer.doc_update(RULES, json!({}), first).await.unwrap();
+                bridge
+                    .reconcile_with(Some(&leases), &mut check)
+                    .await
+                    .unwrap();
+                cleared
+            };
+            assert!(!bridge.state.stopped);
+            assert!(bridge.drain.rows[&7]["body"].get("outcome").is_none());
+            bridge.state.revision = cleared.0;
+            bridge.state.holds.clear();
+            bridge
+                .reconcile_with(Some(&leases), &mut check)
+                .await
+                .unwrap();
+            assert_eq!(bridge.drain.rows[&7]["body"]["outcome"], "not-stopped");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_rules_read_yields_even_when_the_seat_renews() {
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        let seat = control(&bridge, "desk").await;
+        bridge.seats.insert("desk".into(), seat);
+        let beat = p.clock.now() + tuning::beat();
+        let cutoff = bound::Leases::cutoff(beat);
+        let leases = bound::Leases::new(beat, cutoff);
+        let rules = p.hub.gate(&format!("get:{RULES}"));
+        let mut check = RulesCheck::default();
+        let pass = bridge.reconcile_with(Some(&leases), &mut check);
+        tokio::pin!(pass);
+        tokio::select! {
+            () = rules.reached() => {},
+            _ = &mut pass => panic!("missed the rules read"),
+        }
+        p.clock.set(beat);
+        pass.await.unwrap();
+        assert!(leases.expiry() > cutoff);
+        rules.open();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_desk_renews_before_giving_workers_a_fresh_pass() {
+        for (count, write_s, read_s) in [(5, 0, 9), (1, 29, 2)] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            let mut seat = control(&bridge, "desk").await;
+            let mut reads = Vec::new();
+            for seq in 1..=count {
+                let id = format!("held-{seq}");
+                reads.push(p.hub.gate(&format!("get:{}", dispatch::note_key(&id))));
+                let (env, body) = Draft::new("note.assign", json!({"text":"work"}))
+                    .id(id)
+                    .stamp("coordinator", &p.clock);
+                seat.pending.push_back(Delivery::detached(Message {
+                    env,
+                    body,
+                    place: kit::Place::new("notes", seq),
+                }));
+            }
+            bridge.seats.insert("desk".into(), seat);
+            let bus = bridge.bus.waiting();
+            let beat = p.clock.now() + tuning::beat();
+            let cutoff = bound::Leases::cutoff(beat);
+            let leases = bound::Leases::new(beat, cutoff);
+            let until = {
+                let put = format!("put:{}", seat::document("desk"));
+                let first = p.hub.gate(&put);
+                let second = p.hub.gate(&put);
+                let refresh = bridge.refresh_for_workers(&bus, beat, &leases);
+                tokio::pin!(refresh);
+                tokio::select! {
+                    () = first.reached() => {},
+                    _ = &mut refresh => panic!("missed lease write"),
+                }
+                p.clock.advance(chrono::Duration::seconds(write_s));
+                first.open();
+                for read in reads {
+                    tokio::select! {
+                        () = read.reached() => {},
+                        _ = &mut refresh => panic!("missed a pending note"),
+                    }
+                    p.clock.advance(chrono::Duration::seconds(read_s));
+                    read.open();
+                }
+                tokio::select! {
+                    () = second.reached() => {},
+                    _ = &mut refresh => panic!("missed overdue lease write"),
+                }
+                p.clock.advance(chrono::Duration::seconds(write_s));
+                second.open();
+                refresh.await.unwrap()
+            };
+            assert!(leases.expiry() > cutoff);
+            assert!(until > p.clock.now());
+            let name = "worker.impl.demo.1";
+            bridge.astray.insert(name.into());
+            bridge.beat_bound(until).await;
+            assert!(!bridge.astray.contains(name));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_controls_overlap_and_renew_through_reconciliation() {
+        for (count, seconds) in [(4, 8), (5, 9)] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            for i in 0..count {
+                let name = format!("desk-{i}");
+                let seat = control(&bridge, &name).await;
+                bridge.seats.insert(name, seat);
+            }
+            let bus = bridge.bus.waiting();
+            let gates = || {
+                (0..count)
+                    .map(|i| {
+                        p.hub
+                            .gate(&format!("put:{}", seat::document(&format!("desk-{i}"))))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let beat = p.clock.now() + tuning::beat();
+            let cutoff = bound::Leases::cutoff(beat);
+            let leases = bound::Leases::new(beat, cutoff);
+            let first = gates();
+            {
+                let refresh = bridge.beat_seats(&bus);
+                tokio::pin!(refresh);
+                for gate in &first {
+                    tokio::select! {
+                        ()=gate.reached()=>{},
+                        _=&mut refresh=>panic!("missing control renewal"),
+                    }
+                }
+                p.clock.advance(chrono::Duration::seconds(seconds));
+                for gate in first {
+                    gate.open();
+                }
+                refresh.await.unwrap();
+            }
+            leases.renewed(beat);
+            let until = bridge.after_refresh(beat, cutoff);
+            let name = "worker.impl.demo.1";
+            bridge.astray.insert(name.into());
+            bridge.beat_bound(until).await;
+            assert!(!bridge.astray.contains(name));
+            // One pass exhausts maintenance, one crosses the beat in rules.
+            let delay = chrono::Duration::seconds(3);
+            p.clock.set(if count == 4 { until } else { beat - delay });
+            let rules = p.hub.gate(&format!("get:{RULES}"));
+            let second = gates();
+            let mut check = RulesCheck::default();
+            let reconcile = bridge.reconcile_with(Some(&leases), &mut check);
+            tokio::pin!(reconcile);
+            if count == 5 {
+                tokio::select! {
+                    ()=rules.reached()=>{},
+                    _=&mut reconcile=>panic!("missing rules read"),
+                }
+                p.clock.advance(delay);
+            }
+            for gate in &second {
+                tokio::select! {
+                    ()=gate.reached()=>{},
+                    _=&mut reconcile=>panic!("missing second renewal"),
+                }
+            }
+            p.clock.advance(chrono::Duration::seconds(seconds));
+            for gate in second {
+                gate.open();
+            }
+            if count == 4 {
+                tokio::select! {
+                    ()=rules.reached()=>{},
+                    _=&mut reconcile=>panic!("missing rules read"),
+                }
+                p.clock.advance(delay);
+            }
+            rules.open();
+            reconcile.await.unwrap();
+            assert!(p.clock.now() < cutoff);
+            assert!(leases.expiry() > cutoff);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_renewal_isolates_only_an_unreadable_replacement() {
+        for malformed in [true, false] {
+            let (mut bridge, p) = maintenance().await;
+            let dir = tempfile::tempdir().unwrap();
+            bridge.opts.data_dir = dir.path().into();
+            let seat = control(&bridge, "desk").await;
+            let key = seat::document("desk");
+            let live = bridge.bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let mut replacement = live.value;
+            if malformed {
+                replacement = json!({});
+            } else {
+                replacement["serving"] = json!("other");
+            }
+            bridge
+                .bus
+                .hub
+                .doc_update(&key, replacement, live.revision)
+                .await
+                .unwrap();
+            let controls = [("desk".into(), seat.doc.clone())];
+            bridge.seats.insert("desk".into(), seat);
+            let now = p.clock.now();
+            let leases = bound::Leases::new(now, bound::Leases::cutoff(now));
+            let failure = bound::Admission::default()
+                .during(
+                    &bridge.bus,
+                    &leases,
+                    &controls,
+                    std::future::pending::<()>(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(bridge.renewal_failed(failure).await.is_ok(), malformed);
+            assert_eq!(bridge.seats["desk"].held.is_some(), malformed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_worker_yields_and_the_next_gets_a_beat() {
+        let (mut bridge, p) = maintenance().await;
+        let first = "worker.impl.demo.1";
+        let next = "worker.impl.demo.2";
+        bridge.astray.extend([first.into(), next.into()]);
+        let gate = p.hub.gate(&format!("get:{}", seat::document(first)));
+        let beat = p.clock.now() + tuning::beat();
+        let until = bridge.worker_deadline(beat, beat + tuning::beat());
+        assert!(until < beat);
+        {
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            tokio::select! { ()=gate.reached()=>{}, ()=&mut pass=>panic!("missed first worker") }
+            p.clock.set(until);
+            assert!(futures::poll!(pass).is_ready());
+        }
+        assert!(bridge.astray.contains(first));
+        gate.open();
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
+        assert!(!bridge.astray.contains(next));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unverified_candidate_reserves_its_tree() {
+        let (mut bridge, _) = maintenance().await;
+        let name = "worker.impl.demo.1";
+        bridge.state.maintenance.push_back(name.into());
+        let tree = seat::tree(&seat::parts(name).unwrap(), &bridge.opts.host).unwrap();
+        assert!(bridge.trees().await.others(&tree, &[]) == bound::Tree::Busy);
+        bridge
+            .beat_bound(bridge.bus.hub.clock().now() + tuning::beat())
+            .await;
+        assert!(bridge.trees().await.others(&tree, &[]) == bound::Tree::Free);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_successful_reads_finish_tracking_over_several_beats() {
+        use kit::testing::player::PLAYED_HOST;
+        let (mut bridge, p) = maintenance().await;
+        let dir = tempfile::tempdir().unwrap();
+        bridge.opts.data_dir = dir.path().into();
+        let name = "worker.impl.demo.12";
+        let key = seat::document(name);
+        let seat = json!(seat::parts(name).unwrap());
+        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a","step":"dec-1"});
+        let value = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding]});
+        bridge.bus.hub.doc_create(&key, value).await.unwrap();
+        bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
+            "accounts":{"login":{"host":PLAYED_HOST,"runtime":"codex"}}});
+        // Observe, settle and recover each have a chance to finish.
+        // Keep the reads slow until the inbox itself has opened.
+        for _ in 0..3 {
+            let gates: Vec<_> = (0..3).map(|_| p.hub.gate(&format!("get:{key}"))).collect();
+            let until = bridge.worker_deadline(
+                p.clock.now() + tuning::beat(),
+                p.clock.now() + tuning::beat() + tuning::beat(),
+            );
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            for gate in gates {
+                tokio::select! {
+                    ()=gate.reached()=>{p.clock.advance(chrono::Duration::seconds(10));gate.open();}
+                    ()=&mut pass=>panic!("worker did not reach slow read"),
+                }
+            }
+            pass.await;
+        }
+        assert!(bridge.bound[name].serves(PLAYED_HOST));
+        assert!(p.hub.stored().iter().any(
+            |m| m.subject == "evt.bridge.seat" && m.decode().unwrap().body["state"] == "bound"
+        ));
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
+        assert!(bridge.astray.is_empty());
+
+        // Reporting an overdue helper is part of the same bounded sweep.
+        bridge.bound.get_mut(name).unwrap().seen["asks"] = json!([{
+            "id":"missing","kind":"debug","task":{"repo":"demo","issue":12}
+        }]);
+        let gate = p
+            .hub
+            .gate(&format!("get:{}", seat::document("worker.debug.demo.12")));
+        let until = p.clock.now() + tuning::beat();
+        {
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            tokio::select! { ()=gate.reached()=>{}, ()=&mut pass=>panic!("missed helper check") }
+            p.clock.set(until);
+            assert!(futures::poll!(pass).is_ready());
+        }
+        assert!(bridge.bound[name].serves(PLAYED_HOST));
+        assert!(!bridge.state.told.contains("missing"));
+        // The helper still has not answered. Ordinary maintenance runs
+        // again and the same lookup remains pending across this beat.
+        let reload = p.hub.gate(&format!("get:{key}"));
+        let repeated = p
+            .hub
+            .gate(&format!("get:{}", seat::document("worker.debug.demo.12")));
+        let until = p.clock.now() + tuning::beat();
+        {
+            let pass = bridge.beat_bound(until);
+            tokio::pin!(pass);
+            tokio::select! {
+                ()=reload.reached()=>{},
+                ()=&mut pass=>panic!("missing worker refresh"),
+            }
+            p.clock.advance(chrono::Duration::seconds(15));
+            reload.open();
+            assert!(futures::poll!(&mut pass).is_pending());
+            p.clock.set(until);
+            pass.await;
+        }
+        gate.open();
+        tokio::select! {
+            biased;
+            ()=repeated.reached()=>panic!("restarted the helper lookup"),
+            ()=bridge.beat_bound(p.clock.now()+tuning::beat())=>{},
+        }
+        assert!(bridge.state.told.contains("missing"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inventory_skips_remote_workers_before_the_live_read() {
+        let (mut bridge, p) = maintenance().await;
+        let key = seat::document("worker.impl.demo.1");
+        let binding = json!({"number":1,"host":"other","account":"login","model":"model-a"});
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":1});
+        let value = json!({"seat":seat,"repo":"demo","issue":1,"bindings":[binding]});
+        bridge.bus.hub.doc_create(&key, value).await.unwrap();
+        let gate = p.hub.gate(&format!("get:{key}"));
+        tokio::select! { ()=gate.reached()=>panic!("read a remote worker"), result=bridge.find_bound()=>assert!(result.unwrap().is_empty()) }
+        assert!(bridge.bound.is_empty());
+        gate.open();
+        let invalid = seat::document("worker.impl.demo.2");
+        bridge
+            .bus
+            .hub
+            .doc_create(&invalid, json!({}))
+            .await
+            .unwrap();
+        let fallback = bridge.inventory_by_key().await.unwrap();
+        assert_eq!(fallback, ["worker.impl.demo.2"]);
+        // With no usable snapshot on a beat, reserve the keys first.
+        let gate = p.hub.gate(&format!("get:{key}"));
+        tokio::select! {
+            ()=gate.reached()=>panic!("discovery tried a serial live scan"),
+            result=bridge.keys_for_discovery()=>assert!(result.unwrap().contains(&"worker.impl.demo.1".to_string())),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_previous_boot_leaves_no_inactive_answer_in_the_outbox() {
+        let (mut bridge, _) = maintenance().await;
+        let host = bridge.opts.host.clone();
+        let body =
+            json!({"hold":7,"host":host,"boot":"20250101T000000Z","outcome":"stopped","seats":[]});
+        bridge
+            .drain
+            .rows
+            .insert(7, json!({"id":"drain-seven","body":body,"published":true}));
+        assert!(bridge.drain.save(&bridge.bus, &bridge.boot).await.unwrap());
+        bridge.state.revision = 10;
+        bridge.remember_holds().await.unwrap();
+        let loaded = Drain::load(&bridge.bus, &host, &bridge.boot).await.unwrap();
+        assert!(loaded.rows.is_empty());
+        bridge.drain = loaded;
+        bridge.state.holds =
+            serde_json::from_value(json!([{"id":7,"host":host,"restart":true,"reason":"restart"}]))
+                .unwrap();
+        bridge.remember_holds().await.unwrap();
+        assert!(bridge.drain.rows.is_empty());
+    }
 
     #[test]
     fn the_oldest_receipts_go_first_whatever_the_clock_says() {
@@ -1293,6 +2252,66 @@ mod tests {
     /// The service's own stop waits for the request that it is at, so the loop lets go
     /// of every request before it says that it has stopped.
     #[tokio::test(start_paused = true)]
+    async fn startup_retires_the_reader_left_after_a_worker_drained() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let hub = p.connect(&p.identity("bridge"));
+        let host = hub.host().unwrap();
+        let opts: Options = serde_json::from_value(json!({
+            "host":host,"roles":"roles","data_dir":data.path()
+        }))
+        .unwrap();
+        let name = "worker.impl.demo.12";
+        let seat = seat::parts(name).unwrap();
+        let key = seat::document(name);
+        let durable = bound::durable(name);
+        let mut record = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":host,"account":"login","model":"model-a"}]});
+        let revision = hub.doc_create(&key, record.clone()).await.unwrap();
+        let old = hub
+            .expiring_note_inbox(&durable, &seat, opts.tuning.note_reader_idle())
+            .await
+            .unwrap();
+        // The previous process stopped after recording the drain and before
+        // submitting the retirement update.
+        record["cleared_by"] = json!({"revision":revision.0,"drained":true});
+        hub.doc_update(&key, record, revision).await.unwrap();
+        drop(old);
+        assert!(
+            hub.note_readers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &durable)
+        );
+
+        // Hold ordinary seat discovery so the call for this seat is the sweep.
+        let rules = p.hub.gate(&format!("get:{RULES}"));
+        let lookup = p.hub.gate(&format!("get:{key}"));
+        let bridge = start(hub.clone(), opts, Boot::new(hub.clock().now(), None))
+            .await
+            .unwrap();
+        lookup.reached().await;
+        let other = lock::SeatLocks::default();
+        let name = seat::lock(&seat).unwrap();
+        assert!(other.elsewhere(data.path(), &name).unwrap());
+        lookup.open();
+        rules.open();
+        bridge
+            .leave(&mut Locks::default(), futures::stream::pending())
+            .await
+            .unwrap();
+        p.clock.advance(chrono::Duration::minutes(1));
+        assert!(
+            !hub.note_readers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &durable)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stop_during_the_start_lets_go_of_a_bind_that_waits() {
         use kit::testing::player::{PLAYED_HOST, Player};
         let dir = tempfile::tempdir().unwrap();
@@ -1310,6 +2329,8 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -1354,7 +2375,10 @@ mod tests {
         let (requests, waiting) = mpsc::channel(16);
         let (stops, stopped) = mpsc::channel(1);
         let starts = p.hub.gate(&format!("get:{RULES}"));
-        let serving = tokio::spawn(bridge.serve_inbox(rules, waiting, stopped));
+        let serving = tokio::spawn(async move {
+            let mut bridge = bridge;
+            bridge.serve_inbox(rules, waiting, stopped).await
+        });
         starts.reached().await;
         let (bind, mut asked) = ask();
         assert!(requests.send(bind).await.is_ok());
@@ -1409,6 +2433,8 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1627,6 +2653,8 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -1637,25 +2665,8 @@ mod tests {
             senders: Default::default(),
             link: None,
         };
-        let mut bridge = Bridge {
-            shown: Default::default(),
-            waiting: Default::default(),
-            accounts: Default::default(),
-            claims: Default::default(),
-            drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
-                .await
-                .unwrap(),
-            opts,
-            boot: Boot::new(bus.hub.clock().now(), None),
-            seats: BTreeMap::new(),
-            state: RunState::default(),
-            bound: BTreeMap::new(),
-            astray: Default::default(),
-            binds: Vec::new(),
-            chores: Default::default(),
-            turns: Turns::new(),
-            bus,
-        };
+        let boot = Boot::new(bus.hub.clock().now(), None);
+        let mut bridge = empty_bridge(bus, opts, boot).await;
         let key = "doc.bridge.seat.control.desk";
         let task = json!({"repo":"demo","issue":12});
         let ask = json!({"id":"pending","event_id":"pending","kind":"debug","task":task});
@@ -1881,8 +2892,11 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
+        let clock = p.clock.clone();
         let hub = p.connect(&p.identity("bridge"));
         let tester = p.connect(&p.identity("tester"));
         let coordinator = p.connect("coordinator");
@@ -1895,25 +2909,8 @@ mod tests {
             senders: Default::default(),
             link: None,
         };
-        let mut bridge = Bridge {
-            shown: Default::default(),
-            waiting: Default::default(),
-            accounts: Default::default(),
-            claims: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
-                .await
-                .unwrap(),
-            opts,
-            bus,
-            boot: Boot::new(hub.clock().now(), None),
-            seats: BTreeMap::new(),
-            state: RunState::default(),
-            bound: BTreeMap::new(),
-            astray: Default::default(),
-            binds: Vec::new(),
-            chores: Default::default(),
-            turns: Turns::new(),
-        };
+        let boot = Boot::new(bus.hub.clock().now(), None);
+        let mut bridge = empty_bridge(bus, opts, boot).await;
         let key = "doc.bridge.seat.control.desk";
         let id = "20261218-170500-9c2e41";
         let mut ask =
@@ -2004,13 +3001,60 @@ mod tests {
         bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
             "accounts":{"login":{"host":PLAYED_HOST,"runtime":"codex"}}});
         bridge.astray.insert(name.into());
-        bridge.beat_bound().await;
+        bridge.beat_bound(p.clock.now() + tuning::beat()).await;
         assert!(bridge.astray.is_empty());
         let now = hub.clock().now();
         let worker = &bridge.bound[name];
-        assert!(worker.serves(PLAYED_HOST) && worker.asks_here(PLAYED_HOST, now).is_none());
+        assert!(worker.serves(PLAYED_HOST) && !worker.asks_here(PLAYED_HOST, now));
         let later = now + kit::hub::nats::ACK_WAIT;
-        assert!(worker.asks_here(PLAYED_HOST, later).is_some());
+        assert!(worker.asks_here(PLAYED_HOST, later));
+        let handover = cfg("handover");
+        let returning = cfg("returning");
+        bridge
+            .take_seats(vec![handover.clone(), returning.clone()])
+            .await
+            .unwrap();
+        coordinator
+            .send_note(
+                "handover",
+                Draft::new("note.assign", json!({"text":"work"})).id("handover-note"),
+            )
+            .await
+            .unwrap();
+        let (_send, mut requests) = mpsc::channel(1);
+        bridge.step_down(&mut requests).await;
+        let sibling = Bus {
+            bound: Default::default(),
+            ..bridge.bus.clone()
+        };
+        let _returning = SeatRt::take_seat(&bridge.opts, &sibling, returning)
+            .await
+            .unwrap()
+            .unwrap();
+        clock.advance(chrono::Duration::seconds(11));
+        let readers = hub.note_readers().await.unwrap();
+        assert!(
+            readers
+                .iter()
+                .any(|(reader, _)| reader == "control-returning")
+        );
+        assert!(
+            readers
+                .iter()
+                .any(|(reader, _)| reader == "control-handover")
+        );
+        assert!(
+            !readers
+                .iter()
+                .any(|(reader, filters)| reader.starts_with("seat-")
+                    && filters == &["note.worker.impl.demo.12"])
+        );
+        let mut successor = SeatRt::take_seat(&bridge.opts, &sibling, handover)
+            .await
+            .unwrap()
+            .unwrap();
+        let note = successor.inbox.next().await.unwrap().unwrap();
+        assert_eq!(note.message.as_ref().unwrap().env.id, "handover-note");
     }
 
     #[tokio::test(start_paused = true)]

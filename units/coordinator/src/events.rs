@@ -613,6 +613,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     // The row of `flow` it went by (hgl-ai#6694).
                     && b.get("rule").is_none_or(|row| {
                         crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/rule", row)
+                    })
+                    // The run that made it (hgl-ai#7206).
+                    && b.get("tested").is_none_or(|run| {
+                        crate::schema::accepts_at("evt.roles.ready.v1", "#/properties/tested", run)
                     }),
                 "invalid Ready"
             );
@@ -896,7 +900,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::again::BIND.rule && b["state"] == "not-acted" {
                 Ok(Fact::BindAgain(task(about()?.issue)?))
-            } else if b["rule"] == crate::question::OVER && b["state"] == "not-acted" {
+            } else if (b["rule"] == crate::question::OVER
+                || b["rule"] == crate::waits_for::THREAD_OVER)
+                && b["state"] == "not-acted"
+            {
                 Ok(Fact::Answered(task(about()?.issue)?))
             } else if b["rule"] == crate::question::ASKED && b["state"] == "not-acted" {
                 Ok(Fact::Asked(task(about()?.issue)?))
@@ -910,7 +917,52 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     }
 }
 
-pub(crate) type OfferRevision = (hgl_ai_kit::Revision, u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OfferRevision(
+    pub hgl_ai_kit::Revision,
+    pub u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub Option<Origin>,
+);
+
+impl OfferRevision {
+    /// An old pair has no origin. Zero means no login change at all.
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+        binding: Option<&crate::Binding>,
+        changes: &mut Option<crate::allowance::LoginChanges>,
+    ) -> Result<()> {
+        if self.1 == 0 || self.2.is_some() {
+            return Ok(());
+        }
+        // The offer can be newer than the login it references. A change
+        // after the offer, however, must have reused its place.
+        if let Some(binding) = binding {
+            if changes.is_none() {
+                *changes = Some(crate::allowance::admission_state(hub).await?.2);
+            }
+            if let Some(change) = changes.as_ref().and_then(|m| m.get(&binding.into()))
+                && change.seq == self.1
+                && let Some(origin) = change.origin
+            {
+                self.2 = Some(if saved.is_some_and(|at| !origin.can_answer_at(at)) {
+                    Origin::GONE
+                } else {
+                    origin
+                });
+                return Ok(());
+            }
+        }
+        let state = hub.stream_state("evt.forge.pr").await?;
+        self.2 = Some(Origin::legacy(&state, self.1, saved));
+        Ok(())
+    }
+
+    pub fn matches(self, other: Self) -> bool {
+        self.0 == other.0 && At::of(self.1, self.2).is(&At::of(other.1, other.2))
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
@@ -1152,6 +1204,9 @@ pub(crate) struct AskedBy {
     /// so the step sends none of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeps: Option<String>,
+    /// Nobody asked: what the worker waited for is over, and `reason` says how.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait: bool,
 }
 
 impl AskedBy {
@@ -1162,6 +1217,7 @@ impl AskedBy {
         let digest = format!("{:x}", Sha256::digest(&self.request));
         let by = match self.seat {
             Some(_) => "asked",
+            None if self.wait => "wait",
             None => "override",
         };
         format!("{by}-{}", &digest[..32])
@@ -1170,6 +1226,7 @@ impl AskedBy {
     pub fn who(&self) -> &'static str {
         match self.seat {
             Some(_) => "the controller",
+            None if self.wait => "what it waited for is over",
             None => "the operator",
         }
     }
@@ -1181,6 +1238,7 @@ impl AskedBy {
                 body["rule"] = json!("asked");
                 body["asked"] = json!({"request":self.request,"seat":seat});
             }
+            None if self.wait => body["rule"] = json!(crate::waits_for::OVER),
             None => {
                 body["rule"] = json!("override");
                 body["override"] = json!({"request":self.request});
@@ -1208,6 +1266,13 @@ impl AskedBy {
                 );
                 let body = json!({"text":text,"conflict":{"base":c.base}});
                 ("note.sendback", body)
+            }
+            None if self.wait => {
+                let text = format!(
+                    "[coord] Assign {}#{}. What it waited for is over: {}",
+                    task.repo, task.issue, self.reason
+                );
+                ("note.assign", json!({"text":text}))
             }
             None => {
                 let text = format!(
@@ -1295,7 +1360,16 @@ impl Step {
 
     /// Find the EVT of each place that an earlier version saved without it, as
     /// far as can be told. An operator's step has no place.
-    pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+        changes: &mut Option<crate::allowance::LoginChanges>,
+    ) -> Result<()> {
+        if let Some(revision) = &mut self.offer_revision {
+            let binding = self.choice.as_ref().ok().map(|pick| &pick.binding);
+            revision.date(hub, saved, binding, changes).await?;
+        }
         if self.trigger > 0 && self.trigger_in.is_none() {
             self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
         }
@@ -1524,39 +1598,58 @@ mod tests {
     use super::*;
     use hgl_ai_kit::Place;
 
+    /// This good Ready is taken, and is refused with any of these values of the field.
+    /// Gives the good one back.
+    fn ready_refuses(good: &str, field: &str, bad: &[Value]) -> Value {
+        let good: Value = serde_json::from_str(good).unwrap();
+        assert!(matches!(ready_fact(&good), Ok(Fact::Ready(_))));
+        for value in bad {
+            let mut event = good.clone();
+            event["body"][field] = value.clone();
+            assert!(ready_fact(&event).is_err(), "accepted {field} {value}");
+        }
+        good
+    }
+
+    fn ready_fact(event: &Value) -> Result<Fact> {
+        let bytes = serde_json::to_vec(event).unwrap();
+        let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
+        fact(&message)
+    }
+
     #[test]
     fn ready_rule_is_checked_against_the_contract() {
-        let example: Value = serde_json::from_str(include_str!(
+        let good = include_str!(
             "../../../contracts/roles/evt.roles.ready.v1.examples/ok/rule-no-tests.json"
-        ))
-        .unwrap();
-        let decode = |event: &Value| {
-            let bytes = serde_json::to_vec(event).unwrap();
-            let message = Message::decode(&bytes, Place::new("EVT", 1)).unwrap();
-            fact(&message)
-        };
-
-        assert!(matches!(decode(&example), Ok(Fact::Ready(_))));
-        for (field, invalid) in [
-            ("id", json!("bad id")),
-            ("needs", json!([false])),
-            ("needs", json!(["tested-alone", "Bad"])),
-        ] {
-            let mut event = example.clone();
-            event["body"]["rule"][field] = invalid;
-            assert!(
-                decode(&event).is_err(),
-                "accepted {}",
-                event["body"]["rule"]
-            );
-        }
-
-        let mut event = example;
+        );
+        let bad = [
+            json!({"id":"bad id","rev":812,"needs":[]}),
+            json!({"id":"compiler","rev":812,"needs":[false]}),
+            json!({"id":"compiler","rev":812,"needs":["tested-alone","Bad"]}),
+        ];
+        let mut event = ready_refuses(good, "rule", &bad);
         event["body"]["rule"]["rev"] = json!(0);
         event["body"]["rule"]["needs"] = json!(["future-proof"]);
-        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
         event["body"].as_object_mut().unwrap().remove("rule");
-        assert!(matches!(decode(&event), Ok(Fact::Ready(_))));
+        assert!(matches!(ready_fact(&event), Ok(Fact::Ready(_))));
+    }
+
+    #[test]
+    fn a_ready_with_a_malformed_tested_is_refused() {
+        let good = include_str!(
+            "../../../contracts/roles/evt.roles.ready.v1.examples/ok/names-its-run.json"
+        );
+        let (run, build) = ("20261219-085500-cd0012", "20261219-085000-4c2a19");
+        let bad = [
+            json!(null),
+            json!(run),
+            json!({"run":run}),
+            json!({"build":build}),
+            json!({"run":run,"build":null}),
+            json!({"run":"run-1","build":build}),
+        ];
+        ready_refuses(good, "tested", &bad);
     }
 
     fn assigned(at: At, mark: Option<String>) -> Step {
@@ -1571,6 +1664,54 @@ mod tests {
     /// What a restart has of it.
     fn saved(step: &Step) -> Step {
         serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_legacy_pending_offer_keeps_the_login_change_of_its_evt() {
+        use hgl_ai_kit::{Revision, hub::memory::MemoryHub};
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("coordinator");
+        let origin = Origin::today(&hub).await.unwrap();
+        let mut step = assigned(At::of(1, Some(origin)), None);
+        step.choice.as_mut().unwrap().binding.account = Some("claude-a".into());
+        step.offer_revision = Some(serde_json::from_value(json!([7, 1])).unwrap());
+        let when = origin.created();
+        let key = crate::allowance::WAITS;
+        let login = |at| {
+            json!({"waits":[],"logins":[{
+                "host":"host-a","login":"claude-a","at":1,"signed_in":true,"origin":at
+            }]})
+        };
+        let rev = hub.doc_create(key, login(origin)).await.unwrap();
+        for remade in [false, true] {
+            if remade {
+                bus.remake_stream("EVT");
+            }
+            bus.inject("evt.bridge.account", vec![]);
+            let current = Origin::today(&hub).await.unwrap();
+            if remade {
+                // A newer pool row can still name the old login.
+                let mut later = saved(&step);
+                later
+                    .date(&hub, current.created(), &mut None)
+                    .await
+                    .unwrap();
+                let revision = later.offer_revision.unwrap();
+                assert!(revision.matches(OfferRevision(Revision(7), 1, Some(origin))));
+                assert!(!revision.matches(OfferRevision(Revision(7), 1, Some(current))));
+                // Now the login really did change at the reused place.
+                hub.doc_update(key, login(current), rev).await.unwrap();
+            }
+            let mut pending = saved(&step);
+            pending.date(&hub, when, &mut None).await.unwrap();
+            let revision = saved(&pending).offer_revision.unwrap();
+            assert!(revision.2.is_some());
+            assert_eq!(
+                revision.matches(OfferRevision(Revision(7), 1, Some(current))),
+                !remade
+            );
+            assert!(!revision.matches(OfferRevision(Revision(8), 1, Some(current))));
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+pub(crate) use tree::CopyError;
 
 use crate::build::{Platform, RemoteBoot};
 use chrono::{DateTime, Utc};
@@ -29,7 +30,7 @@ use super::remote_owner::{self, RemoteCmd};
 pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
-    Cancel, Checkout, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec, Takeover,
+    Cancel, Checkout, Executor, HostError, Out, Prep, Probe, RawOut, StepRun, StepSpec, Takeover,
     Workspace, expand_vars,
 };
 
@@ -2035,20 +2036,25 @@ impl ShellExecutor {
         self.check_guarded(self.exec_raw(&cmd.cmdline, stdin, timeout, None, until)?)
     }
 
-    fn check_guarded(&self, out: Out) -> Result<Out, HostError> {
-        if let Some(why) = remote_owner::parse_fenced(out.code, &out.stderr) {
+    fn check_guarded_status(&self, code: Option<i32>, stderr: &str) -> Result<(), HostError> {
+        if let Some(why) = remote_owner::parse_fenced(code, stderr) {
             if let Ok((rec, owner)) = self.require_owner()
-                && remote_owner::superseded(owner, out.code, &out.stderr)
+                && remote_owner::superseded(owner, code, stderr)
             {
                 rec.superseded.store(true, Ordering::SeqCst);
             }
             return Err(HostError::Failed(format!("remote ownership lost: {why}")));
         }
-        if let Some(why) = remote_owner::parse_owner_exists(out.code, &out.stderr) {
+        if let Some(why) = remote_owner::parse_owner_exists(code, stderr) {
             return Err(HostError::Failed(format!(
                 "remote owner marker conflict: {why}"
             )));
         }
+        Ok(())
+    }
+
+    fn check_guarded(&self, out: Out) -> Result<Out, HostError> {
+        self.check_guarded_status(out.code, &out.stderr)?;
         Ok(out)
     }
 
@@ -2090,14 +2096,38 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
-        self.exec_until(
-            what,
-            roots,
-            None,
-            script,
-            timeout,
-            &super::build_stop().stop,
-        )
+        self.exec_recorded_bytes(what, roots, script, timeout)
+            .map(Out::from)
+    }
+
+    fn exec_recorded_bytes(
+        &self,
+        what: &str,
+        roots: &[String],
+        script: &str,
+        timeout: Duration,
+    ) -> Result<RawOut, HostError> {
+        let stop = &super::build_stop().stop;
+        self.exec_until_bytes(what, roots, None, (script, None), timeout, stop)
+    }
+
+    /// [`Ssh::exec_recorded`] of a POSIX script that reads `input`. A command line takes at
+    /// most [`MAX_COMMAND`] bytes.
+    fn exec_fed(
+        &self,
+        what: &str,
+        roots: &[String],
+        (script, input): (&str, &str),
+        timeout: Duration,
+    ) -> Result<Out, HostError> {
+        if self.dialect != Dialect::Posix {
+            return Err(HostError::Failed(
+                "this remote command needs a POSIX shell".into(),
+            ));
+        }
+        let stop = &super::build_stop().stop;
+        let script = (script, Some(input.as_bytes()));
+        self.exec_until(what, roots, None, script, timeout, stop)
     }
 
     /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:
@@ -2107,12 +2137,26 @@ impl ShellExecutor {
         what: &str,
         roots: &[String],
         clone: Option<&str>,
-        script: &str,
+        (script, input): (&str, Option<&[u8]>),
         timeout: Duration,
         cancel: &Cancel,
     ) -> Result<Out, HostError> {
+        self.exec_until_bytes(what, roots, clone, (script, input), timeout, cancel)
+            .map(Out::from)
+    }
+
+    fn exec_until_bytes(
+        &self,
+        what: &str,
+        roots: &[String],
+        clone: Option<&str>,
+        (script, input): (&str, Option<&[u8]>),
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<RawOut, HostError> {
         if self.recorded.is_none() {
-            return self.exec(script, timeout);
+            let cmdline = self.dialect.command(script).map_err(HostError::Failed)?;
+            return self.exec_raw_bytes(&cmdline, input, timeout, None, Until::default());
         }
         let until = Until::stop(cancel);
         self.fence_windows_starts(None, until)?;
@@ -2145,15 +2189,17 @@ impl ShellExecutor {
                 }
             }
         }
-        let out = self.exec_raw(
+        let out = self.exec_raw_bytes(
             &cmd.cmdline,
-            cmd.stdin.as_deref(),
+            // PowerShell reads its script there, and `input` is for a POSIX one.
+            cmd.stdin.as_deref().or(input),
             timeout,
             Some((owner, &nonce)),
             until,
         )?;
         tracked.answered(out.code);
-        self.check_guarded(out)
+        self.check_guarded_status(out.code, &out.stderr)?;
+        Ok(out)
     }
 
     /// Track a recorded command from its start. A PowerShell start has its own list,
@@ -2409,6 +2455,18 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         start: Option<(OwnerMarker, &str)>,
         until: Until<'_>,
     ) -> Result<Out, HostError> {
+        self.exec_raw_bytes(cmdline, stdin, timeout, start, until)
+            .map(Out::from)
+    }
+
+    fn exec_raw_bytes(
+        &self,
+        cmdline: &str,
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        start: Option<(OwnerMarker, &str)>,
+        until: Until<'_>,
+    ) -> Result<RawOut, HostError> {
         until.check()?;
         let timeout = until.left(timeout);
         let ended = || until.check().is_err() || self.expired.load(Ordering::SeqCst);
@@ -2423,10 +2481,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
             // A workspace's Git config, hooks and helpers can write arbitrary
             // diagnostics. Preserve the stderr indicator used for path filters.
-            return Ok(Out {
+            return Ok(RawOut {
                 ok: code == 0,
                 code: Some(code),
-                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stdout: out,
                 stderr: if err.is_empty() {
                     String::new()
                 } else {
@@ -2479,10 +2537,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             None => Err(HostError::Failed(format!(
                 "a remote command took longer than {timeout:?}"
             ))),
-            Some(code) => Ok(Out {
+            Some(code) => Ok(RawOut {
                 ok: code == 0,
                 code: Some(code),
-                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stdout: out,
                 stderr: String::from_utf8_lossy(&err).into_owned(),
             }),
         }
@@ -2601,7 +2659,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             }
         }
         orphans.retain(pick);
-        for orphan in orphans {
+        // Settle running commands before removing scratch directories they may still write.
+        let (scratches, writers): (Vec<_>, Vec<_>) = orphans
+            .into_iter()
+            .partition(|o| matches!(o, Orphan::StepScratch(_)));
+        for orphan in writers {
             match self.kill_orphan(&orphan) {
                 Ok(()) => {
                     self.orphans().retain(|o| *o != orphan);
@@ -2610,6 +2672,29 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     {
                         tracing::warn!(%nonce, %error, "an ended command stays noted as lost");
                     }
+                }
+                Err(e) => {
+                    unproven.get_or_insert(e);
+                }
+            }
+        }
+        for orphan in scratches {
+            let Orphan::StepScratch(path) = &orphan else {
+                unreachable!()
+            };
+            let busy =
+                self.orphans().iter().any(|o| {
+                    !matches!(o, Orphan::StepScratch(_)) && o.touches(Some(path.as_str()))
+                }) || self.lost()?.iter().any(|o| o.touches(Some(path.as_str())));
+            if busy {
+                unproven.get_or_insert_with(|| {
+                    HostError::Failed(format!("scratch {path} still has unsettled writers"))
+                });
+                continue;
+            }
+            match self.kill_orphan(&orphan) {
+                Ok(()) => {
+                    self.orphans().retain(|o| *o != orphan);
                 }
                 Err(e) => {
                     unproven.get_or_insert(e);
@@ -2669,11 +2754,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     orphans.retain(|queued| queued != orphan);
                     orphans.push(scratch.clone());
                 }
-                self.remove(runner_tmp)?;
+                self.remove_until(runner_tmp, &Cancel::default())?;
                 self.orphans().retain(|queued| *queued != scratch);
                 Ok(())
             }
-            Orphan::StepScratch(path) => self.remove(path),
+            Orphan::StepScratch(path) => self.remove_until(path, &Cancel::default()),
             Orphan::Recorded {
                 owner,
                 nonce,
@@ -2809,7 +2894,14 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     ) -> Result<Out, HostError> {
         let script = self.dialect.git(cwd, args);
         let limit = self.waits.get().fetch_main;
-        let out = self.exec_until("git", &[cwd.to_owned()], clone, &script, limit, cancel);
+        let out = self.exec_until(
+            "git",
+            &[cwd.to_owned()],
+            clone,
+            (&script, None),
+            limit,
+            cancel,
+        );
         if cancel.is_cancelled() {
             // The caller can hold the lock of the fetch until this returns.
             self.settle(Some(cwd))?;
@@ -2847,11 +2939,17 @@ impl Ssh {
         }
     }
     pub(crate) fn remove(&self, path: &str) -> Result<(), HostError> {
-        let o = self.exec_recorded(
+        self.remove_until(path, &super::build_stop().stop)
+    }
+
+    fn remove_until(&self, path: &str, cancel: &Cancel) -> Result<(), HostError> {
+        let o = self.exec_until(
             "remove",
             &[path.to_string()],
-            &self.dialect.remove(path),
+            None,
+            (&self.dialect.remove(path), None),
             FILE_TREE_TIMEOUT,
+            cancel,
         )?;
         if o.ok {
             Ok(())
@@ -2860,6 +2958,21 @@ impl Ssh {
                 "removing {path}: {}",
                 failure(&o)
             )))
+        }
+    }
+
+    /// Remove a temporary remote directory independently of the current build's stop,
+    /// retaining it for settlement if any writer in `dir` is still running or removal fails.
+    pub(super) fn clean_scratch(&self, dir: &str, unreachable: bool) {
+        let scratch = Orphan::StepScratch(dir.to_owned());
+        {
+            let mut orphans = self.orphans();
+            if !orphans.contains(&scratch) {
+                orphans.push(scratch);
+            }
+        }
+        if !unreachable && let Err(error) = self.settle(Some(dir)) {
+            tracing::warn!(%dir, ?error, "remote scratch cleanup is pending");
         }
     }
 }
@@ -2971,6 +3084,22 @@ impl Executor for Ssh {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
         let roots = [cwd.to_owned()];
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
+    }
+
+    fn git_bytes(&self, cwd: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        let roots = [cwd.to_owned()];
+        self.exec_recorded_bytes("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
+    }
+
+    fn git_input(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        lines: super::Lines<'_>,
+    ) -> Result<Out, HostError> {
+        let script = lines.shell(&self.dialect.git(cwd, args));
+        let text = format!("{}\n", lines.text().trim_end_matches('\n'));
+        self.exec_fed("git", &[cwd.to_owned()], (&script, &text), GIT_TIMEOUT)
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
@@ -3543,7 +3672,6 @@ impl Executor for Ssh {
         target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> super::Collected {
-        let dest = target.dir;
         let mut out = super::Collected::default();
         for p in patterns {
             let p = expand_vars(p, env).replace('\\', "/");
@@ -3568,6 +3696,7 @@ impl Executor for Ssh {
             let Some((dir, pat)) = full.rsplit_once('/') else {
                 continue;
             };
+            let dest = &target.place(dir);
             let listed = loop {
                 let why = match self.exec(&self.dialect.list(dir, pat), SHORT) {
                     // Any other code is that of a directory that is not there.
@@ -3626,6 +3755,10 @@ impl Executor for Ssh {
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
+                if let Some(why) = target.taken(Path::new(f), &dest.join(name)) {
+                    out.leave(name, why);
+                    continue;
+                }
                 if target.keeps(&dest.join(name)) {
                     continue;
                 }
@@ -3674,7 +3807,7 @@ impl Executor for Ssh {
                 match copied {
                     Ok(Some(n)) => {
                         target.again.copied();
-                        target.spent.add(n);
+                        target.spent.add(n, Path::new(f), &to);
                         out.files.push(to);
                     }
                     _ if cancel.is_cancelled() => return out,
@@ -4759,7 +4892,7 @@ mod tests {
         let (tell, told) = std::sync::mpsc::channel();
         starts.lock().waits = Some(tell.clone());
         let cancel = Cancel::default();
-        let command = || ssh.exec_until("git", &[], None, "exit 0", GIT_TIMEOUT, &cancel);
+        let command = || ssh.exec_until("git", &[], None, ("exit 0", None), GIT_TIMEOUT, &cancel);
         let (waited, out) = std::thread::scope(|s| {
             let command = s.spawn(move || {
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(command));
@@ -4794,8 +4927,9 @@ mod tests {
             );
         }
         assert!(prod.contains("self.exec_recorded(\"git\""));
+        assert!(prod.contains("self.exec_recorded_bytes(\"git\""));
         assert!(prod.contains("self.exec_recorded(\n            \"mkdirs\""));
-        assert!(prod.contains("self.exec_recorded(\n            \"remove\""));
+        assert!(prod.contains("self.exec_until(\n            \"remove\""));
         assert!(prod.contains("remote_owner::recorded_command("));
         assert!(prod.contains("self.kill_recorded_nonce("));
     }

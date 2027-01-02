@@ -305,4 +305,57 @@ is b "$(cat home/b.runs)" active
 [ "$(cut -d' ' -f1 home/b.runs)" = two ]
 let_end a
 "$helper" verify
+
+# An old process that serves on after each stop that it gets, as one does whose handoff
+# failed. A repeated drain signals it only if the agent noted that, and waits for nothing.
+cat > run.sh <<SCRIPT
+trap 'echo told > $base/home/\$1.told' TERM
+echo "\$(tail -n 1 /proc/\$\$/exe) \$\$" > $base/home/\$1.runs
+systemd-notify --ready
+tail -f /dev/null &
+while :; do wait; done
+SCRIPT
+# Each kill that the login's manager is asked for is written down.
+uncounted=$(cat systemctl)
+mv systemctl whole
+printf '%s\n' "$uncounted" |
+    sed "2i [ \"\${2:-}\" != kill ] || echo \"\$*\" >> $base/kills" > systemctl
+chmod 755 systemctl
+umount /usr/bin/systemctl
+mount --bind systemctl /usr/bin/systemctl
+install -o 1 -g 1 -m 644 /dev/null kills
+kills() { [ "$(grep -c . kills)" = "$1" ] || { cat kills >&2; exit 1; }; }
+stage five 5
+"$helper" start-a
+"$helper" drain
+queued b
+let_end b
+stage six 6
+"$helper" start-b
+"$helper" drain
+told a
+five=$(cat home/a.runs)
+kills 0
+"$helper" drain
+kills 0
+for again in 1 2; do
+    touch stage/again
+    chown 1 stage/again
+    "$helper" drain
+    kills "$again"
+    told a
+    [ ! -e stage/again ]
+    is a "$five" deactivating
+    selected b
+done
+# One that has ended is not signalled, and that is no failure.
+ctl kill --signal=SIGKILL --kill-whom=all v3-a.service
+ctl stop v3-a.service
+kills 3
+touch stage/again
+chown 1 stage/again
+"$helper" drain
+kills 3
+[ ! -e stage/again ]
+"$helper" verify
 trap - EXIT

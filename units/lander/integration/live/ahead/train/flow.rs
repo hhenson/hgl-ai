@@ -173,12 +173,41 @@ pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The tier of the second is needed only to land, so it joins. The train passes and is held
+/// for it, and the status says what it needs.
+#[tokio::test]
+async fn a_joined_member_below_its_tier_is_told_the_minimum_while_its_train_is_held() -> Result<()>
+{
+    let run = live::second_below_its_tier().await?;
+    flow_needs(&run, &["pull-request", "tested"]).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let batch = live::second_told_its_minimum(&run).await?;
+    assert!(batch.starts_with("train member 2 of 2 on "));
+    let tip = live::saved_tip(&run).await?;
+    assert_eq!(tip.pr, 35);
+    pass_tip(&run, &tip).await?;
+    run.lander.exercise_train("demo").await?;
+    live::second_told_its_minimum(&run).await?;
+    let held = |pr| {
+        let last = told(&run.hub, pr).pop().unwrap();
+        last.body
+            .to_string()
+            .contains("train gate passed, waiting for landing proofs")
+    };
+    assert!(held(34) && held(35));
+    // The same gate still stands on the prefix, and nothing landed.
+    assert_eq!(live::saved_tip(&run).await?, tip);
+    assert!(landings(&run.hub).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
 pub(super) async fn waive_tests(run: &Run, pr: u64) -> Result<()> {
     flow_needs(run, &["tested"]).await?;
     waive_test_need(run, pr).await
 }
 
-async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
+pub(super) async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
     let rules = run.fleet.hub("rules");
     let key = "doc.rules.rules";
     let mut doc = rules.doc_get(key).await?.unwrap();
@@ -295,11 +324,94 @@ async fn an_earlier_descendant_waits_for_its_ancestors_review() -> Result<()> {
 }
 
 fn enable_compiles(run: &Run) -> Result<()> {
+    enable_length(run, 2)
+}
+
+fn enable_length(run: &Run, length: usize) -> Result<()> {
     live::enable(run, 16, 4)?;
     let file = run.fleet.dir.path().join("host.toml");
     let mut text = std::fs::read_to_string(&file)?;
-    text.push_str("\n[lander.compile_ahead.demo]\nlength=2\nat_once=3\n");
+    text.push_str(&format!(
+        "\n[lander.compile_ahead.demo]\nlength={length}\nat_once=3\n"
+    ));
     std::fs::write(file, text)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_round_refuses_fifteen_train_conflicts_and_gates_ten_members() -> Result<()> {
+    // Every head fits published main. Only the first edit of a path fits the train.
+    let paths: Vec<_> = (0..10).map(|i| format!("units/demo/src/file{i}")).collect();
+    let mut files = Vec::new();
+    let mut members = Vec::new();
+    let mut conflicts = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let member = 34 + files.len() as u64;
+        members.push(member);
+        files.push(path.as_str());
+        for _ in 0..(1 + i % 2) {
+            conflicts.push((34 + files.len() as u64, member));
+            files.push(path.as_str());
+        }
+    }
+    let rig = rig_with(
+        &[
+            (
+                "units/demo/recipe.toml",
+                "[[step]]\nname='compile'\nrun='build'\n",
+            ),
+            (
+                "units/demo/tests.toml",
+                "[[step]]\nname='unit'\nrun='test'\n",
+            ),
+        ],
+        &[(files[0], "2\n")],
+    )
+    .await?;
+    let run = asked_of(set_up(rig, Work::Silent, 6).await?, &files, "").await?;
+    caught_up(&run).await?;
+    // The last three issue numbers overlap the first three pull numbers.
+    // Refresh their risk evidence after all issue events are in.
+    for pr in 34..=36 {
+        let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+        run.fleet.adaptor.refresh(pr, &head, None).await?;
+    }
+    enable_length(&run, 10)?;
+    run.lander.exercise_round("demo").await?;
+
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    let gate = saved.value["train_gate"]["members"].as_array().unwrap();
+    let refusals = stated(&run.hub, REFUSED);
+    assert_eq!(refusals.len(), 15);
+    for (event, (pr, member)) in refusals.iter().zip(conflicts) {
+        assert_eq!(event.body["kind"], "CONFLICT");
+        assert_eq!(event.body["request"], format!("land-{pr}"));
+        assert_eq!(
+            event.body["line"],
+            format!("demo#{pr}: conflicts with #{member} in the train CONFLICT")
+        );
+        let admission = gate
+            .iter()
+            .find(|m| m["staged"]["pr"] == member)
+            .expect("missing blocking admission");
+        assert_eq!(
+            event.body["blocking_member"],
+            json!({
+                "pr": admission["staged"]["pr"],
+                "head": admission["staged"]["head"],
+                "request": admission["request"],
+            })
+        );
+    }
+    assert_eq!(gate.len(), 10);
+    for (i, pr) in members.into_iter().enumerate() {
+        assert_eq!(gate[i]["staged"]["pr"], pr);
+        assert_eq!(
+            told(&run.hub, pr).last().unwrap().body["queue"],
+            json!({"place":i+1,"of":10})
+        );
+    }
+    run.running.stop().await?;
     Ok(())
 }
 
@@ -409,6 +521,50 @@ async fn a_mixed_successor_compiles_both_prefixes_in_either_waiver_order() -> Re
             [(34, tip.main), (35, tip.merge.clone()), (36, tip.merge)]
         );
         assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#7597: a rule turns compiling ahead off, or the builder refuses its plan. The group
+/// goes on with one whole build, and nothing is compiled ahead again.
+#[tokio::test]
+async fn a_group_goes_on_with_one_build_when_compiling_ahead_ends() -> Result<()> {
+    for refused in [false, true] {
+        let (run, tip, _) = pinned_compile(&["units/demo/src/a"]).await?;
+        let kept = stated(&run.hub, GATE);
+        assert!(kept.iter().all(|m| m.body["compile_only"].is_object()));
+        if refused {
+            let builder = run.fleet.hub("builder");
+            for m in &kept {
+                let record = json!({
+                    "id":m.body["id"], "status":"not-run", "not_run_cause":"invalid-request",
+                    "reason":"recipe: no test executable producer",
+                    "asked":{"request":{"env":{"id":m.env.id},"body":m.body}}
+                });
+                let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
+                builder.doc_create(&key, record).await?;
+            }
+        } else {
+            let rules = run.fleet.hub("rules");
+            let key = "doc.rules.rules";
+            let mut doc = rules.doc_get(key).await?.unwrap();
+            doc.value["lander"]["compile_ahead"] = json!({"demo":"off"});
+            rules.doc_update(key, doc.value, doc.revision).await?;
+        }
+        run.fleet.clock.advance(seconds(RETRY + 1));
+        let whole = |hub: &MemoryHub| {
+            let mut all = stated(hub, GATE);
+            all.retain(|m| m.body["compile_only"].is_null());
+            all
+        };
+        run.until(|hub| !whole(hub).is_empty()).await?;
+        live::idle(&run).await;
+        let heads = whole(&run.hub);
+        assert!(heads.iter().all(|m| m.body["head"] == tip.merge));
+        assert_eq!(stated(&run.hub, GATE).len(), kept.len() + heads.len());
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        assert_eq!(saved["compile_ahead"]["stopped"].is_object(), refused);
         run.running.stop().await?;
     }
     Ok(())

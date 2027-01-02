@@ -1,5 +1,6 @@
 //! Triage passes (#4553): each day by the scheduler's tick, which these tests
 //! play, and after enough new issues.
+use super::review::routing::altered::Altered;
 use super::*;
 use hgl_ai_kit::{Level, clock::utc_stamp};
 
@@ -195,10 +196,9 @@ async fn a_tick_starts_one_pass_for_each_repository() {
     let doc = r.doc().await;
     assert_eq!(doc["pass"]["place"], tick.place.seq);
     // A pass is no task.
-    let rows = r.ctx.hub.doc_keys("doc.coordinator.task.").await.unwrap();
+    let rows = r.ctx.hub.doc_keys(row::ARCHIVES).await.unwrap();
     assert!(rows.is_empty());
-    let pool = r.ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    assert!(pool.is_none());
+    assert!(row::find_pool(&r.ctx).await.is_none());
 
     // The same tick again, during the pass and after it, starts nothing.
     r.again(&tick).await;
@@ -617,6 +617,48 @@ async fn a_backlog_is_kept_in_parts_and_all_of_them_count() {
     r.published();
 }
 
+/// Where the hub has no batch reads, the host file says how many documents are asked for
+/// at once, also by the watch of the retries.
+#[tokio::test]
+async fn the_lists_of_triage_keep_to_the_reads_of_the_host_file() {
+    for most in [1, 3] {
+        let file = HostFile::new(&format!("triage-reads-{most}"));
+        file.set(&format!("document_reads = {most}"));
+        let r = Rig::with(json!({"repos":[],"new_issues":4})).await;
+        let (mut first, issues) = backlog(&r, [1000, 2000, 3000]).await;
+        for mut m in issues {
+            r.play(&mut m).await;
+        }
+        assert_eq!(early(&r).await.len(), 4);
+        inject(&r.p, &mut first);
+        let altered = Altered::new(&r.ctx);
+        let gets = altered.gets.clone();
+        let mut ctx = r.ctx.clone();
+        ctx.hub = Arc::new(altered);
+        let d = file.start(dispatch());
+        assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
+        assert!(early(&r).await.is_empty());
+        assert_eq!(*gets.lock().unwrap(), (0, most));
+
+        // Each has a retry that is due. The watch publishes one only after its whole list.
+        for n in 0..4 {
+            let at = utc_stamp(r.ctx.hub.clock().now());
+            let pass = json!({"note":format!("triage-{n}"),"to":"triage","cause":"daily",
+                "at":at,"place":1,"ended":{"at":at,"how":"failed"},"retry_at":at});
+            let doc = json!({"repo":format!("other-{n}"),"pass":pass,"opened":[]});
+            let key = format!("doc.coordinator.triage.other-{n}");
+            r.ctx.hub.doc_create(&key, doc).await.unwrap();
+        }
+        *gets.lock().unwrap() = (0, 0);
+        let live = hgl_ai_coordinator::Live::at(file.0.clone());
+        tokio::select! {
+            never = hgl_ai_coordinator::watch_retries(ctx.hub.clone(), live) => match never {},
+            () = r.p.hub.until(|_| !r.retry_wakes().is_empty()) => (),
+        }
+        assert_eq!(*gets.lock().unwrap(), (0, most));
+    }
+}
+
 #[tokio::test]
 async fn an_old_issue_is_kept_only_until_the_time_is_final() {
     for settled in [false, true] {
@@ -715,8 +757,6 @@ async fn rules_that_ask_for_fewer_issues_start_the_pass_themselves() {
 }
 
 use hgl_ai_coordinator::expected::Monitor;
-
-const POOL: &str = "doc.coordinator.pool";
 
 impl Rig {
     async fn expect_daily(&self) {
@@ -869,7 +909,10 @@ async fn manual_tick_is_no_daily_evidence_and_a_failed_pass_is_never_green() {
     // Only a pass that succeeds counts.
     assert_eq!(r.check_job().await["state"], "overdue");
     r.p.clock.advance(chrono::Duration::minutes(10));
-    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(
+        r.ctx.hub.clone(),
+        Default::default(),
+    ));
     assert!(futures::poll!(&mut watch).is_pending());
     r.again(&r.retry_wakes().remove(0)).await;
     r.end(&r.notes()[2], "failed").await;
@@ -1451,7 +1494,10 @@ async fn expected_work_whose_first_pass_failed_is_overdue_after_a_stop() {
         r.play(&mut r.tick("first")).await;
         if retried {
             r.end(&r.notes()[0], "failed").await;
-            let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+            let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(
+                r.ctx.hub.clone(),
+                Default::default(),
+            ));
             assert!(futures::poll!(&mut watch).is_pending());
             r.p.clock.advance(chrono::Duration::minutes(10));
             assert!(futures::poll!(&mut watch).is_pending());
@@ -1657,7 +1703,10 @@ async fn a_failed_pass_waits_then_retries_once() {
     r.end(&first, "failed").await;
     r.play(&mut r.tick("early-tick")).await;
 
-    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+    let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(
+        r.ctx.hub.clone(),
+        Default::default(),
+    ));
     assert!(futures::poll!(&mut watch).is_pending());
     r.p.clock.advance(chrono::Duration::minutes(7));
     assert!(futures::poll!(&mut watch).is_pending());
@@ -1736,4 +1785,41 @@ async fn a_series_reports_once_and_only_a_clean_turn_recovers_it() {
     r.end(&note, "failed").await;
     assert_eq!(r.seat_notices().len(), 2);
     r.published();
+}
+
+fn ended_without_seat() -> Value {
+    example("coordinator/doc.coordinator.triage.v1.examples/ok/another-cause-and-end.json")
+}
+
+#[tokio::test]
+async fn an_ended_pass_without_a_seat_allows_another_repository_to_start() {
+    let r = Rig::with(json!({"repos":["other"],"new_issues":1})).await;
+    let ended = ended_without_seat();
+    r.ctx.hub.doc_create(DOC, ended.clone()).await.unwrap();
+    r.play(&mut r.tick("another-repo")).await;
+    assert_eq!(r.ctx.hub.doc_get(DOC).await.unwrap().unwrap().value, ended);
+    assert!(
+        r.ctx
+            .hub
+            .doc_get("doc.coordinator.triage.other")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["pass"]["to"]
+            .is_string()
+    );
+}
+
+#[tokio::test]
+async fn an_unfinished_pass_without_a_seat_names_the_bad_document() {
+    let r = Rig::new().await;
+    let mut bad = ended_without_seat();
+    bad["pass"].as_object_mut().unwrap().remove("ended");
+    r.ctx.hub.doc_create(DOC, bad).await.unwrap();
+    let mut m = r.issue("demo", 42, "issue-opened");
+    inject(&r.p, &mut m);
+    let Handled::Stuck(why) = dispatch().handle(&r.ctx, &m).await else {
+        panic!("accepted an unfinished pass without a seat");
+    };
+    assert!(why.contains(DOC) && why.contains("to"), "{why}");
 }

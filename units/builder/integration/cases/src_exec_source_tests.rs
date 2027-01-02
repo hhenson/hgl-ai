@@ -1,6 +1,7 @@
 /// The real tar (bsdtar or GNU tar) lists and extracts an archive made here, with a
 /// link and a hard link; the listing parses, the tree is installed in the build's
-/// claimed directory, and nothing is left in its `runs/`.
+/// claimed directory, and nothing is left in its `runs/`. Cap waits for memory each time,
+/// and what it says of that is in the log and not in the listing (hgl-ai#8164).
 #[cfg(feature = "integration")]
 #[test]
 fn a_real_archive_is_extracted_and_installed() {
@@ -45,14 +46,29 @@ fn a_real_archive_is_extracted_and_installed() {
             fs::write(run.join("archive"), &bytes).unwrap();
             ok()
         }
-        _ => crate::exec::local::run_capped_piped(
-            cmd,
-            crate::cap::CapSpec::new(1 << 30).with_time(std::time::Duration::from_secs(60)),
-            log,
-            &cancel,
-        ),
+        _ => {
+            let waits = "hgl-ai cap: waiting for memory for 0s\n";
+            fs::write(run.join("cap-waits"), waits).unwrap();
+            let r = run_child(
+                crate::exec::launch::Launcher::unrecorded()
+                    .start("source", &[run], &[])
+                    .unwrap(),
+                cmd,
+                crate::cap::CapSpec::new(1 << 30).with_time(std::time::Duration::from_secs(60)),
+                (log, run),
+                phase,
+                &cancel,
+            );
+            assert!(fs::read_to_string(log).unwrap().contains(waits));
+            r
+        }
     };
-    let c = claim(&f.dir.path().join("build/hgl-ai-sources")).unwrap();
+    let c = claim(
+        &f.dir.path().join("build/hgl-ai-sources"),
+        &src.sha256,
+        &cancel,
+    )
+    .unwrap();
     let env = stage(
         std::slice::from_ref(&src),
         &Store::PerBuild {

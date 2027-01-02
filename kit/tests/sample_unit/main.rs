@@ -1,5 +1,6 @@
 //! The sample unit's unit tests and contract tests, on the hub in memory.
 
+mod again;
 #[path = "../../src/testing/data.rs"]
 mod data;
 mod sample;
@@ -15,6 +16,7 @@ use hgl_ai_kit::testing::player::Player;
 use hgl_ai_kit::{Clock, Ctx, Handled, Message, Reply, Running, Service, State, Unit};
 use serde_json::{Value, json};
 
+use again::ask_again;
 use sample::Sample;
 
 fn contracts() -> Vec<PathBuf> {
@@ -179,6 +181,16 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         health["checks"][1],
         json!({ "name": "greeting", "level": "ok", "detail": "set" })
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let limit = hgl_ai_kit::nofile::in_force().unwrap();
+        let detail = format!("at most {limit} open files");
+        let checks = health["checks"].as_array().unwrap();
+        assert_eq!(
+            checks.iter().find(|c| c["name"] == "open-files").unwrap(),
+            &json!({ "name": "open-files", "level": "ok", "detail": detail })
+        );
+    }
 
     // One instance at a time takes the unit's requests.
     running.stop().await.unwrap();
@@ -304,13 +316,8 @@ async fn an_override_is_answered_once_for_its_id() {
     )
     .await
     .unwrap();
-    let id = player
-        .ask(
-            "sample",
-            "override",
-            json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" }),
-        )
-        .unwrap();
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let id = player.ask("sample", "override", body.clone()).unwrap();
     running.wait(|s| s.answered.contains(&id)).await;
     let first = reply_of(&player.reply(&id).unwrap().body);
     assert!(
@@ -318,19 +325,8 @@ async fn an_override_is_answered_once_for_its_id() {
         "{first:?}"
     );
     // Asked again under its id: the same answer, from the record, and nothing done again.
-    let again = json!({
-        "env": { "id": id, "kind": "req.sample.override", "v": 1, "time": "20261218T000000Z",
-                 "sender": "operator", "until": "20261218T010000Z", "reply": "_INBOX.operator.again" },
-        "body": { "way": "loosen", "item": { "id": "m9" }, "reason": "r" },
-    });
-    player
-        .hub
-        .inject("req.sample.override", serde_json::to_vec(&again).unwrap());
-    running
-        .wait(|s| s.answered.iter().filter(|a| **a == id).count() == 2)
-        .await;
-    let reply = player.hub.take_reply("_INBOX.operator.again").unwrap();
-    assert_eq!(reply_of(&reply.body), first.repeated());
+    let again = ask_again(&player, &mut running, "sample", &id, body).await;
+    assert_eq!(again, first.repeated());
     // A late one is refused, and spent: its claim says so, and its record keeps it.
     player.clock.advance(chrono::Duration::hours(2));
     let example = json!({
@@ -1187,19 +1183,208 @@ async fn a_skip_is_not_done_while_its_delivery_is_terminated() {
     assert_eq!(held.value["hold"], "termed");
 }
 
+async fn seed_retry(
+    player: &mut Player,
+    text: &str,
+    hold: &str,
+    consumer: &str,
+) -> (String, hgl_ai_kit::Place, String, hgl_ai_kit::Revision) {
+    let (id, place) = player.give(&say_example(text), false).unwrap();
+    let hub = player.connect(consumer);
+    let message = hub.read_at(&place).await.unwrap().unwrap();
+    let name = format!("doc.sample.stuck.{id}");
+    let held = json!({"message":message.to_json(), "place":place,
+        "why":"jammed", "hold":hold, "consumer":consumer});
+    let revision = hub.doc_create(&name, held).await.unwrap();
+    (id, place, name, revision)
+}
+
+#[tokio::test]
+async fn skip_of_an_interrupted_retry_outlives_the_source_event() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (id, place, name, original) = seed_retry(&mut player, "jam", "trying", "sample").await;
+    let hub = player.connect("sample");
+    player.hub.remove(&place);
+    let (mut running, _host) = started(&player, Sample::default()).await;
+    let request = override_request("s1", "20261218T010000Z", skip_of(&id));
+    let skip = player.hub.inject("req.sample.override", request);
+    let first = running
+        .wait(|s| !s.deferred.is_empty() || !s.answered.is_empty())
+        .await;
+    if first.answered.is_empty() {
+        player
+            .hub
+            .until(|h| h.events(&skip).iter().any(|e| matches!(e, Ev::Nak(_))))
+            .await;
+        player.clock.advance(chrono::Duration::hours(2));
+        running
+            .wait(|s| s.deferred.len() > first.deferred.len() || !s.answered.is_empty())
+            .await;
+    }
+    let reply = reply_of(&player.reply("s1").expect("skip must finish").body);
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("retry"));
+    assert_eq!(records(&player)[0]["outcome"], "refused");
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().revision,
+        original
+    );
+}
+
+#[tokio::test]
+async fn a_live_retry_renews_even_if_the_event_expires() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (id, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample").await;
+    let hub = player.connect("sample");
+    let gate = player.hub.gate("get:doc.sample.slow");
+    let mut first = slow(&player, Slow::default()).await;
+    gate.reached().await;
+    let trying = hub.doc_get(&name).await.unwrap().unwrap();
+    player.hub.remove(&place);
+    let window = chrono::Duration::from_std(hgl_ai_kit::hub::nats::ACK_WAIT).unwrap();
+    player.clock.advance(window / 2);
+    player
+        .hub
+        .until(|h| {
+            h.writes()
+                .iter()
+                .any(|w| w.name == name && w.revision > trying.revision)
+        })
+        .await;
+    player.clock.advance(window / 2);
+    let (mut second, _host) = started(&player, Sample::default()).await;
+    let request = override_request("s1", "20261218T010000Z", skip_of(&id));
+    player.hub.inject("req.sample.override", request);
+    let status = second
+        .wait(|s| !s.deferred.is_empty() || !s.answered.is_empty())
+        .await;
+    assert_eq!(status.deferred, ["s1"]);
+    assert!(records(&player).is_empty());
+    gate.open();
+    first
+        .wait(|s| s.handled.iter().any(|(p, _, _)| *p == place))
+        .await;
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
+        "past"
+    );
+}
+
+#[tokio::test]
+async fn failed_or_stalled_renewal_fences_the_retry_and_its_background_work() {
+    for stalled in [false, true] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let (_, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample").await;
+        let unit = Hangs::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *unit.later.done.lock().unwrap() = Some(tx);
+        let running = Service::new("sample", "v1", player.connect("sample"))
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .consume(&["evt.feed.say"])
+            .start(unit.clone())
+            .await
+            .unwrap();
+        unit.gave.notified().await;
+        player.hub.remove(&place);
+        let gate = if stalled {
+            Some(player.hub.gate(&format!("put:{name}")))
+        } else {
+            player.hub.cut(&name, 0);
+            None
+        };
+        let window = chrono::Duration::from_std(hgl_ai_kit::hub::nats::ACK_WAIT).unwrap();
+        player.clock.advance(window / 2);
+        if let Some(gate) = &gate {
+            gate.reached().await;
+            player.clock.advance(window / 2);
+        }
+        player
+            .hub
+            .until(|h| h.events(&place).iter().any(|e| matches!(e, Ev::Nak(_))))
+            .await;
+        if let Some(gate) = gate {
+            gate.open();
+        }
+        unit.later.go.notify_one();
+        assert!(!rx.await.unwrap());
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_settled_delivery_can_still_be_trying_in_the_units_queue() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (mut running, _host) = started(&player, Sample::default()).await;
+    let (id, place) = player.give(&say_example("queued"), false).unwrap();
+    running
+        .wait(|s| s.handled.iter().any(|(p, _, _)| *p == place))
+        .await;
+    let hub = player.connect("sample");
+    assert!(hub.settled("sample", "sample", &place).await.unwrap());
+    let message = hub.read_at(&place).await.unwrap().unwrap();
+    let held = json!({"message":message.to_json(), "place":place,
+        "why":"queued", "hold":"trying", "consumer":"sample"});
+    let name = format!("doc.sample.stuck.{id}");
+    let original = hub.doc_create(&name, held).await.unwrap();
+    player.hub.remove(&place);
+    player.clock.advance(chrono::Duration::minutes(30));
+    let request = override_request("s1", "20261218T010000Z", skip_of(&id));
+    player.hub.inject("req.sample.override", request);
+    let status = running
+        .wait(|s| !s.deferred.is_empty() || !s.answered.is_empty())
+        .await;
+    assert_eq!(status.deferred, ["s1"]);
+    assert!(records(&player).is_empty());
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().revision,
+        original
+    );
+}
+
+#[tokio::test]
+async fn a_settled_retry_keeps_only_the_whole_past_revision() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (_, place, name, stuck) = seed_retry(&mut player, "slow", "stuck", "sample").await;
+    let hub = player.connect("sample");
+    let gate = player.hub.gate("get:doc.sample.slow");
+    let mut running = slow(&player, Slow::default()).await;
+    gate.reached().await;
+    let trying = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(trying.value["hold"], "trying");
+    let ack = player.hub.gate(&format!("ack:{place}"));
+    gate.open();
+    ack.reached().await;
+    assert!(hub.doc_get_at(&name, stuck).await.unwrap().is_some());
+    assert!(
+        hub.doc_get_at(&name, trying.revision)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    ack.open();
+    running
+        .wait(|s| s.handled.iter().any(|(p, _, _)| *p == place))
+        .await;
+    assert!(player.hub.events(&place).contains(&Ev::Ack));
+    let past = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(past.value["hold"], "past");
+    assert_eq!(past.value["message"], trying.value["message"]);
+    for old in [stuck, trying.revision] {
+        assert!(
+            hub.doc_get_at(&name, old).await.unwrap().is_none(),
+            "{old:?}"
+        );
+    }
+}
+
 /// A try of a stuck message whose stuck document another instance took meanwhile, given
 /// again, does not acknowledge it: the delivery comes again, and is acknowledged once
 /// the document says it is past.
 #[tokio::test]
 async fn a_try_that_loses_its_stuck_document_leaves_the_delivery_to_come_again() {
     let mut player = Player::new(&contracts()).unwrap();
-    let (id, place) = player.give(&say_example("slow"), false).unwrap();
+    let (id, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample").await;
     let hub = player.connect("sample");
-    let message = player.hub.stored().into_iter().find(|s| s.place == place);
-    let held = json!({ "message": message.unwrap().decode().unwrap().to_json(),
-        "place": place, "why": "jammed", "hold": "stuck", "consumer": "sample" });
-    let name = format!("doc.sample.stuck.{id}");
-    hub.doc_create(&name, held).await.unwrap();
     let gate = player.hub.gate("get:doc.sample.slow");
     let unit = Slow::default();
     let mut running = slow(&player, unit.clone()).await;
@@ -1652,6 +1837,40 @@ async fn an_unskip_of_an_aside_no_kit_skip_set_down_is_refused() {
         assert!(reply.reason.as_deref().unwrap().contains(why), "{reply:?}");
     }
     assert!(said.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_host_can_refuse_skip_after_the_retry_owner_stops() {
+    let mut player = Player::new(&contracts()).unwrap();
+    player.hub.unit("sample", "sample", true);
+    let (id, place, name, _) = seed_retry(&mut player, "slow", "stuck", "sample.a").await;
+    let gate = player.hub.gate("get:doc.sample.slow");
+    let first = Service::new("sample", "v1", player.connect("sample.a"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .consume(&["evt.feed.say"])
+        .start(Slow::default())
+        .await
+        .unwrap();
+    gate.reached().await;
+    assert!(first.stop_unless(std::future::ready(())).await.is_none());
+    player.hub.remove(&place);
+    let hub = player.connect("sample.b");
+    let trying = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(trying.value["consumer"], "sample.a");
+    player
+        .clock
+        .set(serde_json::from_value(trying.value["retry_until"].clone()).unwrap());
+    let (mut second, _host) = started_as(&player, "sample.b", Sample::default()).await;
+    let request = override_request("s1", "20261218T010000Z", skip_of(&id));
+    player.hub.inject("req.sample.override", request);
+    second
+        .wait(|s| !s.deferred.is_empty() || !s.answered.is_empty())
+        .await;
+    let reply = reply_of(&player.reply("s1").expect("recorded refusal").body);
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("retry"));
+    assert_eq!(records(&player)[0]["outcome"], "refused");
+    assert_eq!(hub.doc_get(&name).await.unwrap().unwrap(), trying);
 }
 
 /// PC-22: a unit on each host reads under a consumer of each host's identity. A skip of
@@ -2517,6 +2736,40 @@ async fn an_override_over_a_bound_is_refused_with_a_record_that_fits() {
     }
 }
 
+#[tokio::test]
+async fn a_long_stuck_reason_leaves_room_for_the_whole_event_and_skip() {
+    struct Wordy;
+    #[async_trait::async_trait]
+    impl Unit for Wordy {
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            Handled::Stuck("x".repeat(80_000))
+        }
+    }
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let mut running = Service::new("sample", "v1", hub.clone())
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .consume(&["evt.feed.say"])
+        .start(Wordy)
+        .await
+        .unwrap();
+    let text = "t".repeat(1_040_000);
+    let id = say(&mut player, &text);
+    let status = running.wait(|s| s.stuck.is_some()).await;
+    all_fits(&mut player);
+    let name = format!("doc.sample.stuck.{id}");
+    let held = hub.doc_get(&name).await.unwrap().unwrap();
+    assert!(held.value["message"]["body"]["text"] == text);
+    let why = "x".repeat(4096);
+    assert!(held.value["why"] == why);
+    assert!(status.stuck == Some((id.clone(), why)));
+    assert_eq!(
+        override_reply(&player, &mut running, "s1", skip_of(&id)).await,
+        Reply::done()
+    );
+    all_fits(&mut player);
+}
+
 /// A message that the unit refuses at any length stays aside, and its `unskip` is answered.
 #[tokio::test]
 async fn an_unskip_refused_at_length_is_answered() {
@@ -2839,9 +3092,10 @@ impl Unit for Runs {}
 
 const SIGN: &str = "doc.sample.alive.host-a";
 
-async fn runs(player: &Player, host: &str, file: &Path) -> Running {
+/// Without a host it writes no sign, so its bucket has only what the test puts there.
+async fn runs(player: &Player, host: Option<&str>, file: &Path) -> Running {
     Service::new("sample", "v1", player.connect("sample"))
-        .boot(chrono::DateTime::UNIX_EPOCH, Some(host))
+        .boot(chrono::DateTime::UNIX_EPOCH, host)
         .started(chrono::DateTime::UNIX_EPOCH)
         .host_file(file)
         .start(Runs)
@@ -2868,7 +3122,7 @@ async fn it_states_that_it_runs_by_the_setting_in_force() {
     let hub = player.connect("sample");
     let mut signs = hub.doc_watch(SIGN).await.unwrap();
     let file = host_file("[sample]\n");
-    let mut running = runs(&player, "host-a", &file).await;
+    let mut running = runs(&player, Some("host-a"), &file).await;
     let first = next_sign(&mut signs).await;
     let id = up_id(&player);
     assert_eq!(
@@ -2924,7 +3178,7 @@ async fn a_sign_of_life_that_is_not_written_stops_nothing() {
     player.hub.cut(SIGN, 0);
     let file = host_file("");
     let gate = player.hub.gate(&format!("create:{SIGN}"));
-    let mut running = runs(&player, "host-a", &file).await;
+    let mut running = runs(&player, Some("host-a"), &file).await;
     gate.reached().await;
     gate.open();
     // The next beat is held, so the first one is over: it failed.
@@ -2947,9 +3201,9 @@ async fn two_processes_write_one_sign_and_their_ids_tell_them_apart() {
     let name = "doc.sample.alive.host_2ea";
     let mut signs = hub.doc_watch(name).await.unwrap();
     let file = host_file("");
-    let old = runs(&player, "host.a", &file).await;
+    let old = runs(&player, Some("host.a"), &file).await;
     let old_id = next_sign(&mut signs).await["id"].clone();
-    let new = runs(&player, "host.a", &file).await;
+    let new = runs(&player, Some("host.a"), &file).await;
     let sign = next_sign(&mut signs).await;
     assert_eq!(
         (&sign["id"], &sign["host"]),
@@ -2974,7 +3228,7 @@ async fn a_document_of_the_units_own_is_not_written_over() {
     let revision = hub.doc_create(SIGN, own.clone()).await.unwrap();
     let file = host_file("");
     let gate = player.hub.gate(&format!("get:{SIGN}"));
-    let mut running = runs(&player, "host-a", &file).await;
+    let mut running = runs(&player, Some("host-a"), &file).await;
     gate.reached().await;
     gate.open();
     let gate = player.hub.gate(&format!("get:{SIGN}"));
@@ -3259,4 +3513,150 @@ mod ready {
         told(&manager).await;
         running.stop().await.unwrap();
     }
+}
+
+/// The level and the detail of the row of the bucket, which no health is without.
+async fn bucket_row(player: &mut Player, running: &mut Running) -> (String, String) {
+    let health = ask_health(player, running).await;
+    let checks = health["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["name"], "messages", "{health}");
+    let row = checks.iter().find(|c| c["name"] == "bucket").unwrap();
+    let text = |key: &str| row[key].as_str().unwrap().to_owned();
+    (text("level"), text("detail"))
+}
+
+const TEN_MINUTES: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The row once the read that this health begins has ended, the `reads`th.
+async fn read_row(player: &mut Player, running: &mut Running, reads: u64) -> (String, String) {
+    bucket_row(player, running).await;
+    running.wait(|s| s.bucket_reads == reads).await;
+    bucket_row(player, running).await
+}
+
+/// A deletion marker is a key too, and a limit that is changed holds without a restart or
+/// another read.
+#[tokio::test(start_paused = true)]
+async fn health_warns_above_the_limit_of_its_bucket() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let file = host_file("[kit]\nbucket_keys = 3\n");
+    let mut running = runs(&player, None, &file).await;
+    let gone = hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    hub.doc_delete("doc.sample.a", gone).await.unwrap();
+    hub.doc_create("doc.sample.b", json!(1)).await.unwrap();
+    let below = "KV_doc_sample: 2 keys (limit 3), 2 messages, 0.000 GB (limit 10), \
+                 read 20261218T000000Z";
+    let row = read_row(&mut player, &mut running, 1).await;
+    assert_eq!(row, ("ok".into(), below.into()));
+
+    for (reads, name, level) in [(2, "doc.sample.c", "ok"), (3, "doc.sample.d", "warn")] {
+        hub.doc_create(name, json!(1)).await.unwrap();
+        tokio::time::advance(TEN_MINUTES).await;
+        let row = read_row(&mut player, &mut running, reads).await;
+        assert_eq!(row.0, level, "{name}: {}", row.1);
+    }
+    let above = "KV_doc_sample: 4 keys (limit 3), 4 messages, 0.000 GB (limit 10), \
+                 read 20261218T000000Z; above [kit] bucket_keys";
+    let row = bucket_row(&mut player, &mut running).await;
+    assert_eq!(row, ("warn".into(), above.into()));
+    std::fs::write(&*file, "[kit]\nbucket_keys = 4\n").unwrap();
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    std::fs::write(&*file, "[kit]\nbucket_keys = 0\n").unwrap();
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "warn");
+    assert!(detail.contains("4 keys (limit 4)"), "{detail}");
+    assert!(detail.ends_with("; in force: 4"), "{detail}");
+    assert_eq!(running.status().bucket_reads, 3);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_warns_above_the_gigabytes_of_its_bucket() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    let file = host_file("[kit]\nbucket_gb = 2\n");
+    let mut running = runs(&player, None, &file).await;
+    let limit = 2_000_000_000;
+    for (reads, bytes, level) in [
+        (1, limit - 1, "ok"),
+        (2, limit, "ok"),
+        (3, limit + 1, "warn"),
+    ] {
+        player.hub.weigh("KV_doc_sample", bytes);
+        let (is, detail) = read_row(&mut player, &mut running, reads).await;
+        assert_eq!(is, level, "{bytes}: {detail}");
+        assert!(detail.contains("2.000 GB (limit 2)"), "{detail}");
+        assert_eq!(detail.ends_with("above [kit] bucket_gb"), level == "warn");
+        tokio::time::advance(TEN_MINUTES).await;
+    }
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hundred_healths_in_ten_minutes_read_the_bucket_once() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    let file = host_file("");
+    let mut running = runs(&player, None, &file).await;
+    // The first read is let through and the next one fails.
+    player.hub.cut("stream:KV_doc_sample", 1);
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    running.wait(|s| s.bucket_reads == 1).await;
+    for n in 1..100 {
+        tokio::time::advance(TEN_MINUTES / 100).await;
+        let (level, detail) = bucket_row(&mut player, &mut running).await;
+        assert_eq!(level, "ok", "{n}: {detail}");
+        assert!(detail.contains("1 keys (limit 150000)"), "{detail}");
+    }
+    tokio::time::advance(TEN_MINUTES / 100).await;
+    // A failed read counts too: the next one is ten minutes after it.
+    let failed = read_row(&mut player, &mut running, 2).await;
+    for (level, detail) in [failed, bucket_row(&mut player, &mut running).await] {
+        assert_eq!(level, "warn");
+        assert!(detail.contains("cut at stream:KV_doc_sample"), "{detail}");
+        assert!(detail.contains("1 keys (limit 150000)"), "{detail}");
+    }
+    tokio::time::advance(TEN_MINUTES).await;
+    let (level, detail) = read_row(&mut player, &mut running, 3).await;
+    assert_eq!(level, "ok", "{detail}");
+    running.stop().await.unwrap();
+}
+
+/// The gate holds one read, so a second one would be answered. Health waits for neither.
+#[tokio::test(start_paused = true)]
+async fn health_is_given_while_the_hub_does_not_answer_for_the_bucket() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.a", json!(1)).await.unwrap();
+    let file = host_file("");
+    let mut running = runs(&player, None, &file).await;
+    let gate = player.hub.gate("stream:KV_doc_sample");
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    assert!(detail.contains("the hub is asked now"), "{detail}");
+    gate.reached().await;
+    assert_eq!(running.status().bucket_reads, 0, "the read is still held");
+    for _ in 0..3 {
+        tokio::time::advance(TEN_MINUTES).await;
+        let (level, detail) = bucket_row(&mut player, &mut running).await;
+        assert_eq!(level, "warn");
+        assert!(detail.ends_with("no answer yet"), "{detail}");
+    }
+    assert_eq!(running.status().bucket_reads, 0);
+    gate.open();
+    running.wait(|s| s.bucket_reads == 1).await;
+    // The figures have the time of the answer, not that of the health that shows them. The
+    // health begins the next read, which is held.
+    let gate = player.hub.gate("stream:KV_doc_sample");
+    player.clock.advance(chrono::Duration::minutes(5));
+    let (level, detail) = bucket_row(&mut player, &mut running).await;
+    assert_eq!(level, "ok", "{detail}");
+    assert!(detail.ends_with("read 20261218T000000Z"), "{detail}");
+    gate.reached().await;
+    running.stop().await.unwrap();
 }

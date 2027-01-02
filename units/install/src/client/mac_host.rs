@@ -184,7 +184,7 @@ impl Plan {
         for (home, stage) in [(Role::Build, build), (Role::Seat, deploy)] {
             for (role, p) in &stage.program {
                 let (unit, host) = role.split_once('.').unwrap_or((role, ""));
-                if !p.seat_command(home, role, unit)? {
+                if p.seat_command(home, role, unit)?.is_none() {
                     let worker = crate::requests::WORKERS.contains(&unit);
                     if home == Role::Build || worker {
                         home.takes(unit, worker, worker && host == stage.host)?;

@@ -1,0 +1,23 @@
+{
+  "turn_programs": {
+    "demo": [
+      {
+        "name": "democ",
+        "unit": "compiler",
+        "step": "build",
+        "file": "bin/democ",
+        "with": [
+          "bin/demo-check"
+        ],
+        "for": "Compiles a test program."
+      },
+      {
+        "name": "demo-check",
+        "unit": "repository",
+        "step": "compile",
+        "file": "bin/demo-check",
+        "for": "Checks a source file: demo-check FILE"
+      }
+    ]
+  }
+}

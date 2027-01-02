@@ -1,7 +1,7 @@
 //! Compile the current train and one predicted successor. Only a current
 //! tip can receive an admission, and only after every prefix compiled.
 use super::*;
-use crate::ahead::{Book, Handoff, Job, Status};
+use crate::ahead::{Book, Handoff, Job, Status, Stopped};
 use crate::builds::kept;
 use crate::settings::CompileAhead;
 use recipe::RecipePlan;
@@ -9,22 +9,30 @@ mod recipe;
 #[cfg(test)]
 mod tests;
 
-// Builders can report this planner error without an invalid-request cause.
+// Builders can report this planner error without an invalid-request cause, and name the
+// file of the plan before it.
 const NO_PRODUCER: &str = "no test executable producer";
 
-fn producer_alarm(train: &mut Train, job: &Job) {
-    train.stop(
-        &format!("{}: {NO_PRODUCER}", job.build()),
-        "Check the recipe or disable compile ahead",
-    );
+/// Why the builder refuses the plan of this compile. The same request would end so again.
+fn refused_plan(b: &Value) -> Option<&str> {
+    let why = b["reason"].as_str().unwrap_or("invalid-request");
+    (b["status"] == "not-run"
+        && (b["not_run_cause"] == "invalid-request" || why.ends_with(NO_PRODUCER)))
+    .then_some(why)
 }
 
-pub(in crate::service) fn conflict(enabled: bool, why: &str) -> anyhow::Error {
-    if enabled {
-        gone("CONFLICT", why)
-    } else {
-        on(6, why)
-    }
+pub(in crate::service) fn conflict(judged: &mut Judged, enabled: bool, conflict: &PrefixConflict) {
+    judged.prefix_conflict = true;
+    let why = conflict.to_string();
+    let decision = match conflict {
+        PrefixConflict::Merge(member) if enabled => {
+            judged.blocking_member = Some(member.clone());
+            gone("CONFLICT", why)
+        }
+        // An included ancestor still needs its own flow judgement.
+        _ => on(6, why),
+    };
+    judged.standing.take::<()>(6, Err(decision));
 }
 
 impl Job {
@@ -46,64 +54,112 @@ impl Job {
     }
 }
 
+/// What is left of a compile that is not needed any more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Nothing,
+    /// Its pack alone: it has ended or has its durable stop, and was handed to no tester. So
+    /// nothing has to wait for it (hgl-ai#8493).
+    Pack,
+    /// A tester can still take its gate.
+    Gate,
+}
+
 impl Lander {
-    async fn release_job(&self, j: &Job, until: Time) -> Result<bool> {
+    /// What is left of this compile, by the builder's record. This asks for its pack and waits
+    /// for no reply: one that comes wakes the repository for another look.
+    async fn release_job(&self, j: &Job, wait: chrono::Duration) -> Result<Left> {
         let h = self.hub.as_ref();
         let key = format!("doc.builder.build.{}", j.build());
         let Some(doc) = h.doc_get(&key).await? else {
             // Fence a delayed compile even if the sender died after the save.
             let base = j.body["base"].as_str().context("missing compile base")?;
             cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
-            return Ok(h.doc_get(&key).await?.is_none());
+            return Ok(match h.doc_get(&key).await? {
+                None => Left::Nothing,
+                Some(_) => Left::Pack,
+            });
         };
         let b = &doc.value;
-        if b["asked"]["request"]["env"]["id"] != j.id || !b["reservation_ended"].is_null() {
-            return Ok(true);
+        let pending = matches!(b["status"].as_str(), Some("queued" | "running"));
+        // Its pack can end before it does: that alone stops no compile (hgl-ai#8630).
+        let given_back = !b["reservation_ended"].is_null();
+        if b["asked"]["request"]["env"]["id"] != j.id || (given_back && !pending) {
+            return Ok(Left::Nothing);
         }
         let stack = &j.body["compile_only"]["keep"]["stack"];
         ensure!(
             b["id"] == j.build() && b["compile_only"]["keep"]["stack"] == *stack,
             "wrong reservation owner"
         );
-        let Some(host) = b["host"].as_str() else {
-            return Ok(self.now() >= j.until);
+        let left = match j.gate {
+            _ if self.now() >= j.until => Left::Nothing,
+            Some(_) => Left::Gate,
+            None => Left::Pack,
         };
-        let id = hub::new_id();
+        if pending {
+            let base = j.body["base"].as_str().context("missing compile base")?;
+            let reason = cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
+            self.cancellations
+                .ask(&self.hub, "builder", b, &reason, wait)?;
+        }
+        if given_back {
+            return Ok(Left::Nothing);
+        }
+        let Some(host) = b["host"].as_str() else {
+            return Ok(left);
+        };
         let request = Draft::new(
             "req.builder.release-pack",
             json!({"build":j.build(),"stack":stack}),
         )
-        .host(host)
-        .id(&id);
-        let stop = async {
-            if matches!(b["status"].as_str(), Some("queued" | "running")) {
-                let base = j.body["base"].as_str().context("missing compile base")?;
-                let reason =
-                    cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
-                cancel::interrupt(h, "builder", b, &reason, until).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let (released, stopped) = futures::join!(h.request(request, until), stop);
-        if let Err(e) = stopped {
-            tracing::warn!(build=%j.build(),reason=%e,"could not interrupt retired compile");
+        .host(host);
+        let repo = b["repo"].as_str().map(|name| self.repo(name));
+        self.cancellations
+            .release(&self.hub, j.build(), request, wait, move || {
+                if let Some(repo) = repo {
+                    repo.news.send_modify(|n| *n += 1);
+                }
+            });
+        Ok(left)
+    }
+
+    /// [Self::release_job] of a retired compile. One that `fences` a new stack gets its stop
+    /// also where its gate was handed over, so that the new one need not wait for the host. A
+    /// test of it that is under way is interrupted.
+    async fn release_retired(&self, j: &Job, fences: bool, wait: chrono::Duration) -> Result<Left> {
+        let left = self.release_job(j, wait).await?;
+        if j.gate.is_none() || !fences {
+            return Ok(left);
         }
-        let Answer::Reply(m) = released? else {
-            return Ok(self.now() >= j.until);
-        };
-        Ok(Reply::of(&m.body).is_some_and(|(of, r)| {
-            of == id && r.state == Said::Done && is_service(&m.env.sender, "builder")
-        }) || self.now() >= j.until)
+        let base = j.body["base"].as_str().context("missing compile base")?;
+        let reason = format!("ended: replaced by {base}");
+        if left == Left::Gate {
+            // First, for a tester that takes it from now on.
+            cancel::mark(self.hub.as_ref(), j.build(), &reason).await?;
+        }
+        let of = |b: &Value| b["id"] == j.build() && b["asked"]["request"]["env"]["id"] == j.id;
+        self.cancellations
+            .stop(&self.hub, &reason, of, wait)
+            .await?;
+        Ok(match left {
+            Left::Gate => Left::Pack,
+            left => left,
+        })
     }
 
     async fn release_old(&self, book: &mut Book, fig: &Figures) {
-        let until = self.now() + seconds(fig.ask_seconds);
-        let results = join_all(book.retired.iter().map(|job| self.release_job(job, until))).await;
+        let wait = seconds(fig.ask_seconds);
+        let each = book.retired.iter().map(|job| {
+            let fences = book.fences.contains(&job.id);
+            self.release_retired(job, fences, wait)
+        });
+        let results = join_all(each).await;
         let mut done = results.into_iter();
         book.retired.retain(|job| match done.next() {
-            Some(Ok(true)) => {
+            Some(Ok(left @ (Left::Nothing | Left::Pack))) => {
                 book.fences.remove(&job.id);
-                false
+                left == Left::Pack
             }
             Some(Err(e)) => {
                 tracing::warn!(build=%job.build(),reason=%e,"pack release pending");
@@ -121,9 +177,9 @@ impl Lander {
     ) -> Result<()> {
         let mut book = j.ahead().clone();
         if all {
+            // Not what a landing left: its builds are the proof of what landed.
+            book.fences.extend(book.ids());
             book.align(&[], false);
-            book.fences
-                .extend(book.retired.iter().map(|job| job.id.clone()));
         }
         if !book.retired.is_empty() {
             j.save_ahead(&book).await?;
@@ -132,18 +188,19 @@ impl Lander {
         j.save_ahead(&book).await
     }
 
-    // Release and admission share the builder lock. A deadline alone
-    // doesn't settle a handoff whose answer was lost.
-    async fn ended_before_retry(&self, job: &Job, fig: &Figures) -> Result<bool> {
-        if !self
-            .release_job(job, self.now() + seconds(fig.ask_seconds))
-            .await?
-        {
-            return Ok(false);
+    /// What is left of a compile that gets a replacement, which has to wait for [Left::Gate]
+    /// alone. Release and admission share the builder lock. A deadline alone
+    /// doesn't settle a handoff whose answer was lost.
+    async fn left_before_retry(&self, job: &Job, fig: &Figures) -> Result<Left> {
+        let left = self.release_job(job, seconds(fig.ask_seconds)).await?;
+        if left == Left::Gate || job.gate.is_none() {
+            return Ok(left);
         }
-        if job.gate.is_none() {
-            return Ok(true);
-        }
+        let ended = self.handoff_ended(job).await?;
+        Ok(if ended { left } else { Left::Gate })
+    }
+
+    async fn handoff_ended(&self, job: &Job) -> Result<bool> {
         let key = format!("doc.builder.build.{}", job.build());
         let Some(doc) = self.hub.doc_get(&key).await? else {
             return Ok(true);
@@ -383,13 +440,14 @@ fn work_at<'a>(
 /// A tester can claim a run between our read and cancellation. It reads
 /// the durable build mark at admission, including after a takeover.
 async fn stop_siblings(
-    h: &dyn Hub,
+    (bus, work): (&Arc<dyn Hub>, &cancel::Work),
     jobs: &[Job],
     runs: &[Value],
     failures: &[plan::TrainFailure],
     reason: &str,
-    until: Time,
+    wait: chrono::Duration,
 ) -> Result<()> {
+    let h = bus.as_ref();
     let mut marked = BTreeMap::new();
     for job in jobs {
         if job.gate.is_some() && !failures.iter().any(|f| f.build == job.build()) {
@@ -397,14 +455,10 @@ async fn stop_siblings(
             marked.insert(job.build(), why);
         }
     }
-    let mut stops = Vec::new();
     for run in runs {
         let build = run["build"].as_str().context("missing sibling build")?;
         let why = marked.get(build).context("unowned sibling run")?;
-        stops.push(cancel::interrupt(h, "tester", run, why, until));
-    }
-    for result in join_all(stops).await {
-        result?;
+        work.ask(bus, "tester", run, why, wait)?;
     }
     Ok(())
 }
@@ -433,7 +487,7 @@ impl Lander {
         review: &mut review::Check,
     ) -> Result<Progress> {
         let progress = self.ahead_pass(j, &look, train).await?;
-        if look.later || train.failed_compile.is_some() {
+        if look.later || train.failed_compile.is_some() || j.ahead().stopped.is_some() {
             return Ok(progress);
         }
         // Commit the front's clock under this lease before any successor
@@ -477,6 +531,10 @@ impl Lander {
             compiled_events,
             ..
         } = *look;
+        if j.ahead().stop(Some(&cfg)).is_some() {
+            train.again = true;
+            return Ok(Progress::Waiting);
+        }
         let n = gate.members.len();
         let mut book = j.ahead().clone();
         // Formation already applied both limits and revalidated the pinned suffix.
@@ -519,15 +577,6 @@ impl Lander {
         // Remove obsolete ownership atomically. The next cleanup retries
         // just the outstanding releases, even across a lease takeover.
         j.save_ahead(&book).await?;
-        if let Some(job) = book
-            .rows
-            .iter()
-            .flat_map(|row| &row.jobs)
-            .find(|job| job.hold.as_deref() == Some(NO_PRODUCER))
-        {
-            producer_alarm(train, job);
-            return Ok(Progress::Waiting);
-        }
         if book.rows.len() < end {
             for m in &members[book.rows.len()..end] {
                 train
@@ -577,7 +626,7 @@ impl Lander {
                 row.jobs = self
                     .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
                     .await?;
-                if (charged && !later) || j.restacking(&ask.request) {
+                if charged && !later {
                     extra += row.jobs.len();
                 }
                 busy += 1;
@@ -615,31 +664,22 @@ impl Lander {
                     crate::builds::platform(&job.body),
                     job.build()
                 ));
-                if let Some(b) = b
-                    && b["asked"]["request"]["env"]["id"] == job.id
-                    && (b["not_run_cause"] == "invalid-request"
-                        || (b["status"] == "not-run" && b["reason"] == NO_PRODUCER))
+                if let Some(why) = b
+                    .filter(|b| b["asked"]["request"]["env"]["id"] == job.id)
+                    .and_then(refused_plan)
                 {
-                    job.hold = Some(format!(
-                        "{}: {}",
-                        job.build(),
-                        b["reason"].as_str().unwrap_or("invalid-request")
-                    ));
-                    if b["reason"] == NO_PRODUCER {
-                        // Save only the hold. Earlier rows may contain unsent
-                        // requests which have not passed the budget check.
-                        let mut saved = j.ahead().clone();
-                        let held = saved
-                            .rows
-                            .get_mut(i)
-                            .and_then(|r| r.jobs.get_mut(k))
-                            .filter(|saved| saved.id == job.id)
-                            .context("missing incompatible compile")?;
-                        held.hold = Some(NO_PRODUCER.into());
-                        producer_alarm(train, held);
-                        j.save_ahead(&saved).await?;
-                        return Ok(Progress::Waiting);
-                    }
+                    // Save only the stop. Earlier rows may contain unsent
+                    // requests which have not passed the budget check.
+                    let mut saved = j.ahead().clone();
+                    saved.stopped = Some(Stopped {
+                        build: job.build().into(),
+                        why: crate::redact::redact(why),
+                        entry: cfg.entry(),
+                    });
+                    j.save_ahead(&saved).await?;
+                    // The next look goes on with one build of the group.
+                    train.again = true;
+                    return Ok(Progress::Waiting);
                 }
                 if let Some(why) = &job.hold {
                     train.stop(why, "Check the request and drop the affected member");
@@ -714,8 +754,9 @@ impl Lander {
                 && let Some(failure) = failed
                 && !row.jobs.iter().any(|j| j.hold.is_some())
             {
-                if s.figures.red_builds == 0 {
-                    train.stop("compile failed", "Check the failed build");
+                if spent + 1 > s.figures.red_builds as usize {
+                    train.refused = Some(failure.to_string());
+                    train.hold(gate, (spent, 1), s.figures.red_builds);
                 } else {
                     train.failed_compile = Some((i, failure));
                 }
@@ -891,42 +932,54 @@ impl Lander {
             }
             ensure!(expected.next().is_none(), "missing gate job");
             if !failures.is_empty() {
-                if s.figures.red_builds == 0 {
-                    train.stop("the kept gate failed", "check the failed run");
-                    return Ok(Progress::Waiting);
-                }
+                let (more, most) = (gate.unprobed(charged), s.figures.red_builds);
+                let held = most == 0 || (more > 0 && spent + more > most as usize);
                 if row.jobs.iter().any(|j| j.hold.is_some()) {
                     return Ok(Progress::Waiting);
                 }
                 if s.gate.stop_on_failure {
                     let reason = format!("ended: the gate failed on {}", failures[0].platform);
-                    let until = self.now() + seconds(s.figures.ask_seconds);
                     j.refresh().await?;
-                    stop_siblings(
-                        self.hub.as_ref(),
+                    let stopped = stop_siblings(
+                        (&self.hub, &self.cancellations),
                         &row.jobs,
                         &runs,
                         &failures,
                         &reason,
-                        until,
+                        seconds(s.figures.ask_seconds),
                     )
-                    .await?;
+                    .await;
+                    match stopped {
+                        // The next look tries again. The hold is said all the same.
+                        Err(e) if held => {
+                            let why = crate::redact::redact(&format!("{e:#}"));
+                            tracing::warn!(repo, %why, "could not stop the rest of a failed gate");
+                        }
+                        done => done?,
+                    }
+                }
+                if held {
+                    train.refused = Some(failures[0].to_string());
+                    train.hold(gate, (spent, more), most);
+                    return Ok(Progress::Waiting);
                 }
                 // Every admission without a visible run must be fenced
                 // before isolation. A concurrent admission wins the lock.
-                let mut settled = runs.is_empty();
+                // Work that has its stop is not waited for.
+                let mut settled = true;
                 for job in &row.jobs {
                     let key = format!("doc.builder.build.{}", job.build());
                     let d = self.hub.doc_get(&key).await?.context("lost kept gate")?;
                     if let Some(id) = d.value["gate"]["run"].as_str() {
                         let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
-                        settled &= run.is_some_and(|r| match r.value["status"].as_str() {
+                        settled &= match run.as_ref().and_then(|r| r.value["status"].as_str()) {
                             Some("fail") => failures.iter().any(|f| f.failed_id() == id),
                             Some("pass" | "not-run" | "stopped") => true,
-                            _ => false,
-                        });
+                            _ => cancel::is_stopped(self.hub.as_ref(), job.build()).await?,
+                        };
                     } else {
-                        settled &= self.ended_before_retry(job, &s.figures).await?;
+                        settled &= cancel::is_stopped(self.hub.as_ref(), job.build()).await?
+                            || self.left_before_retry(job, &s.figures).await? != Left::Gate;
                     }
                 }
                 if settled {
@@ -952,7 +1005,8 @@ impl Lander {
                 continue;
             }
             let job = &row.jobs[k];
-            if !self.ended_before_retry(job, &s.figures).await? {
+            let left = self.left_before_retry(job, &s.figures).await?;
+            if left == Left::Gate {
                 continue;
             }
             let (prefix, ask) = work_at(j, &members, gate, later, i)?;
@@ -969,7 +1023,12 @@ impl Lander {
                 busy += 1;
             }
             row.waiting_slot = false;
-            row.jobs[k] = replacement;
+            let old = std::mem::replace(&mut row.jobs[k], replacement);
+            if left == Left::Pack {
+                // Its host may not have read the request. It is asked until it has, and holds
+                // no new stack.
+                book.retired.push(old);
+            }
             row.compiled = false;
             pending.push((i, k));
         }
@@ -987,7 +1046,7 @@ impl Lander {
         j.pin_ahead(&book, gate, extra).await?;
         if !pending.is_empty() {
             ensure!(
-                self.settings.current().compile_ahead.get(&repo) == Some(&cfg),
+                self.settings.for_repo(&repo).compile_ahead.get(&repo) == Some(&cfg),
                 "compile settings changed"
             );
             let last = pending
@@ -1032,7 +1091,7 @@ impl Lander {
         if !later && ready && tip.compiled && passes.len() + failures.len() == tip.jobs.len() {
             return Ok(Progress::Passed(Box::new(TrainWork {
                 gate: gate.clone(),
-                stack: false,
+                stack: None,
                 passes,
             })));
         }

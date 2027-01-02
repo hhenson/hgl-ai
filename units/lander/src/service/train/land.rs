@@ -41,8 +41,23 @@ impl Lander {
         Ok((place, turns))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn land_train(
+    pub(super) fn land_train<'f, 'a: 'f>(
+        &'f self,
+        s: &'f Settings,
+        r: &'f Repo,
+        remote: &'f Remotes,
+        mark: String,
+        work: TrainWork,
+        candidates: &'f [Candidate<'a>],
+        live: Option<Batch>,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.land_train_inner(s, r, remote, mark, work, candidates, live))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn land_train_inner(
         &self,
         s: &Settings,
         r: &Repo,
@@ -55,7 +70,7 @@ impl Lander {
         let repo = &candidates.first().context("empty train")?.ask.repo;
         let full = s.full(repo);
         let empty = Works::new();
-        let holds = || self.settings.current().hold_labels;
+        let holds = || self.settings.for_repo(repo).hold_labels;
         let news = || {
             r.heard
                 .lock()
@@ -95,7 +110,32 @@ impl Lander {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
                 journal.proving(remote, &gate, &member.staged).await?
             };
-            let proof = proving.wait(&gate).await?;
+            let proof = if work.stack.is_some() {
+                proving.wait(&gate).await?
+            } else {
+                match proving.train(&gate).await {
+                    Ok(proof) => proof,
+                    Err(e) => {
+                        let hold = e.downcast::<risk::Persistent>()?;
+                        let mut slot = r.slot.lock().await;
+                        ensure!(slot.fenced, "lost train fence");
+                        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+                        let active = journal.train_gate().cloned();
+                        ensure!(
+                            active.as_ref() == (!work.passes.is_empty()).then_some(&work.gate)
+                                && journal.queue().asks().contains(c.ask),
+                            "train changed during risk refresh"
+                        );
+                        let mut wait = journal.review_wait().clone();
+                        wait.hold_risk(&c.ask.request, hold);
+                        journal
+                            .save_train(journal.train().to_vec(), active, wait)
+                            .await?;
+                        // The caller schedules another formation after a passed gate.
+                        return Ok(());
+                    }
+                }
+            };
             checks.push(MemberCheck {
                 planned: c.flow.as_ref(),
                 ask: c.ask,
@@ -107,25 +147,31 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         ensure!(slot.fenced, "lost train fence");
         let journal = self.journal(&mut slot, repo, &s.figures).await?;
-        let through = Cell::new(last);
-        let tail = async || {
-            let (place, turns) = self.train_tail(candidates, through.get()).await?;
-            through.set(place);
+        let through = AtomicU64::new(last);
+        let tail = || async {
+            let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
+            let (place, turns) = self
+                .train_tail(candidates, through.load(Ordering::Relaxed))
+                .await?;
+            through.store(place, Ordering::Relaxed);
             Ok((place, turns))
         };
         *r.heard.lock().expect("heard") = Some(Vec::new());
-        let stack = work.stack;
+        let stack = work.stack.is_some();
         let allowed = || {
             ensure!(
-                s.write_v5 == self.settings.current().write_v5,
+                s.write_v5 == self.settings.for_repo(repo).write_v5,
                 "v5 writer setting changed"
             );
+            let now = self.settings.for_repo(repo);
             ensure!(
-                s.write_scoped == self.settings.current().write_scoped,
+                s.write_scoped == now.write_scoped
+                    && s.write_v9_repositories.contains(repo)
+                        == now.write_v9_repositories.contains(repo),
                 "scoped writer setting changed"
             );
             if stack {
-                let now = self.settings.current();
+                let now = self.settings.for_repo(repo);
                 ensure!(
                     now.figures.stack_ahead > 0 && !now.train_repositories.contains(repo),
                     "stack landing disabled"

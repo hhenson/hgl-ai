@@ -14,11 +14,28 @@ use crate::{
     proof::{ARCHITECT, Objection},
     redact::{QUOTE_CUT, quoted},
     refusal::{Conflicted, Fault, Refusal},
+    review::Visit,
 };
 use hgl_ai_kit::{Place, hub};
 
 /// The rule of a send-back for review findings or an architect's objection.
 pub(super) const FINDINGS: &str = "receipt-findings";
+
+/// The architect's correction rounds delivered on this pull request.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ArchitectRounds {
+    pub pr: u64,
+    pub count: usize,
+    pub last: Named,
+}
+
+impl Routing {
+    pub(super) fn architect_rounds(&self, pr: u64) -> Option<&ArchitectRounds> {
+        self.architect_rounds
+            .as_deref()
+            .filter(|rounds| rounds.pr == pr)
+    }
+}
 
 /// A conflict that the forge alone stated.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -187,6 +204,9 @@ async fn take_over(
             let reason = single_line(&reason, tuning.escalation_bytes);
             let mut intent = Intent::at_head(head, pr, "park", None, reason);
             intent.waits = e.wait();
+            if intent.waits.is_none() {
+                intent.rule_frees = Some(pool.rule_frees(&worker, class, &e));
+            }
             intent
         }
     })
@@ -285,8 +305,61 @@ fn opening(quote: &str) -> Option<&str> {
     Some(&said[..at + c.len_utf8()])
 }
 
-/// The note, whether it states some of the architect's objection, if there is
-/// one, and whether it has less than the whole of the designer's edits.
+pub(super) fn has_objection_text(text: &str) -> bool {
+    opening(&quoted(text.trim_start(), usize::MAX)).is_some()
+}
+
+fn item_bytes(item: &Item) -> usize {
+    encoded(&item.head) + encoded(CUT) + item.parts.iter().map(|p| encoded(p)).sum::<usize>()
+}
+
+// Leave room for the transport envelope and the worker's turn.
+const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+
+struct CorrectionNote {
+    text: String,
+    architect_shown: bool,
+    architect_whole: bool,
+    designer_excerpt: bool,
+}
+
+pub(super) fn objection_archive(key: Option<&str>) -> Option<String> {
+    let key = key?.strip_prefix("doc.coordinator.")?;
+    Some(format!(
+        "Read the retained objection with `nats kv get doc_coordinator {key} --raw`. If it lists parts, remove the `doc.coordinator.` prefix from each key and join their decoded strings in order."
+    ))
+}
+
+fn feedback_comment(c: &Candidate, seq: u64, title: &str) -> String {
+    format!(
+        "On PR #{}, look for the `{title}` comment with EVT {seq}.\n",
+        c.pr
+    )
+}
+
+async fn designer_item(hub: &dyn Hub, c: &Candidate, e: &Edits) -> Result<(Item, bool)> {
+    let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
+    let source = source.filter(|m| m.env.id == e.id);
+    let said = source.as_ref().and_then(|m| m.body["text"].as_str());
+    let mut head = format!(
+        "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
+             gets a new read, and a Ready at this one does not:\n",
+        e.seq
+    );
+    if said.is_none() {
+        head += &feedback_comment(c, e.seq, "Designer contract read: **blocked**");
+
+        head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
+    }
+    let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
+    let item = Item {
+        seq: e.seq,
+        head,
+        parts: vec![part],
+    };
+    Ok((item, said.is_some()))
+}
+
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -295,7 +368,7 @@ async fn text(
     raised: Raised<'_>,
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<(String, bool, bool)> {
+) -> Result<CorrectionNote> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
     let mut max = tuning.sendback_note_bytes;
     let mut note = format!(
@@ -304,6 +377,12 @@ async fn text(
     );
     let mut told = false;
     let mut items = Vec::new();
+    let ordinary = max;
+    let mut architect_whole = false;
+    let designer = match raised.edits {
+        Some(edits) => Some(designer_item(hub, c, edits).await?),
+        None => None,
+    };
     for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
@@ -315,11 +394,18 @@ async fn text(
                 .filter(|s| !s.trim().is_empty())
         };
         let signs = o.role == ARCHITECT;
-        let said = field(if signs { "text" } else { "evidence" });
-        let said = said.unwrap_or(&o.summary);
-        // Blanks before an objection would use up its bound, and a Ready can
-        // dispute only what is shown of it. A finding keeps its layout.
-        let evidence = shown(if signs { said.trim_start() } else { said });
+        let archived = if signs && field("text").is_none() {
+            crate::proof::objection_text(hub, o.archive.as_deref()).await?
+        } else {
+            None
+        };
+        let source = field(if signs { "text" } else { "evidence" }).or(archived.as_deref());
+        let said = source.unwrap_or(&o.summary);
+        let evidence = if signs {
+            quoted(said.trim_start(), usize::MAX)
+        } else {
+            shown(said)
+        };
         let opening = opening(&evidence);
         let mut parts = vec![if signs && opening.is_none() {
             "\nIt has no text to show, so a Ready at this head does not dispute it.\n".to_owned()
@@ -329,7 +415,7 @@ async fn text(
         if let Some(limits) = field("limitations") {
             parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
-        let item = Item {
+        let mut item = Item {
             seq: o.seq,
             head: if signs {
                 format!(
@@ -345,9 +431,32 @@ async fn text(
             parts,
         };
         if signs {
-            // It comes first, in up to half of the note: a Ready disputes only
-            // what the author was told, however long the findings are.
-            note = fit(note, std::slice::from_ref(&item), max / 2);
+            let required = encoded(&note) + item_bytes(&item);
+            let designer_bytes = designer.as_ref().map_or(0, |(item, _)| item_bytes(item));
+            let reserved = if required + designer_bytes <= TEXT_LIMIT {
+                designer_bytes
+            } else {
+                designer_bytes.min(TEXT_LIMIT / 2)
+            };
+            let limit = TEXT_LIMIT - reserved;
+            architect_whole = source.is_some() && opening.is_some() && required <= limit;
+            if source.is_none() {
+                item.head += "EVT no longer has the full text.\n";
+            } else if required > limit {
+                if let Some(read) = objection_archive(o.archive.as_deref()) {
+                    item.head += &format!("Ask the operator for the full text. {read}\n");
+                } else {
+                    item.head += &format!(
+                        "Ask the operator for the full event ({}).\n",
+                        contract_read::read_event(o.seq)
+                    );
+                }
+            }
+            let budget = (ordinary / 2)
+                .max(encoded(&note) + item_bytes(&item))
+                .min(limit);
+            note = fit(note, std::slice::from_ref(&item), budget);
+            max = max.max(encoded(&note) + ordinary / 2).min(TEXT_LIMIT);
             told = opening.is_some_and(|text| note.contains(&format!("{}\n{text}", item.head)));
         } else {
             items.push(item);
@@ -355,10 +464,14 @@ async fn text(
     }
     // The newest answer describes the head best.
     for (r, fault) in faults.iter().rev() {
-        let onto = r.main.as_deref().unwrap_or("main");
-        let what = match fault {
-            Fault::Gate => "The gate failed on this head merged onto",
-            Fault::Conflict => "This head has a merge conflict with",
+        let main = r.main.as_deref().unwrap_or("main");
+        let what = match (fault, &r.blocking_member) {
+            (Fault::Gate, _) => format!("The gate failed on this head merged onto {main}"),
+            (Fault::Conflict, Some(member)) => format!(
+                "This head conflicts with {}#{} in the landing group",
+                r.repo, member.pr
+            ),
+            (Fault::Conflict, None) => format!("This head has a merge conflict with {main}"),
         };
         let by = match r.request.as_str() {
             "" => "the forge".to_owned(),
@@ -366,45 +479,37 @@ async fn text(
         };
         items.push(Item {
             seq: r.seq,
-            head: format!("\n{what} {onto} ({by} at EVT {}):\n", r.seq),
+            head: format!("\n{what} ({by} at EVT {}):\n", r.seq),
             // Bounded when it was kept.
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
     let mut excerpt = false;
-    if let Some(e) = raised.edits {
-        let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
-        let source = source.filter(|m| m.env.id == e.id);
-        let said = source.as_ref().and_then(|m| m.body["text"].as_str());
-        let mut head = format!(
-            "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
-             gets a new read, and a Ready at this one does not:\n",
-            e.seq
-        );
-        if said.is_none() {
-            head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
+    if let Some((mut item, retained)) = designer {
+        let others = items
+            .iter()
+            .map(item_bytes)
+            .sum::<usize>()
+            .min(ordinary / 4);
+        if retained && encoded(&note) + item_bytes(&item) > TEXT_LIMIT {
+            item.head += &feedback_comment(c, item.seq, "Designer contract read: **blocked**");
+            item.head += &format!(
+                "Ask the operator for the full event ({}).\n",
+                contract_read::read_event(item.seq)
+            );
         }
-        let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
-        let need = |i: &Item| {
-            let parts = i.parts.iter().map(|p| encoded(p));
-            encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
-        };
-        let item = Item {
-            seq: e.seq,
-            head,
-            parts: vec![part.clone()],
-        };
-        let others = items.iter().map(need).sum::<usize>().min(max / 4);
-        // The ordinary evidence budget yields to the designer's full text.
-        // Leave room for both the transport envelope and the worker's turn.
-        const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
-        let required = encoded(&note) + need(&item);
+        let required = encoded(&note) + item_bytes(&item);
         max = max.max(required + others).min(TEXT_LIMIT);
         let reserved = others.min(max.saturating_sub(required));
+        excerpt = !retained || required > TEXT_LIMIT;
         note = fit(note, &[item], max - reserved);
-        excerpt = said.is_none() || !note.ends_with(&part);
     }
-    Ok((fit(note, &items, max), told, excerpt))
+    Ok(CorrectionNote {
+        text: fit(note, &items, max),
+        architect_shown: told,
+        architect_whole,
+        designer_excerpt: excerpt,
+    })
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -423,6 +528,12 @@ pub(super) fn starts(
 
 /// The rule of a send-back for a failed gate and nothing else.
 const GATE_FAILED: &str = "gate-failed";
+
+// Only a conflict that can supply the main merge instruction takes
+// precedence over the forge's own observation.
+fn main_conflict((r, fault): &(Refusal, Fault)) -> bool {
+    *fault == Fault::Conflict && r.blocking_member.is_none()
+}
 
 /// What to do about this visit's findings, the designer's edits and failed
 /// gates, if it has any.
@@ -494,20 +605,19 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        let (note, told, excerpt) =
-            text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
-        intent.text = Some(note);
+        let note = text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
+        intent.text = Some(note.text);
         intent.edits = raised.edits.map(|e| e.seq);
-        intent.excerpt = excerpt;
+        intent.excerpt = note.designer_excerpt;
+        intent.architect_whole = note.architect_whole;
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
         if let Some(o) = signs.next() {
             (intent.objection, intent.objected) = (Some(o.seq), Some(o.named.clone()));
         }
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
-        intent.untold = intent.objection.is_some() && !told;
-        let mut newest = faults.iter().rev();
-        if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
+        intent.untold = intent.objection.is_some() && !note.architect_shown;
+        if let Some((r, _)) = faults.iter().rfind(|pair| main_conflict(pair)) {
             intent.conflict = r.main.clone();
             let main = entry.0.filter(|_| r.request.is_empty());
             intent.clash = main.map(|(main_at, _)| {
@@ -516,7 +626,7 @@ pub(super) async fn correct(
                     stated_in: r.origin,
                     main_at: main_at.seq,
                     main_in: main_at.origin,
-                    alone: why.len() == 1,
+                    alone: raised.alone() && faults.len() == 1,
                 })
             });
         }
@@ -597,12 +707,15 @@ impl Row {
         };
         let mut found = Vec::new();
         for (r, fault) in self.refusals.faults(&now, main) {
+            if r.blocking_member.is_some() && !self.member_turn {
+                continue;
+            }
             if newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r) {
                 found.push((r.clone(), fault));
             }
         }
         if self.forge_conflicts
-            && !found.iter().any(|(_, f)| *f == Fault::Conflict)
+            && !found.iter().any(main_conflict)
             && let Some(clash) = self.clash(main)
         {
             found.push((clash, Fault::Conflict));
@@ -616,12 +729,16 @@ impl Row {
     fn clash(&self, main: Option<(At, &str)>) -> Option<Refusal> {
         let (_, main) = main?;
         let (now, at) = self.review.unmergeable()?;
-        // A gate that failed later ran on a clean merge.
-        let later = self.refusals.faults(&now, None);
-        let merged = later
+        (!self.merged_since(&now, at)).then(|| Refusal::by_forge(&self.task, &now, at, main))
+    }
+
+    /// Whether the lander showed after this place that the head merges with
+    /// `main`: a later failed gate or prefix conflict proves a clean merge.
+    fn merged_since(&self, now: &Visit, at: At) -> bool {
+        let later = self.refusals.faults(now, None);
+        later
             .iter()
-            .any(|(r, f)| *f == Fault::Gate && r.at().newer(&at));
-        (!merged).then(|| Refusal::by_forge(&self.task, &now, at, main))
+            .any(|(r, f)| (*f == Fault::Gate || r.blocking_member.is_some()) && r.at().newer(&at))
     }
 
     /// What an operator's `assign` gives the worker to merge, whether the forge
@@ -641,11 +758,22 @@ impl Row {
         })
     }
 
-    /// Whether the forge says now that a head merges which went back for the
-    /// forge's word alone.
+    /// Whether a head that went back for the forge's word alone is known to
+    /// merge since, by the forge or by the lander. The forge's newest word that
+    /// it does not merge counts again once it is newer than the lander's.
     pub(super) fn withdrawn(&self, back: &Intent) -> bool {
-        let clash = back.clash.as_ref().filter(|c| c.alone);
-        clash.is_some_and(|c| self.review.merges_since(c.stated()))
+        let Some(clash) = back.clash.as_ref().filter(|c| c.alone) else {
+            return false;
+        };
+        if self.review.merges_since(clash.stated()) {
+            return true;
+        }
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
+        let newest = self.review.unmergeable().map(|(_, at)| at);
+        let since = newest.map_or(clash.stated(), |at| at.or_newer(clash.stated()));
+        self.merged_since(&now, since)
     }
 
     /// Whether a head that was sent back, and that the forge says conflicts, is
@@ -709,6 +837,19 @@ impl Row {
             && order.intent.recipient == Some(self.task.worker("impl").seat())
         {
             self.last_note = Some(order.note_id());
+        }
+        if order.intent.action == "sendback"
+            && order.intent.architect_whole
+            && let Some(last) = &order.intent.objected
+        {
+            let rounds = self.routing.architect_rounds(order.intent.pr);
+            if rounds.is_none_or(|rounds| last.at.newer(&rounds.last.at)) {
+                self.routing.architect_rounds = Some(Box::new(ArchitectRounds {
+                    pr: order.intent.pr,
+                    count: rounds.map_or(1, |rounds| rounds.count.saturating_add(1)),
+                    last: last.clone(),
+                }));
+            }
         }
         self.routing.returned(order);
     }
@@ -855,13 +996,11 @@ impl Handling<'_> {
             } else if let Some(class) = j.row.work.class {
                 take_over(by, &j.row, (&pin.head, pr, class), &pool, fault, &tuning).await?
             } else {
-                Intent::at_head(
-                    &pin.head,
-                    pr,
-                    "park",
-                    None,
-                    "pin correction waits for task labels".into(),
-                )
+                let why = "pin correction waits for task labels".into();
+                Intent {
+                    rule_frees: Some(false),
+                    ..Intent::at_head(&pin.head, pr, "park", None, why)
+                }
             };
             intent.rule = Some(pin::RULE.into());
             if intent.action == "sendback" {

@@ -136,6 +136,56 @@ fn copy_output(
     }
 }
 
+/// A thread that copies a child's output to its log with [`copy_output`].
+struct Copier {
+    finish: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<io::Result<()>>,
+}
+
+impl Copier {
+    /// `reader` does not block.
+    fn start(
+        mut reader: impl io::Read + Send + 'static,
+        mut log: Box<dyn io::Write + Send>,
+        most: u64,
+    ) -> Copier {
+        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = finish.clone();
+        let thread = std::thread::spawn(move || {
+            copy_output(&mut reader, &mut log, most, &ended)?;
+            log.flush()
+        });
+        Copier { finish, thread }
+    }
+
+    /// The child has ended: copy what is left.
+    fn end(self) -> io::Result<()> {
+        self.finish
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.thread.thread().unpark();
+        self.thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the copy of the output panicked")))
+    }
+}
+
+/// A new named pipe at `path`: its read end, which does not block, and a write end. While
+/// that one is held, the reader sees no end before the child has opened the pipe.
+fn named_pipe(path: &Path) -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a NUL-terminated path; mkfifo reads it only.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut read = std::fs::File::options();
+    read.read(true).custom_flags(libc::O_NONBLOCK);
+    Ok((
+        read.open(path)?,
+        std::fs::File::options().write(true).open(path)?,
+    ))
+}
+
 /// A captured command's memory: Git's, with no time limit (as before it was recorded).
 const CAPTURE_MEM: u64 = 8 << 30;
 const CAPTURE_TIME: Duration = Duration::from_secs(1800);
@@ -291,9 +341,13 @@ pub struct Launch {
     released: bool,
     roots: Vec<PathBuf>,
     readable: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    offline: bool,
     profile: Profile,
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
+    /// The shell command that feeds the captured one, and its lines.
+    input: Option<(String, String)>,
     diagnostics: Option<PathBuf>,
     // Keep cap's scratch alive through the final sweep.
     temp: Option<PathBuf>,
@@ -446,6 +500,7 @@ impl Launcher {
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
             readable: readable.iter().map(|p| p.to_path_buf()).collect(),
             config_dir: None,
+            input: None,
             diagnostics: None,
             temp: None,
             unrecorded_temp: None,
@@ -455,7 +510,11 @@ impl Launcher {
                 let cgroups = r.cgroups.clone()?;
                 Some((cgroups, r.records.dir().to_owned()))
             }),
+            #[cfg(target_os = "linux")]
+            offline: what == "resource",
             profile: match what {
+                #[cfg(not(target_os = "linux"))]
+                "resource" => Profile::Source,
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
                 _ => Profile::Build,
@@ -809,6 +868,11 @@ pub(crate) fn new_nonce() -> io::Result<String> {
 fn copy(cmd: &Command) -> Command {
     let mut c = Command::new(cmd.get_program());
     c.args(cmd.get_args());
+    placed_as(c, cmd)
+}
+
+/// `c` with the environment and the directory of `cmd`.
+fn placed_as(mut c: Command, cmd: &Command) -> Command {
     for (k, v) in cmd.get_envs() {
         match v {
             Some(v) => c.env(k, v),
@@ -819,6 +883,16 @@ fn copy(cmd: &Command) -> Command {
         c.current_dir(d);
     }
     c
+}
+
+/// `cmd` with these lines ([`super::Lines`]), where a captured command has the gate's word
+/// on its standard input. The shell ends with its exit.
+fn feed(cmd: &Command, (script, lines): &(String, String)) -> Command {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", script, "sh", lines])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    placed_as(c, cmd)
 }
 
 /// Read one byte past the limit to distinguish an exact fit from a truncated answer.
@@ -1052,7 +1126,7 @@ impl Launch {
         log: &Path,
         cancel: &Cancel,
     ) -> StepRun {
-        self.piped(cmd, spec, log, cancel, u64::MAX)
+        self.piped(cmd, spec, log, cancel, u64::MAX, None)
     }
 
     /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
@@ -1061,10 +1135,99 @@ impl Launch {
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
     pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        self.piped(cmd, spec, log, cancel, PIPED_LOG_BYTES)
+        self.piped(cmd, spec, log, cancel, PIPED_LOG_BYTES, None)
     }
 
-    /// The log keeps at most `most` bytes. A log that cannot be written is an error.
+    /// [`Launch::run_piped`] for a command whose stdout is read as data (hgl-ai#8164):
+    /// `data` gets that alone. `log` gets what cap says, then the command's stderr.
+    pub(super) fn run_split(
+        mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        data: &Path,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
+        use std::io::Seek as _;
+        let prepared = (|| {
+            let file = std::fs::File::create(log)?;
+            let said = file.try_clone()?;
+            let tmp = tempfile::tempdir()?;
+            // The command opens this pipe itself, so it never holds the log. What it
+            // writes is bounded while it runs, and follows what cap says.
+            let pipe = tmp.path().join("stderr");
+            let (reader, writer) = named_pipe(&pipe)?;
+            self.roots.push(tmp.path().to_owned());
+            self.diagnostics = Some(pipe);
+            let errors = tempfile::tempfile()?;
+            let copier = Copier::start(reader, Box::new(errors.try_clone()?), PIPED_LOG_BYTES);
+            Ok::<_, io::Error>((file, said, tmp, writer, errors, copier))
+        })();
+        let (mut file, said, _tmp, writer, mut errors, copier) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                return StepRun {
+                    cap: Some(spec.mem_bytes),
+                    error: Some(format!("{}: {e}", log.display())),
+                    ..StepRun::default()
+                };
+            }
+        };
+        let said = Some(Box::new(said) as Box<dyn io::Write + Send>);
+        let mut r = self.piped(cmd, spec, data, cancel, PIPED_LOG_BYTES, said);
+        let copied = copier.end().and_then(|()| {
+            errors.rewind()?;
+            io::copy(&mut errors, &mut file)
+        });
+        drop(writer);
+        if let Err(e) = copied
+            && r.error.is_none()
+        {
+            r.error = Some(format!("the log is not whole: {}: {e}", log.display()));
+        }
+        r
+    }
+
+    /// [`Launch::run_split`] for a short answer: also returns the command's stdout, at most
+    /// 1 MiB of it. `log` ends with that stdout.
+    pub(super) fn run_query(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> (StepRun, String) {
+        use std::io::{Read as _, Seek as _};
+        let data = match tempfile::NamedTempFile::new() {
+            Ok(data) => data,
+            Err(e) => {
+                let run = StepRun {
+                    error: Some(format!("a file for the output: {e}")),
+                    ..StepRun::default()
+                };
+                return (run, String::new());
+            }
+        };
+        let mut r = self.run_split(cmd, spec, data.path(), log, cancel);
+        let answer = (|| {
+            let mut data = data.reopen()?;
+            let mut log = std::fs::File::options().append(true).open(log)?;
+            io::copy(&mut data, &mut log)?;
+            data.rewind()?;
+            let mut bytes = Vec::new();
+            data.take(1 << 20).read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+        })();
+        let answer = answer.unwrap_or_else(|e| {
+            r.error
+                .get_or_insert_with(|| format!("reading the output: {e}"));
+            String::new()
+        });
+        (r, answer)
+    }
+
+    /// `log` keeps at most `most` bytes. One that cannot be written is an error. What cap
+    /// says goes to `said`, or else to `log` too.
     fn piped(
         self,
         cmd: &Command,
@@ -1072,12 +1235,13 @@ impl Launch {
         log: &Path,
         cancel: &Cancel,
         most: u64,
+        said: Option<Box<dyn io::Write + Send>>,
     ) -> StepRun {
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
         };
-        let mut file = match std::fs::File::create(log) {
+        let file = match std::fs::File::create(log) {
             Ok(f) => f,
             Err(e) => {
                 r.error = Some(format!("{}: {e}", log.display()));
@@ -1086,7 +1250,7 @@ impl Launch {
         };
         // Both ends close on exec: the child gets only the write end, as its stdout and
         // stderr.
-        let (mut reader, writer) = match std::io::pipe() {
+        let (reader, writer) = match std::io::pipe() {
             Ok(p) => p,
             Err(e) => {
                 r.error = Some(format!("a pipe for the output: {e}"));
@@ -1097,38 +1261,26 @@ impl Launch {
             r.error = Some(format!("a pipe for the output: {e}"));
             return r;
         }
-        let err = match writer.try_clone() {
-            Ok(w) => w,
-            Err(e) => {
+        let err: Box<dyn io::Write + Send> = match (said, writer.try_clone()) {
+            (Some(said), _) => said,
+            (None, Ok(w)) => Box::new(w),
+            (None, Err(e)) => {
                 r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
-        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let copier = {
-            let finish = finish.clone();
-            #[cfg(target_os = "linux")]
-            let mounts = self.mounts.clone();
-            std::thread::spawn(move || {
-                #[cfg(target_os = "linux")]
-                if let Some(mounts) = mounts {
-                    use std::io::Write;
-                    let mut log = super::mounts::Log::new(file, mounts);
-                    copy_output(&mut reader, &mut log, most, &finish)?;
-                    return log.flush();
-                }
-                copy_output(&mut reader, &mut file, most, &finish)
-            })
+        #[cfg(target_os = "linux")]
+        let sink: Box<dyn io::Write + Send> = match self.mounts.clone() {
+            Some(mounts) => Box::new(super::mounts::Log::new(file, mounts)),
+            None => Box::new(file),
         };
+        #[cfg(not(target_os = "linux"))]
+        let sink = Box::new(file);
+        let copier = Copier::start(reader, sink, most);
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
-        let mut r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
-        finish.store(true, std::sync::atomic::Ordering::Release);
-        copier.thread().unpark();
-        let copied = copier
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("the copy of the output panicked")));
-        if let Err(e) = copied
+        let mut r = self.capped(cmd, spec, writer.into(), err, cancel, r);
+        if let Err(e) = copier.end()
             && r.error.is_none()
         {
             r.error = Some(format!("the log is not whole: {}: {e}", log.display()));
@@ -1230,6 +1382,10 @@ impl Launch {
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
         own_session(&mut gated);
+        #[cfg(target_os = "linux")]
+        if self.offline {
+            super::resource::offline::restrict(&mut gated);
+        }
         #[cfg(target_os = "linux")]
         if let Some(mounts) = &self.mounts
             && let Err(e) = mounts.install(&mut gated)
@@ -1383,8 +1539,19 @@ impl Launch {
         self
     }
 
+    /// The lines that the captured command takes.
+    pub(super) fn with_input(mut self, lines: super::Lines<'_>) -> Self {
+        let takes = lines.shell("\"$@\"");
+        let script = format!("lines=$1; shift; printf '%s\\n' \"$lines\" | {takes}");
+        let text = lines.text().trim_end_matches('\n');
+        self.input = Some((script, text.to_owned()));
+        self
+    }
+
     pub fn capture(self, cmd: &Command) -> io::Result<Output> {
         if self.recorded.is_none() {
+            let fed = self.input.as_ref().map(|input| feed(cmd, input));
+            let cmd = fed.as_ref().unwrap_or(cmd);
             return busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output());
         }
         self.git_output(cmd, 64 << 20, CAPTURE_TIME, &Cancel::default())
@@ -1443,7 +1610,10 @@ impl Launch {
         {
             self.readable.push(dir.to_owned());
         }
-        let (tmp, cmd) = self.configure_git(cmd, fetch || names(&["submodule"]))?;
+        let (tmp, mut cmd) = self.configure_git(cmd, fetch || names(&["submodule"]))?;
+        if let Some(input) = self.input.take() {
+            cmd = feed(&cmd, &input);
+        }
         let err = tmp.path().join("stderr");
         self.diagnostics = Some(err.clone());
         let mut file = tempfile::tempfile()?;
@@ -1947,6 +2117,25 @@ mod tests {
         let run = reply(own);
         assert!(run.launched.is_some() && run.error.is_none(), "{run:?}");
         assert_eq!(run.exit, Some(125));
+    }
+
+    /// hgl-ai#8164: the pipe has no end before the child opens it, and the copy is bounded.
+    #[test]
+    fn a_named_pipe_is_copied_up_to_its_bound() {
+        use std::io::{Read as _, Seek as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr");
+        let (reader, held) = named_pipe(&path).unwrap();
+        let mut log = tempfile::tempfile().unwrap();
+        let copier = Copier::start(reader, Box::new(log.try_clone().unwrap()), 8);
+        let mut child = std::fs::File::options().write(true).open(&path).unwrap();
+        child.write_all(b"tar: an error").unwrap();
+        copier.end().unwrap();
+        drop((held, child));
+        let mut text = String::new();
+        log.rewind().unwrap();
+        log.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "tar: an ");
     }
 
     #[test]

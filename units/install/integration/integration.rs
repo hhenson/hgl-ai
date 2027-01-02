@@ -6,11 +6,15 @@ mod forge;
 #[cfg(target_os = "linux")]
 #[path = "live/kept.rs"]
 mod kept;
+#[path = "live/mac_bootstrap.rs"]
+mod mac_bootstrap;
 #[path = "live/mac_host.rs"]
 mod mac_host;
 #[cfg(target_os = "linux")]
 #[path = "live/pairs.rs"]
 mod pairs;
+#[path = "../src/test_dirs.rs"]
+mod test_dirs;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+use test_dirs::{linux_host_dirs, private_dir};
 
 fn binary() -> PathBuf {
     std::env::var_os("HGL_INSTALL_TEST_BINARY")
@@ -63,6 +68,106 @@ fn ok(out: &Output) {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_helper_of_a_further_user_says_in_one_line_why_it_refuses() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let dir = OwnedDir::new("helper").unwrap();
+    let helper = dir.path().join("hgl-v3-seat");
+    // By a child: a sibling test's fork could hold a copy that this process writes open.
+    let copied = Command::new("/bin/cp").arg(binary()).arg(&helper).output();
+    ok(&copied.unwrap());
+    let said = |last: &[u8]| {
+        let out = Command::new(&helper)
+            .env_clear()
+            .args(["other", "places"])
+            .arg(OsStr::from_bytes(last))
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    // Whatever the home of this login is like, a call with no such runtime is refused.
+    let line = said(b"s3cret");
+    assert!(line.starts_with("hgl-v3-seat: refused "), "{line}");
+    assert!(line.ends_with('\n') && line.lines().count() == 1, "{line}");
+    assert!(!line.contains('/') && !line.contains("s3cret"), "{line}");
+    let expected = if unsafe { libc::geteuid() } == 0 {
+        "hgl-v3-seat: refused call root: the call: root may not make it\n"
+    } else {
+        "hgl-v3-seat: refused call encoding: the call: it has a word that is not UTF-8\n"
+    };
+    assert_eq!(said(b"s3cret\xff"), expected);
+}
+
+/// The faults are there before doctor starts.
+#[test]
+#[cfg(target_os = "macos")]
+fn doctor_starts_with_a_refused_queue_and_names_it() {
+    let row = |home: &Path, name: &str| -> String {
+        let out = run(home, &["doctor", "--json"], "");
+        assert_eq!(out.status.code(), Some(1));
+        for text in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(text).contains("s3cret"));
+        }
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = rows.as_array().unwrap().iter().find(|r| r["name"] == name);
+        let detail = row.unwrap_or_else(|| panic!("no {name}: {rows}"))["detail"].as_str();
+        detail.unwrap().to_owned()
+    };
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let wrong = "state unsure: queue-bridge is refused: unsafe queue: its mode is 0750, not 0700";
+
+    let f = Fixture::new();
+    let queue = f.home.join("queue-bridge");
+    chmod(&queue, 0o750);
+    assert_eq!(row(&f.home, "bridge queue"), wrong);
+    chmod(&queue, 0o700);
+    let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    chmod(&queue, 0o750);
+    assert_eq!(row(&f.home, "bridge service"), wrong);
+    // A present but invalid queue-scheduler still shows on a staged seat with no scheduler.
+    let scheduler = f.home.join("queue-scheduler");
+    private_dir(&scheduler).unwrap();
+    chmod(&scheduler, 0o750);
+    assert_eq!(
+        row(&f.home, "scheduler queue"),
+        "state unsure: queue-scheduler is refused: unsafe queue: its mode is 0750, not 0700"
+    );
+    fs::remove_dir(&scheduler).unwrap();
+    // A command that changes the home is refused as before.
+    let out = run(&f.home, &["install", "stage"], &stage);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("unsafe queue"),
+        "{said}"
+    );
+
+    let dir = OwnedDir::new("build-home").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    chmod(&home, 0o700);
+    for name in [
+        "bin",
+        "work",
+        "logs",
+        "cache",
+        "credentials",
+        "cargo",
+        "toolchain",
+        "queue-builder",
+        "queue-tester",
+    ] {
+        private_dir(&home.join(name)).unwrap();
+    }
+    write(&home.join("queue-tester/s3cret"), "");
+    assert_eq!(
+        row(&home, "tester queue"),
+        "state unsure: queue-tester is refused: it has an entry that is no request"
     );
 }
 
@@ -159,13 +264,16 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = OwnedDir::new("install").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let home = dir.path().canonicalize().unwrap();
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         let mac = cfg!(target_os = "macos");
         let base = if mac {
+            for name in ["bin", "logins", "bridge", "nats"] {
+                private_dir(&home.join(name)).unwrap();
+            }
             home.clone()
         } else {
-            home.join(".local/share/hgl-v3")
+            linux_host_dirs(&home).unwrap()
         };
         let file = if mac {
             home.join("host.toml")
@@ -173,25 +281,14 @@ impl Fixture {
             base.join("bridge/host.toml")
         };
         for name in [
-            "",
             "queue-bridge",
             "build",
             "test",
             "contracts",
-            "bin",
-            "logins",
             "credentials",
-            "nats",
             "nats/credentials",
-            "bridge",
         ] {
-            let path = base.join(name);
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&path)
-                .unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            private_dir(&base.join(name)).unwrap();
         }
         let creds = base.join(if mac {
             "credentials"
@@ -202,11 +299,9 @@ impl Fixture {
         write(&creds.join("bridge.one.cred"), &key.render());
         if !mac {
             let units = home.join(".config/systemd/user");
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&units)
-                .unwrap();
+            for name in [".config", ".config/systemd", ".config/systemd/user"] {
+                private_dir(&home.join(name)).unwrap();
+            }
             write(
                 &units.join("hgl-v3-bridge.service"),
                 include_str!("../tests/bridge.service"),
@@ -1075,8 +1170,20 @@ cat "$root/$VERSION/tree/unit.toml"
             profile(&f, app);
         }
         let top = f.home.join("by-root");
+        for sub in [
+            "",
+            "units",
+            "units/deploy",
+            "units/deploy/bin",
+            "release",
+            "release/units",
+            "release/units/deploy",
+        ] {
+            let dir = top.join(sub);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let put = |path: PathBuf, text: &str, mode: u32| {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
             write(&path, text);
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -1118,7 +1225,7 @@ cat "$root/$VERSION/tree/unit.toml"
 
         // As `install pair deploy` leaves it.
         let wants = f.home.join(".config/systemd/user/default.target.wants");
-        fs::create_dir_all(&wants).unwrap();
+        private_dir(&wants).unwrap();
         for app in ["deploy", "deploy-agent"] {
             symlink("x", wants.join(format!("hgl-v3-{app}-a.service"))).unwrap();
         }
@@ -1513,6 +1620,159 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     let own = f.registered("claude-b");
     let row: toml::Table = hgl_ai_kit::settings::load_from(&own, "login").unwrap();
     assert_eq!(row["login_dir"].as_bool(), Some(false));
+}
+
+// As seat-kimi: one native login, and a sign-in by a device code (hgl-ai#8025).
+#[test]
+fn a_seat_with_settings_of_its_own_is_staged_and_signs_in() {
+    let f = Fixture::new();
+    let describe: Value = serde_json::from_str(include_str!(
+        "../../../contracts/seat/cmd.seat.describe.v1.examples/ok/not-available.json"
+    ))
+    .unwrap();
+    let mut describe = describe["result"].clone();
+    describe["runtime"] = "kimi".into();
+    let device: Value = serde_json::from_str(include_str!(
+        "../../../contracts/seat/cmd.seat.login.v1.examples/ok/device.json"
+    ))
+    .unwrap();
+    // It signs in the account of its own table alone, as the real one does.
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+describe) echo '{describe}' ;;
+login)
+    account=$(sed -n 's/.*"account":"\([a-z0-9-]*\)".*/\1/p' "$3")
+    grep -q '"by":"device"' "$3"
+    if ! grep -qx "account = \"$account\"" '{}'; then
+        echo '{{"error":"not the account of this user"}}'
+        exit 1
+    fi
+    echo '{}'
+    echo secret-on-stderr >&2
+    echo '{}' | sed "s/claude-b/$account/" ;;
+*) exit 1 ;;
+esac
+"#,
+        f.file.display(),
+        device["lines"][0],
+        device["result"]
+    );
+    let table = f.stage("seat-kimi", &script);
+    let manifest = f.home.join("manifest");
+    let bare = fs::read_to_string(&manifest).unwrap();
+    let settings = "[program.seat-kimi.settings]\naccount='kimi-1'\n\
+                    [program.seat-kimi.settings.usage]\nmanaged='managed:kimi-code'\n\
+                    default_region='mainland'\n\
+                    regions=[{name='mainland',base='https://one.example/v1'},\
+                    {name='global',base='https://two.example/v1',oauth_host='https://auth.example'}]\n";
+    let stage = |settings: &str| {
+        run(
+            &f.home,
+            &["install", "stage"],
+            &format!("{table}{settings}"),
+        )
+    };
+    let refused = |out: Output, why: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(why), "{stderr}");
+    };
+    // A Mac's home has no host file before its first stage.
+    let host_file = || match fs::read(&f.file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("cannot read the host file: {e}"),
+    };
+    let before = host_file();
+    assert_eq!(before.is_none(), cfg!(target_os = "macos"));
+    // A manifest that declares nothing, then one that declares these two.
+    refused(stage(settings), "unexpected program settings");
+    assert_eq!(host_file(), before);
+    write(&manifest, &format!("{bare}settings=['account','usage']\n"));
+    refused(
+        stage("[program.seat-kimi.settings]\nprogram='/bin/sh'\n"),
+        "declares no setting \"program\"",
+    );
+    assert_eq!(host_file(), before);
+
+    ok(&stage(settings));
+    assert_ne!(host_file(), before);
+    let own = || f.host_tables()["seat-kimi"].clone();
+    let staged = own();
+    assert_eq!(staged["account"].as_str(), Some("kimi-1"));
+    assert_eq!(staged["host"].as_str(), Some("one"));
+    assert_eq!(staged["logins"].as_str(), f.base.join("logins").to_str());
+    let usage = &staged["usage"];
+    assert_eq!(usage["managed"].as_str(), Some("managed:kimi-code"));
+    assert_eq!(
+        usage["regions"][1]["oauth_host"].as_str(),
+        Some("https://auth.example")
+    );
+    // A later stage keeps them without the table.
+    ok(&stage(""));
+    assert_eq!(own(), staged);
+
+    refused(
+        f.login("kimi", "kimi-2", ""),
+        "login refused: not the account of this user",
+    );
+    assert!(!f.registered("kimi-2").exists());
+    let out = f.login("kimi", "kimi-1", "");
+    ok(&out);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("Open https://login.example/device\n"),
+        "{said}"
+    );
+    assert!(said.contains("Enter ABCD-EFGH\n"), "{said}");
+    for text in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(text).contains("secret-on-stderr"));
+    }
+    let row: toml::Table =
+        hgl_ai_kit::settings::load_from(&f.registered("kimi-1"), "login").unwrap();
+    assert_eq!(row["runtime"].as_str(), Some("kimi"));
+    assert_eq!(row["login_dir"].as_bool(), Some(false));
+    // The code is in no file that install keeps.
+    for file in [&f.file, &f.registered("kimi-1")] {
+        assert!(!fs::read_to_string(file).unwrap().contains("ABCD-EFGH"));
+    }
+}
+
+// Install names this seat nowhere, and the layout has no row for it.
+#[test]
+fn a_seat_that_install_does_not_know_is_staged_with_its_settings() {
+    let f = Fixture::new();
+    let table = f.stage("seat-next", "#!/bin/sh\nexit 0\n");
+    let manifest = f.home.join("manifest");
+    let bare = fs::read_to_string(&manifest).unwrap();
+    write(&manifest, &format!("{bare}settings=['region']\n"));
+    let stage = |settings: &str| {
+        let text = format!("{table}[program.seat-next.settings]\n{settings}\n");
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let out = stage("other='x'");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("declares no setting \"other\""),
+        "{stderr}"
+    );
+    ok(&stage("region='one'"));
+    let own = &f.host_tables()["seat-next"];
+    assert_eq!(own["region"].as_str(), Some("one"));
+    assert_eq!(own["host"].as_str(), Some("one"));
+    assert!(f.home.join(".local/bin/v3/bin/seat-next").is_file());
+    // Any other unit has to be in the layout.
+    let out = run(
+        &f.home,
+        &["install", "stage"],
+        &f.stage("next", "#!/bin/sh\nexit 0\n"),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("unknown unit"),
+        "{stderr}"
+    );
 }
 
 #[test]

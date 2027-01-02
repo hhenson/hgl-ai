@@ -4,7 +4,6 @@ use super::*;
 use crate::receiver::flow::identity;
 use crate::receiver::train::Landing;
 use crate::receiver::train::scope::RepositoryGate;
-use hgl_ai_kit::hub::key_token;
 
 pub(in crate::receiver::train) fn verify(
     cfg: &Config,
@@ -14,31 +13,32 @@ pub(in crate::receiver::train) fn verify(
     land: &Landing,
     tree: &str,
     repository: Option<&RepositoryGate>,
-) -> Result<Option<hub::Related>> {
+) -> Result<(Option<hub::Related>, std::collections::BTreeSet<String>)> {
     let (_, bounds) = land.evidence().context("missing scoped evidence")?;
-    let full = format!("{owner}/{}", tasks.repo);
-    let token = key_token(&tasks.repo).map_err(anyhow::Error::msg)?;
+    let canonical = tasks
+        .compile
+        .as_ref()
+        .map_or(tasks.repo.as_str(), |c| c.repo.as_str());
+    ensure!(!canonical.is_empty(), "missing canonical repository");
+    let full = format!("{owner}/{canonical}");
     let mut schemas = Contracts::built().ok().context("missing proof contracts")?;
     let mut related = None;
+    let mut compile_events = std::collections::BTreeSet::new();
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
         let inputs = land.inputs();
         let mut risks = Vec::new();
         for member in &inputs {
-            let subject = format!("$KV.doc_forge.risk.{token}.{}", member.pr);
-            let mut matches = bounds.iter().filter(|b| b.subject == subject);
-            let bound = matches.next().context("missing member risk")?;
-            ensure!(
-                bound.after > 0 && matches.all(|b| b == bound),
-                "ambiguous risk revision"
-            );
-            let data = source.exact(&bound.stream, &subject, bound.after).await?;
+            let bound = tasks.risk_for(bounds, canonical, member.pr)?;
+            let data = source
+                .exact(&bound.stream, &bound.subject, bound.after)
+                .await?;
             crate::receiver::unique::check(&data)?;
             let doc: Value = serde_json::from_slice(&data)
                 .ok()
                 .context("invalid risk record")?;
             ensure!(
-                schemas.check_value("doc.forge.risk.v1", &doc).is_empty(),
+                schemas.check_value("doc.forge.risk.v2", &doc).is_empty(),
                 "invalid risk document"
             );
             risk(
@@ -57,11 +57,20 @@ pub(in crate::receiver::train) fn verify(
         if let Some(all) = &mut related {
             // The issues whose labels the Forge facts cover.
             let issues = inputs.iter().flat_map(|member| member.issues);
-            all.extend(issues.map(|n| identity(&tasks.repo, *n)));
+            all.extend(issues.map(|n| identity(canonical, *n)));
         }
         if tasks.flow.is_some() {
             crate::receiver::flow::verify(&source, tasks, bounds, &risks, dir, cfg, &mut schemas)
                 .await?;
+        }
+        if let Some(proof) = &tasks.compile {
+            let Landing::Train(train) = land else {
+                anyhow::bail!("expected compile train")
+            };
+            compile_events = proof
+                .verify(&source, cfg, train, &mut schemas, &tasks.history)
+                .await?;
+            return Ok(());
         }
         // Unit mode already verifies every event and record in verify_all.
         let Some(gate) = repository else {
@@ -136,7 +145,7 @@ pub(in crate::receiver::train) fn verify(
             })
             .await
     })?;
-    Ok(related)
+    Ok((related, compile_events))
 }
 
 fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> {
@@ -144,7 +153,6 @@ fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> 
     let (_, repo) = full.split_once('/').context("missing owner")?;
     ensure!(
         doc["state"] == "read"
-            && read["complete"] == true
             && doc["repo"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(repo))
@@ -153,8 +161,14 @@ fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> 
             && read["full_repo"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(full)),
-        "risk record does not cover this PR"
+        "risk record does not cover PR #{pr} at this head"
     );
+    if read["complete"] != true {
+        if let Some(reason) = crate::adaptor::missing_label(doc) {
+            anyhow::bail!("{reason}");
+        }
+        anyhow::bail!("PR #{pr} has incomplete risk evidence");
+    }
     let task = read.get("task").context("missing risk task")?;
     ensure!(
         if task.is_null() {
@@ -176,6 +190,26 @@ fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_landing_refusal_identifies_the_member_and_the_unexplained_label() {
+        let doc = json!({"repo":"demo","pr":7587,"state":"read",
+            "read":{"complete":false,"full_repo":"acme/demo","head":"head",
+                "subjects":[{"full_repo":"acme/demo","number":7587,
+                    "transitions":{"state":"unknown","reason":
+                        crate::adaptor::UNACCOUNTED}}]},
+            "seen":{"whole":true,"labels":[{"full_repo":"acme/demo","number":7587,
+                "label":"tier-2","from":243260}]}});
+        let reason = risk(&doc, "acme/demo", 7587, 12, "head")
+            .unwrap_err()
+            .to_string();
+        assert!(reason.contains("PR #7587") && reason.contains("tier-2"));
+        assert!(reason.contains("owner add and remove"));
+        let other = risk(&doc, "acme/demo", 99, 12, "head")
+            .unwrap_err()
+            .to_string();
+        assert!(other.contains("PR #99") && !other.contains("tier-2"));
+    }
 
     #[test]
     fn a_task_is_bound_to_one_pr_and_an_absent_task_falls_back_to_that_pr() {

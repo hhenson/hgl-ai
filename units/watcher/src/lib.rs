@@ -1,17 +1,22 @@
 //! The v3 watcher unit (`units/watcher/`): looks for what is stuck and publishes
-//! `evt.watcher.stall.v2`.
+//! `evt.watcher.stall`. Public is what the program and the tests outside the crate call, so
+//! that the compiler reports the rest where it has no caller.
 
-pub mod checks;
+mod checks;
 pub mod command;
-pub mod disk;
-pub mod fleet_health;
-pub mod heartbeat;
+mod disk;
+mod fleet_health;
+mod heartbeat;
 pub mod ledger;
-pub mod readers;
-pub mod rules;
+mod readers;
+mod rules;
 pub mod schema;
 pub mod service;
-pub mod stall;
+mod stall;
+mod test_queue;
+#[cfg(test)]
+mod tests;
+mod turns;
 pub mod way;
 
-pub use service::{check_once, read_doc, start};
+pub use readers::Placements;

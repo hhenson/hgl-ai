@@ -2,16 +2,20 @@
 //! target follows from the change itself, before any recipe is read. A unit on main has
 //! the recipe there. The kit, the contracts and a unit that main does not have yet get
 //! the plan that main holds for them in `units/builder/plans/` (docs/recipes.md).
-use super::Lane;
+use super::{Lane, Told, checks::Judge};
 use crate::{
     Recipe,
-    exec::Workspace,
+    driver::known::{FOUND, no_verdict},
+    exec::{Cancel, Lines, Workspace},
     recipe::{Run, Step},
     unit::{self, CONTRACTS, KIT, REPOSITORY},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter::Peekable,
+};
 
 /// The change is not one of the unit that the request names. No retry changes that.
 #[derive(Debug, thiserror::Error)]
@@ -26,7 +30,10 @@ macro_rules! demand {
     };
 }
 
+mod shared;
 mod train;
+pub(super) use shared::Shared;
+use shared::Targets;
 
 /// The one target of a change, from the exit and the result of `checks change`.
 fn primary(exit: Option<i32>, result: &Value) -> Result<String, WrongTarget> {
@@ -109,6 +116,36 @@ fn unreviewed<'a>(steps: &[Step], own: &'a Files, plan: &Files) -> Option<(Strin
     })
 }
 
+const DIFF: [&str; 7] = [
+    "--no-replace-objects",
+    "diff-tree",
+    "-r",
+    "-z",
+    "--name-status",
+    "--no-renames",
+    "--ignore-submodules=none",
+];
+
+/// One change of a Git diff, up to the next commit or the end.
+fn sides<'a>(fields: &mut Peekable<impl Iterator<Item = &'a str>>) -> Result<Value> {
+    let (mut before, mut after) = (json!({}), json!({}));
+    while let Some(status) = fields.next_if(|field| crate::check_head(field).is_err()) {
+        let path = fields.next().context("invalid Git diff")?;
+        ensure!(
+            !path.contains(char::REPLACEMENT_CHARACTER),
+            "a changed path is not UTF-8"
+        );
+        ensure!(matches!(status, "A" | "D" | "M" | "T"), "invalid Git diff");
+        if status != "A" {
+            before[path] = "before".into();
+        }
+        if status != "D" {
+            after[path] = "after".into();
+        }
+    }
+    Ok(json!({"base":before,"tree":after}))
+}
+
 impl Lane {
     fn commit_files(&self, src: &str, rev: &str, dir: &str) -> Result<Files> {
         let args = ["--literal-pathspecs", "ls-tree", "-r", "-z", rev, "--", dir];
@@ -127,6 +164,14 @@ impl Lane {
         entries.collect()
     }
 
+    /// The raw bytes of a Git blob: [`Lane::git`] cuts the end of a text and decodes UTF-8.
+    pub(super) fn blob_bytes(&self, src: &str, object: &str) -> Result<Vec<u8>> {
+        let out = self.exec.git_bytes(src, &["cat-file", "blob", object]);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot read {object}");
+        Ok(out.stdout)
+    }
+
     /// A file as it is: [`Lane::git`] cuts the end of a text.
     pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
         let out = self.exec.git(src, &["cat-file", "blob", object]);
@@ -140,28 +185,40 @@ impl Lane {
     pub(super) fn check_target(
         &self,
         ws: &Workspace,
-        (unit, purpose): (&str, &str),
-        main: &str,
-        tree: &str,
-        judge: &super::checks::Judge,
+        (repo, unit, purpose): (&str, &str, &str),
+        (main, tree): (&str, &str),
+        judge: &Judge,
         tip: Option<(&str, Option<u64>)>,
+        (cancel, told): (&Cancel, Told<'_>),
     ) -> Result<bool> {
         let base = self.branched_at(ws, main)?;
-        let target = |from: &str, to: &str| -> Result<String> {
-            let request = self.change(&ws.src, from, to)?;
-            let (exit, result) = self.checks_change(ws, &judge.path, &request)?;
-            primary(exit, &result).map_err(|WrongTarget(why)| {
-                WrongTarget(format!("{why} (by {})", judge.name)).into()
+        let alone = || -> Result<Targets> {
+            told("prepare: target of the change");
+            let change = self.change(&ws.src, &base, tree)?;
+            Ok(Targets {
+                units: self.targets(ws, judge, &[change])?.into_iter().collect(),
+                train: false,
             })
         };
-        let train = match tip {
-            Some((head, pr)) => self.train_targets(&ws.src, &base, head, pr, target)?,
-            None => None,
-        };
-        let is_train = train.is_some();
-        let targets = match train {
-            Some(targets) => targets,
-            None => BTreeSet::from([target(&base, tree)?]),
+        let Targets {
+            units: targets,
+            train: is_train,
+        } = match tip {
+            // The tree is that of the tip, so each build of it has these targets.
+            Some((tip, pr)) => {
+                let question = shared::Question {
+                    base: base.clone(),
+                    tip: tip.to_owned(),
+                    pr,
+                    judge: judge.identity.to_string(),
+                };
+                let waits = || told("prepare: waits for the group's check");
+                self.gate_targets.get(&question, cancel, waits, || {
+                    let train = self.train_targets(ws, repo, (&base, tip, pr), judge, told)?;
+                    train.map_or_else(&alone, |units| Ok(Targets { units, train: true }))
+                })?
+            }
+            None => alone()?,
         };
         if targets.contains(unit) {
             return Ok(is_train);
@@ -178,41 +235,72 @@ impl Lane {
         Ok(is_train)
     }
 
+    /// The one target of each change, by the program that judges this build.
+    fn targets(&self, ws: &Workspace, judge: &Judge, changes: &[Value]) -> Result<Vec<String>> {
+        // A member's own change is mostly the one that its merge makes.
+        let mut requests: Vec<&Value> = Vec::new();
+        let mut of = Vec::new();
+        for change in changes {
+            let at = requests.iter().position(|r| *r == change);
+            of.push(at.unwrap_or(requests.len()));
+            if at.is_none() {
+                requests.push(change);
+            }
+        }
+        let answers = self.checks_changes(ws, &judge.path, &requests)?;
+        // No target all the same. It is asked for again, and the change is not blamed.
+        if let Some(newest) = &judge.outdated
+            && let Some((_, result)) = answers.iter().find(|(exit, _)| *exit == Some(FOUND))
+        {
+            let found = result["findings"][0]["message"].as_str();
+            let found = found.unwrap_or("no reason given");
+            anyhow::bail!("{}: {found}", no_verdict(&judge.name, newest));
+        }
+        let units = answers.iter().map(|(exit, result)| {
+            primary(*exit, result)
+                .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))
+        });
+        let units = units.collect::<Result<Vec<_>, _>>()?;
+        Ok(of.into_iter().map(|at| units[at].clone()).collect())
+    }
+
     /// The change between two trees as `cmd.checks.change.v1` takes it. Git names every
     /// changed path, a renamed one twice. The rule reads no text, so each text here only
     /// says which side has the file and that the two differ.
     pub(super) fn change(&self, src: &str, base: &str, tree: &str) -> Result<Value> {
-        let list = self.git(
-            src,
-            &[
-                "--no-replace-objects",
-                "diff-tree",
-                "-r",
-                "-z",
-                "--name-status",
-                "--no-renames",
-                "--ignore-submodules=none",
-                base,
-                tree,
-            ],
-        )?;
-        let (mut before, mut after) = (json!({}), json!({}));
-        let mut fields = list.split_terminator('\0');
-        while let Some(status) = fields.next() {
-            let path = fields.next().context("invalid Git diff")?;
-            ensure!(
-                !path.contains(char::REPLACEMENT_CHARACTER),
-                "a changed path is not UTF-8"
-            );
-            ensure!(matches!(status, "A" | "D" | "M" | "T"), "invalid Git diff");
-            if status != "A" {
-                before[path] = "before".into();
-            }
-            if status != "D" {
-                after[path] = "after".into();
-            }
+        let list = self.git(src, &[&DIFF[..], &[base, tree]].concat())?;
+        let mut fields = list.split_terminator('\0').peekable();
+        let change = sides(&mut fields)?;
+        ensure!(fields.next().is_none(), "invalid Git diff");
+        Ok(change)
+    }
+
+    /// [`Self::change`] for each commit from the other one beside it, in one command.
+    fn changes(&self, src: &str, commits: &[[&String; 2]]) -> Result<Vec<Value>> {
+        // Git compares the first commit with the second as if that was its parent.
+        let lines: Vec<_> = commits
+            .iter()
+            .map(|[to, from]| format!("{to} {from}"))
+            .collect();
+        let args = [&DIFF[..], &["--stdin", "--always"]].concat();
+        let list = self.git_lines(src, &args, Lines::Read(&lines.join("\n")))?;
+        let mut fields = list.split_terminator('\0').peekable();
+        let mut changes = Vec::new();
+        for [to, _] in commits {
+            ensure!(fields.next() == Some(to), "invalid Git diff");
+            changes.push(sides(&mut fields)?);
         }
-        Ok(json!({"base":before,"tree":after}))
+        ensure!(fields.next().is_none(), "invalid Git diff");
+        Ok(changes)
+    }
+
+    fn git_lines(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<String> {
+        let out = self
+            .exec
+            .git_input(src, args, lines)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot verify checkout ({})", args[1]);
+        Ok(out.stdout)
     }
 
     fn on_main(&self, src: &str, unit: &str, main: &str) -> Result<bool> {
@@ -223,7 +311,7 @@ impl Lane {
 
     /// Whether `unit` needs a reviewed plan. A unit whose recipe is missing on main is
     /// there all the same, and is no first unit.
-    pub(super) fn planned_by_main(
+    pub(crate) fn planned_by_main(
         &self,
         src: &str,
         repo: &str,
@@ -232,7 +320,7 @@ impl Lane {
     ) -> Result<bool> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         Ok(unit::is_area(unit)
-            || repo == unit::HOME && unit != REPOSITORY && !self.on_main(src, unit, main)?)
+            || self.cfg.is_judge(repo) && unit != REPOSITORY && !self.on_main(src, unit, main)?)
     }
 
     /// The plan that `main` holds for `unit`, once it is one that proves the whole unit.

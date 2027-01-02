@@ -177,6 +177,33 @@ async fn a_review_park_leads_with_allowance_when_the_same_account_is_full() {
     assert!(answering.findings().is_empty());
 }
 
+/// One account is spent and the other is held. The wait says the first, and the end of the
+/// hold gives the review to the second.
+#[tokio::test]
+async fn a_review_that_waits_for_an_allowance_goes_out_when_a_hold_beside_it_ends() {
+    let (mut p, unit, ctx, m) = asking_two_codex(9, |r| {
+        also_codex_c(r);
+        r["dispatch_hold"]["holds"] =
+            json!([{"id":1,"covers":{"kind":"account","account":"codex-c"},
+                "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+    })
+    .await;
+    exhaust(&p, &ctx, "codex-b", "all", 1).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "allowance").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+    })
+    .await;
+    let mut cleared = placed(&p, "rules-1", changed(0));
+    cleared.body["keys"] = json!(["dispatch_hold.1"]);
+    cleared.env.id = "rules-2".into();
+    inject(&p, &mut cleared);
+    asks_once(&p, &ctx, [&m, &cleared], "codex-c").await;
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 /// The spent account is the only one, or stands beside a full one.
 #[tokio::test]
 async fn a_reading_that_shows_room_asks_for_the_review_that_waits() {
@@ -472,12 +499,12 @@ async fn a_takeover_of_an_unconfirmed_head_starts_once_when_its_account_is_back(
 #[tokio::test]
 async fn a_restart_at_any_write_loses_no_wait_and_asks_once() {
     for (at_end, point, after) in [
-        (false, "doc.coordinator.pool", 0),
-        (false, "doc.coordinator.pool", 1),
+        (false, POOL, 0),
+        (false, POOL, 1),
         (false, "evt.coordinator.decision", 0),
         (false, "evt.coordinator.decision", 1),
-        (true, "doc.coordinator.pool", 0),
-        (true, "doc.coordinator.pool", 1),
+        (true, POOL, 0),
+        (true, POOL, 1),
         (true, "evt.coordinator.decision", 0),
         (true, "review-inbox", 0),
         (true, "review-inbox-ack", 0),
@@ -562,7 +589,7 @@ async fn asking_two_codex(
     (p, unit, ctx, m)
 }
 
-async fn exhaust(p: &Player, ctx: &Ctx, login: &str, scope: &str, hours: i64) {
+pub(in super::super) async fn exhaust(p: &Player, ctx: &Ctx, login: &str, scope: &str, hours: i64) {
     let now = ctx.hub.clock().now();
     let (key, _) = reading(ctx, login).await;
     revise(p, "usage", &key, |r| {
@@ -807,4 +834,226 @@ async fn a_landing_alert_does_not_replace_a_review_waiting_for_room() {
         assert_eq!(decisions(&p, "escalate").len(), 1);
     }
     keeps_contracts(&mut p, &unit);
+}
+
+/// A policy with a rule and a reviewer for each of these repositories, which is named
+/// after it and is NEON or SOL.
+fn by_repo(names: &[&str]) -> Value {
+    let mut policy = policy(14);
+    let mut rule = policy["rule"][0].clone();
+    rule["path"].as_array_mut().unwrap().truncate(1);
+    let mut rows = Vec::new();
+    for name in names {
+        rule["id"] = json!(name);
+        rule["when"] = json!({"repo":[name]});
+        rule["path"][0]["stage"][0]["reviewer"] = json!(name);
+        policy["reviewers"][name] = json!({"model":[NEON, SOL]});
+        rows.push(rule.clone());
+    }
+    policy["rule"] = json!(rows);
+    policy
+}
+
+/// demo#12 waits for either account. While other#77 picks a reviewer,
+/// only a change affecting demo's claim should divert it from codex-b.
+#[tokio::test]
+async fn a_competing_repository_can_narrow_its_claim_during_a_pick() {
+    for (repo, saved) in [
+        ("demo", false),
+        ("third", false),
+        ("demo", true),
+        ("third", true),
+    ] {
+        let (p, unit, ctx, first) = asking_two_codex(1, |r| {
+            r["mix"] = json!([
+                {"role":"review","class":"complex","models":[
+                    {"model":NEON,"accounts":["codex-b"]},
+                    {"model":SOL,"accounts":["codex-c"]}
+                ]},
+                {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]}
+            ]);
+            r["review"] = by_repo(&["demo", "other", "third"]);
+        }).await;
+        exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+        exhaust(&p, &ctx, "codex-c", SOL, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        waits(&p, &ctx, &first, "allowance").await;
+        assert_eq!(
+            wait_entry(&ctx, 12).await["waiting"]["review"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let worker = json!({"kind":"worker","role":"impl","repo":"other","issue":77});
+        p.connect("bridge.host-a")
+            .doc_create(
+                "doc.bridge.seat.worker.impl.other.77",
+                json!({"seat":worker,"repo":"other","issue":77,"bindings":[
+                {"number":1,"host":"host-a","account":"claude-a","model":"model-a"}]}),
+            )
+            .await
+            .unwrap();
+        labels(&p, &ctx, 30, "other", 77, "sensitive").await;
+        let mut second = prepare_pr_in(&p, &ctx, "other", 77, 41).await;
+        p.clock.advance(chrono::Duration::hours(1));
+        inject(&p, &mut second);
+
+        let rules = p.connect("rules");
+        let key = "doc.rules.rules";
+        let mut doc = rules.doc_get(key).await.unwrap().unwrap();
+        let old = doc.revision;
+        let point: altered::Call = if saved {
+            |name, value| {
+                name == POOL
+                    && row::within(value)["task"]["repo"] == "other"
+                    && row::within(value)["routing"]["review"]["bind"] == true
+            }
+        } else {
+            |name, revision| name == "doc.rules.rules" && revision.is_number()
+        };
+        let racing = altered::during(
+            &ctx,
+            point,
+            Box::pin(async move {
+                if saved {
+                    // Narrow the rule to SOL after the order is saved. The
+                    // same NEON pick still fits, but needs fresh approval.
+                    let index = if repo == "demo" { 0 } else { 2 };
+                    doc.value["review"]["rule"][index]["path"][0]["stage"][0]["reviewer"] =
+                        json!("sol");
+                } else {
+                    doc.value["review"]["reviewers"][repo]["model"] = json!([NEON]);
+                }
+                rules.doc_update(key, doc.value, old).await.unwrap();
+            }),
+        );
+        give(&racing, &second).await;
+        let new = ctx.hub.doc_get(key).await.unwrap().unwrap().revision;
+        assert_ne!(old, new);
+        let reviews = decisions(&p, "review");
+        assert_eq!(reviews.len(), 1);
+        let revision = if repo == "demo" { new } else { old };
+        let account = if repo == "demo" && !saved {
+            "codex-c"
+        } else {
+            "codex-b"
+        };
+        assert_eq!(reviews[0].body["binding"]["account"], account, "{repo}");
+        assert!(
+            reviews[0].body["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("rules r{}:", revision.0))
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// demo#12 waits for either account, so demo#77 can start on codex-b. Once the policy
+/// leaves demo#12 that account alone, it is kept for it, also where the policy is written
+/// while the pick of demo#77 reads it (#8334).
+#[tokio::test]
+async fn a_claim_that_narrows_during_an_admission_keeps_its_account() {
+    for narrows in [false, true] {
+        let (p, unit, ctx, m) = asking_two_codex(1, |r| {
+            let offer = |role: &str, class: &str, model: &str, account: &str| {
+                json!({"role":role,"class":class,"models":[{"model":model,"accounts":[account]}]})
+            };
+            r["mix"] = json!([
+                offer("review", "complex", NEON, "codex-b"),
+                offer("review", "complex", SOL, "codex-c"),
+                offer("impl", "complex", "model-a", "claude-a"),
+                offer("impl", "standard", "model-a", "codex-b"),
+                offer("review", "standard", NEON, "claude-b"),
+            ]);
+            r["review"] = by_repo(&["demo"]);
+        })
+        .await;
+        exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+        exhaust(&p, &ctx, "codex-c", SOL, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        waits(&p, &ctx, &m, "allowance").await;
+        p.clock.advance(chrono::Duration::hours(1));
+
+        let mut second = queued(&p, 30, 77).await;
+        second.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+        if narrows {
+            let policy_read: altered::Call =
+                |name, revision| name == "doc.rules.rules" && revision.is_number();
+            let d = crate::review::routing::landing::lands();
+            altered::change_rules_during(&p, &ctx, &d, &second, policy_read, |r| {
+                r["review"]["reviewers"]["demo"]["model"] = json!([NEON]);
+            })
+            .await;
+            assert!(crate::room::assigned(&p).is_empty());
+            let why = parks(&p).pop().unwrap().body["reason"].clone();
+            let why = why.as_str().unwrap();
+            assert!(why.contains("held for demo#12 review"), "{why}");
+        } else {
+            give(&ctx, &second).await;
+            assert_eq!(crate::room::assigned(&p), [77]);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The policy takes NEON first, and SOL by another path. A review that went to SOL while
+/// the account of NEON was away is routed again once that is back (#8287).
+#[tokio::test]
+async fn a_review_goes_back_to_an_earlier_path_whose_account_is_back() {
+    for signs_out in [true, false] {
+        let (p, unit, ctx, m) = asking_two_codex(2, |r| {
+            let offer = |model: &str, account: &str| {
+                json!({"role":"review","class":"complex",
+                    "models":[{"model":model,"accounts":[account]}]})
+            };
+            r["mix"] = json!([offer(NEON, "codex-b"), offer(SOL, "codex-c")]);
+        })
+        .await;
+        let d = crate::review::routing::landing::lands();
+        let handle = async |m: &Message| {
+            d.kept.take_judged();
+            assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+            d.kept.take_judged().routed
+        };
+        if signs_out {
+            let out = placed(&p, "out-b", read_login(0, "host-b", "codex-b", false));
+            handle(&out).await;
+        } else {
+            exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+        }
+        let answering = p.answer_requests(&unit).await;
+        handle(&m).await;
+        let bound = all(&p, "req.bridge.bind").remove(0);
+        assert_eq!(bound.body["account"], "codex-c");
+        bridge_wrote(&p, &bound).await;
+        let mut seq = 3000;
+        let mut round = async || {
+            seq += 1;
+            handle(&closed_group::recheck(seq)).await
+        };
+        for _ in 0..3 {
+            round().await;
+        }
+        assert_eq!(round().await, 0);
+        assert_eq!(asks(&p).len(), 1);
+
+        if signs_out {
+            revise(&p, "coordinator", "doc.coordinator.allowances", |d| {
+                for entry in d["logins"].as_array_mut().unwrap() {
+                    entry["signed_in"] = json!(true);
+                }
+            })
+            .await;
+        } else {
+            p.clock.advance(chrono::Duration::hours(1));
+        }
+        assert!(round().await > 0);
+        let binds = all(&p, "req.bridge.bind");
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[1].body["account"], "codex-b");
+        assert!(answering.findings().is_empty());
+    }
 }

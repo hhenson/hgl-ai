@@ -5,8 +5,8 @@
 //!    supervisor reads it through a handle, following no link, and copies it into the
 //!    run directory. It checks the SHA-256 on the way. A mismatch stops the build
 //!    before anything parses the archive.
-//! 2. A list child, the same `tar` without network, lists the archive. The supervisor
-//!    refuses it before extraction for entry types other than file, directory, link
+//! 2. A list child, the same `tar` without network, lists the archive. Its stdout alone
+//!    is the listing: cap writes messages of its own to stderr. The supervisor refuses it before extraction for entry types other than file, directory, link
 //!    and hard link, for names that are absolute or climb with `..`, for a link line
 //!    whose name and target cannot be told apart, and when the archive exceeds
 //!    [`LIMITS`]. Entries count the parent directories tar creates for a name the
@@ -29,8 +29,9 @@
 //!   builder can, so no extracted tree is shared. The verified archive is cached and
 //!   checked again on every use (a modified one is fetched again). Each build extracts
 //!   a fresh tree into a directory it [claims](claim) in its build directory, with its
-//!   run directories, so the move stays on one filesystem. The claim lasts as long as
-//!   the build; a later build removes the directories of builds that ended.
+//!   run directories, so the move stays on one filesystem. Its name follows from the
+//!   digest, as a compiler cache keys on the path. The claim lasts as long as the
+//!   build; a later build removes the directories of builds that ended.
 //!
 //! On a profiled macOS builder, the children run under the fetch profile with only
 //! their run directory, which is also their work root: not the checkout. The
@@ -47,7 +48,7 @@ use crate::recipe::{Source, source_var};
 /// The largest archive staged.
 pub(crate) const ARCHIVE_BYTES: u64 = 1 << 30;
 /// The bounds of an extracted tree.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// Entries, the parent directories tar creates included.
     pub entries: usize,
@@ -66,6 +67,10 @@ pub(crate) const LIMITS: Limits = Limits {
 /// The longest listing read. The runner keeps 64 MiB of a child's output, so a
 /// listing it cut short is refused here.
 const LISTING_BYTES: u64 = 32 << 20;
+/// The file in the run directory that takes the list child's stdout, and nothing else.
+const LISTING_FILE: &str = "listing";
+/// The most bytes of a refused listing line that the error quotes.
+const QUOTED_BYTES: usize = 160;
 /// The most links followed resolving one link's target, as the kernel's limit.
 const LINK_HOPS: usize = 40;
 
@@ -80,8 +85,25 @@ pub(crate) enum Phase {
     Extract,
 }
 
-/// Runs a source child: its command, its log, its run directory and its phase.
+/// Runs a source child, as [`run_child`] does: its command, its log, its run directory and
+/// its phase.
 pub(crate) type Runner<'a> = dyn FnMut(&Command, &Path, &Path, Phase) -> StepRun + 'a;
+
+/// Run a source child. The log gets all that it and cap write, but for the stdout of
+/// [`Phase::List`], which goes to the run directory's [`LISTING_FILE`].
+pub(super) fn run_child(
+    launch: super::launch::Launch,
+    cmd: &Command,
+    spec: crate::cap::CapSpec,
+    (log, run): (&Path, &Path),
+    phase: Phase,
+    cancel: &Cancel,
+) -> StepRun {
+    match phase {
+        Phase::List => launch.run_split(cmd, spec, &run.join(LISTING_FILE), log, cancel),
+        Phase::Download | Phase::Extract => launch.run_piped(cmd, spec, log, cancel),
+    }
+}
 
 /// How the children are made, and the bounds of what they extract.
 pub(crate) struct Tools {
@@ -283,7 +305,13 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let bad = |why: &str| Err(format!("the archive's listing, line {}: {why}", i + 1));
+        let bad = |why: &str| {
+            Err(format!(
+                "the archive's listing, line {}: {why}: \"{}\"",
+                i + 1,
+                crate::redact::single_line(line, QUOTED_BYTES)
+            ))
+        };
         let spans = leading_fields(line, 8);
         let t: Vec<&str> = spans.iter().map(|&(a, b)| &line[a..b]).collect();
         // GNU: mode owner/group size date time name; bsdtar: mode links owner group
@@ -666,6 +694,11 @@ pub(crate) fn download_log(name: &str) -> String {
     format!("fetch-download-{name}.log")
 }
 
+/// The log of the listing of source `name`, without the listing.
+pub(crate) fn list_log(name: &str) -> String {
+    format!("fetch-list-{name}.log")
+}
+
 /// The extraction log of source `name` in a build's log directory.
 pub(crate) fn extract_log(name: &str) -> String {
     format!("fetch-extract-{name}.log")
@@ -703,6 +736,11 @@ pub(crate) fn stage(
         }
         let log = log_dir.join(download_log(&s.name));
         let staged = if archives_fd.is_none() && is_dir(&dir_fd, &s.sha256)? {
+            if tools.limits != LIMITS {
+                let tree = open_dir(&dir.join(&s.sha256))?;
+                walk(&tree, &mut Vec::new(), &mut Walk::default(), &tools.limits)
+                    .map_err(|why| format!("source {}: {why}", s.name))?;
+            }
             "cached"
         } else {
             let ex = runs.create()?;
@@ -745,6 +783,36 @@ pub(crate) fn stage(
             source_var(&s.name),
             dir.join(&s.sha256).display().to_string(),
         ));
+    }
+    Ok(out)
+}
+
+/// Each source's variable and directory, from `stage_one` for the first of each digest.
+/// Sources that pin one archive share its tree, and the log of each later one names the
+/// first.
+pub(crate) fn per_digest(
+    sources: &[Source],
+    log_dir: &Path,
+    mut stage_one: impl FnMut(&Source) -> Result<Vec<(String, String)>, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut trees = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for s in sources {
+        if let Some((first, tree)) = trees.get(&s.sha256) {
+            note(
+                &log_dir.join(download_log(&s.name)),
+                &format!(
+                    "{}: shares the tree of {first}, sha256 {}",
+                    s.name, s.sha256
+                ),
+            );
+            out.push((source_var(&s.name), String::clone(tree)));
+            continue;
+        }
+        let staged = stage_one(s)?;
+        let tree = staged.first().map(|(_, tree)| tree.clone());
+        trees.extend(tree.map(|tree| (&s.sha256, (&s.name, tree))));
+        out.extend(staged);
     }
     Ok(out)
 }
@@ -805,15 +873,18 @@ fn unpack(
     for d in ["home", "tree"] {
         std::fs::create_dir(ex.join(d)).map_err(|e| format!("the run directory: {e}"))?;
     }
-    let listing = ex.join("listing");
-    let r = runner(&tools.list(ex), &listing, ex, Phase::List);
-    if let Some(why) = super::fetch::failure(&r, &listing) {
-        return Err(format!("listing the archive: {why}"));
+    let log = log_dir.join(list_log(&s.name));
+    let r = runner(&tools.list(ex), &log, ex, Phase::List);
+    if let Some(why) = super::fetch::failure(&r, &log) {
+        return Err(format!(
+            "listing the archive: {why} (log {})",
+            list_log(&s.name)
+        ));
     }
     let mut text = String::new();
     open_regular(
         &open_dir(ex)?,
-        "listing",
+        LISTING_FILE,
         LISTING_BYTES - 1,
         "the archive's listing",
     )?
@@ -865,9 +936,9 @@ pub(crate) fn archive_dir(sources: &Path) -> Result<PathBuf, String> {
     Ok(archives)
 }
 
-/// One build's own source directory, `<base>/b-<random>/`: its trees, and under
-/// `runs/` its run directories, on the trees' filesystem. A lock on `hold` marks it
-/// live; drop `hold` when the build's steps have finished.
+/// One build's own directory for one source, `<base>/b-<digest prefix>-<n>/`: its tree,
+/// and under `runs/` its run directories, on the tree's filesystem. A lock on `hold`
+/// marks it live; drop `hold` when the build's steps have finished.
 pub(crate) struct Claim {
     pub dir: PathBuf,
     pub runs: PathBuf,
@@ -885,33 +956,46 @@ impl Drop for Hold {
     }
 }
 
-/// Claim a source directory in `base`, first removing those no live build holds
-/// (builds that ended, an earlier layout). Two builds sharing `base` never share or
-/// remove each other's.
-pub(crate) fn claim(base: &Path) -> Result<Claim, String> {
-    claim_with(base, &mut || {})
+/// Claim a directory in `base` for the source `sha256`, first removing those no live
+/// build holds (builds that ended, an earlier layout). Two builds sharing `base` never
+/// share or remove each other's. The name is the same in each build that has `base` to
+/// itself (hgl-ai#7522): `n` is 0 unless a live claim of the same source has it.
+pub(crate) fn claim(base: &Path, sha256: &str, cancel: &Cancel) -> Result<Claim, String> {
+    claim_with(base, sha256, cancel, &mut || {})
 }
 
 /// [`claim`], running `created` between making a directory and opening it: the
 /// window another build's prune can remove it in.
-fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
+fn claim_with(
+    base: &Path,
+    sha256: &str,
+    cancel: &Cancel,
+    created: &mut dyn FnMut(),
+) -> Result<Claim, String> {
     use rustix::fs::{AtFlags, FlockOperation, Mode, flock, fstat, openat, statat};
     std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
-    let bfd = open_dir(base)?;
-    prune(&bfd);
-    for _ in 0..8 {
-        let dir = tempfile::Builder::new()
-            .prefix("b-")
-            .tempdir_in(base)
-            .map(|d| d.keep())
-            .map_err(|e| format!("a source directory in {}: {e}", base.display()))?;
-        let name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("a source directory without a name")?
-            .to_owned();
+    // One claim at a time in `base`. Another claim's prune would otherwise hold or remove
+    // this one's new directory, and which name a build gets would depend on that.
+    let base_lock = lock_dir(open_dir(base)?, true, cancel)?;
+    let bfd = &base_lock.0;
+    prune(bfd);
+    let prefix = &sha256[..sha256.len().min(12)];
+    let mut n = 0;
+    // A builder from before the lock on `base` can still prune at any time.
+    for _ in 0..64 {
+        let name = format!("b-{prefix}-{n}");
+        let dir = base.join(&name);
+        match rustix::fs::mkdirat(bfd, name.as_str(), Mode::RWXU) {
+            Ok(()) => {}
+            // A live claim, or a directory that could not be removed.
+            Err(rustix::io::Errno::EXIST) => {
+                n += 1;
+                continue;
+            }
+            Err(e) => return Err(format!("a source directory {}: {e}", dir.display())),
+        }
         created();
-        let hold = match openat(&bfd, name.as_str(), DIR, Mode::empty()) {
+        let hold = match openat(bfd, name.as_str(), DIR, Mode::empty()) {
             Ok(hold) => hold,
             // Another build's prune removed it before it was locked (hgl-ai#863
             // review 5914): make another.
@@ -926,7 +1010,7 @@ fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
         }
         // A build that pruned it before the lock removed it: the handle is not `name`.
         let st = fstat(&hold).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let same = statat(&bfd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+        let same = statat(bfd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino));
         if !same {
             continue;
@@ -943,6 +1027,133 @@ fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
         "{}: no source directory could be claimed",
         base.display()
     ))
+}
+
+fn lock_dir(fd: Fd, exclusive: bool, cancel: &Cancel) -> Result<Hold, String> {
+    use rustix::fs::{FlockOperation, flock};
+    let op = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    super::ResourceWait::unbounded("source cache", cancel).until(
+        || match rustix::io::retry_on_intr(|| flock(&fd, op)) {
+            Ok(()) => Ok(Some(())),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(e) => Err(e.into()),
+        },
+    )?;
+    Ok(Hold(fd))
+}
+
+// Serialize entry on the parent, releasing it as soon as the store is
+// locked. A waiting trimmer closes entry to new stagers while earlier
+// ones finish. Reader locks are independent and never wait on this gate.
+pub(crate) fn store_lock(path: &Path, exclusive: bool, cancel: &Cancel) -> Result<Hold, String> {
+    use rustix::fs::{Mode, openat};
+    let dir = open_dir(path)?;
+    let gate = openat(&dir, "..", DIR, Mode::empty()).map_err(|e| e.to_string())?;
+    let _gate = lock_dir(gate, true, cancel)?;
+    lock_dir(dir, exclusive, cancel)
+}
+
+pub(super) fn staging(path: &Path, cancel: &Cancel) -> Result<Hold, String> {
+    store_lock(path, false, cancel)
+}
+
+pub(super) fn readers(
+    path: &Path,
+    sources: &[Source],
+    cancel: &Cancel,
+) -> Result<Vec<Hold>, String> {
+    sources
+        .iter()
+        .map(|s| lock_dir(open_dir(&path.join(&s.sha256))?, false, cancel))
+        .collect()
+}
+
+pub(super) fn trim(path: &Path, budget: u64, cancel: &Cancel) -> Result<(), String> {
+    let store = store_lock(path, true, cancel)?;
+    let legacy = open_legacy_archives(path);
+    trim_locked(&store, legacy.as_ref(), budget, |dir| {
+        crate::cache::remove_at(dir, c".evicting").map_err(|e| e.to_string())
+    })
+}
+
+fn trim_locked(
+    store: &Hold,
+    legacy: Option<&Fd>,
+    budget: u64,
+    clear: impl Fn(&Fd) -> Result<(), String>,
+) -> Result<(), String> {
+    use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, flock, openat, statat};
+    let mut entries = Vec::new();
+    let mut total = 0u128;
+    // Evict legacy copies first, including the duplicate after promotion.
+    let dirs = [legacy, Some(&store.0)];
+    for (index, dir) in dirs.iter().copied().enumerate() {
+        let Some(dir) = dir else { continue };
+        if kind(dir, ".evicting")?.is_some() {
+            clear(dir)?;
+        }
+        let items = rustix::fs::Dir::read_from(dir).map_err(|e| e.to_string())?;
+        for item in items {
+            let item = item.map_err(|e| e.to_string())?;
+            let name = item.file_name();
+            let bytes = name.to_bytes();
+            if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| e.to_string())?;
+            let kind = FileType::from_raw_mode(st.st_mode);
+            let size = match kind {
+                FileType::RegularFile => st.st_size as u64,
+                FileType::Directory => {
+                    let tree = openat(dir, name, DIR, Mode::empty()).map_err(|e| e.to_string())?;
+                    let mut measured = Walk::default();
+                    walk(&tree, &mut Vec::new(), &mut measured, &LIMITS)?;
+                    // Charge a stat record per entry, including the tree root.
+                    let metadata = (measured.entries.len() + 1) * std::mem::size_of_val(&st);
+                    measured.bytes + metadata as u64
+                }
+                _ => continue,
+            };
+            total += u128::from(size);
+            entries.push((
+                index,
+                st.st_mtime,
+                name.to_owned(),
+                size,
+                kind == FileType::Directory,
+            ));
+        }
+    }
+    entries.sort_unstable();
+    for (index, _, name, size, tree) in entries {
+        if total <= u128::from(budget) {
+            break;
+        }
+        let dir = dirs[index].expect("listed store");
+        if tree {
+            let fd = openat(dir, name.as_c_str(), DIR, Mode::empty()).map_err(|e| e.to_string())?;
+            match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => (),
+                Err(rustix::io::Errno::WOULDBLOCK) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+            let _held = Hold(fd);
+            // One eviction at a time under the store lock. An interrupted
+            // removal leaves only this unpublished name.
+            rustix::fs::renameat(dir, name.as_c_str(), dir, c".evicting")
+                .map_err(|e| e.to_string())?;
+            clear(dir)?;
+        } else {
+            rustix::fs::unlinkat(dir, name.as_c_str(), AtFlags::empty())
+                .map_err(|e| e.to_string())?;
+        }
+        total -= u128::from(size);
+    }
+    Ok(())
 }
 
 /// Remove each directory in `base` whose lock is free: its build has ended.
@@ -1051,13 +1262,13 @@ mod tests {
         bytes: &'a [u8],
         seen: &'a RefCell<Vec<Phase>>,
     ) -> impl FnMut(&Command, &Path, &Path, Phase) -> StepRun + 'a {
-        move |_, log, run, phase| {
+        move |_, _, run, phase| {
             seen.borrow_mut().push(phase);
             match phase {
                 Phase::Download => fs::write(run.join("archive"), bytes).unwrap(),
                 Phase::List => {
                     assert_eq!(fs::read(run.join("archive")).unwrap(), bytes);
-                    fs::write(log, LISTING).unwrap();
+                    fs::write(run.join(LISTING_FILE), LISTING).unwrap();
                 }
                 Phase::Extract => {
                     let top = run.join("tree/date-3.0.4");
@@ -1088,7 +1299,11 @@ mod tests {
         build: &str,
         runner: &mut Script<'_>,
     ) -> Result<(Vec<(String, String)>, Claim), String> {
-        let c = claim(&f.dir.path().join(build).join("hgl-ai-sources"))?;
+        let c = claim(
+            &f.dir.path().join(build).join("hgl-ai-sources"),
+            &sum(ARCHIVE),
+            &Cancel::default(),
+        )?;
         let env = stage(
             &[date()],
             &Store::PerBuild {
@@ -1116,6 +1331,72 @@ mod tests {
 
     fn log(f: &Fixture) -> String {
         fs::read_to_string(f.logs.join("fetch-download-date.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn interrupted_eviction_cannot_leave_a_cache_hit() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        let tree = f.shared.join(date().sha256);
+        let retired = f.shared.join(".evicting");
+        let locked = store_lock(&f.shared, true, &Cancel::default()).unwrap();
+        let result = trim_locked(&locked, None, 0, |_| {
+            assert!(!tree.exists());
+            fs::remove_file(retired.join("date-3.0.4/CMakeLists.txt")).unwrap();
+            Err("interrupted".into())
+        });
+        assert_eq!(result.unwrap_err(), "interrupted");
+        drop(locked);
+        seen.borrow_mut().clear();
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            [Phase::Download, Phase::List, Phase::Extract]
+        );
+        trim(&f.shared, u64::MAX, &Cancel::default()).unwrap();
+        assert!(!retired.exists());
+        assert!(tree.join("date-3.0.4/CMakeLists.txt").is_file());
+    }
+
+    #[test]
+    fn zero_length_entries_still_cost_space() {
+        let f = fixture();
+        let tree = f.shared.join(date().sha256);
+        fs::create_dir_all(tree.join("empty")).unwrap();
+        fs::write(tree.join("file"), []).unwrap();
+        trim(&f.shared, 0, &Cancel::default()).unwrap();
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn a_source_budget_reclaims_only_idle_digests() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        shared(&f, &mut scripted(ARCHIVE, &seen)).unwrap();
+        let tree = f.shared.join(date().sha256);
+        let first = readers(&f.shared, &[date()], &Cancel::default()).unwrap();
+        let last = readers(&f.shared, &[date()], &Cancel::default()).unwrap();
+        drop(first);
+        trim(&f.shared, 0, &Cancel::default()).unwrap();
+        assert!(tree.exists());
+        drop(last);
+        trim(&f.shared, 0, &Cancel::default()).unwrap();
+        assert!(!tree.exists());
+
+        let _build = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
+        let archive = f.archives.join(date().sha256);
+        let stale = f.archives.join(sum(b"stale"));
+        fs::write(&stale, b"stale").unwrap();
+        let first = staging(&f.archives, &Cancel::default()).unwrap();
+        let last = staging(&f.archives, &Cancel::default()).unwrap();
+        drop(first);
+        assert!(archive.exists() && stale.exists());
+        drop(last);
+        trim(&f.archives, ARCHIVE.len() as u64, &Cancel::default()).unwrap();
+        assert!(!(archive.exists() && stale.exists()));
+        trim(&f.archives, 0, &Cancel::default()).unwrap();
+        assert!(!archive.exists() && !stale.exists());
     }
 
     /// The shared store: the first build downloads, lists, extracts and publishes; the
@@ -1221,8 +1502,14 @@ mod tests {
         );
         assert_eq!(fs::read(f.archives.join(&digest)).unwrap(), ARCHIVE);
 
+        trim(&f.archives, ARCHIVE.len() as u64, &Cancel::default()).unwrap();
+        assert!(f.archives.join(&digest).exists());
+        assert!(!legacy.join(&digest).exists());
+        fs::write(legacy.join(sum(b"older")), b"older").unwrap();
+        trim(&f.archives, 0, &Cancel::default()).unwrap();
+        assert!(entries(&legacy).is_empty() && entries(&f.archives).is_empty());
+
         // Tampered legacy archive is rejected, removed, and never promoted.
-        fs::remove_file(f.archives.join(&digest)).unwrap();
         fs::write(legacy.join(&digest), b"tampered").unwrap();
         seen.borrow_mut().clear();
         let err = per_build(&f, "upgrade-bad", &mut offline)
@@ -1281,11 +1568,15 @@ mod tests {
             "project(date)\n"
         );
 
-        // A has ended: the next build removes its directory, not B's.
+        // A has ended: the next build removes its directory, not B's, and gets its name.
         drop(a_claim);
         let seen = RefCell::new(Vec::new());
-        let (_, c_claim) = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
-        assert!(!a_claim_dir(&a_tree).exists());
+        let (c, c_claim) = per_build(&f, "build", &mut scripted(ARCHIVE, &seen)).unwrap();
+        assert_eq!(Path::new(&c[0].1), a_tree);
+        assert_eq!(
+            fs::read_to_string(a_tree.join("date-3.0.4/CMakeLists.txt")).unwrap(),
+            "project(date)\n"
+        );
         assert!(b_tree.join("date-3.0.4/CMakeLists.txt").is_file());
         let mut live = vec![b_claim.dir.clone(), c_claim.dir.clone()];
         live.sort();
@@ -1294,28 +1585,102 @@ mod tests {
         assert_eq!(found, live);
     }
 
-    /// hgl-ai#863 review 5914: another build's whole claim, its prune included, runs
+    /// hgl-ai#7522: a compiler cache keys on the path of an unpacked source. It is the same
+    /// below each build directory, whatever else a build stages and in whatever order.
+    #[test]
+    fn a_source_has_one_path_below_every_build_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = ("1".repeat(64), "2".repeat(64));
+        let names = |build: &str, order: [&str; 2]| {
+            let base = dir.path().join(build).join("hgl-ai-sources");
+            let claims = order.map(|sha| {
+                (
+                    sha.to_owned(),
+                    claim(&base, sha, &Cancel::default()).unwrap(),
+                )
+            });
+            let mut names = claims
+                .iter()
+                .map(|(sha, c)| (sha.clone(), c.dir.strip_prefix(&base).unwrap().to_owned()))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let first = names("task-1/build", [&one, &two]);
+        assert_ne!(first[0].1, first[1].1);
+        assert_eq!(names("another-task/build", [&two, &one]), first);
+        // The next build in the same place.
+        assert_eq!(names("task-1/build", [&two, &one]), first);
+    }
+
+    /// Two names of one archive have one tree, whichever of them a build selects, and in
+    /// whatever order.
+    #[test]
+    fn names_that_pin_one_archive_share_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str, digit: &str| Source {
+            name: name.into(),
+            sha256: digit.repeat(64),
+            ..date()
+        };
+        let (date, alias, other) = (named("date", "1"), named("alias", "1"), named("other", "2"));
+        let stage = |build: &str, sources: &[Source]| {
+            let base = dir.path().join(build);
+            let mut claims = Vec::new();
+            let staged = per_digest(sources, dir.path(), |s| {
+                let c = claim(&base, &s.sha256, &Cancel::default())?;
+                let tree = c.dir.strip_prefix(&base).unwrap().display().to_string();
+                claims.push(c);
+                Ok(vec![(source_var(&s.name), tree)])
+            })
+            .unwrap();
+            assert!(claims.len() <= 2);
+            staged
+        };
+        let both = stage("a", &[date.clone(), other.clone(), alias.clone()]);
+        let names: Vec<_> = both.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "HGL_AI_SOURCE_DATE",
+                "HGL_AI_SOURCE_OTHER",
+                "HGL_AI_SOURCE_ALIAS"
+            ]
+        );
+        assert_eq!(both[0].1, both[2].1);
+        let log = fs::read_to_string(dir.path().join(download_log("alias"))).unwrap();
+        assert!(
+            log.contains("alias: shares the tree of date, sha256 1111"),
+            "{log}"
+        );
+        assert_ne!(both[0].1, both[1].1);
+        assert_eq!(stage("b", &[alias.clone(), date])[1], both[0]);
+        assert_eq!(stage("c", &[alias])[0], both[2]);
+    }
+
+    /// hgl-ai#863 review 5914: the prune of a builder without the lock on the base runs
     /// between this claim making its directory and opening it. That prune removes the
-    /// unlocked new directory; this claim makes another and holds it, and the other
-    /// build's directory stays.
+    /// unlocked new directory; this claim makes it again and holds it.
     #[test]
     fn a_claim_survives_a_prune_before_it_locks() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let mut other = None;
         let mut attempts = 0;
-        let mine = claim_with(&base, &mut || {
+        let mine = claim_with(&base, &sum(ARCHIVE), &Cancel::default(), &mut || {
             attempts += 1;
-            if other.is_none() {
-                other = Some(claim(&base).unwrap());
+            if attempts == 1 {
+                prune(&open_dir(&base).unwrap());
+                assert!(entries(&base).is_empty());
             }
         })
         .unwrap();
-        let other = other.unwrap();
         assert_eq!(attempts, 2);
-        assert!(mine.runs.is_dir() && other.runs.is_dir());
-        assert_ne!(mine.dir, other.dir);
-        assert_eq!(entries(&base).len(), 2);
+        prune(&open_dir(&base).unwrap());
+        assert!(mine.runs.is_dir());
+        assert_eq!(
+            entries(&base),
+            [mine.dir.file_name().unwrap().to_str().unwrap()]
+        );
     }
 
     /// hgl-ai#863 review 5914: an ended build's tree with read-only directories (a
@@ -1325,16 +1690,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let ended = claim(&base).unwrap();
+        let ended = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
         let ro = ended.dir.join("tree/docs");
         fs::create_dir_all(&ro).unwrap();
         fs::write(ro.join("README"), "").unwrap();
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(ended.dir.join("tree"), fs::Permissions::from_mode(0o555)).unwrap();
-        let gone = ended.dir.clone();
         drop(ended);
-        let next = claim(&base).unwrap();
-        assert!(!gone.exists());
+        let next = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
+        assert_eq!(entries(&next.dir), ["runs"]);
         assert_eq!(
             entries(&base),
             [next.dir.file_name().unwrap().to_str().unwrap()]
@@ -1348,22 +1712,17 @@ mod tests {
     fn a_released_claim_is_unlocked_despite_a_copied_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("hgl-ai-sources");
-        let ended = claim(&base).unwrap();
+        let ended = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
         let copy = rustix::io::dup(&ended.hold.0).unwrap();
-        let gone = ended.dir.clone();
+        fs::write(ended.dir.join("left"), "").unwrap();
         drop(ended);
-        let next = claim(&base).unwrap();
-        assert!(!gone.exists());
+        let next = claim(&base, &sum(ARCHIVE), &Cancel::default()).unwrap();
+        assert_eq!(entries(&next.dir), ["runs"]);
         assert_eq!(
             entries(&base),
             [next.dir.file_name().unwrap().to_str().unwrap()]
         );
         drop(copy);
-    }
-
-    /// The claimed directory a staged tree is in.
-    fn a_claim_dir(tree: &Path) -> PathBuf {
-        tree.parent().unwrap().to_path_buf()
     }
 
     /// hgl-ai#863 review 5853: two publishers of one pin in one process write separate
@@ -1452,10 +1811,10 @@ mod tests {
         let f = fixture();
         let elsewhere = f.dir.path().join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
-        let e = shared(&f, &mut |_, log, run, phase| {
+        let e = shared(&f, &mut |_, _, run, phase| {
             match phase {
                 Phase::Download => fs::write(run.join("archive"), ARCHIVE).unwrap(),
-                Phase::List => fs::write(log, LISTING).unwrap(),
+                Phase::List => fs::write(run.join(LISTING_FILE), LISTING).unwrap(),
                 Phase::Extract => {
                     fs::remove_dir(run.join("tree")).unwrap();
                     std::os::unix::fs::symlink(&elsewhere, run.join("tree")).unwrap();
@@ -1471,10 +1830,10 @@ mod tests {
 
     /// Stage an archive whose extraction `make` lays out under `tree/`.
     fn extracted(f: &Fixture, make: &dyn Fn(&Path)) -> Result<Vec<(String, String)>, String> {
-        shared(f, &mut |_, log, run, phase| {
+        shared(f, &mut |_, _, run, phase| {
             match phase {
                 Phase::Download => fs::write(run.join("archive"), ARCHIVE).unwrap(),
-                Phase::List => fs::write(log, LISTING).unwrap(),
+                Phase::List => fs::write(run.join(LISTING_FILE), LISTING).unwrap(),
                 Phase::Extract => {
                     fs::create_dir_all(run.join("tree/top/sub")).unwrap();
                     fs::write(run.join("tree/top/sub/file"), "x").unwrap();
@@ -1723,11 +2082,15 @@ mod tests {
         // A refused listing: nothing is extracted or staged.
         let f = fixture();
         let mut seen = Vec::new();
-        let e = shared(&f, &mut |_, log, run, phase| {
+        let e = shared(&f, &mut |_, _, run, phase| {
             seen.push(phase);
             match phase {
                 Phase::Download => fs::write(run.join("archive"), ARCHIVE).unwrap(),
-                _ => fs::write(log, bsd("-rw-r--r--", LIMITS.bytes + 1, "big")).unwrap(),
+                _ => fs::write(
+                    run.join(LISTING_FILE),
+                    bsd("-rw-r--r--", LIMITS.bytes + 1, "big"),
+                )
+                .unwrap(),
             }
             ok()
         })
@@ -1736,6 +2099,63 @@ mod tests {
         assert_eq!(seen, [Phase::Download, Phase::List]);
         assert!(entries(&f.shared).is_empty());
         assert!(entries(&f.runs).is_empty());
+    }
+
+    /// hgl-ai#8164: what cap says beside a good listing refuses nothing. In the listing
+    /// itself it does, and the error shows the line.
+    #[test]
+    fn a_line_of_cap_is_no_part_of_the_listing() {
+        const SAID: &str = "hgl-ai cap: \u{1b}the group is not empty";
+        let staged = |in_listing: bool| {
+            let f = fixture();
+            let seen = RefCell::new(Vec::new());
+            let mut script = scripted(ARCHIVE, &seen);
+            let got = shared(&f, &mut |cmd, log, run, phase| {
+                let r = script(cmd, log, run, phase);
+                if phase == Phase::List {
+                    if in_listing {
+                        let text = format!("{LISTING}{SAID}\n");
+                        fs::write(run.join(LISTING_FILE), text).unwrap();
+                    } else {
+                        fs::write(log, format!("{SAID}\n")).unwrap();
+                    }
+                }
+                r
+            });
+            drop(script);
+            (got.map(drop), entries(&f.shared).len(), seen.into_inner())
+        };
+        let all = vec![Phase::Download, Phase::List, Phase::Extract];
+        assert_eq!(staged(false), (Ok(()), 1, all.clone()));
+        let why = "source date: the archive's listing, line 3: not a listing line: \
+                   \"hgl-ai cap: \\u{1b}the group is not empty\"";
+        assert_eq!(staged(true), (Err(why.into()), 0, all[..2].to_vec()));
+
+        let e = check_listing(&"x".repeat(10_000), &LIMITS).unwrap_err();
+        assert!(e.ends_with("x…\"") && e.len() < QUOTED_BYTES + 80, "{e}");
+    }
+
+    /// A failed listing names the end of what tar wrote to stderr.
+    #[test]
+    fn a_failed_listing_says_what_tar_said() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        let mut script = scripted(ARCHIVE, &seen);
+        let e = shared(&f, &mut |cmd, log, run, phase| {
+            let r = script(cmd, log, run, phase);
+            if phase == Phase::List {
+                fs::write(log, "tar: not an archive\n").unwrap();
+                return exit(2);
+            }
+            r
+        })
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "source date: listing the archive: exit 2: tar: not an archive (log fetch-list-date.log)"
+        );
+        let kept = fs::read_to_string(f.logs.join(list_log("date"))).unwrap();
+        assert_eq!(kept, "tar: not an archive\n");
     }
 
     /// Two builds stage one archive at once in the shared store: the first tree moved
@@ -1858,7 +2278,7 @@ mod tests {
     #[test]
     fn source_logs_are_fetch_logs_and_distinct() {
         for name in ["date", "catch2", "a_b-c", "date-extract"] {
-            for n in [download_log(name), extract_log(name)] {
+            for n in [download_log(name), list_log(name), extract_log(name)] {
                 assert!(super::super::fetch::is_fetch_log(&n), "{n}");
             }
         }

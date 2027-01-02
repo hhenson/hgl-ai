@@ -193,10 +193,14 @@ async fn a_broken_turn_example_that_is_played_alone_is_found() {
 async fn retention() {
     let staged = Staged::new(|_| true);
     contract::documents(&roots(&staged), &staged.unit(), |hub, name| async move {
-        hgl_ai_state::command::rules(hub.as_ref(), &name)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let read = if name.starts_with("doc.builder.") {
+            let build = hgl_ai_state::builds::record(hub.as_ref(), &name).await;
+            build.map(|build| assert!(build.is_some()))
+        } else {
+            let rules = hgl_ai_state::command::rules(hub.as_ref(), &name).await;
+            rules.map(|_| ())
+        };
+        read.map_err(|e| e.to_string())
     })
     .await
     .assert_clean();
@@ -228,6 +232,13 @@ fn release_tests_run_every_packed_program_with_stable_options() {
 // optional input fields that the output contracts cannot represent.
 #[tokio::test]
 async fn projections_satisfy_their_own_schemas() {
+    use hgl_ai_state::HostVersion;
+    for hosts in [HostVersion::V1, HostVersion::V2] {
+        projections_satisfy(hosts).await;
+    }
+}
+
+async fn projections_satisfy(hosts: hgl_ai_state::HostVersion) {
     use hgl_ai_kit::{
         Ctx, Handled, Message, Place, Unit, hub::memory::MemoryHub, testing::schema::Schemas,
     };
@@ -287,7 +298,7 @@ async fn projections_satisfy_their_own_schemas() {
         };
         let msg = Message::decode(&serde_json::to_vec(&v).unwrap(), Place::new("EVT", 1)).unwrap();
         assert_eq!(
-            Projector::default().handle(&c, &msg).await,
+            Projector::stating_hosts(hosts).handle(&c, &msg).await,
             Handled::Done,
             "{}",
             file.display()
@@ -312,10 +323,10 @@ async fn projections_satisfy_their_own_schemas() {
             if kind == "event" {
                 continue;
             }
-            let major = if matches!(kind, "thread" | "seat") {
-                2
-            } else {
-                1
+            let major = match kind {
+                "thread" | "seat" => 2,
+                "host" if hosts == hgl_ai_state::HostVersion::V2 => 2,
+                _ => 1,
             };
             let path = staged
                 .contracts()

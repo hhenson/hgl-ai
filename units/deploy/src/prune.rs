@@ -26,6 +26,16 @@ pub struct Fences {
     // older holds whose answer is still to come.
     drains: Map<String, u64>,
     awaited: Map<String, Set<u64>>,
+    // A missing report retires only a host that has reported before.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    reported: Set<String>,
+    // Last report still awaiting a reboot or its services, or a stopped
+    // bridge answer received since that report. Clearing a hold is not completion.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    restarting: Set<String>,
+    // Through this place, a retired host's up events belong to its old report.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    retired_up: Map<String, u64>,
     // Unit to the newest build ID dropped with no known landing.
     unlanded: Map<String, String>,
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -403,6 +413,21 @@ impl Plan {
         true
     }
 
+    pub(crate) fn late_up(&self, host: &str, at: u64) -> bool {
+        self.fences
+            .as_ref()
+            .and_then(|f| f.retired_up.get(host))
+            .is_some_and(|end| at <= *end)
+    }
+
+    pub(crate) fn note_stopped(&mut self, host: &str) {
+        if let Some(fences) = &mut self.fences
+            && fences.reported.contains(host)
+        {
+            fences.restarting.insert(host.into());
+        }
+    }
+
     /// An unknown answer to a hold no newer than one dropped for its host.
     /// The agent has finished that restart and would act on it again.
     pub(crate) fn late_drain(&self, host: &str, hold: u64) -> bool {
@@ -489,13 +514,27 @@ impl Plan {
         };
         let same = |r: &Roll| r.unit == roll.unit && r.version == roll.version;
         let last = self.roll_of(&roll.unit);
-        if roll.set_at.is_some()
-            && !roll.adopted
-            && last.is_some_and(|(version, _)| *version == roll.version)
-            && !self.asks.values().any(|r| same(r) && r.set_at.is_some())
-        {
-            self.set_roll(&roll.unit, roll.instead_of.zip(roll.instead_at));
+        let last = last.filter(|(version, _)| *version == roll.version);
+        let Some(at) = last.map(|(_, at)| *at) else {
+            return;
+        };
+        // The last roll keeps its place and the prior version that its own request named,
+        // whichever of those for this version ends first.
+        if roll.set_at != Some(at) || roll.adopted {
+            return;
         }
+        // This one moved no host. Its roll gives way to the last one before it, as if it had
+        // never been: that of a request that still waits, or the one it found, whose request
+        // can have ended.
+        let others = self.asks.values().filter(|r| same(r));
+        let others = others.filter_map(|r| Some((r.set_at?, &r.version, &r.prior)));
+        let found = roll.instead_of.as_ref().zip(roll.instead_at);
+        let found = found.map(|(version, at)| (at, version, &roll.instead_prior));
+        let before = others.chain(found).max_by_key(|(at, ..)| *at);
+        let (before, prior) = before
+            .map(|(at, version, prior)| ((version.clone(), at), prior.clone()))
+            .unzip();
+        self.set_roll(&roll.unit, before, prior.flatten());
     }
 
     fn end(&mut self, id: &str, reason: &str, at: &str) -> Option<Roll> {
@@ -524,17 +563,25 @@ impl Plan {
         let mut others = self.asks.values().filter(|r| {
             r.unit == unit && Some(&r.version) == wanted && r.set_at.is_some() && !r.adopted
         });
-        let (instead_of, instead_at) = match (others.next(), self.roll_of(&unit)) {
-            (Some(other), _) => (other.instead_of.clone(), other.instead_at),
-            (_, Some((version, at))) => (Some(version.clone()), Some(*at)),
-            _ => (wanted.cloned(), None),
+        let (instead_of, instead_at, instead_prior) = match (others.next(), self.roll_of(&unit)) {
+            (Some(other), _) => (
+                other.instead_of.clone(),
+                other.instead_at,
+                other.instead_prior.clone(),
+            ),
+            (_, Some((version, at))) => {
+                let prior = self.prior_of(&unit).cloned();
+                (Some(version.clone()), Some(*at), prior)
+            }
+            _ => (wanted.cloned(), None, None),
         };
-        let at = self.seq;
+        let (at, prior) = (self.seq, ask.prior.clone());
         if let Some(ask) = self.asks.get_mut(id) {
             ask.set_at = Some(at);
             (ask.instead_of, ask.instead_at) = (instead_of, instead_at);
+            ask.instead_prior = instead_prior;
         }
-        self.set_roll(&unit, Some((version, at)));
+        self.set_roll(&unit, Some((version, at)), prior);
     }
 
     /// An order of `request`, if any, moved its host. A request for that
@@ -549,6 +596,7 @@ impl Plan {
         at: &str,
     ) {
         self.keep_target(op, request, hosts);
+        self.finish_rolls(hosts);
         let same = |r: &Roll| r.unit == op.unit && r.version == op.version;
         let met: Vec<_> = self
             .asks
@@ -577,7 +625,7 @@ impl Plan {
 
     // Want what an override or a signed order rolled, or the next tick undoes
     // it. A signed order is for one host and so cannot change what is wanted
-    // on another. `Deploy::round` asks for a pin there.
+    // on another. `Fleet::refusal` asks for a pin there.
     fn keep_target(&mut self, op: &Operation, request: Option<&str>, hosts: &Map<String, Host>) {
         let Some(roll) = request.and_then(|id| self.asks.get(id)) else {
             return;
@@ -590,7 +638,8 @@ impl Plan {
             && let Some(at) = roll.taken_at
             && self.roll_of(&op.unit).is_none_or(|(_, last)| *last <= at)
         {
-            self.set_roll(&op.unit, Some((op.version.clone(), at)));
+            let prior = roll.prior.clone();
+            self.set_roll(&op.unit, Some((op.version.clone(), at)), prior);
         }
     }
 
@@ -888,11 +937,14 @@ impl Plan {
         known
     }
 
-    // `holds` has the restarts that the rules still ask of each host.
+    // `holds` includes stopped answers still set aside, even after a report returns.
     fn drop_drains(&mut self, hosts: &Map<String, Host>, holds: &Map<String, Set<u64>>) {
         let all = self.fences.get_or_insert_default();
         let fences = &mut all.drains;
         for (name, answers) in &mut self.drains {
+            if !hosts.contains_key(name) && all.restarting.contains(name) {
+                continue;
+            }
             let extra = answers.len().saturating_sub(self.limits.values.restarts);
             let old: Vec<_> = answers.keys().take(extra).copied().collect();
             for id in old {
@@ -950,6 +1002,70 @@ impl Walk {
 }
 
 impl Proof<'_> {
+    // Startup can prune before the cursor has passed an event set aside
+    // by the kit. Count skipped starts only for their own host's retirement.
+    // A skipped stopped answer still needs its boot evidence and a way
+    // past the drain fence, even if the report returns before unskip.
+    async fn skipped_events(
+        &self,
+        p: &Plan,
+        hosts: &Map<String, Host>,
+        holds: &mut Map<String, Set<u64>>,
+    ) -> Result<Map<String, u64>> {
+        let mut through: Map<_, _> = p
+            .fences
+            .iter()
+            .flat_map(|f| &f.reported)
+            .filter(|name| !hosts.contains_key(*name))
+            .map(|name| (name.clone(), p.seq))
+            .collect();
+        let awaiting = p.fences.as_ref().is_some_and(|f| !f.awaited.is_empty());
+        let dropping = p
+            .drains
+            .values()
+            .any(|answers| answers.len() > p.limits.values.restarts);
+        if through.is_empty() && !awaiting && !dropping {
+            return Ok(through);
+        }
+        for key in self.hub.doc_keys("doc.deploy.aside.").await? {
+            let Some(doc) = self.hub.doc_get(&key).await? else {
+                continue;
+            };
+            if !doc.value["skip"].is_string()
+                || doc.value["unskip"]["given"] == true
+                || doc.value["place"]["stream"] != hgl_ai_kit::hub::EVENTS
+            {
+                continue;
+            }
+            let message = &doc.value["message"];
+            let env = &message["env"];
+            let body = &message["body"];
+            let Some(host) = body["host"].as_str() else {
+                continue;
+            };
+            if string(&env["kind"]).ends_with(".up")
+                && let Some(end) = through.get_mut(host)
+                && let Some(at) = doc.value["place"]["seq"].as_u64()
+            {
+                *end = (*end).max(at);
+            }
+            if env["kind"] == "evt.bridge.drain"
+                && env["v"] == 2
+                && body["outcome"] == "stopped"
+                && env["sender"] == format!("bridge.{host}")
+                && let Some(id) = body["hold"].as_u64()
+                && !p.late_drain(host, id)
+                && !p
+                    .drains
+                    .get(host)
+                    .is_some_and(|answers| answers.contains_key(&id))
+            {
+                holds.entry(host.into()).or_default().insert(id);
+            }
+        }
+        Ok(through)
+    }
+
     /// Drop landings and results that no version in use needs. The caller
     /// has read every host: a version is in use while any host reports it.
     pub(crate) async fn prune(&self, p: &mut Plan, hosts: &Map<String, Host>) -> Result<()> {
@@ -1018,13 +1134,56 @@ impl Proof<'_> {
         self.walk(p, &mut walk).await?;
         let mut holds = Map::new();
         if let Some(rules) = self.hub.doc_get(RULES).await? {
-            for host in hosts.keys() {
+            let reported = p.fences.iter().flat_map(|f| &f.reported);
+            for host in hosts
+                .keys()
+                .chain(reported.filter(|h| !hosts.contains_key(*h)))
+            {
                 holds.insert(host.clone(), restart::holds(&rules.value, host)?);
             }
         }
 
+        let through = self.skipped_events(p, hosts, &mut holds).await?;
         // Nothing below can fail, so the plan is never left half pruned.
         let mut fences = p.fences.take().unwrap_or_default();
+        // Keep early up events until the first report. A missing host can
+        // still owe a signed order, its recovery, or a restart.
+        let ordered: Set<_> = p
+            .asks
+            .values()
+            .filter_map(|r| r.signed.as_ref().map(|s| &s.order.operation.host))
+            .chain(p.flight.iter().map(|f| &f.op().host))
+            .chain(p.ended.keys())
+            .collect();
+        for (name, host) in hosts {
+            let pending = host.restarts.values().any(|r| !r.finished())
+                || host.services.contains("bridge")
+                    && p.drains.get(name).is_some_and(|answers| {
+                        answers.iter().any(|(id, answer)| {
+                            answer["outcome"] == "stopped"
+                                && !host.restarts.get(id).is_some_and(Restart::finished)
+                        })
+                    });
+            if pending {
+                fences.restarting.insert(name.clone());
+            } else {
+                fences.restarting.remove(name);
+            }
+        }
+        fences.reported.retain(|host| {
+            if hosts.contains_key(host)
+                || fences.restarting.contains(host)
+                || ordered.contains(host)
+                || holds.get(host).is_some_and(|ids| !ids.is_empty())
+            {
+                return true;
+            }
+            // An older up can still be set aside even if none arrived.
+            p.up.remove(host);
+            raise_at(&mut fences.retired_up, host, through[host]);
+            false
+        });
+        fences.reported.extend(hosts.keys().cloned());
         fences
             .displaced
             .retain(|build, _| walk.keep.contains(build));
@@ -1118,6 +1277,9 @@ impl Proof<'_> {
             });
         }
         p.heads.retain(|_, versions| !versions.is_empty());
+        let used = live.iter().map(|(unit, version)| p.head(unit, version));
+        let used = used.map(String::from).collect();
+        p.line.prune(&used);
         let places = p.places.get_or_insert_default();
         for (unit, versions) in &mut places.landings {
             versions.retain(|version, _| known.contains(&(unit.clone(), version.clone())));
@@ -1418,7 +1580,7 @@ mod tests {
             let mut p = plan();
             p.main_versions.insert("builder".into(), version(1));
             p.places.get_or_insert_default();
-            p.set_roll("builder", Some((version(1), 5)));
+            p.set_roll("builder", Some((version(1), 5)), None);
             for (id, n) in [("b", 2), ("a", last)] {
                 p.seq += 10;
                 let version = version(n);
@@ -1518,10 +1680,10 @@ mod tests {
             let found = places.found.entry("builder".into()).or_default();
             found.insert(version.into());
         }
-        p.set_roll("builder", Some(("a".into(), 70)));
+        p.set_roll("builder", Some(("a".into(), 70)), None);
         let live = p.live_versions(&Map::new());
         assert!(live.contains(&("builder".into(), "l".into())), "{live:?}");
-        p.set_roll("builder", None);
+        p.set_roll("builder", None, None);
         assert_eq!(p.wanted["builder"], "l");
     }
 
@@ -1922,21 +2084,267 @@ mod tests {
         assert!(error.contains(SET), "{error}");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_long_retry_chain_keeps_only_its_end() {
-        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let hub = hub.connect("deploy");
-        let schemas = Schemas::built().unwrap();
-        let proof = Proof {
-            hub: &hub,
-            schemas: &schemas,
+    fn proof<'a>(hub: &'a dyn Hub, schemas: &'a Schemas) -> Proof<'a> {
+        Proof {
+            hub,
+            schemas,
             repo: "hgl-ai",
             files: files::Files {
                 archive: None,
                 taken: None,
                 keep: false,
             },
-        };
+        }
+    }
+
+    fn up(host: &str, at: u64) -> Message {
+        let mut event = landing(at, "a", 1);
+        event.env.kind = "evt.bridge.up".into();
+        event.env.sender = format!("bridge.{host}");
+        event.body = json!({"host":host,"boot":"20261218T010000Z"});
+        event
+    }
+
+    async fn set_aside(hub: &dyn Hub, event: &Message) {
+        hub.doc_create(
+            &format!("doc.deploy.aside.{}", event.env.id),
+            json!({"message":event.to_json(), "place":event.place, "skip":"skip-event"}),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_retires_a_skipped_start_beyond_the_saved_cursor() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let mut p = plan();
+        p.ingest(&up("other", 3), proof.repo);
+        let hosts = Map::from([("gone".into(), Host::default())]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        p.save(&hub, Revision(0)).await.unwrap();
+        let skipped = up("gone", 4);
+        set_aside(&hub, &skipped).await;
+        // Startup runs reduce before consuming another event. Only the
+        // aside knows the skipped place, and the report is already gone.
+        let (mut p, rev) = Plan::load(&hub).await.unwrap();
+        proof.reduce(&mut p).await.unwrap();
+        assert_eq!(p.seq, 3);
+        p.save(&hub, rev).await.unwrap();
+        let (mut p, _) = Plan::load(&hub).await.unwrap();
+        p.ingest(&skipped, proof.repo);
+        proof.reduce(&mut p).await.unwrap();
+        assert!(!p.up.contains_key("gone"));
+        p.ingest(&up("gone", 5), proof.repo);
+        assert_eq!(p.up["gone"]["bridge"]["seq"], 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_rejects_replay_but_allows_a_first_report_and_a_new_boot() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let mut p = plan();
+        let old = up("gone", 3);
+        p.ingest(&old, proof.repo);
+        // Only "gone" has delivered its up. The other host's older up was skipped.
+        let hosts = Map::from([
+            ("gone".into(), Host::default()),
+            ("delayed".into(), Host::default()),
+        ]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
+        p.ingest(&old, proof.repo);
+        p.ingest(&up("delayed", 1), proof.repo);
+        p.ingest(&up("first", 2), proof.repo);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("gone"));
+        assert!(!p.up.contains_key("delayed"));
+        assert_eq!(p.up["first"]["bridge"]["seq"], 2);
+        p.ingest(&up("gone", 4), proof.repo);
+        p.ingest(&up("delayed", 5), proof.repo);
+        let hosts = Map::from([
+            ("first".into(), Host::default()),
+            ("gone".into(), Host::default()),
+            ("delayed".into(), Host::default()),
+        ]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        assert_eq!(p.up["first"]["bridge"]["seq"], 2);
+        assert_eq!(p.up["gone"]["bridge"]["seq"], 4);
+        assert_eq!(p.up["delayed"]["bridge"]["seq"], 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_clear_needs_up_until_the_returning_agent_finishes() {
+        answered_clear(false, false).await;
+        answered_clear(true, false).await;
+        answered_clear(true, true).await;
+    }
+
+    async fn answered_clear(skipped: bool, returns_before_unskip: bool) {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let rules = memory.connect("rules");
+        let rev = rules
+            .doc_create(
+                RULES,
+                json!({"dispatch_hold":{"holds":[
+                    {"host":"demo","restart":true,"id":7}
+                ]}}),
+            )
+            .await
+            .unwrap();
+        let mut p = plan();
+        let mut host = Host::default();
+        host.services.insert("bridge".into());
+        if returns_before_unskip {
+            // Enough finished drains to drop a newer answer while 7 is awaited.
+            let answers = p.drains.entry("demo".into()).or_default();
+            for id in 9..=9 + limits().restarts as u64 {
+                answers.insert(id, json!({"outcome":"stopped"}));
+                host.restarts.insert(id, Restart::Done);
+            }
+        }
+        let mut hosts = Map::from([("demo".into(), host)]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        if returns_before_unskip {
+            assert!(p.late_drain("demo", 9));
+            assert!(!p.late_drain("demo", 7));
+        }
+        // The report can disappear before either the answer or the new boot.
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        let mut answer = landing(2, "a", 1);
+        answer.env.kind = "evt.bridge.drain".into();
+        answer.env.v = 2;
+        answer.env.sender = "bridge.demo".into();
+        answer.body = json!({"host":"demo","hold":7,"outcome":"stopped","boot":"20261218T000000Z"});
+        if skipped {
+            set_aside(&hub, &answer).await;
+        } else {
+            p.ingest(&answer, proof.repo);
+        }
+        rules.doc_update(RULES, json!({}), rev).await.unwrap();
+        p.ingest(&up("demo", 3), proof.repo);
+        let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(p.fences.as_ref().unwrap().reported.contains("demo"));
+        hosts.get_mut("demo").unwrap().boot = "20261218T010000Z".into();
+        if skipped {
+            // Only unskip delivers the answer, after the new boot's up and a prune.
+            assert!(!p.late_drain("demo", 7));
+            if returns_before_unskip {
+                proof.prune(&mut p, &hosts).await.unwrap();
+                p = serde_json::from_value(json!(p)).unwrap();
+                assert!(!p.late_drain("demo", 7));
+            }
+            assert!(!p.drains.get("demo").is_some_and(|a| a.contains_key(&7)));
+            p.ingest(&answer, proof.repo);
+            assert_eq!(p.drains["demo"][&7], answer.body);
+            if returns_before_unskip {
+                proof.prune(&mut p, &hosts).await.unwrap();
+                assert!(!p.fences.as_ref().unwrap().awaited.contains_key("demo"));
+            } else {
+                proof.prune(&mut p, &Map::new()).await.unwrap();
+            }
+        }
+        let host = hosts.get_mut("demo").unwrap();
+        let options: Options = serde_json::from_value(json!({
+            "repo":proof.repo, "host":"demo", "hub":"unused", "credential":"unused"
+        }))
+        .unwrap();
+        assert!(
+            restart::step(&hub, host, &p, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.restarts[&7], Restart::Done);
+        // The report itself can also name unfinished work after a clear,
+        // even when no bridge answer names that restart.
+        host.restarts
+            .insert(8, Restart::Waiting("20261218T000000Z".to_owned().into()));
+        proof.prune(&mut p, &hosts).await.unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(p.up.contains_key("demo"));
+        let host = hosts.get_mut("demo").unwrap();
+        assert!(
+            restart::step(&hub, host, &p, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(host.restarts[&8], Restart::Done);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        p.ingest(&answer, proof.repo);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("demo"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_retired_hosts_without_restart_holds_lose_up_evidence() {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("deploy");
+        let rules = memory.connect("rules");
+        let rev = rules
+            .doc_create(
+                RULES,
+                json!({"dispatch_hold":{"holds":[
+                    {"host":"held","restart":true,"id":7}
+                ]}}),
+            )
+            .await
+            .unwrap();
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
+        let mut p = plan();
+        for name in ["early", "gone", "held", "ordered"] {
+            p.up.insert(
+                name.into(),
+                Map::from([("builder".into(), json!({"seq":1}))]),
+            );
+        }
+        let hosts = Map::from([
+            ("gone".into(), Host::default()),
+            ("held".into(), Host::default()),
+            ("ordered".into(), Host::default()),
+        ]);
+        proof.prune(&mut p, &hosts).await.unwrap();
+        assert_eq!(p.up.len(), 4);
+        let mut p: Plan = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        let mut request = roll();
+        request.signed = Some(
+            serde_json::from_value(json!({"order":{
+                "id":"pending","host":"ordered","unit":"builder","version":request.version,
+                "prior":"1".repeat(40),"build":"20261218-160000-000000"
+            }}))
+            .unwrap(),
+        );
+        p.asks.insert("pending".into(), request);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("gone"));
+        assert!(p.up.contains_key("held"));
+        assert!(p.up.contains_key("ordered"));
+        p.asks.clear();
+        rules.doc_update(RULES, json!({}), rev).await.unwrap();
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert!(!p.up.contains_key("held"));
+        assert!(!p.up.contains_key("ordered"));
+        assert!(p.up.contains_key("early"));
+        assert!(p.fences.unwrap().reported.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_chain_keeps_only_its_end() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = hub.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let proof = proof(&hub, &schemas);
         let version = "2".repeat(40);
         let id = |n: u64| format!("20261218-{n:06}-abcdef");
         let mut p = plan();

@@ -485,22 +485,59 @@ pub(super) struct Replacement {
     saved: Option<(String, Value)>,
 }
 
-/// The replacement that `r` has saved, while no record in `rows` is that build. The
-/// pointer is written first, and another build can have taken its ID.
-fn unsubmitted<'a>(r: &'a Value, rows: &[&Value]) -> Option<&'a Value> {
+fn by_id<'a>(rows: impl Iterator<Item = &'a Value>) -> HashMap<&'a str, &'a Value> {
+    let mut index = HashMap::with_capacity(rows.size_hint().0);
+    for row in rows {
+        if let Some(id) = row["id"].as_str() {
+            index.insert(id, row);
+        }
+    }
+    index
+}
+
+/// The replacement that `r` has saved, while no record is that build.
+/// The pointer is written first, and another build can have taken its ID.
+fn unsubmitted<'a>(r: &'a Value, index: &HashMap<&str, &Value>) -> Option<&'a Value> {
     let by = r["replaced"]["by"].as_str()?;
     let next = &r["replacement"];
     let host = next["host"].as_str()?;
-    let submitted = rows
-        .iter()
-        .any(|v| v["id"] == by && same_build(v, next, host));
-    (!submitted).then_some(next)
+    (!index.get(by).is_some_and(|row| same_build(row, next, host))).then_some(next)
+}
+
+/// A fresh build marks the work, which can be a gate that this build reused.
+fn marked<'a>(row: &'a Value, index: &HashMap<&str, &'a Value>) -> Option<&'a Value> {
+    if row["replaced"]["by"].is_string() {
+        return Some(row);
+    }
+    let source = row["reused"]["from"].as_str()?;
+    index
+        .get(source)
+        .copied()
+        .filter(|v| v["replaced"]["by"].is_string())
 }
 
 fn same_target(r: &Value, other: &Value) -> bool {
     ["repo", "unit", "platform", "arch"]
         .iter()
         .all(|k| r[*k] == other[*k])
+}
+
+/// Whether a landing alone asked for the packaging build `r`. An explicit retry or `fresh` is
+/// somebody's own ask, also deploy's for a roll.
+pub(super) fn only_landed(r: &Value) -> bool {
+    r["purpose"] == "artifact"
+        && r["landing"].is_u64()
+        && r["retry_of"].is_null()
+        && r["replaces"].is_null()
+}
+
+/// Whether the landing of `next` can take the place of that of `r`.
+pub(super) fn rivals(next: &Value, r: &Value) -> bool {
+    only_landed(next) && only_landed(r) && same_target(r, next)
+}
+
+pub(super) fn replaced_reason(by: &str) -> String {
+    format!("newer landing in build {by}")
 }
 
 /// Compare original landing deliveries, never the issue numbers, build ID
@@ -516,24 +553,9 @@ pub(super) fn newer<'a>(r: &Value, rows: impl Iterator<Item = &'a Value>) -> Opt
             .and_then(|id| id.get(..15))
             .is_some_and(|t| t > stamp),
     };
-    if r["purpose"] != "artifact"
-        || !r["landing"].is_u64()
-        || !r["retry_of"].is_null()
-        || !r["replaces"].is_null()
-    {
-        return None;
-    }
-    rows.filter(|next| {
-        next["purpose"] == "artifact"
-            && next["landing"].is_u64()
-            && same_target(r, next)
-            && next["retry_of"].is_null()
-            && next["replaces"].is_null()
-            && later(next)
-            && next["status"] != "not-run"
-    })
-    .max_by_key(|next| next["landing_seq"].as_u64())
-    .and_then(|next| next["id"].as_str())
+    rows.filter(|next| rivals(next, r) && later(next) && next["status"] != "not-run")
+        .max_by_key(|next| next["landing_seq"].as_u64())
+        .and_then(|next| next["id"].as_str())
 }
 
 pub(super) enum UnitTurn {
@@ -696,16 +718,23 @@ impl Worker {
         seen.unwrap_or_else(|| hgl_ai_kit::Check::ok(CLAIMS_CHECK, "not looked at yet"))
     }
 
-    /// Each host announces its start before reading the others. Revisions in
-    /// the builder bucket increase across keys. Of simultaneous contenders
-    /// only the first can see no earlier announcement. A running build keeps
-    /// the turn even when progress writes have raised its revision.
-    pub(super) async fn unit_turn(&self, h: &dyn Hub, d: &Doc) -> Result<UnitTurn> {
-        let r = &d.value;
-        let claims = if r["landing"].is_u64() && h.host().is_some() {
-            Some(self.claims(h).await?)
-        } else {
-            None
+    /// The build of a newer landing that takes the place of `r`, if only a landing asked for
+    /// `r`. One that runs goes on while other work waits for it.
+    pub(super) async fn replaced_landing(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        let Some(by) = self.newer_landing(h, r).await? else {
+            return Ok(None);
+        };
+        let stays = r["status"] != "queued" && self.is_awaited(h, r).await?;
+        Ok((!stays).then_some(by))
+    }
+
+    async fn newer_landing(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        if !only_landed(r) {
+            return Ok(None);
+        }
+        let claims = match h.host() {
+            Some(_) => Some(self.claims(h).await?),
+            None => None,
         };
         // Read projections second. A claim retains its queued submission
         // forever, even after the projected build was cancelled or moved.
@@ -720,9 +749,72 @@ impl Worker {
                     .then_some(row)
             });
         let rows = history.values().map(|doc| &doc.value);
-        if let Some(id) = newer(r, rows.chain(unprojected)) {
-            return Ok(UnitTurn::Superseded(id.into()));
+        Ok(newer(r, rows.chain(unprojected)).map(str::to_owned))
+    }
+
+    /// Whether another build follows the running build `r` for the same work, or a release
+    /// that has not chosen its packages yet may need the one that `r` makes.
+    async fn is_awaited(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let claims = match h.host() {
+            Some(_) => Some(self.claims(h).await?),
+            None => None,
+        };
+        // Second, so that a claim that was just taken has its record here.
+        let history = self.history(h).await?;
+        let rows = || history.values().map(|doc| &doc.value);
+        let mut waiting = rows().filter(|v| pending(v) && v["id"] != r["id"]);
+        if r["fingerprint"].is_string() && waiting.any(|v| v["fingerprint"] == r["fingerprint"]) {
+            return Ok(true);
         }
+        // Each release, and what it was asked for with.
+        let recorded = rows()
+            .filter(|v| {
+                v["unit"] == "release"
+                    && pending(v)
+                    && v["packed"].is_null()
+                    && newer(v, rows()).is_none()
+            })
+            .map(|v| (v, asked_body(&v["asked"])));
+        let claimed = claims
+            .iter()
+            .flat_map(|docs| docs.iter())
+            .filter_map(|(name, doc)| {
+                let id = name.strip_prefix(CLAIMS)?;
+                let body = asked_body(&doc.value["asked"]);
+                (body["unit"] == "release" && !history.contains_key(&key(id)))
+                    .then_some((body, body))
+            });
+        let platform = format!("{}-{}", field(r, "platform")?, field(r, "arch")?);
+        for (release, body) in recorded.chain(claimed) {
+            if ["repo", "platform", "arch"]
+                .iter()
+                .any(|k| release[*k] != r[*k])
+            {
+                continue;
+            }
+            let packages = match self.placement_data(h, body).await {
+                Ok(data) => data.packages,
+                Err(error) if is_away(&error) => return Err(error),
+                // Nothing tells what it packs, so it may need this one.
+                Err(_) => Value::Null,
+            };
+            if self.can_supply(h, release, &packages, &platform, r).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Each host announces its start before reading the others. Revisions in
+    /// the builder bucket increase across keys. Of simultaneous contenders
+    /// only the first can see no earlier announcement. A running build keeps
+    /// the turn even when progress writes have raised its revision.
+    pub(super) async fn unit_turn(&self, h: &dyn Hub, d: &Doc) -> Result<UnitTurn> {
+        let r = &d.value;
+        if let Some(id) = self.newer_landing(h, r).await? {
+            return Ok(UnitTurn::Superseded(id));
+        }
+        let history = self.history(h).await?;
         for other in history.values() {
             let v = &other.value;
             if v["host"] != r["host"]
@@ -858,21 +950,21 @@ impl Worker {
         rows: &[&Value],
     ) -> Result<bool> {
         let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
+        let submitted = by_id(rows.iter().copied());
         for row in rows {
             if pending(row) && self.can_supply(h, body, packages, &platform, row).await? {
                 return Ok(true);
             }
-            if let Some(next) = unsubmitted(row, rows)
+            if let Some(next) = unsubmitted(row, &submitted)
                 && self.can_supply(h, body, packages, &platform, next).await?
                 && !self.is_gone(h, field(next, "host")?).await?
             {
                 return Ok(true);
             }
         }
-        let submitted: BTreeSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
         for name in h.doc_keys(CLAIMS).await? {
             if let Some(id) = name.strip_prefix(CLAIMS)
-                && !submitted.contains(id)
+                && !submitted.contains_key(id)
                 && let Some(d) = h.doc_get(&name).await?
                 && self
                     .can_supply(h, body, packages, &platform, asked_body(&d.value["asked"]))
@@ -893,61 +985,47 @@ impl Worker {
         r: &Value,
     ) -> Result<Option<Replacement>> {
         let history = self.history(h).await?;
-        self.replaced_among(h, r, &values(&history)).await
+        self.replaced_among(h, r, history.values().map(|doc| &doc.value))
+            .await
     }
 
     /// [`Self::replaced_input`] by the records `rows`.
-    pub(super) async fn replaced_among(
+    pub(super) async fn replaced_among<'a>(
         &self,
         h: &dyn Hub,
         r: &Value,
-        rows: &[&Value],
+        rows: impl Iterator<Item = &'a Value> + Clone,
     ) -> Result<Option<Replacement>> {
-        let find = |id: &str| rows.iter().copied().find(|v| v["id"] == id);
-        // `fresh` marks the build that did the work, which can be a gate that `v` reused.
-        let marked = |v: &Value| {
-            [v["id"].as_str(), Some(work(v))]
-                .into_iter()
-                .flatten()
-                .filter_map(find)
-                .find(|v| v["replaced"]["by"].is_string())
-        };
+        let index = by_id(rows.clone());
         let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
         let platform = format!("{os}-{arch}");
         let packed = |unit: &Value, version: &Value| {
             version.is_string()
-                && rows.iter().any(|v| {
+                && rows.clone().any(|v| {
                     v["unit"] == *unit
                         && v["version"] == *version
-                        && package_available(
-                            rows.iter().copied(),
-                            v,
-                            r,
-                            &self.lane.cfg.host,
-                            os,
-                            arch,
-                        )
+                        && package_available(rows.clone(), v, r, &self.lane.cfg.host, os, arch)
                         && self.has_package(work(v))
                 })
         };
         let mut packages = None;
-        for &old in rows {
+        for old in rows.clone() {
             if old["host"] != r["host"] {
                 continue;
             }
             let mut seen = BTreeSet::new();
             let mut last = old;
             let mut saved = None;
-            while let Some(from) = marked(last)
+            while let Some(from) = marked(last, &index)
                 && let Some(by) = from["replaced"]["by"].as_str()
                 && seen.insert(by)
             {
-                if let Some(next) = unsubmitted(from, rows) {
+                if let Some(next) = unsubmitted(from, &index) {
                     saved = Some((key(field(from, "id")?), next.clone()));
                     last = next;
                     break;
                 }
-                let Some(next) = find(by) else { break };
+                let Some(&next) = index.get(by) else { break };
                 last = next;
             }
             // The new build of a gate itself makes no package.
@@ -1026,7 +1104,7 @@ impl Worker {
         id: &str,
         issue: u64,
         asked: Value,
-        seq: u64,
+        landed: &Message,
     ) -> Result<()> {
         let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
@@ -1042,7 +1120,8 @@ impl Worker {
             let here = &self.lane.cfg.host;
             let owner = selected.as_ref().unwrap_or(here);
             let candidate = json!({"host":owner,
-                "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":seq});
+                "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":landed.place.seq,
+                "asked_at":landed.accepted_at().unwrap_or_else(|| h.clock().now())});
             match h.doc_create(&name, candidate).await {
                 // Its owner may not have come to this landing yet.
                 Ok(_) if owner != here => {
@@ -1055,6 +1134,22 @@ impl Worker {
             }
         }
         self.submit_owned(h, &name, &asked, issue).await
+    }
+
+    /// The record of the build `id` for its `claim`, whose owner may come to it much later
+    /// than the landing.
+    pub(super) fn of_claim(&self, h: &dyn Hub, id: &str, claim: &Value) -> Value {
+        let mut r = self.initial(h, id, claim["asked"].clone());
+        for k in ["landing", "landing_seq"] {
+            if let Some(v) = claim.get(k) {
+                r[k] = v.clone();
+            }
+        }
+        // A claim from before `asked_at` has none.
+        if let Ok(at) = serde_json::from_value(claim["asked_at"].clone()) {
+            rank::ask_at(&mut r, at);
+        }
+        r
     }
 
     // Commit the entire queue entry (or terminal result) on the same
@@ -1090,26 +1185,10 @@ impl Worker {
                 }
             }
             let owner = field(&claim.value, "host")?;
-            if let Some(row) = claim.value.get("submission") {
-                ensure!(
-                    row["host"] == owner
-                        && row["asked"] == *asked
-                        && row["id"] == id
-                        && row["landing"] == issue
-                        && row["purpose"] == "artifact"
-                        && row["repo"] == body["repo"]
-                        && row["unit"] == body["unit"]
-                        && row["head"] == body["head"]
-                        && row["platform"] == body["platform"]
-                        && row["arch"] == body["arch"]
-                        && if claim.value["unsupported"] == true {
-                            unplaced(row)
-                        } else {
-                            row["status"] == "queued"
-                        },
-                    "invalid artifact submission"
-                );
-            }
+            ensure!(
+                valid_submission(&claim.value, id),
+                "invalid artifact submission"
+            );
             if let Some(d) = h.doc_get(&key(id)).await? {
                 if d.value["asked"] != *asked {
                     continue;
@@ -1129,7 +1208,7 @@ impl Worker {
                 );
                 if d.value["host"] == *here && d.value["status"] == "queued" {
                     // The create may have succeeded just before a lost reply.
-                    self.start_claimed(h, id, name).await?;
+                    self.start_claimed(h, &d.value, name).await?;
                 } else if unplaced(&d.value) && d.value["published"] != true {
                     // Whoever finds it finishes it: its reporter may be gone.
                     publish(h.as_ref(), &d.value, &self.lane).await?;
@@ -1152,7 +1231,7 @@ impl Worker {
                         publish(h.as_ref(), submission, &self.lane).await?;
                         self.artifact_ended(h.as_ref(), id).await?;
                     }
-                    Ok(_) => self.start_claimed(h, id, name).await?,
+                    Ok(_) => self.start_claimed(h, submission, name).await?,
                 }
                 return Ok(());
             }
@@ -1179,8 +1258,7 @@ impl Worker {
                 // Settle it in one write. A builder that comes back finds the
                 // claim taken, and only `again` places the build anew.
                 if let routing::Placement::Away(builder, reason) = &placement {
-                    let mut r = self.initial(h.as_ref(), id, asked.clone());
-                    r["landing"] = issue.into();
+                    let mut r = self.of_claim(h.as_ref(), id, &claim.value);
                     routing::away(h.as_ref(), &mut r, builder, reason);
                     assign(&mut claim, here);
                     claim.value["unsupported"] = true.into();
@@ -1209,11 +1287,7 @@ impl Worker {
                 self.retry_claim(name);
                 return Ok(());
             }
-            let mut r = self.initial(h.as_ref(), id, asked.clone());
-            r["landing"] = issue.into();
-            if let Some(seq) = claim.value.get("landing_seq") {
-                r["landing_seq"] = seq.clone();
-            }
+            let mut r = self.of_claim(h.as_ref(), id, &claim.value);
             let unavailable = claim.value["unsupported"] == true;
             if unavailable {
                 self.end_unsupported(h.as_ref(), &mut r).await?;
@@ -1227,8 +1301,10 @@ impl Worker {
         }
     }
 
-    async fn start_claimed(&self, h: Bus, id: &str, name: &str) -> Result<()> {
-        let started = self.start_queued(h, id).await;
+    /// Queue the build `r` of the claim `name`, and end the older ones that it replaces.
+    async fn start_claimed(&self, h: Bus, r: &Value, name: &str) -> Result<()> {
+        let started = self.start_queued(h.clone(), field(r, "id")?).await;
+        self.end_older(h.as_ref(), r).await;
         if started.is_err() {
             self.retry_claim(name);
         }
@@ -1241,8 +1317,14 @@ impl Worker {
     }
 
     pub(super) async fn resume_artifacts(&self, h: Bus, startup: bool) -> Result<()> {
-        let names = if startup {
-            h.doc_keys(CLAIMS).await?
+        let names: Vec<_> = if startup {
+            let claims = self.claims(h.as_ref()).await?;
+            let builds = self.history(h.as_ref()).await?;
+            claims
+                .iter()
+                .filter(|(name, claim)| !settled_claim(name, &claim.value, &builds))
+                .map(|(name, _)| name.clone())
+                .collect()
         } else {
             std::mem::take(&mut *self.unsubmitted.lock().unwrap())
                 .into_iter()
@@ -1640,7 +1722,27 @@ impl Worker {
     }
 
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
-        for name in h.doc_keys(&prefix(h)).await? {
+        let prefix = prefix(h);
+        let held = self
+            .retirements
+            .get_or_try_init(|| h.doc_hold(&prefix))
+            .await?;
+        let rows = held.newest().await?;
+        // A lost final write reply can leave a checkout blocked even when
+        // the refreshed copy already says done. Recheck those keys too.
+        let mut pending: BTreeSet<_> = self
+            .slots
+            .pending_removals()
+            .into_iter()
+            .map(|(repo, issue)| landing(h, &repo, issue))
+            .collect();
+        for (name, row) in rows.iter() {
+            if row.value["ended"] == true && !settled(&row.value) {
+                pending.insert(name.clone());
+            }
+        }
+        drop(rows);
+        for name in pending {
             let _lock = self.cleanup.lock().await;
             self.attempt_remove(h, &name).await;
         }
@@ -1883,4 +1985,48 @@ impl Worker {
         h.doc_update(name, row.value, row.revision).await?;
         Ok(Cleanup::Settled)
     }
+}
+
+fn valid_submission(claim: &Value, id: &str) -> bool {
+    let asked = &claim["asked"];
+    let body = asked_body(asked);
+    claim.get("submission").is_none_or(|row| {
+        row["host"] == claim["host"]
+            && row["asked"] == *asked
+            && row["id"] == id
+            && row["landing"] == claim["landing"]
+            && row["purpose"] == "artifact"
+            && ["repo", "unit", "head", "platform", "arch"]
+                .iter()
+                .all(|k| row[*k] == body[*k])
+            && if claim["unsupported"] == true {
+                unplaced(row)
+            } else {
+                row["status"] == "queued"
+            }
+    })
+}
+
+/// Publication follows the ID check. A matching terminal record needs no
+/// dispatch or repair, even if it was moved to another host.
+fn settled_claim(name: &str, claim: &Value, builds: &hgl_ai_kit::HeldDocs) -> bool {
+    let Some(id) = name.strip_prefix(CLAIMS) else {
+        return false;
+    };
+    let Some(owner) = claim["host"].as_str() else {
+        return false;
+    };
+    let Some(doc) = builds.get(&key(id)) else {
+        return false;
+    };
+    let row = &doc.value;
+    row["published"] == true
+        && matches!(row["status"].as_str(), Some("pass" | "fail" | "not-run"))
+        && row["id"] == id
+        && row["purpose"] == "artifact"
+        && claim["landing"].is_u64()
+        && asked_body(&claim["asked"])["id"] == id
+        && is_build_of(row, claim)
+        && (row["host"] == owner || had(row, owner))
+        && valid_submission(claim, id)
 }

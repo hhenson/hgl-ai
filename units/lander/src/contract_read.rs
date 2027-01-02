@@ -7,7 +7,7 @@
 //! The final review has to be asked for after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
 use crate::{
-    evidence::{Target, earlier},
+    evidence::{Target, earlier, in_visit},
     history::READ_RULE,
     journal::Asked,
     review_facts::Receipt,
@@ -22,6 +22,16 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+/// The current request cannot be satisfied by waiting for the designer.
+#[derive(Debug)]
+pub(crate) struct Rejected(pub String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// The EVT places that the read rests on.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -41,17 +51,29 @@ pub(crate) struct Present {
     /// The first place that is proved to be of this visit. What rests on an
     /// earlier one can be of an earlier visit.
     pub began: u64,
+    moved: Option<hgl_ai_kit::Time>,
 }
 
 impl Present {
-    /// By the newest push that the events show, also one to the same commit, and
-    /// by the receiver's word. The two are not joined: neither names the other, so
-    /// a push told of before the lander saw a later visit does not prove it. Of the
-    /// first visit that the lander saw (`began == 0`), the events alone decide.
+    fn contains(self, m: &Message) -> bool {
+        in_visit(m, self.after, self.moved)
+    }
+
+    /// Timed receivers use the same move and saved floor as receipts.
+    /// For legacy receivers keep the first-visit exception (#5682).
     pub fn of(seen: &Seen, asked: Option<&Asked>) -> Self {
+        let cutoff = Asked::cutoff(asked, seen.after);
+        if let Some((moved, floor)) = asked.and_then(|a| a.moved) {
+            return Self {
+                after: cutoff.after(),
+                began: seen.after.max(floor.saturating_add(1)),
+                moved: Some(moved),
+            };
+        }
         let later = asked.filter(|a| a.began > 0);
         Self {
             after: seen.after.max(later.map_or(0, |a| a.after)),
+            moved: None,
             began: seen.after.max(later.map_or(0, |a| a.began)),
         }
     }
@@ -139,19 +161,14 @@ impl Request<'_> {
 /// The designer's word on that request.
 struct Word<'a> {
     m: &'a Message,
-    seat: Seat,
     objects: bool,
 }
 
-fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'a>> {
+fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>, seat: &Seat) -> Option<Word<'a>> {
     let done = bridge(m, "evt.roles.done", 2).is_some() && accepts("evt.roles.done.v2", &m.body);
     let objects =
         bridge(m, "evt.roles.blocked", 1).is_some() && accepts("evt.roles.blocked.v1", &m.body);
     let about = m.env.about.as_ref()?;
-    let seat = m.env.from_seat()?;
-    let Seat::Topic { name, repo, issue } = &seat else {
-        return None;
-    };
     // The note is the ask that a done has to answer. A debugger's or a test
     // writer's completion names one of its own.
     let answers = || {
@@ -161,10 +178,8 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
     };
     let ours = (objects || (done && answers()))
         && m.env.role.as_deref() == Some("designer")
-        && name == asked.to
+        && m.env.from_seat().as_ref() == Some(seat)
         && about.step.as_ref() == Some(&asked.m.env.id)
-        && repo == t.repo
-        && *issue == t.issue
         && about.repo.as_deref() == Some(t.repo)
         && about.issue == Some(t.issue)
         && about.pr == Some(t.pr)
@@ -173,7 +188,7 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
             .note
             .as_ref()
             .is_none_or(|n| asked.m.body["note"]["id"] == **n);
-    ours.then_some(Word { m, seat, objects })
+    ours.then_some(Word { m, objects })
 }
 
 /// `originals` in the order of their places. `designer`: the only one that the
@@ -182,7 +197,11 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
 pub(crate) fn check(
     t: Target<'_>,
     originals: &[&Message],
-    Present { after, began }: Present,
+    Present {
+        after,
+        began,
+        moved,
+    }: Present,
     designer: Option<&str>,
     contract: bool,
     revoked: impl Fn(&str, u64) -> bool,
@@ -193,29 +212,49 @@ pub(crate) fn check(
     // trigger has to be proved of this one.
     let present = || {
         let all = originals.iter().copied();
-        all.filter(move |m| m.place.seq > after)
+        all.filter(move |m| in_visit(m, after, moved))
     };
     let requests = || present().filter_map(move |m| request(m, t));
-    let asked = requests().rfind(|asked| asked.trigger >= began);
-    let asked = asked.with_context(|| {
+    // Triggers need not themselves be retained facts. A stored fact no
+    // later than the trigger proves the note could only follow the move.
+    let witness = originals
+        .iter()
+        .find(|m| m.place.seq >= began && in_visit(m, 0, moved));
+    let asked = requests().rfind(|asked| {
+        asked.trigger >= began
+            && (moved.is_none() || witness.is_some_and(|m| m.place.seq <= asked.trigger))
+    });
+    let asked = asked.ok_or_else(|| {
         let mut why = format!(
             "missing: the coordinator's request for the designer's read of the {what} at this head"
         );
-        if let Some(old) = requests().next_back() {
+        let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) else {
+            return anyhow::Error::msg(why);
+        };
+        if let Some(at) = moved {
+            why += &format!(
+                ": the one at EVT {} answers EVT {}, not proved in the present visit \
+                 after EVT {after} and receiver move at {at}",
+                old.m.place.seq, old.trigger
+            );
+        } else if old.m.place.seq > after {
             why += &format!(
                 ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
                 old.m.place.seq, old.trigger
             );
-        } else if let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) {
+        } else {
             why += &format!(": the one at EVT {} is {}", old.m.place.seq, earlier(after));
         }
-        why
+        anyhow::Error::msg(Rejected(why))
     })?;
-    let designer = designer.context("missing: the rules name no single designer")?;
+    let designer =
+        designer.with_context(|| Rejected("missing: the rules name no single designer".into()))?;
     ensure!(
         asked.to == designer,
-        "missing: a read by {designer}, the designer by the rules of now: {} was asked",
-        asked.to
+        Rejected(format!(
+            "missing: a read by {designer}, the designer by the rules of now: {} was asked",
+            asked.to
+        ))
     );
     // What a revoked bridge says after its cutoff can be a copy of what it said
     // before. Only a request from after the cutoff is one that no copy can name.
@@ -224,50 +263,79 @@ pub(crate) fn check(
         !revoked(sender, m.place.seq) && !revoked(sender, asked.trigger)
     };
     let counted: Vec<&Message> = present().filter(|m| counts(m)).collect();
+    let seat = Seat::Topic {
+        name: asked.to.into(),
+        repo: t.repo.into(),
+        issue: t.issue,
+    };
     // An objection stands whoever sent it.
     let word = present()
-        .filter_map(|m| word(m, t, &asked))
+        .filter_map(|m| word(m, t, &asked, &seat))
         .rfind(|word| word.objects || counts(word.m));
-    let word =
-        word.with_context(|| format!("missing: the designer's read of the {what} at this head"))?;
+    // A blocked word can be lifted by a done until this turn ends. A
+    // failed turn can end without sending either word.
+    let ends = || {
+        counted.iter().copied().filter(|m| {
+            let Some(phase @ ("ended" | "failed")) = m.body["phase"].as_str() else {
+                return false;
+            };
+            m.body.get("role").is_none_or(|role| role == "designer")
+                && turn(m, phase, &seat).is_some()
+                && took(m, |note| asked.is_note(note))
+        })
+    };
+    let word = match word {
+        Some(word) if !word.objects => word,
+        other => {
+            let why = match other {
+                Some(word) => format!(
+                    "the designer does not pass this {what}: EVT {}",
+                    word.m.place.seq
+                ),
+                None => format!("missing: the designer's read of the {what} at this head"),
+            };
+            if let Some(end) = ends().next() {
+                return Err(anyhow::Error::msg(Rejected(format!(
+                    "{why}. The turn ended without a passing read at EVT {}",
+                    end.place.seq
+                ))));
+            }
+            anyhow::bail!(why);
+        }
+    };
     let done = word.m.place.seq;
-    ensure!(
-        !word.objects,
-        "the designer does not pass this {what}: EVT {done}"
-    );
     let wrote = |m: &&Message| {
         let of = serde_json::from_value::<Seat>(m.body["seat"].clone()).ok();
-        told(m).is_some() && m.body["can_write"] == true && of.as_ref() == Some(&word.seat)
+        told(m).is_some() && m.body["can_write"] == true && of.as_ref() == Some(&seat)
     };
     ensure!(
         !originals.iter().any(wrote),
-        "the designer wrote this {} and cannot read it alone",
-        if contract { "contract change" } else { what }
+        Rejected(format!(
+            "the designer wrote this {} and cannot read it alone",
+            if contract { "contract change" } else { what }
+        ))
     );
-    let ended = counted.iter().find(|m| {
-        m.place.seq > done
-            && m.env.sender == word.m.env.sender
-            && turn(m, "ended", &word.seat).is_some()
-            && took(m, |note| asked.is_note(note))
-    });
+    let ended = ends().find(|m| m.place.seq > done && m.env.sender == word.m.env.sender);
     let ended = ended.context("missing: the end of the designer's turn that took the read in")?;
     ensure!(
-        ended.body["outcome"] == "clean",
-        "the designer's turn did not end clean: EVT {}",
-        ended.place.seq
+        ended.body["phase"] == "ended" && ended.body["outcome"] == "clean",
+        Rejected(format!(
+            "the designer's turn did not end clean: EVT {}",
+            ended.place.seq
+        ))
     );
     // A seat runs one turn at a time: what it says between the two is that turn's.
     let read_only = counted.iter().any(|m| {
         m.place.seq < done
             && m.env.sender == word.m.env.sender
-            && turn(m, "started", &word.seat).is_some()
+            && turn(m, "started", &seat).is_some()
             && m.body["id"] == ended.body["id"]
             && m.body["can_write"] == false
             && took(m, |note| asked.is_note(note))
     });
     ensure!(
         read_only && ended.body["can_write"] == false,
-        "missing: the designer's done in the read-only turn that took the read in"
+        Rejected("missing: the designer's done in the read-only turn that took the read in".into())
     );
     Ok(Read {
         step: asked.m.env.id.clone(),
@@ -290,7 +358,13 @@ fn reviewer(m: &Message) -> Option<Seat> {
 /// operator's names that one. The controller's (`asked`) names the escalation that
 /// it answers, which is no fact here. It repeats the request that stood, and that
 /// is the last one of its reviewer.
-fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> bool {
+fn asked_after(
+    originals: &[&Message],
+    t: Target<'_>,
+    step: &str,
+    read: u64,
+    present: Present,
+) -> bool {
     let of = |id: &str, before: u64| {
         let mut all = originals.iter().filter(|m| m.place.seq < before);
         all.find(|m| m.env.id == id && decided(m, t, "review"))
@@ -301,7 +375,7 @@ fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> 
     };
     let mut found = of(step, u64::MAX);
     while let Some(m) = found {
-        if m.place.seq <= read {
+        if m.place.seq <= read || !present.contains(m) {
             return false;
         }
         if m.body.get("note").is_none() {
@@ -325,16 +399,20 @@ fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> 
 pub(crate) fn early(
     t: Target<'_>,
     originals: &[&Message],
-    after: u64,
+    present: Present,
     read: &Read,
     receipts: &[Receipt],
 ) -> BTreeSet<u64> {
     let late = |seq: u64| {
         let receipt = originals.iter().find(|m| m.place.seq == seq)?;
+        if !present.contains(receipt) {
+            return None;
+        }
         let seat = receipt.env.from_seat()?;
         let request = &receipt.body["receipt_checkout"]["request"];
         let began = originals.iter().rfind(|m| {
-            (after + 1..seq).contains(&m.place.seq)
+            m.place.seq < seq
+                && present.contains(m)
                 && turn(m, "started", &seat).is_some()
                 && took(m, |note| note["seq"] == *request)
         })?;
@@ -343,7 +421,7 @@ pub(crate) fn early(
         let step = note["id"].as_str()?.strip_prefix("note-")?;
         (request.is_u64()
             && began.place.seq > read.ended
-            && asked_after(originals, t, step, read.ended))
+            && asked_after(originals, t, step, read.ended, present))
         .then_some(())
     };
     let places = receipts.iter().map(|r| r.seq);
@@ -483,7 +561,11 @@ mod tests {
     ) -> Result<Read> {
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let originals = sorted(events);
-        let present = Present { after, began: 0 };
+        let present = Present {
+            after,
+            began: 0,
+            moved: None,
+        };
         let t = target(&head, &main);
         check(t, &originals, present, designer, true, revoked)
     }
@@ -494,6 +576,18 @@ mod tests {
     }
 
     fn is_late_at(events: &[Message], seq: u64) -> bool {
+        late_with(
+            events,
+            seq,
+            Present {
+                after: 5,
+                began: 5,
+                moved: None,
+            },
+        )
+    }
+
+    fn late_with(events: &[Message], seq: u64, present: Present) -> bool {
         let receipt = Receipt {
             seq,
             seat: "worker.review.demo.12".into(),
@@ -512,8 +606,30 @@ mod tests {
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let read = judged(events, 5).unwrap();
         let originals = sorted(events);
-        let early = early(target(&head, &main), &originals, 5, &read, &[receipt]);
+        let early = early(target(&head, &main), &originals, present, &read, &[receipt]);
         early.is_empty()
+    }
+
+    #[test]
+    fn the_final_request_turn_and_receipt_share_the_move_bound() {
+        let at = |s| hgl_ai_kit::Time::from_timestamp(s, 0).unwrap();
+        let present = Present {
+            after: 5,
+            began: 5,
+            moved: Some(at(5)),
+        };
+        for stale in [None, Some(12), Some(13), Some(14)] {
+            let mut events = read(&"a".repeat(40));
+            for m in &mut events {
+                let time = if Some(m.place.seq) == stale {
+                    at(5)
+                } else {
+                    at(6)
+                };
+                m.place = m.place.clone().with_accepted_at(time);
+            }
+            assert_eq!(late_with(&events, 14, present), stale.is_none());
+        }
     }
 
     #[test]
@@ -658,6 +774,46 @@ mod tests {
     }
 
     #[test]
+    fn rejected_reads_are_distinct_from_a_pending_word_or_turn_end() {
+        let head = "a".repeat(40);
+        let rejected = |events: &[Message]| judged(events, 5).unwrap_err().is::<Rejected>();
+        let mut events = read(&head);
+        events[1].body["can_write"] = json!(true);
+        assert!(rejected(&events));
+        events[1].body["can_write"] = json!(false);
+        events[1].body["outcome"] = json!("stopped");
+        assert!(rejected(&events));
+        events.remove(1);
+        assert!(!rejected(&events));
+        events.remove(0);
+        assert!(!rejected(&events));
+        assert!(judged(&read(&head), 7).unwrap_err().is::<Rejected>());
+    }
+
+    #[test]
+    fn a_finished_turn_without_a_passing_word_needs_intervention() {
+        let head = "a".repeat(40);
+        let rejected = |events: &[Message]| judged(events, 5).unwrap_err().is::<Rejected>();
+        for (phase, outcome) in [
+            ("ended", "stopped"),
+            ("failed", "failed"),
+            ("ended", "clean"),
+        ] {
+            let mut events = read(&head);
+            events.remove(0); // No done. Keep the end and the start.
+            events[0].body["phase"] = json!(phase);
+            events[0].body["outcome"] = json!(outcome);
+            assert!(rejected(&events));
+            events.push(said(10, "evt.roles.blocked", 1, &head));
+            assert!(rejected(&events));
+            events[0].body["notes"][0]["id"] = json!("note-other");
+            assert!(!rejected(&events));
+            events.remove(0);
+            assert!(!rejected(&events));
+        }
+    }
+
+    #[test]
     fn a_read_that_is_missing_wrong_or_out_of_order_does_not_hold() {
         let head = "a".repeat(40);
         let whole = || read(&head);
@@ -764,7 +920,11 @@ mod tests {
             ),
         ] {
             for (of, why) in [(true, contract), (false, change)] {
-                let present = Present { after: 5, began: 0 };
+                let present = Present {
+                    after: 5,
+                    began: 0,
+                    moved: None,
+                };
                 let (t, originals) = (target(&head, &main), sorted(&events));
                 let e = check(t, &originals, present, Some("designer"), of, |_, _| false);
                 let e = e.unwrap_err().to_string();
@@ -841,7 +1001,11 @@ mod tests {
         for (trigger, holds) in [(2, false), (5, false), (6, true)] {
             let mut events = read(&head);
             events[4].body["trigger"] = json!(trigger);
-            let present = Present { after: 6, began: 6 };
+            let present = Present {
+                after: 6,
+                began: 6,
+                moved: None,
+            };
             let (t, originals) = (target(&head, &main), sorted(&events));
             match check(t, &originals, present, Some("designer"), true, |_, _| false) {
                 Ok(_) => assert!(holds, "{trigger}"),
@@ -878,6 +1042,7 @@ mod tests {
         let originals = sorted(&events);
         let seen = |after| Seen {
             high: crate::risk::Issues::new(),
+            sensitive: crate::risk::Issues::new(),
             stay: crate::risk::Stay::Opened,
             after,
         };
@@ -925,7 +1090,7 @@ mod tests {
             carry: Carry::Exact,
         };
         let first_late = Present::of(&seen(0), Some(&visit(13, true)));
-        assert!(early(t, &originals, first_late.after, &done, &[receipt]).is_empty());
+        assert!(early(t, &originals, first_late, &done, &[receipt]).is_empty());
     }
 
     /// The rules can name another designer, two or none while the gate runs.
