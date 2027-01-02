@@ -617,6 +617,20 @@ that no build started, and the path count, order and uniqueness.
 `reader-bad` examples exercise these reader checks, which the schema
 vocabulary cannot fully express.
 
+## The complete artifact inventory
+
+A build's `artifacts.txt` is the complete inventory of its kept artifacts: one path
+for each line, covering every step and failed attempt. `summary.v1` keeps the first
+paths of each list, at most the builder's setting. `artifacts_total` is present only
+where that list is cut and gives its full count; without it the list is whole, as
+before. `req.builder.artifact.v1` serves the inventory by its fixed name and each
+artifact path in it, in the existing byte ranges. There is no new message kind.
+
+An old record stays valid. An old reader of a cut record sees the listed prefix but
+misses the other names. A reader that needs the whole list, including Tester and
+Deploy, reads `artifacts.txt` first. Install those readers before the builder starts
+cutting lists; writing the inventory without cutting is safe at any time.
+
 ## An author's own build that did not run
 
 `note.build.v2` and `note.test.v2` tell an implementor that its own `iterate` build, or the tests planned with it, did not run, and why (hgl-ai#7373).
