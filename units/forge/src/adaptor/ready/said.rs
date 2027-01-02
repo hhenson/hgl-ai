@@ -653,7 +653,7 @@ mod tests {
             for line in open.lines() {
                 scan.plain(line);
             }
-            for (line, fenced) in [(inner, true), ("  Text.", true), (end, false)] {
+            for (line, fenced) in [(inner, true), ("   Text.", true), (end, false)] {
                 assert!(!scan.plain(line), "{open}\n{line}");
                 assert_eq!(scan.fenced(), fenced, "{open}\n{line}");
             }
@@ -673,6 +673,7 @@ mod tests {
             "-\tOne:\n\n\t~~~md\n\t~~~",
             "- One <!-- note -->\n  ~~~md\n     ~~~",
             "- One:\n  <!-- note -->\n  ~~~md\n     ~~~",
+            "<!-- note -->\n2. Two:\n   ~~~md\n      ~~~",
             "1. One:\n2. Two:\n\n   ~~~md\n      ~~~",
             "-\n  One:\n\n  ~~~md\n     ~~~",
             // Code by its indent alone, in pairs.

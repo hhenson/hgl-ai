@@ -125,7 +125,7 @@ impl<'a> Scan<'a> {
             match self.comment {
                 // A mark in a comment starts no item, but its text can end one.
                 true if !trimmed.is_empty() => self.leave(column(line, 0)),
-                true => (),
+                true => self.last = Last::Other,
                 false => self.list(line),
             }
             let mut rest = line;
@@ -181,7 +181,7 @@ impl<'a> Scan<'a> {
             at = next;
             self.items.push(at);
         }
-        if !thematic(text) {
+        if !thematic(text) && !text.starts_with("<!--") {
             self.last = Last::Text;
         }
     }
