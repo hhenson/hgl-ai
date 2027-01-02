@@ -3,7 +3,10 @@
 use crate::{Env, job::Job, launch::author_cargo_home, limits::Limits, redact::single_line};
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{
-    adaptor::{login::plain_absolute, proc::executable},
+    adaptor::{
+        login::{canonical_or_missing, plain_absolute},
+        proc::executable,
+    },
     clock::{Time, parse_stamp},
 };
 use serde::Deserialize;
@@ -198,15 +201,17 @@ fn publish(
 
 /// Start `program` by its own path, so that it finds what is beside it. Cap gives the run a
 /// private TMPDIR, but on Linux, and for Agy and Kimi, the HOME of the account, which the run
-/// cannot write. Author Cargo sets CARGO_HOME to a persistent directory across turns. Keep the
-/// program's HOME, CARGO_HOME and XDG caches inside the turn's private scratch.
+/// cannot write. Author Cargo sets CARGO_HOME and CARGO_TARGET_DIR to persistent directories
+/// across turns. Keep the program's HOME, Cargo caches and XDG caches inside the turn's
+/// private scratch.
 fn script(program: &Path) -> Vec<u8> {
     let mut text = br#"#!/bin/sh
 HOME=${TMPDIR:?names no directory for this program}/programs-home
 CARGO_HOME=$HOME/.cargo
-export HOME CARGO_HOME
+CARGO_TARGET_DIR=$HOME/target
+export HOME CARGO_HOME CARGO_TARGET_DIR
 unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
-mkdir -p "$CARGO_HOME" || exit 1
+mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" || exit 1
 exec '"#
         .to_vec();
     for &b in program.as_os_str().as_bytes() {
@@ -321,24 +326,9 @@ fn on_path(dirs: &[PathBuf], cwd: &Path, name: &str) -> bool {
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
-    if let Ok(real) = path.canonicalize() {
-        return real;
-    }
-    let mut rest = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            rest.push(name.to_os_string());
-        }
-        if let Ok(mut real) = parent.canonicalize() {
-            for part in rest.into_iter().rev() {
-                real.push(part);
-            }
-            return real;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
+    path.canonicalize()
+        .or_else(|_| canonical_or_missing(path).map_err(std::io::Error::other))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {

@@ -114,7 +114,11 @@ fn a_program_is_readable_and_last_on_path_and_nothing_beside_it_is_a_command() {
     assert!(executable(&entry));
     let text = fs::read_to_string(&entry).unwrap();
     assert!(text.contains("CARGO_HOME=$HOME/.cargo\n"), "{text}");
-    assert!(text.contains("export HOME CARGO_HOME\n"), "{text}");
+    assert!(text.contains("CARGO_TARGET_DIR=$HOME/target\n"), "{text}");
+    assert!(
+        text.contains("export HOME CARGO_HOME CARGO_TARGET_DIR\n"),
+        "{text}"
+    );
     let start = format!("exec '{}' \"$@\"\n", dirs[1].join("bin/democ").display());
     assert!(text.ends_with(&start), "{text}");
 
@@ -155,6 +159,32 @@ fn a_program_of_the_author_s_own_cargo_directory_is_on_path_already() {
     assert_eq!(p.sandbox(&job), (vec![], None));
 }
 
+fn assert_home_cargo_precedes_programs(p: &Place, runtime: &str, cargo_bin: PathBuf) {
+    make_executable(&cargo_bin.join("taken"));
+    let mut request = example("review-with-effort");
+    request["binding"]["runtime"] = json!(runtime);
+    request["programs"] = json!([p.row("taken"), p.row("democ")]);
+    let job = Job::parse(&request).unwrap();
+    assert!(job.runnable.set(p.prepared(&job)).is_ok());
+
+    let s = told(&job);
+    assert!(
+        s.contains("`taken` (Runs taken.): left out"),
+        "{runtime}: {s}"
+    );
+    assert!(
+        s.contains("`democ` (Runs democ.): built from main"),
+        "{runtime}: {s}"
+    );
+    let (readable, path) = p.sandbox(&job);
+    assert_eq!(
+        path.unwrap(),
+        [p.root.join("bin"), cargo_bin, readable[0].clone()],
+        "{runtime}"
+    );
+    assert!(!readable[0].join("taken").exists(), "{runtime}");
+}
+
 #[test]
 fn kimi_and_agy_configured_homes_precede_programs_and_block_collisions() {
     for runtime in ["kimi", "agy"] {
@@ -165,33 +195,7 @@ fn kimi_and_agy_configured_homes_precede_programs_and_block_collisions() {
             format!("[seat-{runtime}]\nhome = \"{}\"\n", configured.display()),
         )
         .unwrap();
-        make_executable(&configured.join(".cargo/bin/taken"));
-        let mut request = example("review-with-effort");
-        request["binding"]["runtime"] = json!(runtime);
-        request["programs"] = json!([p.row("taken"), p.row("democ")]);
-        let job = Job::parse(&request).unwrap();
-        assert!(job.runnable.set(p.prepared(&job)).is_ok());
-
-        let s = told(&job);
-        assert!(
-            s.contains("`taken` (Runs taken.): left out"),
-            "{runtime}: {s}"
-        );
-        assert!(
-            s.contains("`democ` (Runs democ.): built from main"),
-            "{runtime}: {s}"
-        );
-        let (readable, path) = p.sandbox(&job);
-        assert_eq!(
-            path.unwrap(),
-            [
-                p.root.join("bin"),
-                configured.join(".cargo/bin"),
-                readable[0].clone()
-            ],
-            "{runtime}"
-        );
-        assert!(!readable[0].join("taken").exists(), "{runtime}");
+        assert_home_cargo_precedes_programs(&p, runtime, configured.join(".cargo/bin"));
     }
 }
 
@@ -205,29 +209,7 @@ fn default_home_cargo_precedes_programs_and_blocks_collisions() {
     for &runtime in runtimes {
         let p = Place::new();
         let cargo_bin = p.root.join("login/.cargo/bin");
-        make_executable(&cargo_bin.join("taken"));
-        let mut request = example("review-with-effort");
-        request["binding"]["runtime"] = json!(runtime);
-        request["programs"] = json!([p.row("taken"), p.row("democ")]);
-        let job = Job::parse(&request).unwrap();
-        assert!(job.runnable.set(p.prepared(&job)).is_ok());
-
-        let s = told(&job);
-        assert!(
-            s.contains("`taken` (Runs taken.): left out"),
-            "{runtime}: {s}"
-        );
-        assert!(
-            s.contains("`democ` (Runs democ.): built from main"),
-            "{runtime}: {s}"
-        );
-        let (readable, path) = p.sandbox(&job);
-        assert_eq!(
-            path.unwrap(),
-            [p.root.join("bin"), cargo_bin, readable[0].clone()],
-            "{runtime}"
-        );
-        assert!(!readable[0].join("taken").exists(), "{runtime}");
+        assert_home_cargo_precedes_programs(&p, runtime, cargo_bin);
     }
 }
 

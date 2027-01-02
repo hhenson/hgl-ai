@@ -5,6 +5,8 @@ tokio::task_local! {
     /// Set while the timer of [Lander::recheck_risk] waits. It runs beside the rounds, so a
     /// scripted clock must not take its wait for the end of one.
     pub static RISK_RETRY: ();
+    /// Set while a landing loop rests between two rounds, however long.
+    pub static ROUND_REST: ();
 }
 
 impl Lander {
@@ -187,9 +189,12 @@ impl Lander {
                 continue;
             };
             let clock = self.hub.clock();
+            let rest = clock.until(next);
+            #[cfg(feature = "integration")]
+            let rest = ROUND_REST.scope((), rest);
             tokio::select! {
                 changed = news.changed() => if changed.is_err() { return; },
-                () = clock.until(next) => {}
+                () = rest => {}
             }
         }
     }
