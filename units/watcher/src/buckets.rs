@@ -31,7 +31,7 @@ const GB: u64 = 1_000_000_000;
 
 /// The units of this program's layout, and whether each has a bucket: a command unit, which
 /// has no identity, has none.
-static LAYOUT: LazyLock<BTreeMap<String, bool>> = LazyLock::new(|| {
+pub(crate) static LAYOUT: LazyLock<BTreeMap<String, bool>> = LazyLock::new(|| {
     let units = Layout::built().map(|l| l.units).unwrap_or_default();
     let units = units.into_iter();
     units.map(|u| (u.unit, u.identity.is_some())).collect()

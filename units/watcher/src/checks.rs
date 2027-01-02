@@ -1,6 +1,5 @@
 //! All watcher checks beyond `fleet_health` and `disk`:
 //! - `ready_stalled` (v2 `routing/watchdog.rs`)
-//! - `not_run_wait` (`build`, `run`, `gate`; #3729, #3733)
 //! - `scheduler_stale` and `schedule_missed` (v2 `timer/engine.rs`)
 //! - `restart_hold`, `reboot_pending`, `forge_aside`
 //! - `unread_inbox` (v2 `tasks.rs::inbox_watch`)
@@ -45,17 +44,6 @@ pub fn parts_key(parts: &Value) -> Option<String> {
         .ok()?
         .key()
         .ok()
-}
-
-/// Extract a task `{ repo, issue }` from `parts` when it is a worker or topic.
-fn task_from_parts(parts: &Value) -> Option<Value> {
-    match parts["kind"].as_str()? {
-        "worker" | "topic" => Some(json!({
-            "repo": parts["repo"].as_str()?,
-            "issue": parts["issue"].as_u64()?,
-        })),
-        _ => None,
-    }
 }
 
 /// The open wait on `on`. State names each wait of a task in `open_waits`, and an empty list
@@ -247,161 +235,6 @@ pub fn check_ready_stalled<'a>(
     }
     first_seen
         .retain(|key, _| !key.starts_with(REVIEW_GATE_PREFIX) || review_gate_keys.contains(key));
-    stalls
-}
-
-/// Check `doc.state.seat.*` (`build`, `run`) and `doc.state.pr.*` (`gate`) for `not_run_wait`.
-pub fn check_not_run_wait(
-    seats: &[Value],
-    prs: &[Value],
-    limits: &Limits,
-    now: DateTime<Utc>,
-) -> Vec<Stall> {
-    let Some(limit) = limits.not_run_wait else {
-        return Vec::new();
-    };
-    let mut stalls = Vec::new();
-    for seat in seats {
-        let Some(waits) = seat.get("waits").filter(|w| w.is_object()) else {
-            continue;
-        };
-        if waits["result"].as_str() != Some("not-run") {
-            continue;
-        }
-        let Some(since_str) = waits["since"].as_str() else {
-            continue;
-        };
-        let Some(since) = parse_stamp(since_str) else {
-            continue;
-        };
-        if now - since < limit {
-            continue;
-        }
-        let parts = seat.get("parts").filter(|p| p.is_object());
-        let name = seat["seat"].as_str();
-        let (seat_id, task) = match (parts, name) {
-            (Some(p), None) => {
-                let Some(k) = parts_key(p) else { continue };
-                let task = seat
-                    .get("task")
-                    .filter(|t| t.is_object())
-                    .cloned()
-                    .or_else(|| task_from_parts(p));
-                (k, task)
-            }
-            (None, Some(s)) if is_seat(s) => {
-                let task = seat.get("task").filter(|t| t.is_object()).cloned();
-                (s.to_owned(), task)
-            }
-            _ => continue,
-        };
-        let about = task.as_ref().and_then(|t| {
-            Some(About {
-                repo: Some(t["repo"].as_str()?.to_owned()),
-                issue: Some(t["issue"].as_u64()?),
-                ..About::default()
-            })
-        });
-        // The event's target and id field, and the word for a person.
-        let (target, field, work) = match waits["on"].as_str() {
-            Some("build") => ("build", "build_id", "build"),
-            Some("test") => ("run", "run_id", "test"),
-            _ => continue,
-        };
-        let Some(id) = waits[field].as_str() else {
-            continue;
-        };
-        let mut body = json!({
-            "kind": "not_run_wait",
-            "since": since_str,
-            "limit": limit_secs("not_run_wait", limit),
-            "target": target,
-        });
-        body[field] = json!(id);
-        if let Some(p) = parts {
-            body["parts"] = p.clone();
-        } else if let Some(s) = name {
-            body["seat"] = json!(s);
-        }
-        if let Some(t) = task {
-            body["task"] = t;
-        }
-        stalls.push(Stall::simple(
-            format!("not-run-wait:{target}:{seat_id}:{id}:{since_str}"),
-            about,
-            body,
-            format!("seat {seat_id} waiting on not-run {work} {id}"),
-        ));
-    }
-    // Gate not-run waits from `doc.state.pr.*` (`waits.on == "gate"`, never `gate_held`).
-    for pr in prs {
-        let Some(waits) = pr.get("waits").filter(|w| w.is_object()) else {
-            continue;
-        };
-        if waits["on"].as_str() != Some("gate") || waits["result"].as_str() != Some("not-run") {
-            continue;
-        }
-        let (Some(repo), Some(number), Some(head), Some(main), Some(since_str)) = (
-            pr["repo"].as_str(),
-            pr["number"].as_u64(),
-            pr["head"].as_str(),
-            waits["main"].as_str(),
-            waits["since"].as_str(),
-        ) else {
-            continue;
-        };
-        let Some(since) = parse_stamp(since_str) else {
-            continue;
-        };
-        if now - since < limit {
-            continue;
-        }
-        let Some(items) = waits["platforms"].as_array() else {
-            continue;
-        };
-        let mut platforms = Vec::new();
-        let mut ids = Vec::new();
-        for item in items {
-            if let (Some(p), Some(id)) = (item["platform"].as_str(), item["id"].as_str()) {
-                platforms.push(p.to_owned());
-                ids.push(id.to_owned());
-            }
-        }
-        if platforms.is_empty() || ids.is_empty() {
-            continue;
-        }
-        let mut body = json!({
-            "kind": "not_run_wait",
-            "repo": repo,
-            "pr": number,
-            "head": head,
-            "main": main,
-            "platforms": platforms,
-            "ids": ids,
-            "since": since_str,
-            "limit": limit_secs("not_run_wait", limit),
-            "target": "gate",
-        });
-        if let Some(t) = pr.get("task").filter(|t| t.is_object()) {
-            body["task"] = t.clone();
-        }
-        let about = Some(About {
-            repo: Some(repo.to_owned()),
-            pr: Some(number),
-            head: Some(head.to_owned()),
-            ..About::default()
-        });
-        let summary = format!(
-            "PR {repo}#{number} gate on {} not run ({})",
-            &main[..8],
-            platforms.join(", ")
-        );
-        let key = format!("not-run-wait:gate:{repo}#{number}:{head}:{main}");
-        stalls.push(Stall {
-            gate_ids: ids,
-            ..Stall::simple(key, about, body, summary)
-        });
-    }
     stalls
 }
 

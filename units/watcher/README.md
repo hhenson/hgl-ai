@@ -10,7 +10,7 @@ no limit in its code but the defaults of `hub_store` and of the size of a bucket
 - **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
   `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, `doc.tester.resources.v1`,
-  and `alive.v1` for the right to the state of each unit's bucket.
+  `wait.v1` of every unit, and `alive.v1` for the right to the state of each unit's bucket.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -137,9 +137,21 @@ an active crossing or send an owed v6 report as v2. One from before v9 would sen
 owed report as v6, which has no `hub_store` and no `bucket_size`. One from before v10
 would send an owed cleared event as a stall or an owed stall without `key`. Before going back, drain the
 outbox as below. Keep the existing durable and ledger on upgrade.
-The same holds between a version with `test_queue_idle` and one without: the older
+The same holds between a version with `wait_overdue` and one without, and between one with
+`test_queue_idle` and one without: the older
 one would clear the incident or send an owed report as v2. One without `bucket_size`
 clears its incidents, and they are reported again after the upgrade.
+
+## Overdue waits
+
+Each tick lists the `wait.v1` records of every unit that has a bucket (`src/waits.rs`). One
+past `stall_limits.wait` is a `wait_overdue`, over when its record is gone or in time again.
+Without that row the kit's defaults hold. An open item without a record is not seen. Where
+records cannot be listed or read, their incidents stay and the check is incomplete.
+Apply the hub's layout with `wait.v1` in this unit's `consumes` before this version runs.
+
+`unbound_work` and `bound_after_task` stay: the coordinator's `bind` record is there only
+after a bridge left a bind unanswered, and is gone once the task has ended.
 
 ## Turns at the time limit
 
@@ -238,8 +250,7 @@ Copied and adapted from v2 at `main` `96f595fd`:
 | `crates/proto/src/timer/engine.rs` | `src/heartbeat.rs`, `src/checks.rs` (`check_scheduler_stale`, `check_schedules_missed`) | `scheduler_stale` from `doc.scheduler.heartbeat` (checked on ticks and at its own deadline) and `schedule_missed` from `doc.rules.schedules`. |
 | `crates/hgl-ai/src/cmd/gh.rs`, `crates/hgl-ai/src/cmd/fleet.rs` | `src/command.rs`, `src/main.rs` | `hgl-ai watcher serve` and `hgl-ai watcher check`. |
 
-Added for v3 contracts: `not_run_wait` (all three targets: `build`, `run`, `gate`, with
-both `seat` and `parts` and gate `ids` reopening), `restart_hold`, `reboot_pending`,
+Added for v3 contracts: `wait_overdue`, `restart_hold`, `reboot_pending`,
 `forge_aside`, `unbound_work`, `bound_after_task`, `handover_open`, and `round_end_owed`.
 
 ### Not carried
