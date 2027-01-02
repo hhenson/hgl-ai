@@ -4852,7 +4852,7 @@
     },
     "state": {
       "type": "object",
-      "description": "Projection history, lag, parallel reads and rebuild budgets. Defaults are 50 usual durations, 250 beside reads per second and 8 rebuild attempts.",
+      "description": "Projection history, lag, parallel reads and rebuild budgets. Defaults are 50 usual durations, 1,000 beside reads per second and 8 rebuild attempts.",
       "properties": {
         "usual_durations": {"type": "integer", "minimum": 1, "maximum": 50},
         "beside_reads_per_second": {"type": "integer", "minimum": 1, "maximum": 10000},
