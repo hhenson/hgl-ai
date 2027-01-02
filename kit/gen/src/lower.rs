@@ -23,10 +23,14 @@ pub(crate) struct ContractIr {
     pub id: String,
     pub kind: String,
     pub version: u32,
-    /// Present when this contract requires a top-level `"v": {"const": <version>}` matching its
-    /// own major version, so multi-version readers hold any value naming that `"v"` to this
-    /// version alone.
+    /// Present when this contract's own root schema file requires a top-level
+    /// `"v": {"const": <version>}` matching its own major version (not inherited from a shared
+    /// `$ref` like `summary.v1.schema.json`).
     pub explicit_v: Option<u32>,
+    /// Any integer `"v"` const/enum values accepted by this contract's top-level schema
+    /// (including inherited `$ref`s), so multi-version dispatch only treats `explicit_v` as
+    /// exclusive when no sibling version accepts that `"v"`.
+    pub v_consts: BTreeSet<u64>,
     pub body: BodyKind,
     pub items: Vec<TypeDef>,
     pub value_fields: usize,
@@ -149,19 +153,13 @@ pub(crate) fn lower_contract(
         file: root_file,
         value: root_schema,
     };
-    let (body_ty, root_struct, explicit_v) = ctx.lower_top(root_node, version)?;
-    let body = match root_struct {
-        Some(s) => BodyKind::Struct(s),
-        None => match body_ty {
-            RustType::Null => BodyKind::Unit,
-            other => BodyKind::Transparent(other),
-        },
-    };
+    let (body, explicit_v, v_consts) = ctx.lower_top(root_node, version)?;
     Ok(ContractIr {
         id: id.to_owned(),
         kind: kind.to_owned(),
         version,
         explicit_v,
+        v_consts,
         body,
         items: ctx.items,
         value_fields: ctx.value_fields,
@@ -233,51 +231,94 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         root: Node,
         version: u32,
-    ) -> io::Result<(RustType, Option<StructDef>, Option<u32>)> {
+    ) -> io::Result<(BodyKind, Option<u32>, BTreeSet<u64>)> {
+        let root_file = root.file.clone();
         let flat = self.flatten_and(&[root], 0)?;
-        let explicit_v = self.detect_explicit_v(&flat, version)?;
+        let (explicit_v, v_consts) = self.detect_version_tags(&flat, &root_file, version)?;
         if let Some(s) = self.try_lower_object(&flat, "Body", true, 0)? {
-            return Ok((RustType::Named("Body".into()), Some(s), explicit_v));
+            return Ok((BodyKind::Struct(s), explicit_v, v_consts));
         }
         let (ty, nullable) = self.lower_flat(&flat, "Body", "Body", 0)?;
         let final_ty = if nullable { wrap_option(ty) } else { ty };
-        Ok((final_ty, None, explicit_v))
+        let body = match final_ty {
+            RustType::Null => BodyKind::Unit,
+            other => BodyKind::Transparent(other),
+        };
+        Ok((body, explicit_v, v_consts))
     }
 
-    /// Whether this top-level schema requires `"v": {"const": <version>}` matching its major
-    /// version (either at the top or in every leaf `oneOf` branch).
-    fn detect_explicit_v(&mut self, flat: &Flat, version: u32) -> io::Result<Option<u32>> {
+    /// Detect whether this contract's own root schema file requires `"v": {"const": <version>}`
+    /// matching its major version (never inherited from a shared `$ref`), and collect all
+    /// top-level integer `"v"` const/enum values (including inherited `$ref`s) so sibling
+    /// versions sharing a `"v"` constant never treat it as exclusive.
+    fn detect_version_tags(
+        &mut self,
+        flat: &Flat,
+        root_file: &std::path::Path,
+        version: u32,
+    ) -> io::Result<(Option<u32>, BTreeSet<u64>)> {
         let expected = u64::from(version);
-        if self.flat_has_v_const(flat, expected)? {
-            return Ok(Some(version));
-        }
-        if !flat.one_ofs.is_empty() {
+        let mut v_consts = BTreeSet::new();
+        self.collect_v_consts(flat, &mut v_consts)?;
+
+        let mut explicit_v = None;
+        if self.flat_has_own_v_const(flat, root_file, expected) {
+            explicit_v = Some(version);
+        } else if !flat.one_ofs.is_empty() {
             let leaves = self.expand_one_of_leaves(flat, 0)?;
-            if !leaves.is_empty() {
-                let mut all_match = true;
-                for leaf in &leaves {
-                    if !self.flat_has_v_const(leaf, expected)? {
-                        all_match = false;
-                        break;
-                    }
-                }
-                if all_match {
-                    return Ok(Some(version));
+            for leaf in &leaves {
+                self.collect_v_consts(leaf, &mut v_consts)?;
+            }
+            if !leaves.is_empty()
+                && leaves
+                    .iter()
+                    .all(|leaf| self.flat_has_own_v_const(leaf, root_file, expected))
+            {
+                explicit_v = Some(version);
+            }
+        }
+        Ok((explicit_v, v_consts))
+    }
+
+    fn flat_has_own_v_const(
+        &self,
+        flat: &Flat,
+        root_file: &std::path::Path,
+        expected: u64,
+    ) -> bool {
+        if !flat.required.contains("v") {
+            return false;
+        }
+        let Some(nodes) = flat.properties.get("v") else {
+            return false;
+        };
+        nodes.iter().any(|n| {
+            n.file == root_file
+                && n.value
+                    .get("const")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v == expected)
+        })
+    }
+
+    fn collect_v_consts(&mut self, flat: &Flat, out: &mut BTreeSet<u64>) -> io::Result<()> {
+        let Some(nodes) = flat.properties.get("v") else {
+            return Ok(());
+        };
+        let v_flat = self.flatten_and(nodes, 0)?;
+        for c in &v_flat.consts {
+            if let Some(n) = c.as_u64() {
+                out.insert(n);
+            }
+        }
+        for e in &v_flat.enums {
+            for item in e {
+                if let Some(n) = item.as_u64() {
+                    out.insert(n);
                 }
             }
         }
-        Ok(None)
-    }
-
-    fn flat_has_v_const(&mut self, flat: &Flat, expected: u64) -> io::Result<bool> {
-        if !flat.required.contains("v") {
-            return Ok(false);
-        }
-        let Some(nodes) = flat.properties.get("v") else {
-            return Ok(false);
-        };
-        let v_flat = self.flatten_and(nodes, 0)?;
-        Ok(v_flat.consts.iter().any(|c| c.as_u64() == Some(expected)))
+        Ok(())
     }
 
     /// Flatten a list of AND-combined schema nodes (a schema plus its `$ref` chain).

@@ -433,6 +433,35 @@ fn multi_version_read_respects_explicit_v_tags_and_forbids_content_fallback() {
     let refused = generated::DocBuilderBuild::read(&doc_bad_v7).unwrap_err();
     assert_eq!(refused.id, "doc.builder.build.v7");
 
+    // A malformed v7 doc with `"v": 7.0` must also be held to v7 (never falling back to v5).
+    let mut bad_v7_float = doc_bad_v7.value.clone();
+    bad_v7_float["v"] = json!(7.0);
+    let doc_bad_v7_float = Doc {
+        name: "doc.builder.build.b1f".into(),
+        value: bad_v7_float,
+        revision: Revision(1),
+        created,
+    };
+    let refused_float = generated::DocBuilderBuild::read(&doc_bad_v7_float).unwrap_err();
+    assert_eq!(refused_float.id, "doc.builder.build.v7");
+
+    // Inherited `summary.v1` `"v": {"const": 1}` is shared by `doc.tester.run.v1` and `v2`, so
+    // it must NOT route `v2` documents exclusively to `V1`.
+    let tr_v2_path = data::contracts()
+        .join("tester/doc.tester.run.v2.examples/ok/ready-fenced-after-budget.json");
+    let tr_v2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tr_v2_path).unwrap()).unwrap();
+    let doc_tr_v2 = Doc {
+        name: "doc.tester.run.r1".into(),
+        value: tr_v2,
+        revision: Revision(1),
+        created,
+    };
+    assert!(matches!(
+        generated::DocTesterRun::read(&doc_tr_v2).unwrap(),
+        generated::DocTesterRun::V2(_)
+    ));
+
     // Valid v7 doc still reads as V7, and valid v5 doc (untagged) reads as V5.
     let (v7_ok, _) = contracts.examples("doc.builder.build.v7").unwrap();
     let doc_v7 = Doc {

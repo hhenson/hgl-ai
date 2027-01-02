@@ -529,7 +529,19 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         || stem.starts_with("override.")
         || stem == "override";
     let is_doc = stem.starts_with("doc.");
-    let all_tagged = versions.iter().all(|c| c.explicit_v == Some(c.version));
+    let is_exclusive_v = |c: &ContractIr| -> bool {
+        let Some(v) = c.explicit_v else {
+            return false;
+        };
+        if v != c.version {
+            return false;
+        }
+        let tag = u64::from(v);
+        !versions
+            .iter()
+            .any(|other| other.id != c.id && other.v_consts.contains(&tag))
+    };
+    let all_tagged = versions.iter().all(|c| is_exclusive_v(c));
 
     if !is_message && !is_doc && !all_tagged {
         // Non-message, non-document families without a `"v"` tag cannot choose a version
@@ -609,12 +621,12 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         let tagged: Vec<&ContractIr> = versions
             .iter()
             .copied()
-            .filter(|c| c.explicit_v == Some(c.version))
+            .filter(|c| is_exclusive_v(c))
             .collect();
         let untagged: Vec<&ContractIr> = versions
             .iter()
             .copied()
-            .filter(|c| c.explicit_v.is_none())
+            .filter(|c| !is_exclusive_v(c))
             .collect();
         let _ = writeln!(
             out,
@@ -623,19 +635,22 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         if !tagged.is_empty() {
             let _ = writeln!(
                 out,
-                "            if let std::option::Option::Some(v) = doc.value.get(\"v\").and_then(|v| v.as_u64()) {{"
+                "            if let std::option::Option::Some(v) = doc.value.get(\"v\") {{"
             );
-            let _ = writeln!(out, "                match v {{");
             for c in &tagged {
                 let m = mod_name(&c.id);
                 let _ = writeln!(
                     out,
-                    "                    {} => return doc.read::<{m}::Body>().map(Self::V{}),",
-                    c.version, c.version
+                    "                if hgl_ai_kit::contract_check::same(v, &serde_json::Value::from({}u32)) {{",
+                    c.version
                 );
+                let _ = writeln!(
+                    out,
+                    "                    return doc.read::<{m}::Body>().map(Self::V{});",
+                    c.version
+                );
+                let _ = writeln!(out, "                }}");
             }
-            let _ = writeln!(out, "                    _ => {{}}");
-            let _ = writeln!(out, "                }}");
             let _ = writeln!(out, "            }}");
         }
         if untagged.is_empty() {
@@ -668,7 +683,7 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         }
         let _ = writeln!(out, "        }}");
     } else {
-        // Non-message, non-document family where every version declares `"v": {"const": <V>}`.
+        // Non-message, non-document family where every version declares an exclusive `"v"` const.
         let v_list: Vec<String> = versions.iter().map(|c| c.version.to_string()).collect();
         let _ = writeln!(
             out,
@@ -676,22 +691,28 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         );
         let _ = writeln!(
             out,
-            "            match value.get(\"v\").and_then(|v| v.as_u64()) {{"
+            "            if let std::option::Option::Some(v) = value.get(\"v\") {{"
         );
         for c in versions {
             let m = mod_name(&c.id);
             let _ = writeln!(
                 out,
-                "                std::option::Option::Some({}) => hgl_ai_kit::contract::read::<{m}::Body>(value).map(Self::V{}),",
-                c.version, c.version
+                "                if hgl_ai_kit::contract_check::same(v, &serde_json::Value::from({}u32)) {{",
+                c.version
             );
+            let _ = writeln!(
+                out,
+                "                    return hgl_ai_kit::contract::read::<{m}::Body>(value).map(Self::V{});",
+                c.version
+            );
+            let _ = writeln!(out, "                }}");
         }
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(
             out,
-            "                _ => std::result::Result::Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults: vec![\"v: not one of [{}]\".into()] }}),",
+            "            std::result::Result::Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults: vec![\"v: not one of [{}]\".into()] }})",
             v_list.join(", ")
         );
-        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
     }
     let _ = writeln!(out, "    }}");
