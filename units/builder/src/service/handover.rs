@@ -183,7 +183,8 @@ impl Worker {
     }
 
     /// Ask the builder of this host that runs the build `id` to end it. `by`: the build of a
-    /// newer landing that replaces it. A wish that is there already stands as it is.
+    /// newer landing that replaces it. A wish that is there already stands as it is, also with
+    /// the operator's reason ([`Worker::wish_end`]).
     pub(super) async fn ask_end(&self, h: &dyn Hub, id: &str, by: Option<&str>) -> Result<()> {
         let mut wish = json!({"id":id});
         if let Some(by) = by {
