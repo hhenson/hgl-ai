@@ -181,6 +181,24 @@ impl Fixture for Nats {
         Place::new(&ack.stream, ack.sequence)
     }
 
+    async fn inject_legacy_pass(&self, request: &Message, host: &str) -> hgl_ai_kit::SendReceipt {
+        let pass = request.to_host(host).unwrap();
+        let key = format!("pass:{}:{}", pass.env.kind, pass.env.id);
+        let publish = async_nats::jetstream::context::Publish::build()
+            .message_id(key)
+            .payload(pass.encode().into());
+        let sent = self
+            .hub
+            .admin()
+            .send_publish(pass.env.request_subject(), publish);
+        let ack = sent.await.unwrap().await.unwrap();
+        hgl_ai_kit::SendReceipt {
+            id: pass.env.id,
+            place: Place::new(&ack.stream, ack.sequence),
+            duplicate: ack.duplicate,
+        }
+    }
+
     async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
         let publish = async_nats::jetstream::context::Publish::build()
             .message_id(&reply.env.id)

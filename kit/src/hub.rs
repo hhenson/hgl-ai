@@ -223,6 +223,9 @@ pub struct Envelope {
     /// Original REQ sequence carried privately on a pass. An older program passes none.
     #[serde(skip)]
     pub(crate) origin: Option<u64>,
+    /// Original REQ acceptance time carried privately on a pass. An older program passes none.
+    #[serde(skip)]
+    pub(crate) origin_accepted_at: Option<Time>,
     /// Of a request that is passed: how often its choice of host was changed. Each choice
     /// has a copy of its own at the hub, which stores one pass once. Never sent.
     #[serde(skip)]
@@ -618,6 +621,10 @@ pub struct ReplyTarget {
     /// this target: the reply then goes without one, and is heard by its binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) origin: Option<u64>,
+    /// Original REQ acceptance time carried across a pass so an untagged reply to the same
+    /// original record stays in place even if the pass was stored later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin_accepted_at: Option<Time>,
     pub(crate) place: Place,
     pub(crate) about: Option<About>,
 }
@@ -646,16 +653,21 @@ impl ReplyTarget {
     fn answered_by(&self, seq: Option<u64>, at: Option<Time>) -> bool {
         match (self.origin, seq) {
             (Some(own), Some(seq)) => seq >= own,
-            _ => self.place.accepted_at.is_some_and(|own| at >= Some(own)),
+            _ => self
+                .origin_accepted_at
+                .or(self.place.accepted_at)
+                .is_some_and(|own| at >= Some(own)),
         }
     }
 
     /// Whether this is `held`, also as an older program saved it, without the sequence.
     fn is_of(&self, held: &Self) -> bool {
         let origin = self.origin.and(held.origin);
+        let origin_accepted_at = self.origin_accepted_at.and(held.origin_accepted_at);
         *self
             == Self {
                 origin,
+                origin_accepted_at,
                 ..held.clone()
             }
     }
@@ -750,6 +762,7 @@ impl Message {
                 .env
                 .origin
                 .or_else(|| (!self.env.passed).then_some(self.place.seq)),
+            origin_accepted_at: self.env.origin_accepted_at,
             place: self.place.clone(),
             about: self.env.about.clone().map(|mut about| {
                 about.extra.clear();
@@ -842,6 +855,7 @@ impl Message {
         m.env.host = Some(host.to_owned());
         m.env.passed = true;
         m.env.origin = Some(self.place.seq);
+        m.env.origin_accepted_at = self.place.accepted_at;
         Ok(m)
     }
 
@@ -1086,6 +1100,7 @@ impl Draft {
             host: self.host,
             passed: false,
             origin: None,
+            origin_accepted_at: None,
             moves: 0,
             until: None,
             reply: None,
@@ -1502,7 +1517,10 @@ pub trait Hub: Send + Sync {
 
     /// Give an unaddressed request to one instance of this same unit, once for
     /// each original request record and again for each move from an absent instance.
-    /// The caller settles the original after this succeeds.
+    /// During a rolling upgrade from an older router whose pass ID omitted the original
+    /// sequence, a redelivery after a lost ack can store one sequence-tagged pass beside
+    /// the older pass; `answer_once` preserves the first reply using the original record's
+    /// acceptance time. The caller settles the original after this succeeds.
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
@@ -2283,22 +2301,32 @@ mod tests {
             Draft::new("req.builder.artifact", serde_json::json!({"step":"report"}))
                 .stamp("tester", &clock);
         env.reply = Some("_reply.builder.test.reply".into());
+        let t0 = clock.now();
         let original = Message {
             env,
             body,
-            place: Place::new("REQ", 1),
+            place: Place::new("REQ", 1).with_accepted_at(t0),
         };
         let mut passed = original.to_host("host-a").unwrap();
-        passed.place = Place::new("REQ", 2);
+        let t_pass = t0 + chrono::Duration::seconds(300);
+        passed.place = Place::new("REQ", 2).with_accepted_at(t_pass);
         let saved = serde_json::to_value(passed.reply_target().unwrap()).unwrap();
         let saved: ReplyTarget = serde_json::from_value(saved).unwrap();
         let wire = Message::decode(&passed.encode(), passed.place.clone()).unwrap();
         assert_eq!(saved.binding, binding(&original));
         assert_eq!(saved.place, passed.place);
         assert_eq!(saved.origin, Some(original.place.seq));
+        assert_eq!(saved.origin_accepted_at, Some(t0));
+        // An untagged reply stored after the original record (t=1) still counts as an
+        // answer to this pass even though the pass copy was stored later (t=300).
+        let t_reply = t0 + chrono::Duration::seconds(1);
+        assert!(saved.answered_by(None, Some(t_reply)));
+        assert!(!saved.answered_by(None, Some(t0 - chrono::Duration::seconds(1))));
         // An older program passes no sequence: that of the copy is not the asker's.
         passed.env.origin = None;
+        passed.env.origin_accepted_at = None;
         assert_eq!(passed.reply_target().unwrap().origin, None);
+        assert_eq!(passed.reply_target().unwrap().origin_accepted_at, None);
         assert_ne!(saved.binding, binding(&wire));
     }
 

@@ -74,10 +74,13 @@ Programs of both kinds run side by side while hosts are upgraded, in any order.
 A reply with a request sequence is held to it. One without, from an older
 program, is taken by its content binding, so it can still be an earlier
 record's. A pass or saved target without the sequence is answered without it.
-There `answer_once` keeps a reply stored since the record was. A sequence that
-cannot be read is not a missing one: the reply is skipped, the pass malformed.
-Refusing those without is a change of its own, for when no host runs an older
-version.
+There `answer_once` keeps a reply stored since the record was. A sequence-tagged
+pass also carries the original request's acceptance time (`Hgl-Request-Accepted-At`)
+so an untagged reply to that same record is preserved even if a router upgrades
+between a lost ack and redelivery and stores a sequence-tagged pass beside the
+older `pass:<kind>:<id>` pass. A sequence or acceptance time that cannot be read
+is not a missing one: the reply is skipped, the pass malformed. Refusing those
+without is a change of its own, for when no host runs an older version.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
@@ -311,8 +314,10 @@ neither `request-claim` nor `request-host`.
 - With no `request-claim`, another body under a used id is not refused for the id.
 - With no host named, the service calls `Unit::request_host` at each delivery.
   The hub stores one pass per original request record within the `REQ` duplicate
-  window (24 h, at least 600 s where set). A later record with the same kind and
-  id can have its own pass while the first pass is still in that window.
+  window (24 h, at least 600 s where set) among routers of the same pass ID format;
+  during a rolling upgrade from an older router, a lost ack before upgrade can
+  store one legacy pass and one sequence-tagged pass. A later record with the same
+  kind and id can have its own pass while the first pass is still in that window.
   A delivery comes again after 300 s. A passed copy names its host, so it is
   not passed on. A redelivered original may also be answered, and a pass
   repeated after its window is one more read.

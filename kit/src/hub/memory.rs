@@ -127,6 +127,8 @@ pub struct Stored {
     pub by: Option<String>,
     /// Original REQ sequence of a passed request.
     origin: Option<u64>,
+    /// Original REQ acceptance time of a passed request.
+    origin_accepted_at: Option<Time>,
     /// Arrival across the streams, for a consumer of more than one.
     order: u64,
 }
@@ -137,6 +139,7 @@ impl Stored {
         Message::decode_on(&self.subject, &self.bytes, place)
             .map(|mut m| {
                 m.env.origin = self.origin;
+                m.env.origin_accepted_at = self.origin_accepted_at;
                 m
             })
             .map_err(|reason| Malformed {
@@ -438,7 +441,7 @@ impl State {
         stream: &'static str,
         by: Option<&str>,
         accepted_at: Time,
-        origin: Option<u64>,
+        origin: (Option<u64>, Option<Time>),
     ) -> Stored {
         self.order += 1;
         let seq = self.places.entry(stream).or_default();
@@ -450,7 +453,8 @@ impl State {
             bytes,
             by: by.map(str::to_owned),
             order: self.order,
-            origin,
+            origin: origin.0,
+            origin_accepted_at: origin.1,
         };
         self.orders.insert((stream, stored.place.seq), self.order);
         self.messages.push(stored.clone());
@@ -984,7 +988,7 @@ impl MemoryHub {
         let stream = stream_of(subject).expect("evt., note. or req.");
         let place = {
             let mut state = self.lock();
-            let stored = state.store(subject, bytes, stream, None, self.clock.now(), None);
+            let stored = state.store(subject, bytes, stream, None, self.clock.now(), (None, None));
             if stream != REQUESTS
                 && let Ok(m) = Message::decode(&stored.bytes, stored.place.clone())
             {
@@ -999,6 +1003,36 @@ impl MemoryHub {
         };
         self.bump();
         place
+    }
+
+    /// Store a pass as an older router did: with the legacy `pass:<kind>:<id>` duplicate
+    /// key and no original sequence or acceptance time.
+    pub fn inject_legacy_pass(&self, request: &Message, host: &str) -> SendReceipt {
+        let pass = request.to_host(host).expect("passable request");
+        let subject = pass.env.request_subject();
+        let key = (REQUESTS, format!("pass:{}:{}", pass.env.kind, pass.env.id));
+        let receipt = {
+            let mut state = self.lock();
+            let now = self.clock.now();
+            if let Some((place, _)) = state.known(&key, now) {
+                SendReceipt {
+                    id: pass.env.id,
+                    place,
+                    duplicate: true,
+                }
+            } else {
+                let stored =
+                    state.store(&subject, pass.encode(), REQUESTS, None, now, (None, None));
+                state.keep_id(key, &stored);
+                SendReceipt {
+                    id: pass.env.id,
+                    place: stored.place,
+                    duplicate: false,
+                }
+            }
+        };
+        self.bump();
+        receipt
     }
 
     /// Store `reply` on `subject` as an older program did: with the binding of its request
@@ -1727,21 +1761,9 @@ impl MemoryClient {
                         .is_some_and(|c| c.acked.contains(order))
             });
             if stream == REQUESTS && !msg.env.passed {
-                // The id is bound to what its sender first fixed, also once it is taken.
-                if let Some((bound, _)) = &first
-                    && *bound != binding(msg)
-                {
-                    return Err(HubError::Invalid(format!(
-                        "{id} names another request to {subject}"
-                    )));
-                }
-                msg.env.reply = match (&live, first) {
-                    (Some(_), Some((_, reply))) => Some(reply),
-                    (Some(_), None) => {
-                        return Err(HubError::NoRoute(format!(
-                            "request {id} has no saved reply subject"
-                        )));
-                    }
+                let reply = match (&live, &first) {
+                    (Some(_), Some((_, reply))) => Some(reply.clone()),
+                    (Some(_), None) => None,
                     (None, _) if known.is_some() => {
                         Some(format!("_INBOX.{}.{}", self.identity, state.order + 1))
                     }
@@ -1752,13 +1774,31 @@ impl MemoryClient {
                         &id,
                     )),
                 };
-                if let Err(why) = Message::decode(&msg.encode(), Place::new(stream, 0)) {
-                    return Err(HubError::Invalid(format!(
-                        "{id} to {subject} cannot be read: {why}"
-                    )));
+                if let Some(reply) = reply {
+                    msg.env.reply = Some(reply);
+                    if let Err(why) = Message::decode(&msg.encode(), Place::new(stream, 0)) {
+                        return Err(HubError::Invalid(format!(
+                            "{id} to {subject} cannot be read: {why}"
+                        )));
+                    }
                 }
             }
             state.sent_calls.push((subject.to_owned(), id.clone()));
+            if stream == REQUESTS && !msg.env.passed {
+                // The id is bound to what its sender first fixed, also once it is taken.
+                if let Some((bound, _)) = &first
+                    && *bound != binding(msg)
+                {
+                    return Err(HubError::Invalid(format!(
+                        "{id} names another request to {subject}"
+                    )));
+                }
+                if live.is_some() && msg.env.reply.is_none() {
+                    return Err(HubError::NoRoute(format!(
+                        "request {id} has no saved reply subject"
+                    )));
+                }
+            }
             match live {
                 Some((place, _)) => SendReceipt {
                     id,
@@ -1780,7 +1820,7 @@ impl MemoryClient {
                         stream,
                         Some(&self.identity),
                         now,
-                        msg.env.origin,
+                        (msg.env.origin, msg.env.origin_accepted_at),
                     );
                     state.keep_id(key, &stored);
                     SendReceipt {
@@ -3071,6 +3111,7 @@ mod tests {
             binding: crate::hub::binding(&event),
             place: event.place.clone(),
             origin: None,
+            origin_accepted_at: None,
             about: None,
         };
         let unit = hub.connect("a");
@@ -4633,6 +4674,22 @@ mod tests {
         let delivery = requests.next().await.unwrap().unwrap();
         let msg = delivery.message.unwrap();
         assert_eq!(msg.env.reply.as_deref().unwrap().chars().count(), 256);
+
+        // Readable retries that conflict on binding are still counted in `sent_calls`.
+        let conflict = op
+            .request(
+                Draft::new(&fit_kind, json!({"other": 1})).id("r2"),
+                clock.now(),
+            )
+            .await;
+        assert!(
+            matches!(conflict, Err(HubError::Invalid(_))),
+            "{conflict:?}"
+        );
+        assert_eq!(
+            hub.sent_calls(),
+            [(fit_kind.clone(), "r2".into()), (fit_kind, "r2".into())]
+        );
     }
 
     /// Where the units that answer are named, a request to another fails as it is sent,
