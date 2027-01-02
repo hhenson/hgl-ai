@@ -1075,13 +1075,19 @@ impl Handling<'_> {
         };
         if let Some(Seat::Topic { name, .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat) {
             let role = m.env.role.as_deref().unwrap_or_default();
-            if !row.review.writers.author(name, role, &rules(hub).await?) {
+            if !row
+                .review
+                .writers
+                .author(name, role, &self.reading.rules(hub).await?.rules)
+            {
                 return Ok(None);
             }
         }
         let out = order.sent
             || match order.note(&row.task, self.notes.as_ref()) {
-                Some(note) => published(hub, &note, order.intent.recipient.as_ref())
+                Some(note) => self
+                    .kept
+                    .on_record_to(hub, &note, order.intent.recipient.as_ref())
                     .await?
                     .is_some(),
                 None => false,
@@ -1118,8 +1124,8 @@ impl Handling<'_> {
             return Ok(());
         } else if self.retire(hub, j, &order).await? == Evidence::Written {
             let decision = order.decision(&j.row.task);
-            if published(hub, &decision, None).await?.is_none() {
-                hub.publish(decision).await?;
+            if self.kept.on_record(hub, &decision).await?.is_none() {
+                self.kept.publish(hub, decision).await?;
             }
         }
         order.sent = true;
@@ -1143,7 +1149,11 @@ impl Handling<'_> {
         let note = order
             .note(task, self.notes.as_ref())
             .context("missing note")?;
-        let Some(seq) = published(hub, &note, order.intent.recipient.as_ref()).await? else {
+        let Some(seq) = self
+            .kept
+            .on_record_to(hub, &note, order.intent.recipient.as_ref())
+            .await?
+        else {
             return Ok(false);
         };
         self.decide(hub, task, order, seq).await?;
@@ -1160,7 +1170,7 @@ impl Handling<'_> {
         let note = order
             .note(task, self.notes.as_ref())
             .context("missing note")?;
-        let seq = match published(hub, &note, Some(to)).await? {
+        let seq = match self.kept.on_record_to(hub, &note, Some(to)).await? {
             Some(seq) => seq,
             None => self.notes.send(hub, to, note).await?,
         };
@@ -1174,8 +1184,8 @@ impl Handling<'_> {
             .await?
             .context("note unavailable")?;
         let decision = order.told(task, &note);
-        if published(hub, &decision, None).await?.is_none() {
-            hub.publish(decision).await?;
+        if self.kept.on_record(hub, &decision).await?.is_none() {
+            self.kept.publish(hub, decision).await?;
         }
         Ok(())
     }

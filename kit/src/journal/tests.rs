@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::clock::ScriptedClock;
@@ -7,7 +7,9 @@ use crate::{Answer, Clock, Draft, Message, Place, Seat};
 
 mod aged;
 mod inputs;
+mod regressions;
 mod replay;
+mod watch;
 
 const NOTE: &str = "note.control.desk";
 
@@ -154,9 +156,9 @@ async fn an_effect_that_the_hub_never_takes_is_not_committed() {
         name: "not a seat".into(),
     };
     let large = "x".repeat(crate::hub::nats::MAX_MESSAGE_BYTES);
-    let ask = |draft, hours| Effect::Ask {
+    let ask = |draft, minutes| Effect::Ask {
         request: draft,
-        until: clock.now() + chrono::Duration::hours(hours),
+        until: clock.now() + chrono::Duration::minutes(minutes),
     };
     let note = |to, note| Effect::Note { to, note };
     let watch = Effect::Watch {
@@ -175,7 +177,7 @@ async fn an_effect_that_the_hub_never_takes_is_not_committed() {
         note(desk(), draft("evt.worker.made")),
         note(desk(), Draft::new("note.x", json!(large))),
         ask(draft("evt.worker.made"), 1),
-        ask(draft("req.other.work"), 24),
+        ask(draft("req.other.work"), 6),
         ask(Draft::new("req.other.work", json!(large)), 1),
         hand("not a key", "t"),
         watch,
@@ -199,7 +201,7 @@ async fn a_request_of_just_the_hubs_limit_is_committed() {
     use crate::hub::nats::{MAX_MESSAGE_BYTES, NKEY, stamp_request};
     let (hub, clock) = MemoryHub::scripted();
     let a = lane(&hub, "a").await;
-    let until = clock.now() + chrono::Duration::hours(1);
+    let until = clock.now() + chrono::Duration::minutes(5);
     let request = |size| Draft::new("req.other.work", json!("x".repeat(size))).id("one");
     let (env, body) = request(0).stamp("worker", &clock);
     let place = Place::new("", 0);
