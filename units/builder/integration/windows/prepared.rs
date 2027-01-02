@@ -601,54 +601,86 @@ async fn rules_in_force(
     }
 }
 
+/// The wait that each job drain of `output`'s processes used, from the log of the kit.
+fn drains(output: &std::process::Output) -> Vec<String> {
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{output:?}");
+    log.lines()
+        .filter_map(|line| line.split_once("job drain looks again after "))
+        .map(|(_, wait)| wait.trim().to_owned())
+        .collect()
+}
+
+/// Run `command` with a host file that says 2s, which is no default, and the log of drains.
+/// Each owner and supervisor holds stderr, so its end is the end of the last of them.
+fn log_drains(command: &mut Command, dir: &Path) -> Child {
+    let host_file = dir.join("host.toml");
+    fs::write(&host_file, "[builder]\n[kit]\njob_look_again = \"2s\"\n").unwrap();
+    command
+        .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
+        .env(hgl_ai_kit::log::HGL_AI_LOG, "hgl_ai_kit::drain=debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// A source with one commit of `demo/sample`, whose one step passes.
+fn sample(source: &Path) -> String {
+    crate::revision::revisions(source);
+    let unit = source.join("units/sample");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("source"), "v1").unwrap();
+    crate::revision::git(source, &["add", "units"]);
+    crate::revision::commit(
+        source,
+        "repo = 'demo'\nunit = 'sample'\n[[step]]\nname = 'one'\nrun.windows = 'exit 0'\n",
+    )
+}
+
+#[test]
+fn both_jobs_of_a_hub_build_drain_with_the_interval_in_force_in_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    // The owners inherit stderr from the service, here a process of this test binary.
+    let mut service = Command::new(std::env::current_exe().unwrap());
+    service
+        .args(["--exact", "windows::prepared::hub_builds_under_live_rules"])
+        .args(["--ignored", "--nocapture"])
+        .env("DRAIN_FIXTURE", dir.path());
+    let output = log_drains(&mut service, dir.path())
+        .wait_with_output()
+        .unwrap();
+    // The fetch and the step of the first build, then those of the second.
+    assert_eq!(drains(&output), ["5s", "5s", "7s", "7s"], "{output:?}");
+}
+
 #[tokio::test]
-async fn each_hub_owner_gets_the_drain_interval_that_the_service_has_in_force() {
+#[ignore = "the service process of the test of hub builds"]
+async fn hub_builds_under_live_rules() {
     use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
     use hgl_ai_kit::{Clock, Hub, hub::memory::MemoryHub};
     use std::sync::Arc;
     const RULES: &str = "doc.rules.rules";
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source");
-    crate::revision::revisions(&source);
-    let unit = source.join("units/sample");
-    fs::create_dir_all(&unit).unwrap();
-    fs::write(unit.join("source"), "v1").unwrap();
-    crate::revision::git(&source, &["add", "units"]);
-    // The step's parent is its worker, and that one's parent is the owner.
-    let head = crate::revision::commit(
-        &source,
-        r#"
-repo = "demo"
-unit = "sample"
-[[step]]
-name = "owner"
-run.windows = '''
-$ErrorActionPreference = 'Stop'
-$found = Get-CimInstance Win32_Process -Filter "ProcessId = $PID"
-foreach ($up in 1, 2) {
-    $found = Get-CimInstance Win32_Process -Filter "ProcessId = $($found.ParentProcessId)"
-}
-if ($found.CommandLine -notlike '*__fetch-owner*') { exit 9 }
-Write-Output ('drain ' + $found.CommandLine.Trim().Split(' ')[-1])
-'''
-"#,
-    );
+    // Nothing to do where all ignored tests are asked for.
+    let Some(dir) = std::env::var_os("DRAIN_FIXTURE") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let source = dir.join("source");
+    let head = sample(&source);
     let (memory, clock) = MemoryHub::scripted();
     let rules = memory.connect("rules");
     let worker = Arc::new(memory.connect("builder"));
-    let host_file = dir.path().join("host.toml");
-    fs::write(&host_file, "[kit]\njob_look_again = \"1s\"\n").unwrap();
     let running = hgl_ai_kit::Service::new("builder", "test", worker.clone())
         .boot(clock.now(), Some("test-a"))
-        .host_file(&host_file)
         .start(Idle)
         .await
         .unwrap();
     let mut signs = worker.doc_watch("doc.builder.alive.test-a").await.unwrap();
-    let root = dir.path().join("builder");
     let backend = Native::new(
         env!("CARGO_BIN_EXE_hgl-ai-builder").into(),
-        Arc::new(BuilderRoot::open(&root).unwrap()),
+        Arc::new(BuilderRoot::open(&dir.join("builder")).unwrap()),
         source.as_os_str(),
     )
     .unwrap();
@@ -665,22 +697,48 @@ Write-Output ('drain ' + $found.CommandLine.Trim().Split(' ')[-1])
         rules_in_force(&mut signs, &clock, alive_every).await;
         let result = backend.build(id, &head, "demo", "sample").unwrap();
         assert_eq!(result["status"], "pass", "{result}");
-        let log = fs::read_to_string(root.join("results").join(id).join("build.log")).unwrap();
-        let want = format!("drain {seconds}");
-        assert!(log.lines().any(|line| line.trim() == want), "{log}");
     }
     running.stop().await.unwrap();
+}
 
-    // The owner has the bounds of the setting too.
+#[test]
+fn local_builds_drain_with_the_interval_of_the_host_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let head = sample(&source);
+    let root = dir.path().join("builder");
+    let builder = || Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"));
+
+    let mut fetch = builder();
+    fetch
+        .args(["builder", "serve", "--fetch"])
+        .args([&root, &source]);
+    let mut fetch = log_drains(&mut fetch, dir.path());
+    // The end of the input lets the service end once its owner has.
+    let run = json!({"cmd":"run","id":FIRST,"head":head});
+    writeln!(fetch.stdin.take().unwrap(), "{run}").unwrap();
+    let output = fetch.wait_with_output().unwrap();
+    assert_eq!(drains(&output), ["2s", "2s"], "{output:?}");
+
+    let mut one = builder();
+    one.arg("build-one").arg(&source).arg("one");
+    let output = log_drains(&mut one, dir.path()).wait_with_output().unwrap();
+    assert_eq!(drains(&output), ["2s"], "{output:?}");
+}
+
+#[test]
+fn an_owner_refuses_a_drain_interval_out_of_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
     let refused = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
         .arg("__fetch-owner")
         .arg(&root)
-        .arg(&source)
-        .args([THIRD, &head, "demo", "sample", "1", "61"])
+        .arg(dir.path())
+        .args([FIRST, &"a".repeat(40), "demo", "sample", "1", "61"])
         .output()
         .unwrap();
     assert!(!refused.status.success());
     let told = String::from_utf8_lossy(&refused.stderr);
     assert!(told.contains("job drain interval"), "{told}");
-    assert!(!root.join("live").join(THIRD).exists());
+    assert!(!root.exists());
 }

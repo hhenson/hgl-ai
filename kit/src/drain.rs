@@ -53,8 +53,10 @@ pub(crate) fn until_empty(
     interval: DrainInterval,
     mut packet: impl FnMut(u32) -> io::Result<()>,
 ) -> Result<()> {
+    let seconds = interval.seconds();
+    tracing::debug!("job drain looks again after {seconds}s");
     while active()? != 0 {
-        match packet(interval.seconds() * 1000) {
+        match packet(seconds * 1000) {
             Err(e) if e.raw_os_error() == Some(WAIT_TIMEOUT as i32) => {}
             end => end.context("wait for step descendants")?,
         }

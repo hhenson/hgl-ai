@@ -18,6 +18,7 @@ fn main() -> anyhow::Result<()> {
         cfg!(all(target_arch = "x86_64", target_env = "msvc")),
         "builder requires Windows x64 MSVC"
     );
+    hgl_ai_kit::log::init("warn");
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [command, action] = args.as_slice()
         && command == "builder"

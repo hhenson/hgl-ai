@@ -60,6 +60,25 @@ attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
 still measures the duplicate window from storage. Requests, replies and notes
 use the clock at sending.
 
+`Hub::answer_once` keeps the first reply to a request record. A retry reads
+that reply. When the same id admits a new record, the asker waits for its
+own reply, even if the subject still holds an earlier refusal. A pass carries
+the original request sequence. `answer_if_empty` still tests the whole subject
+and `replace_reply` still replaces a saved target's reply.
+
+Apply the hub layout before using `answer_once`. JetStream grants each unit
+direct reads of its own reply subjects to compare the request sequence
+and condition the write on the current reply sequence.
+
+Programs of both kinds run side by side while hosts are upgraded, in any order.
+A reply with a request sequence is held to it. One without, from an older
+program, is taken by its content binding, so it can still be an earlier
+record's. A pass or saved target without the sequence is answered without it.
+There `answer_once` keeps a reply stored since the record was. A sequence that
+cannot be read is not a missing one: the reply is skipped, the pass malformed.
+Refusing those without is a change of its own, for when no host runs an older
+version.
+
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
 after `Place::new(EVENTS, 0)` or a place kept earlier, and go on after each step's
@@ -119,7 +138,10 @@ message of each subject. It pulls at most 256 headers at a time. If the
 server refuses the size, it halves the request on the same consumer.
 Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
-`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing. Where a prefix can
+outgrow it, call `Hub::doc_keys_from(prefix, from)`: it gives the first names that the
+budget has room for, and in `next` where to ask again. Each part reads all headers under
+the prefix once more. A hub around another has to pass the call on.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
@@ -287,11 +309,13 @@ neither `request-claim` nor `request-host`.
 - A late delivery goes to `Unit::late_request`, including after an earlier in-time
   delivery. Its default refusal preserves any reply already stored for the request.
 - With no `request-claim`, another body under a used id is not refused for the id.
-- With no host named, `Unit::request_host` is read at each delivery. The pass to another host
-  stays single by the hub: it stores a pass once for its kind and id within the duplicate
-  window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
-  passed copy names its host, so it is not passed on. An original given again may be answered
-  beside its pass, and a pass repeated after the window is one more read.
+- With no host named, the service calls `Unit::request_host` at each delivery.
+  The hub stores one pass per original request record within the `REQ` duplicate
+  window (24 h, at least 600 s where set). A later record with the same kind and
+  id can have its own pass while the first pass is still in that window.
+  A delivery comes again after 300 s. A passed copy names its host, so it is
+  not passed on. A redelivered original may also be answered, and a pass
+  repeated after its window is one more read.
 
 Each read-only name has room for sixteen concurrent deliveries, from routing through
 acknowledgement. They may finish out of order. A full set of artifact reads leaves room
@@ -547,7 +571,8 @@ On Windows each step runs in a job. After the step, `windows::job::Job::finish` 
 left in it and waits until Windows counts no process there. Windows tells of each end, but
 may lose word, so the count is read again after `[kit] job_look_again` (default `1s`, from 1s
 to 60s) without any. It is read for each job, so a change needs no restart. A bad value
-gives a line in the log and the default.
+gives a line in the log and the default. `HGL_AI_LOG=hgl_ai_kit::drain=debug` logs the value
+that each drain uses.
 
 ## Ready, for systemd
 
