@@ -1634,14 +1634,15 @@ order below.
 **Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
 version rule. Each step is installed before the next one lands.
 
-1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6, which the
-   hub still holds. Both name v8 today. They land in this order, so that no fifth version is
-   ever named:
-   1. State drops v8, and its tests of v7 and v8 go with it (hgl-ai#8618). That loses nothing,
-      since the hub holds none.
-   2. The notifier (hgl-ai#8415) takes v9 in place of v8.
-   3. State (hgl-ai#8426) adds v9, with the checks of `train_held` and `bucket_size` and their
-      tests on the examples of v9.
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6 for
+   replay of what the hub still holds. State already moved to v2, v4, v6 and v9 in
+   hgl-ai#8426, while the notifier still names v8 and reads other versions as v2, leaving
+   five versions across the manifests. To recover within the four-version limit:
+   - Keep State on v2, v4, v6 and v9.
+   - The notifier (hgl-ai#8415) replaces v8 with v9, reads v9 with its reader checks instead
+     of falling back to v2, and moves its v8 test fixtures to v9, restoring v2, v4, v6 and v9
+     across all `unit.toml`.
+   Both v9 readers must be installed before the watcher provides or writes v9 in step 2.
 2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
    its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
    and v6. A kind whose own rollout is not done is not reported yet.
