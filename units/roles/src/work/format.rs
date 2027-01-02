@@ -770,11 +770,15 @@ fn held_formatter_originals_use_path_hashes_without_leases() {
     check_archived(dir, &rec).unwrap();
 
     writers.last_mut().unwrap().write_all(b"late edit").unwrap();
-    let edited = archive_dir.join(format!("orig.{ORIGINAL}.1"));
+    let edited_name = format!("orig.{ORIGINAL}.1");
+    let edited = archive_dir.join(&edited_name);
     let err = check_archived(dir, &rec).unwrap_err().to_string();
-    assert!(err.contains("orig.HGL_AI_RUSTFMT_ORIGINAL.1"), "{err}");
+    assert!(err.contains(&edited_name), "{err}");
     let result = aside::run_without_lease(|| super::cleanup_archived(dir, &mut rec));
     assert!(result.is_err());
+    assert_eq!(rec.archived.len(), 1);
+    assert!(rec.archived.contains_key(&edited_name));
+    assert!(archive_dir.join(format!("orig.{ORIGINAL}")).is_file());
     assert!(std::fs::read(edited).unwrap().starts_with(b"late edit"));
 }
 
@@ -833,6 +837,6 @@ fn restart_reconciles_the_holding_link_before_lease_cleanup() {
         );
         cleanup_archived(dir, &mut rec).unwrap();
         assert_eq!(archive.exists(), !can_lease);
-        assert_eq!(rec.archived.is_empty(), can_lease);
+        assert!(rec.archived.is_empty());
     }
 }

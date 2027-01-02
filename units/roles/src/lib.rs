@@ -174,8 +174,11 @@ fn git_dir(src: &Path) -> Option<PathBuf> {
     let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
     Some(if p.is_absolute() { p } else { src.join(p) })
 }
+/// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, whole up
+/// to 1 MiB.
 pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     use std::io::Read;
+    const MAX_BYTES: u64 = 1 << 20;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -184,12 +187,25 @@ pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let f = opts.open(p)?;
-    if !f.metadata()?.is_file() {
+    let metadata = f.metadata()?;
+    if !metadata.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut text = String::new();
-    f.take(1 << 20).read_to_string(&mut text)?;
-    Ok(text)
+    if metadata.len() > MAX_BYTES {
+        return Err(std::io::Error::other(format!(
+            "file has {} bytes, over {MAX_BYTES}",
+            metadata.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    (&f).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        let size = f.metadata()?.len().max(bytes.len() as u64);
+        return Err(std::io::Error::other(format!(
+            "file has {size} bytes, over {MAX_BYTES}"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(all(test, feature = "integration"))]

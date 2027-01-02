@@ -4,7 +4,7 @@
 //! goes on. The kit still decides whether a request is taken. A delivery is acknowledged
 //! only once it is answered: after a stop the hub gives it again.
 use super::due::{Due, Job, Trouble};
-use super::{Ingress, live, risk, standby, write};
+use super::{Ingress, live, risk, write};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, KeyPart, Message,
@@ -293,8 +293,6 @@ enum Mode<'a> {
 pub(super) struct ServiceHub<'a> {
     mode: Mode<'a>,
     hub: Arc<dyn Hub>,
-    /// The service is a standby's, which takes no request but health.
-    standby: bool,
 }
 
 impl<'a> ServiceHub<'a> {
@@ -302,7 +300,6 @@ impl<'a> ServiceHub<'a> {
         Self {
             mode: Mode::Startup(ingress, Mutex::default()),
             hub: ingress.hub.clone(),
-            standby: false,
         }
     }
 
@@ -338,14 +335,6 @@ impl ServiceHub<'static> {
         Self {
             mode: Mode::Serving(ingress),
             hub,
-            standby: false,
-        }
-    }
-
-    pub fn standby(ingress: Arc<Ingress>) -> Self {
-        Self {
-            standby: true,
-            ..Self::new(ingress)
         }
     }
 }
@@ -376,9 +365,6 @@ impl Hub for ServiceHub<'_> {
             return Ok(requests);
         };
         let ingress = ingress.clone();
-        if self.standby {
-            return Ok(standby::only_health(ingress, requests));
-        }
         Ok(requests
             .map(move |d| d.map(|d| wrapped(&ingress, d)))
             .boxed())
