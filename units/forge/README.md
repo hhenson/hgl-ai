@@ -1099,7 +1099,7 @@ recorded setter, reason and deadline.
 Version 6 adds a repository and task to a rules single. Version 7 adds
 them to repository and unit trains. Version 9 is for a repository train of
 exactly one PR, which version 7 refuses. Each PR has its own task. Versions
-5, 6, 7 and 9 can pass a [later event of other work](#later-events). Other versions keep the strict
+5 to 9 can pass a [later event of other work](#later-events). Other versions keep the strict
 subject check even with extra fields. The protected landing settings
 must be available locally. The destination, gate mode, settings digest,
 review dependencies and each member's source and merge must still agree.
@@ -1224,6 +1224,22 @@ and `[receiver.hub]` for the proof. With a nonempty list, set
 `[receiver].judge_repository` to the exact repository name for which
 Builder runs its judge, even if that repository is outside the list.
 Only its builds require the four generated checks and reserve `checks-` names.
+
+A v8 compile train uses the same unit mode list. Mirror the lander's
+protected defaults in `[receiver].train_repositories` and
+`[receiver.group_proof]`. An absent entry defaults to no train and
+`full` respectively. The bound live rules override each default.
+The receiver selects the steps of each compilation again with the kit's
+`compile_command`, from the recipe on published main, and checks a pinned
+script at the train's tip. Recipes, rules and evidence have the repository's
+name as the protected settings spell it. The mark may use another case. The
+receiver indexes the compilations in `forge-history-v2.sqlite` too, so a large
+stream can take several attempts once. A mark cites the first publication of a
+compilation. The same event published again changes nothing, another one under
+its event or job ID refuses. Without continuous, deletion-free EVT coverage from
+sequence 1, the receiver cannot prove first publication and refuses the mark. A job planned with another command list is refused
+with `compile command list differs`. So install the receiver, the builder and
+the lander with the same list before v8 is written.
 
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's

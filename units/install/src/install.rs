@@ -8,4 +8,8 @@ fn root_of(_home: &std::path::Path) -> refusal::Root {
     }
 }
 
+/// The sweep goes by the real clock.
+#[cfg(not(test))]
+const SWEEP_CLOCK_AHEAD: bool = false;
+
 include!("main.rs");
