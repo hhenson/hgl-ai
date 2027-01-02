@@ -341,8 +341,14 @@ A close that the bridge runs again starts with no notes. State takes that
 start only from a worker or topic whose last admission was its task's
 closure, and admits nothing again. The turn of a `ready` override starts with
 no notes too: State takes it from an implementor that runs no model and writes
-nothing, with the request in `override`, and it admits nothing. Any other start
-with no notes is refused.
+nothing, with the request in `override`, and it admits nothing. A wrong-branch
+Ready `mend` (`evt.bridge.turn.v3`) starts with no notes too: State takes it
+from an implementor worker that runs no model (no `runtime` or `model`,
+`family` null) and writes nothing, with the refusal in `mend`, admits nothing,
+and does not treat it as a repeated close. `mend` is refused on v2, on
+`round-end-done`, with non-empty `notes`, or with `note`, `trigger`,
+`override`, `from_turn`, `runtime`, `model`, `can_write`, a non-null `family`
+or another seat or role. Any other start with no notes is refused.
 Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
