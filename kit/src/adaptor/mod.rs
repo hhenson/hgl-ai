@@ -8,7 +8,12 @@
 pub mod binding;
 pub mod capture;
 #[cfg(unix)]
+pub mod child;
+#[cfg(unix)]
 pub mod forgotten;
+pub mod frame;
+#[cfg(unix)]
+pub mod kept;
 #[cfg(unix)]
 pub mod login;
 #[cfg(unix)]

@@ -31,6 +31,9 @@ fn main() -> std::io::Result<()> {
         println!("cargo:rerun-if-changed=../{path}");
     }
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
+    let vendors = root.join("contracts/seat/vendors.toml");
+    println!("cargo:rerun-if-changed={}", vendors.display());
+    std::fs::copy(vendors, Path::new(&out).join("seat-vendors.toml"))?;
     std::fs::write(Path::new(&out).join("contracts.rs"), built)?;
     std::fs::write(Path::new(&out).join("contract-fixtures.rs"), fixtures)?;
     std::fs::write(Path::new(&out).join("test-data"), text)
