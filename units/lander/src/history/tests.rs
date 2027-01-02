@@ -3077,3 +3077,144 @@ async fn storage_time_recovery_copies_only_facts_that_gain_a_time_and_stays_inde
     assert!(!Arc::ptr_eq(&v2.events[3], &snapshot_live));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn ready_pulls_finds_active_ready_heads_and_skips_asked_moved_returned_and_closed()
+-> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_page_cache: 16,
+        ..page(1)
+    };
+    let mut history = load(&hub).await;
+    let forge = hub.connect("forge");
+    let sha = |n: u64| format!("{n:040x}");
+
+    let take_pr = |hub: &MemoryHub,
+                   forge: &hgl_ai_kit::hub::memory::MemoryClient,
+                   pr: u64,
+                   issue: u64,
+                   head: String,
+                   body: Value| {
+        let hub = hub.clone();
+        let forge = forge.clone();
+        async move {
+            let about = About {
+                repo: Some("demo".into()),
+                pr: Some(pr),
+                issue: Some(issue),
+                head: Some(head),
+                ..Default::default()
+            };
+            let place = forge
+                .publish(Draft::new("evt.forge.pr", body).about(about))
+                .await?
+                .place;
+            Ok::<Message, anyhow::Error>(hub.connect("lander").read_at(&place).await?.unwrap())
+        }
+    };
+    let take_ready = |hub: &MemoryHub, pr: Option<u64>, issue: u64, head: String, role: &str| {
+        let mut ready = fixture!("roles/evt.roles.ready.v1.examples/ok/v3-no-authors");
+        ready["env"]["id"] = json!(format!("ready-{}", hub::new_id()));
+        ready["env"]["role"] = json!(role);
+        ready["env"]["seat_parts"] = json!({
+            "kind": "worker",
+            "role": if role == "implementor" { "impl" } else { "review" },
+            "repo": "demo",
+            "issue": issue,
+        });
+        let mut about = json!({"repo": "demo", "issue": issue, "head": head});
+        if let Some(pr) = pr {
+            about["pr"] = json!(pr);
+        }
+        ready["env"]["about"] = about;
+        let place = hub.inject("evt.roles.ready", serde_json::to_vec(&ready).unwrap());
+        let own = hub.connect("lander");
+        async move { Ok::<Message, anyhow::Error>(own.read_at(&place).await?.unwrap()) }
+    };
+
+    let opened = || json!({"kind": "pull-request-opened", "files": ["a.rs"], "whole": true});
+    let sync = |push: u64| json!({"kind": "pull-request-synchronized", "push": push, "files": ["a.rs"], "whole": true});
+
+    // PR 1: opened + Ready at H1 -> active.
+    let m = take_pr(&hub, &forge, 1, 101, sha(1), opened()).await?;
+    history.take(&m, &figures).await?;
+    let m = take_ready(&hub, Some(1), 101, sha(1), "implementor").await?;
+    history.take(&m, &figures).await?;
+
+    // PR 2: opened, no Ready -> not active.
+    let m = take_pr(&hub, &forge, 2, 102, sha(2), opened()).await?;
+    history.take(&m, &figures).await?;
+
+    // PR 3: first Ready (pr: None) before PR opened at H3 -> active.
+    let m = take_ready(&hub, None, 103, sha(3), "implementor").await?;
+    history.take(&m, &figures).await?;
+    let m = take_pr(&hub, &forge, 3, 103, sha(3), opened()).await?;
+    history.take(&m, &figures).await?;
+
+    // PR 4: Ready at H4, then pushed to H44 without Ready -> not active.
+    let m = take_pr(&hub, &forge, 4, 104, sha(4), opened()).await?;
+    history.take(&m, &figures).await?;
+    let m = take_ready(&hub, Some(4), 104, sha(4), "implementor").await?;
+    history.take(&m, &figures).await?;
+    let m = take_pr(&hub, &forge, 4, 104, sha(44), sync(2)).await?;
+    history.take(&m, &figures).await?;
+
+    // PR 5: Ready at H5, pushed to H55, returned to H5 without new Ready -> not active.
+    let m = take_pr(&hub, &forge, 5, 105, sha(5), opened()).await?;
+    history.take(&m, &figures).await?;
+    let m = take_ready(&hub, Some(5), 105, sha(5), "implementor").await?;
+    history.take(&m, &figures).await?;
+    let m = take_pr(&hub, &forge, 5, 105, sha(55), sync(2)).await?;
+    history.take(&m, &figures).await?;
+    let m = take_pr(&hub, &forge, 5, 105, sha(5), sync(3)).await?;
+    history.take(&m, &figures).await?;
+
+    // PR 6: Ready at H6, then closed -> not active.
+    let m = take_pr(&hub, &forge, 6, 106, sha(6), opened()).await?;
+    history.take(&m, &figures).await?;
+    let m = take_ready(&hub, Some(6), 106, sha(6), "implementor").await?;
+    history.take(&m, &figures).await?;
+    let m = take_pr(
+        &hub,
+        &forge,
+        6,
+        106,
+        sha(6),
+        json!({"kind": "pull-request-closed"}),
+    )
+    .await?;
+    history.take(&m, &figures).await?;
+
+    // PR 8: Ready from unauthorized role -> not active.
+    let m = take_pr(&hub, &forge, 8, 108, sha(8), opened()).await?;
+    history.take(&m, &figures).await?;
+    let m = take_ready(&hub, Some(8), 108, sha(8), "reviewer").await?;
+    history.take(&m, &figures).await?;
+
+    // PR 7: Ready naming PR 7 arrives before evt.forge.pr -> active.
+    let m = take_ready(&hub, Some(7), 107, sha(7), "implementor").await?;
+    history.take(&m, &figures).await?;
+
+    let mut snap = history.publish().read();
+    assert_eq!(
+        snap.ready_pulls("demo", &BTreeSet::new()).await?,
+        vec![(1, 101, sha(1)), (3, 103, sha(3)), (7, 107, sha(7))]
+    );
+    // Asked PRs in `skip` are excluded.
+    assert_eq!(
+        snap.ready_pulls("demo", &BTreeSet::from([1])).await?,
+        vec![(3, 103, sha(3)), (7, 107, sha(7))]
+    );
+
+    // A fresh Ready on PR 5 after returning to H5 activates it again.
+    let m = take_ready(&hub, Some(5), 105, sha(5), "implementor").await?;
+    history.take(&m, &figures).await?;
+    let mut snap = history.publish().read();
+    assert_eq!(
+        snap.ready_pulls("demo", &BTreeSet::from([1, 3, 7])).await?,
+        vec![(5, 105, sha(5))]
+    );
+    Ok(())
+}

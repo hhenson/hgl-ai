@@ -11,7 +11,7 @@ type Calls = BTreeMap<String, usize>;
 tokio::task_local! {
     static PUSHED: u64;
     static MOVED: &'static str;
-    static CALLS: RefCell<(Calls,Calls)>;
+    static CALLS: RefCell<(Calls, Calls, BTreeMap<String, String>)>;
 }
 fn read(key: String) {
     CALLS.with(|calls| *calls.borrow_mut().0.entry(key).or_default() += 1);
@@ -95,8 +95,18 @@ forward_hub! {
     }
 }
 
-fn id(n: u64) -> String {
+pub(super) fn id(n: u64) -> String {
     format!("{n:040x}")
+}
+
+pub(super) async fn with_git<F: std::future::Future>(f: F) -> F::Output {
+    CALLS
+        .scope(Default::default(), crate::git::COUNTING.scope(git, f))
+        .await
+}
+
+pub(super) fn take_git_calls() -> Calls {
+    CALLS.with(|calls| std::mem::take(&mut calls.borrow_mut().1))
 }
 
 fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyhow::Result<Output> {
@@ -120,6 +130,23 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
     let mut err = String::new();
     let out = match name {
         "diff" if args.contains(&"--name-only") => "change.txt\0".into(),
+        "fetch" => {
+            if let Some((remote, local)) = last.strip_prefix('+').and_then(|s| s.split_once(':')) {
+                let oid = match remote {
+                    MAIN => Some(id(100)),
+                    crate::landing::MARK => Some(id(101)),
+                    other => other
+                        .strip_prefix("refs/pull/")
+                        .and_then(|s| s.strip_suffix("/head"))
+                        .and_then(|s| s.parse().ok())
+                        .map(&head),
+                };
+                if let Some(oid) = oid {
+                    CALLS.with(|calls| calls.borrow_mut().2.insert(local.into(), oid));
+                }
+            }
+            String::new()
+        }
         "init" | "ls-tree" | "log" | "diff" => String::new(),
         "ls-remote" => args
             .iter()
@@ -127,6 +154,9 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
                 let oid = match *r {
                     MAIN => id(100),
                     crate::landing::MARK => id(101),
+                    other if other.starts_with("refs/landing/") => {
+                        CALLS.with(|calls| calls.borrow().2.get(other).cloned())?
+                    }
                     _ => head(
                         r.strip_prefix("refs/pull/")?
                             .strip_suffix("/head")?
@@ -147,12 +177,21 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
         }
         "merge-tree" => id(300 + u64::from_str_radix(last, 16)?),
         "merge-base" if args.contains(&"--is-ancestor") => {
-            code = 1;
+            let child = args[args.len() - 2];
+            if child != *last && child != id(100) {
+                code = 1;
+            }
             String::new()
         }
         "merge-base" => id(100),
         "show" => "1".into(),
         "rev-parse" if last == &"--is-shallow-repository" => "false".into(),
+        "rev-parse" if last.ends_with("^{commit}") => {
+            let name = last.strip_suffix("^{commit}").unwrap();
+            CALLS
+                .with(|calls| calls.borrow().2.get(name).cloned())
+                .unwrap_or_else(|| name.to_owned())
+        }
         "rev-parse" => id(100 + u64::from_str_radix(last.strip_suffix("^{tree}").unwrap(), 16)?),
         "rev-list" if args.contains(&"--parents") => {
             let merge = u64::from_str_radix(last, 16)?;
@@ -183,7 +222,18 @@ fn git(cmd: &tokio::process::Command, input: Option<&[u8]>, name: &str) -> anyho
             err = format!("hgl-receiver {reply}");
             String::new()
         }
-        "push" if last.contains("ahead-fence") => String::new(),
+        "push"
+            if last.contains("ahead-fence")
+                || last.contains("refs/landing/")
+                || last.contains("refs/lander/mark") =>
+        {
+            if let Some((oid, target)) = last.split_once(':')
+                && target.starts_with("refs/landing/")
+            {
+                CALLS.with(|calls| calls.borrow_mut().2.insert(target.into(), oid.into()));
+            }
+            String::new()
+        }
         _ => panic!("unexpected {args:?}"),
     };
     Ok(Output {
@@ -329,7 +379,7 @@ async fn measure(n: u64, width: usize, old: u64) -> anyhow::Result<()> {
             round.await?
         };
         assert_eq!(result, (false, None));
-        let (reads, commands) = CALLS.with(|calls| calls.take());
+        let (reads, commands, _) = CALLS.with(|calls| calls.take());
         let saved = memory.connect("lander");
         for pr in 1..=n {
             let key = crate::queue::judgement_key("demo", pr)?;
@@ -488,7 +538,7 @@ async fn views_at_the_same_time_ask_for_each_storage_time_once() -> anyhow::Resu
             assert_eq!(view.events.len(), 100);
             assert!(view.events.iter().all(|m| m.accepted_at().is_some()));
         }
-        let (reads, _) = CALLS.with(|calls| calls.take());
+        let (reads, _, _) = CALLS.with(|calls| calls.take());
         let asked = reads.iter().filter(|(k, _)| k.starts_with("read_at"));
         let times: Vec<_> = asked.map(|(_, times)| *times).collect();
         assert_eq!(times, [1; 100]);
@@ -540,7 +590,7 @@ async fn conflict_belongs_to_both_ids_and_only_to_preview() -> anyhow::Result<()
                     assert_eq!(tree.is_none(), head == 99);
                 }
                 assert!(ws.batch_tree(&id(100), &id(99)).await?.is_none());
-                let (_, calls) = CALLS.with(|calls| calls.take());
+                let (_, calls, _) = CALLS.with(|calls| calls.take());
                 let merges: usize = calls
                     .iter()
                     .filter(|(key, _)| key.starts_with("merge-tree "))
@@ -578,7 +628,7 @@ async fn count_forwards_answer_once_and_doc_keys_from() -> anyhow::Result<()> {
                     next: None,
                 }
             );
-            let (reads, _) = CALLS.with(|calls| calls.take());
+            let (reads, _, _) = CALLS.with(|calls| calls.take());
             assert_eq!(
                 reads.get("doc_keys_from (\"doc.lander.page.\", Some(\"doc.lander.page.b\"))"),
                 Some(&1)

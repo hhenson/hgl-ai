@@ -862,6 +862,8 @@ impl<M: Borrow<Message>> Gate<'_, M> {
                 self.passes(hub, remote, target, staged, &originals, cutoff, &file)
                     .await
             }
+            Stage::Unasked { .. } if !st.needs(5) => Ok((Vec::new(), Vec::new(), Vec::new())),
+            Stage::Unasked { .. } => Err(on(5, "the gate has not been asked")),
             Stage::Member { .. } => match train {
                 work if !st.needs(5) && work.is_none_or(|w| w.passes.is_empty()) => {
                     ungated_target(remote, staged)
@@ -1151,7 +1153,7 @@ async fn facts_inner<'a>(
         "missing staged main"
     );
     let published = match stage {
-        Stage::Single => target.main,
+        Stage::Single | Stage::Unasked { .. } => target.main,
         Stage::Member { base, .. } => base,
     };
     let links = merged::links(&remote.ws, target, originals, published).await?;
