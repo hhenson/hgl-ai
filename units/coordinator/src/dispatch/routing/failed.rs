@@ -458,7 +458,7 @@ impl Handling<'_> {
         }
         let tuning = self.tuning.get();
         let pause = if busy {
-            let limits = Limits::new(&rules(hub).await?, &tuning);
+            let limits = Limits::new(&self.reading.rules(hub).await?.rules, &tuning);
             let done = busy_ones - 1;
             let Some(due) = limits.due(hub.clock().now(), done) else {
                 return Ok(false);
@@ -539,7 +539,7 @@ impl Handling<'_> {
     /// Whether the figures in force still allow the try of this pause. They can
     /// have dropped since the wait began.
     pub(super) async fn has_try(&self, hub: &dyn Hub, pause: &Pause) -> Result<bool> {
-        let limits = Limits::new(&rules(hub).await?, &self.tuning.get());
+        let limits = Limits::new(&self.reading.rules(hub).await?.rules, &self.tuning.get());
         Ok(pause.done < limits.tries)
     }
 
@@ -560,7 +560,7 @@ impl Handling<'_> {
              Repair the cause first, then {next}",
             worker.seat().written()
         );
-        let to = control(&rules(hub).await?, "controller");
+        let to = control(&self.reading.rules(hub).await?.rules, "controller");
         let binding = b["binding"].as_u64().unwrap_or_default();
         let of = (binding, Some(turn.to_owned()));
         // Nothing is given up while the repository is not served.
