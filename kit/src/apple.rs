@@ -49,6 +49,29 @@ pub fn at(dir: &Path) -> Result<Tools, &'static str> {
     )
 }
 
+/// The link that `xcode-select -s` makes. Without it Apple's default counts.
+pub const SELECTED: &str = "/var/db/xcode_select_link";
+
+/// The tools of `named`, the caller's `DEVELOPER_DIR`, else of `link`, else of the first of
+/// `readable` that has some. Tools whose resolved directory is in none of `readable` are of
+/// no use, and neither a named nor a selected choice is replaced by another.
+// new-copy: exception: moved to kit for hgl-ai#8771; cap copy removed in hgl-ai#8775
+pub fn select(named: Option<&OsStr>, link: &Path, readable: &[PathBuf; 2]) -> Option<Tools> {
+    let usable = |dir: &Path| {
+        let tools = at(dir).ok()?;
+        let inside = readable.iter().any(|root| tools.root.starts_with(root));
+        inside.then_some(tools)
+    };
+    if let Some(dir) = named.filter(|dir| !dir.is_empty()) {
+        return usable(Path::new(dir));
+    }
+    if link.is_symlink() {
+        return usable(link);
+    }
+    let [xcode, developer] = readable;
+    usable(xcode).or_else(|| usable(&developer.join("CommandLineTools")))
+}
+
 impl Tools {
     /// Whether both compiler drivers are still executable and the SDK still exists.
     pub fn is_there(&self) -> bool {
@@ -63,13 +86,20 @@ impl Tools {
         cc("cc") && cc("clang") && self.sdk.is_dir()
     }
 
-    /// `path` with the real tools right before `/usr/bin`: what the operator put before the
-    /// system's own programs stays before them.
+    /// `path` with any missing real tool directories right before `/usr/bin`, or at the end
+    /// when `/usr/bin` is absent: what the operator put before the system's own programs stays
+    /// before them, and directories already on `path` are not added again.
     pub fn path(&self, path: &OsStr) -> Result<OsString, std::env::JoinPathsError> {
         let mut dirs: Vec<_> = std::env::split_paths(path).collect();
         let at = dirs.iter().position(|d| d == Path::new("/usr/bin"));
         let at = at.unwrap_or(dirs.len());
-        dirs.splice(at..at, self.bins.iter().cloned());
+        let missing: Vec<_> = self
+            .bins
+            .iter()
+            .filter(|bin| !dirs.contains(bin))
+            .cloned()
+            .collect();
+        dirs.splice(at..at, missing);
         std::env::join_paths(dirs)
     }
 }
@@ -142,5 +172,130 @@ mod tests {
         assert!(!clt.is_there());
         assert!(at(&root.join("clt")).unwrap_err().contains("SDK"));
         assert_eq!(at(&root.join("missing")), Err("which is not there"));
+    }
+
+    fn developer(dir: PathBuf) -> PathBuf {
+        let bin = dir.join("usr/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in ["cc", "clang"] {
+            program(&bin.join(name), 0o755);
+        }
+        fs::create_dir_all(dir.join("SDKs/MacOSX.sdk")).unwrap();
+        dir
+    }
+
+    // new-copy: exception: moved to kit for hgl-ai#8771; cap copy removed in hgl-ai#8775
+    #[test]
+    fn select_prefers_named_then_selected_then_default_within_readable() {
+        let temp = OwnedDir::new("kit-apple-select").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let readable = [root.join("Xcode.app"), root.join("Developer")];
+        let default = developer(readable[1].join("CommandLineTools"));
+        let [named, selected] = ["named", "selected"].map(|n| developer(readable[1].join(n)));
+        let (missing, link) = (root.join("missing"), root.join("link"));
+        let found = |name: Option<&Path>| {
+            select(name.map(Path::as_os_str), &link, &readable).map(|tools| tools.root)
+        };
+        assert_eq!(found(None), Some(default));
+        let xcode = developer(readable[0].join("Contents/Developer"));
+        assert_eq!(found(None), Some(xcode));
+        std::os::unix::fs::symlink(&selected, &link).unwrap();
+        assert_eq!(found(None), Some(selected));
+        assert_eq!(found(Some(Path::new(""))), found(None));
+        assert_eq!(found(Some(&named)), Some(named));
+        // A choice that is of no use is not replaced by another compiler.
+        assert_eq!(found(Some(&missing)), None);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        assert_eq!(found(None), None);
+    }
+
+    // new-copy: exception: moved to kit for hgl-ai#8771; cap copy removed in hgl-ai#8775
+    #[test]
+    fn select_refuses_tools_outside_readable_roots() {
+        let temp = OwnedDir::new("kit-apple-outside").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let readable = [root.join("Xcode.app"), root.join("Developer")];
+        fs::create_dir(&readable[1]).unwrap();
+        let other = developer(root.join("other"));
+        let inside = readable[1].join("CommandLineTools");
+        std::os::unix::fs::symlink(&other, &inside).unwrap();
+        let near = developer(root.join("Developer-2"));
+        let up = readable[1].join("../other");
+        let link = root.join("link");
+        for dir in [&other, &inside, &near, &up] {
+            assert!(at(dir).is_ok(), "{dir:?}");
+            assert_eq!(select(Some(dir.as_os_str()), &link, &readable), None);
+        }
+        assert_eq!(select(None, &link, &readable), None);
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(select(None, &link, &readable), None);
+    }
+
+    #[test]
+    fn tools_path_skips_bins_already_present_with_and_without_usr_bin() {
+        let temp = OwnedDir::new("kit-apple-path").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let xcode = root.join("Xcode.app/Contents/Developer");
+        let first = xcode.join("Toolchains/XcodeDefault.xctoolchain/usr/bin");
+        let second = xcode.join("usr/bin");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        for name in ["cc", "clang"] {
+            program(&first.join(name), 0o755);
+        }
+        fs::create_dir_all(xcode.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"))
+            .unwrap();
+        let tools = at(&xcode).unwrap();
+        let wrappers = PathBuf::from("/turn/programs");
+
+        // With /usr/bin: repeating path() adds nothing, and partial presence inserts only missing bins.
+        let initial = tools.path(OsStr::new("/opt/bin:/usr/bin:/bin")).unwrap();
+        let with_wrappers = std::env::join_paths(
+            std::env::split_paths(&initial).chain(std::iter::once(wrappers.clone())),
+        )
+        .unwrap();
+        assert_eq!(tools.path(&with_wrappers).unwrap(), with_wrappers);
+
+        let partial = std::env::join_paths([
+            PathBuf::from("/opt/bin"),
+            second.clone(),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap();
+        assert_eq!(
+            std::env::split_paths(&tools.path(&partial).unwrap()).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/opt/bin"),
+                second.clone(),
+                first.clone(),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+
+        // Without /usr/bin: applying Tools::path before appending wrappers leaves wrappers last
+        // on a subsequent Tools::path call.
+        let no_usr_bin = tools.path(OsStr::new("/opt/bin:/bin")).unwrap();
+        assert_eq!(
+            std::env::split_paths(&no_usr_bin).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/opt/bin"),
+                PathBuf::from("/bin"),
+                first.clone(),
+                second.clone(),
+            ]
+        );
+        let with_wrappers = std::env::join_paths(
+            std::env::split_paths(&no_usr_bin).chain(std::iter::once(wrappers.clone())),
+        )
+        .unwrap();
+        let after_second = tools.path(&with_wrappers).unwrap();
+        assert_eq!(after_second, with_wrappers);
+        assert_eq!(
+            std::env::split_paths(&after_second).last().as_ref(),
+            Some(&wrappers)
+        );
     }
 }

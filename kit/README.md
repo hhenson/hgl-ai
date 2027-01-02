@@ -14,6 +14,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `files` | Unix. Private directories, and entries of an open directory by one name. No link is followed in the last component; the caller trusts the path before it. Also a bounded read, and a directory lock that a fork does not keep. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
+| `hub::monitor` | HTTP/1.0 reader for the hub's monitor port (`/varz`, `/jsz`), with a byte limit and `Content-Length` check. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. |
