@@ -95,10 +95,13 @@ pub struct Staged {
 
 /// Where the judge can verify a staged merge. Only singles use the mirror's
 /// per-PR ref. In a train the member's first parent can differ from live main.
+/// An unasked Ready head merges in the local workspace alone, without pushing
+/// to the mirror.
 #[derive(Clone, Copy)]
 pub(crate) enum Stage<'a> {
     Single,
     Member { base: &'a str, merge: &'a str },
+    Unasked { merge: &'a str },
 }
 
 /// The staged merge of pull request `number` on the second host (FORGE-15).
@@ -436,6 +439,35 @@ impl Remotes {
                 == Some(&merge),
             "mirror did not take staged merge"
         );
+        Ok(Staged {
+            pr,
+            main: main.to_owned(),
+            head: head.to_owned(),
+            tree,
+            merge,
+        })
+    }
+
+    /// Merge the ends that [Self::fetch_ends] fetched, in the workspace alone.
+    /// Used to judge a Ready head without a land ask; never pushes to the mirror.
+    pub(crate) async fn preview_fetched(&self, pr: u64, main: &str, head: &str) -> Result<Staged> {
+        if self.ws.is_ancestor(head, main).await? {
+            return Err(gone("BLOCKED", "already on main"));
+        }
+        let Some(tree) = self.ws.merge_tree(main, head).await? else {
+            return Err(gone("CONFLICT", "the head conflicts with main"));
+        };
+        let message = format!("Merge pull request #{pr}\n\nHead: {head}\nBase: {main}\n");
+        let merge = self
+            .ws
+            .commit_tree(
+                &tree,
+                &[main, head],
+                &message,
+                &lander_identity(),
+                Time::UNIX_EPOCH,
+            )
+            .await?;
         Ok(Staged {
             pr,
             main: main.to_owned(),
