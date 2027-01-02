@@ -4,7 +4,9 @@
 /// at the root and has this name in every repository.
 pub(crate) const REPOSITORY: &str = "repository";
 
-/// The repository whose recipes are activated where none is named.
+/// The repository whose recipes are activated where none is named, and whose
+/// installed recipes live at the root of `placement/`. Judge selection uses
+/// `[builder].judge_repository` instead.
 #[cfg(unix)]
 pub(crate) const HOME: &str = "hgl-ai";
 

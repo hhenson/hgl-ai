@@ -178,7 +178,8 @@ async fn shared_consumer_uses_peers_exact_revision_for_sdk_placement() {
 #[tokio::test(start_paused = true)]
 async fn omitting_the_sole_step_keeps_the_generated_artifact_checks() {
     let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
     site.control("draining").await;
     let dir = site
         .worker
