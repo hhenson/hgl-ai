@@ -287,7 +287,7 @@ async fn window(hub: &dyn Hub, prior: &Report, tail: &Place) -> hub::Result<Wind
     Ok(window)
 }
 
-fn accepts_event(m: &Message) -> bool {
+pub(crate) fn accepts_event(m: &Message) -> bool {
     contract(&m.env.kind, m.env.v)
         .is_some_and(|(id, v)| m.env.v == v && schema::accepts(&id, &m.body))
         && (m.env.kind != stall::KIND || stall::reader_check(m).is_ok())

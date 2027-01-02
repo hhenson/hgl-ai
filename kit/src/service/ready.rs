@@ -1,6 +1,8 @@
 //! `READY=1` to the service manager that started this process, by v2's `notify_ready`
 //! (`crates/hgl-ai/src/cmd/bridge.rs`): once the service takes its requests and no check
 //! of its health fails. A Windows service reports running at the same point.
+//!
+//! setting Every ready_every: 5s | file | rules: fallback for kit.ready_every
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;

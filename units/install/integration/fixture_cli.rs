@@ -10,4 +10,8 @@ fn root_of(home: &std::path::Path) -> refusal::Root {
     }
 }
 
+/// The clock of the sweep is ahead: each marker is old enough to it.
+#[cfg(not(test))]
+const SWEEP_CLOCK_AHEAD: bool = true;
+
 include!("../src/main.rs");

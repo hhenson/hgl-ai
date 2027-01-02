@@ -156,6 +156,10 @@ pub struct Item {
     /// ordinary urgent `evt.scheduler.tick` and keeps retry pruning atomic with the item).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<crate::digest::DigestItem>,
+    /// For an urgent `hub_store` item: the `doc.notifier.stall-told.<digest>` key of its
+    /// crossing, so delivery drops the item if an in-flight digest already delivered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_store_told: Option<String>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -252,6 +256,8 @@ impl Item {
             wake: None,
             said: None,
             digest: None,
+            hub_store_told: (msg.env.kind == stall::KIND && msg.body["kind"] == stall::HUB_STORE)
+                .then(|| stall::told_name(&msg.body)),
         }
     }
 
@@ -302,6 +308,7 @@ impl Item {
             wake: None,
             said: None,
             digest: None,
+            hub_store_told: None,
         }
     }
 
@@ -336,6 +343,7 @@ impl Item {
             wake: None,
             said: None,
             digest: Some(digest),
+            hub_store_told: None,
         }
     }
 
@@ -358,6 +366,7 @@ impl Item {
             wake: None,
             said: None,
             digest: None,
+            hub_store_told: None,
         }
     }
 

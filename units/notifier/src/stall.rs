@@ -2,7 +2,10 @@
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use chrono::Duration;
 use hgl_ai_kit::{
@@ -29,8 +32,8 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
-/// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by [`told_id`].
-/// `at` is when it was told.
+/// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by
+/// [`told_id`]. `at` is when it was told. Only `turns_at_limit` has `tasks`.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 /// Days for which the hub holds an event.
 const HUB_DAYS: i64 = 14;
@@ -41,6 +44,7 @@ const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_IDS: usize = 64;
 const GB: u64 = 1_000_000_000;
 const BUCKET: &str = "bucket_size";
+pub(crate) const HUB_STORE: &str = "hub_store";
 /// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
 const BUCKET_EVERY_SECS: u64 = 86_400;
 /// The watcher counts from its own clock, so its repeat can come this much early.
@@ -548,52 +552,148 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
                 return Err("fewer messages than keys");
             }
         }
+        HUB_STORE => {
+            let largest = rows("largest");
+            if largest.len() > 3 {
+                return Err("more than three streams");
+            }
+            if !largest.is_sorted_by_key(|s| Reverse(s["bytes"].as_u64())) {
+                return Err("the streams are not largest first");
+            }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 
-/// A count that was reached is no state that lasts: each crossing is told once, and has no
-/// reminder. The watcher reports the next one after the count was below the number, mostly
-/// under another key ([`told_id`]).
+/// Each crossing of these is told once, and has no reminder. A count that was reached is no
+/// state that lasts, and the watcher reports the next one after the count was below the number,
+/// mostly under another key ([`told_id`]). A level of the hub's store is reported once while it
+/// holds, and no document and no event says when it is over.
 pub(crate) fn is_told_once(b: &Value) -> bool {
-    text(b, "kind") == "turns_at_limit"
+    matches!(text(b, "kind"), "turns_at_limit" | HUB_STORE)
 }
 
-/// The ID of one crossing. Its key is the host and the turn, but a turn whose end the watcher no
-/// longer has on record can count again, and then reach the number again (ruling on hgl-ai#7400).
-/// `since` tells these apart: the hub took the second end later. Each report of one crossing has
-/// the same. It is no key alone, as two turns can end in one second.
+/// The ID of one crossing, by its key and `since`. The key of a store's level is the same at each
+/// crossing. That of `turns_at_limit` is the host and the turn, but a turn whose end the watcher
+/// no longer has on record can count again, and then reach the number again (ruling on
+/// hgl-ai#7400): the hub took the second end later. Each report of one crossing has the same
+/// `since`. It is no key alone, as two turns can end in one second.
+fn told_id_of(key: &str, since: &str) -> String {
+    sha256_hex(format!("{key}\0{since}").as_bytes())[..16].to_owned()
+}
+
 fn told_id(b: &Value) -> String {
-    sha256_hex(format!("{}\0{}", key(b), text(b, "since")).as_bytes())[..16].to_owned()
+    told_id_of(&key(b), text(b, "since"))
 }
 
-fn told_name(b: &Value) -> String {
+pub(crate) fn told_name_of(key: &str, since: &str) -> String {
+    format!("{TOLD_PREFIX}{}", told_id_of(key, since))
+}
+
+pub(crate) fn told_name(b: &Value) -> String {
     format!("{TOLD_PREFIX}{}", told_id(b))
 }
 
-/// Whether an event that the hub took at `at` is too late to be told: the hub no longer holds
-/// the end of the turn that it is about. So no event of a crossing is told that comes after
-/// this, and a record has to outlast only those that came before ([`prune_told`]).
+/// Whether a `turns_at_limit` that the hub took at `at` is too late to be told: the hub no longer
+/// holds the end of the turn that it is about. So no event of a crossing is told that comes after
+/// this, and a record has to outlast only those that came before ([`prune_told`]). A level of the
+/// hub's store is never too late: an event that waited in the watcher's outbox is its only alarm.
 fn is_late(b: &Value, at: Time) -> bool {
-    parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
+    text(b, "kind") == "turns_at_limit"
+        && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
+/// Record a crossing as told so no later report of the same key and `since` is told again.
 async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let since = text(body, "since");
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
-    let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
-    let value = json!({
-        "key": key, "since": body["since"], "at": utc_stamp(at), "tasks": body["tasks"],
-    });
-    match hub.doc_create(&told_name(body), value).await {
+    let at = parse_stamp(since).map_or(now, |since| since.max(now));
+    let mut value = json!({ "key": key, "since": since, "at": utc_stamp(at) });
+    // Another kind can have a field of this name that its schema does not bound.
+    if text(body, "kind") == "turns_at_limit" {
+        value["tasks"] = body["tasks"].clone();
+    }
+    match hub.doc_create(&told_name_of(key, since), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-/// Delete the records that no event can need. One that is not late came at most `HUB_DAYS`
-/// after `at`, and the hub holds it for as long again, read or not.
+/// Mark an existing `doc.notifier.stall-told.<digest>` record as delivered by `item_id`
+/// if no earlier sender already recorded delivery. Returns `false` if the record does not exist.
+pub(crate) async fn mark_told_delivered(
+    hub: &dyn Hub,
+    told: &str,
+    item_id: &str,
+) -> hub::Result<bool> {
+    loop {
+        let Some(mut doc) = hub.doc_get(told).await? else {
+            return Ok(false);
+        };
+        if doc.value.get("delivered_by").is_some() {
+            return Ok(true);
+        }
+        doc.value["delivered_by"] = json!(item_id);
+        match hub.doc_update(told, doc.value, doc.revision).await {
+            Ok(_) => return Ok(true),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Record a `hub_store` crossing delivered by `item_id` (a digest) so neither a later digest
+/// nor an urgent item queued while delivery was in flight sends it again.
+pub(crate) async fn record_hub_store_delivered(
+    hub: &dyn Hub,
+    key: &str,
+    since: &str,
+    item_id: &str,
+) -> hub::Result<()> {
+    let name = told_name_of(key, since);
+    let now = hub.clock().now();
+    let at = parse_stamp(since).map_or(now, |s| s.max(now));
+    let value = json!({
+        "key": key,
+        "since": since,
+        "at": utc_stamp(at),
+        "delivered_by": item_id,
+    });
+    loop {
+        match hub.doc_create(&name, value.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {
+                if mark_told_delivered(hub, &name, item_id).await? {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether another item (such as an in-flight digest) already delivered this crossing.
+pub(crate) async fn delivered_by_other(
+    hub: &dyn Hub,
+    told: &str,
+    item_id: &str,
+) -> hub::Result<bool> {
+    let Some(doc) = hub.doc_get(told).await? else {
+        return Ok(false);
+    };
+    Ok(doc.value["delivered_by"]
+        .as_str()
+        .is_some_and(|by| by != item_id))
+}
+
+/// Delete the records that no event can need. One of `turns_at_limit` that is not late came at
+/// most `HUB_DAYS` after `at`, and the hub holds it for as long again, read or not. The watcher
+/// reports a level of the hub's store once, so its event came before `at`.
 pub(crate) async fn prune_told(hub: &dyn Hub) -> hub::Result<()> {
     let old = hub.clock().now() - Duration::days(2 * HUB_DAYS);
     for name in hub.doc_keys(TOLD_PREFIX).await? {
@@ -768,6 +868,8 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = input.key;
     if is_told_once(&msg.body) {
+        // Record only urgent pushes here; a non-urgent `hub_store` crossing gets its record when a
+        // digest delivers its warning, so omitted warnings stay eligible and carry forward.
         if input.pushed {
             record_told(hub, k, &msg.body).await?;
         }
@@ -1915,6 +2017,7 @@ pub fn key(b: &Value) -> String {
             num(b, "figure")
         ),
         BUCKET => format!("{BUCKET}:{}:{}", text(b, "unit"), text(&b["limit"], "name")),
+        HUB_STORE => format!("{HUB_STORE}:{}:{}", text(b, "store"), text(b, "level")),
         // Two crossings can fall in one second, so `since` is no key.
         "turns_at_limit" => format!("turns_at_limit:{}:{}", text(b, "host"), text(b, "turn")),
         other => format!("other:{other}"),
@@ -1929,37 +2032,42 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 }
 
 /// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
-/// `turns_at_limit` do not fit there, they follow whole on a line of their own, as many as a
-/// channel takes with `link` and the longest message of the deputy. The rest is counted, with
-/// the command that shows all. The command of a `train_held` has its own line, whole.
+/// `turns_at_limit` or the streams of `hub_store` do not fit there, they follow whole on a line
+/// of their own, as many as a channel takes with `link` and the longest message of the deputy.
+/// The rest is counted, for tasks with the command that shows all. The command of a `train_held`
+/// has its own line, whole.
 pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
     let line = title(on, b, repeat);
-    if text(b, "kind") == "train_held" {
-        // One line by its schema. Its spaces can be part of an argument.
-        let command = hgl_ai_kit::redact::redact(text(b, "command"));
-        return format!("{}\nTo go on: {command}", shown(&line, max));
-    }
-    let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if text(b, "kind") != "turns_at_limit"
-        || tasks.is_empty()
-        || shown(&line, usize::MAX).chars().count() <= max
-    {
+    let (field, heading, show, all): (_, _, fn(&Value) -> String, _) = match text(b, "kind") {
+        "train_held" => {
+            // One line by its schema. Its spaces can be part of an argument.
+            let command = hgl_ai_kit::redact::redact(text(b, "command"));
+            return format!("{}\nTo go on: {command}", shown(&line, max));
+        }
+        "turns_at_limit" => {
+            let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
+            ("tasks", "Tasks", task_display, all)
+        }
+        HUB_STORE => ("largest", "Largest streams", stream_display, "more".into()),
+        _ => return shown(&line, max),
+    };
+    let items = b[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() || shown(&line, usize::MAX).chars().count() <= max {
         return shown(&line, max);
     }
     let mut bare = b.clone();
-    bare["tasks"] = json!([]);
-    let mut out = shown(&title(on, &bare, repeat), max) + "\nTasks: ";
-    let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
+    bare[field] = json!([]);
+    let mut out = format!("{}\n{heading}: ", shown(&title(on, &bare, repeat), max));
     // With the blank line under the deputy's message, and "and N " before `all`.
     let most = MOST_TEXT_BYTES.saturating_sub(link.len() + SAID_BYTES + 2 + all.len() + 30);
-    for (n, task) in tasks.iter().enumerate() {
-        let task = shown(&task_display(task), usize::MAX);
+    for (n, item) in items.iter().enumerate() {
+        let item = shown(&show(item), usize::MAX);
         let comma = if n == 0 { "" } else { ", " };
-        if out.len() + comma.len() + task.len() > most {
-            out += &format!("{comma}and {} {all}", tasks.len() - n);
+        if out.len() + comma.len() + item.len() > most {
+            out += &format!("{comma}and {} {all}", items.len() - n);
             break;
         }
-        out += &format!("{comma}{task}");
+        out += &format!("{comma}{item}");
     }
     out
 }
@@ -2246,8 +2354,67 @@ fn detail(on: &str, b: &Value) -> String {
                 text(b, "since")
             )
         }
+        HUB_STORE => hub_store(b),
         other => format!("{other} on {on}"),
     }
+}
+
+fn stream_display(stream: &Value) -> String {
+    let (name, size) = stream_size(stream);
+    format!("{name} {size}")
+}
+
+/// A stream's name, and its size as it is shown.
+pub(crate) fn stream_size(stream: &Value) -> (String, String) {
+    let bytes = stream["bytes"].as_u64().unwrap_or_default();
+    (text(stream, "stream").to_owned(), size(bytes))
+}
+
+fn hub_store(b: &Value) -> String {
+    let mut out = hub_store_use(b);
+    let largest = joined(&b["largest"], stream_display);
+    if !largest.is_empty() {
+        out += &format!("; largest: {largest}");
+    }
+    out
+}
+
+/// A level of the hub's store without its streams.
+pub(crate) fn hub_store_use(b: &Value) -> String {
+    let count = |field: &str| b[field].as_u64().unwrap_or_default();
+    let (used, limit) = (count("used_bytes"), count("limit_bytes"));
+    // Rounded down, so that it never shows a share that is not reached.
+    let percent = u128::from(used) * 100 / u128::from(limit.max(1));
+    let growth = &b["growth_bytes_per_hour"];
+    let growth = match (growth.as_u64(), growth.as_i64()) {
+        (Some(0), _) => "not growing".to_owned(),
+        (Some(n), _) => format!("grows {} an hour", size(n)),
+        (None, Some(n)) => format!("shrinks {} an hour", size(n.unsigned_abs())),
+        (None, None) => "growth not measured yet".to_owned(),
+    };
+    let mut out = format!(
+        "hub {} store {}: {percent}% of {} used, {growth}",
+        text(b, "store"),
+        text(b, "level"),
+        size(limit)
+    );
+    match b["hours_left"].as_u64() {
+        Some(_) if used >= limit => out += ", full",
+        Some(0) => out += ", less than 1h left",
+        Some(hours) => out += &format!(", {}h left", grouped(hours)),
+        None => {}
+    }
+    out
+}
+
+/// `bytes` in the largest decimal unit that it fills, to the nearest tenth.
+fn size(bytes: u64) -> String {
+    let units = [(GB, "GB"), (1_000_000, "MB"), (1000, "kB")];
+    let Some((unit, name)) = units.into_iter().find(|(unit, _)| bytes >= *unit) else {
+        return format!("{bytes} B");
+    };
+    let tenths = bytes.saturating_add(unit / 20) / (unit / 10);
+    format!("{}.{} {name}", grouped(tenths / 10), tenths % 10)
 }
 
 /// `n` with a comma before each group of three digits.
@@ -2338,6 +2505,22 @@ mod tests {
             (2_021_160, "2,021,160"),
         ] {
             assert_eq!(grouped(n), want);
+        }
+    }
+
+    #[test]
+    fn sizes_are_in_the_largest_unit_that_they_fill() {
+        for (bytes, want) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1000, "1.0 kB"),
+            (1_250_000, "1.3 MB"),
+            (68_719_476_736, "68.7 GB"),
+            (1_234_000_000_000, "1,234.0 GB"),
+            // 18,446,744,073.7096 GB.
+            (u64::MAX, "18,446,744,073.7 GB"),
+        ] {
+            assert_eq!(size(bytes), want);
         }
     }
 
