@@ -36,10 +36,7 @@ impl Lander {
                     judged.standing.train_passed();
                 }
                 let body = self.status_now(ask, judged, *place).await?;
-                if lane.told.get(&ask.request) != Some(&body) {
-                    self.tell(ask, &body).await?;
-                    lane.told.insert(ask.request.clone(), body);
-                }
+                self.tell(lane, r, s, ask, body).await?;
             }
         }
         let remote = lane.remotes.as_ref().context("no Git remotes")?;

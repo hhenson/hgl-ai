@@ -284,6 +284,7 @@ impl Lander {
             .judge(lane, s, ask, said, (&view, task), path_failure, survey)
             .await?;
         judged.batch = Some(lane.batch);
+        judged.through = view.newest();
         judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
     }
@@ -431,6 +432,7 @@ impl Lander {
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
                 batch: judged.batch,
+                through: judged.through,
                 main: judged.main.take(),
                 ..Default::default()
             };
@@ -507,7 +509,6 @@ impl Lander {
         let body = self.status_now(ask, &mut judged, place).await?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
-        let news = lane.told.get(&ask.request) != Some(&body);
         let only_gate = waits && judged.standing.join_gate();
         let lacks_gate = only_gate && judged.gating;
         // One that no builder takes is asked for again when that is due, and has no place: it
@@ -568,13 +569,9 @@ impl Lander {
             lane.stack.wait(ask.pr, change.clone().filter(|_| !unsent));
         }
         // Judging took a while. A drop or a newer ask can have come since.
-        if (!waits || news) && !self.still(r, s, ask).await? {
-            return Ok(Next::Again);
-        }
         if waits {
-            if news {
-                self.tell(ask, &body).await?;
-                lane.told.insert(ask.request.clone(), body);
+            if self.tell_if_open(lane, r, s, ask, body).await?.is_none() {
+                return Ok(Next::Again);
             }
             if only_gate
                 && lane.mark.is_some()
@@ -601,6 +598,9 @@ impl Lander {
             }
             return not_taken(judged.held.filter(|_| gates));
         }
+        if !self.still(r, s, ask).await? {
+            return Ok(Next::Again);
+        }
         // Until it has landed no later ask that is not independent of it does, whatever keeps
         // it from landing at this look.
         let held_up = match &end {
@@ -617,18 +617,12 @@ impl Lander {
             let why = lane.stuck.as_deref().unwrap_or(UNFENCED);
             judged.standing.gone |= lane.stuck.is_some();
             let body = judged.unproven(ask, place, why)?;
-            if lane.told.get(&ask.request) != Some(&body) {
-                self.tell(ask, &body).await?;
-                lane.told.insert(ask.request.clone(), body);
-            }
+            self.tell(lane, r, s, ask, body).await?;
             return Ok(Next::Waits);
         }
         if let Some(why) = held_up {
             let body = judged.unproven(ask, place, &why)?;
-            if lane.told.get(&ask.request) != Some(&body) {
-                self.tell(ask, &body).await?;
-                lane.told.insert(ask.request.clone(), body);
-            }
+            self.tell(lane, r, s, ask, body).await?;
             return Ok(Next::Waits);
         }
         // It is not ready before the forge has answered for this attempt.
@@ -639,10 +633,7 @@ impl Lander {
                 judged.unproven(ask, place, why.map_or(UNPROVEN, String::as_str))?
             }
         };
-        if lane.told.get(&ask.request) != Some(&said) {
-            self.tell(ask, &said).await?;
-            lane.told.insert(ask.request.clone(), said);
-        }
+        self.tell(lane, r, s, ask, said).await?;
         // An end and a landing both rest on the whole record so far.
         if !self.fresh_decision(lane, ask, &mut view, &judged).await? {
             return Ok(Next::Waits);

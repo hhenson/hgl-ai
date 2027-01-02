@@ -459,8 +459,8 @@ impl Lander {
             looked = self.look(lane, s, &ask, None,None) => Some(looked),
             () = clock.until(until) => None,
         };
-        let judged = match looked {
-            Some(Ok((_, _, mut judged))) => {
+        let (through, judged) = match looked {
+            Some(Ok((_, view, mut judged))) => {
                 // In what is left of the time. The judgement itself stands without it.
                 let confirmed = tokio::select! {
                     biased;
@@ -470,9 +470,9 @@ impl Lander {
                 if !confirmed {
                     judged.standing.minimum = None;
                 }
-                Ok(judged.standing)
+                (view.newest(), Ok(judged.standing))
             }
-            Some(Err(e)) => Err(format!("not judged: {e:#}")),
+            Some(Err(e)) => (0, Err(format!("not judged: {e:#}"))),
             None => {
                 // Cut short, it can have left a lock in the workspace.
                 let remotes = self.own_remotes(repo, s, None).await?;
@@ -480,7 +480,7 @@ impl Lander {
                 ensure!(again == staged, "the staged merge changed");
                 lane.remotes = Some(remotes);
                 lane.visits = None;
-                Err("not judged in time".into())
+                (0, Err("not judged in time".into()))
             }
         };
         let standing = judged.unwrap_or_else(|why: String| {
@@ -489,7 +489,18 @@ impl Lander {
             none
         });
         let by = &named.request.env.sender;
-        let mut body = standing.status(&ask, Some(main.as_str()), &units, (1, 1));
+        let judgement = standing.judgement_at(&ask.head, through, Some(main.as_str()));
+        let doc = judgement.document(repo, pr, ask.issue, None, 1);
+        ensure!(
+            schema::accepts("doc.lander.judgement.v1", &doc),
+            "invalid land judgement"
+        );
+        let mut body = judgement.status(&crate::judgement::Told {
+            ask: &ask,
+            word: standing.word.as_deref(),
+            units: &units,
+            place: (1, 1),
+        });
         Batch::read(self.hub.as_ref(), repo, s.figures.batch)
             .await
             .show(&mut body);
@@ -503,13 +514,11 @@ impl Lander {
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
         );
-        let body = Report::new(body, &standing);
-        if lane.told.get(id) != Some(&body) {
-            if let Err(e) = self.tell(&ask, &body).await {
-                let why = redact(&e.to_string());
-                tracing::warn!(repo, pr, %why, "status of an override not sent");
-            }
-            lane.told.insert(id.clone(), body);
+        let report = Report::new(doc, body, &standing);
+        let r = self.repo(repo);
+        if let Err(e) = self.tell_override(&r, s, &ask, report).await {
+            let why = redact(&e.to_string());
+            tracing::warn!(repo, pr, %why, "status of an override not sent");
         }
         Ok(Plan {
             over: Over {

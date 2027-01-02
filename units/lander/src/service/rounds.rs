@@ -313,7 +313,7 @@ impl Lander {
         let open = asks.iter().map(|(ask, _)| ask).chain(&refusing);
         let open: BTreeSet<_> = open.map(|a| a.request.clone()).collect();
         let open = |request: &String| open.contains(request);
-        lane.told.retain(|request, _| open(request));
+        lane.stale.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.untaken.retain(open);
         lane.taken.retain(|(request, _)| open(request));
@@ -407,7 +407,8 @@ impl Lander {
                     self.drain_train(journal, &lane.repo).await?
                 };
             if selected {
-                self.hold_train(lane, &asks, lane.batch.held()).await?;
+                self.hold_train(lane, &r, &s, &asks, lane.batch.held())
+                    .await?;
             }
             return Ok(self.finish_round(lane, finished, more, trouble, unseen, behind, unrecorded));
         }
@@ -441,7 +442,7 @@ impl Lander {
                     .gate_wait(self.hub.as_ref(), &lane.repo)
                     .await?
                 {
-                    self.hold_train(lane, &asks, &wait).await?;
+                    self.hold_train(lane, &r, &s, &asks, &wait).await?;
                     lane.gate_wait = Some(wait);
                     return Ok(
                         self.finish_round(lane, false, more, trouble, unseen, behind, unrecorded)
@@ -609,7 +610,8 @@ impl Lander {
                     let e = said.unwrap_or(e);
                     let is_over = |a: &mut (LandAsk, _)| Some(&a.0) == refusing.as_ref();
                     let over: Vec<_> = asks.extract_if(.., is_over).collect();
-                    let told = self.tell_all(&mut lane.told, &lane.words, lane.batch, &over, &e);
+                    let told =
+                        self.tell_all(journal, &mut lane.stale, &lane.words, lane.batch, &over, &e);
                     if let Err(untold) = told.await {
                         let why = redact(&untold.to_string());
                         tracing::warn!(repo = lane.repo, %why, "status not sent");
@@ -623,8 +625,14 @@ impl Lander {
                         if let Ok(now) = remotes.identity().await {
                             e = journal.stuck(&e, &now).into();
                         }
-                        let told =
-                            self.tell_all(&mut lane.told, &lane.words, lane.batch, &asks, &e);
+                        let told = self.tell_all(
+                            journal,
+                            &mut lane.stale,
+                            &lane.words,
+                            lane.batch,
+                            &asks,
+                            &e,
+                        );
                         if let Err(untold) = told.await {
                             let why = redact(&untold.to_string());
                             tracing::warn!(repo = lane.repo, %why, "status not sent");

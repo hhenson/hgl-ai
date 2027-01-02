@@ -1,12 +1,13 @@
 //! What was judged of one head, as a value: pure, without I/O.
-//! The body of `evt.lander.status.v1` is rendered from it alone, with what is known of
-//! the ask.
+//! Both `doc.lander.judgement.v1` and `evt.lander.status.v1` are rendered from it
+//! alone, with what is known of the ask.
 use crate::{
     journal::GateUnit,
     queue::LandAsk,
     standing::{LINE, NAMES, line},
 };
 use hgl_ai_kit::clock::utc_stamp;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The item that tells of the ask itself. It is no part of a judgement.
@@ -15,12 +16,40 @@ const ASK: usize = 8;
 /// The number in [NAMES] of each line, from 1. The last one only keeps a head from a train.
 const ITEMS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 9];
 
+/// The basis of a judgement (`doc.lander.judgement.v1` `judged`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Basis {
+    pub through: u64,
+    pub rules: Option<u64>,
+    pub settings: Option<String>,
+    /// The `main` or published train base that it was judged against.
+    pub main: Option<String>,
+}
+
+/// The queue position of a land ask (`doc.lander.judgement.v1` `ask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask<'a> {
+    pub request: &'a str,
+    pub place: usize,
+    pub of: usize,
+}
+
 /// Whether the head can land, by the prerequisites of a landing alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Lands,
     Waits,
     Fails,
+}
+
+impl Answer {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Lands => "lands",
+            Self::Waits => "waits",
+            Self::Fails => "fails",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +70,16 @@ impl Status {
             Self::Fails => "fails",
         }
     }
+
+    /// The word of `doc.lander.judgement.v1`.
+    fn doc_word(self) -> &'static str {
+        match self {
+            Self::Holds => "holds",
+            Self::Missing => "missing",
+            Self::Fails => "fails",
+            Self::Unjudged => "unjudged",
+        }
+    }
 }
 
 /// Which step asks for the line: joining a train, or landing.
@@ -51,7 +90,8 @@ pub struct Needed {
 }
 
 /// What a line still needs, as data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Need {
     /// The chain of turns is to be whole again from this head on.
     Chain { breaks_at: String },
@@ -83,8 +123,7 @@ impl Line {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judgement {
     head: String,
-    /// The `main` that it was judged against.
-    main: Option<String>,
+    judged: Basis,
     answer: Answer,
     /// The families that wrote the change, where a review conflicts with them.
     wrote: Option<Vec<String>>,
@@ -118,7 +157,7 @@ impl Judgement {
     /// what keeps the head from a train.
     pub fn new(
         head: String,
-        main: Option<String>,
+        judged: Basis,
         wrote: Option<Vec<String>>,
         proofs: [Line; 7],
         batch: Line,
@@ -129,7 +168,7 @@ impl Judgement {
         let [a, b, c, d, e, f, g] = proofs;
         Self {
             head,
-            main,
+            judged,
             answer,
             wrote,
             lines: [a, b, c, d, e, f, g, batch],
@@ -145,6 +184,70 @@ impl Judgement {
     /// The seven prerequisites, and what keeps the head from a train.
     pub fn lines(&self) -> &[Line] {
         &self.lines
+    }
+
+    /// `doc.lander.judgement.v1`, its body.
+    pub fn document(
+        &self,
+        repo: &str,
+        pr: u64,
+        issue: Option<u64>,
+        ask: Option<Ask<'_>>,
+        serial: u64,
+    ) -> Value {
+        let lines: Vec<_> = ITEMS
+            .iter()
+            .zip(&self.lines)
+            .map(|(item, l)| {
+                let mut row = json!({
+                    "name": NAMES[item - 1],
+                    "status": l.status.doc_word(),
+                    "needed": {
+                        "join": l.needed.join,
+                        "land": l.needed.land,
+                    },
+                    "record": line(&l.record),
+                    "needs": l.needs,
+                });
+                if let Some(why) = &l.exception {
+                    row["exception"] = json!(line(why));
+                }
+                row
+            })
+            .collect();
+        let ask = ask.map(|a| {
+            json!({
+                "request": a.request,
+                "place": a.place,
+                "of": a.of,
+            })
+        });
+        let mut doc = json!({
+            "repo": repo,
+            "pr": pr,
+            "head": self.head,
+            "serial": serial,
+            "judged": {
+                "through": self.judged.through,
+                "rules": self.judged.rules,
+                "settings": self.judged.settings,
+                "main": self.judged.main,
+            },
+            "answer": self.answer.word(),
+            "ask": ask,
+            "wrote": self.wrote,
+            "lines": lines,
+        });
+        if let Some(issue) = issue.filter(|&i| i > 0 && i != pr) {
+            doc["issue"] = json!(issue);
+        }
+        if self.gone {
+            doc["gone"] = json!(true);
+        }
+        if let Some(tier) = self.minimum_tier {
+            doc["minimum_tier"] = json!(tier);
+        }
+        doc
     }
 
     /// Who asked and when, with the way past what is unmet (#4306) where it can land
@@ -222,7 +325,7 @@ impl Judgement {
             "repo":ask.repo,
             "pr":ask.pr,
             "head":self.head,
-            "main":self.main,
+            "main":self.judged.main,
             "outcome":outcome,
             "summary":self.summary(ask, all),
             "ready_too":[],
@@ -350,5 +453,51 @@ mod tests {
             place: (1, 1),
         });
         assert_eq!(told["summary"], "demo#40 at abc: all hold; land singly");
+    }
+
+    #[test]
+    fn document_matches_schema_for_lands_waits_and_fails() {
+        let mut st = judged(1..=7);
+        st.rules = Some(17);
+        st.settings = Some("[github.gate.demo]\n".into());
+        let doc = st.judgement_at(HEAD, 101, Some(MAIN)).document(
+            "demo",
+            40,
+            Some(12),
+            Some(Ask {
+                request: "land-1",
+                place: 1,
+                of: 2,
+            }),
+            7,
+        );
+        assert!(crate::schema::accepts("doc.lander.judgement.v1", &doc));
+        assert_eq!(doc["serial"], 7);
+        assert_eq!(doc["answer"], "lands");
+        assert_eq!(doc["judged"]["through"], 101);
+        assert_eq!(doc["judged"]["rules"], 17);
+        assert_eq!(doc["judged"]["main"], MAIN);
+        assert_eq!(doc["issue"], 12);
+        assert!(doc.get("gone").is_none());
+        assert_eq!(doc["lines"].as_array().unwrap().len(), 8);
+
+        let mut broken = judged([1]);
+        broken.take::<()>(2, Err(Broken("d".repeat(40)).into()));
+        broken.gone = true;
+        let doc = broken
+            .judgement_at(HEAD, 102, None)
+            .document("demo", 40, None, None, 8);
+        assert!(crate::schema::accepts("doc.lander.judgement.v1", &doc));
+        assert_eq!(doc["answer"], "waits");
+        assert_eq!(doc["ask"], Value::Null);
+        assert_eq!(doc["judged"]["rules"], Value::Null);
+        assert_eq!(doc["judged"]["settings"], Value::Null);
+        assert_eq!(doc["gone"], true);
+        assert!(doc.get("issue").is_none());
+        assert_eq!(
+            doc["lines"][1]["needs"],
+            json!([{"chain": {"breaks_at": "d".repeat(40)}}])
+        );
+        assert_eq!(doc["lines"][2]["status"], "unjudged");
     }
 }

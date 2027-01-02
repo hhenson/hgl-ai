@@ -580,8 +580,8 @@ async fn following_clears_stale_health_before_waiting_for_a_held_train() -> Resu
     lane.served = true;
     let mut standing = Standing::default();
     standing.take::<()>(2, Err(on(2, crate::evidence::earlier(17))));
-    let report = Report::new(json!({"pr":12,"outcome":"not_ready"}), &standing);
-    lane.told.insert("ask".into(), report);
+    let report = Report::new(json!({}), json!({"pr":12,"outcome":"not_ready"}), &standing);
+    lane.note_stale("ask", 12, report.stale);
     let limit = roll.figures.not_ready_seconds;
     assert!(lane.stale_evidence(now - seconds(limit), limit).is_empty());
     let next = roll
@@ -617,7 +617,7 @@ async fn following_clears_stale_health_before_waiting_for_a_held_train() -> Resu
         assert!(futures::poll!(&mut wait).is_pending());
         assert!(!roll.new.trouble.lock().unwrap().contains_key("demo#12"));
     }
-    assert!(warned.is_empty() && lane.stale.is_empty() && lane.told.is_empty());
+    assert!(warned.is_empty() && lane.stale.is_empty());
     assert!(roll.until().await?.is_some_and(|end| end > now));
     assert_eq!(roll.clock.now(), now);
     Ok(())

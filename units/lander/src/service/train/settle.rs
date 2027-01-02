@@ -114,6 +114,7 @@ impl Lander {
                 ensure!(!lane.unread, "incomplete train history");
                 let mut judged = Judged {
                     batch: Some(lane.batch),
+                    through: view.newest(),
                     main: Some(main.clone()),
                     fetched: true,
                     ..Default::default()
@@ -128,7 +129,8 @@ impl Lander {
                 let (end, why) = judged.standing.end().context("missing conflict decision")?;
                 let mut wait = self.unsure(lane, ask, &judged).await?;
                 if wait.is_none() {
-                    self.tell(ask, &judged.status(ask, *place)?).await?;
+                    self.tell(lane, r, s, ask, judged.status(ask, *place)?)
+                        .await?;
                     ensure!(
                         !view.extend(self.hub.as_ref(), self.newest().await?).await?,
                         "news during conflict decision"
@@ -167,6 +169,8 @@ impl Lander {
     pub(in super::super) async fn hold_train(
         &self,
         lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
         asks: &[(LandAsk, (usize, usize))],
         why: &str,
     ) -> Result<()> {
@@ -180,10 +184,7 @@ impl Lander {
             judged.standing.replace(5, on(5, why));
             judged.standing.replace(9, on(9, "waiting to form a train"));
             let body = judged.status(ask, *place)?;
-            if lane.told.get(&ask.request) != Some(&body) {
-                self.tell(ask, &body).await?;
-                lane.told.insert(ask.request.clone(), body);
-            }
+            self.tell(lane, r, s, ask, body).await?;
         }
         Ok(())
     }
