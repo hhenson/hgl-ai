@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "cleared-20270102T120500Z-1",
+    "kind": "evt.watcher.cleared",
+    "v": 1,
+    "time": "20270102T120500Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "key": "wait:coordinator:task.demo.12",
+    "event": "stall-20270102T113000Z-8",
+    "at": "20270102T120500Z"
+  }
+}

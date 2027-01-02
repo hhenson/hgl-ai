@@ -311,7 +311,7 @@
     },
     {
       "type": "object",
-      "description": "Added in version 5 (hgl-ai#6292): test runs wait on a host that has free slots, and no step has started for longer than the limit. Source: doc.tester.resources.v1 of the host. The key is host and since. A step start, an empty queue or a full host ends the wait.",
+      "description": "Added in version 5 (hgl-ai#6292): test runs wait on a host that has free slots, and no step has started for the limit or longer. Source: doc.tester.resources.v1 of the host. The key is host and since. A step start, an empty queue or a full host ends the wait.",
       "properties": {
         "kind": {
           "const": "test_queue_idle"

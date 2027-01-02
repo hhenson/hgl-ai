@@ -224,7 +224,6 @@ async fn removal_readers(req: &Stream, host: &str) -> Result<Vec<(Info, &'static
 }
 
 // Purge a removed host's addressed requests after access was revoked.
-// attest that outstanding deliveries have been reconciled externally.
 pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
     let addressed = removal_readers(req, host).await?;
     // Both direct asks and pass-ons, never the unaddressed original.

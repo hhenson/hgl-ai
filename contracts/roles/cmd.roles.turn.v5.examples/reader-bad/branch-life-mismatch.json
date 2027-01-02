@@ -1,0 +1,137 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20270102T102000Z-host-a-impl-demo-12-1-2",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "life": 120345,
+    "mend": {
+      "ready": {
+        "env": {
+          "id": "ready-8865-7c1e",
+          "kind": "evt.roles.ready",
+          "v": 1,
+          "time": "20270102T101400Z",
+          "sender": "bridge.host-a",
+          "seat_parts": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": "demo",
+            "issue": 12
+          },
+          "about": {
+            "repo": "demo",
+            "issue": 12,
+            "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+            "pr": 40
+          }
+        },
+        "body": {
+          "text": "The repair keeps the finished work and its passing release run.\n",
+          "headline": "A finished change no longer stalls on an old local branch name",
+          "branch": "q12-assign",
+          "tested": {
+            "run": "20270102-101000-a1b2c3",
+            "build": "20270102-100500-b2c3d4"
+          },
+          "rule": {
+            "id": "standard",
+            "rev": 4,
+            "needs": [
+              "tested-alone"
+            ]
+          }
+        }
+      },
+      "refusal": {
+        "env": {
+          "id": "refused-8865-7c1e",
+          "kind": "evt.forge.refused",
+          "v": 1,
+          "time": "20270102T101500Z",
+          "sender": "forge",
+          "about": {
+            "repo": "demo",
+            "issue": 12,
+            "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+            "pr": 40
+          }
+        },
+        "body": {
+          "ready": "ready-8865-7c1e",
+          "cause": "branch",
+          "expected_branch": "v3/q12-task",
+          "to": "worker",
+          "line": "the task's branch is v3/q12-task, not q12-assign: push the work there"
+        }
+      },
+      "branch": {
+        "repo": "demo",
+        "issue": 12,
+        "branch": "v3/q12-task",
+        "pr": 40,
+        "life": 120346
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "evt.roles.ready",
+        "body": {
+          "text": "The repair keeps the finished work and its passing release run.\n",
+          "headline": "A finished change no longer stalls on an old local branch name",
+          "branch": "v3/q12-task",
+          "tested": {
+            "run": "20270102-101000-a1b2c3",
+            "build": "20270102-100500-b2c3d4"
+          },
+          "rule": {
+            "id": "standard",
+            "rev": 4,
+            "needs": [
+              "tested-alone"
+            ]
+          }
+        },
+        "about": {
+          "repo": "demo",
+          "issue": 12,
+          "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+          "pr": 40
+        }
+      }
+    ],
+    "round_end": {
+      "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+      "branch": "task",
+      "pushed": true,
+      "commits": []
+    }
+  }
+}

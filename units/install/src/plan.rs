@@ -662,8 +662,7 @@ impl Plan {
         mode: Mode,
     ) -> Result<Self> {
         let takes = mode == Mode::Rights;
-        // Only apply gives a hub the sweep. Its lack keeps no right back, nor the end of a
-        // removal that an installer from before it began.
+        // Only apply gives a hub the sweep. Its lack keeps no right back.
         let without_sweep = mode == Mode::Rights;
         let root = &paths.root;
         let managed = &paths.managed;

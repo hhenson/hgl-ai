@@ -468,6 +468,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures",
+ "hgl-ai-kit-gen",
  "libc",
  "nkeys",
  "regex",
@@ -482,6 +483,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hgl-ai-kit-gen"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

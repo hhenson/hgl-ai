@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "cleared-20270102T120000Z-0",
+    "kind": "evt.watcher.cleared",
+    "v": 1,
+    "time": "20270102T120000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "key": "hub-store:file\nhigh",
+    "event": "stall-20270102T110000Z-7",
+    "at": "20270102T120000Z"
+  }
+}

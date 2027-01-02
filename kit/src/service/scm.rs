@@ -169,6 +169,22 @@ impl Host {
         // STOPPED closes the status handle. Never issue another report.
         (self.report)(&self.status)
     }
+
+    #[cfg(test)]
+    pub(super) fn watch_running() -> (
+        Arc<std::sync::Mutex<Self>>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let report: Report = Box::new(move |s| {
+            if s.dwCurrentState == SERVICE_RUNNING {
+                tx.send_replace(true);
+            }
+            Ok(())
+        });
+        let (host, _stop) = Self::start(report, None).expect("mock scm host");
+        (Arc::new(std::sync::Mutex::new(host)), rx)
+    }
 }
 
 #[cfg(test)]
