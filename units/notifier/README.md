@@ -12,8 +12,8 @@ report ("The report") and times the gates ("Gate speed").
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.coordinator.place.v1`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
-  `evt.watcher.stall.v6`, `evt.watcher.stall.v9`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
+  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
+  `evt.watcher.stall.v9`, `evt.watcher.stall.v10`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.lander.held.v1`, `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`,
   `doc.builder.build.v2` and `doc.tester.run.v2`.
@@ -58,7 +58,7 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   up to `stall_repeat_max_seconds`. Where a `wakes` row at stage `instead` holds the item for
   the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
   hold ends.
-- **Turns at the time limit.** `turns_at_limit` (v6) is one message for a host, with the count,
+- **Turns at the time limit.** `turns_at_limit` (v9/v10) is one message for a host, with the count,
   the period and the tasks. Its key is the host and `turn`, the turn that reached the number. A
   crossing is told once and has no reminder. `doc.notifier.stall-told.<digest>`, private to this
   unit, records the key, `since` and the tasks. An event that the hub took more than 14 days after
@@ -93,7 +93,11 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   goes out; otherwise the reminder takes `members` and `command` from the document as it is then.
   A read that fails ends nothing. A report that no `urgent` row matches goes into the next
   digest, with no reminder.
-- **Reader checks.** What the schemas of v6 and v9 cannot say is checked here, and an event that breaks it
+- **Overdue waits and v10 keys.** From `evt.watcher.stall.v10` on, every stall carries its own
+  `key`, which is used directly as the incident key in `doc.notifier.stalls`. `wait_overdue`
+  formats `unnamed`, `late` and `old` waits with their item, debtor and timing, and places
+  any `way` command whole on its own line (`To go on: ...`).
+- **Reader checks.** What the schemas of v9 and v10 cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
   past `not_after`), each tracked stall is verified against its current `doc.state.*` or
