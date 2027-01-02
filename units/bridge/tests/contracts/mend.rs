@@ -81,6 +81,50 @@ fn prepared_mend(request: &Value) -> Value {
     })
 }
 
+fn clean_mend_result(request: &Value) -> Value {
+    let mend = &request["mend"];
+    let mut ready_body = mend["ready"]["body"].clone();
+    ready_body["branch"] = mend["branch"]["branch"].clone();
+    json!({
+        "outcome": "clean",
+        "messages": [{
+            "kind": "evt.roles.ready",
+            "body": ready_body,
+            "about": mend["ready"]["env"]["about"]
+        }],
+        "round_end": {
+            "head": HEAD,
+            "branch": "task",
+            "pushed": true,
+            "commits": []
+        }
+    })
+}
+
+fn failed_mend_result(request: &Value, why: &str, pushed: bool) -> Value {
+    let mut round_end = json!({
+        "head": HEAD,
+        "branch": "task",
+        "pushed": pushed,
+        "commits": []
+    });
+    if !pushed {
+        round_end["refusal"] = json!(why);
+    }
+    json!({
+        "outcome": "failed",
+        "messages": [],
+        "failure": {
+            "why": why,
+            "ending": {"kind": "crashed", "why": why},
+            "ready_refused": {"head": HEAD, "reason": why},
+            "turn_id": request["turn_id"],
+            "task": {"repo": "demo", "issue": 12}
+        },
+        "round_end": round_end
+    })
+}
+
 async fn seed_claimed_branch(h: &H) {
     h.p.connect("forge")
         .doc_create(
@@ -149,25 +193,7 @@ async fn wrong_branch_refusal_triggers_no_model_mend_and_resubmits_ready_with_ke
             return Err(std::io::ErrorKind::NotFound.into());
         }
         seen.lock().unwrap().push(request.clone());
-        let mend = &request["mend"];
-        let mut ready_body = mend["ready"]["body"].clone();
-        ready_body["branch"] = mend["branch"]["branch"].clone();
-        let ready_about = mend["ready"]["env"]["about"].clone();
-        let result = json!({
-            "outcome": "clean",
-            "messages": [{
-                "kind": "evt.roles.ready",
-                "body": ready_body,
-                "about": ready_about
-            }],
-            "round_end": {
-                "head": HEAD,
-                "branch": "task",
-                "pushed": true,
-                "commits": []
-            }
-        });
-        Ok(vec![prepared_mend(request), result])
+        Ok(vec![prepared_mend(request), clean_mend_result(request)])
     }));
 
     seed_passing_tests(&h).await;
@@ -272,24 +298,10 @@ async fn non_containing_branch_mend_fails_once_with_no_ready_and_no_loop() {
         let why = format!(
             "the work head {HEAD} does not contain claimed branch {CLAIMED_BRANCH} at head {REMOTE_HEAD}; no further turn starts"
         );
-        let result = json!({
-            "outcome": "failed",
-            "messages": [],
-            "failure": {
-                "why": why,
-                "ending": {"kind": "crashed", "why": why},
-                "ready_refused": {"head": HEAD, "reason": why},
-                "turn_id": request["turn_id"],
-                "task": {"repo": "demo", "issue": 12}
-            },
-            "round_end": {
-                "head": HEAD,
-                "branch": "task",
-                "pushed": true,
-                "commits": []
-            }
-        });
-        Ok(vec![prepared_mend(request), result])
+        Ok(vec![
+            prepared_mend(request),
+            failed_mend_result(request, &why, true),
+        ])
     }));
 
     seed_claimed_branch(&h).await;
@@ -379,25 +391,10 @@ async fn uncertain_push_mend_omits_forge_has_and_owed_host_and_keeps_private_deb
             })]);
         }
         let why = "push to claimed branch v3/q12-task did not complete: timed out";
-        let result = json!({
-            "outcome": "failed",
-            "messages": [],
-            "failure": {
-                "why": why,
-                "ending": {"kind": "crashed", "why": why},
-                "ready_refused": {"head": HEAD, "reason": why},
-                "turn_id": request["turn_id"],
-                "task": {"repo": "demo", "issue": 12}
-            },
-            "round_end": {
-                "head": HEAD,
-                "branch": "task",
-                "pushed": false,
-                "commits": [],
-                "refusal": why
-            }
-        });
-        Ok(vec![prepared_mend(request), result])
+        Ok(vec![
+            prepared_mend(request),
+            failed_mend_result(request, why, false),
+        ])
     }));
 
     seed_claimed_branch(&h).await;
@@ -544,24 +541,7 @@ async fn override_ready_mend_preserves_override_field_under_new_envelope_id() {
         if command != "turn" {
             return Err(std::io::ErrorKind::NotFound.into());
         }
-        let mend = &request["mend"];
-        let mut ready_body = mend["ready"]["body"].clone();
-        ready_body["branch"] = mend["branch"]["branch"].clone();
-        let result = json!({
-            "outcome": "clean",
-            "messages": [{
-                "kind": "evt.roles.ready",
-                "body": ready_body,
-                "about": mend["ready"]["env"]["about"]
-            }],
-            "round_end": {
-                "head": HEAD,
-                "branch": "task",
-                "pushed": true,
-                "commits": []
-            }
-        });
-        Ok(vec![prepared_mend(request), result])
+        Ok(vec![prepared_mend(request), clean_mend_result(request)])
     }));
 
     seed_claimed_branch(&h).await;
