@@ -623,6 +623,10 @@ mod tests {
             ("- <!--\nText.\n-->\n  ~~~md", "    ~~~"),
             ("<!--\n- One:\n-->\n  ~~~md", "    ~~~"),
             ("- One:\n\nText.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n# Heading\n\n  ~~~md", "    ~~~"),
+            ("- One:\n> Quote\n\n  ~~~md", "    ~~~"),
+            ("- One:\n<!-- note -->\n\n  ~~~md", "    ~~~"),
+            ("    - One:\n\n  ~~~md", "    ~~~"),
         ] {
             let mark = if open.contains('~') { "~~~" } else { "```" };
             let example = format!("{open}\n{inner}\n{MARKER}\n{mark}");
@@ -648,6 +652,7 @@ mod tests {
             ("- - -\n- One:\n\n  ~~~md", "      ~~~", "     ~~~"),
             ("- * * *\n\n  ~~~md", "      ~~~", "     ~~~"),
             ("1. One:\n2. Two:\n\n   ~~~md", "       ~~~", "      ~~~"),
+            ("- One:\n  2. Two:\n\n   ~~~md", "      ~~~", "     ~~~"),
         ] {
             let mut scan = Scan::default();
             for line in open.lines() {
@@ -667,6 +672,8 @@ mod tests {
             "   ~~~md\n~~~",
             "- One:\n  ~~~md\n  a\n    ~~~",
             "- One:\n\n  ~~~md\n     ~~~",
+            "- One:\nText.\n\n  ~~~md\n     ~~~",
+            "- One:\n  Text <!--\nmore\n-->\n\n  ~~~md\n     ~~~",
             "10. One:\n\n    ~~~md\n    ~~~",
             "1. One:\n   - Two:\n\n     ~~~md\n       ~~~",
             "- 1. One:\n\n     ~~~md\n        ~~~",
@@ -674,6 +681,7 @@ mod tests {
             "- One <!-- note -->\n  ~~~md\n     ~~~",
             "- One:\n  <!-- note -->\n  ~~~md\n     ~~~",
             "<!-- note -->\n2. Two:\n   ~~~md\n      ~~~",
+            "Heading\n===\n2. Two:\n   ~~~md\n      ~~~",
             "1. One:\n2. Two:\n\n   ~~~md\n      ~~~",
             "-\n  One:\n\n  ~~~md\n     ~~~",
             // Code by its indent alone, in pairs.

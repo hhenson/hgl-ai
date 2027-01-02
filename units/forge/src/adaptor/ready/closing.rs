@@ -46,6 +46,18 @@ enum Last {
     Other,
 }
 
+/// Whether `text` is an ATX heading, which ends a paragraph and is none itself.
+fn heading(text: &str) -> bool {
+    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
+    (1..=6).contains(&hashes) && matches!(text.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
+/// Whether `text` is a setext heading underline (`=` or `-` alone).
+fn setext(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    matches!(bytes.next(), Some(first @ (b'=' | b'-')) if bytes.all(|byte| byte == first))
+}
+
 /// Whether `text` is a thematic break, such as `- - -`, and no list item.
 fn thematic(text: &str) -> bool {
     let mut marks = text.bytes().filter(|byte| !matches!(byte, b' ' | b'\t'));
@@ -112,6 +124,7 @@ impl<'a> Scan<'a> {
                             && column(line, 0) <= self.reach =>
                     {
                         self.fence = None;
+                        self.leave(column(line, 0));
                     }
                     Some(_) => (),
                 }
@@ -123,9 +136,12 @@ impl<'a> Scan<'a> {
         }
         if self.comment || line.contains("<!--") {
             match self.comment {
-                // A mark in a comment starts no item, but its text can end one.
-                true if !trimmed.is_empty() => self.leave(column(line, 0)),
-                true => self.last = Last::Other,
+                // A mark in a comment starts no item, but an HTML block's text can end one.
+                true if !trimmed.is_empty() && !matches!(self.last, Last::Text) => {
+                    self.leave(column(line, 0));
+                }
+                true if trimmed.is_empty() => self.last = Last::Other,
+                true => (),
                 false => self.list(line),
             }
             let mut rest = line;
@@ -155,12 +171,32 @@ impl<'a> Scan<'a> {
             return;
         }
         let mut at = column(line, 0);
-        let open = self.items.len();
+        let parent = self
+            .items
+            .iter()
+            .copied()
+            .rfind(|&item| item <= at)
+            .unwrap_or(0);
+        let indented = at >= parent + 4;
+        let same = self.items.last().is_none_or(|&item| item <= at);
+        if matches!(last, Last::Text) {
+            if !indented && same && setext(text) {
+                return;
+            }
+            let starts_list = list_mark(text).is_some_and(|mark| !same || interrupts(text, mark));
+            let breaks = !indented
+                && (thematic(text)
+                    || heading(text)
+                    || text.starts_with('>')
+                    || text.starts_with("<!--")
+                    || starts_list);
+            if !breaks {
+                self.last = Last::Text;
+                return;
+            }
+        }
         self.leave(at);
-        // In the paragraph of the same item not each mark starts a list.
-        let inside = matches!(last, Last::Text) && self.items.len() == open;
-        if inside && list_mark(text).is_some_and(|mark| !interrupts(text, mark)) {
-            self.last = Last::Text;
+        if indented {
             return;
         }
         while !thematic(text)
@@ -181,7 +217,7 @@ impl<'a> Scan<'a> {
             at = next;
             self.items.push(at);
         }
-        if !thematic(text) && !text.starts_with("<!--") {
+        if !thematic(text) && !heading(text) && !text.starts_with("<!--") {
             self.last = Last::Text;
         }
     }
