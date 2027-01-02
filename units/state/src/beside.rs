@@ -94,6 +94,12 @@ impl Projector {
         Ok(round)
     }
 
+    /// How far the round in work is. It reads the rules again, so a round
+    /// that goes on has their pace from now on.
+    pub(super) async fn progress(&self, hub: &dyn Hub) -> Option<reading::Progress> {
+        self.limits(hub, true).await.progress()
+    }
+
     // The round may have spent minutes reading or saving after its listing.
     // Count the tail now and reject insertions inside the folded prefix.
     pub(super) async fn caught_up(&self, hub: &dyn Hub) -> Result<bool> {
