@@ -218,6 +218,15 @@ enum Standing {
     Closed(u64),
 }
 
+/// A land step that only a new head or a person's command moves on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeadEnd {
+    /// The operator dropped the head.
+    Dropped,
+    /// Its gate was not run, no try is left and the controller was told once.
+    NotRun,
+}
+
 /// What came of a change's land ask.
 pub(super) enum Asked {
     /// Nothing more is due here.
@@ -1162,9 +1171,24 @@ impl routing::Routing {
     pub(super) fn land_waits_for_main_move(&self, now: &Visit) -> Option<u64> {
         let land = self.step(Some(now))?;
         match &land.state {
-            Standing::Refused(r) if waits(r) && r.main.is_some() => Some(land.pr()),
+            // A gate that was not run waits for its time, whatever kind it has.
+            Standing::Refused(r)
+                if waits(r) && r.main.is_some() && r.failure != "build_not_run" =>
+            {
+                Some(land.pr())
+            }
             _ => None,
         }
+    }
+
+    /// Why this visit's land step ended for good, where nothing more is due or said.
+    pub(super) fn land_dead_end(&self, now: &Visit) -> Option<DeadEnd> {
+        let land = self.step(Some(now))?;
+        if matches!(land.state, Standing::Dropped) {
+            return Some(DeadEnd::Dropped);
+        }
+        let told = land.unrun.told || land.unrun.known;
+        (land.unrun().is_some() && told && land.unrun.due.is_none()).then_some(DeadEnd::NotRun)
     }
 
     /// The land step of this visit.

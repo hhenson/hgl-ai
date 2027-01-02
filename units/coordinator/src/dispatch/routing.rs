@@ -282,7 +282,21 @@ impl Row {
                 seat.clone(),
             ));
         }
-        for order in [
+        self.escalations().find_map(|order| {
+            let seat = order.intent.recipient.as_ref().filter(|_| order.sent)?;
+            let says = if order.intent.pr > 0 {
+                format!("Escalated PR #{} to the controller.", order.intent.pr)
+            } else {
+                "Escalated to the controller.".into()
+            };
+            Some(("escalate", says, seat.clone()))
+        })
+    }
+
+    /// The escalations in force.
+    fn escalations(&self) -> impl Iterator<Item = &Order> {
+        let landed = self.routing.landed.as_ref();
+        [
             self.routing.alert.as_deref(),
             self.routing.sendback.as_ref(),
             self.routing.review.as_ref(),
@@ -290,21 +304,19 @@ impl Row {
         ]
         .into_iter()
         .flatten()
-        {
-            if order.sent
-                && order.intent.action == "escalate"
-                && (order.intent.pr == 0 || for_landed(order) || self.visits(order))
-                && let Some(seat) = &order.intent.recipient
-            {
-                let says = if order.intent.pr > 0 {
-                    format!("Escalated PR #{} to the controller.", order.intent.pr)
-                } else {
-                    "Escalated to the controller.".into()
-                };
-                return Some(("escalate", says, seat.clone()));
-            }
-        }
-        None
+        .filter(move |order| {
+            let i = &order.intent;
+            i.action == "escalate"
+                && (i.pr == 0
+                    || landed.is_some_and(|l| i.pr == l.pr && i.head == l.head)
+                    || self.visits(order))
+        })
+    }
+
+    /// Whether one of them has no recipient, as the rules name no one controller.
+    pub(super) fn routing_unheard(&self) -> bool {
+        self.escalations()
+            .any(|order| order.intent.recipient.is_none())
     }
 
     /// First sent review/sendback park order waiting on room or allowance.
