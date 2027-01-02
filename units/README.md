@@ -32,8 +32,7 @@ and files.
    `checks change` allows the first two, and the third once hgl-ai#8458 has landed.
    - A change to `kit/Cargo.toml` or `kit/Cargo.lock` may also refresh unit lock
      files and touch nothing else.
-   - A row of `units/checks/one-area.tsv` names paths that may change together. Its one
-     row, of `recipes/`, is v2's and has nothing left to match.
+   - A row of `units/checks/one-area.tsv` names paths that may change together.
    - A change of a unit or a library may also add or remove its own name in the list of
      users of `libs/<name>/lib.toml`, for a library that it starts or stops using, and nothing else there.
      It gates both, and follows the users of each library to the end (rule 2).
