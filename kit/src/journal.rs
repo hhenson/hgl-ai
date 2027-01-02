@@ -56,6 +56,8 @@ struct Kept {
     grown: u64,
     /// Inputs that were being stored when that was given up: the next write drops them.
     left: Vec<String>,
+    /// Target lane keys that this lane handed entries to since the last check.
+    handed_to: Vec<String>,
 }
 
 /// One lane, held by its owner.
@@ -221,6 +223,35 @@ impl Lane {
         let kept = self.kept();
         let doubt = kept.record.out.doubt.as_ref().map(|d| d.why.clone());
         doubt.or_else(|| kept.record.hold.clone())
+    }
+
+    pub(crate) fn has_entry(&self) -> bool {
+        !self.kept().record.entries.is_empty()
+    }
+
+    pub(crate) fn head_evt_seq(&self) -> Option<u64> {
+        match self.kept().record.entries.front()? {
+            Entry::Message(w) if w.place.stream == EVENTS => Some(w.place.seq),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_waits(&self) -> bool {
+        let out = &self.kept().record.out;
+        !out.asks.is_empty() || !out.wakes.is_empty() || !out.watches.is_empty()
+    }
+
+    pub(crate) fn gone(&self) -> bool {
+        self.kept().revision.is_none()
+    }
+
+    pub(crate) fn take_handed_to(&self) -> Vec<String> {
+        std::mem::take(&mut self.kept().handed_to)
+    }
+
+    pub(crate) async fn refresh(&self) -> Result<()> {
+        let _one = self.writing.lock().await;
+        self.reload().await
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {

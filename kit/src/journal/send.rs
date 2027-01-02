@@ -62,7 +62,17 @@ impl Lane {
                 }
             }
             let due = {
-                let Kept { record, sent, .. } = &mut *self.kept();
+                let Kept {
+                    record,
+                    sent,
+                    handed_to,
+                    ..
+                } = &mut *self.kept();
+                if let Some(target) = one.handed_lane()
+                    && !handed_to.iter().any(|k| k == target)
+                {
+                    handed_to.push(target.to_owned());
+                }
                 let before = record.out.due(sent).len();
                 sent.insert(one.number);
                 record.out.due(sent).len() > before

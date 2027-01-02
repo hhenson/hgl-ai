@@ -66,6 +66,7 @@ pub use hub::{
     Place, ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
     UnreadDoc, key_token, read_key_token,
 };
+pub use journal::{Cause, Effect, Lane, Sent};
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,
 };

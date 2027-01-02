@@ -52,6 +52,14 @@ impl Standby {
         self.seen(&self.open.borrow())
     }
 
+    /// Wait until this standby is open; pending forever if the opener is dropped first.
+    pub(super) async fn wait_open(&self) {
+        let mut open = self.open.clone();
+        if open.wait_for(|open| self.seen(open)).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Whether it is open, with `open` as the sender has it now. Called while that value is
     /// borrowed: a change that follows wakes [`Self::messages`], which then finds it opened.
     fn seen(&self, open: &bool) -> bool {

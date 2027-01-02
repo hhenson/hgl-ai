@@ -31,6 +31,7 @@ use crate::hub::{
     self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, ReplyTarget,
     Result, Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
+use crate::journal::{Cause, Lane};
 use crate::settings;
 use crate::way::{
     self, Alive, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part,
@@ -41,6 +42,7 @@ pub(crate) mod alive;
 mod bucket;
 mod cost;
 mod keep;
+mod lanes;
 mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
@@ -167,6 +169,19 @@ pub trait Unit: Send + Sync + 'static {
         Handled::Refused(format!("{} is not read here", msg.env.kind))
     }
 
+    /// The lane of a message. `None`: the unit's one shared lane. It writes nothing.
+    async fn lane(&self, _ctx: &Ctx, _msg: &Message) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// One entry of a lane. The default hands a message to [`Self::handle`], as today.
+    async fn step(&self, ctx: &Ctx, _lane: &Lane, cause: &Cause) -> Handled {
+        match cause {
+            Cause::Message(msg) => self.handle(ctx, msg).await,
+            _ => Handled::Refused("this unit handles messages only".into()),
+        }
+    }
+
     /// Read only. For a shared request on a per-host unit, return the host
     /// that should act, or None to act here. Runs before the deadline check, and again
     /// where the host first chosen is away and has not taken the request: that one again
@@ -233,6 +248,8 @@ pub struct Status {
     pub worked: Vec<Worked>,
     /// The message that the unit cannot get past, with why.
     pub stuck: Option<(String, String)>,
+    /// Each held lane, by key, with why.
+    pub held_lanes: BTreeMap<String, String>,
     /// The ids of the requests answered.
     pub answered: Vec<String>,
     /// The places of the requests that the kit cannot read: acknowledged, unanswered.
@@ -283,6 +300,8 @@ pub struct Service {
     host: Option<String>,
     started: Option<crate::Time>,
     retry: Option<chrono::Duration>,
+    lanes_at_once: Option<usize>,
+    lane_warn: Option<usize>,
     history: usize,
     host_file: Option<PathBuf>,
     notify: Option<ready::Target>,
@@ -306,6 +325,8 @@ impl Service {
             host: way::host(),
             started: None,
             retry: None,
+            lanes_at_once: None,
+            lane_warn: None,
             history: 1024,
             host_file: settings::process_path().ok(),
             notify: ready::target(),
@@ -386,6 +407,18 @@ impl Service {
     /// before it is tried again, on the hub's clock, in place of `[kit] retry`.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
         self.retry = Some(every);
+        self
+    }
+
+    /// How many lanes run steps at once, in place of `[kit] lanes_at_once` (default 1).
+    pub fn lanes_at_once(mut self, at_once: usize) -> Self {
+        self.lanes_at_once = Some(at_once);
+        self
+    }
+
+    /// Open lane count above which `health` warns, in place of `[kit] lane_warn`.
+    pub fn lane_warn(mut self, warn: usize) -> Self {
+        self.lane_warn = Some(warn);
         self
     }
 
@@ -504,6 +537,18 @@ impl Service {
         let file = self.host_file.clone();
         let stop_for = stopping::StopFor::new(file.clone(), timing.clone());
         let bucket = bucket::Bucket::new(&self.unit, hub.clone(), file.clone(), status.clone());
+        let retry = self.retry.unwrap_or(waits.retry);
+        let history = self.history.max(1);
+        let lanes = lanes::Lanes::new(
+            hub.clone(),
+            self.unit.clone(),
+            file.clone(),
+            retry,
+            history,
+            status.clone(),
+            self.lanes_at_once,
+            self.lane_warn,
+        );
         let ready = self
             .notify
             .map(|to| ready::Ready::with_timing(to, file, now, timing.clone()));
@@ -532,10 +577,12 @@ impl Service {
             up,
             ways: self.ways,
             read_only: self.read_only,
+            addressed_only: self.addressed_only,
             overrides: self.overrides,
-            retry: self.retry.unwrap_or(waits.retry),
-            history: self.history.max(1),
+            retry,
+            history,
             stuck: None,
+            lanes: Some(lanes),
             status,
             gate: gate.clone(),
             alive: trouble,
@@ -938,10 +985,12 @@ struct Runner<U> {
     up: Up,
     ways: Vec<String>,
     read_only: Vec<String>,
+    addressed_only: bool,
     overrides: Vec<u32>,
     retry: chrono::Duration,
     history: usize,
     stuck: Option<Stuck>,
+    lanes: Option<lanes::Lanes>,
     status: watch::Sender<Status>,
     gate: Arc<Quiesce>,
     alive: alive::Trouble,
@@ -1107,8 +1156,17 @@ enum Work {
 }
 
 impl<U: Unit> Runner<U> {
+    fn lanes(&self) -> &lanes::Lanes {
+        self.lanes.as_ref().expect("main runner has lanes")
+    }
+
+    fn lanes_mut(&mut self) -> &mut lanes::Lanes {
+        self.lanes.as_mut().expect("main runner has lanes")
+    }
+
     async fn run(mut self, mut requests: Deliveries, mut messages: Deliveries) -> Result<()> {
         let gate = self.gate.clone();
+        let clock = self.ctx.hub.clock();
         let limits: std::collections::HashMap<_, _> = self
             .read_only
             .iter()
@@ -1124,19 +1182,138 @@ impl<U: Unit> Runner<U> {
         let mut saturated = std::collections::HashSet::new();
         let mut reads =
             futures::stream::FuturesUnordered::<futures::future::BoxFuture<'_, Result<()>>>::new();
+        let mut steps: lanes::Steps<'_> = futures::stream::FuturesUnordered::new();
+        let mut waits: lanes::Waits = futures::stream::FuturesUnordered::new();
+        let mut pending_shared: Option<(Delivery, Message, crate::Time)> = None;
         let mut result = Ok(());
+        if self.standby.is_none() && !self.addressed_only {
+            self.lanes_mut().start(&mut waits).await?;
+        }
         while result.is_ok() {
             // Only the wait for admission may be cancelled by a read failure. In
-            // particular, keep polling reads while stop prevents a new gate entry.
+            // particular, keep polling reads and steps while stop prevents a new gate entry.
             let pull = returns.available_permits() > 0;
+            let now = clock.now();
+            let next_lane = if self.stuck.is_none() && steps.len() < self.lanes().at_once() {
+                match &pending_shared {
+                    None => self.lanes().next_ready(now, None),
+                    Some((_, m, _)) if m.place.stream == hub::EVENTS => {
+                        self.lanes().next_ready(now, Some(m.place.seq))
+                    }
+                    Some(_) => None,
+                }
+            } else {
+                None
+            };
+            if pending_shared.is_some() && steps.is_empty() && next_lane.is_none() {
+                let Some(guard) = (tokio::select! {
+                    biased;
+                    Some(done) = reads.next(), if !reads.is_empty() => {
+                        result = done;
+                        None
+                    }
+                    guard = gate.unit() => Some(guard),
+                }) else {
+                    continue;
+                };
+                let (d, m, _) = pending_shared.take().expect("pending shared");
+                let _guard = guard;
+                let mut done_waits = Vec::new();
+                {
+                    let run = Box::pin(self.handle(Arc::new(d), m));
+                    tokio::pin!(run);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                            Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
+                            done = &mut run => {
+                                result = result.and(done);
+                                break;
+                            }
+                        }
+                    }
+                }
+                for done in done_waits {
+                    result = result.and(self.lanes_mut().finish_wait(done, &mut waits).await);
+                }
+                continue;
+            }
+            if let Some(key) = next_lane {
+                let Some(guard) = (tokio::select! {
+                    biased;
+                    Some(done) = reads.next(), if !reads.is_empty() => {
+                        result = done;
+                        None
+                    }
+                    Some(done) = steps.next(), if !steps.is_empty() => {
+                        result = self.lanes_mut().finish_step(done, &mut waits).await;
+                        None
+                    }
+                    guard = gate.unit() => Some(guard),
+                }) else {
+                    continue;
+                };
+                let unit = self.unit.clone();
+                self.lanes_mut().start_step(&key, unit, guard, &mut steps);
+                continue;
+            }
+            let lane_retry = (self.stuck.is_none() && pending_shared.is_none())
+                .then(|| self.lanes().next_retry())
+                .flatten();
+            let shared_beat = pending_shared.as_ref().map(|(_, _, beat)| *beat);
+            let standby_wait = self
+                .standby
+                .as_ref()
+                .filter(|_| !self.addressed_only && !self.lanes().started());
+            let pull_messages = self.stuck.is_none() && pending_shared.is_none();
             let (work, guard) = tokio::select! {
                 biased;
                 Some(done) = reads.next(), if !reads.is_empty() => {
                     result = done;
                     continue;
                 }
+                Some(done) = steps.next(), if !steps.is_empty() => {
+                    result = self.lanes_mut().finish_step(done, &mut waits).await;
+                    continue;
+                }
+                Some(done) = waits.next(), if !waits.is_empty() => {
+                    result = self.lanes_mut().finish_wait(done, &mut waits).await;
+                    continue;
+                }
+                () = async {
+                    match standby_wait {
+                        Some(s) => s.wait_open().await,
+                        None => std::future::pending().await,
+                    }
+                }, if standby_wait.is_some() => {
+                    result = self.lanes_mut().start(&mut waits).await;
+                    continue;
+                }
+                () = async {
+                    match lane_retry {
+                        Some(at) => clock.until(at).await,
+                        None => std::future::pending().await,
+                    }
+                }, if lane_retry.is_some() => {
+                    result = self.lanes_mut().sweep_closed(&mut waits).await;
+                    continue;
+                }
+                () = async {
+                    match shared_beat {
+                        Some(at) => clock.until(at).await,
+                        None => std::future::pending().await,
+                    }
+                }, if shared_beat.is_some() => {
+                    let (d, _, beat) = pending_shared.as_mut().expect("pending shared");
+                    *beat = clock.now() + keep::BEAT;
+                    if let Err(error) = d.in_progress().await {
+                        tracing::warn!(%error, "could not keep a shared message");
+                    }
+                    continue;
+                }
                 next = async {
-                    let work = self.next_work(&mut requests, &mut messages, pull).await;
+                    let work = self.next_work(&mut requests, &mut messages, pull, pull_messages).await;
                     (work, gate.unit().await)
                 } => next,
             };
@@ -1148,6 +1325,136 @@ impl<U: Unit> Runner<U> {
                 }
                 None => break,
             };
+            if let Work::Message(d) = work {
+                let _guard = guard;
+                match d.message.clone() {
+                    Err(bad) => {
+                        let mut done_steps = Vec::new();
+                        let mut done_waits = Vec::new();
+                        {
+                            let run = Box::pin(self.bad_message(d, bad));
+                            tokio::pin!(run);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                                    Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
+                                    Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
+                                    done = &mut run => {
+                                        result = result.and(done);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        for done in done_steps {
+                            result =
+                                result.and(self.lanes_mut().finish_step(done, &mut waits).await);
+                        }
+                        for done in done_waits {
+                            result =
+                                result.and(self.lanes_mut().finish_wait(done, &mut waits).await);
+                        }
+                    }
+                    Ok(m) => {
+                        if !self.addressed_only && !self.lanes().started() {
+                            result = self.lanes_mut().start(&mut waits).await;
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                        let mut done_steps = Vec::new();
+                        let mut done_waits = Vec::new();
+                        let lane_key = {
+                            let lookup = keep::kept(&*clock, &d, self.unit.lane(&self.ctx, &m));
+                            tokio::pin!(lookup);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                                    Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
+                                    Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
+                                    found = &mut lookup => break found,
+                                }
+                            }
+                        };
+                        for done in done_steps {
+                            result =
+                                result.and(self.lanes_mut().finish_step(done, &mut waits).await);
+                        }
+                        for done in done_waits {
+                            result =
+                                result.and(self.lanes_mut().finish_wait(done, &mut waits).await);
+                        }
+                        if result.is_err() {
+                            break;
+                        }
+                        match lane_key {
+                            Err(error) => {
+                                result = Err(error);
+                                break;
+                            }
+                            Ok(Some(key)) => {
+                                let mut done_steps = Vec::new();
+                                {
+                                    let intake = Box::pin(keep::kept(&*clock, &d, async {
+                                        self.lanes_mut().take(&key, &m, &mut waits).await?;
+                                        d.ack().await?;
+                                        self.lanes_mut().after_ack(&key, &mut waits).await
+                                    }));
+                                    tokio::pin!(intake);
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                                            Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
+                                            done = &mut intake => {
+                                                result = result.and(done);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                for done in done_steps {
+                                    result = result
+                                        .and(self.lanes_mut().finish_step(done, &mut waits).await);
+                                }
+                            }
+                            Ok(None) => {
+                                let now = clock.now();
+                                let ahead = m.place.stream == hub::EVENTS
+                                    && self.lanes().next_ready(now, Some(m.place.seq)).is_some();
+                                if !steps.is_empty() || ahead {
+                                    pending_shared = Some((d, m, now + keep::BEAT));
+                                } else {
+                                    let mut done_waits = Vec::new();
+                                    {
+                                        let run = Box::pin(self.handle(Arc::new(d), m));
+                                        tokio::pin!(run);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                                                Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
+                                                done = &mut run => {
+                                                    result = result.and(done);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for done in done_waits {
+                                        result = result.and(
+                                            self.lanes_mut().finish_wait(done, &mut waits).await,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let slots = match &work {
                 Work::Request(d) => d
                     .message
@@ -1159,17 +1466,24 @@ impl<U: Unit> Runner<U> {
             let Some(slots) = slots else {
                 // Never drop a claimed write mid-handler. Remember the first failure
                 // and finish this unit (including settlement) before leaving the loop.
-                let serial = self.serial(work);
-                tokio::pin!(serial);
-                loop {
-                    tokio::select! {
-                        biased;
-                        Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                        done = &mut serial => {
-                            result = result.and(done);
-                            break;
+                let mut done_steps = Vec::new();
+                {
+                    let serial = Box::pin(self.serial(work, &mut waits));
+                    tokio::pin!(serial);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
+                            Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
+                            done = &mut serial => {
+                                result = result.and(done);
+                                break;
+                            }
                         }
                     }
+                }
+                for done in done_steps {
+                    result = result.and(self.lanes_mut().finish_step(done, &mut waits).await);
                 }
                 continue;
             };
@@ -1216,10 +1530,12 @@ impl<U: Unit> Runner<U> {
                 up: self.up.clone(),
                 ways: Vec::new(),
                 read_only: self.read_only.clone(),
+                addressed_only: self.addressed_only,
                 overrides: Vec::new(),
                 retry: self.retry,
                 history: self.history,
                 stuck: None,
+                lanes: None,
                 status: self.status.clone(),
                 gate: gate.clone(),
                 alive: self.alive.clone(),
@@ -1236,13 +1552,16 @@ impl<U: Unit> Runner<U> {
             }
             reads.push(Box::pin(async move {
                 let _unit = (guard, permit);
-                reader.request(d, expired).await
+                reader.request(d, expired, None).await
             }));
         }
-        // Only a clean stream end drains reads. On failure the active serial
+        // Only a clean stream end drains reads and steps. On failure the active serial
         // unit has finished, so drop unsettled reads for redelivery. A sibling
         // may never finish and there need not be a stop signal to bound it.
         result?;
+        while let Some(done) = steps.next().await {
+            self.lanes_mut().finish_step(done, &mut waits).await?;
+        }
         while let Some(done) = reads.next().await {
             done?;
         }
@@ -1254,6 +1573,7 @@ impl<U: Unit> Runner<U> {
         requests: &mut Deliveries,
         messages: &mut Deliveries,
         pull: bool,
+        pull_messages: bool,
     ) -> Option<Result<Work>> {
         let clock = self.ctx.hub.clock();
         let stuck = self.stuck.as_ref().map(|s| (s.again, s.beat));
@@ -1269,12 +1589,12 @@ impl<U: Unit> Runner<U> {
         };
         tokio::select! {
             r = requests.next(), if pull => r.map(|d| d.map(Work::Request)),
-            m = messages.next(), if self.stuck.is_none() => m.map(|d| d.map(Work::Message)),
+            m = messages.next(), if pull_messages => m.map(|d| d.map(Work::Message)),
             work = held => Some(Ok(work)),
         }
     }
 
-    async fn serial(&mut self, work: Work) -> Result<()> {
+    async fn serial(&mut self, work: Work, waits: &mut lanes::Waits) -> Result<()> {
         match work {
             Work::Request(mut d) => {
                 let original = d
@@ -1284,7 +1604,7 @@ impl<U: Unit> Runner<U> {
                 // A stuck message waits out the request, however long that runs.
                 let held = self.stuck.as_ref().map(|s| s.delivery.clone());
                 let clock = self.ctx.hub.clock();
-                let request = self.request(d, false);
+                let request = self.request(d, false, Some(waits));
                 let result = match &held {
                     Some(held) => keep::kept(&*clock, held, request).await,
                     None => request.await,
@@ -1294,7 +1614,7 @@ impl<U: Unit> Runner<U> {
                 }
                 result
             }
-            Work::Message(d) => self.message(d).await,
+            Work::Message(_) => unreachable!("messages are handled in run"),
             Work::Beat => {
                 let now = self.ctx.hub.clock().now();
                 let stuck = self.stuck.as_mut().expect("stuck");
@@ -1332,20 +1652,30 @@ impl<U: Unit> Runner<U> {
         cost::Run::new(&self.ctx.unit, fence, m, self.status.clone(), self.history)
     }
 
-    async fn message(&mut self, d: Delivery) -> Result<()> {
-        match d.message.clone() {
-            Ok(m) => self.handle(Arc::new(d), m).await,
-            Err(bad) => {
-                tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
-                    "a message the kit cannot read");
-                let why = format!("its envelope: {}", bad.reason);
-                self.note(|s| {
-                    s.handled
-                        .push((bad.place, String::new(), Handled::Refused(why)))
-                });
-                d.ack().await
-            }
-        }
+    fn run_of_step(&self, cause: &Cause, until: Option<crate::Time>) -> cost::Run {
+        let hub = self.ctx.hub.clone();
+        let fence = match until {
+            Some(until) => Fence::new(hub, until),
+            None => Fence::free(hub),
+        };
+        cost::Run::new_step(
+            &self.ctx.unit,
+            fence,
+            cause,
+            self.status.clone(),
+            self.history,
+        )
+    }
+
+    async fn bad_message(&mut self, d: Delivery, bad: crate::Malformed) -> Result<()> {
+        tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
+            "a message the kit cannot read");
+        let why = format!("its envelope: {}", bad.reason);
+        self.note(|s| {
+            s.handled
+                .push((bad.place, String::new(), Handled::Refused(why)))
+        });
+        d.ack().await
     }
 
     /// One message, given or tried again. Where its stuck document is at its place, the
@@ -1846,13 +2176,23 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
+    async fn request(
+        &mut self,
+        d: Delivery,
+        expired: bool,
+        lane_waits: Option<&mut lanes::Waits>,
+    ) -> Result<()> {
         let clock = self.ctx.hub.clock();
         // From the first read of the hub through the settlement.
-        keep::kept(&*clock, &d, self.request_kept(&d, expired)).await
+        keep::kept(&*clock, &d, self.request_kept(&d, expired, lane_waits)).await
     }
 
-    async fn request_kept(&mut self, d: &Delivery, expired: bool) -> Result<()> {
+    async fn request_kept(
+        &mut self,
+        d: &Delivery,
+        expired: bool,
+        lane_waits: Option<&mut lanes::Waits>,
+    ) -> Result<()> {
         let mut m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
@@ -1952,7 +2292,7 @@ impl<U: Unit> Runner<U> {
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
-            "override" => match self.override_(&m, late).await? {
+            "override" => match self.override_(&m, late, lane_waits).await? {
                 Some(reply) => reply,
                 None => {
                     tracing::info!(unit = %self.ctx.unit, %id, "not yet: asked again");
@@ -2069,7 +2409,7 @@ impl<U: Unit> Runner<U> {
 
     /// `waits`: this service, where it is a standby that is not open yet. `all`: the row
     /// `handled` names every message kept.
-    async fn checks(&self, waits: Option<&standby::Standby>, all: bool) -> Vec<Check> {
+    async fn checks(&mut self, waits: Option<&standby::Standby>, all: bool) -> Vec<Check> {
         let stuck = self.stuck.as_ref();
         let stuck = stuck.map(|s| (s.message.env.id.clone(), s.why.clone()));
         let messages = match (&stuck, self.former.until().await) {
@@ -2101,6 +2441,7 @@ impl<U: Unit> Runner<U> {
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());
         drop(bucket);
+        checks.extend(self.lanes.as_mut().and_then(lanes::Lanes::check));
         checks.push(cost::check(&self.status.borrow().worked, all));
         checks
     }
@@ -2147,7 +2488,12 @@ impl<U: Unit> Runner<U> {
     /// that finds the claim moved on starts over from it. `None`: not yet, as another
     /// instance or request has what it acts on, or as the unit's way says; it is asked
     /// again.
-    async fn override_(&mut self, m: &Message, late: bool) -> Result<Option<Reply>> {
+    async fn override_(
+        &mut self,
+        m: &Message,
+        late: bool,
+        mut waits: Option<&mut lanes::Waits>,
+    ) -> Result<Option<Reply>> {
         // The envelope's id is checked as it is read: it is a key.
         let claim_name = self.claim_name(&m.env.id);
         let refused = |why: String| Ok(Some(Reply::refused(why)));
@@ -2235,8 +2581,11 @@ impl<U: Unit> Runner<U> {
                 // way the claim does not say it: that one runs, and finds its work if it did
                 // any, so that no record says refused of what was done.
                 (None, SKIP | UNSKIP) if let Some(over) = over => Way::Refuse(over.why()),
-                (None, SKIP) => self.skip(&ov, &m.env.id, &at).await?,
-                (None, UNSKIP) => self.unskip(&ov, &m.env.id, &at).await?,
+                (None, SKIP) => self.skip(&ov, &m.env.id, &at, waits.as_deref_mut()).await?,
+                (None, UNSKIP) => {
+                    self.unskip(&ov, &m.env.id, &at, waits.as_deref_mut())
+                        .await?
+                }
                 (None, w) if self.ways.iter().any(|own| own == w) => {
                     let outcome = self.unit.way_or_later(&self.ctx, m, &ov).await;
                     outcome.map_or(Way::Later, Way::Out)
@@ -2546,62 +2895,94 @@ impl<U: Unit> Runner<U> {
     /// the hub says the delivery is settled, where its settler stopped before it termed
     /// it, and until then asked again. Run again for one request, it finds its own
     /// writes and goes on from them.
-    async fn skip(&mut self, ov: &Override, request: &str, at: &At) -> Result<Way> {
+    async fn write_aside(&self, id: &str, aside: &Aside) -> Result<bool> {
+        let hub = &self.ctx.hub;
+        let aside_name = self.aside_name(id);
+        match hub.doc_get(&aside_name).await? {
+            Some(doc) => match serde_json::from_value::<Aside>(doc.value.clone()) {
+                Ok(a) if a.skip == aside.skip && a.place == aside.place => Ok(true),
+                // Set aside before and given again: this is a second time.
+                _ => Ok(self
+                    .put_at(&aside_name, aside, doc.revision)
+                    .await?
+                    .is_some()),
+            },
+            None => match hub.doc_create(&aside_name, to_value(aside)).await {
+                Ok(_) => Ok(true),
+                Err(HubError::Conflict { .. }) => Ok(false),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    async fn skip(
+        &mut self,
+        ov: &Override,
+        request: &str,
+        at: &At,
+        waits: Option<&mut lanes::Waits>,
+    ) -> Result<Way> {
         let refused = |why: String| Ok(Way::Refuse(why));
-        let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
+        let Some(id) = ov.item.id.clone().filter(|id| !id.is_empty()) else {
             return refused("skip names the message by its id".into());
         };
-        let not_stuck = format!(
-            "{id} is not a message that {} cannot get past",
-            self.ctx.unit
-        );
+        let msg_id = is_id(&id);
         let (name, hub) = (self.held_name(&id), self.ctx.hub.clone());
-        let held = loop {
-            let Some(doc) = hub.doc_get(&name).await? else {
-                return refused(not_stuck);
-            };
-            let Ok(mut held) = serde_json::from_value::<Held>(doc.value) else {
-                return refused(not_stuck);
-            };
-            match held.hold {
-                Hold::Aside | Hold::Termed if held.skip.as_deref() == Some(request) => break held,
-                Hold::Aside | Hold::Termed => return refused(format!("{id} is set aside")),
-                Hold::Trying => {
-                    let until = held
-                        .retry_until
-                        .unwrap_or_else(|| doc.created + self.retry_window());
-                    if held.place.stream != hub::EVENTS
-                        || held.message["env"]["id"] != id
-                        || hub.clock().now() < until
-                        || hub.read_at(&held.place).await?.is_some()
-                        // A unit can take over a settled delivery in its own queue.
-                        || (held.retry_until.is_none()
-                            && hub.settled(&held.consumer, &self.ctx.unit, &held.place).await?)
-                    {
-                        return Ok(Way::Later);
+        let held = if msg_id {
+            loop {
+                let Some(doc) = hub.doc_get(&name).await? else {
+                    break None;
+                };
+                let Ok(mut held) = serde_json::from_value::<Held>(doc.value) else {
+                    break None;
+                };
+                match held.hold {
+                    Hold::Aside | Hold::Termed if held.skip.as_deref() == Some(request) => {
+                        break Some(held);
                     }
-                    // A concurrent renewal or completion invalidates this observation.
-                    if hub
-                        .doc_get(&name)
-                        .await?
-                        .is_none_or(|now| now.revision != doc.revision)
-                    {
-                        continue;
+                    Hold::Aside | Hold::Termed => return refused(format!("{id} is set aside")),
+                    Hold::Trying => {
+                        let until = held
+                            .retry_until
+                            .unwrap_or_else(|| doc.created + self.retry_window());
+                        if held.place.stream != hub::EVENTS
+                            || held.message["env"]["id"] != id
+                            || hub.clock().now() < until
+                            || hub.read_at(&held.place).await?.is_some()
+                            // A unit can take over a settled delivery in its own queue.
+                            || (held.retry_until.is_none()
+                                && hub.settled(&held.consumer, &self.ctx.unit, &held.place).await?)
+                        {
+                            return Ok(Way::Later);
+                        }
+                        // A concurrent renewal or completion invalidates this observation.
+                        if hub
+                            .doc_get(&name)
+                            .await?
+                            .is_none_or(|now| now.revision != doc.revision)
+                        {
+                            continue;
+                        }
+                        return refused(format!("{id}: interrupted retry, source event is gone"));
                     }
-                    return refused(format!("{id}: interrupted retry, source event is gone"));
-                }
-                Hold::Past => return refused(not_stuck),
-                Hold::Stuck => {
-                    if !self.act(at).await? {
-                        return Ok(Way::Again);
-                    }
-                    held.hold = Hold::Aside;
-                    held.skip = Some(request.to_owned());
-                    if self.put_at(&name, &held, doc.revision).await?.is_some() {
-                        break held;
+                    Hold::Past => break None,
+                    Hold::Stuck => {
+                        if !self.act(at).await? {
+                            return Ok(Way::Again);
+                        }
+                        held.hold = Hold::Aside;
+                        held.skip = Some(request.to_owned());
+                        if self.put_at(&name, &held, doc.revision).await?.is_some() {
+                            break Some(held);
+                        }
                     }
                 }
             }
+        } else {
+            None
+        };
+        let Some(held) = held else {
+            return self.skip_lane(&id, msg_id, request, at, waits).await;
         };
         let aside = Aside {
             message: held.message.clone(),
@@ -2611,23 +2992,7 @@ impl<U: Unit> Runner<U> {
             unskip: None,
             extra: Default::default(),
         };
-        let aside_name = self.aside_name(&id);
-        let written = match hub.doc_get(&aside_name).await? {
-            Some(doc) => match serde_json::from_value::<Aside>(doc.value.clone()) {
-                Ok(a) if a.skip == aside.skip && a.place == aside.place => true,
-                // Set aside before and given again: this is a second time.
-                _ => self
-                    .put_at(&aside_name, &aside, doc.revision)
-                    .await?
-                    .is_some(),
-            },
-            None => match hub.doc_create(&aside_name, to_value(&aside)).await {
-                Ok(_) => true,
-                Err(HubError::Conflict { .. }) => false,
-                Err(e) => return Err(e),
-            },
-        };
-        if !written {
+        if !self.write_aside(&id, &aside).await? {
             return Ok(Way::Later);
         }
         // Held here: settled now, as a try of it would.
@@ -2667,6 +3032,79 @@ impl<U: Unit> Runner<U> {
                 Ok(if written.is_some() { done } else { Way::Later })
             }
             _ => Ok(Way::Later),
+        }
+    }
+
+    async fn skip_lane(
+        &mut self,
+        id: &str,
+        msg_id: bool,
+        request: &str,
+        at: &At,
+        waits: Option<&mut lanes::Waits>,
+    ) -> Result<Way> {
+        let refused = |why: String| Ok(Way::Refuse(why));
+        let target = match &self.lanes {
+            Some(lanes) => lanes.find_held(id, msg_id).await?,
+            None => lanes::SkipTarget::None,
+        };
+        match target {
+            lanes::SkipTarget::Busy => Ok(Way::Later),
+            lanes::SkipTarget::Doubt(key) => {
+                refused(format!("{id}: lane {key} has an effect in doubt"))
+            }
+            lanes::SkipTarget::Message { key, msg } => {
+                if !self.act(at).await? {
+                    return Ok(Way::Again);
+                }
+                let aside = Aside {
+                    message: msg.to_json(),
+                    place: msg.place.clone(),
+                    accepted_at: msg.accepted_at(),
+                    skip: Some(request.to_owned()),
+                    unskip: None,
+                    extra: Default::default(),
+                };
+                if !self.write_aside(id, &aside).await? {
+                    return Ok(Way::Later);
+                }
+                self.lanes_mut()
+                    .skip_done(&key, Some(&msg), waits.expect("waits"))
+                    .await?;
+                Ok(Way::Out(WayOutcome::Done(Changed {
+                    aside: Some(id.to_owned()),
+                    ..Changed::default()
+                })))
+            }
+            lanes::SkipTarget::Entry { key } => {
+                if !self.act(at).await? {
+                    return Ok(Way::Again);
+                }
+                self.lanes_mut()
+                    .skip_done(&key, None, waits.expect("waits"))
+                    .await?;
+                Ok(Way::Out(WayOutcome::Done(Changed::default())))
+            }
+            lanes::SkipTarget::None => {
+                if msg_id {
+                    if at.claim.acts
+                        && self.ctx.hub.doc_get(&self.held_name(id)).await?.is_none()
+                        && let Some(aside) = self.read::<Aside>(&self.aside_name(id)).await?
+                        && aside.skip.as_deref() == Some(request)
+                    {
+                        return Ok(Way::Out(WayOutcome::Done(Changed {
+                            aside: Some(id.to_owned()),
+                            ..Changed::default()
+                        })));
+                    }
+                    refused(format!(
+                        "{id} is not a message that {} cannot get past",
+                        self.ctx.unit
+                    ))
+                } else {
+                    refused("skip names the message by its id".into())
+                }
+            }
         }
     }
 
@@ -2721,7 +3159,13 @@ impl<U: Unit> Runner<U> {
     /// its id. How it ended is written to the aside before
     /// its record: given; or refused, which the record lets go. Asked again, it answers by
     /// what the aside says of it; one whose record is written answers that.
-    async fn unskip(&mut self, ov: &Override, request: &str, at: &At) -> Result<Way> {
+    async fn unskip(
+        &mut self,
+        ov: &Override,
+        request: &str,
+        at: &At,
+        mut waits: Option<&mut lanes::Waits>,
+    ) -> Result<Way> {
         let refused = |why: String| Ok(Way::Refuse(why));
         let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
             return refused("unskip names the message by its id".into());
@@ -2745,6 +3189,13 @@ impl<U: Unit> Runner<U> {
             Ok(true) => {}
             Ok(false) => return Ok(Way::Later),
             Err(why) => return refused(why),
+        }
+        let lane_key = self.unit.lane(&self.ctx, &message).await?;
+        if lane_key
+            .as_deref()
+            .is_some_and(|k| self.lanes.as_ref().is_some_and(|l| l.is_running(k)))
+        {
+            return Ok(Way::Later);
         }
         let done = WayOutcome::Done(Changed {
             aside: Some(id.clone()),
@@ -2800,11 +3251,23 @@ impl<U: Unit> Runner<U> {
         if clock.now() >= taken.until {
             return Ok(Way::Later);
         }
+        let lane = match &lane_key {
+            Some(key) => Some(
+                self.lanes_mut()
+                    .open_for_unskip(key, waits.as_deref_mut().expect("waits"))
+                    .await?,
+            ),
+            None => None,
+        };
         // The unit's effects go through a hub that refuses those that start once the lease
         // is over, also from work that outlives the handler. It is closed however this attempt
         // ends: also where it is dropped, as by a stop that ends the running work, so that no
         // effect starts once it is gone.
-        let run = self.run_of(&message, Some(taken.until));
+        let cause = lane.as_ref().map(|_| Cause::Message(message.clone()));
+        let run = match &cause {
+            Some(cause) => self.run_of_step(cause, Some(taken.until)),
+            None => self.run_of(&message, Some(taken.until)),
+        };
         let this = &*self;
         let keep = async {
             let (mut at, mut kept) = (revision, aside.clone());
@@ -2830,17 +3293,32 @@ impl<U: Unit> Runner<U> {
                 }
             }
         };
+        let work = async {
+            match (&lane, &cause) {
+                (Some(lane), Some(cause)) => run.step(&*this.unit, lane, cause).await,
+                _ => run.handle(&*this.unit, &message).await,
+            }
+        };
         // The lease first: the handler is not polled once it is over.
-        let handled = tokio::select! {
+        let expired = tokio::select! {
             biased;
             kept = keep => {
                 run.fence.close();
                 tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is over");
-                return kept.map(|()| Way::Later);
+                Err(kept)
             }
-            handled = run.handle(&*this.unit, &message) => handled,
+            handled = work => Ok(handled),
         };
         drop(run);
+        if let Some(key) = &lane_key {
+            self.lanes_mut()
+                .after_unskip(key, waits.expect("waits"))
+                .await?;
+        }
+        let handled = match expired {
+            Ok(handled) => handled,
+            Err(kept) => return kept.map(|()| Way::Later),
+        };
         let unit = &self.ctx.unit;
         match &handled {
             Handled::Done => taken.given = true,
