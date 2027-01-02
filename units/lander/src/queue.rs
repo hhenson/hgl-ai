@@ -359,6 +359,11 @@ pub(crate) fn judgement_key(repo: &str, pr: u64) -> Result<String> {
     Ok(format!("doc.lander.judgement.{}.{pr}", token(repo)?))
 }
 
+pub(crate) fn told_key(repo: &str, pr: u64) -> Result<String> {
+    ensure!(pr > 0, "invalid pull request");
+    Ok(format!("doc.lander.told.{}.{pr}", token(repo)?))
+}
+
 pub(crate) fn public_key(repo: &str) -> Result<String> {
     Ok(format!("{PUBLIC}{}", token(repo)?))
 }
