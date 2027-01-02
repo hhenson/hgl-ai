@@ -308,10 +308,20 @@ parser = "cargo"
 async fn kept_compile_runs_the_text_of_a_reviewed_packer() {
     let steps = "[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
     let reviewed = include_str!("../../../../pack.sh");
-    // The list pins each byte, also the last line end.
-    for (text, passes) in [(reviewed, true), (reviewed.trim_end(), false)] {
+    // The list pins each byte, also the last line end, and rejects non-UTF-8 blobs.
+    for (bytes, expected_err) in [
+        (reviewed.as_bytes(), None),
+        (
+            reviewed.trim_end().as_bytes(),
+            Some("recipe: unreviewed compile script pack.sh of demo"),
+        ),
+        (
+            &[0xff, b'\n'][..],
+            Some("recipe: compile script pack.sh of demo is not UTF-8"),
+        ),
+    ] {
         let site = compile_site("demo", steps, "compile").await;
-        fs::write(site.root.path().join("task/src/units/demo/pack.sh"), text).unwrap();
+        fs::write(site.root.path().join("task/src/units/demo/pack.sh"), bytes).unwrap();
         let produce = site.script.run.lock().unwrap().clone().unwrap();
         let ran = Arc::new(Mutex::new(Vec::new()));
         let seen = ran.clone();
@@ -322,12 +332,13 @@ async fn kept_compile_runs_the_text_of_a_reviewed_packer() {
             produce(ws, step, log, cancel)
         });
         let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
-        if passes {
+        if let Some(reason) = expected_err {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+            assert_eq!(row["reason"], reason, "{row}");
+            assert!(ran.lock().unwrap().is_empty());
+        } else {
             assert_eq!(row["proof"], "compiled", "{row}");
             assert_eq!(*ran.lock().unwrap(), [reviewed.trim_end()]);
-        } else {
-            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
-            assert!(ran.lock().unwrap().is_empty());
         }
     }
 }

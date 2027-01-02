@@ -127,10 +127,16 @@ pub(super) fn pin_packers(
         };
         ensure!(archived.is_none(), invalid("ambiguous pack scripts"));
         let path = crate::unit::path(unit, script.path());
-        // The list pins the exact bytes, also the last line end. The step runs this text, so
-        // the text is what is checked: a script that is not UTF-8 is refused, as its decoded
-        // text is not what was reviewed.
-        let text = lane.blob(src, &format!("HEAD:{path}"))?;
+        // The list pins the exact bytes, also the last line end. Read the raw Git blob
+        // bytes without lossy decoding, require valid UTF-8 for execution, and verify
+        // those exact bytes against the kit's pin.
+        let bytes = lane.blob_bytes(src, &format!("HEAD:{path}"))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            invalid(format!(
+                "compile script {} of {unit} is not UTF-8",
+                script.path()
+            ))
+        })?;
         script.check(text.as_bytes()).map_err(refused)?;
         let members = archive_members(unit, &text);
         if !members.is_empty() {

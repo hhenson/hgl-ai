@@ -2,7 +2,8 @@
 //! Keep the lane's real preparation, admission, driver, collection and packing paths.
 use super::*;
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, StepRun, StepSpec,
+    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, RawOut, StepRun,
+    StepSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -649,6 +650,31 @@ impl Executor for Script {
     fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
         self.answer(src, args)
+    }
+    fn git_bytes(&self, src: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        let unit = self.unit();
+        let head_tests = format!("HEAD:{}", crate::unit::path(unit, "tests.toml"));
+        let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
+        if let ["cat-file", "blob", path] = args
+            && [head_tests.as_str(), head_pack.as_str()].contains(path)
+        {
+            let stdout = fs::read(Path::new(src).join(path.trim_start_matches("HEAD:")))
+                .map_err(|error| HostError::Failed(error.to_string()))?;
+            return Ok(RawOut {
+                ok: true,
+                code: Some(0),
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        let out = self.answer(src, args)?;
+        Ok(RawOut {
+            ok: out.ok,
+            code: out.code,
+            stdout: out.stdout.into_bytes(),
+            stderr: out.stderr,
+        })
     }
     fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));

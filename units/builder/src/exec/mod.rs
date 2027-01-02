@@ -932,6 +932,16 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// Run Git on this executor's host, preserving raw stdout bytes.
+    fn git_bytes(&self, cwd: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        let out = self.git(cwd, args)?;
+        Ok(RawOut {
+            ok: out.ok,
+            code: out.code,
+            stdout: out.stdout.into_bytes(),
+            stderr: out.stderr,
+        })
+    }
     /// [`Executor::git`] with `lines`, so that one guarded process answers many questions.
     fn git_input(&self, _cwd: &str, _args: &[&str], _lines: Lines<'_>) -> Result<Out, HostError> {
         Err(HostError::Failed("this executor gives Git no input".into()))
@@ -1210,6 +1220,26 @@ pub struct Out {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// What a finished command printed, with raw stdout bytes.
+#[derive(Debug, Clone, Default)]
+pub struct RawOut {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl From<RawOut> for Out {
+    fn from(o: RawOut) -> Self {
+        Self {
+            ok: o.ok,
+            code: o.code,
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: o.stderr,
+        }
+    }
 }
 
 /// Only the objects and a pinned branch enter the workspace. In particular, Git
