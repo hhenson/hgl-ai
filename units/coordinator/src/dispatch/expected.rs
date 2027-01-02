@@ -446,6 +446,11 @@ impl Monitor {
             let mut waiting = false;
             for row in waits {
                 let mut held = false;
+                // An end looks only at what waits for its place, so the round comes
+                // for each other review too, and for a pushed pin that has none yet.
+                waiting |= (row.review.step.is_some() || row.has_pin_correction())
+                    && !row.work.ended
+                    && !self.followed.contains(&row.task.repo);
                 if !row.questions.is_empty() || row.wants_room {
                     let questions = row.asks_owner(hub, reading).await?;
                     for q in &questions {
@@ -541,7 +546,7 @@ pub async fn watch(
     let mut changes = None;
     let mut failed = false;
     loop {
-        tuning.refresh();
+        tuning.refresh_from(hub.as_ref()).await;
         if let Some(landing) = tuning.landing() {
             monitor.followed = landing.followed_repos();
         }

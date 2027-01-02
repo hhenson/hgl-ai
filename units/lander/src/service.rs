@@ -32,14 +32,15 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
+#[cfg(test)]
+use futures::StreamExt;
+use futures::{future::BoxFuture, future::join_all};
 use hgl_ai_kit::{
     Answer, Changed, Ctx, Draft, Handled, Hub, HubError, LeaseError, Message, Override, Place,
     Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
     way::{At, Check},
 };
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +50,8 @@ mod gates;
 mod intake;
 mod judge;
 mod rounds;
+#[cfg(feature = "integration")]
+pub use rounds::RISK_RETRY;
 mod told;
 mod ways;
 #[allow(unused_imports)]
@@ -207,6 +210,10 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    /// The members of the gate that is saved: a label that only delays a start is late.
+    started: BTreeSet<String>,
+    /// The tip of a finished gate that stays while the forge reads labels again, and until when.
+    rereads: Option<(String, Time)>,
     batch: Batch,
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
@@ -259,6 +266,8 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            started: BTreeSet::new(),
+            rereads: None,
             batch: Batch::Unavailable,
             flow_destination: false,
             merges: BTreeMap::new(),
@@ -336,6 +345,8 @@ const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wi
 struct Judged {
     batch: Option<Batch>,
     standing: Standing,
+    /// What came after this judgement, for a minimum tier that it found.
+    onward: Option<View>,
     /// EVT boundary of this member's gate, including the current visit.
     after: u64,
     moved: Option<(Time, u64)>,
@@ -362,6 +373,8 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    /// A platform has passed on top of asks ahead. That alone lets nothing land.
+    begun: bool,
     /// At least one platform failed, even if other platforms still need a result.
     gate_failed: bool,
     /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be
@@ -428,6 +441,18 @@ impl Asking {
     }
 }
 
+/// The pull request is still at the head that was asked for.
+fn at_head(ask: &LandAsk, head: Option<&str>) -> Result<()> {
+    match head {
+        None => anyhow::bail!("missing pull request head ref"),
+        Some(head) if head != ask.head => Err(gone(
+            "BLOCKED",
+            format!("the pull request head moved to {head}"),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 impl Judged {
     /// A scan failure describes the queued head on one published main.
     /// Check the live pull ref first, even when its merge was cached.
@@ -437,12 +462,9 @@ impl Judged {
         head: Option<&str>,
         path_failure: Option<(String, anyhow::Error)>,
     ) -> bool {
-        let why = match head {
-            None => anyhow::anyhow!("missing pull request head ref"),
-            Some(head) if head != ask.head => {
-                gone("BLOCKED", format!("the pull request head moved to {head}"))
-            }
-            Some(_) => match path_failure {
+        let why = match at_head(ask, head) {
+            Err(why) => why,
+            Ok(()) => match path_failure {
                 None => return true,
                 Some((main, why)) if self.main.as_ref() == Some(&main) => why,
                 Some(_) => on(1, "main changed during the train path scan"),
@@ -505,6 +527,12 @@ impl Judged {
             "invalid land status"
         );
         Ok(Report::new(body, &self.standing))
+    }
+
+    /// The minimum tier is of another main than the one that the status names.
+    fn minimum_elsewhere(&self) -> bool {
+        let minimum = self.standing.minimum.as_ref();
+        minimum.is_some_and(|m| self.main.as_ref() != Some(&m.main))
     }
 
     fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Report> {
@@ -643,6 +671,7 @@ pub struct Lander {
     settings: Live,
     holder: String,
     history: Mutex<History>,
+    evidence: history::Published,
     evidence_health: watch::Receiver<history::EvidenceHealth>,
     /// EVT was made again. The next start begins a copy of the new one.
     remade: Notify,
@@ -765,7 +794,7 @@ impl Lander {
             let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
-                let h = self.hub.as_ref();
+                let h = &self.hub;
                 let tip = &record.staged.merge;
                 let sent = journal.sent();
                 let stop = self.cancellations.covered(h, &prefix, tip, sent, wait);
@@ -799,6 +828,7 @@ impl Lander {
             merging: Mutex::new(merging),
             late: Default::default(),
             evidence_health: history.observe(),
+            evidence: history.publish(),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -928,19 +958,17 @@ impl Lander {
         }
     }
 
-    /// The slot with its journal. The lease of another lander is waited for once: until that
-    /// one gives it back, or else to the end that it has now. If it was refreshed by then, the
-    /// loop goes on waiting ([Self::pause]). The slot is free meanwhile.
-    async fn open_slot<'a>(
-        &self,
-        r: &'a Repo,
-        repo: &str,
-        figures: &Figures,
-    ) -> Result<MutexGuard<'a, Slot>> {
-        match self.free_slot(r, repo, figures).await {
-            Err(e) if held_elsewhere(&e) => {}
-            done => return done,
+    /// Intake can take the lease before the watch sees a release. Keep
+    /// listening from the start of the failed round so its ask wakes us.
+    async fn wait_lease_or_news(&self, repo: &str, news: &mut watch::Receiver<u64>) -> Result<()> {
+        tokio::select! {
+            changed = news.changed() => changed.context("repository news closed"),
+            result = self.wait_lease(repo) => result,
         }
+    }
+
+    /// Wait outside round admission for a free lease or its deadline.
+    async fn wait_lease(&self, repo: &str) -> Result<()> {
         let hub = self.hub.as_ref();
         if let Some(until) = Journal::held_until(hub, repo).await? {
             tracing::info!(repo, "waiting for the previous lease");
@@ -950,7 +978,7 @@ impl Lander {
                 () = Journal::given_back(hub, repo) => {}
             }
         }
-        self.free_slot(r, repo, figures).await
+        Ok(())
     }
 
     /// The slot with its journal, if no other holder has the lease.
@@ -975,7 +1003,8 @@ impl Lander {
         if slot.journal.is_none() {
             (slot.fenced, slot.fence) = (false, None);
             let ttl = seconds(figures.lease_seconds);
-            let mut taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
+            let taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl);
+            let mut taken = Box::pin(taken).await?;
             taken.mended_to(self.mended.clone());
             self.show_count(repo, &taken);
             slot.journal = Some(taken);
@@ -999,7 +1028,7 @@ impl Lander {
         (slot.fenced, slot.fence) = (false, None);
         self.leases.lock().expect("leases").remove(repo);
         if let Some(journal) = slot.journal.take()
-            && let Err(e) = journal.release().await
+            && let Err(e) = Box::pin(journal.release()).await
         {
             tracing::warn!(why = %redact(&e.to_string()), "lease not released");
         }
@@ -1054,11 +1083,11 @@ impl Lander {
         let unit = &judged.targets.first().context("no gate target")?.unit;
         let scope: Vec<_> = judged.scope.iter().map(String::as_str).collect();
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let told = Cell::new(false);
-        let held = || -> LocalBoxFuture<'_, Result<()>> {
+        let told = AtomicBool::new(false);
+        let held = || -> BoxFuture<'_, Result<()>> {
             Box::pin(async {
                 self.tell(ask, &ready).await?;
-                told.set(true);
+                told.store(true, Ordering::Relaxed);
                 Ok(())
             })
         };
@@ -1136,12 +1165,12 @@ impl Lander {
         }
         // Used once, whatever comes of it.
         let mark = lane.mark.take().context("no mark")?;
-        let last = Cell::new(view.through);
+        let last = AtomicU64::new(view.through);
         // Each check reads the tail once, so a second read follows a first
         // check that held.
-        let reads = Cell::new(0);
-        let tail = async || {
-            reads.set(reads.get() + 1);
+        let reads = AtomicU64::new(0);
+        let tail = || async {
+            reads.fetch_add(1, Ordering::Relaxed);
             let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let current = self.settings.for_repo(&ask.repo);
             ensure!(
@@ -1149,24 +1178,27 @@ impl Lander {
                 "landing mode changed"
             );
             let place = self.newest().await?;
-            ensure!(place >= last.get(), "event history moved back");
-            for seq in last.get() + 1..=place {
+            ensure!(
+                place >= last.load(Ordering::Relaxed),
+                "event history moved back"
+            );
+            for seq in last.load(Ordering::Relaxed) + 1..=place {
                 let m = self.attempt_event(seq).await?;
                 if view.concerns(&m) {
                     return Ok(place);
                 }
             }
-            last.set(place);
+            last.store(place, Ordering::Relaxed);
             Ok(view.through)
         };
-        let read = || last.get();
+        let read = || last.load(Ordering::Relaxed);
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let sent = journal
             .dispatch(remotes, staged, mark, &gate, &proof, tail, read)
             .await;
         *r.heard.lock().expect("heard") = None;
-        let proven = reads.get() > 1;
-        if told.get() {
+        let proven = reads.load(Ordering::Relaxed) > 1;
+        if told.load(Ordering::Relaxed) {
             lane.told.insert(ask.request.clone(), ready.clone());
         }
         // A lost answer is settled now, and never sent again.

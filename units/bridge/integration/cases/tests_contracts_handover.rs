@@ -465,8 +465,8 @@ async fn a_bridge_told_to_stop_beside_a_finishing_one_keeps_its_lock() {
         free
     };
     assert!(!free("bridge.lock"));
-    assert!(!free("seats/worker.impl.demo.12.lock"));
-    assert!(free("seats/desk.lock"));
+    assert!(!seat_free(&w.h.opts.data_dir, "worker.impl.demo.12"));
+    assert!(seat_free(&w.h.opts.data_dir, "desk"));
     served.abort();
 }
 
@@ -552,4 +552,58 @@ async fn a_stop_while_a_turn_waits_to_start_loses_no_note() {
         stop.send(()).unwrap();
         second.await.unwrap().unwrap();
     }
+}
+
+/// The lock files of seats and trees that this process has open.
+#[cfg(target_os = "linux")]
+fn open_locks(data: &Path) -> Vec<String> {
+    let seats = data.canonicalize().unwrap().join("seats");
+    let open = std::fs::read_dir("/proc/self/fd").unwrap();
+    let open = open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+    let open = open.filter(|path| path.parent() == Some(&seats));
+    open.map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// It has its seat all the same (hgl-ai#8045).
+#[cfg(feature = "integration")]
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_waits_keeps_no_lock_file_open() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (place, doc) = running_turn(&w).await;
+    let data = w.h.opts.data_dir.clone();
+    let name = "worker.impl.demo.12";
+    let mut open = open_locks(&data);
+    open.sort();
+    let of_turn = [".lock", ".turns.lock", "=write.user.lock"];
+    assert_eq!(open, of_turn.map(|end| format!("{}{end}", tree_lock())));
+    assert!(!seat_free(&data, name));
+    w.end_turn(&doc["turn"]["id"]).await;
+    w.h.ack(&place).await;
+    assert!(open_locks(&data).is_empty());
+    assert!(!seat_free(&data, name));
+    running.stop().await.unwrap();
+    assert!(seat_free(&data, name));
+    w.check();
+}
+
+/// The next one may be of an older version, as where a release is taken back: that one
+/// looks at a seat's own file alone.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_bridge_that_leaves_has_the_own_file_of_a_seat_with_a_turn() {
+    let mut w = W::new().await;
+    let r = rolled(&w).await;
+    let file = |name: &str| w.h.opts.data_dir.join(format!("seats/{name}.lock"));
+    assert_eq!(probe_lock(&file("worker.impl.demo.12")), "locked");
+    assert_eq!(probe_lock(&file(&tree_lock())), "locked");
+    w.end_turn(&r.turn).await;
+    w.h.ack(&r.place).await;
+    r.first.await.unwrap().unwrap();
+    assert_eq!(probe_lock(&file("worker.impl.demo.12")), "free");
+    r.stop.send(()).unwrap();
+    r.second.await.unwrap().unwrap();
+    w.check();
 }

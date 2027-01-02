@@ -1,9 +1,12 @@
 //! A command tree visible to cap and private service inputs outside it.
 //! No argv, PATH or environment fragments come from the operator's TOML.
 use super::*;
+use std::rc::Rc;
 
 enum Input {
     Program(PathBuf, String),
+    /// A program that was read already, so that each of its files gets the same one.
+    Held(Rc<[u8]>),
     Script(String),
     Text(String),
 }
@@ -343,7 +346,11 @@ pub(super) fn manifest_inputs(versions: &BTreeMap<String, BTreeMap<String, Polic
                     ),
                 "manifest does not match its unit"
             );
-            ensure!(policy.path.is_absolute(), "absolute path required");
+            ensure!(
+                policy.path.is_absolute(),
+                "absolute path required: {}",
+                policy.path.display()
+            );
             ensure!(
                 policy.sha256.len() == 64
                     && policy
@@ -628,8 +635,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{toolchain}:{cargo
     }
 
     /// The program that a pair had, from where root keeps it.
-    pub(super) fn adopted(&mut self, dest: PathBuf, from: &Path, sha256: &str) -> Result<()> {
-        self.add(dest, Input::Program(from.into(), sha256.into()))
+    pub(super) fn adopted(&mut self, dest: PathBuf, program: Rc<[u8]>) -> Result<()> {
+        self.add(dest, Input::Held(program))
     }
 
     /// The launcher of a unit whose program is in its place.
@@ -788,7 +795,7 @@ esac
         let entries = |dir: &Path| -> Result<Vec<PathBuf>> {
             host.managed
                 .dir(dir)
-                .context("unsafe manifest archive entry")?;
+                .with_context(|| format!("unsafe manifest archive entry {}", dir.display()))?;
             fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect()
         };
         for version in entries(&root)? {
@@ -927,8 +934,9 @@ esac
         cfg.insert(name.into(), table.into());
         // The agent asks a unit without a service for its health with this file, and tree's
         // wants its table. No other of them does.
+        // On a Mac root's step is for the file as the plan has it, so only where tree is rolled.
         if agent
-            && host.role == Role::Hub
+            && (host.role == Role::Hub || served(&p.settings).contains_key("tree"))
             && let Some(tree) = host.tables.get("tree")
         {
             cfg.insert("tree".into(), tree.clone());
@@ -994,6 +1002,15 @@ esac
                         "reviewed digest mismatch"
                     );
                     sha.clone()
+                }
+                Input::Held(program) => {
+                    ensure!(
+                        !program.is_empty()
+                            && program.len() as u64 <= u64::from(s.limits.program_mib) << 20,
+                        "the program is empty or larger than {} MiB (limits.program_mib)",
+                        s.limits.program_mib
+                    );
+                    digest(program)
                 }
                 Input::Text(text) | Input::Script(text) => digest(text.as_bytes()),
             };
@@ -1067,7 +1084,7 @@ fn relocated(host: &Host, path: &Path, input: &Input) -> Result<bool> {
 
 #[cfg(test)]
 thread_local! {
-    /// The file before which a stage is cut off.
+    /// The file before which a stage is cut off, or the job whose queue it cannot hold.
     pub static INTERRUPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1168,6 +1185,7 @@ impl Ready {
                     ensure!(digest(&bytes) == sha, "input changed during staging");
                     bytes
                 }
+                Input::Held(program) => program.to_vec(),
                 Input::Script(script) => script.into_bytes(),
             };
             put_file(
@@ -1194,7 +1212,8 @@ impl Pin {
         let sha = self.current(managed, path)?;
         ensure!(
             self.sha == sha || self.next.as_ref() == Some(&sha),
-            "staged artifact drift"
+            "staged artifact drift: {}",
+            path.display()
         );
         Ok(())
     }
@@ -1312,7 +1331,7 @@ pub(super) fn verify(
         ensure!(
             p.components()
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "unsafe staged path"
+            "unsafe staged path {path:?}: it must be plain names below the home"
         );
         pin.verify(managed, &home.join(p))?;
         managed.release_below(&archive);

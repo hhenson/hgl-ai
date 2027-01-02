@@ -70,6 +70,29 @@ impl TrainMain {
     }
 }
 
+/// A fact of a receipt that a stage can select on, in the order in which they are matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Key {
+    Seat,
+    Family,
+    Model,
+    Effort,
+    Runtime,
+}
+
+impl Key {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Seat => "seat",
+            Self::Family => "family",
+            Self::Model => "model",
+            Self::Effort => "effort",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
 /// Who may review: each key a list of globs (`*`, `?`) over the receipt's recorded
 /// text. A missing key accepts anything; an unknown value never matches a present key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,13 +112,21 @@ pub struct Reviewer {
 
 impl Reviewer {
     /// The present keys in a fixed order, each with its globs.
-    pub fn keys(&self) -> impl Iterator<Item = (&'static str, &[String])> {
+    pub fn keys(&self) -> impl Iterator<Item = (Key, &[String])> {
+        // Each field by name: a new one does not compile until it has its key.
+        let Self {
+            seat,
+            family,
+            model,
+            effort,
+            runtime,
+        } = self;
         [
-            ("seat", &self.seat),
-            ("family", &self.family),
-            ("model", &self.model),
-            ("effort", &self.effort),
-            ("runtime", &self.runtime),
+            (Key::Seat, seat),
+            (Key::Family, family),
+            (Key::Model, model),
+            (Key::Effort, effort),
+            (Key::Runtime, runtime),
         ]
         .into_iter()
         .filter_map(|(k, v)| v.as_deref().map(|v| (k, v)))
@@ -357,7 +388,7 @@ impl Policy {
         for (name, r) in &self.reviewers {
             check_id("reviewer group", name, limits)?;
             for (k, globs) in r.keys() {
-                check_globs(&format!("reviewers.{name}"), k, globs)?;
+                check_globs(&format!("reviewers.{name}"), k.as_str(), globs)?;
             }
         }
         if self.rule.is_empty() || self.rule.len() > MAX_RULES {
@@ -407,7 +438,7 @@ impl Policy {
                 }
                 Some(ReviewerRef::Inline(r)) => {
                     for (k, globs) in r.keys() {
-                        check_globs(&format!("{at}: reviewer"), k, globs)?;
+                        check_globs(&format!("{at}: reviewer"), k.as_str(), globs)?;
                     }
                 }
             }
@@ -835,7 +866,7 @@ mod tests {
 
 /// Only the retained document can supply a production policy. No deserializer
 /// or external struct literal can construct the judge input.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PolicyDoc {
     pub(crate) flow: Value,
     revision: u64,
@@ -929,6 +960,27 @@ impl PolicyDoc {
         }
     }
 
+    /// Whether these rules leave a repository group its full gate, as `full_train` of
+    /// the receiver has it (units/forge/src/receiver/flow.rs). It refuses a v9 mark
+    /// where they do not. Without an entry the service settings stand.
+    pub(crate) fn full_train(&self, repo: &str) -> bool {
+        let lander = &self.flow["lander"];
+        let allows = |key: &str, required: Value| match &lander[key] {
+            Value::Null => true,
+            Value::Object(rows) => {
+                let mut named = rows
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(repo));
+                let first = named.next();
+                named.next().is_none() && first.is_none_or(|(_, value)| *value == required)
+            }
+            _ => false,
+        };
+        self.rows.is_ok()
+            && allows("train_repositories", true.into())
+            && allows("group_proof", "full".into())
+    }
+
     /// Who reads a contract change, by these rules.
     pub(crate) fn designer(&self) -> Option<&str> {
         self.designer.as_deref()
@@ -1010,6 +1062,25 @@ mod retained_tests {
             j.to_string()
                 .contains(&format!("policy r{}", doc.revision()))
         );
+    }
+
+    /// The receiver's own test has every form of the rows (units/forge).
+    #[test]
+    fn the_retained_rules_say_whether_a_group_keeps_its_full_gate() {
+        let mut d = document();
+        assert!(retained(&d, Some(&d)).full_train("demo"));
+        let live: Value = serde_json::from_str(include_str!(
+            "../../../contracts/rules/doc.rules.v2.examples/ok/lander-live.json"
+        ))
+        .unwrap();
+        d.value["lander"] = live["lander"].clone();
+        let rules = retained(&d, Some(&d));
+        assert!(rules.full_train("Demo"));
+        assert!(!rules.full_train("other"));
+        // Rules that were not retained allow nothing.
+        assert!(!retained(&d, None).full_train("demo"));
+        d.value["lander"]["train_repositories"] = json!({"demo":false});
+        assert!(!retained(&d, Some(&d)).full_train("demo"));
     }
 
     #[test]

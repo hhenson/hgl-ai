@@ -105,7 +105,11 @@ impl HoldDiag {
         let raw_replies = self.hub.replies();
         let replies: Vec<Value> = raw_replies.into_iter().map(|(_, m)| m.body).collect();
         let finishing_lock = probe_lock(&self.data_dir.join("bridge.finishing"));
-        let seat_lock = probe_lock(&self.data_dir.join("seats/desk.lock"));
+        let seat_lock = if seat_free(&self.data_dir, "desk") {
+            "free"
+        } else {
+            "locked"
+        };
         let lines = [
             format!("timed out after {WAIT_LIMIT:?} waiting for {what}"),
             format!("finishing lock: {finishing_lock}; desk lock: {seat_lock}"),
@@ -155,7 +159,35 @@ fn finishing(h: &H) -> HeldLock {
     HeldLock::lock(h.opts.data_dir.join("bridge.finishing"))
 }
 
-/// The lock of a seat, as another bridge of this host has it.
+/// Whether no bridge has the seat, by its byte of the file that all seats share. Two
+/// versions of the bridge meet there, so its place is written out here once more.
+pub(crate) fn seat_free(data: &Path, name: &str) -> bool {
+    use sha2::Digest as _;
+    use std::os::fd::AsRawFd as _;
+    let mut open = OpenOptions::new();
+    let open = open.read(true).write(true).create(true).truncate(false);
+    let file = open.open(data.join("bridge.seats")).unwrap();
+    let hash = sha2::Sha256::digest(name);
+    // SAFETY: `flock` is plain integers, and fcntl(2) is given a descriptor and a range
+    // that both outlive the call.
+    unsafe {
+        let mut range: libc::flock = std::mem::zeroed();
+        range.l_type = libc::F_WRLCK as _;
+        range.l_whence = libc::SEEK_SET as _;
+        range.l_start = (u64::from_be_bytes(hash[..8].try_into().unwrap()) >> 2) as _;
+        range.l_len = 1;
+        let asked = libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_OFD_GETLK,
+            std::ptr::from_mut(&mut range),
+        );
+        assert_eq!(asked, 0, "{}", std::io::Error::last_os_error());
+        range.l_type == libc::F_UNLCK as libc::c_short
+    }
+}
+
+/// The lock of a seat, as another bridge of this host has it whose version knows only the
+/// seat's own file. That of a tree, as any other bridge has it.
 fn has_seat(h: &H, name: &str) -> HeldLock {
     let seats = h.opts.data_dir.join("seats");
     std::fs::create_dir_all(&seats).unwrap();
@@ -391,6 +423,34 @@ struct Rolled {
     second: Served,
     turn: Value,
     place: Place,
+}
+
+/// The note comes while two bridges are up, and then once the first has ended.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_waits_is_woken_by_the_bridge_that_has_it() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let first = w.start().await;
+    w.bind("impl", 1).await;
+    let second = w.start().await;
+    w.beats(1).await;
+    let place = w.assign("beside").await;
+    w.h.ack(&place).await;
+    // A round end that a turn owes runs without a note.
+    let notes = |w: &W| {
+        let mut notes = notes_of(&w.roles.runs());
+        notes.retain(|note| !note.is_null());
+        notes
+    };
+    assert_eq!(notes(&w), ["beside"]);
+    first.stop().await.unwrap();
+    let place = w.assign("after").await;
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.h.ack(&place).await;
+    assert_eq!(notes(&w), ["beside", "after"]);
+    assert_eq!(w.turns("ended").len(), 2);
+    second.stop().await.unwrap();
+    w.check();
 }
 
 async fn rolled(w: &W) -> Rolled {

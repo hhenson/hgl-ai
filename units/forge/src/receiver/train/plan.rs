@@ -37,6 +37,7 @@ struct Step {
     name: String,
     run: Value,
     compile: Option<String>,
+    parser: Option<String>,
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
@@ -60,7 +61,13 @@ impl Step {
         self.platforms
             .as_ref()
             .is_none_or(|p| p.iter().any(|n| n == os))
-            && (self.run.is_string() || self.run[os].is_string() || self.run["default"].is_string())
+            && self.command(os).is_some()
+    }
+
+    fn command(&self, os: &str) -> Option<&str> {
+        [&self.run, &self.run[os], &self.run["default"]]
+            .into_iter()
+            .find_map(Value::as_str)
     }
 
     fn selected(&self, trigger: &str) -> bool {

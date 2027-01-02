@@ -1,8 +1,9 @@
-//! The service: each release, and each event that a row of the rules makes urgent, becomes one
-//! `doc.notifier.item.<id>`, written before the event is acknowledged, which the
-//! [`Sender`] delivers. The [`Waker`] then counts it where a row of `wakes` names it. One
-//! that waits for the deputy is counted first, and its item has the end of the wait as the
-//! time of its first attempt: that it goes out rests on nothing that comes later.
+//! The service: each release, each move, wait and end of a wait of a standing role, and each
+//! event that a row of the rules makes urgent, becomes one `doc.notifier.item.<id>`, written
+//! before the event is acknowledged, which the [`Sender`] delivers. The [`Waker`] then
+//! counts it where a row of `wakes` names it. One that waits for the deputy is
+//! counted first, and its item has the end of the wait as the time of its first attempt:
+//! that it goes out rests on nothing that comes later.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +23,7 @@ use crate::{
     digest,
     gate_speed::{self, Speed},
     item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, item_asked, rows, shown},
-    release, report, schema,
+    place, release, report, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Settings, Tuning},
     stall,
@@ -30,6 +31,7 @@ use crate::{
 };
 
 const DECISION: &str = "evt.coordinator.decision";
+const PLACE: &str = place::KIND;
 const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 const REPORT: &str = "evt.receiver.report";
 const FAULT: &str = "evt.builder.fault";
@@ -40,8 +42,9 @@ const TICK: &str = digest::TICK;
 const LANDED: &str = digest::LANDED;
 pub(crate) const ANSWER: &str = "evt.owner.answer";
 pub(crate) const OVERRIDES: &str = "evt.*.override";
-const READ: [&str; 12] = [
+const READ: [&str; 13] = [
     DECISION,
+    PLACE,
     QUESTION,
     ROLLED_BACK,
     REPORT,
@@ -70,11 +73,10 @@ pub(crate) fn is_override(kind: &str) -> bool {
 /// The contract and major version of an event that the unit reads.
 pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
     match kind {
-        STALL if matches!(version, 4 | 6) => Some((format!("{kind}.v{version}"), version)),
+        STALL if matches!(version, 4 | 6 | 8) => Some((format!("{kind}.v{version}"), version)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED | ANSWER => {
-            Some((format!("{kind}.v1"), 1))
-        }
+        PLACE | QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED
+        | ANSWER => Some((format!("{kind}.v1"), 1)),
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
         _ => None,
     }
@@ -572,7 +574,7 @@ impl Notify {
                             Ok(still) => still,
                             Err(e) => return Handled::Stuck(e.to_string()),
                         };
-                    if !still || !entry.seen_in_cycle {
+                    if !still || entry.is_quiet(at, &rules) {
                         resolved.insert(k.clone());
                     }
                 }
@@ -801,8 +803,8 @@ impl Unit for Notify {
                 let (read, not): (Vec<_>, Vec<_>) =
                     rows.into_iter().map(|r| r.event).partition(|k| reads(k));
                 let mut detail = format!(
-                    "sent at once, unless a row of wakes lets it wait: each release, and by \
-                     the rules: {}",
+                    "sent at once, unless a row of wakes lets it wait: each release, each \
+                     move, wait and end of a wait of a standing role, and by the rules: {}",
                     list(read)
                 );
                 if !not.is_empty() {
@@ -888,14 +890,15 @@ impl Unit for Notify {
                 return handled;
             }
         }
-        // The owner is told of every release (hgl-ai#4341), whatever the rows are.
-        let release = kind == RELEASE;
+        // Told whatever the rows are: every release (hgl-ai#4341), and every move, wait and
+        // end of a wait of a standing role (hgl-ai#7268).
+        let always = matches!(kind, RELEASE | PLACE);
         let (doc, settings, _) = self.live.read_rules(hub).await;
         let (rules, rows) = match urgent_rows(doc) {
             Ok(read) => read,
             // Only whether it wakes the deputy is not known.
-            Err(why) if release => {
-                tracing::warn!("a release is not counted as a wake: {why}");
+            Err(why) if always => {
+                tracing::warn!("{kind} is not counted as a wake: {why}");
                 return match self.tell_with(hub, msg, None, &[], None, &settings).await {
                     Ok(()) => Handled::Done,
                     Err(e) => Handled::Stuck(e.to_string()),
@@ -910,7 +913,7 @@ impl Unit for Notify {
         let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
         let (item, repeat, state_backed, stall_record) = if kind == STALL {
             let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
-            match stall::decide(hub, msg, urgent, at).await {
+            match stall::decide(hub, msg, urgent, at, &rules).await {
                 Ok((stall::Decision::Duplicate, _)) => return Handled::Done,
                 Ok((stall::Decision::Suppress, key)) => (false, false, false, Some((at, key))),
                 Ok((
@@ -928,7 +931,7 @@ impl Unit for Notify {
             }
         } else {
             (
-                release || (urgent && !wake::is_for_thread(msg)),
+                always || (urgent && !wake::is_for_thread(msg)),
                 false,
                 false,
                 None,

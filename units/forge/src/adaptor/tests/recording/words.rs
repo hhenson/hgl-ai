@@ -20,10 +20,20 @@ struct Forge {
     comments: Vec<(u64, u64, String)>,
     /// The answers to the next writes. None: it is done, and the answer is lost.
     answers: VecDeque<Option<u16>>,
+    /// The next comment gets no answer and arrives only with [`Forge::arrive`].
+    delay: bool,
+    in_flight: Option<(u64, u64, String)>,
+    posts: usize,
     /// An issue that the forge does not have.
     gone: u64,
     /// The issue of each read.
     reads: Vec<u64>,
+}
+
+impl Forge {
+    fn arrive(&mut self) {
+        self.comments.extend(self.in_flight.take());
+    }
 }
 
 fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
@@ -50,11 +60,16 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
             return Ok(reply.with_header("x-total-count", rows.len().to_string()));
         }
         assert_eq!((req.method, rest), (Method::Post, "comments"));
+        f.posts += 1;
         let answer = f.answers.pop_front();
         if let Some(Some(status)) = answer {
             return Ok(Reply::new(status, "{}"));
         }
         let text = req.body.unwrap()["body"].as_str().unwrap().to_owned();
+        if std::mem::take(&mut f.delay) {
+            f.in_flight = Some((issue, WRITER, text));
+            return Err(crate::resp("POST", "lost reply"));
+        }
         f.comments.push((issue, WRITER, text));
         match answer {
             Some(_) => Err(crate::resp("POST", "lost reply")),
@@ -620,7 +635,7 @@ async fn a_correction_holds_the_issue_that_an_earlier_one_gets_only_later() {
 #[tokio::test(start_paused = true)]
 async fn each_issue_has_its_own_order() {
     let mut rig = Rig::new();
-    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.forge(|f| f.answers = [Some(403)].into());
     for (event, id, issue) in [
         ("e-1", "dec-1", "demo#12"),
         ("e-2", "dec-2", "demo#12"),
@@ -632,7 +647,7 @@ async fn each_issue_has_its_own_order() {
     assert_eq!((rig.at(12).len(), rig.at(13).len()), (0, 1));
     has(
         &rig.owed().unwrap(),
-        &["on demo#12 (event e-1)", "HTTP 503", "1 more"],
+        &["on demo#12 (event e-1)", "HTTP 403", "1 more"],
     );
     rig.later().await;
     let texts = rig.at(12);
@@ -675,6 +690,128 @@ async fn a_lost_answer_or_a_stop_makes_no_second_comment() {
         rig.restart().await;
         assert_eq!((rig.at(12).len(), rig.at(13).len()), (1, 1), "{after}");
     }
+}
+
+/// The second event is an answer that makes no known decision.
+fn on_twelve(rig: &mut Rig, kind: &str) -> Message {
+    if kind == decisions::DECIDED {
+        let body = with(decision("dec-1"), json!({"issue":"demo#12"}));
+        return rig.message(draft(kind, "e-1", body, None));
+    }
+    let body = json!({"id":"q-0123abcd","type":"answer","choice":"reject"});
+    rig.message(draft(kind, "e-1", body, on(12)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_comment_commit_survives_retry_and_restart_without_a_second_post() {
+    for kind in [decisions::DECIDED, decisions::ANSWER] {
+        for restart in [false, true] {
+            let mut rig = Rig::new();
+            rig.forge(|f| f.delay = true);
+            let m = on_twelve(&mut rig, kind);
+            assert_eq!(rig.give(&m).await, Handled::Done);
+            // Another one on the issue keeps its place behind it.
+            let next = with(decision("dec-2"), json!({"issue":"demo#12"}));
+            rig.decide("e-2", next).await;
+            rig.later().await;
+            if restart {
+                rig.restart().await;
+            }
+            assert_eq!(rig.forge(|f| f.posts), 1, "{kind}");
+            has(&rig.owed().unwrap(), &["(event e-1)", "does not say yet"]);
+            rig.forge(Forge::arrive);
+            rig.later().await;
+            assert_eq!((rig.forge(|f| f.posts), rig.owed()), (2, None), "{kind}");
+            let texts = rig.at(12);
+            assert_eq!(texts.len(), 2, "{kind}");
+            has(&texts[0], &[&crate::fact::digest(&"e-1")]);
+            has(&texts[1], &["`dec-2`"]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_never_arrived_is_sent_again_after_settlement() {
+    for kind in [decisions::DECIDED, decisions::ANSWER] {
+        let mut rig = Rig::new();
+        rig.forge(|f| f.delay = true);
+        let m = on_twelve(&mut rig, kind);
+        rig.give(&m).await;
+        let settle = i64::from(WriteFigures::default().settle_s);
+        rig.clock.advance(chrono::Duration::seconds(settle - 1));
+        rig.restart().await;
+        assert_eq!(rig.forge(|f| f.posts), 1, "{kind}");
+        rig.later().await;
+        assert_eq!(rig.forge(|f| f.posts), 2, "{kind}");
+        assert_eq!((rig.at(12).len(), rig.owed()), (1, None), "{kind}");
+    }
+}
+
+/// The answer of its own issue is lost, and the other one refuses it until later.
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_was_seen_once_is_not_sent_again_without_its_marker() {
+    let mut rig = Rig::new();
+    rig.forge(|f| f.answers = [None, Some(403), Some(403)].into());
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    rig.decide("e-1", with(decision("dec-1"), moved)).await;
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (0, 1));
+    rig.forge(|f| f.comments[0].2 = "Edited.".into());
+    let settle = WriteFigures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.idle().await;
+    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    assert_eq!(rig.at(13), ["Edited."]);
+}
+
+/// The hub does not save that the forge took it, and the other issue cannot be read yet.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_comment_whose_save_fails_is_not_sent_again_without_its_marker() {
+    let mut rig = Rig::new();
+    let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
+    let key = crate::fact::digest(&("demo", 12, &marker));
+    let key = format!("doc.forge.comment.{key}");
+    rig.bus.cut(&key, 1);
+    rig.forge(|f| f.gone = 13);
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    rig.decide("e-1", with(decision("dec-1"), moved)).await;
+    let hub = rig.ingress.hub.clone();
+    let saved = async || hub.doc_get(&key).await.unwrap().unwrap().value["answered"] == true;
+    assert_eq!((rig.at(12).len(), saved().await), (1, false));
+    rig.forge(|f| f.comments[0].2 = "Edited.".into());
+    // The next try saves it.
+    rig.later().await;
+    assert_eq!((rig.forge(|f| f.posts), saved().await), (1, true));
+    // And one after the time in which a lost one can arrive sends nothing either.
+    let settle = WriteFigures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.idle().await;
+    assert_eq!(rig.forge(|f| f.posts), 1);
+    has(&rig.owed().unwrap(), &["event e-1"]);
+    rig.forge(|f| f.gone = 0);
+    rig.later().await;
+    assert_eq!(rig.at(12), ["Edited."]);
+    assert_eq!((rig.at(13).len(), rig.owed()), (1, None));
+}
+
+/// The stop comes while the request is out, so when it went is not saved.
+#[tokio::test(start_paused = true)]
+async fn a_stop_before_the_time_of_a_send_is_saved_counts_from_the_next_start() {
+    let mut rig = Rig::new();
+    let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
+    let key = crate::fact::digest(&("demo", 12, &marker));
+    rig.bus.cut(&format!("doc.forge.comment.{key}"), 1);
+    rig.forge(|f| f.delay = true);
+    let m = on_twelve(&mut rig, decisions::ANSWER);
+    rig.give(&m).await;
+    let settle = i64::from(WriteFigures::default().settle_s);
+    rig.clock.advance(chrono::Duration::seconds(settle));
+    rig.restart().await;
+    rig.clock.advance(chrono::Duration::seconds(settle - 1));
+    rig.idle().await;
+    assert_eq!(rig.forge(|f| f.posts), 1);
+    rig.later().await;
+    assert_eq!((rig.forge(|f| f.posts), rig.at(12).len()), (2, 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1099,7 +1236,7 @@ async fn a_skip_ends_one_that_is_owed_and_an_unskip_writes_it() {
     has(&texts[0], &["`dec-2`"]);
     assert_eq!(rig.owed(), None);
     // Without the forge it stays skipped, and can be asked for again.
-    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.forge(|f| f.answers = [Some(403)].into());
     assert_eq!(ask(&rig.bus, "unskip").await, "refused");
     assert_eq!(rig.at(30).len(), 1);
     assert_eq!(ask(&rig.bus, "unskip").await, "done");
@@ -1328,7 +1465,7 @@ async fn an_unskip_after_a_correction_says_that_the_later_one_holds() {
         owner.publish(event).await.unwrap();
     }
     running.wait(|s| s.handled.len() == 2).await;
-    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.forge(|f| f.answers = [Some(403)].into());
     rig.go();
     rig.idle().await;
     assert_eq!(rig.all(), 0);
@@ -1380,7 +1517,7 @@ async fn skipped_with(events: Vec<(&str, Value)>, post: bool) -> (Rig, Running, 
             .unwrap();
     }
     running.wait(|s| s.handled.len() == count).await;
-    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.forge(|f| f.answers = [Some(403)].into());
     rig.go();
     rig.idle().await;
     rig.stop();
@@ -1638,10 +1775,41 @@ async fn a_skip_does_not_forget_a_comment_whose_answer_was_lost() {
     running.stop().await.unwrap();
 }
 
+/// The forge took the later one. The hub does not save that, or not that it is the newest.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_comment_without_its_marker_still_counts_for_an_older_one() {
+    for saved in [false, true] {
+        let (mut rig, running, _) = skipped(corrected()).await;
+        let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"later"));
+        let key = crate::fact::digest(&("demo", 12, marker));
+        let key = format!("doc.forge.comment.{key}");
+        let cut = if saved {
+            place_of("dec-1")
+        } else {
+            key.clone()
+        };
+        rig.bus.cut(&cut, 1);
+        rig.go();
+        rig.idle().await;
+        has(&rig.owed().unwrap(), &["event later"]);
+        let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(doc.value["answered"] == true, saved);
+        assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");
+        rig.forge(|f| f.comments[0].2 = "Edited.".into());
+        let settle = WriteFigures::default().settle_s.into();
+        rig.clock.advance(chrono::Duration::seconds(settle));
+        assert_eq!(ask(&rig.bus, "unskip").await, "done", "{saved}");
+        let texts = rig.at(12);
+        assert_eq!(texts.len(), 2, "{saved}");
+        has(&texts[1], &[&not_newest(12)]);
+        running.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unskip_whose_own_answer_was_lost_counts_for_an_older_one() {
     let (mut rig, running, _) = skipped(corrected()).await;
-    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.forge(|f| f.answers = [Some(403)].into());
     rig.go();
     rig.idle().await;
     assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done");

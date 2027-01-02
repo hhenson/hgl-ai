@@ -34,7 +34,10 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
   in this visit. The push itself can be that trigger.
 - With an older receiver that gives no time, the designer's request can predate
   the first observation. On a later visit its trigger must follow the observation.
-  A repeated Ready does not renew the read (see #7703).
+- To renew a read, the coordinator must issue a fresh `contract-read` request
+  for the PR and head, triggered in this visit. The designer must answer that
+  note. Ask for the final review after the designer's clean turn ends.
+  A repeated Ready does not renew the read. The operator command is tracked in #7703.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -44,8 +47,9 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
 - That bridge is not revoked, or only through a place before the `trigger`.
 
 After `figures.not_ready_seconds`, `landing` names each PR still blocked by
-the same rejected read, stale review or stale sign-off, even when needed only
-to join a train. A designer who wrote the change or whose turn ended without
+the same rejected read, stale review, stale sign-off or missing or low PR tier,
+even when needed only to join a train. Raise the PR tier to at least the
+minimum shown. A designer who wrote the change or whose turn ended without
 a passing read needs attention. Waiting for a turn to finish or a replacement
 build to pass starts no timer. Following another lander clears
 the local warnings and timers.
@@ -115,6 +119,14 @@ The labels, the task and the closing issues come from `doc.forge.risk` alone
 (#2930). Events only add: a `risk-high` that one ever showed counts until the
 document shows its removal by the owner of the pull request's repository.
 
+- `risk:sensitive` sets tier 3 where the task, the pull request or a closing issue has
+  it or ever had it (#7707). No removal takes that back, not even the owner's. An unknown
+  history, or a memory that is not whole, sets tier 3 too.
+- Where the pull request's tier label is missing or too low, line 1 says so and the status
+  has `minimum_tier`, for the coordinator. It is always of the `main` that the status names:
+  a later train member, also one that joined, is judged again on that one for it. It is
+  left out where the staged merge, the settings or the risk document are no longer those
+  judged, where EVT has news of the change, and where one of these cannot be read.
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends `req.forge.refresh-risk` under
@@ -131,11 +143,19 @@ document shows its removal by the owner of the pull request's repository.
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again. A comment or
   a review on the pull request is one: its text can name a closing issue.
+- A PR tier below the minimum, or none where the minimum is 3, leaves line 1 `missing`.
+  The line first names the label that is enough. Then it names each fact that raised the
+  minimum and what ends it (#7264): a path of `tier3_paths`, `tier-3` on the
+  task, and `risk:sensitive` now or earlier, `risk-high` or an unknown or uncleared label
+  history on the task, the pull request or a closing issue. Facts that do not fit the line are counted.
+  A path is masked first, then escaped into ASCII, and a long one keeps both ends.
 - An unknown history keeps the floor at tier 3. For a train member with
   incomplete history the lander asks again. Each request has its own
   `risk_seconds` window within the lease. Two reads with the same gap
   keep the member and its dependants queued while the rest get a new gate.
   Line 9 names the PR and remembered labels, including those of unknown order.
+  Where the forge's reason means the first label of its subject in `seen.labels`,
+  line 9 names only that label, and another first label is a changed gap.
   The lander revisits held roots in rotation, even without an event.
   It waits `retry_seconds` after each attempt before trying the next root.
   If a retry cannot determine the visit, the next request still names the

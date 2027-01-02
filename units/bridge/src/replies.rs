@@ -89,8 +89,9 @@ impl Reads {
             }
         }
         // A list proves which names exist. The watch may still be behind
-        // on a replacement of an existing name, including a rebuild fence.
-        if !buckets.is_empty() && !self.unchanged(bus).await {
+        // on a replacement of an existing name, including a rebuild fence,
+        // and without a watch a list reads no known name again.
+        if !self.groups.is_empty() && !self.unchanged(bus).await {
             return false;
         }
         let known = index.known.lock().unwrap();
@@ -726,6 +727,24 @@ fn built(ask: &Value, body: &Value) -> bool {
     ends && scope(ask, body)
 }
 
+/// Whether `msg` is the word that the own `iterate` build of the implementor of `value`,
+/// or the tests planned with it, did not run (note.build.v2, note.test.v2). It answers
+/// no other ask.
+fn not_run(value: &Value, ask: &Value, msg: &Message) -> bool {
+    let (seat, body) = (&value["seat"], &msg.body);
+    let about = msg.env.about.as_ref().and_then(|a| a.head.as_deref());
+    let planned = msg.env.kind != "note.test"
+        || (body["kind"] == "custom" && ask["expected"].as_str().is_none_or(|e| e == "custom"));
+    seat["kind"] == "worker"
+        && seat["role"] == "impl"
+        && ask["kind"] == "build"
+        && body["purpose"] == "iterate"
+        && body["status"] == "not-run"
+        && about.is_some_and(|head| body["head"] == head)
+        && planned
+        && scope(ask, body)
+}
+
 /// A release pass states no failed test or step.
 fn clean(body: &Value) -> bool {
     body["tests"]["failed"] == 0
@@ -737,6 +756,29 @@ fn clean(body: &Value) -> bool {
                 .iter()
                 .all(|s| matches!(s["status"].as_str(), Some("pass" | "skipped")))
         })
+}
+
+/// What keeps a run that states a pass from being [`clean`].
+fn unclean(run: &Value) -> String {
+    let count = |key: &str| match run["tests"][key].as_u64() {
+        Some(n) => format!("{n} {key}"),
+        None => format!("no count of {key}"),
+    };
+    let counts = ["passed", "failed", "skipped"].map(count).join(", ");
+    let Some(steps) = run["steps"].as_array() else {
+        return format!("tests: {counts}; no steps");
+    };
+    let bad: Vec<_> = steps
+        .iter()
+        .filter(|s| !matches!(s["status"].as_str(), Some("pass" | "skipped")))
+        .map(|s| s["name"].as_str().unwrap_or("unnamed"))
+        .collect();
+    let steps = if bad.is_empty() {
+        "none".into()
+    } else {
+        bad.join(", ")
+    };
+    format!("tests: {counts}; steps that did not pass: {steps}")
 }
 
 fn tested(ask: &Value, body: &Value) -> bool {
@@ -913,8 +955,14 @@ pub(super) fn candidate(by: &Senders, value: &Value, ask: &Value, msg: &Message)
         ("debug" | "tests", "note.report") if env.v == 2 => unreported(ask, msg),
         ("debug" | "tests", "note.report") if env.v == 3 => refused(by, ask, msg),
         ("debug" | "tests", "note.report") => helper(ask, msg) && of_its_task(value, ask, msg),
+        ("build", "note.build") if env.v == 2 => {
+            by.host("builder", &env.sender).is_some() && not_run(value, ask, msg)
+        }
         ("build", "note.build") => {
             by.host("builder", &env.sender).is_some() && built(ask, &msg.body)
+        }
+        ("build" | "test", "note.test") if env.v == 2 => {
+            by.host("tester", &env.sender).is_some() && not_run(value, ask, msg)
         }
         ("build" | "test", "note.test") => {
             by.host("tester", &env.sender).is_some() && tested(ask, &msg.body) && one_head(ask, msg)
@@ -1057,8 +1105,8 @@ async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
 
-const BUILDS: &str = "doc.builder.build.";
-const RUNS: &str = "doc.tester.run.";
+pub(super) const BUILDS: &str = "doc.builder.build.";
+pub(super) const RUNS: &str = "doc.tester.run.";
 
 /// A build's or a run's record. None: there is none that its contract takes.
 async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
@@ -1194,6 +1242,18 @@ async fn succeeds(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<b
 /// again from the replaced one for this ask, or with what replaced that `fresh` in turn.
 /// No record links a build that was made again by hand, so [`sole`] decides between those.
 async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bool> {
+    follows_among(bus, of, origin, work, None).await
+}
+
+/// [`follows`], where `known` are the records of all that was tried at what `work` was
+/// asked, if the caller has read them.
+async fn follows_among(
+    bus: &Bus,
+    of: &str,
+    origin: &Value,
+    work: &Value,
+    known: Option<&[Value]>,
+) -> Result<bool> {
     if work["asked"] != origin["asked"] {
         return Ok(false);
     }
@@ -1231,7 +1291,10 @@ async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bo
             next.push(fresh);
         }
         // Two events can name one ask and one build. Only the same one is this work's.
-        let mut tries = kindred(bus, of, work).await?;
+        let mut tries = match known {
+            Some(known) => known.to_vec(),
+            None => kindred(bus, of, work).await?,
+        };
         tries.retain(|r| r["asked"] == work["asked"]);
         // Two attempts at this ask can have had the one result. It is asked again for one
         // of them, which answers for both.
@@ -1301,6 +1364,12 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     } else {
         index.listed(bus, of, &key).await?
     };
+    read_kin(bus, of, key, names).await
+}
+
+/// The records `names`, as far as they are of `key`. [`Reads`] keeps the group and each
+/// revision.
+async fn read_kin(bus: &Bus, of: &str, key: String, names: Vec<String>) -> Result<Vec<Value>> {
     let _ = READS.try_with(|reads| {
         reads
             .borrow_mut()
@@ -1327,7 +1396,170 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
 /// retry than `run`, and it comes before the builder publishes a link.
 async fn fenced(bus: &Bus, run: &Value) -> Result<bool> {
     let tries = kindred(bus, RUNS, run).await?;
-    Ok(tries.iter().any(|r| r["ready_rebuild"] == true))
+    Ok(has_fence(&tries))
+}
+
+fn has_fence(tries: &[Value]) -> bool {
+    tries.iter().any(|r| r["ready_rebuild"] == true)
+}
+
+/// A record that a result rests on and that no longer counts.
+struct Gone {
+    of: &'static str,
+    id: String,
+    why: Why,
+}
+
+enum Why {
+    /// There is no valid record.
+    Missing,
+    Replaced,
+    /// Another attempt is the one that answers.
+    Later,
+}
+
+/// The first work under a result of `build` that is not in force: the artifacts that `for`
+/// names, where `run` tested them, then the run and the build. A `fresh` can replace the
+/// work while a caller reads, so the records of the work itself are the last that are read.
+/// `last`: the run and the build have to be the last attempts too. Each is looked at whole
+/// before the next one is read, as the look at the attempts can take a while.
+async fn gone(bus: &Bus, build: &Value, run: Option<&str>, last: bool) -> Result<Option<Gone>> {
+    let build_id = build["id"].as_str().context("missing build id")?;
+    // A build's own failure stands whatever became of its artifacts, and no other reply
+    // follows it.
+    let artifact = run.and(build["for"].as_str());
+    let works = [
+        artifact.map(|id| (BUILDS, id, false)),
+        run.map(|id| (RUNS, id, last)),
+        Some((BUILDS, build_id, last)),
+    ];
+    for (of, id, last) in works.into_iter().flatten() {
+        let why = match record(bus, of, id).await? {
+            None => Why::Missing,
+            Some(now) if !in_force(bus, of, &now).await? => Why::Replaced,
+            Some(now)
+                if last && !(sole(bus, of, &now).await? && is_last(bus, of, &now).await?) =>
+            {
+                Why::Later
+            }
+            Some(_) => continue,
+        };
+        let id = id.to_owned();
+        return Ok(Some(Gone { of, id, why }));
+    }
+    Ok(None)
+}
+
+/// How often [`still_tested`] reads in all, where what it read changes meanwhile.
+pub(super) const READINGS: usize = 5;
+
+/// Refuse the Ready `draft` whose `tested` names a run that is no release pass of its
+/// head, or a run or a build that no longer counts, by the rules of its admission
+/// ([`worked`]). All that it read, the retries of each run included, is checked together
+/// at the end ([`Reads::current`]). Only a refusal that rests on current records stands.
+pub(super) async fn still_tested(bus: &Bus, draft: &Draft) -> Result<()> {
+    let Some(tested) = draft.body.get("tested") else {
+        return Ok(());
+    };
+    let head = draft.about.as_ref().and_then(|about| about.head.as_deref());
+    let head = head.context("a Ready with `tested` names no head")?;
+    for _ in 0..READINGS {
+        let (counts, reads) = tracked(tested_counts(bus, tested, head)).await;
+        if reads.current(bus).await {
+            return counts;
+        }
+    }
+    anyhow::bail!("the records of the Ready's test run are not known to be current")
+}
+
+/// One reading for [`still_tested`]. It takes the retries that the index has so far, which
+/// proves nothing until the reads are found to be current.
+async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
+    let id = |key: &str| tested[key].as_str().context("incomplete `tested`");
+    let (run_id, build_id) = (id("run")?, id("build")?);
+    let none =
+        |of: &str, id: &str| format!("the Ready rests on {of}{id}, which has no valid record");
+    let read = async |of: &str, id: &str| {
+        let found = record(bus, of, id).await?;
+        found.with_context(|| none(of, id))
+    };
+    let run = read(RUNS, run_id).await?;
+    ensure!(
+        run["build"] == build_id,
+        "test run {run_id} is not of build {build_id}"
+    );
+    let of_head = |what: &str, work: &Value| {
+        let of = work["head"].as_str().unwrap_or("no head");
+        ensure!(of == head, "{what} is of {of}, and the Ready is of {head}");
+        Ok(())
+    };
+    of_head(&format!("test run {run_id}"), &run)?;
+    let status = run["status"].as_str().unwrap_or("unknown");
+    ensure!(
+        status == "pass",
+        "test run {run_id} did not pass: its status is {status}"
+    );
+    ensure!(
+        clean(&run),
+        "test run {run_id} states a pass, and its results are not clean: {}",
+        unclean(&run)
+    );
+    ensure!(
+        run["kind"] == "release" && run["purpose"] == "ready",
+        "test run {run_id} is not the release run of a Ready build"
+    );
+    let source = match run["reused"]["from"].as_str() {
+        Some(from) => Some(read(RUNS, from).await?),
+        None => None,
+    };
+    let index = &bus.bound.kin;
+    let followed = index.known.lock().unwrap().followed;
+    let mut retries = Vec::new();
+    for run in std::iter::once(&run).chain(&source) {
+        let key = kin_of(run);
+        let names = if followed {
+            index.change(RUNS, |index| index.of(&key))
+        } else {
+            index.listed(bus, RUNS, &key).await?
+        };
+        let tries = read_kin(bus, RUNS, key, names).await?;
+        ensure!(
+            !has_fence(&tries),
+            "test run {run_id} no longer counts: its build is made again"
+        );
+        retries.push(tries);
+    }
+    let build = read(BUILDS, build_id).await?;
+    of_head(&format!("build {build_id}"), &build)?;
+    let status = build["status"].as_str().unwrap_or("unknown");
+    ensure!(
+        status == "pass",
+        "build {build_id} did not pass: its status is {status}"
+    );
+    ensure!(
+        build["purpose"] == "ready",
+        "build {build_id} is not a Ready build"
+    );
+    let (event, request) = (&run["asked"]["event"], &build["asked"]["request"]["body"]);
+    ensure!(
+        restates(&run, event, &build) && frozen(event, request, &build),
+        "test run {run_id} is not the one that build {build_id} was to have"
+    );
+    if let Some(Gone { of, id, why }) = gone(bus, &build, Some(run_id), false).await? {
+        let what = if of == RUNS { "test run" } else { "build" };
+        match why {
+            Why::Missing => anyhow::bail!(none(of, &id)),
+            Why::Replaced => anyhow::bail!("{what} {id} no longer counts: it was replaced"),
+            Why::Later => anyhow::bail!("{what} {id} no longer counts: another attempt does"),
+        }
+    }
+    // The first are those of the run itself.
+    ensure!(
+        sole_among(bus, RUNS, &run, &retries[0]).await?,
+        "test run {run_id} no longer counts alone: another attempt at it has a result of its \
+         own, or is to have one"
+    );
+    Ok(())
 }
 
 /// Whether no other finished attempt at what `work` was asked is in force with a
@@ -1335,18 +1567,24 @@ async fn fenced(bus: &Bus, run: &Value) -> Result<bool> {
 /// whichever note comes first, and so do two runs of one event. Each attempt that was
 /// replaced has to lead to `work` as well: until its successor has ended, no other is it.
 async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
+    sole_among(bus, of, work, &kindred(bus, of, work).await?).await
+}
+
+/// [`sole`], where `others` are the records of all that was tried at what `work` was asked.
+async fn sole_among(bus: &Bus, of: &str, work: &Value, others: &[Value]) -> Result<bool> {
     let result = |r: &Value| {
         let id = r["reused"]["from"].as_str().or(r["id"].as_str());
         id.map(str::to_owned)
     };
-    let others = kindred(bus, of, work).await?;
     // A retry can have a different run id. A fence voids every result
     // for this ask and build, including before Builder publishes the link.
     if of == RUNS && others.iter().any(|r| r["ready_rebuild"] == true) {
         return Ok(false);
     }
     for other in others.iter().filter(|r| r["asked"] == work["asked"]) {
-        if replacement(bus, of, other).await?.is_some() && !follows(bus, of, other, work).await? {
+        if replacement(bus, of, other).await?.is_some()
+            && !follows_among(bus, of, other, work, Some(others)).await?
+        {
             return Ok(false);
         }
         if matches!(other["status"].as_str(), Some("pass" | "fail"))
@@ -1411,7 +1649,8 @@ pub(super) async fn still_given_up(bus: &Bus, value: &Value, msg: &Message, ids:
 
 /// Whether the work that `ask` waits for is over with no result: every attempt
 /// at it was stopped or not run, and none is under way. No reply is sent for
-/// such work. A record that cannot be read proves nothing.
+/// such work, unless the last attempt says that a note is owed: that note ends the
+/// wait (hgl-ai#7373). A record that cannot be read proves nothing.
 pub(super) async fn fruitless(bus: &Bus, value: &Value, ask: &Value) -> bool {
     match over_without_result(bus, value, ask).await {
         Ok(over) => over,
@@ -1436,7 +1675,7 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
     let tries = attempts(bus, of, &first, ours).await?;
     let mut passed = tries.iter().filter(|r| !without_result(r));
     let Some(build) = passed.next() else {
-        return Ok(!tries.is_empty());
+        return Ok(!tries.is_empty() && !owes_note(of, &tries));
     };
     // A build that passed is no reply where its tests are awaited.
     let mut row = ask.clone();
@@ -1456,9 +1695,49 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
     };
     let runs = attempts(bus, RUNS, &tested, ours).await?;
     Ok(!runs.is_empty()
+        && !owes_note(RUNS, &runs)
         && runs
             .iter()
             .all(|r| without_result(r) && r["ready_rebuild"] != true))
+}
+
+/// Whether the last of `tries`, which have all ended, says that its service sends
+/// note.build.v2 or note.test.v2 for it. It does not say whether the note is out. Where
+/// the last is not known, any that can be it counts.
+fn owes_note(of: &str, tries: &[Value]) -> bool {
+    let mut owing = tries.iter().filter(|r| r["note_owed"] == true);
+    owing.any(|r| !tries.iter().any(|next| came_after(of, next, r)))
+}
+
+/// Whether the records show that the attempt `next` began after `old` had ended. A run
+/// names the one that it retries. A build has its place in the hub's events from when it
+/// was accepted, which a move to another host keeps (`stamp` in units/builder/src/service.rs).
+/// A record can be written again long after its end, and each host has its own clock, so
+/// neither a revision nor a time says it.
+fn came_after(of: &str, next: &Value, old: &Value) -> bool {
+    if of != BUILDS {
+        return next["retry_of"].is_string() && next["retry_of"] == old["id"];
+    }
+    let place = |r: &Value| {
+        let evt: Time = serde_json::from_value(r["admitted"]["evt"].clone()).ok()?;
+        Some((evt, r["admitted"]["seen"].as_u64()?))
+    };
+    place(old).is_some_and(|old| place(next).is_some_and(|next| next > old))
+}
+
+/// Whether no later attempt at what `work` was asked is in force. For work without a
+/// result, every other one ended so and is known not to be the last. Beside a build that
+/// passed, none is under way: [`sole`] judges the results.
+async fn is_last(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
+    let tries = attempts(bus, of, work, |_| true).await?;
+    let here = tries.iter().any(|r| r["id"] == work["id"]);
+    let mut others = tries.iter().filter(|r| r["id"] != work["id"]);
+    if without_result(work) {
+        let earlier = |r: &Value| tries.iter().any(|next| came_after(of, next, r));
+        return Ok(here && !earlier(work) && others.all(|r| without_result(r) && earlier(r)));
+    }
+    let ended = |r: &Value| matches!(r["status"].as_str(), Some("pass" | "fail"));
+    Ok(here && others.all(|r| without_result(r) || ended(r)))
 }
 
 /// The records of what `work` was asked that `ours` takes, less those that a
@@ -1877,12 +2156,16 @@ fn result_fields(record: &Value) -> Value {
 async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
     let body = &msg.body;
     let test = msg.env.kind == "note.test";
-    let contract = if test {
-        "note.test.v1"
-    } else {
-        "note.build.v1"
+    // The second version says that the work did not run, and has no result.
+    let unrun = msg.env.v == 2;
+    let contract = match (test, msg.env.v) {
+        (false, 1) => "note.build.v1",
+        (false, 2) => "note.build.v2",
+        (true, 1) => "note.test.v1",
+        (true, 2) => "note.test.v2",
+        _ => return Ok(None),
     };
-    if msg.env.v != 1 || bus.check(contract, body).is_err() {
+    if bus.check(contract, body).is_err() {
         return Ok(None);
     }
     // A release pass is clean in the run's own record too.
@@ -1914,6 +2197,15 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     let Some(build) = record(bus, BUILDS, build_id).await? else {
         return Ok(None);
     };
+    // The author is told why, so the reason has to be the one on record.
+    let ended = run.as_ref().unwrap_or(&build);
+    if unrun
+        && ["reason", "not_run_cause"]
+            .iter()
+            .any(|key| ended[*key] != body[*key])
+    {
+        return Ok(None);
+    }
     // A direct test may run another seat's build: its wait is for the run.
     if !(direct || targets(&build, value))
         || !targets(body, value)
@@ -2062,30 +2354,11 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     if build.get("for") != selector {
         return Ok(None);
     }
-    // A test ran the artifacts that `for` names. A build's own failure stands
-    // whatever became of them, and no other reply follows it.
-    if test && let Some(named) = build["for"].as_str() {
-        let Some(artifact) = record(bus, BUILDS, named).await? else {
-            return Ok(None);
-        };
-        if !in_force(bus, BUILDS, &artifact).await? {
-            return Ok(None);
-        }
-    }
-    // The reads above take time, and a `fresh` can replace the work in it. So the
-    // records of the work itself are the last that are read.
+    // The reads above take time. A later attempt at work that did not run has a reply of
+    // its own.
     let run_id = run.as_ref().map(|_| named);
-    for (of, id) in run_id
-        .map(|id| (RUNS, id))
-        .into_iter()
-        .chain([(BUILDS, build_id)])
-    {
-        let Some(now) = record(bus, of, id).await? else {
-            return Ok(None);
-        };
-        if !in_force(bus, of, &now).await? {
-            return Ok(None);
-        }
+    if gone(bus, &build, run_id, unrun).await?.is_some() {
+        return Ok(None);
     }
     // An older row recovers its scope from the request, omitted selectors too.
     let mut row = ask.clone();
@@ -2093,9 +2366,11 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         plan(&mut row, ask["kind"].as_str().unwrap_or_default(), &request);
     }
     row["ref"] = json!(work);
-    row["result"] = json!({"build":result_fields(&build)});
-    if let Some(run) = &run {
-        row["result"]["test"] = result_fields(run);
+    if !unrun {
+        row["result"] = json!({"build":result_fields(&build)});
+        if let Some(run) = &run {
+            row["result"]["test"] = result_fields(run);
+        }
     }
     Ok(candidate(&bus.senders, value, &row, msg).then_some(row))
 }
@@ -2265,7 +2540,7 @@ pub(super) fn outstanding(value: &Value) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const H1: &str = "1111111111111111111111111111111111111111";
@@ -2693,7 +2968,7 @@ mod tests {
             let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
             Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap()
         };
-        for v in [1, 2] {
+        for v in [1, 3] {
             let msg = note(v);
             let of = ("doc.bridge.seat.control.desk", &value);
             let found = admit(&bus, of, None, &msg).await.unwrap();
@@ -2702,10 +2977,21 @@ mod tests {
         assert!(!memory.refused_reads().is_empty());
     }
 
-    const FIRST: &str = "20261217-000000-aaaaaa";
-    const LATER: &str = "20261217-010000-bbbbbb";
-    const STRAY: &str = "20261217-020000-cccccc";
+    pub const FIRST: &str = "20261217-000000-aaaaaa";
+    pub const LATER: &str = "20261217-010000-bbbbbb";
+    pub const STRAY: &str = "20261217-020000-cccccc";
     const OF: &str = "doc.bridge.seat.control.desk";
+
+    /// Write a record under `of` on the connection of the unit that has it.
+    pub async fn upsert(hub: &dyn Hub, of: &str, record: &Value) {
+        let name = format!("{of}{}", record["id"].as_str().unwrap());
+        let old = hub.doc_get(&name).await.unwrap().map(|doc| doc.revision);
+        let put = match old {
+            Some(old) => hub.doc_update(&name, record.clone(), old).await,
+            None => hub.doc_create(&name, record.clone()).await,
+        };
+        put.unwrap();
+    }
 
     /// A bridge with the hub of the builder's and the tester's records.
     struct Rig {
@@ -2743,13 +3029,7 @@ mod tests {
             } else {
                 &self.builder
             };
-            let name = format!("{of}{}", record["id"].as_str().unwrap());
-            let old = hub.doc_get(&name).await.unwrap().map(|doc| doc.revision);
-            let put = match old {
-                Some(old) => hub.doc_update(&name, record.clone(), old).await,
-                None => hub.doc_create(&name, record.clone()).await,
-            };
-            put.unwrap();
+            upsert(&**hub, of, record).await;
         }
 
         /// The work that the reply is proven to be of.
@@ -2763,7 +3043,7 @@ mod tests {
         json!({"seat":{"kind":"control","name":"desk"}})
     }
 
-    fn changed(value: &Value, change: impl FnOnce(&mut Value)) -> Value {
+    pub fn changed(value: &Value, change: impl FnOnce(&mut Value)) -> Value {
         let mut next = value.clone();
         change(&mut next);
         next
@@ -2805,14 +3085,14 @@ mod tests {
     }
 
     /// The release tests `id` of the seat's Ready build.
-    fn release(id: &str) -> Value {
+    pub fn release(id: &str) -> Value {
         let event = json!({"kind":"evt.builder.built","id":"built-1","build":FIRST,
             "purpose":"ready","unit":"demo","ask":"ask-a","worktree_trigger":"full",
             "notify":"desk"});
         run(id, "release", "ready", json!({"event":event}))
     }
 
-    fn ready_build() -> Value {
+    pub fn ready_build() -> Value {
         changed(&build(FIRST, "ready"), |b| {
             b["test"] = json!({"release":true});
             b["asked"]["request"]["body"]["test"] = json!({"release":true});
@@ -4274,6 +4554,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_validation_without_the_index_sees_a_fence_written_during_its_list() {
+        for fenced in [false, true] {
+            let rig = Rig::new();
+            let run = direct(LATER, LATER);
+            let mut known = changed(&run, |r| {
+                r["id"] = json!(STRAY);
+                r["status"] = json!("stopped");
+            });
+            rig.put(RUNS, &run).await;
+            rig.put(RUNS, &known).await;
+            let (clear, reads) = tracked(sole(&rig.bus, RUNS, &run)).await;
+            assert!(clear.unwrap());
+            let list = rig.memory.gate(&format!("keys:{RUNS}"));
+            let check = reads.current(&rig.bus);
+            tokio::pin!(check);
+            tokio::select! {
+                () = list.reached() => {}
+                _ = &mut check => panic!("missed the last list"),
+            }
+            if fenced {
+                known["ready_rebuild"] = json!(true);
+                rig.put(RUNS, &known).await;
+            }
+            list.open();
+            assert_eq!(check.await, !fenced);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_list_grant_does_not_certify_an_old_competitor_revision() {
         use kit::Clock;
         let rig = Rig::new();
@@ -4597,5 +4906,316 @@ mod tests {
         assert_eq!(trigger(&pull(true)), trigger(&pull(true)));
         assert_ne!(trigger(&pull(true)), trigger(&pull(false)));
         assert_ne!(trigger(&pull(true)), trigger(&json!({})));
+    }
+
+    /// An example of the contracts, by its path without the ending.
+    fn example(path: &str) -> Value {
+        let path = format!("../../contracts/{path}.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn message(value: &Value) -> Message {
+        let bytes = serde_json::to_vec(value).unwrap();
+        Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap()
+    }
+
+    /// An implementor whose own `iterate` build, or its planned tests, did not run: the
+    /// seat's document, the record that ended so and the service's word of it.
+    struct Unrun {
+        rig: Rig,
+        card: Value,
+        record: Value,
+        word: Value,
+    }
+
+    impl Unrun {
+        async fn new(of: &'static str) -> Self {
+            let rig = Rig::new();
+            let (wait, record, word) = if of == RUNS {
+                let build = "builder/doc.builder.build.v2.examples/ok/iterate-tests-planned";
+                rig.put(BUILDS, &example(build)).await;
+                (
+                    "wait-iterate-tests-note-owed",
+                    "tester/doc.tester.run.v2.examples/ok/iterate-note-owed",
+                    "roles/note.test.v2.examples/ok/no-tester",
+                )
+            } else {
+                (
+                    "wait-iterate-build-note-owed",
+                    "builder/doc.builder.build.v2.examples/ok/iterate-note-owed",
+                    "roles/note.build.v2.examples/ok/no-builder",
+                )
+            };
+            let card = example(&format!("bridge/doc.bridge.seat.v3.examples/ok/{wait}"));
+            let (record, word) = (example(record), example(word));
+            rig.put(of, &record).await;
+            Self {
+                rig,
+                card,
+                record,
+                word,
+            }
+        }
+
+        fn ask(&self) -> &Value {
+            &self.card["asks"][0]
+        }
+
+        async fn takes(&self, card: &Value, word: &Value) -> bool {
+            let found = prove(&self.rig.bus, card, &card["asks"][0], &message(word)).await;
+            found.unwrap().is_some()
+        }
+
+        /// The word of the attempt `id`.
+        fn word_of(&self, id: &str) -> Value {
+            changed(&self.word, |w| w["body"]["id"] = json!(id))
+        }
+
+        async fn given_up(&self) -> bool {
+            fruitless(&self.rig.bus, &self.card, self.ask()).await
+        }
+    }
+
+    /// The `assign` lies before the note in the stream, and the author gets the reason first.
+    #[tokio::test(start_paused = true)]
+    async fn an_assign_waits_for_the_word_that_is_owed() {
+        for of in [BUILDS, RUNS] {
+            for owed in [true, false] {
+                let mut at = Unrun::new(of).await;
+                if !owed {
+                    at.record.as_object_mut().unwrap().remove("note_owed");
+                    at.rig.put(of, &at.record).await;
+                }
+                at.card["bindings"][0]["host"] = json!("one");
+                let (bus, name) = (&at.rig.bus, "worker.impl.demo.7");
+                let key = seat::document(name);
+                bus.hub.doc_create(&key, at.card.clone()).await.unwrap();
+                let admission = WorkerAdmission::new(&at.rig, bus, name).await;
+                let assign = message(&json!({"env":{"id":"assign-1","kind":"note.assign","v":1,
+                    "time":"20261221T085900Z","sender":"coordinator",
+                    "about":{"repo":"demo","issue":7},"to_parts":at.card["seat"]},
+                    "body":{"text":"work"}}));
+                if owed {
+                    let (begun, _) = admission.begin(&assign, None).await;
+                    assert!(matches!(begun, work::Begun::Unproven), "{of}");
+                    let doc = bus.hub.doc_get(&key).await.unwrap().unwrap();
+                    assert_eq!(doc.value, at.card, "{of}");
+
+                    let (begun, job) = admission.begin(&message(&at.word), None).await;
+                    assert!(matches!(begun, work::Begun::Started), "{of}");
+                    let matched = &job.request["notes"][0]["matched"];
+                    assert_eq!(matched["id"], at.ask()["id"]);
+                    assert_eq!(matched["ref"], at.ask()["ref"]);
+                    assert_eq!(matched["purpose"], "iterate");
+                    assert!(matched.get("result").is_none(), "{matched}");
+                    let doc = bus.hub.doc_get(&key).await.unwrap().unwrap();
+                    assert_eq!(outstanding(&doc.value), json!([]), "{of}");
+                    let idle = changed(&doc.value, |d| {
+                        d.as_object_mut().unwrap().remove("turn");
+                    });
+                    bus.hub.doc_update(&key, idle, doc.revision).await.unwrap();
+                }
+                let (begun, job) = admission.begin(&assign, None).await;
+                assert!(matches!(begun, work::Begun::Started), "{of} {owed}");
+                assert!(job.request["notes"][0].get("matched").is_none());
+                let doc = bus.hub.doc_get(&key).await.unwrap().unwrap();
+                assert_eq!(outstanding(&doc.value), json!([]), "{of} {owed}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_word_that_does_not_fit_its_wait_leaves_it() {
+        const OTHER: &str = "2222222222222222222222222222222222222222";
+        for of in [BUILDS, RUNS] {
+            let at = Unrun::new(of).await;
+            assert!(at.takes(&at.card, &at.word).await, "{of}");
+            for (at_env, key) in [("/env/about", "head"), ("/env", "about")] {
+                let word = changed(&at.word, |w| {
+                    let holds = w.pointer_mut(at_env).unwrap().as_object_mut().unwrap();
+                    holds.remove(key).unwrap();
+                });
+                assert!(!at.takes(&at.card, &word).await, "{of} without {key}");
+            }
+            let sender = if of == RUNS { "builder" } else { "tester" };
+            for (path, value) in [
+                ("/env/sender", json!(sender)),
+                ("/env/v", json!(1)),
+                ("/env/v", json!(3)),
+                ("/env/about/ask", json!("ask-other")),
+                ("/env/about/head", json!(OTHER)),
+                ("/env/to_parts/role", json!("review")),
+                ("/body/id", json!(LATER)),
+                ("/body/head", json!(OTHER)),
+                ("/body/platform", json!("macos")),
+                ("/body/arch", json!("aarch64")),
+                ("/body/reason", json!("another reason")),
+                ("/body/not_run_cause", json!("ended")),
+                ("/body/status", json!("stopped")),
+                ("/body/purpose", json!("ready")),
+            ] {
+                let word = changed(&at.word, |w| *w.pointer_mut(path).unwrap() = value.clone());
+                assert!(!at.takes(&at.card, &word).await, "{of} {path} {value}");
+            }
+            for (path, value) in [
+                ("/asks/0/purpose", json!("ready")),
+                ("/asks/0/kind", json!("test")),
+                ("/asks/0/ref", json!(LATER)),
+                ("/seat/role", json!("review")),
+            ] {
+                let card = changed(&at.card, |c| *c.pointer_mut(path).unwrap() = value.clone());
+                // The word is to that seat, so the address alone does not refuse it.
+                let word = changed(&at.word, |w| w["env"]["to_parts"] = card["seat"].clone());
+                assert!(!at.takes(&card, &word).await, "{of} {path} {value}");
+            }
+            // What the record says now.
+            for status in ["running", "stopped", "fail"] {
+                let now = changed(&at.record, |r| r["status"] = json!(status));
+                at.rig.put(of, &now).await;
+                assert!(!at.takes(&at.card, &at.word).await, "{of} {status}");
+            }
+        }
+    }
+
+    /// What `next` says of its coming after `old`, as its service writes it.
+    fn place_after(of: &str, next: &mut Value, old: &Value) {
+        if of == RUNS {
+            next["retry_of"] = old["id"].clone();
+        } else {
+            let seen = old["admitted"]["seen"].as_u64().unwrap();
+            next["admitted"] = json!({"evt":old["admitted"]["evt"],"seen":seen + 5});
+        }
+    }
+
+    /// The coordinator asked again before the word was taken. The id of the later attempt
+    /// is the lower one: no host's clock says which is the last. Nor does the last write:
+    /// a service writes to the record of an attempt that is long over.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_word_of_the_last_attempt_ends_the_wait() {
+        for of in [BUILDS, RUNS] {
+            for first_owes in [true, false] {
+                let mut at = Unrun::new(of).await;
+                at.record["admitted"] = json!({"evt":"2026-12-01T00:00:00.5Z","seen":98});
+                if !first_owes {
+                    at.record.as_object_mut().unwrap().remove("note_owed");
+                }
+                at.rig.put(of, &at.record).await;
+                let first = at.record.clone();
+                let again = "20261201-000000-aaaaaa";
+                let next = changed(&first, |r| {
+                    r["id"] = json!(again);
+                    r["note_owed"] = json!(true);
+                    place_after(of, r, &first);
+                });
+                let running = changed(&next, |r| r["status"] = json!("running"));
+                at.rig.put(of, &running).await;
+                assert!(!at.takes(&at.card, &at.word).await, "{of}: under way");
+                assert!(!at.given_up().await, "{of}: under way");
+
+                at.rig.put(of, &next).await;
+                let rewritten = changed(&first, |r| r["published"] = json!(true));
+                for late in [false, true] {
+                    if late {
+                        at.rig.put(of, &rewritten).await;
+                    }
+                    let case = format!("{of} first owes: {first_owes}, written late: {late}");
+                    assert!(!at.takes(&at.card, &at.word).await, "{case}");
+                    assert!(at.takes(&at.card, &at.word_of(again)).await, "{case}");
+                    assert!(!at.given_up().await, "{case}");
+                }
+
+                // The last one owes none, as from a service that does not send it yet.
+                let silent = changed(&next, |r| {
+                    r.as_object_mut().unwrap().remove("note_owed");
+                });
+                at.rig.put(of, &silent).await;
+                at.rig.put(of, &first).await;
+                assert!(at.given_up().await, "{of}: none is owed");
+
+                let passed = changed(&next, |r| r["status"] = json!("pass"));
+                at.rig.put(of, &passed).await;
+                assert!(!at.takes(&at.card, &at.word).await, "{of}: a result");
+            }
+        }
+    }
+
+    /// The look at the run's other attempts can take a while, and the build is read after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_whose_source_goes_while_the_runs_are_listed_ends_no_wait() {
+        let mut lists = 0;
+        loop {
+            let at = Unrun::new(RUNS).await;
+            let id = at.record["build"].as_str().unwrap();
+            let build = record(&at.rig.bus, BUILDS, id).await.unwrap().unwrap();
+            let source = changed(&build, |b| {
+                b["id"] = json!(LATER);
+                b["asked"]["request"]["env"]["id"] = json!("other");
+            });
+            let reused = json!({"from":LATER,"host":build["host"],"how":"pass"});
+            at.rig.put(BUILDS, &source).await;
+            let borrower = changed(&build, |b| b["reused"] = reused);
+            at.rig.put(BUILDS, &borrower).await;
+            let point = format!("keys:{RUNS}");
+            let mut list = at.rig.memory.gate(&point);
+            let takes = at.takes(&at.card, &at.word);
+            tokio::pin!(takes);
+            let mut taken = None;
+            for n in 0..=lists {
+                tokio::select! {
+                    () = list.reached() => {}
+                    found = &mut takes => {
+                        taken = Some(found);
+                        break;
+                    }
+                }
+                if n < lists {
+                    let next = at.rig.memory.gate(&point);
+                    std::mem::replace(&mut list, next).open();
+                }
+            }
+            if let Some(taken) = taken {
+                assert!(taken, "the source stayed");
+                break;
+            }
+            let name = format!("{BUILDS}{LATER}");
+            let doc = at.rig.builder.doc_get(&name).await.unwrap().unwrap();
+            let gone = at.rig.builder.doc_delete(&name, doc.revision).await;
+            gone.unwrap();
+            list.open();
+            assert!(!takes.await, "gone at list {lists}");
+            lists += 1;
+        }
+        assert!(lists > 0);
+    }
+
+    /// Where the records do not show which attempt is the last, neither word is taken, and
+    /// an `assign` does not end the wait past a word that is owed.
+    #[tokio::test(start_paused = true)]
+    async fn of_attempts_in_no_known_order_none_is_the_last() {
+        for of in [BUILDS, RUNS] {
+            let at = Unrun::new(of).await;
+            let twin = changed(&at.record, |r| r["id"] = json!(LATER));
+            at.rig.put(of, &twin).await;
+            assert!(!at.takes(&at.card, &at.word).await, "{of}");
+            assert!(!at.takes(&at.card, &at.word_of(LATER)).await, "{of}");
+            assert!(!at.given_up().await, "{of}");
+        }
+    }
+
+    #[test]
+    fn a_build_comes_after_by_its_place_in_the_hubs_events() {
+        let build = |evt: &str, seen: u64| json!({"admitted":{"evt":evt,"seen":seen}});
+        let old = build("2026-12-01T00:00:00Z", 98);
+        for (next, after) in [
+            (build("2026-12-01T00:00:00Z", 103), true),
+            (build("2026-12-01T00:00:00Z", 98), false),
+            (build("2026-12-01T00:00:00Z", 9), false),
+            // The stream was made again, and counts from the start.
+            (build("2026-12-01T00:00:00.5Z", 3), true),
+            (json!({}), false),
+        ] {
+            assert_eq!(came_after(BUILDS, &next, &old), after, "{next}");
+            assert!(!came_after(BUILDS, &old, &json!({})));
+        }
     }
 }

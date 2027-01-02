@@ -98,6 +98,151 @@ async fn handoff_retry_and_verdict_replay_after_a_gap_and_interrupted_write() {
     assert_eq!(picture(&c).await, snapshots[5]);
 }
 
+const IMPL: &str = "doc.state.seat.worker.impl.demo.7";
+
+fn merged() -> [Value; 2] {
+    [
+        example("evt.builder.built.v4", "ready-merged"),
+        example("evt.tester.verdict.v2", "ready-merged"),
+    ]
+}
+
+/// The verdict with another value in each field that has to match the build.
+fn mismatches(verdict: &Value) -> Vec<Value> {
+    let other = json!("3".repeat(40));
+    let fields = ["build", "head", "base_sha", "tree"];
+    let wrong = fields.map(|field| {
+        let mut v = verdict.clone();
+        v["body"][field] = other.clone();
+        match field {
+            "build" => v["body"][field] = json!("20261220-020100-ab0009"),
+            // The envelope agrees, so only the build can refute it.
+            "head" => v["env"]["about"][field] = other.clone(),
+            _ => {}
+        }
+        v
+    });
+    wrong.into()
+}
+
+#[tokio::test]
+async fn only_the_verdict_of_the_merged_ready_ends_its_wait_also_after_a_replay() {
+    let [pass, verdict] = merged();
+    let mut failed = verdict.clone();
+    failed["body"]["status"] = json!("fail");
+    failed["body"]["word"] = json!("fail");
+    for last in [&verdict, &failed] {
+        let mut events = vec![seat(&pass), pass.clone()];
+        events.extend(mismatches(&verdict));
+        events.push(last.clone());
+        // It compares the live picture with a restart and a replay at each step.
+        let states = replay_steps(&events).await;
+        let (end, waiting) = states[1..].split_last().unwrap();
+        for (n, state) in waiting.iter().enumerate() {
+            assert_eq!(state[IMPL]["waits"]["on"], "test", "{n}");
+            assert_eq!(state[IMPL]["waits"]["result"], "running", "{n}");
+        }
+        assert!(end[IMPL]["waits"].is_null());
+        assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_counts_only_once_its_build_is_seen() {
+    let [pass, verdict] = merged();
+    let stop = test_retry(&pass);
+    for stopped in [false, true] {
+        let mut early = vec![seat(&pass)];
+        early.extend(stopped.then(|| stop.clone()));
+        let first = early.len();
+        let open = if stopped { "not-run" } else { "running" };
+
+        // Only verdicts of another checkout came before the build.
+        let mut events = early.clone();
+        events.extend(mismatches(&verdict));
+        let built = events.len();
+        events.extend([pass.clone(), verdict.clone()]);
+        let states = replay_steps(&events).await;
+        for state in &states[first..built] {
+            assert_eq!(state[IMPL]["waits"]["result"] == "not-run", stopped);
+        }
+        assert_eq!(states[built][IMPL]["waits"]["result"], open);
+        assert!(states[built + 1][IMPL]["waits"].is_null());
+
+        // The right one came before it, and is used when the build comes.
+        let mut events = early;
+        events.extend([verdict.clone(), pass.clone()]);
+        let states = replay_steps(&events).await;
+        let waits = &states[first][IMPL]["waits"];
+        assert_eq!(waits["result"] == "not-run", stopped, "{waits}");
+        let end = &states[first + 1];
+        assert!(end[IMPL]["waits"].is_null(), "{}", end[IMPL]["waits"]);
+        assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn an_early_verdict_counts_after_the_build_that_an_ask_waits_for() {
+    let [pass, verdict] = merged();
+    // The ask waits for a build again, or for the test of an older build.
+    let stopped = retry(&pass);
+    let mut older = pass.clone();
+    older["body"]["id"] = json!("20261220-010000-ab0008");
+    let mut fresh = pass.clone();
+    fresh["body"]["replaces"] = older["body"]["id"].clone();
+    for (before, build, on) in [(stopped, pass, "build"), (older, fresh, "test")] {
+        let mut early = vec![seat(&build), before];
+        early.extend(mismatches(&verdict));
+        for right in [false, true] {
+            let mut events = early.clone();
+            events.extend(right.then(|| verdict.clone()));
+            let built = events.len();
+            events.extend([build.clone(), verdict.clone()]);
+            let states = replay_steps(&events).await;
+            for state in &states[1..built] {
+                assert_eq!(state[IMPL]["waits"]["on"], on);
+            }
+            let waits = &states[built][IMPL]["waits"];
+            assert_eq!(waits.is_null(), right, "{on}: {waits}");
+            if !right {
+                assert_eq!(waits["on"], "test");
+                assert_eq!(waits["result"], "running");
+            }
+            let end = &states[built + 1];
+            assert!(end[IMPL]["waits"].is_null(), "{on}");
+            assert_eq!(end["doc.state.task.demo.7"]["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_build_of_an_ended_ask_opens_no_wait_after_an_early_verdict() {
+    let [pass, verdict] = merged();
+    let [start, _] = assign_turn_seven();
+    for early in mismatches(&verdict).into_iter().skip(1).chain([verdict]) {
+        let events = [seat(&pass), early, start.clone(), pass.clone()];
+        let states = replay_steps(&events).await;
+        assert!(states[3][IMPL]["waits"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_of_the_head_alone_ends_its_wait_and_not_that_of_a_merged_ready() {
+    let alone = example("evt.builder.built.v4", "ready-head-alone");
+    let mut with_tree = alone.clone();
+    with_tree["body"]["tree"] = json!("2".repeat(40));
+    let [pass, _] = merged();
+    for (pass, ends) in [(alone, true), (with_tree, true), (pass, false)] {
+        let mut verdict = example("evt.tester.verdict.v2", "ready-head-alone");
+        verdict["env"]["about"] = pass["env"]["about"].clone();
+        verdict["body"]["build"] = pass["body"]["id"].clone();
+        let states = replay_steps(&[seat(&pass), pass, verdict]).await;
+        assert_eq!(states[1][IMPL]["waits"]["result"], "running");
+        let waits = &states[2][IMPL]["waits"];
+        assert_eq!(waits.is_null(), ends, "{waits}");
+    }
+}
+
 #[tokio::test]
 async fn same_task_asks_survive_other_seats_late_failures_and_gates() {
     let (_, c) = context();
@@ -1748,4 +1893,233 @@ async fn a_build_with_a_malformed_seat_is_still_refused() {
         ));
     }
     assert_eq!(picture(&c).await, before);
+}
+
+/// The author's own build, or its planned test, that did not run.
+fn author_stop(on: &str, work: &str, ask: &str) -> Value {
+    let mut v = report_seven(on, work, ask);
+    v["env"]["about"]["issue"] = json!(12);
+    v["body"]["notify_parts"]["issue"] = json!(12);
+    v["body"]["purpose"] = json!("iterate");
+    v
+}
+
+/// The start and the end of the turn that the note on `work` began.
+fn stop_turn(on: &str, work: &str, ask: Option<&str>) -> [Value; 2] {
+    let from = if on == "test" { "tester" } else { "builder" };
+    let [_, start, end] = worker_turn(on, from);
+    [start, end].map(|mut v| {
+        v["body"]["notes"][0]["id"] = json!(format!("{on}-{work}"));
+        if let Some(ask) = ask {
+            v["env"]["about"]["ask"] = json!(ask);
+        }
+        v
+    })
+}
+
+const AUTHOR: [&str; 2] = ["seat.worker.impl.demo.12", "task.demo.12"];
+const STOPPED: [&str; 2] = ["20261220-100000-ab0001", "20261220-100100-ab0002"];
+
+#[tokio::test]
+async fn the_admitted_note_of_an_authors_stopped_work_ends_its_wait() {
+    for on in ["build", "test"] {
+        // The turn may name no ask, and its end may be the first that is read.
+        for (ask, end_only) in [(Some("one"), false), (None, false), (Some("one"), true)] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let stop = author_stop(on, STOPPED[0], "one");
+            let [start, end] = stop_turn(on, STOPPED[0], ask);
+            apply(&p, &c, seat(&stop), 1).await;
+            apply(&p, &c, stop.clone(), 2).await;
+            assert_eq!(get(&c, AUTHOR[0]).await["waits"]["result"], "not-run");
+            assert_eq!(get(&c, AUTHOR[1]).await["state"]["for"], on);
+            if !end_only {
+                apply(&p, &c, start, 3).await;
+                assert!(get(&c, AUTHOR[0]).await.get("waits").is_none(), "{on}");
+            }
+            apply(&p, &c, end.clone(), 4).await;
+            for doc in AUTHOR {
+                assert!(get(&c, doc).await.get("waits").is_none(), "{on} {doc}");
+            }
+            assert_replays(&c, &end, 4).await;
+            // Its report again starts no wait.
+            apply(&p, &c, stop, 5).await;
+            for doc in AUTHOR {
+                assert!(get(&c, doc).await.get("waits").is_none(), "{on} {doc}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_note_of_earlier_stopped_work_leaves_the_newer_wait() {
+    for on in ["build", "test"] {
+        let key = if on == "test" { "run_id" } else { "build_id" };
+        // Another attempt at the same ask, and a new ask.
+        for newer in ["one", "two"] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let first = author_stop(on, STOPPED[0], "one");
+            let second = author_stop(on, STOPPED[1], newer);
+            let [start, end] = stop_turn(on, STOPPED[0], Some("one"));
+            apply(&p, &c, seat(&first), 1).await;
+            apply(&p, &c, first, 2).await;
+            apply(&p, &c, second, 3).await;
+            apply(&p, &c, start, 4).await;
+            apply(&p, &c, end.clone(), 5).await;
+            // Once more as a later event, and then the same delivery again.
+            apply(&p, &c, end.clone(), 6).await;
+            assert_replays(&c, &end, 6).await;
+            let waits = &get(&c, AUTHOR[0]).await["waits"];
+            assert_eq!(waits[key], STOPPED[1], "{on} {newer}");
+            assert_eq!(get(&c, AUTHOR[1]).await["state"]["for"], on);
+
+            let [mut start, mut end] = stop_turn(on, STOPPED[1], Some(newer));
+            for v in [&mut start, &mut end] {
+                v["env"]["id"] = json!(format!("second-{}", v["env"]["id"].as_str().unwrap()));
+                v["body"]["id"] = json!("20261219T090000Z-host-a-impl-demo-12-1-2");
+                v["body"]["notes"][0]["seq"] = json!(124);
+            }
+            start["body"]["note"]["seq"] = json!(124);
+            end["body"]["trigger"][0]["seq"] = json!(124);
+            apply(&p, &c, start, 7).await;
+            apply(&p, &c, end, 8).await;
+            for doc in AUTHOR {
+                assert!(get(&c, doc).await.get("waits").is_none(), "{on} {doc}");
+            }
+        }
+    }
+}
+
+async fn play(events: &[&Value]) -> Ctx {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (seq, v) in (1..).zip(events) {
+        apply(&p, &c, (*v).clone(), seq).await;
+    }
+    assert_replays(&c, events[events.len() - 1], events.len() as u64).await;
+    c
+}
+
+async fn assert_no_wait(c: &Ctx, case: &str) {
+    for doc in AUTHOR {
+        assert!(get(c, doc).await.get("waits").is_none(), "{case} {doc}");
+    }
+}
+
+#[tokio::test]
+async fn a_report_after_the_admission_of_its_note_starts_no_wait() {
+    for on in ["build", "test"] {
+        let stop = &author_stop(on, STOPPED[0], "one");
+        let seat = &seat(stop);
+        for ask in [Some("one"), None] {
+            let [start, end] = &stop_turn(on, STOPPED[0], ask);
+            for events in [
+                vec![seat, start, stop, end],
+                vec![seat, start, end, stop],
+                vec![seat, start, end, stop, stop],
+            ] {
+                assert_no_wait(&play(&events).await, on).await;
+            }
+        }
+        // The note of another ask says nothing of this one.
+        let [start, end] = &stop_turn(on, STOPPED[0], Some("other"));
+        let c = play(&[seat, start, end, stop]).await;
+        assert_eq!(get(&c, AUTHOR[0]).await["waits"]["ask"], "one");
+    }
+}
+
+#[tokio::test]
+async fn a_late_report_with_its_note_admitted_ends_only_an_older_stop() {
+    for on in ["build", "test"] {
+        let key = if on == "test" { "run_id" } else { "build_id" };
+        let mut old = author_stop(on, STOPPED[0], "one");
+        let mut new = author_stop(on, STOPPED[1], "one");
+        old["body"]["started_at"] = json!("20261220T100000Z");
+        new["body"]["started_at"] = json!("20261220T100100Z");
+        let seat = &seat(&old);
+        // The clock of another host proves nothing. A link does.
+        let mut elsewhere = new.clone();
+        elsewhere["body"]["host"] = json!("host-ahead");
+        let mut linked = elsewhere.clone();
+        linked["body"]["retry_of"] = old["body"]["id"].clone();
+        linked["body"]["started_at"] = json!("20261220T095900Z");
+        for (shown, late, ends) in [
+            (&new, &old, false),
+            (&old, &new, true),
+            (&old, &elsewhere, false),
+            (&old, &linked, true),
+        ] {
+            let work = late["body"]["id"].as_str().unwrap();
+            let [start, end] = &stop_turn(on, work, Some("one"));
+            // No report of `late` and no start of it is known at the admission.
+            let before = play(&[seat, shown, start, end]).await;
+            let c = play(&[seat, shown, start, end, late]).await;
+            for (c, ends) in [(before, false), (c, ends)] {
+                if ends {
+                    assert_no_wait(&c, on).await;
+                } else {
+                    let waits = &get(&c, AUTHOR[0]).await["waits"];
+                    assert_eq!(waits[key], shown["body"]["id"], "{on}");
+                    assert_eq!(get(&c, AUTHOR[1]).await["state"]["for"], on);
+                }
+            }
+        }
+    }
+}
+
+// A custom test has no verdict: the note of a retry that passed ends the wait.
+#[tokio::test]
+async fn the_note_of_a_retry_ends_the_wait_of_a_stopped_custom_test() {
+    let stop = &author_stop("test", STOPPED[0], "one");
+    let seat = &seat(stop);
+    let [run, ended] = &["custom-started", "custom-ended"].map(|name| {
+        let mut v = example("evt.tester.run.v1", name);
+        v["env"]["about"] = stop["env"]["about"].clone();
+        v["body"]["run"] = json!(STOPPED[1]);
+        v["body"]["task"] = json!({"repo":"demo","issue":12});
+        if name == "custom-started" {
+            v["body"]["asker"] = stop["body"]["notify_parts"].clone();
+            v["body"]["build"] = stop["body"]["build"].clone();
+        }
+        v
+    });
+    let [start, end] = &stop_turn("test", STOPPED[1], Some("one"));
+    // Recovery can publish the stop late.
+    for events in [
+        [seat, stop, run, ended, start, end],
+        [seat, run, stop, ended, start, end],
+        [seat, run, ended, stop, start, end],
+    ] {
+        assert_no_wait(&play(&events).await, "retry").await;
+    }
+    // Two retries of one stopped run, and the other one stopped. The bridge ends
+    // the ask by the result, so nothing waits for the one that stopped.
+    let mut first = stop.clone();
+    first["body"]["id"] = json!("20261220-095900-ab0000");
+    let mut sibling = stop.clone();
+    sibling["body"]["retry_of"] = first["body"]["id"].clone();
+    for events in [
+        [seat, &first, run, ended, &sibling, start, end],
+        [seat, &first, &sibling, run, ended, start, end],
+    ] {
+        assert_no_wait(&play(&events).await, "sibling").await;
+    }
+    let mut fresh = stop.clone();
+    fresh["body"]["replaces"] = json!(STOPPED[1]);
+    let mut other = stop.clone();
+    other["body"]["replaces"] = json!(REPLACED);
+    for events in [
+        // An older run can publish its start late too. It did not run.
+        vec![seat, stop, run, start, end],
+        vec![seat, run, stop, start, end],
+        // An older run with a result, which the stopped one replaces, itself
+        // or by a run between them that state has no report of.
+        vec![seat, run, ended, &fresh, start, end],
+        vec![seat, &fresh, run, ended, start, end],
+        vec![seat, &other, run, ended, start, end],
+    ] {
+        let c = play(&events).await;
+        assert_eq!(get(&c, AUTHOR[0]).await["waits"]["run_id"], STOPPED[0]);
+    }
 }

@@ -2,30 +2,6 @@
 use super::*;
 use hgl_ai_lander::attempt::{self, digest};
 
-/// Run the loops until `done`, past each wait after an error.
-async fn past_errors(
-    fleet: &Fleet,
-    hub: &MemoryHub,
-    idle: &tokio::sync::Notify,
-    lander: &Lander,
-    done: impl Fn(&MemoryHub) -> bool,
-) {
-    let act = async {
-        loop {
-            tokio::select! {
-                biased;
-                () = hub.until(&done) => return,
-                () = idle.notified() => fleet.clock.advance(seconds(RETRY)),
-            }
-        }
-    };
-    tokio::select! {
-        biased;
-        () = act => {}
-        ended = lander.work() => panic!("{ended:?}"),
-    }
-}
-
 /// The outcomes in the journal's last state.
 pub(super) fn counted(hub: &MemoryHub) -> Vec<Value> {
     let last = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
@@ -34,7 +10,7 @@ pub(super) fn counted(hub: &MemoryHub) -> Vec<Value> {
     counted.unwrap_or_default().into_iter().map(of).collect()
 }
 
-async fn health(fleet: &Fleet, name: &str) -> Result<Value> {
+pub(super) async fn health(fleet: &Fleet, name: &str) -> Result<Value> {
     let health = Draft::new("req.lander.health", json!({}));
     let until = fleet.clock.now() + seconds(300);
     let answer = fleet.hub("operator").request(health, until).await?;
@@ -168,7 +144,7 @@ async fn a_refused_attempt_is_counted_by_its_reason_and_a_new_one_lands() -> Res
                 std::fs::write(hooks.join(FACTS), "e".repeat(64)).unwrap();
             }
         };
-        tokio::join!(change, past_errors(&fleet, &hub, &idle, &lander, landed));
+        tokio::join!(change, retried(&fleet, &lander, &hub, &idle, landed));
         let all = attempts(&fleet.rig.primary);
         assert_eq!(all.len(), 2, "{first:?}");
         assert_ne!(all[0]["nonce"], all[1]["nonce"]);
@@ -227,7 +203,7 @@ async fn a_push_that_moved_main_without_an_answer_is_landed() -> Result<()> {
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
     assert_eq!(attempts(&fleet.rig.primary).len(), 1);
     assert_eq!(super::stated(&hub, LANDED).len(), 1);
     assert_eq!(counted(&hub), [json!("landed")]);
@@ -236,7 +212,7 @@ async fn a_push_that_moved_main_without_an_answer_is_landed() -> Result<()> {
 }
 
 /// A fleet whose lander has not seen any head yet.
-async fn unseen() -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>)> {
+async fn unseen() -> Result<(Fleet, MemoryHub, Arc<Idle>)> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
     let lander = fleet.hub("lander");
     let revision = lander.doc_get(VISITS).await?.unwrap().revision;
@@ -283,10 +259,10 @@ async fn without_a_known_push_a_review_counts_only_after_the_first_observation()
             hub.cut(VISITS, 0);
         }
         let (lander, running) = fleet.start(fleet.site()).await?;
-        past_errors(&fleet, &hub, &idle, &lander, saw).await;
+        retried(&fleet, &lander, &hub, &idle, saw).await;
         fleet.publish(&facts[at..]).await?;
         fleet.ask("coordinator", fleet.landing()).await?;
-        past_errors(&fleet, &hub, &idle, &lander, landed).await;
+        retried(&fleet, &lander, &hub, &idle, landed).await;
         running.stop().await?;
     }
     // A cutoff can come from the lander's first observation, with no
@@ -296,7 +272,7 @@ async fn without_a_known_push_a_review_counts_only_after_the_first_observation()
     fleet.publish(&facts).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    retried(&fleet, &lander, &hub, &idle, lacks_review).await;
     let visits = fleet.hub("lander").doc_get(VISITS).await?.unwrap();
     let visit = &visits.value["seen"]["34"];
     assert_eq!(visit["first"], true);
@@ -309,7 +285,7 @@ async fn without_a_known_push_a_review_counts_only_after_the_first_observation()
     );
     assert!(row(&status, 2).1.contains(&reason), "{status:?}");
     fleet.publish(&[reviewed_again(&facts)]).await?;
-    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
     running.stop().await?;
     Ok(())
 }
@@ -401,12 +377,12 @@ async fn a_late_first_observation_credits_the_review_with_a_move_time() -> Resul
         assert!(receipt.place.seq < tail);
         let (lander, running) = fleet.start(fleet.site()).await?;
         if timed {
-            past_errors(&fleet, &hub, &idle, &lander, landed).await;
+            retried(&fleet, &lander, &hub, &idle, landed).await;
             assert_eq!(attempts(ws)[0]["land"]["base"], main);
             running.stop().await?;
             continue;
         }
-        past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+        retried(&fleet, &lander, &hub, &idle, lacks_review).await;
         let visits = own.doc_get(VISITS).await?.unwrap();
         let observed = visits.value["seen"]["34"]["after"].as_u64().unwrap();
         assert!(observed >= tail);
@@ -433,9 +409,7 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
         &settings,
         rows.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true"),
     )?;
-    let mut old = crate::independence::architect_signoff(&fleet.rig.staged, facts.last().unwrap());
-    old.env.seat = None;
-    old.env.seat_parts = Some(serde_json::from_value(old.body["reviewer"].clone())?);
+    let old = crate::independence::architect_signoff(&fleet.rig.staged, facts.last().unwrap());
     let mut fresh = old.clone();
     fresh.env.id = "fresh-signoff".into();
     fresh.body["evidence"] = json!("Signed after the return.");
@@ -460,7 +434,7 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
     fleet.clock.advance(seconds(2));
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    retried(&fleet, &lander, &hub, &idle, lacks_review).await;
     let saved = hub
         .writes()
         .into_iter()
@@ -472,9 +446,12 @@ async fn a_first_observation_of_an_unannounced_return_needs_a_new_review() -> Re
     let status = super::stated(&hub, STATUS).pop().unwrap();
     assert!(row(&status, 2).1.contains("receiver branch move"));
     assert_eq!(row(&status, 3).0, "missing");
-    assert!(row(&status, 3).1.contains("receiver branch move"));
+    assert!(
+        row(&status, 3).1.contains("receiver branch move"),
+        "{status:?}"
+    );
     fleet.publish(&[reviewed_again(&facts), fresh]).await?;
-    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
     running.stop().await?;
     Ok(())
 }
@@ -502,7 +479,7 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     fleet.rig.primary.run_checked(&moved, None, None).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    retried(&fleet, &lander, &hub, &idle, lacks_review).await;
     // The status says why the review and the build do not count.
     let last = super::stated(&hub, STATUS).pop().unwrap();
     assert!(row(&last, 2).1.contains("(receiver observation)"));
@@ -517,7 +494,7 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     }
     assert!(fleet.gates.lock().unwrap().is_empty());
     fleet.publish(&[reviewed_again(&facts)]).await?;
-    past_errors(&fleet, &hub, &idle, &lander, landed).await;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
     let land = &attempts(&fleet.rig.primary)[0]["land"];
     assert_eq!(land["visit"], visit_of(&next, 34));
     running.stop().await?;
@@ -571,7 +548,7 @@ async fn a_question_that_failed_once_is_answered_at_the_next_look() -> Result<()
         assert_eq!(kept(hub, "refused"), Value::Null);
         kept(hub, "seen")["told"] == opened
     };
-    past_errors(&fleet, &hub, &idle, &lander, seen).await;
+    retried(&fleet, &lander, &hub, &idle, seen).await;
     assert!(!moves.exists());
     assert_eq!(questions(&fleet, 36), 2);
     running.stop().await?;

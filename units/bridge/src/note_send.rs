@@ -17,9 +17,9 @@ use tokio::{
 pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
 pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = 7 * (1 << 20) + 64 * 1024;
-const MAX_IN_FLIGHT: usize = 8;
+pub(super) const MAX_IN_FLIGHT: usize = 8;
 // Bound both seat rewrites and time spent competing for the global EVT tail.
-const READY_ATTEMPTS: usize = 8;
+pub(super) const READY_ATTEMPTS: usize = 8;
 
 /// `evt.roles.run` could not be sent because neither the turn nor its login's
 /// standing reading had a vendor account fingerprint (hgl-ai#5247).
@@ -50,6 +50,8 @@ pub(super) struct Handler {
     pub read: Option<kit::About>,
     /// The thread of the note that started the turn, where that names one.
     pub thread: Option<String>,
+    /// The wake that started the turn, where one did.
+    pub wake: Option<deputy::Wake>,
     /// States the start of a control seat's own turn once its command runs. None: the turn
     /// states that itself, once it is prepared.
     pub starts: Option<Bus>,
@@ -148,6 +150,7 @@ fn deputys(name: &str) -> bool {
             "doc.deploy.host.",
             "doc.coordinator.blocked.",
             "doc.coordinator.triage.",
+            "doc.coordinator.waiting.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -247,6 +250,7 @@ impl Handler {
             confirmed: Default::default(),
             read: None,
             thread: None,
+            wake: None,
             starts: None,
             answered: AtomicBool::new(false),
             warning,
@@ -405,7 +409,8 @@ impl Handler {
     /// closes any open slot first (see bound::save_binding). Even a
     /// publish delayed in transit then cannot first append after displacement.
     async fn publish_ready(&self, draft: Draft) -> Result<()> {
-        for _ in 0..READY_ATTEMPTS {
+        let attempts = self.bus.limits().ready_attempts;
+        for _ in 0..attempts {
             let mut doc = self.bus.record(&self.doc).await?;
             self.may_send(&doc.value["turn"])?;
             let tail = self.bus.hub.events_tail().await?.seq;
@@ -417,6 +422,8 @@ impl Handler {
             let ready = draft.clone().expected_events_tail(tail);
             // Each reservation can follow a conflict or a long PR scan.
             ways::check_grant(&self.bus, &doc.value["turn"]["waived"]).await?;
+            // A `fresh` is a document's update, which the comparison of the tail misses.
+            replies::still_tested(&self.bus, &draft).await?;
             match self.bus.hub.publish(ready).await {
                 // Another event took the place. Check ownership again before
                 // reserving another, keeping the original message id.
@@ -425,7 +432,7 @@ impl Handler {
                 Ok(_) => return Ok(()),
             }
         }
-        anyhow::bail!("Ready publication lost {READY_ATTEMPTS} consecutive comparisons")
+        anyhow::bail!("Ready publication lost {attempts} consecutive comparisons")
     }
 
     async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
@@ -506,7 +513,19 @@ impl Handler {
             .flatten();
         let named = tree.or(body.get("tree")).cloned();
         if let Some(named) = &named {
-            ensure!(own.as_ref().is_some_and(|own| named == own), "foreign tree");
+            // An implementor's build of an earlier commit runs in the task's test tree,
+            // since its own tree stands at the branch's head.
+            let earlier =
+                (role == "impl" && kind == "req.builder.run" && body["purpose"] == "iterate")
+                    .then(|| seat::tree(seat, self.cfg.binding["host"].as_str()?))
+                    .flatten()
+                    .map(|task| format!("{task}=test"));
+            ensure!(
+                own.as_ref()
+                    .or(earlier.as_ref())
+                    .is_some_and(|own| named == own),
+                "foreign tree"
+            );
         }
         // A debug or test worker builds its own copy, never the task's tree.
         if kind == "req.builder.run"
@@ -734,11 +753,24 @@ impl Handler {
                 body.get("note").is_none(),
                 "only the bridge names the note that started the turn"
             );
+            ensure!(
+                body["type"] != "message"
+                    || (body.get("title").is_none() && body.get("issue").is_none()),
+                "only the bridge writes the title and the issue of a message"
+            );
             if !worker
                 && body["type"] == "message"
                 && let Some(note) = self.started_by().await?
             {
                 body["note"] = note;
+                if let Some(wake) = &self.wake {
+                    if let Some(title) = &wake.title {
+                        body["title"] = json!(title);
+                    }
+                    if let Some(issue) = &wake.issue {
+                        body["issue"] = json!(issue);
+                    }
+                }
             }
         }
         if kind == "evt.roles.proposed" {
@@ -1028,7 +1060,7 @@ impl Endpoint {
             tokio::select! {
                 _ = stop.changed() => break,
                 accepted = self.listener.accept() => match accepted {
-                    Ok((stream, _)) if in_flight.len() < MAX_IN_FLIGHT => {
+                    Ok((stream, _)) if in_flight.len() < handler.bus.limits().max_in_flight => {
                         in_flight.push(Box::pin(self.serve_exchange(stream, handler, stop.clone())));
                     }
                     Ok(_) => {
@@ -1123,6 +1155,22 @@ fn refusal(error: &anyhow::Error) -> String {
     )
 }
 
+/// What the log says of a message of this kind that did not go out. An error can quote the
+/// message, or the hub's address with its login.
+pub(super) fn unsent_detail(kind: &Value, error: &anyhow::Error) -> String {
+    redact::single_line(&format!("{kind} is not sent: {error:#}"), 1024)
+}
+
+/// What the end of a turn says of a message that did not go out, on one line, as its
+/// contract bounds it. Every error has a text here.
+pub(super) fn unsent(error: &anyhow::Error) -> String {
+    let typed = error
+        .downcast_ref::<requests::Unknown>()
+        .map(ToString::to_string)
+        .or_else(|| error.downcast_ref::<ways::Unfit>().map(ToString::to_string));
+    redact::cut(typed.unwrap_or_else(|| refusal(error)), 512)
+}
+
 async fn write_reply(
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
     stop: &mut watch::Receiver<bool>,
@@ -1187,6 +1235,8 @@ mod tests {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+    use crate::replies::tests::{FIRST, LATER, STRAY, changed, ready_build, release, upsert};
+    use crate::replies::{BUILDS, RUNS};
     use futures::FutureExt;
     use kit::hub::memory::MemoryHub;
     use kit::testing::player::{Player, UnitToml};
@@ -1330,6 +1380,7 @@ mod relay_tests {
                 "doc.coordinator.accounts",
                 "doc.coordinator.blocked",
                 "doc.coordinator.triage",
+                "doc.coordinator.waiting",
                 "doc.deploy.host",
                 "doc.lander.queue",
                 "doc.notifier.wakes",
@@ -1362,6 +1413,7 @@ mod relay_tests {
             "doc.coordinator.accounts.x",
             "doc.coordinator.blocked",
             "doc.coordinator.triage",
+            "doc.coordinator.waiting",
             "doc.coordinator.task.demo.12",
             "doc.coordinator.override.r1",
         ] {
@@ -1934,6 +1986,393 @@ mod relay_tests {
         assert_eq!(p.hub.stored().len(), 1);
     }
 
+    /// Write a record as the unit that has it.
+    async fn put_work(p: &Player, of: &str, record: &Value) {
+        let unit = if of == RUNS { "tester" } else { "builder" };
+        upsert(&*p.connect(&p.identity(unit)), of, record).await;
+    }
+
+    /// A [`ready_relay`] whose Ready names a pass that counts.
+    async fn tested_relay() -> (Player, Handler, Draft) {
+        let (p, handler, mut ready) = ready_relay().await;
+        put_work(&p, BUILDS, &ready_build()).await;
+        put_work(&p, RUNS, &release(LATER)).await;
+        ready.body["tested"] = json!({"run":LATER,"build":FIRST});
+        ready.about.as_mut().unwrap().head = Some("1".repeat(40));
+        (p, handler, ready)
+    }
+
+    /// `run` as an attempt that gave no result.
+    fn without_result(run: &Value) -> Value {
+        changed(run, |r| {
+            r["status"] = json!("not-run");
+            r["steps"] = json!([]);
+            r.as_object_mut().unwrap().remove("tests");
+        })
+    }
+
+    /// What can take the pass of [`tested_relay`] back, and the work that the refusal names.
+    fn taken_back() -> [(&'static str, Value, &'static str); 3] {
+        let fresh = json!({"by":STRAY,"override":"override-1"});
+        let fence = changed(&without_result(&release(STRAY)), |r| {
+            r["ready_rebuild"] = json!(true);
+        });
+        let run = changed(&release(LATER), |r| r["replaced"] = fresh.clone());
+        let build = changed(&ready_build(), |b| b["replaced"] = fresh);
+        [
+            (RUNS, run, LATER),
+            (BUILDS, build, FIRST),
+            (RUNS, fence, LATER),
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_replaced_after_the_reservation_makes_no_ready() {
+        for (of, record, named) in taken_back() {
+            let (p, handler, ready) = tested_relay().await;
+            let key = seat::document(&handler.cfg.name);
+            let reserved = p.hub.gate(&format!("wrote:{key}"));
+            let send = handler.publish(ready, None);
+            tokio::pin!(send);
+            tokio::select! {
+                result = &mut send => panic!("missed the reservation: {result:?}"),
+                () = reserved.reached() => {}
+            }
+            put_work(&p, of, &record).await;
+            reserved.open();
+            let error = send.await.unwrap_err().to_string();
+            assert!(error.contains("no longer counts"), "{error}");
+            assert!(error.contains(named), "{error}");
+            assert!(p.hub.stored().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_replaced_between_reservations_stops_the_retry() {
+        // With the index that a serving bridge keeps, and without.
+        for followed in [false, true] {
+            for (of, record, _) in taken_back() {
+                let (p, handler, ready) = tested_relay().await;
+                let _index = followed.then(|| replies::follow(&handler.bus));
+                let publish = p.hub.gate("publish:evt.roles.ready");
+                let send = handler.publish(ready, None);
+                tokio::pin!(send);
+                tokio::select! {
+                    result = &mut send => panic!("missed first attempt: {result:?}"),
+                    () = publish.reached() => {}
+                }
+                publish_turn_start(&handler).await;
+                put_work(&p, of, &record).await;
+                publish.open();
+                let error = send.await.unwrap_err().to_string();
+                assert!(error.contains("no longer counts"), "{error}");
+                assert_eq!(p.hub.stored().len(), 1);
+            }
+        }
+    }
+
+    /// The pass is a reused one. A retry of it, or of its source, is fenced once the check
+    /// has looked at the retries of both.
+    #[tokio::test(start_paused = true)]
+    async fn a_fence_written_during_the_check_makes_no_ready() {
+        const RETRY: &str = "20261217-030000-dddddd";
+        for case in 0..8 {
+            let [followed, known, of_source] = [1, 2, 4].map(|bit| case & bit != 0);
+            let (p, handler, ready) = tested_relay().await;
+            let source = changed(&release(STRAY), |r| {
+                r["asked"]["event"]["ask"] = json!("other");
+            });
+            let pass = changed(&release(LATER), |r| {
+                r["reused"] = json!({"from":STRAY,"host":"tester-a","how":"pass"});
+            });
+            let of = if of_source { &source } else { &release(LATER) };
+            let mut retry = changed(&without_result(of), |r| r["id"] = json!(RETRY));
+            put_work(&p, RUNS, &source).await;
+            put_work(&p, RUNS, &pass).await;
+            if known {
+                put_work(&p, RUNS, &retry).await;
+            }
+            let _index = followed.then(|| replies::follow(&handler.bus));
+            // The build is read after the retries.
+            let read = p.hub.gate(&format!("get:{BUILDS}{FIRST}"));
+            let send = handler.publish(ready, None);
+            tokio::pin!(send);
+            tokio::select! {
+                result = &mut send => panic!("missed the build's read: {result:?}"),
+                () = read.reached() => {}
+            }
+            retry["ready_rebuild"] = json!(true);
+            put_work(&p, RUNS, &retry).await;
+            read.open();
+            let sent = send.await;
+            let case = format!("followed {followed}, known {known}, of the source {of_source}");
+            let error = sent.expect_err(&case).to_string();
+            assert!(error.contains("its build is made again"), "{case}: {error}");
+            assert!(p.hub.stored().is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_waits_for_the_index_and_goes_out_with_a_pass_that_counts() {
+        let (p, handler, ready) = tested_relay().await;
+        let _index = replies::follow(&handler.bus);
+        // Only a list shows that no run is missing after a write of another key.
+        let tester = p.connect(&p.identity("tester"));
+        let other = tester.doc_create("doc.tester.control.other", json!({}));
+        other.await.unwrap();
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed first attempt: {result:?}"),
+            () = publish.reached() => {}
+        }
+        publish_turn_start(&handler).await;
+        publish.open();
+        send.await.unwrap();
+        let event = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        assert_eq!(event.body["tested"], json!({"run":LATER,"build":FIRST}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_needs_the_records_of_the_pass_that_it_names() {
+        let (p, handler, mut ready) = tested_relay().await;
+        for (run, build, why) in [
+            (STRAY, FIRST, "no valid record"),
+            (LATER, STRAY, "is not of build"),
+        ] {
+            ready.body["tested"] = json!({"run":run,"build":build});
+            let error = handler.publish(ready.clone(), None).await.unwrap_err();
+            assert!(error.to_string().contains(why), "{error}");
+        }
+        // The pass of another run was reused, and a `fresh` took that one's place.
+        let source = changed(&release(STRAY), |r| {
+            r["asked"]["event"]["ask"] = json!("other");
+            r["replaced"] = json!({"by":FIRST,"override":"override-1"});
+        });
+        let reused = json!({"from":STRAY,"host":"tester-a","how":"pass"});
+        put_work(&p, RUNS, &source).await;
+        put_work(
+            &p,
+            RUNS,
+            &changed(&release(LATER), |r| r["reused"] = reused),
+        )
+        .await;
+        ready.body["tested"] = json!({"run":LATER,"build":FIRST});
+        let error = handler.publish(ready, None).await.unwrap_err();
+        assert!(error.to_string().contains("no longer counts"), "{error}");
+        assert!(p.hub.stored().is_empty());
+    }
+
+    /// The records are all in force, and the run is no pass that makes this Ready.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_needs_a_release_pass_of_its_own_head() {
+        let (p, handler, ready) = tested_relay().await;
+        let mut other = ready.clone();
+        other.about.as_mut().unwrap().head = Some("a".repeat(40));
+        let error = handler.publish(other.clone(), None).await.unwrap_err();
+        let of = format!(
+            "is of {}, and the Ready is of {}",
+            "1".repeat(40),
+            "a".repeat(40)
+        );
+        assert!(error.to_string().contains(&of), "{error}");
+        other.about.as_mut().unwrap().head = None;
+        let error = handler.publish(other, None).await.unwrap_err();
+        assert!(error.to_string().contains("names no head"), "{error}");
+        type Case = (&'static str, fn(&mut Value), &'static str);
+        let cases: [Case; 8] = [
+            (RUNS, |r| r["status"] = json!("fail"), "its status is fail"),
+            (
+                RUNS,
+                |r| r["tests"]["failed"] = json!(1),
+                "1 passed, 1 failed",
+            ),
+            (
+                RUNS,
+                |r| r["steps"][0]["status"] = json!("fail"),
+                "0 failed, 0 skipped; steps that did not pass: unit",
+            ),
+            (
+                BUILDS,
+                |b| b["status"] = json!("fail"),
+                "build 20261217-000000-aaaaaa did not pass: its status is fail",
+            ),
+            (
+                BUILDS,
+                |b| {
+                    b["purpose"] = json!("iterate");
+                    b["asked"]["request"]["body"]["purpose"] = json!("iterate");
+                    for of in ["/test", "/asked/request/body/test"] {
+                        *b.pointer_mut(of).unwrap() = json!({"steps":["unit"]});
+                    }
+                },
+                "build 20261217-000000-aaaaaa is not a Ready build",
+            ),
+            (
+                BUILDS,
+                |b| {
+                    b["unit"] = json!("other");
+                    b["asked"]["request"]["body"]["unit"] = json!("other");
+                },
+                "is not the one that build 20261217-000000-aaaaaa was to have",
+            ),
+            (
+                RUNS,
+                |r| {
+                    // The release tests of another build, which no seat asked for.
+                    r["purpose"] = json!("artifact");
+                    r.as_object_mut().unwrap().remove("notify");
+                    let event = r["asked"]["event"].as_object_mut().unwrap();
+                    event.insert("purpose".into(), json!("artifact"));
+                    event.retain(|key, _| !matches!(key.as_str(), "notify" | "ask"));
+                },
+                "not the release run of a Ready build",
+            ),
+            (
+                BUILDS,
+                |b| {
+                    b["head"] = json!("2".repeat(40));
+                    b["asked"]["request"]["body"]["head"] = b["head"].clone();
+                },
+                "build 20261217-000000-aaaaaa is of 2222",
+            ),
+        ];
+        for (of, change, why) in cases {
+            let whole = if of == RUNS {
+                release(LATER)
+            } else {
+                ready_build()
+            };
+            put_work(&p, of, &changed(&whole, change)).await;
+            let error = handler.publish(ready.clone(), None).await.unwrap_err();
+            assert!(error.to_string().contains(why), "{why}: {error}");
+            put_work(&p, of, &whole).await;
+        }
+        assert!(p.hub.stored().is_empty());
+        handler.publish(ready, None).await.unwrap();
+    }
+
+    /// A second finished attempt that arrives before the Ready goes out, with the index
+    /// that a serving bridge keeps, and without.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_beside_a_second_result_is_refused() {
+        for followed in [false, true] {
+            // A second result of its own, and a second reference to the same one.
+            for (status, reused) in [("pass", false), ("fail", false), ("pass", true)] {
+                let (p, handler, ready) = tested_relay().await;
+                let _index = followed.then(|| replies::follow(&handler.bus));
+                let key = seat::document(&handler.cfg.name);
+                let reserved = p.hub.gate(&format!("wrote:{key}"));
+                let send = handler.publish(ready, None);
+                tokio::pin!(send);
+                tokio::select! {
+                    result = &mut send => panic!("missed the reservation: {result:?}"),
+                    () = reserved.reached() => {}
+                }
+                let second = changed(&release(STRAY), |r| {
+                    r["status"] = json!(status);
+                    if reused {
+                        r["reused"] = json!({"from":LATER,"host":"tester-a","how":"pass"});
+                    }
+                });
+                put_work(&p, RUNS, &second).await;
+                reserved.open();
+                let case = format!("followed {followed}, {status}, reused {reused}");
+                let sent = send.await;
+                if reused {
+                    sent.expect(&case);
+                    continue;
+                }
+                let error = sent.expect_err(&case).to_string();
+                assert!(error.contains("no longer counts alone"), "{case}: {error}");
+                assert!(error.contains(LATER), "{case}: {error}");
+                assert!(p.hub.stored().is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// The refusal of a Ready, whatever its type, is in the record of its turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_turn_says_why_its_ready_was_refused() {
+        let (p, handler, ready) = tested_relay().await;
+        let run = changed(&release(LATER), |r| r["status"] = json!("fail"));
+        put_work(&p, RUNS, &run).await;
+        let message = json!({"kind":"evt.roles.ready","about":ready.about,"body":ready.body});
+        let job = bound_job(&handler.cfg, &handler.turn, "20261219T120000Z");
+        let result = json!({"outcome":"clean","messages":[message]});
+        let out = role_service::finish_result(&job, &handler, result).await;
+        let out = out.unwrap();
+        assert_eq!(out.outcome, "failed");
+        assert_eq!(out.ending, Some(json!({"kind":"crashed"})));
+        let why = format!("test run {LATER} did not pass: its status is fail");
+        assert_eq!(out.diagnostics["error"], why);
+        assert!(p.hub.stored().is_empty());
+    }
+
+    /// Each reading finds a failed run that changes before the check of the revisions, and
+    /// at last passes. No such reading says why the Ready is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_on_records_that_changed_is_not_stated() {
+        let (p, handler, ready) = tested_relay().await;
+        let failed = changed(&release(LATER), |r| r["status"] = json!("fail"));
+        put_work(&p, RUNS, &failed).await;
+        let gate = || p.hub.gate(&format!("get:{RUNS}{LATER}"));
+        let mut read = gate();
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        for n in 1..=replies::READINGS {
+            tokio::select! {
+                result = &mut send => panic!("missed reading {n}: {result:?}"),
+                () = read.reached() => {}
+            }
+            // What it read is the record from before this write.
+            let last = n == replies::READINGS;
+            let next = if last { release(LATER) } else { failed.clone() };
+            put_work(&p, RUNS, &next).await;
+            let check = gate();
+            read.open();
+            tokio::select! {
+                result = &mut send => panic!("missed check {n}: {result:?}"),
+                () = check.reached() => {}
+            }
+            read = gate();
+            check.open();
+        }
+        let error = send.await.unwrap_err().to_string();
+        assert!(error.contains("not known to be current"), "{error}");
+        assert!(p.hub.stored().is_empty());
+    }
+
+    #[test]
+    fn every_error_of_a_message_has_one_bounded_line() {
+        let away = kit::HubError::Unreachable {
+            url: "nats://user:s3cret@hub.invalid".into(),
+            reason: "away".into(),
+        };
+        let io = std::io::Error::other("of a library");
+        let long = anyhow::anyhow!("two\nlines {}", "é".repeat(600));
+        for error in [
+            away.into(),
+            io.into(),
+            long,
+            requests::Unknown("one".into()).into(),
+        ] {
+            let why = unsent(&error);
+            assert!(!why.is_empty() && why.len() <= 512, "{why}");
+            assert!(!why.contains('\n') && !why.contains("s3cret"), "{why}");
+            // The log has the detail too, and no credential either.
+            let logged = unsent_detail(&json!("evt.roles.done"), &error);
+            assert!(logged.contains("evt.roles.done"), "{logged}");
+            assert!(
+                !logged.contains('\n') && !logged.contains("s3cret"),
+                "{logged}"
+            );
+            let away = error.is::<kit::HubError>();
+            assert_eq!(logged.contains("unreachable"), away, "{logged}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn continuous_event_traffic_exhausts_ready_attempts_without_speaking() {
         let (p, handler, _) = ready_relay().await;
@@ -2297,6 +2736,56 @@ mod relay_tests {
         let refused =
             handler.check_worker(&seat, "req.builder.run", None, &mut about, &mut primary);
         assert!(refused.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_implementors_iterate_build_alone_may_name_its_tasks_test_tree() {
+        let (_p, handler) = bound_relay().await;
+        let seat = seat::parts("worker.impl.demo.12").unwrap();
+        let task = format!("{}=demo=12", kit::testing::player::PLAYED_HOST);
+        let test = format!("{task}=test");
+        let check = |kind: &str, tree: Option<&Value>, mut body: Value| {
+            let mut about = kit::About::default();
+            handler
+                .check_worker(&seat, kind, tree, &mut about, &mut body)
+                .map(|()| body)
+        };
+        let build = "req.builder.run";
+
+        // The body or the send names it, and the builder gets it in the body.
+        let in_body = check(build, None, json!({"purpose":"iterate","tree":test})).unwrap();
+        assert_eq!(in_body["tree"], test);
+        let in_send = check(build, Some(&json!(test)), json!({"purpose":"iterate"})).unwrap();
+        assert_eq!(in_send["tree"], test);
+
+        // The bridge fills in none.
+        for purpose in ["iterate", "ready", "custom"] {
+            let body = json!({"purpose":purpose});
+            assert_eq!(check(build, None, body.clone()).unwrap(), body);
+        }
+
+        let foreign = |kind: &str, purpose: &str, tree: &str| {
+            let body = json!({"purpose":purpose,"tree":tree});
+            let refused = check(kind, None, body).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "foreign tree",
+                "{kind} {purpose} {tree}"
+            );
+        };
+        for tree in [
+            task.clone(),
+            format!("{task}=debug"),
+            format!("{task}=gate"),
+            format!("{}=demo=13=test", kit::testing::player::PLAYED_HOST),
+            format!("{}=other=12=test", kit::testing::player::PLAYED_HOST),
+            "another-host=demo=12=test".into(),
+        ] {
+            foreign(build, "iterate", &tree);
+        }
+        foreign(build, "ready", &test);
+        foreign(build, "custom", &test);
+        foreign("req.tester.run", "iterate", &test);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3595,6 +4084,71 @@ mod relay_tests {
         }
     }
 
+    /// Unit owner is to open the wake's thread by them (hgl-ai#5138), so they are the bridge's word alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_of_a_wakes_turn_has_the_bridges_title_and_issue() {
+        let mut message = question();
+        message["about"]["ask"] = json!("c-1234abcd");
+        message["body"] = json!({"type":"message","text":"Look."});
+        let wake = |title: Option<&str>, issue: Option<&str>| deputy::Wake {
+            title: title.map(str::to_owned),
+            issue: issue.map(str::to_owned),
+        };
+        for (woken, title, issue) in [
+            (
+                Some(wake(Some("Rolled back"), Some("demo#12"))),
+                Some("Rolled back"),
+                Some("demo#12"),
+            ),
+            (
+                Some(wake(Some("Rolled back"), None)),
+                Some("Rolled back"),
+                None,
+            ),
+            // The owner's words started the turn.
+            (None, None, None),
+        ] {
+            let (mut p, mut handler) = relay(deputy::ROLE);
+            handler.wake = woken;
+            let sent = handler.send(&message).await.unwrap();
+            assert_eq!(handler.send(&message).await.unwrap(), sent);
+            assert_eq!(p.hub.stored().len(), 1);
+            let body = p.hub.stored()[0].decode().unwrap().body;
+            assert_eq!(body.get("title").and_then(Value::as_str), title);
+            assert_eq!(body.get("issue").and_then(Value::as_str), issue);
+            assert_eq!(body["note"], "one");
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_role_that_writes_a_messages_title_or_issue_is_refused() {
+        let why = "only the bridge writes the title and the issue of a message";
+        let mut message = question();
+        for role in ["designer", deputy::ROLE] {
+            for (key, value) in [("title", "Rolled back"), ("issue", "demo#12")] {
+                let (p, mut handler) = relay(role);
+                // Also the right one.
+                handler.wake = (role == deputy::ROLE).then(|| deputy::Wake {
+                    title: Some("Rolled back".into()),
+                    issue: Some("demo#12".into()),
+                });
+                message["body"] = json!({"type":"message","text":"Look.",key:value});
+                let refused = handler.send(&message).await.unwrap_err();
+                assert_eq!(refused.to_string(), why, "{role} {key}");
+                assert!(p.hub.stored().is_empty());
+            }
+        }
+        // A worker's too.
+        let (p, handler) = bound_relay().await;
+        prepare(&handler).await;
+        message["body"] = json!({"type":"message","text":"Look.","title":"Mine"});
+        let refused = handler.send(&message).await.unwrap_err();
+        assert_eq!(refused.to_string(), why);
+        assert!(p.hub.stored().is_empty());
+    }
+
     /// What `hgl-ai act` gives the bridge: each act of the contract, with no note.
     fn proposals(p: &Player) -> Vec<Value> {
         let (examples, _) = p.contracts.examples("evt.roles.proposed.v1").unwrap();
@@ -4553,6 +5107,8 @@ mod relay_tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

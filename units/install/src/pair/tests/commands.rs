@@ -75,7 +75,7 @@ impl Io for Played {
         assert_eq!(program, self.protected());
         assert_eq!(command::staged_cap(host)?.is_some(), self.name == "cap");
         // Cap reads these files itself.
-        let runs = command::confined_runs(files)?;
+        let runs = command::confined_runs(host.role, files)?;
         let profiles: Vec<_> = runs.iter().map(|(profile, _)| *profile).collect();
         assert_eq!(profiles, ["seat", "build", "test"]);
         for (_, file) in runs {

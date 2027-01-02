@@ -34,6 +34,7 @@ ls)
     if [ "$2" = "$(cat "$state/acl")" ]; then echo ' 0: user:other allow write'; fi ;;
 sudo)
     echo "$4" >> "$state/logins"
+    if [ -e "$state/refuse.sudo" ]; then exit 1; fi
     case "$1 $2 $3 $4" in '-n -H -u #471' | '-n -H -u #472') ;; *) exit 1 ;; esac
     shift 4
     exec "$@" ;;
@@ -112,6 +113,9 @@ printf 'reboot 1' > reboot
 printf 'bridge 1' > seat/services/bin/bridge
 printf 'deploy 1' > seat/services/bin/deploy
 printf lock > seat/services/deploy.toml
+mkdir seat/bin seat/units
+for file in services/bin/roles units/roles; do printf 'roles 1' > "seat/$file"; done
+for file in bin/tree units/tree; do printf 'tree 1' > "seat/$file"; done
 for unit in builder tester; do printf '%s 1' "$unit" > "build/services/bin/$unit"; done
 echo staff > state/groups
 echo 0 > state/me
@@ -435,6 +439,104 @@ fi
         mac.run().unwrap();
         assert!(mac.there("state/loaded.org.hgl-ai.v3.tester-a"));
         assert!(!mac.there("state/loaded.org.hgl-ai.v3.tester"));
+    }
+
+    /// What the login starts as `tree`, as `install pair` writes it.
+    fn launch_tree(mac: &Mac) {
+        let program = mac.root.join("units/tree/bin/tree");
+        let text = format!("#!/bin/sh\nexec {} \"$@\"\n", program.display());
+        mac.put("seat/units/tree", &text);
+    }
+
+    /// hgl-ai#7292
+    #[test]
+    fn a_command_gets_its_place_and_no_job_of_launchd() {
+        let mac = Mac::new();
+        mac.print(with_commands);
+        // The staged program is checked before anything is made.
+        mac.put("seat/bin/tree", "other");
+        for args in [&["check"][..], &[]] {
+            mac.refused(args, "is not the reviewed file");
+            assert!(!mac.there("units") && mac.calls().is_empty());
+        }
+        mac.put("seat/bin/tree", "tree 1");
+        mac.call(&["check"]).unwrap();
+        assert!(!mac.there("units") && mac.calls().is_empty());
+
+        let said = mac.run().unwrap();
+        for part in [
+            "next, as _seat, if not done yet: install pair tree",
+            "deploy rolls bridge roles tree and itself",
+            "tree is ready to roll",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        let calls = mac.calls();
+        let of_command = |call: &&String| call.contains("roles") || call.contains("tree");
+        assert_eq!(calls.iter().find(of_command), None, "{calls:?}");
+        for name in ["roles", "tree"] {
+            let program = mac.read(&format!("units/{name}/bin/{name}"));
+            assert_eq!(program, format!("{name} 1"));
+            assert!(mac.there(&format!("units/{name}/private/live/journal")));
+            for file in ["private/slot", "labels", "a.plist"] {
+                assert!(!mac.there(&format!("units/{name}/{file}")), "{name} {file}");
+            }
+        }
+        // The login can start what it cannot write.
+        use std::os::unix::fs::PermissionsExt;
+        for (path, wanted) in [
+            ("units", 0o755),
+            ("units/tree", 0o755),
+            ("units/tree/bin", 0o755),
+            ("units/tree/bin/tree", 0o755),
+            ("units/tree/private", 0o700),
+        ] {
+            let mode = mac.root.join(path).metadata().unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, wanted, "{path}");
+        }
+
+        // Again, also after a roll and with a launcher of the login.
+        mac.put("units/tree/bin/tree", "tree 2");
+        mac.put(
+            "units/tree/private/live/journal",
+            &format!("install {TWO} over {ONE}\n"),
+        );
+        launch_tree(&mac);
+        mac.run().unwrap();
+        assert_eq!(mac.read("units/tree/bin/tree"), "tree 2");
+        mac.calls();
+        mac.put("units/tree/private/said", "install x\n");
+        for args in [&["check"][..], &[]] {
+            mac.refused(args, "a roll of tree is under way");
+            assert!(mac.calls().is_empty());
+        }
+    }
+
+    /// Else each call of the login would start a program that is gone.
+    #[test]
+    fn the_way_back_waits_until_the_login_starts_its_commands_itself() {
+        let mac = Mac::moved();
+        // The plan of `moved` has none, and the way back is of the plan that was installed.
+        mac.goes_back();
+        mac.print(with_commands);
+        mac.run().unwrap();
+        mac.calls();
+        launch_tree(&mac);
+        mac.stays("First, as _seat: install pair tree --back");
+        // A file that cannot be looked at is no answer.
+        mac.remove("seat/units/tree");
+        mac.stays("cannot read");
+        // Nor is a sudo that starts nothing, whose status is that of a grep without a match.
+        launch_tree(&mac);
+        mac.put("state/refuse.sudo", "");
+        mac.stays("cannot read");
+        mac.remove("state/refuse.sudo");
+        mac.put("seat/units/tree", "tree 1");
+        mac.put("units/roles/private/said", "install x\n");
+        mac.stays("a roll of roles is under way");
+        mac.remove("units/roles/private/said");
+        mac.goes_back();
+        assert_eq!(mac.read("units.back-2/tree/bin/tree"), "tree 1");
     }
 
     impl Mac {

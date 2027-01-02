@@ -3,7 +3,12 @@
 //! the review evidence and what was known of main at its place.
 use super::*;
 use crate::lander::{Review, Signoff, What};
-use hgl_ai_kit::EventStep;
+use hgl_ai_kit::{EventStep, StreamState};
+use std::num::NonZeroUsize;
+
+/// Places read in one batch. It bounds the memory of a long look ahead: the hub is
+/// asked for each status, and not for what is between them.
+const BATCH: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 #[derive(Default)]
 pub(super) struct Statuses {
@@ -22,6 +27,7 @@ pub(super) struct Status {
     key: (String, u64),
     at: At,
     denial: bool,
+    retier: bool,
 }
 
 impl Status {
@@ -35,6 +41,7 @@ impl Status {
             at: a.at(),
             denial: !matches!(review, Review::Holds | Review::Unjudged)
                 || *signoff == Signoff::Missing,
+            retier: a.minimum_tier == Some(3),
         })
     }
 }
@@ -49,13 +56,13 @@ impl Handling<'_> {
         row: Option<&Row>,
         write: &routing::MainWrite,
     ) -> Result<bool> {
-        if row.is_some_and(|r| r.refusals.later_status(status.key.1, status.at)) {
+        if !status.retier && row.is_some_and(|r| r.refusals.later_status(status.key.1, status.at)) {
             return Ok(false);
         }
         let trigger = status.at.seq;
         let task = row.map(|r| &r.task);
         let ahead = self.tuning.get().history_reads;
-        let denial = status.denial;
+        let act_now = status.denial || status.retier;
         let later = self
             .kept
             .statuses
@@ -63,9 +70,9 @@ impl Handling<'_> {
             .await
             .later(hub, status, task, ahead)
             .await?;
-        // A later check can stop before judging the review or signoff.
-        // Act on a denial for this task even then, without a repository pass.
-        if later && !denial {
+        // A later check can stop before judging the tier, review or signoff.
+        // Act on this task's new requirements even then.
+        if later && !act_now {
             return Ok(false);
         }
         if !later && write.reviews_due() {
@@ -84,6 +91,17 @@ impl Handling<'_> {
         }
         Ok(false)
     }
+}
+
+/// Whether EVT holds every place from its first to its last. Where it has a hole, a
+/// batch asks for its places one after the other. The look ahead then asks for many at once.
+async fn whole(hub: &dyn Hub, filter: &[String], state: &StreamState) -> Result<bool> {
+    let (start, last) = (Place::new(EVENTS, 0), Place::new(EVENTS, state.last));
+    let gone = match hub.event_next(filter, &start, &last).await? {
+        EventStep::Gap { last, .. } => last.seq,
+        _ => 0,
+    };
+    Ok(state.last - gone == state.messages)
 }
 
 impl Statuses {
@@ -107,22 +125,38 @@ impl Statuses {
                 ..Self::default()
             };
         }
-        let after = self.through.max(at.seq);
-        let mut steps = futures::stream::iter(after..state.last)
-            .map(|before| crate::evt::step_at(hub, "evt.lander.status", before + 1))
-            .buffered(ahead);
-        while let Some(step) = steps.next().await {
-            if let EventStep::Event(m) = step?
-                && let Ok(Some(a)) = crate::lander::read(&m)
-            {
-                self.latest.insert(
-                    (a.repo, a.pr),
-                    Later {
-                        seq: a.seq,
-                        id: m.env.id,
-                        issue: a.issue,
-                    },
-                );
+        let filter = ["evt.lander.status".to_owned()];
+        let last = Place::new(EVENTS, state.last);
+        let mut after = Place::new(EVENTS, self.through.max(at.seq));
+        let whole = after.seq < last.seq && whole(hub, &filter, &state).await?;
+        while after.seq < last.seq {
+            let steps = if whole {
+                hub.event_batch(&filter, &after, &last, BATCH).await?
+            } else {
+                let end = last.seq.min(after.seq + BATCH.get() as u64);
+                futures::stream::iter(after.seq..end)
+                    .map(|before| crate::evt::step_at(hub, &filter[0], before + 1))
+                    .buffered(ahead)
+                    .try_collect()
+                    .await?
+            };
+            let Some(place) = steps.last().and_then(EventStep::place) else {
+                break;
+            };
+            after = place.clone();
+            for step in steps {
+                if let EventStep::Event(m) = step
+                    && let Ok(Some(a)) = crate::lander::read(&m)
+                {
+                    self.latest.insert(
+                        (a.repo, a.pr),
+                        Later {
+                            seq: a.seq,
+                            id: m.env.id,
+                            issue: a.issue,
+                        },
+                    );
+                }
             }
         }
         self.through = self.through.max(state.last);

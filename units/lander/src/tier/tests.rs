@@ -7,12 +7,16 @@ fn paths<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
     items.into_iter().map(String::from).collect()
 }
 
+const SENSITIVE_TASK: &str = "risk:sensitive on task #7, which no removal clears";
+
 fn labels(task: &[String], pull: &[String]) -> Labels {
     let subject = |names: &[String]| LabelHistory {
         current: names.to_vec(),
-        high: has_label(names, "risk-high"),
+        high: has_label(names, "risk-high").then(|| "risk-high".into()),
+        sensitive: has_label(names, "risk:sensitive").then(|| SENSITIVE_TASK.into()),
     };
     Labels {
+        task: "#7".into(),
         issue: subject(task),
         pr: subject(pull),
         ..Default::default()
@@ -94,18 +98,13 @@ fn shared_landing_examples_and_invalid_settings() {
             paths(["tests/Cargo.toml"]),
         ] {
             let check = |pr: &[String]| gate.assess(&files, &labels(&task, pr));
-            assert!(
-                check(&[])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("missing PR tier")
-            );
-            assert!(
-                check(&["tier-1".into()])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("minimum 2")
-            );
+            let missing = check(&[]).unwrap_err();
+            assert_eq!(missing.to_string(), "missing PR tier (minimum 2)");
+            assert_eq!(missing.downcast_ref::<Shortfall>().unwrap().minimum, 2);
+            let low = check(&["tier-1".into()]).unwrap_err();
+            let said = "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less";
+            assert_eq!(low.to_string(), said);
+            assert_eq!(low.downcast_ref::<Shortfall>().unwrap().actual, Some(1));
             assert_eq!(
                 check(&["TIER-2".into()]).unwrap(),
                 Assessment {
@@ -214,6 +213,126 @@ fn tier_paths_and_precedence() {
     }
 }
 
+fn demo_gate() -> Gate {
+    let gate = json!({"tier3_paths":["contracts/","ci/"]});
+    serde_json::from_value(gate).unwrap()
+}
+
+/// hgl-ai#7264: a fact for each case, with its text.
+#[test]
+fn a_tier_below_the_minimum_names_what_raised_it_and_what_clears_it() {
+    let gate = demo_gate();
+    let task = |extra: &str| labels(&["risk:ordinary".into(), extra.into()], &["tier-2".into()]);
+    let none = paths(["src/a"]);
+    let on = "risk-high on closing issue #9, until the owner removes it";
+    let unknown = "unknown label history of PR #8, until the forge reads it whole";
+    let mut closing = task("bug");
+    closing.closing = vec![
+        LabelHistory::default(),
+        LabelHistory {
+            high: Some(on.into()),
+            ..Default::default()
+        },
+    ];
+    let mut unread = task("bug");
+    unread.pr.high = Some(unknown.into());
+    let sensitive = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+    let one = "contracts/a in tier3_paths (contracts/), until the change leaves it out";
+    let two =
+        "contracts/a and 1 more in tier3_paths (contracts/), until the change leaves them out";
+    let more = format!("{two}; ci/x in tier3_paths (ci/), until the change leaves it out");
+    let risk = SENSITIVE_TASK;
+    let label = "tier-3 on task #7, until it is removed";
+    let several = paths(["src/a", "contracts/a", "contracts/b", "ci/x"]);
+    for (files, labels, cause) in [
+        (&paths(["src/a", "contracts/a"]), &task("bug"), one),
+        (&several, &task("bug"), more.as_str()),
+        (&none, &sensitive, risk),
+        (&none, &task("Tier-3"), label),
+        (&none, &closing, on),
+        (&none, &unread, unknown),
+        (&several, &sensitive, format!("{more}; {risk}").as_str()),
+    ] {
+        let why = gate.assess(files, labels).unwrap_err().to_string();
+        let said = "PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: ";
+        assert_eq!(why, format!("{said}{cause}"));
+        let mut missing = labels.clone();
+        missing.pr.current.clear();
+        let why = gate.assess(files, &missing).unwrap_err().to_string();
+        let said = "missing PR tier (minimum 3): add tier-3 to the PR, or clear each cause: ";
+        assert_eq!(why, format!("{said}{cause}"));
+    }
+    // Nothing raised it: a tier-2 label on the task asks for no more.
+    let mut low = task("tier-2");
+    low.pr.current = vec!["tier-1".into()];
+    let why = gate.assess(&none, &low).unwrap_err().to_string();
+    let said = "PR tier 1 below minimum 2: add tier-2 to the PR. No change needs less";
+    assert_eq!(why, said);
+    low.pr.current.clear();
+    let why = gate.assess(&none, &low).unwrap_err().to_string();
+    assert_eq!(why, "missing PR tier (minimum 2)");
+}
+
+#[test]
+fn causes_that_do_not_fit_a_status_line_are_counted() {
+    let gate = demo_gate();
+    let mut many = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+    let high = |n: u64| format!("risk-high on closing issue #{n}, until the owner removes it");
+    many.closing = (100..120)
+        .map(|n| LabelHistory {
+            high: Some(high(n)),
+            ..Default::default()
+        })
+        .collect();
+    let long = format!("contracts/{}", "a".repeat(600));
+    let files = paths([long.as_str()]);
+    let why = gate.assess(&files, &many).unwrap_err().to_string();
+    assert_eq!(standing::line(&why).len(), why.chars().count(), "{why}");
+    assert!(why.contains(": add tier-3 to the PR, "), "{why}");
+    assert!(why.contains("aaa...aaa"), "{why}");
+    // Each of the 22 is there whole or counted.
+    let (shown, left) = why.rsplit_once("; ").unwrap();
+    let left: usize = left.strip_suffix(" more").unwrap().parse().unwrap();
+    let named = (100..120).filter(|n| shown.contains(&high(*n))).count();
+    assert!(named > 0 && shown.contains("risk:sensitive on task #7, "));
+    assert_eq!(2 + named + left, 22, "{why}");
+    // The last cause needs no room for a count: it fills the line, or is one too long.
+    let low = |last: usize| {
+        let mut two = labels(&["risk:sensitive".into()], &["tier-2".into()]);
+        two.pr.high = Some("x".repeat(last));
+        let why = gate.assess(&paths(["src/a"]), &two).unwrap_err();
+        why.to_string()
+    };
+    let room = standing::LINE - (low(1).len() - 1);
+    assert_eq!(low(room).len(), standing::LINE);
+    assert!(low(room).ends_with('x'));
+    assert!(low(room + 1).ends_with("; 1 more"));
+}
+
+#[test]
+fn a_path_is_masked_then_told_apart_then_shortened() {
+    assert_ne!(shown("contracts/caf\u{e9}"), shown("contracts/caf\u{e8}"));
+    assert_eq!(shown("contracts/caf\u{e9}"), "contracts/caf\\u{e9}");
+    assert_eq!(shown("contracts/a b"), "contracts/a b");
+    let long = shown(&format!("contracts/{}/end.json", "\u{e9}".repeat(600)));
+    assert!(long.len() <= 120 && long.is_ascii(), "{long}");
+    let (start, end) = long.split_once("...").unwrap();
+    assert!(
+        start.ends_with("\\u{e9}") && end.starts_with("\\u{e9}"),
+        "{long}"
+    );
+    assert!(end.ends_with("/end.json"), "{long}");
+    // The secret lies across either cut.
+    let secret = format!("ghp_{}", "S3cret".repeat(6));
+    for lead in 30..130 {
+        for tail in [20, 40, 200] {
+            let path = format!("{}/{secret}/{}", "x".repeat(lead), "y".repeat(tail));
+            let said = shown(&path);
+            assert!(!said.contains("ghp_") && !said.contains("S3c"), "{said}");
+        }
+    }
+}
+
 /// The coordinator's `for_routing` has to give the same tier, receipt and bar. No test of
 /// that unit reads this table yet: its half is a change of its own, still owed under
 /// #3267. It raises a tier label that is `below` by itself. Here such a label leaves the
@@ -232,7 +351,10 @@ fn the_review_requirement_follows_the_table() {
         let files = paths([case["path"].as_str().unwrap()]);
         let found = gate.assess(&files, &labels(&names("issue"), &names("pr")));
         if case["below"] == true {
-            let why = found.unwrap_err().to_string();
+            let found = found.unwrap_err();
+            let below = found.downcast_ref::<Shortfall>().unwrap();
+            assert_eq!(json!(below.minimum), case["tier"], "{case}");
+            let why = found.to_string();
             assert!(
                 why.contains(&format!("below minimum {}", case["tier"])),
                 "{case}: {why}"
@@ -246,6 +368,59 @@ fn the_review_requirement_follows_the_table() {
         };
         assert_eq!(found.unwrap(), expected, "{case}");
     }
+}
+
+/// hgl-ai#7707: the floor counts what a closing issue was, and its error carries it.
+#[test]
+fn a_closing_issue_once_sensitive_sets_tier_three() {
+    let file = json!({"github":{"gate":{"demo":{"tier3_paths":[]}}},"landing":{"overriders":[]}});
+    let gate = Gate::read(&file, "demo").unwrap();
+    let once = "risk:sensitive earlier on closing issue #9, which no removal clears";
+    let assess = |sensitive: bool, pr: &[&str]| {
+        let pr: Vec<_> = pr.iter().map(|l| l.to_string()).collect();
+        let mut labels = labels(&["risk:ordinary".into()], &pr);
+        labels.closing = vec![LabelHistory {
+            current: vec!["risk:ordinary".into()],
+            sensitive: sensitive.then(|| once.into()),
+            ..Default::default()
+        }];
+        gate.assess(&paths(["src/a"]), &labels)
+    };
+    let below = |found: Result<Assessment>| -> Shortfall { found.unwrap_err().downcast().unwrap() };
+    for (sensitive, pr, actual, minimum) in [
+        (false, &[][..], None, 2),
+        (false, &["tier-1"], Some(1), 2),
+        (true, &[], None, 3),
+        (true, &["tier-2"], Some(2), 3),
+    ] {
+        let causes = sensitive.then(|| once.to_owned()).into_iter().collect();
+        let expected = Shortfall {
+            actual,
+            minimum,
+            causes,
+        };
+        assert_eq!(below(assess(sensitive, pr)), expected);
+    }
+    assert_eq!(assess(false, &["tier-2"]).unwrap().tier, 2);
+    assert_eq!(assess(true, &["tier-3"]).unwrap().tier, 3);
+    // Without the task's risk there is no minimum to state.
+    let none = gate.assess(&paths(["src/a"]), &labels(&[], &[]));
+    assert!(!none.unwrap_err().is::<Shortfall>());
+}
+
+/// An event that showed `risk:sensitive` counts after a later one without it.
+#[test]
+fn a_sensitive_risk_once_shown_by_an_event_is_kept() {
+    let (t, mut events) = fixture();
+    events[0].body["names"] = json!(["risk:ordinary"]);
+    events[0].body["labels"] = json!([1]);
+    assert!(facts::seen(t, &events).unwrap().sensitive.is_empty());
+    let shown = next(&mut events, 0);
+    shown.body["names"] = json!(["Risk:Sensitive"]);
+    next(&mut events, 0);
+    let seen = facts::seen(t, &events).unwrap();
+    assert_eq!(seen.sensitive, [(t.repo.to_owned(), t.issue)].into());
+    assert!(seen.high.is_empty());
 }
 
 fn decode(bytes: &[u8], seq: u64) -> Message {
@@ -601,8 +776,12 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
         // As the document has them, with what the events showed.
         let assess = |seen: &Seen, tier: &str| {
             let mut labels = labels(&["risk:ordinary".into()], &[tier.into()]);
-            labels.issue.high = seen.high.contains(&(t.repo.into(), t.issue));
-            labels.pr.high = seen.high.contains(&(t.repo.into(), t.pr));
+            let high = |n| {
+                let shown = seen.high.contains(&(t.repo.into(), n));
+                shown.then(|| "risk-high".into())
+            };
+            labels.issue.high = high(t.issue);
+            labels.pr.high = high(t.pr);
             gate.assess(&files, &labels)
         };
         let first = facts::seen(t, &events).unwrap();

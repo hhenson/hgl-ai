@@ -10,7 +10,7 @@ async fn theirs(p: &Player, request: &str) {
     queue(p, Some(&ask)).await;
 }
 async fn land(ctx: &Ctx) -> Value {
-    standing(ctx).await["routing"]["land"].clone()
+    row::saved(ctx).await["routing"]["land"].clone()
 }
 fn told(p: &Player) -> Vec<String> {
     let said = decisions(p, "escalate").into_iter();
@@ -101,7 +101,7 @@ async fn an_answer_before_the_signoff_counts_when_the_step_starts() {
 #[tokio::test]
 async fn an_answer_kept_before_the_signoff_survives_a_cut_at_each_write() {
     let mut cuts = 0;
-    for point in ["doc.coordinator.pool", "evt.coordinator.decision"] {
+    for point in [POOL, "evt.coordinator.decision"] {
         for after in 0.. {
             let (mut p, unit, ctx, _a) = console_asked().await;
             queue(&p, None).await;
@@ -202,7 +202,7 @@ async fn only_the_newest_status_says_whether_a_review_counts() {
         (json!(42), 2)
     );
     give(&ctx, &holds(&p)).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["denied_at"], 0);
     assert!(row["routing"]["review"].is_null());
     keeps_contracts(&mut p, &unit);
@@ -247,7 +247,7 @@ async fn a_review_that_only_the_lander_misses_goes_to_the_controller_once() {
         );
         assert_eq!(asks(&p).len(), usize::from(!waived));
         give(&ctx, &last).await;
-        assert!(standing(&ctx).await["routing"]["review"].is_null());
+        assert!(row::saved(&ctx).await["routing"]["review"].is_null());
         assert_eq!(told(&p).len(), 1);
         keeps_contracts(&mut p, &unit);
     }

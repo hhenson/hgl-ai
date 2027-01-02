@@ -667,7 +667,7 @@ impl Handling<'_> {
         }
         let tuning = self.tuning.get();
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
-        let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
+        let rules = rules_of(&rules_doc)?;
         let by = match wrote(hub, ask, &rules, tuning.history_reads).await? {
             Ok(by) => by,
             Err(said) => return Ok(said),

@@ -149,10 +149,18 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The order whose turn asked for that Ready, until another writer begins. Only this order
+    /// again sends a Ready that waits with its pass, with no model (hgl-ai#8155).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_order: Option<String>,
     /// The last passing Ready run by its head, as the author's later turns are shown it
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<(String, String)>,
+    /// The run and the build of that pass, by which a later Ready at its head goes out
+    /// (hgl-ai#8155). A journal from before it has `passed` alone, and that text proves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<crate::note_send::Pass>,
     /// The build that the author last asked for before its work was done (hgl-ai#7356).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::run_build::Asked>,
@@ -160,9 +168,13 @@ pub struct WorkRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
     /// A Ready whose build was not asked for, as another git held up the commit
-    /// (hgl-ai#4258). The next writer drops it.
+    /// (hgl-ai#4258) or the rules were not read (hgl-ai#7933). The next writer drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<Unsent>,
+    /// The headline of a Ready that a writer dropped from `unsent`, until a prompt that says
+    /// so is delivered (hgl-ai#7933).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
     /// The task's pull request, as the last note that names one has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
@@ -185,7 +197,7 @@ pub type Given = BTreeMap<String, String>;
 /// The commit at which each submodule's directory was left, by its path.
 pub type Behind = BTreeMap<String, String>;
 
-/// The Ready of a turn that could not commit. Only the same `order` again sends it.
+/// The Ready of a turn that could not commit or had no rules. Only the same `order` again sends it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsent {
     pub order: String,
@@ -207,9 +219,27 @@ impl WorkRecord {
         kept.map(|(_, text)| text.as_str())
     }
 
+    /// No Ready waits with a pass any more: one went out, or another takes its place. The
+    /// pass stays for a Ready that an author asks for.
+    pub(crate) fn settle_pass(&mut self) {
+        if let Some(pass) = &mut self.pass {
+            pass.unsent = None;
+        }
+    }
+
+    /// The release pass at `head`, for a Ready of a later turn. Its pull request is the one
+    /// that the task has by now.
+    pub(crate) fn pass(&self, head: &str) -> Option<crate::note_send::Pass> {
+        let mut pass = self.pass.clone().filter(|pass| pass.head == head)?;
+        pass.pr = self.pr.or(pass.pr);
+        Some(pass)
+    }
+
     pub fn activate(&mut self, next: Successor) {
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
+        // Its order comes before the one of a Ready that waits.
+        self.ready_order = None;
     }
 
     /// Settle what became of a `prepared` whose answer never came. The bridge saved it where

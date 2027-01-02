@@ -23,6 +23,29 @@ pub struct Collect {
 }
 
 impl Collect {
+    pub(crate) fn counts(&self) -> crate::build::Tests {
+        crate::build::Tests {
+            passed: self.passed,
+            skipped: self.skipped,
+            failed: self.failed,
+            failures: Vec::new(),
+        }
+    }
+    /// Count only cases that the step gave, as a fixed main does. The failure that stands
+    /// for a step without one stays among the failures. A step that did not run has none.
+    pub(crate) fn count_seen(&mut self, made_up_failure: bool, ran: bool) {
+        self.failed -= u64::from(made_up_failure);
+        if !ran {
+            (self.passed, self.failed, self.skipped) = (0, 0, 0);
+        }
+    }
+    pub(crate) fn carried(tests: &crate::build::Tests) -> Self {
+        Self {
+            passed: tests.passed,
+            skipped: tests.skipped,
+            ..Default::default()
+        }
+    }
     /// Add one step's findings; returns its distinct error and warning counts.
     pub fn add(&mut self, step: &str, p: Parsed) -> (u64, u64) {
         let counts = (p.errors.len() as u64, p.warnings.len() as u64);

@@ -3,10 +3,10 @@
 
 use std::num::NonZeroUsize;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use async_nats::jetstream::{
-    Context,
-    context::ConsumerInfoErrorKind,
+    Context, ErrorCode,
+    context::{ConsumerInfoErrorKind, GetStreamErrorKind},
     message::StreamMessage,
     stream::{Config, RawMessageErrorKind, Stream},
 };
@@ -14,8 +14,12 @@ use async_nats::jetstream::{
 use super::{bucket, consumer_name, is_put};
 use crate::hub::{EVENTS, NOTES, check_kv_key, is_token, new_id};
 
+mod sweep;
+pub use sweep::{Busy, Family, Holder, Resume, Sweep, Swept};
+
 /// A separate persistent stream excludes replacement even if maintenance
 /// disconnects with a purge in flight. Never expire or steal this lock.
+/// A sweep's own lock says so, and a later [sweep](Self::sweep) alone takes it over.
 #[must_use]
 pub struct BucketMaintenance<'a> {
     admin: &'a Context,
@@ -48,6 +52,8 @@ impl<'a> BucketMaintenance<'a> {
     pub async fn acquire(admin: &'a Context, unit: &'a str) -> Result<Self> {
         ensure!(is_token(unit), "invalid unit");
         let lock = format!("MAINT_{}", bucket(unit));
+        let guard = guard(&lock);
+        ensure!(!exists(admin, &guard).await?, "maintenance busy: {guard}");
         // CREATE is idempotent for identical configurations. Give each
         // contender a distinct subject and verify which one won.
         let subject = format!("_maintenance.{}", new_id());
@@ -62,12 +68,33 @@ impl<'a> BucketMaintenance<'a> {
             stream.cached_info().config.subjects == [subject],
             "maintenance busy"
         );
-        Ok(Self {
+        let held = Self {
             admin,
             unit,
             lock,
             purging: false,
-        })
+        };
+        // A sweep makes it while the lock that it takes over is still there. So where that
+        // lock went, and made room for this one, the guard is seen here at the latest.
+        let guarded = exists(admin, &guard).await;
+        held.unless(guarded, &guard).await
+    }
+
+    /// The lock, where the second look showed no guard. Else it is given back, also where
+    /// that look failed: nothing was done under it, and nobody else would release it.
+    async fn unless(self, guarded: Result<bool>, guard: &str) -> Result<Self> {
+        let why = match guarded {
+            Ok(false) => return Ok(self),
+            Ok(true) => anyhow!("maintenance busy: {guard}"),
+            Err(e) => e.context(format!("looking for {guard}")),
+        };
+        let lock = self.lock.clone();
+        match self.finish().await {
+            Ok(()) => Err(why),
+            Err(e) => Err(e).with_context(|| {
+                format!("{why:#}; {lock} may still be there, and is then recovered by hand")
+            }),
+        }
     }
 
     /// Release only after the server confirmed replacement. Cancellation or
@@ -192,6 +219,26 @@ impl<'a> BucketMaintenance<'a> {
     }
 }
 
+/// A second stream that keeps replacement out. A sweep makes it where the deletion of the
+/// lock itself can still be on its way, and nothing but an administrator takes it away. No
+/// unit's lock has such a name, and an offline restore refuses it as it does a lock.
+fn guard(lock: &str) -> String {
+    format!("{lock}=guard")
+}
+
+async fn exists(admin: &Context, stream: &str) -> Result<bool> {
+    match admin.get_stream(stream).await {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(e.kind(), GetStreamErrorKind::JetStream(e)
+                if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 // The coordinator names each part by owner digest, base revision and content digest.
 fn evidence_part(key: &str) -> bool {
     let digest =
@@ -217,6 +264,13 @@ mod tests {
     async fn start() -> LaidOut {
         let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         LaidOut::start(&layout, &["coordinator"]).await
+    }
+
+    /// The bucket deleted and made again, as a replacement that ignores the lock does.
+    pub(super) async fn replace(admin: &Context, stream: &Stream) -> Stream {
+        let config = stream.cached_info().config.clone();
+        admin.delete_stream(&config.name).await.unwrap();
+        admin.create_stream(config).await.unwrap()
     }
 
     const UNIT: &str = "coordinator";
@@ -316,11 +370,7 @@ mod tests {
 
         let mut lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
         let raw = stream.get_raw_message(past.0).await.unwrap();
-        admin.delete_stream(STREAM).await.unwrap();
-        let replacement = admin
-            .create_stream(stream.cached_info().config.clone())
-            .await
-            .unwrap();
+        let replacement = replace(admin, &stream).await;
         let new = hub.doc_create(&name, json!("stuck")).await.unwrap();
         let next = hub.doc_update(&name, json!("trying"), new).await.unwrap();
         assert_eq!(
@@ -384,6 +434,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lock_whose_second_look_fails_is_given_back() {
+        let server = start().await;
+        let admin = server.admin();
+        let guard = guard("MAINT_doc_coordinator");
+        for (look, says) in [(Err(anyhow!("no answer")), "no answer"), (Ok(true), "busy")] {
+            let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+            let refused = lock.unless(look, &guard).await.map(drop).unwrap_err();
+            assert!(format!("{refused:#}").contains(says), "{refused:#}");
+        }
+        // Where it cannot be given back either, the error names the lock and both causes.
+        let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        admin.delete_stream(&lock.lock).await.unwrap();
+        let refused = lock.unless(Err(anyhow!("no answer")), &guard).await;
+        let refused = format!("{:#}", refused.map(drop).unwrap_err());
+        assert!(refused.contains("no answer") && refused.contains("MAINT_doc_coordinator may"));
+        let lock = BucketMaintenance::acquire(admin, UNIT).await.unwrap();
+        lock.finish().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn replacement_cannot_take_the_lock_or_reuse_a_boundary() {
         let server = start().await;
         let admin = server.admin();
@@ -394,11 +464,7 @@ mod tests {
         let raw = stream.get_raw_message(1).await.unwrap();
         assert!(BucketMaintenance::acquire(admin, UNIT).await.is_err());
         // Even a manual replacement before the final check is detected.
-        admin.delete_stream(STREAM).await.unwrap();
-        let replacement = admin
-            .create_stream(stream.cached_info().config.clone())
-            .await
-            .unwrap();
+        let replacement = replace(admin, &stream).await;
         assert_eq!(
             store.put(part(1), "new".into()).await.unwrap(),
             raw.sequence

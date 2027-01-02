@@ -40,6 +40,16 @@ impl<'a> Prefix<'a> {
             stem,
         })
     }
+
+    /// The subjects of a directory under the prefix, in name order. The filter is of
+    /// whole tokens and can reach more.
+    fn listed(&self, names: BTreeSet<String>) -> Vec<String> {
+        let under = |name: &String| {
+            name.strip_prefix(&self.stem)
+                .is_some_and(|key| key.starts_with(self.keys))
+        };
+        names.into_iter().filter(under).collect()
+    }
 }
 
 impl NatsHub {
@@ -49,24 +59,81 @@ impl NatsHub {
         }
     }
 
+    /// Whether `subject` may take a batch for the bucket of `q`, as far as is known.
+    fn batches(&self, q: &Prefix<'_>, subject: &str) -> bool {
+        if self.fallback.lock().unwrap().contains(subject) {
+            return false;
+        }
+        let conn = &self.conn;
+        if !conn.client.is_server_compatible(2, 11, 0) {
+            self.refused_batch(subject, "batch reads need NATS 2.11");
+            return false;
+        }
+        if conn.check_read(&format!("doc.{}.>", q.unit)).is_err() {
+            self.refused_batch(subject, conn.denial(subject));
+            return false;
+        }
+        true
+    }
+
+    /// The documents of one directory in pages of at most `reads`, each read when the
+    /// one before has been given. None where a batch or the directory is refused.
+    pub(super) async fn direct_rows<'a>(
+        &'a self,
+        prefix: &str,
+        q: &Prefix<'_>,
+        reads: usize,
+    ) -> Result<Option<DocRows<'a>>> {
+        let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
+        let info = format!("{API_PREFIX}.STREAM.INFO.{}", q.stream);
+        if !self.batches(q, &subject) || self.fallback.lock().unwrap().contains(&info) {
+            return Ok(None);
+        }
+        let conn = &self.conn;
+        let size = reads.clamp(1, LIMIT);
+        let mut retries = REOPENS;
+        // Nothing is given before the first page is read, so until then another
+        // directory can replace one that did not hold.
+        let (first, rest) = loop {
+            let read = async {
+                let directory = conn.directory(q, &info).await?;
+                let mut pages = Pages::new(prefix, q, subject.clone(), directory, size);
+                let first = pages.next(conn).await?;
+                Ok((first, pages))
+            };
+            match read.await {
+                Ok(read) => break read,
+                Err(HubError::Denied { subject, .. }) => {
+                    self.refused_batch(&subject, conn.denial(&subject));
+                    return Ok(None);
+                }
+                Err(e @ HubError::NoRoute(_)) => {
+                    self.refused_batch(&subject, e);
+                    return Ok(None);
+                }
+                Err(HubError::Invalid(_)) if retries > 0 => retries -= 1,
+                Err(e) => return Err(e),
+            }
+        };
+        let rest = futures::stream::try_unfold(rest, move |mut pages| async move {
+            let page = pages.next_again(conn).await?;
+            Ok::<_, HubError>(page.map(|rows| (rows, pages)))
+        });
+        let given = |rows: Vec<DocRow>| futures::stream::iter(rows.into_iter().map(Ok));
+        let rest = rest.map_ok(given).try_flatten();
+        Ok(Some(given(first.unwrap_or_default()).chain(rest).boxed()))
+    }
+
     pub(super) async fn direct<T: Send>(
         &self,
         q: &Prefix<'_>,
         decode: impl Fn(String, Reply) -> Result<T> + Sync,
     ) -> Result<Option<Vec<T>>> {
         let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
-        if self.fallback.lock().unwrap().contains(&subject) {
+        if !self.batches(q, &subject) {
             return Ok(None);
         }
         let conn = &self.conn;
-        if !conn.client.is_server_compatible(2, 11, 0) {
-            self.refused_batch(&subject, "batch reads need NATS 2.11");
-            return Ok(None);
-        }
-        if conn.check_read(&format!("doc.{}.>", q.unit)).is_err() {
-            self.refused_batch(&subject, conn.denial(&subject));
-            return Ok(None);
-        }
 
         let mut split = false;
         let mut retries = REOPENS;
@@ -96,8 +163,8 @@ impl NatsHub {
                 };
                 read.await
             } else {
-                let batch = conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take);
-                conn.guarded(&subject, batch).await
+                conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take)
+                    .await
             };
             match result {
                 Ok(true) => {
@@ -120,8 +187,75 @@ impl NatsHub {
                 }
                 // A broken batch or a moving directory can only be replaced
                 // by another snapshot. Independent gets would mix revisions.
-                Err(HubError::Invalid(_)) if retries > 0 => retries -= 1,
+                Err(HubError::Invalid(_) | HubError::NoRoute(_)) if retries > 0 => retries -= 1,
                 Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// What a bounded listing still has to read of its directory.
+struct Pages {
+    prefix: String,
+    subject: String,
+    life: Life,
+    names: std::vec::IntoIter<String>,
+    size: usize,
+}
+
+impl Pages {
+    fn new(prefix: &str, q: &Prefix<'_>, subject: String, d: Directory, size: usize) -> Self {
+        Self {
+            prefix: prefix.to_owned(),
+            subject,
+            names: q.listed(d.names).into_iter(),
+            life: d.life,
+            size,
+        }
+    }
+
+    /// The next page in name order, without its deletions. None after the last. The
+    /// names stay due until their page is whole, so a failed page can be asked again.
+    async fn next(&mut self, conn: &Conn) -> Result<Option<Vec<DocRow>>> {
+        let q = Prefix::new(&self.prefix)?;
+        let due = self.names.as_slice();
+        let page = &due[..due.len().min(self.size)];
+        let read = page.len();
+        if read == 0 {
+            return Ok(None);
+        }
+        // A batch comes in the order of the writes.
+        let mut rows = BTreeMap::new();
+        let mut take = |m: Reply| {
+            let key = original(&m)?.strip_prefix(&q.stem).ok_or_else(incomplete)?;
+            let name = format!("doc.{}.{key}", q.unit);
+            if is_put(m.headers.as_ref()) {
+                let m =
+                    StreamMessage::try_from(m).map_err(|e| conn.failed("reading a document", e))?;
+                let row = row_of(&name, &m.payload, m.sequence, m.time);
+                rows.insert(name, row);
+            }
+            Ok(())
+        };
+        conn.read_names(&self.subject, self.life.at, page, &mut take)
+            .await?;
+        conn.same_life(&q, &self.life).await?;
+        self.names.by_ref().take(read).for_each(drop);
+        Ok(Some(rows.into_values().collect()))
+    }
+
+    /// [`Self::next`], asked again at the same sequence where a batch broke. A revision
+    /// that the bucket no longer keeps, or another life of it, fails each time.
+    async fn next_again(&mut self, conn: &Conn) -> Result<Option<Vec<DocRow>>> {
+        let mut retries = REOPENS;
+        loop {
+            match self.next(conn).await {
+                Err(HubError::Invalid(_) | HubError::NoRoute(_)) if retries > 0 => retries -= 1,
+                Err(HubError::Invalid(why)) => {
+                    let why = format!("{} could not be listed to its end: {why}", self.prefix);
+                    return Err(HubError::Invalid(why));
+                }
+                page => return page,
             }
         }
     }
@@ -142,29 +276,58 @@ struct Page {
 #[derive(Deserialize)]
 struct Subjects {
     last_seq: u64,
+    #[serde(default)]
     subjects: HashMap<String, u64>,
 }
 
 /// One directory and the bucket life in which its sequences have meaning.
 /// A file restore can keep the creation time but requires a reconnect.
 struct Directory {
+    life: Life,
+    names: BTreeSet<String>,
+}
+
+struct Life {
     created: time::OffsetDateTime,
     line: u64,
     at: u64,
-    names: BTreeSet<String>,
 }
 
 impl Conn {
     async fn directory(&self, q: &Prefix<'_>, info: &str) -> Result<Directory> {
-        let api = format!("STREAM.INFO.{}", q.stream);
+        self.filtered_directory(&q.stream, &q.filter, info)
+            .await?
+            .ok_or_else(incomplete)
+    }
+
+    pub(super) async fn subject_names(
+        &self,
+        stream: &str,
+        filter: &str,
+    ) -> Result<Option<BTreeSet<String>>> {
+        let info = format!("{API_PREFIX}.STREAM.INFO.{stream}");
+        Ok(self
+            .filtered_directory(stream, filter, &info)
+            .await?
+            .filter(|d| d.life.at != 0)
+            .map(|d| d.names))
+    }
+
+    async fn filtered_directory(
+        &self,
+        stream: &str,
+        filter: &str,
+        info: &str,
+    ) -> Result<Option<Directory>> {
+        let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
         let mut cut = None;
         let mut names = BTreeSet::new();
         loop {
             // STREAM.INFO pages use offsets. They must describe the same state.
-            let request = json!({"subjects_filter": q.filter, "offset": names.len()});
+            let request = json!({"subjects_filter": filter, "offset": names.len()});
             let page: Page = self
-                .guarded(info, async {
+                .retry(info, || async {
                     self.js
                         .request(api.clone(), &request)
                         .await
@@ -173,20 +336,23 @@ impl Conn {
                 .await?;
             let now = (page.created, page.state.last_seq, page.total);
             if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
-                return Err(incomplete());
+                return Ok(None);
             }
             let before = names.len();
             names.extend(page.state.subjects.into_keys());
-            if names.len() == page.total && page.state.last_seq != 0 {
-                return Ok(Directory {
-                    created: page.created,
-                    line,
-                    at: page.state.last_seq,
+            // A bucket that nothing was written to has no sequence and no names.
+            if names.len() == page.total && (page.state.last_seq != 0 || names.is_empty()) {
+                return Ok(Some(Directory {
+                    life: Life {
+                        created: page.created,
+                        line,
+                        at: page.state.last_seq,
+                    },
                     names,
-                });
+                }));
             }
             if names.len() <= before || names.len() > page.total {
-                return Err(incomplete());
+                return Ok(None);
             }
         }
     }
@@ -198,37 +364,67 @@ impl Conn {
         directory: Directory,
         take: &mut (impl FnMut(Reply) -> Result<()> + Send),
     ) -> Result<()> {
-        let Directory {
-            created,
-            line,
-            at,
-            names,
-        } = directory;
-        let names: Vec<_> = names
-            .into_iter()
-            .filter(|name| {
-                name.strip_prefix(&q.stem)
-                    .is_some_and(|key| key.starts_with(q.keys))
-            })
-            .collect();
-        for chunk in names.chunks(LIMIT) {
-            let mut missing: BTreeSet<_> = chunk.iter().map(String::as_str).collect();
-            let mut found = |m: Reply| {
-                if !missing.remove(original(&m)?) {
-                    return Err(incomplete());
-                }
-                take(m)
-            };
-            let batch = self.batch(subject, chunk, at, &mut found);
-            if !self.guarded(subject, batch).await? || !missing.is_empty() {
+        let Directory { life, names } = directory;
+        for chunk in q.listed(names).chunks(LIMIT) {
+            self.read_names(subject, life.at, chunk, take).await?;
+        }
+        self.same_life(q, &life).await
+    }
+
+    /// The last of each of `names`, at most [`LIMIT`] subjects, at the sequence `at`.
+    async fn read_names(
+        &self,
+        subject: &str,
+        at: u64,
+        names: &[String],
+        take: &mut (impl FnMut(Reply) -> Result<()> + Send),
+    ) -> Result<()> {
+        let mut missing: BTreeSet<_> = names.iter().map(String::as_str).collect();
+        let mut found = |m: Reply| {
+            if !missing.remove(original(&m)?) {
                 return Err(incomplete());
             }
-        }
-        let after = self.stream_info(&q.stream).await?;
-        if line != connects(self) || created != after.created {
+            take(m)
+        };
+        let batch = self.batch(subject, names, at, &mut found);
+        if !batch.await? || !missing.is_empty() {
             return Err(incomplete());
         }
         Ok(())
+    }
+
+    /// What was read at the sequence of `life` is of the bucket that it was listed in.
+    async fn same_life(&self, q: &Prefix<'_>, life: &Life) -> Result<()> {
+        let after = self.stream_info(&q.stream).await?;
+        if life.line != connects(self) || life.created != after.created {
+            return Err(incomplete());
+        }
+        Ok(())
+    }
+
+    async fn direct_page(&self, subject: &str, body: &str) -> Result<Vec<Reply>> {
+        let inbox = self.client.new_inbox();
+        let mut replies = self
+            .client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|e| self.failed("subscribing for a batch", e))?;
+        self.client
+            .publish_with_reply(subject.to_owned(), inbox, body.to_owned().into())
+            .await
+            .map_err(|e| self.failed("asking for a batch", e))?;
+        let mut page = Vec::new();
+        loop {
+            let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
+                .await
+                .map_err(|_| self.away(format!("no batch reply on {subject}")))?
+                .ok_or_else(incomplete)?;
+            let end = m.status.is_some();
+            page.push(m);
+            if end {
+                return Ok(page);
+            }
+        }
     }
 
     /// False if the initial wildcard needs more than a single reply batch.
@@ -244,22 +440,14 @@ impl Conn {
         loop {
             let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": BYTES,
                 "seq": seq, "up_to_seq": at});
-            let inbox = self.client.new_inbox();
-            let mut replies = self
-                .client
-                .subscribe(inbox.clone())
-                .await
-                .map_err(|e| self.failed("subscribing for a batch", e))?;
-            self.client
-                .publish_with_reply(subject.to_owned(), inbox, body.to_string().into())
-                .await
-                .map_err(|e| self.failed("asking for a batch", e))?;
+            // A retry discards the incomplete page. Deliver only replies
+            // from one request at the directory's original sequence.
+            let body = body.to_string();
+            let page = self
+                .retry_operation(subject, || self.direct_page(subject, &body))
+                .await?;
             let mut last = 0;
-            loop {
-                let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
-                    .await
-                    .map_err(|_| self.away(format!("no batch reply on {subject}")))?
-                    .ok_or_else(incomplete)?;
+            for m in page {
                 match m.status.map(|s| s.as_u16()) {
                     Some(413) if at == 0 && last == 0 => return Ok(false),
                     Some(404)
@@ -288,7 +476,8 @@ impl Conn {
                         seq = last.checked_add(1).ok_or_else(incomplete)?;
                         break;
                     }
-                    Some(503) if at == 0 && last == 0 => {
+                    // Only the first request can be refused. Later, a snapshot broke.
+                    Some(503) if seq == 0 && last == 0 => {
                         return Err(HubError::NoRoute(subject.to_owned()));
                     }
                     Some(code) => {
@@ -359,7 +548,7 @@ mod tests {
         server.while_stopped(|_| {}).await;
         assert_eq!(
             hub.conn.stream_info(&q.stream).await.unwrap().created,
-            directory.created
+            directory.life.created
         );
         let result = hub
             .conn
@@ -402,18 +591,13 @@ mod tests {
                 .denials
                 .record(&format!("Permissions Violation for Publish to \"{info}\""))
         };
+        let q = Prefix::new("doc.state.row.").unwrap();
         deny();
-        assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
-            LIMIT + 1
-        );
+        assert_eq!(hub.direct(&q, |name, _| Ok(name)).await.unwrap(), None);
         assert!(!hub.conn.denials.take(&info));
         assert!(hub.fallback.lock().unwrap().contains(&info));
         deny();
-        assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
-            LIMIT + 1
-        );
+        assert_eq!(hub.direct(&q, |name, _| Ok(name)).await.unwrap(), None);
         // A second listing must never have attempted INFO.
         assert!(hub.conn.denials.take(&info));
         let q = Prefix::new("doc.state.none.").unwrap();
@@ -421,6 +605,93 @@ mod tests {
             hub.direct(&q, |name, _| Ok(name)).await.unwrap(),
             Some(vec![])
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_rows_are_one_snapshot_read_a_page_at_a_time() {
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let prefix = "doc.state.row.";
+        // A bucket that nothing was written to.
+        let none = hub.doc_rows(prefix, 2).await.unwrap();
+        assert_eq!(none.count().await, 0);
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let mut stream = server.admin().get_stream("KV_doc_state").await.unwrap();
+        let before = stream.info().await.unwrap().state.consumer_count;
+        for key in ["f", "e", "d", "c", "b", "a"] {
+            store.put(format!("row.{key}"), "1".into()).await.unwrap();
+        }
+        store.put("rows.a", "1".into()).await.unwrap();
+        let bad = store.put("row.b", "invalid".into()).await.unwrap();
+        store.delete("row.c").await.unwrap();
+
+        // Written and deleted after the listing: the rows are still of its sequence.
+        let mut rows = hub.doc_rows(prefix, 2).await.unwrap();
+        let first = rows.next().await.unwrap().unwrap();
+        store.put("row.d", "2".into()).await.unwrap();
+        store.delete("row.e").await.unwrap();
+        store.put("row.g", "2".into()).await.unwrap();
+        let mut given = vec![first];
+        while let Some(row) = rows.next().await {
+            given.push(row.unwrap());
+        }
+        drop(rows);
+        let names: Vec<_> = given.iter().map(DocRow::name).collect();
+        assert_eq!(
+            names,
+            ["a", "b", "d", "e", "f"].map(|k| format!("{prefix}{k}"))
+        );
+        for (i, row) in given.iter().enumerate() {
+            match row {
+                DocRow::Doc(doc) => assert_eq!(doc.value, json!(1)),
+                DocRow::Unread(unread) => {
+                    assert_eq!((i, unread.revision), (1, Some(Revision(bad))));
+                }
+            }
+        }
+
+        // The last page is not read ahead: the bucket drops its revision meanwhile.
+        let mut rows = hub.doc_rows(prefix, 2).await.unwrap();
+        assert!(rows.next().await.unwrap().is_ok());
+        for n in 0..=HISTORY {
+            store.put("row.g", n.to_string().into()).await.unwrap();
+        }
+        let rest: Vec<_> = rows.collect().await;
+        let (last, whole) = rest.split_last().unwrap();
+        assert!(whole.iter().all(Result::is_ok));
+        assert!(matches!(last, Err(HubError::Invalid(_))), "{last:?}");
+
+        // A page larger than a batch, and a listing of more than one page of them.
+        for i in 0..=LIMIT {
+            store.put(format!("many.{i:04}"), "1".into()).await.unwrap();
+        }
+        let many = hub.doc_rows("doc.state.many.", usize::MAX).await.unwrap();
+        let many: Vec<_> = many.map(Result::unwrap).collect().await;
+        assert_eq!(many.len(), LIMIT + 1);
+        assert!(many.is_sorted_by(|a, b| a.name() < b.name()));
+        assert!(hub.fallback.lock().unwrap().is_empty());
+        assert_eq!(stream.info().await.unwrap().state.consumer_count, before);
+
+        // Without batches: the same rows, by a get of each.
+        let subject = format!("{API_PREFIX}.DIRECT.GET.KV_doc_state");
+        let batched = hub.doc_rows(prefix, 2).await.unwrap();
+        let batched: Vec<_> = batched.map(Result::unwrap).collect().await;
+        hub.fallback.lock().unwrap().insert(subject);
+        let mut rows = hub.doc_rows(prefix, 1).await.unwrap();
+        let mut single = Vec::new();
+        while let Some(row) = rows.next().await {
+            single.push(row.unwrap());
+        }
+        drop(rows);
+        assert_eq!(single, batched);
+        let rows = hub.doc_rows(prefix, 1).await.unwrap();
+        store.delete("row.g").await.unwrap();
+        let last = rows.collect::<Vec<_>>().await.pop().unwrap();
+        assert_eq!(last, Err(crate::hub::moved("doc.state.row.g")));
     }
 
     #[tokio::test]
@@ -451,7 +722,10 @@ mod tests {
         assert_eq!(rows[0].value, Value::Null);
         assert_eq!(rows[1].value, json!(3));
         assert_eq!(rows.last().unwrap().value, json!(LIMIT));
-        assert_eq!(hub.doc_keys("doc.state.rows.102").await.unwrap().len(), 5);
+        assert_eq!(
+            hub.doc_list("doc.state.rows.102", 4).await.unwrap().len(),
+            5
+        );
 
         let large = json!("x".repeat(BYTES / 8));
         for i in 0..9 {
@@ -487,10 +761,6 @@ mod tests {
         );
 
         store.put("bad.x", "invalid".into()).await.unwrap();
-        assert_eq!(
-            hub.doc_keys("doc.state.bad.").await.unwrap(),
-            ["doc.state.bad.x"]
-        );
         assert!(matches!(
             hub.doc_list("doc.state.bad.", 4).await,
             Err(HubError::Invalid(_))

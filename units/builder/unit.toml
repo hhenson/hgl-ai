@@ -2,20 +2,21 @@ name = "builder"
 job = "Builds one tree and says whether it built."
 platforms = ["linux-x86_64", "macos-arm64"]
 provides = [
+  "req.builder.run.v4", "doc.builder.build.v5", "evt.builder.built.v5", "evt.builder.not_run.v2",
   "req.builder.cancel.v1", "req.builder.run.v3", "req.builder.release-pack.v1",
   "req.builder.gate.v1", "gate-answer.v1",
   "doc.builder.build.v3", "doc.builder.build.v4", "evt.builder.built.v3",
   "req.builder.run.v2", "req.builder.again.v2", "override.builder.v2", "override.builder.v3",
   "req.builder.log.v1",
-  "req.builder.artifact.v1", "evt.builder.progress.v1", "evt.builder.built.v1", "evt.builder.built.v2",
+  "req.builder.artifact.v1", "req.builder.program.v1", "doc.builder.program.v1", "evt.builder.progress.v1", "evt.builder.built.v1", "evt.builder.built.v2",
   "evt.builder.built.v4", "evt.builder.not_run.v1", "evt.builder.fault.v1", "doc.builder.build.v2",
-  "doc.builder.resources.v1", "doc.builder.sign.v1", "note.build.v1",
+  "doc.builder.resources.v1", "doc.builder.left.v1", "doc.builder.sign.v1", "note.build.v1", "note.build.v2",
   "file.builder.recipe.v1", "file.builder.recipe.v2", "build-log.v1",
 ]
 consumes = [
   "req.coordinator.ready-placement.v1", "ready-placement-answer.v1",
   "doc.tester.resources.v1", "doc.tester.run.v2", "alive.v1",
-  "doc.bridge.load.v1", "doc.state.task.v1",
+  "doc.bridge.load.v1", "doc.state.task.v1", "doc.state.pr.v1",
   "doc.lander.cancel.v1",
   "file.release.release.v1", "doc.rules.v2",
   "evt.coordinator.decision.v2", "evt.lander.landed.v1",

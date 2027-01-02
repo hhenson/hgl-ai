@@ -30,6 +30,7 @@ use crate::{
     invalid, private_text,
 };
 mod closes;
+mod comments;
 mod decisions;
 pub use decisions::Figures as DecidedFigures;
 mod due;
@@ -55,8 +56,10 @@ mod resend;
 mod risk;
 pub(crate) mod rules;
 pub use risk::Figures;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use risk::UNACCOUNTED;
 #[cfg(target_os = "linux")]
-pub(crate) use risk::watched;
+pub(crate) use risk::{missing_label, watched};
 
 mod normalize;
 mod review;
@@ -209,6 +212,7 @@ struct Ingress {
     landings: landings::Landings,
     decisions: decisions::Decisions,
     receipts: receipts::Receipts,
+    comments: comments::Accepted,
     find: find::Texts,
     later: later::Later,
     writes: write::Writes,
@@ -352,6 +356,7 @@ impl Receiver {
             landings,
             decisions,
             receipts,
+            comments: Default::default(),
             find,
             later: Default::default(),
             writes,

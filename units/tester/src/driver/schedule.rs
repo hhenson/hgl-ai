@@ -85,15 +85,16 @@ impl<'a> Schedule<'a> {
                     Need::Step(dep) => absent.get(dep.as_str()).cloned(),
                     _ => None,
                 });
-                // Omission bypasses this step, never its prerequisites.
-                if plan.omitted
+                // An omitted or carried step supplies no workspace. Dependents
+                // must still wait for any inputs rebuilt behind it.
+                if (plan.omitted || plan.carried)
                     && let Some(why) = &missing
                 {
                     absent.insert(step.name.as_str(), why.clone());
                 }
                 indices.insert(
                     step.name.as_str(),
-                    if plan.omitted {
+                    if plan.omitted || plan.carried {
                         deps.clone()
                     } else {
                         vec![index]
@@ -218,7 +219,13 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            let spec = ctx.prepare(index, step, self.after(index));
+            let spec = ctx
+                .opts
+                .admission
+                .as_ref()
+                .filter(|_| failed_dep.is_none())
+                .map_or(Ok(()), |policy| policy.host.check_explicit_cap(step))
+                .and_then(|()| ctx.prepare(index, step, self.after(index)));
             if child.is_cancelled() && !external.is_cancelled() {
                 return false;
             }
@@ -263,6 +270,64 @@ impl<'a> Schedule<'a> {
         false
     }
 
+    /// Which steps start if all before them pass.
+    fn due(&self) -> Vec<bool> {
+        let mut due: Vec<bool> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            // Prerequisites come first. A step behind one that is left out does not start.
+            let starts = !slot.plan.is_skipped()
+                && slot.missing.is_none()
+                && slot.deps.iter().all(|&dep| due[dep]);
+            due.push(starts);
+        }
+        due
+    }
+
+    /// The row of step `index` that ends without a start.
+    fn unstarted(&self, index: usize, status: StepStatus, why: String) -> StepSummary {
+        let slot = &self.slots[index];
+        let mut st = StepSummary::new(&slot.step.name, status);
+        st.index = u32::try_from(index + 1).ok();
+        st.selection = slot.plan.selection;
+        st.trigger_skip = slot.plan.trigger_skip;
+        st.reason = Some(why);
+        st
+    }
+
+    /// Refuse the run if a step that is due can never have its memory in the host's pool,
+    /// whatever else runs there (hgl-ai#8447). Each step of the plan keeps its row. The result
+    /// is why.
+    fn refuse_oversized(&mut self, ctx: &StepContext<'_>, external: &Cancel) -> Option<String> {
+        let policy = ctx.opts.admission.as_ref()?;
+        // A fixed main runs once, and a finding answers for each of its programs: both have
+        // what the other steps give. A run that failed has its result.
+        if ctx.opts.main.is_some()
+            || ctx.opts.program_ids.is_some()
+            || external.is_cancelled()
+            || self.failed_step.is_some()
+        {
+            return None;
+        }
+        let steps = self.slots.iter().zip(self.due());
+        let steps = steps.filter(|(slot, due)| *due && slot.summary.is_none());
+        let steps: Vec<_> = steps.map(|(slot, _)| slot.step).collect();
+        let (name, why) = policy.host.never_fits(&ctx.opts.measured_as, &steps)?;
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.summary.is_some() {
+                continue;
+            }
+            let reason = match &slot.missing {
+                Some(missing) => missing.clone(),
+                None if slot.step.name == name => why.clone(),
+                None => format!("not run: {name} can never fit this host's step budget"),
+            };
+            let st = self.unstarted(index, StepStatus::NotRun, reason);
+            self.slots[index].summary = Some(st);
+        }
+        Some(why)
+    }
+
     /// Fail each step that is due and whose command no host can start, and leave out the
     /// others. The cause is in the change, so the run is a result and is not asked for again
     /// (hgl-ai#7140).
@@ -272,15 +337,9 @@ impl<'a> Schedule<'a> {
         if ctx.opts.program_ids.is_some() || external.is_cancelled() {
             return;
         }
-        let mut due: Vec<bool> = Vec::with_capacity(self.slots.len());
-        for index in 0..self.slots.len() {
+        for (index, starts) in self.due().into_iter().enumerate() {
             let slot = &self.slots[index];
-            // Prerequisites come first. A step behind one that is left out does not start.
-            let starts = !slot.plan.is_skipped()
-                && slot.missing.is_none()
-                && slot.deps.iter().all(|&dep| due[dep]);
-            due.push(starts);
-            if !starts {
+            if !starts || slot.summary.is_some() {
                 continue;
             }
             let step = slot.step;
@@ -291,16 +350,15 @@ impl<'a> Schedule<'a> {
                 continue;
             };
             let why = format!("test command cannot start: {why}");
-            let mut st = StepSummary::new(&step.name, StepStatus::Fail);
-            st.index = u32::try_from(index + 1).ok();
-            st.selection = slot.plan.selection;
-            st.trigger_skip = slot.plan.trigger_skip;
-            st.reason = Some(why.clone());
+            let st = self.unstarted(index, StepStatus::Fail, why.clone());
             let parsed = Parsed {
                 tests: vec![super::failed::of_step(&step.name, why, 0..0)],
                 ..Default::default()
             };
             self.findings[index].add(&step.name, parsed);
+            if ctx.opts.main.is_some() {
+                self.findings[index].count_seen(true, false);
+            }
             self.slots[index].summary = Some(st);
             self.failed_step.get_or_insert_with(|| step.name.clone());
         }
@@ -308,6 +366,10 @@ impl<'a> Schedule<'a> {
             return;
         }
         Collect::fill_ordered(&self.findings, &mut self.summary);
+        if ctx.opts.main.is_some() {
+            // A fixed main is tested in full: only what needs such a step is left out.
+            return;
+        }
         self.stopped_by_failure = true;
         for index in 0..self.slots.len() {
             if self.slots[index].summary.is_none() {
@@ -326,7 +388,7 @@ impl<'a> Schedule<'a> {
             st.jobs = Some(permit.jobs);
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
-            spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            spec.mem_bytes = permit.step_limit(slot.step);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         } else {
@@ -573,7 +635,15 @@ impl<'a> Schedule<'a> {
                 cancel.cancel();
             }
         }
+        let made_up = done.parsed.made_up_failure;
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        if opts.main.is_some() {
+            self.findings[index].count_seen(made_up, st.status != StepStatus::NotRun);
+        }
+        let counts = self.findings[index].counts();
+        // A fixed main tells a step that gave no case by the absence of its counts.
+        let none = counts.passed + counts.failed + counts.skipped == 0;
+        st.tests = (opts.main.is_none() || !none).then_some(counts);
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
     }
@@ -647,6 +717,35 @@ pub(super) fn run(
 ) -> Driven {
     assert!(width > 0);
     let mut state = Schedule::new(plan, absent, summary, ctx.started);
+    if let Some(prior) = &ctx.opts.resume {
+        // Keep prerequisite edges and recipe positions. Logs and resource
+        // measurements belong to the execution named by carried_from.
+        for (index, slot) in state.slots.iter_mut().enumerate() {
+            if slot.plan.carried {
+                let original = &prior.rows[&slot.step.name];
+                let mut row = StepSummary::new(&slot.step.name, StepStatus::Pass);
+                row.carried_from.clone_from(&original.carried_from);
+                row.flaky = original.flaky;
+                row.unchanged = original.unchanged;
+                row.tests.clone_from(&original.tests);
+                if let Some(counts) = &row.tests {
+                    state.findings[index] = Collect::carried(counts);
+                }
+                row.index = u32::try_from(index + 1).ok();
+                row.selection = slot.plan.selection;
+                slot.summary = Some(row);
+            }
+        }
+        if let Some(counts) = &prior.legacy
+            && state
+                .slots
+                .iter()
+                .any(|slot| slot.plan.carried && prior.rows[&slot.step.name].tests.is_none())
+        {
+            state.findings.push(Collect::carried(counts));
+        }
+        Collect::fill_ordered(&state.findings, &mut state.summary);
+    }
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());
@@ -659,6 +758,13 @@ pub(super) fn run(
     }
     state.stated = state.ended();
     state.refuse_commands(ctx, external, &child);
+    if let Some(why) = state.refuse_oversized(ctx, external) {
+        state.snapshot();
+        return Driven {
+            summary: super::not_run(state.summary, why),
+            unreachable: false,
+        };
+    }
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
     let closing = &Mutex::new(Closing::default());

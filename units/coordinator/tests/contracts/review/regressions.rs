@@ -242,8 +242,8 @@ async fn a_start_and_end_must_agree_and_prove_any_prior_link() {
 async fn a_turn_with_a_role_that_the_contract_lacks_is_refused() {
     let (p, ctx, _a) = joined().await;
     let saved = async || {
-        let doc = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        (doc.unwrap().value, p.hub.sent_calls().len())
+        let doc = row::pool(&ctx).await;
+        (doc.value, p.hub.sent_calls().len())
     };
     let before = saved().await;
     let turn = |example: &str, v: u32, can_write: bool| {
@@ -436,18 +436,13 @@ async fn large_comparison_and_writer_history_fit_each_document() {
         json!(["sensitive/".to_owned() + &"界".repeat(fill / 3) + &"x".repeat(fill % 3)]);
     assert_eq!(open.encode().len(), 1_048_268);
     assert!(open.encode().len() <= MAX_MESSAGE_BYTES);
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(
         service().handle(&ctx, &open).await,
         Handled::Stuck(_)
     ));
     play(&ctx, &open).await;
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = row::pool(&ctx).await;
     assert!(serde_json::to_vec(&pool.value).unwrap().len() <= MAX_DOC_BYTES);
     assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
     labels(&p, &ctx, 208, "other", 13, "ordinary").await;
@@ -643,7 +638,7 @@ async fn recovery_collects_abandoned_parts_without_deleting_a_newer_revision() {
     let parts = || ctx.hub.doc_keys("doc.coordinator.evidence.");
     play(&ctx, &large(7, "ordinary/")).await;
     let first = parts().await.unwrap();
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     let lost = large(8, "sensitive/");
     assert!(matches!(
         service().handle(&ctx, &lost).await,
@@ -653,7 +648,7 @@ async fn recovery_collects_abandoned_parts_without_deleting_a_newer_revision() {
     assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
 
     // The old collector resumes after the next writer has committed.
-    let gate = p.hub.gate("wrote:doc.coordinator.pool");
+    let gate = p.hub.gate(row::SAVED);
     let small = pr(9, "opened-with-files", HEAD, Some(12));
     tokio::join!(play(&ctx, &small), async {
         gate.reached().await;

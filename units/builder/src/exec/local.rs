@@ -55,6 +55,9 @@ pub struct Local {
     host: Option<String>,
     /// Apple's compiler, once it is found.
     apple: std::sync::Mutex<Option<crate::cache::apple::Tools>>,
+    /// The output directories of the builds that share no download. See
+    /// [`Executor::keep_apart`].
+    apart: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
@@ -108,6 +111,7 @@ impl Local {
             waits: Default::default(),
             host: None,
             apple: Default::default(),
+            apart: Default::default(),
         }
     }
 
@@ -768,7 +772,11 @@ impl Local {
 
     /// The lane's own clones and worktrees are written, and so is a bare repository that
     /// a caller prepares. Tree's checkouts are only read, with the clone they share.
-    fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
+    fn capture_git(
+        &self,
+        cmd: &Command,
+        lines: Option<super::Lines<'_>>,
+    ) -> std::io::Result<std::process::Output> {
         let cwd = cmd.get_current_dir().unwrap_or(Path::new("."));
         let mut writable = self.git_roots().to_vec();
         let mut readable = Vec::new();
@@ -780,9 +788,13 @@ impl Local {
         } else {
             writable = vec![cwd.to_owned()];
         }
-        self.launcher
-            .start("git", &paths(&writable), &paths(&readable))?
-            .capture(cmd)
+        let mut launch = self
+            .launcher
+            .start("git", &paths(&writable), &paths(&readable))?;
+        if let Some(lines) = lines {
+            launch = launch.with_input(lines);
+        }
+        launch.capture(cmd)
     }
 
     /// What a step may write and what else it may read. It reads its source and the
@@ -844,7 +856,10 @@ impl Local {
             }
             // The fetch's downloads (hgl-ai#559 A6): the step's Cargo home links to
             // them. Not its `runs/`, which hold other builds' staged checkouts.
-            let fetched = crate::cache::fetch_layout_at(&paths.fetch)?;
+            let fetched = match self.apart(ws) {
+                Some(own) => crate::cache::fetch_layout_at(&own.join("fetch"))?,
+                None => crate::cache::fetch_layout_at(&paths.fetch)?,
+            };
             readable.extend([fetched.cargo, fetched.npm, fetched.sources]);
         }
         for root in &roots {
@@ -1034,7 +1049,8 @@ impl Local {
         // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
         let lock = match self.toolchain_dir() {
             Some(dir) => dir.join(toolchain::INSTALL_LOCK),
-            None => paths.layout.root.join("rustup-toolchain.lock"),
+            // Of the account's cache, also for a build with a fetch cache of its own.
+            None => self.fetch_layout()?.root.join("rustup-toolchain.lock"),
         };
         let src = toolchain::pin_dir(&paths.src, &paths.checkout);
         let selection = toolchain::Ensure {
@@ -1067,7 +1083,11 @@ impl Local {
     ) -> Result<Vec<(String, String)>, String> {
         let home = crate::cache::service_home().map_err(|e| e.to_string())?;
         let roots = self.seatbelt_roots(&home);
-        let layout = self.fetch_layout()?;
+        let layout = match self.apart(ws) {
+            Some(own) => crate::cache::fetch_layout_at(&own.join("fetch"))
+                .map_err(|e| format!("the build's own fetch cache: {e}"))?,
+            None => self.fetch_layout()?,
+        };
         // The fetch profile grants the resolved checkout. Cargo's manifest path
         // must name the same tree without traversing an alias such as /tmp.
         let resolve = |path: &Path| {
@@ -1174,7 +1194,9 @@ impl Local {
                 .launcher
                 .start(if network { "fetch" } else { "source" }, &[run], &[])
             {
-                Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+                Ok(recorded) => {
+                    super::source::run_child(recorded, cmd, fetch_cap(), (log, run), phase, cancel)
+                }
                 Err(e) => StepRun {
                     error: Some(format!("Seatbelt fetch: {e}")),
                     ..StepRun::default()
@@ -1193,7 +1215,9 @@ impl Local {
         )
         .and_then(|env| {
             let readers = super::source::readers(&layout.sources, sources, cancel)?;
-            self.keep_sources(ws, readers, Some((layout.sources.clone(), cancel.clone())));
+            let trims = self.apart(ws).is_none();
+            let trim = trims.then(|| (layout.sources.clone(), cancel.clone()));
+            self.keep_sources(ws, readers, trim);
             Ok(env)
         });
         drop(staging);
@@ -1223,6 +1247,16 @@ impl Local {
                 ..StepRun::default()
             },
         }
+    }
+
+    /// Where the build of `ws` keeps its downloads, if it shares none.
+    fn apart(&self, ws: &Workspace) -> Option<PathBuf> {
+        let apart = self.apart.lock().unwrap_or_else(|e| e.into_inner());
+        let build = Path::new(&ws.build);
+        apart
+            .contains(&ws.build)
+            .then(|| build.canonicalize().unwrap_or_else(|_| build.into()))
+            .map(|build| build.join("downloads"))
     }
 
     /// The lane's fetch layout: its own `fetch.<n>`, else the account's.
@@ -1257,7 +1291,8 @@ impl Local {
                 .source
                 .unwrap_or(super::source::LIMITS),
         };
-        let archives = super::source::archive_dir(&self.sources_dir())?;
+        let kept = self.apart(ws).unwrap_or_else(|| self.sources_dir());
+        let archives = super::source::archive_dir(&kept)?;
         let base = Path::new(&ws.build).join("hgl-ai-sources");
         let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
             if phase == super::source::Phase::Download {
@@ -1268,7 +1303,9 @@ impl Local {
             &[run],
             &[],
         ) {
-            Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+            Ok(recorded) => {
+                super::source::run_child(recorded, cmd, fetch_cap(), (log, run), phase, cancel)
+            }
             Err(e) => StepRun {
                 error: Some(format!("recording a source command: {e}")),
                 ..StepRun::default()
@@ -2110,7 +2147,18 @@ impl Executor for Local {
         let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        self.capture_git(&cmd).map(Out::from).map_err(fail)
+        self.capture_git(&cmd, None).map(Out::from).map_err(fail)
+    }
+
+    fn git_input(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        lines: super::Lines<'_>,
+    ) -> Result<Out, HostError> {
+        self.capture_git(&self.git_command(Path::new(cwd), args), Some(lines))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
@@ -2124,24 +2172,29 @@ impl Executor for Local {
     }
 
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, super::INDEX_TREE)
+        self.proof_tree(Path::new(src), repo, super::INDEX_TREE, None)
             .map(Out::from)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
-    fn merge_tree(
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        let args = super::merge_args(start, head);
+        self.proof_tree(Path::new(src), repo, &args, None)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn merge_trees(
         &self,
         src: &str,
         repo: &str,
-        start: &str,
-        head: &str,
-        attributes: Option<&str>,
+        merges: &[(&str, &str)],
     ) -> Result<Out, HostError> {
-        super::with_merge_tree_args(start, head, attributes, |args| {
-            self.proof_tree(Path::new(src), repo, args)
-        })
-        .map(Out::from)
-        .map_err(|e| HostError::Failed(e.to_string()))
+        let lines = super::merge_lines(merges);
+        let lines = Some(super::Lines::Each(&lines));
+        self.proof_tree(Path::new(src), repo, super::MERGES, lines)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn conflict_paths(
@@ -2151,9 +2204,14 @@ impl Executor for Local {
         base: &str,
         head: &str,
     ) -> Result<Out, HostError> {
-        self.proof_tree(Path::new(src), repo, &super::conflict_args(base, head))
-            .map(Out::from)
-            .map_err(|e| HostError::Failed(e.to_string()))
+        self.proof_tree(
+            Path::new(src),
+            repo,
+            &super::conflict_args(base, head),
+            None,
+        )
+        .map(Out::from)
+        .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
@@ -2315,6 +2373,24 @@ cargo fetch --offline --locked --target "$host""#;
         self.open_store(ws, repo, url, cancel)
     }
 
+    fn rust_seed(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: Option<&str>,
+        gib: u32,
+        cancel: &Cancel,
+    ) -> Result<Option<super::RustSeed>, HostError> {
+        self.begin_rust_seed(ws, repo, url, gib, cancel)
+            .map_err(|e| HostError::Failed(format!("Rust seed: {e}")))
+    }
+
+    fn incremental_bytes(&self, ws: &Workspace) -> Option<u64> {
+        ccache::incremental_bytes(Path::new(&ws.build))
+            .inspect_err(|error| tracing::warn!(%error, "incremental state not measured"))
+            .ok()
+    }
+
     fn stage_ccache(
         &self,
         ws: &Workspace,
@@ -2442,7 +2518,6 @@ cargo fetch --offline --locked --target "$host""#;
         cancel: &Cancel,
     ) -> super::Collected {
         use std::os::unix::fs::MetadataExt;
-        let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = super::Collected::default();
         'patterns: for p in patterns {
@@ -2456,6 +2531,7 @@ cargo fetch --offline --locked --target "$host""#;
                 (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
                 _ => continue,
             };
+            let dest = &target.place(&dir.to_string_lossy());
             let (directory, names, odd) = loop {
                 match artifact_names(ws, &dir, &pat) {
                     Ok(found) => break found,
@@ -2596,8 +2672,19 @@ cargo fetch --offline --locked --target "$host""#;
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn keep_apart(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.mkdirs(&format!("{}/downloads", ws.build))?;
+        let mut apart = self.apart.lock().unwrap_or_else(|e| e.into_inner());
+        apart.insert(ws.build.clone());
+        Ok(())
+    }
+
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
         self.release_sources(ws);
+        self.apart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ws.build);
         if ws.slot
             && ws.clone.is_none()
             && self.generation().is_some()
@@ -3682,6 +3769,31 @@ mod tests {
             cmd.get_envs()
                 .any(|(k, v)| k == "CCACHE_MAXSIZE" && v == Some(std::ffi::OsStr::new("32G")))
         );
+    }
+
+    #[test]
+    fn only_a_build_kept_apart_has_downloads_of_its_own_until_its_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let local = Local::new(dir.join("service"), BTreeMap::new(), Git::default());
+        let ws = |id: &str| Workspace {
+            src: dir.join("src").display().to_string(),
+            build: dir.join("build").join(id).display().to_string(),
+            tmp: dir.join("tmp").join(id).display().to_string(),
+            job: Some(dir.display().to_string()),
+            clone: None,
+            base_sha: None,
+            slot: true,
+        };
+        let (own, other) = (ws("own"), ws("other"));
+        local.keep_apart(&own).unwrap();
+        let downloads = Path::new(&own.build).join("downloads");
+        assert!(downloads.is_dir());
+        assert_eq!(local.apart(&own), Some(downloads.clone()));
+        assert_eq!(local.apart(&other), None);
+        local.cleanup(&own).unwrap();
+        assert!(!downloads.exists());
+        assert_eq!(local.apart(&own), None);
     }
 
     #[test]

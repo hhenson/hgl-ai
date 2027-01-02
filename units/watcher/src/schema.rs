@@ -24,6 +24,11 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         .is_empty()
 }
 
+/// The first of `ids` that `value` passes.
+pub(crate) fn first<'a>(ids: &[&'a str], value: &Value) -> Option<&'a str> {
+    ids.iter().copied().find(|id| accepts(id, value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

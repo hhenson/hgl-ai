@@ -25,10 +25,13 @@ impl Capacity {
     /// MemAvailable already excludes the latter, so deduct only future growth.
     pub fn deduct(&mut self, pool: &mut u64, expected: u64, before: u64, after: u64) {
         *pool = pool.saturating_sub(expected.max(before).max(after));
-        self.bytes = self
-            .bytes
-            .saturating_sub(expected.saturating_sub(before.min(after)));
+        self.bytes = self.bytes.saturating_sub(growth(expected, before, after));
     }
+}
+
+/// What a step may still take of what it reserved, by its memory at two passes.
+pub(super) fn growth(expected: u64, before: u64, after: u64) -> u64 {
+    expected.saturating_sub(before.min(after))
 }
 
 /// Return the CMake limit exported to native build scripts.

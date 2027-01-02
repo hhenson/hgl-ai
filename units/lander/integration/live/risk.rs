@@ -3,6 +3,7 @@
 use super::*;
 use adaptor::{closes, moves_task, subject};
 use hgl_ai_kit::{Reply, State as Said};
+use hgl_ai_lander::settings::seconds;
 use service::{
     Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, landed, row, saved, stated, until,
 };
@@ -31,6 +32,13 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     let same: Reshape = |_| {};
     let keep: Rewrite = |_| {};
     let r = Rig::new().await?;
+    let below = |cause| {
+        format!("PR tier 2 below minimum 3: add tier-3 to the PR, or clear each cause: {cause}")
+    };
+    let on_the_pr = below("risk-high on PR #34, until the owner removes it");
+    let unread = below(
+        "unknown label history of task #12, until the forge reads the history whole with no risk-high that the owner did not remove",
+    );
     let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",
@@ -68,10 +76,10 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             doc["read"]["complete"] = json!(false);
             doc["read"]["closing"] = json!({"state":"unknown","reason":"cut"});
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&on_the_pr, same, |doc| {
             doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"])
         }),
-        ("PR tier 2 below minimum 3", same, |doc| {
+        (&unread, same, |doc| {
             doc["read"]["complete"] = json!(false);
             doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
         }),
@@ -430,11 +438,16 @@ async fn news_delivered_while_the_mark_is_written_stops_the_push() -> Result<()>
     let written = || {
         let all = ["cat-file", "--batch-all-objects", "--batch"];
         let mut git = std::process::Command::new("git");
+        // As the workspace runs it: no configuration of the host counts.
+        git.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
         let git = git.arg("--git-dir").arg(r.remote.ws.path()).args(all);
         let objects = git.output().unwrap();
-        assert!(objects.status.success());
+        let why = String::from_utf8_lossy(&objects.stderr);
+        assert!(objects.status.success(), "{why}");
         String::from_utf8_lossy(&objects.stdout).contains("\"land\":{")
     };
+    assert!(!written());
     let mut gate = peers.gate();
     gate.news = &written;
     let position = async || Ok(9);
@@ -478,6 +491,92 @@ async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()
     assert_eq!(fleet.adaptor.asked(), 1);
     assert_eq!(readies(&hub), 0);
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#7707: the task was `risk:sensitive` once. The status has the minimum until the
+/// pull request's label meets it.
+#[tokio::test]
+async fn a_status_has_the_minimum_tier_until_the_label_meets_it() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        doc["read"]["subjects"][1]["transitions"]["latest"] = json!([{
+            "label":"risk:sensitive","action":"removed","id":9,
+            "at":"2026-12-21T12:00:00Z","actor":{"id":8,"login":"who","owner":true}}]);
+    });
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let low = |m: &Message| row(m, 1).1.contains("PR tier 2 below minimum 3");
+    until(&lander, &hub, |hub| stated(hub, STATUS).iter().any(low)).await;
+    for m in stated(&hub, STATUS).iter().filter(|m| low(m)) {
+        assert_eq!(m.body["minimum_tier"], 3);
+        assert_eq!(m.body["outcome"], "not_ready");
+    }
+    assert!(!landed(&hub));
+    // It lands, so the tier of the new label was judged and holds.
+    let raised = pull_labelled(&facts, "label-raised", &["tier-3"]);
+    fleet.publish(&[raised]).await?;
+    until(&lander, &hub, landed).await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert!(last.body.get("minimum_tier").is_none());
+    running.stop().await?;
+    Ok(())
+}
+
+/// Only a train needs the review, so its lack already has line 9 when the tier
+/// is judged. The alarm names the tier all the same.
+#[tokio::test]
+async fn a_low_tier_behind_a_missing_review_to_join_still_warns() -> Result<()> {
+    // A third of the lease. Only the landing loop waits this long, so each
+    // such wait ends a look at the queue.
+    const LOOK: u32 = 29;
+    let (fleet, hub, idle) = Fleet::watched_for(Played::Silent, LOOK).await?;
+    let file = fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    std::fs::write(file, text.replace("[lander]", "[lander]\nwrite_v5=true"))?;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={}\nnot_ready_seconds={LOOK}",
+        3 * LOOK
+    ))?;
+    let rules = fleet.hub("rules");
+    let key = "doc.rules.rules";
+    let mut doc = rules.doc_get(key).await?.unwrap();
+    doc.value["flow"] = json!([{"id":"join","steps":{
+        "join":{"needs":["reviewed"]}, "land":{"needs":["tested"]}}}]);
+    rules.doc_update(key, doc.value, doc.revision).await?;
+    fleet.adaptor.on_result(|doc| {
+        doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-1"]);
+    });
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.roles.receipt");
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        hub.until(|hub| !stated(hub, STATUS).is_empty()).await;
+        // The first word can be of a wait from before the ask.
+        for _ in 0..2 {
+            idle.notified().await;
+            fleet.clock.advance(seconds(LOOK));
+        }
+        idle.notified().await;
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let last = stated(&hub, STATUS).pop().unwrap();
+    let (_, why) = row(&last, 9);
+    assert!(why.starts_with("cannot join: missing"), "{last:?}");
+    let shown = service::health(&fleet).await?;
+    assert!(
+        shown.contains("cannot join: PR tier 1 below minimum 2"),
+        "{shown}"
+    );
     running.stop().await?;
     Ok(())
 }
@@ -706,11 +805,12 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
             "the forge did not refresh the risk in time",
             "the forge refused to refresh the risk: too large",
         ] {
+            // The end of the look, whose status has to say why.
             idle.notified().await;
-            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-            assert!(!saved(&hub));
             let last = stated(&hub, STATUS).pop().unwrap();
             assert_eq!(row(&last, 1), ("missing", why));
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert!(!saved(&hub));
             assert_eq!(readies(&hub), 0);
             fleet.clock.advance(service_seconds(RETRY));
         }
@@ -980,7 +1080,7 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     let act = async {
         tokio::select! {
             () = idle.notified() => {}
-            () = hub.until(landed) => {}
+            () = hub.until(landed) => panic!("landed"),
         }
         assert!(held_by(&hub, "freeze"));
         assert!(!saved(&hub));

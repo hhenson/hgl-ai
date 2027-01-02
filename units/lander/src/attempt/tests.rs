@@ -197,6 +197,10 @@ fn scoped_marks_are_read_whole_with_the_task_of_each_member() -> Result<()> {
             example!("lander/landing-attempt.v7.examples/ok/one-member"),
             &[7],
         ),
+        (
+            example!("lander/landing-attempt.v9.examples/ok/one-member"),
+            &[7],
+        ),
     ] {
         let Mark::Train(train) = read(&good)? else {
             panic!("expected a train");
@@ -226,10 +230,22 @@ fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
         example!("lander/landing-attempt.v7.examples/reader-bad/repeated-pr"),
         // The receiver refuses this mode, so no landing has it.
         example!("lander/landing-attempt.v7.examples/ok/waive-gate"),
+        example!("lander/landing-attempt.v9.examples/bad/compile-proof"),
+        example!("lander/landing-attempt.v9.examples/bad/explicit-gate"),
+        example!("lander/landing-attempt.v9.examples/bad/no-task"),
+        example!("lander/landing-attempt.v9.examples/bad/unit-mode"),
+        example!("lander/landing-attempt.v9.examples/reader-bad/no-run-bound"),
+        example!("lander/landing-attempt.v9.examples/reader-bad/tip-differs-from-merge"),
+        example!("lander/landing-attempt.v9.examples/reader-bad/two-members"),
     ] {
         assert!(refused(&bad), "{bad}");
     }
-    for good in [&single, &units] {
+    // The count of the members and the version have to agree.
+    let whole = example!("lander/landing-attempt.v9.examples/ok/one-member");
+    let mut other = whole.clone();
+    other["v"] = 7.into();
+    assert!(!refused(&whole) && refused(&other));
+    for good in [&single, &units, &whole] {
         assert!(!refused(good));
         let count = good["land"]["evidence"]["hub"].as_array().unwrap().len();
         for i in 0..count {
@@ -245,7 +261,7 @@ fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
         }
     }
     // The evidence counts only on its own stream, and work only by its exact key.
-    for good in [&single, &units] {
+    for good in [&single, &units, &whole] {
         for (subject, field, value) in [
             ("evt.bridge.turn", "stream", "OTHER"),
             ("evt.bridge.turn", "stream", "KV_doc_rules"),
@@ -283,7 +299,7 @@ fn a_scoped_mark_without_its_scope_or_a_bound_is_refused() {
         }
     }
     // The architect's bar adds the objection without the designer's read.
-    for good in [&single, &units] {
+    for good in [&single, &units, &whole] {
         let mut barred = good.clone();
         let rows = barred["land"]["evidence"]["hub"].as_array_mut().unwrap();
         let mut objection = rows[0].clone();

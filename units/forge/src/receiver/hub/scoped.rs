@@ -46,6 +46,8 @@ pub(in crate::receiver) struct Tasks {
     /// base is not among them: the gates of other changes name it too.
     commits: BTreeSet<String>,
     pub members: BTreeMap<u64, u64>,
+    /// A v9 mark. The rules must still select a train with the full gate.
+    pub group_of_one: bool,
     /// What the members rest on beside their own numbers. Each process reads
     /// it from the bound risk records itself. Without it only turns can pass.
     #[serde(skip)]
@@ -94,6 +96,7 @@ impl Tasks {
             numbers,
             commits,
             members: tasks,
+            group_of_one: false,
             related: None,
         })
     }

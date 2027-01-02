@@ -1,12 +1,11 @@
 //! All watcher checks beyond `fleet_health` and `disk`:
-//! - `ready_stalled` (v2 `routing/watchdog.rs` and `coord/operator.rs`)
+//! - `ready_stalled` (v2 `routing/watchdog.rs`)
 //! - `not_run_wait` (`build`, `run`, `gate`; #3729, #3733)
-//! - `scheduler_stale` and `schedule_missed` (v2 `timer/engine.rs` and `install/doctor.rs`)
+//! - `scheduler_stale` and `schedule_missed` (v2 `timer/engine.rs`)
 //! - `restart_hold`, `reboot_pending`, `forge_aside`
 //! - `unread_inbox` (v2 `tasks.rs::inbox_watch`)
-//! - `dispatch_idle` (v2 `coord/idle.rs` and `coord/repo_idle.rs`)
+//! - `dispatch_idle` (v2 `coord/idle.rs`)
 //! - `unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed` (#2445)
-//! - `buildwatch` candidate filter (v2 `buildwatch.rs`)
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -59,42 +58,29 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
     }
 }
 
-fn review_since(pr: &Value, task: &Value, head: &str, in_flight: bool) -> Option<DateTime<Utc>> {
-    if let Some(waits) = task["open_waits"].as_array() {
-        return waits.iter().find(|wait| wait["on"] == "review")?["since"]
-            .as_str()
-            .and_then(parse_stamp);
-    }
-    for wait in [&pr["waits"], &task["waits"]] {
-        if wait["on"] == "review" {
-            return wait["since"].as_str().and_then(parse_stamp);
-        }
-    }
-    let ready = &pr["unread_ready"];
-    if !in_flight && ready["head"] == head {
-        return ready["at"].as_str().and_then(parse_stamp);
-    }
-    None
+/// Since when the pull request waits for its review. State names each wait of a task in
+/// `open_waits`, and an empty list means that none is open. A document without the list has
+/// only the summary `waits`, which names one wait, so the pull request's own counts too.
+fn review_since(pr: &Value, task: &Value) -> Option<DateTime<Utc>> {
+    let on_review = |wait: &&Value| wait["on"] == "review";
+    let wait = match task["open_waits"].as_array() {
+        Some(open) => open.iter().find(on_review),
+        None => [&task["waits"], &pr["waits"]].into_iter().find(on_review),
+    };
+    wait?["since"].as_str().and_then(parse_stamp)
 }
 
 fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
-    let waits = task["open_waits"]
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(&task["waits"]), Vec::as_slice);
-    let wait = |on: &str| {
-        waits.iter().any(|wait| wait["on"] == on)
-            || (task["open_waits"].is_null() && task["state"]["for"] == on)
-    };
-    let author_due = |wait: &Value, on: &Value| {
-        on == "turn" && matches!(wait["detail"].as_str(), Some("assign" | "sendback"))
-    };
+    let waits = task["open_waits"].as_array().map_or(&[][..], Vec::as_slice);
+    let wait = |on: &str| waits.iter().any(|wait| wait["on"] == on);
     if pr["waits"]["on"] == "gate" || wait("gate") {
         Some("the landing gate")
     } else if wait("queue") || pr["waits"]["queue"]["place"].is_number() {
         Some("the landing queue")
     } else if matches!(task["state"]["name"].as_str(), Some("CODING" | "FIXING"))
-        || waits.iter().any(|wait| author_due(wait, &wait["on"]))
-        || (task["open_waits"].is_null() && author_due(&task["state"], &task["state"]["for"]))
+        || waits.iter().any(|wait| {
+            wait["on"] == "turn" && matches!(wait["detail"].as_str(), Some("assign" | "sendback"))
+        })
         || task["pending"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["in_flight"] == true))
@@ -178,7 +164,7 @@ pub fn check_ready_stalled<'a>(
         let task_gate = task["open_waits"]
             .as_array()
             .and_then(|waits| waits.iter().find(|wait| wait["on"] == "gate"));
-        let review = review_since(pr, task, head, reason.is_some()).and_then(|since| {
+        let review = review_since(pr, task).and_then(|since| {
             if task["open_waits"].is_null() {
                 return Some((since, since));
             }
@@ -547,108 +533,6 @@ pub fn check_schedules_missed(
     stalls
 }
 
-/// Pure schedule state and heartbeat builder moved from v2 (`crates/proto/src/timer/engine.rs`
-/// and `crates/install/src/doctor.rs::scheduler_check_at`).
-pub mod scheduler_logic {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct ScheduleState {
-        pub name: String,
-        pub next: Option<i64>,
-    }
-
-    impl ScheduleState {
-        pub fn is_overdue(&self, now: i64) -> bool {
-            self.next.is_some_and(|n| n <= now)
-        }
-
-        pub fn is_armed(&self, now: i64) -> bool {
-            self.next.is_some_and(|n| n > now)
-        }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct Hb {
-        pub instance: String,
-        pub lease: u64,
-        pub at: i64,
-        pub schedules: u64,
-        pub armed: u64,
-        pub overdue: u64,
-    }
-
-    pub fn build_hb(instance: &str, lease: u64, now: i64, states: &[ScheduleState]) -> Hb {
-        let armed = states.iter().filter(|s| s.is_armed(now)).count() as u64;
-        let overdue = states.iter().filter(|s| s.is_overdue(now)).count() as u64;
-        Hb {
-            instance: instance.to_owned(),
-            lease,
-            at: now,
-            schedules: states.len() as u64,
-            armed,
-            overdue,
-        }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum SchedulerCheck {
-        Missing {
-            schedules: usize,
-        },
-        Stale {
-            age: i64,
-            instance: String,
-            lease: u64,
-        },
-        Overdue {
-            instance: String,
-            overdue: Vec<String>,
-        },
-        Ok {
-            instance: String,
-            lease: u64,
-            armed: usize,
-        },
-    }
-
-    pub fn scheduler_check_at(
-        hb: Option<&Hb>,
-        schedules: &[ScheduleState],
-        now: i64,
-        stale_limit_secs: i64,
-    ) -> SchedulerCheck {
-        let Some(hb) = hb else {
-            return SchedulerCheck::Missing {
-                schedules: schedules.len(),
-            };
-        };
-        let age = (now - hb.at).max(0);
-        if age > stale_limit_secs {
-            return SchedulerCheck::Stale {
-                age,
-                instance: hb.instance.clone(),
-                lease: hb.lease,
-            };
-        }
-        let overdue: Vec<String> = schedules
-            .iter()
-            .filter(|s| s.is_overdue(now))
-            .map(|s| s.name.clone())
-            .collect();
-        if !overdue.is_empty() {
-            return SchedulerCheck::Overdue {
-                instance: hb.instance.clone(),
-                overdue,
-            };
-        }
-        let armed = schedules.iter().filter(|s| s.is_armed(now)).count();
-        SchedulerCheck::Ok {
-            instance: hb.instance.clone(),
-            lease: hb.lease,
-            armed,
-        }
-    }
-}
-
 /// Check `restart_hold` (from `doc.rules.dispatch_hold`) and `reboot_pending`
 /// (from `doc.state.host.*`).
 pub fn check_restart_and_reboot(
@@ -932,17 +816,6 @@ pub(crate) fn overdue_push(task: &Value, now: DateTime<Utc>, limit: TimeDelta) -
 
 /// Check the four v3 worker stalls (#2445):
 /// `unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`.
-pub fn check_v3_workers(
-    tasks: &[Value],
-    seats: &[Value],
-    rules: &Rules,
-    limits: &Limits,
-    now: DateTime<Utc>,
-    first_seen: &mut FirstSeen,
-) -> Vec<Stall> {
-    check_workers_scoped(tasks, seats, rules, limits, now, first_seen, |_| true)
-}
-
 // A capacity decision or a missing seat requires complete evidence. Positive
 // observations such as a task's inline binding need no such inference.
 pub(crate) fn check_workers_scoped(
@@ -1392,8 +1265,7 @@ pub(crate) fn check_workers_scoped(
     stalls
 }
 
-/// Dispatch idle tracking moved from v2 `crates/gh/src/coord/idle.rs` and
-/// `crates/gh/src/coord/repo_idle.rs`.
+/// Dispatch idle tracking moved from v2 `crates/gh/src/coord/idle.rs`.
 pub mod idle {
     use super::*;
 
@@ -1560,192 +1432,5 @@ pub mod idle {
             }
         }
         stalls
-    }
-
-    /// Per-repo idle-intake incident cursor moved from v2 `crates/gh/src/coord/repo_idle.rs`.
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RepoCursor {
-        pub checked: Option<DateTime<Utc>>,
-        pub active: Option<RepoIncident>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RepoIncident {
-        pub since: DateTime<Utc>,
-        pub id: u64,
-    }
-
-    impl RepoCursor {
-        pub fn observe(
-            &mut self,
-            now: DateTime<Utc>,
-            active: bool,
-            max_gap: TimeDelta,
-            revision: u64,
-        ) -> bool {
-            if self.checked.is_some_and(|t| t >= now) {
-                return false;
-            }
-            if !active || self.checked.is_some_and(|t| now - t > max_gap) {
-                self.active = None;
-            }
-            if active {
-                self.active.get_or_insert(RepoIncident {
-                    since: now,
-                    id: revision + 1,
-                });
-            }
-            self.checked = Some(now);
-            true
-        }
-    }
-}
-
-/// Operator silent-ask observation moved from v2 `crates/gh/src/coord/operator.rs`.
-pub mod operator {
-    use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct LandAsk {
-        pub seq: u64,
-        pub repo: String,
-        pub pr: u64,
-        pub head: String,
-        pub asked_at: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct OpenAsk {
-        pub seq: u64,
-        pub repo: String,
-        pub pr: u64,
-        pub head: String,
-        pub asked_at: DateTime<Utc>,
-        pub acknowledged: bool,
-        pub alerted: bool,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Seen {
-        Current,
-        Moved,
-        Unknown,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct OperatorInbox {
-        pub stream: String,
-        pub checked_at: DateTime<Utc>,
-        pub ack_floor: u64,
-        pub last_ack_at: Option<DateTime<Utc>>,
-        pub open: Vec<OpenAsk>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        pub resolved: BTreeSet<u64>,
-    }
-
-    impl OperatorInbox {
-        pub fn observe(
-            stream: String,
-            asks: Vec<LandAsk>,
-            checked_at: DateTime<Utc>,
-            (ack_floor, last_ack_at): (u64, Option<DateTime<Utc>>),
-            seen: impl Fn(&LandAsk) -> Seen,
-            previous: Option<&Self>,
-        ) -> Self {
-            let previous = previous.filter(|p| p.stream == stream);
-            let last_ack_at = last_ack_at.or_else(|| {
-                previous
-                    .filter(|p| p.ack_floor == ack_floor)
-                    .and_then(|p| p.last_ack_at)
-            });
-            let prior = previous.into_iter().flat_map(|p| &p.open);
-            let alerted: BTreeSet<_> = prior.filter(|a| a.alerted).map(|a| a.seq).collect();
-            let known: BTreeSet<_> = asks.iter().map(|a| a.seq).collect();
-            let mut resolved: BTreeSet<u64> = previous
-                .into_iter()
-                .flat_map(|p| &p.resolved)
-                .copied()
-                .filter(|seq| known.contains(seq))
-                .collect();
-            let open = asks
-                .into_iter()
-                .filter(|ask| match seen(ask) {
-                    Seen::Current => {
-                        resolved.remove(&ask.seq);
-                        true
-                    }
-                    Seen::Moved => false,
-                    Seen::Unknown => !resolved.contains(&ask.seq),
-                })
-                .filter_map(|ask| {
-                    Some(OpenAsk {
-                        asked_at: parse_stamp(&ask.asked_at)?,
-                        seq: ask.seq,
-                        acknowledged: ask.seq <= ack_floor,
-                        alerted: alerted.contains(&ask.seq),
-                        repo: ask.repo,
-                        pr: ask.pr,
-                        head: ask.head,
-                    })
-                })
-                .collect();
-            Self {
-                stream,
-                checked_at,
-                ack_floor,
-                last_ack_at,
-                open,
-                resolved,
-            }
-        }
-
-        pub fn due(&self, silent_after: TimeDelta) -> impl Iterator<Item = &OpenAsk> {
-            self.open.iter().filter(move |a| {
-                !a.acknowledged && !a.alerted && self.checked_at - a.asked_at > silent_after
-            })
-        }
-
-        pub fn resolve(&mut self, seq: u64) {
-            self.resolved.insert(seq);
-            self.open.retain(|a| a.seq != seq);
-        }
-
-        pub fn mark_alerted(&mut self, seq: u64) {
-            if let Some(ask) = self.open.iter_mut().find(|a| a.seq == seq) {
-                ask.alerted = true;
-            }
-        }
-    }
-}
-
-/// Build-watch candidate filter moved from v2 `crates/gh/src/buildwatch.rs`.
-pub mod buildwatch {
-    use super::*;
-    use crate::fleet_health::BuildStatus;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum NotRunCause {
-        InvalidRequest,
-        NoBuilder,
-        NoTester,
-        Ended,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct BuildCandidate {
-        pub id: String,
-        pub repo: String,
-        pub status: BuildStatus,
-        pub not_run_cause: Option<NotRunCause>,
-        pub dirty: bool,
-    }
-
-    pub fn candidate(repos: &[String], id: &str, b: &BuildCandidate) -> bool {
-        matches!(b.status, BuildStatus::Fail | BuildStatus::NotRun)
-            && b.not_run_cause != Some(NotRunCause::InvalidRequest)
-            && !b.dirty
-            && b.id == id
-            && is_repo(&b.repo)
-            && repos.iter().any(|r| r == &b.repo)
     }
 }

@@ -2,6 +2,7 @@
 mod gates;
 mod merged;
 mod newer;
+mod programs;
 mod recovery;
 mod rolls;
 use super::{
@@ -506,7 +507,7 @@ async fn a_follower_shows_the_second_preparation_after_a_failed_leader() {
         .hold_phase(&site.script.make, SECOND, async { drop(busy) })
         .await;
     let preparing = site.saved(SECOND).await;
-    assert_eq!(preparing["phase"], "prepare");
+    assert_eq!(preparing["phase"], "prepare: checkout");
     assert!(preparing["reason"].is_null() && preparing["queue_position"].is_null());
     drop(go);
     assert_eq!(site.ended(SECOND).await["status"], "pass");
@@ -1242,7 +1243,12 @@ async fn an_end_still_stops_a_step_that_runs() {
         (_, signal) = async { tokio::join!(site.memory.until(started), up) } => signal.unwrap(),
         row = site.ended(FIRST) => panic!("ended before step start and progress: {row}"),
     }
-    let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
+    let row = site
+        .worker
+        .end(site.h.as_ref(), FIRST, None)
+        .await
+        .unwrap()
+        .value;
     assert_eq!(row["status"], "not-run", "{row}");
     assert_eq!(row["not_run_cause"], "ended", "{row}");
     site.worker.drained().await;
@@ -1290,7 +1296,7 @@ async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_st
 async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     use hgl_ai_kit::Clock as _;
     for (phase, step) in [
-        ("prepare", "lint"),
+        ("prepare: checkout", "lint"),
         ("pack", "lint"),
         ("pack", "pack"),
         ("cleanup", "lint"),
@@ -1299,7 +1305,7 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
         let (entered, up) = oneshot::channel();
         let (go, resume) = mpsc::channel::<()>();
         let wait = match phase {
-            "prepare" => &site.script.make,
+            "prepare: checkout" => &site.script.make,
             "pack" => &site.script.pack,
             _ => &site.script.free,
         };
@@ -1506,6 +1512,35 @@ async fn a_successor_sees_a_parked_filesystem_writer_after_the_worker_is_gone() 
     slots.writer_done(FIRST).await;
 }
 
+/// `work` of the build FIRST calls `hook` beside its supervisor, and the hook hangs. The end
+/// of the build reaches it, and it counts as the build's writer until it has returned.
+async fn stops_as_a_writer<T>(
+    site: &Site,
+    hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    work: impl Future<Output = T>,
+) {
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let supervisor = std::thread::current().id();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        assert_ne!(supervisor, std::thread::current().id());
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let stop = crate::exec::BuildStop::default();
+    let signals = tokio::select! {
+        _ = crate::exec::BUILD_STOP.scope(stop.clone(), work) => panic!("returned early"),
+        signals = started => signals.unwrap(),
+    };
+    stop.stop.cancel();
+    stop.kill.cancel();
+    assert!(signals.stop.is_cancelled() && signals.kill.is_cancelled());
+    let slots = &site.worker.slots;
+    assert!(slots.releasing(FIRST).await.is_none());
+    drop(go);
+    slots.writer_done(FIRST).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn release_git_runs_as_a_writer_after_the_hub_reads() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
@@ -1516,25 +1551,8 @@ async fn release_git_runs_as_a_writer_after_the_hub_reads() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    let (entered, started) = oneshot::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let supervisor = std::thread::current().id();
-    *site.script.release.lock().unwrap() = Some(Box::new(move || {
-        assert_ne!(supervisor, std::thread::current().id());
-        let _ = entered.send(crate::exec::build_stop());
-        let _ = wait.recv();
-    }));
-    let stop = crate::exec::BuildStop::default();
     let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
-    let signals = tokio::select! {
-        result = crate::exec::BUILD_STOP.scope(stop.clone(), resolve) => panic!("release returned early: {:?}", result.err()),
-        signals = started => signals.unwrap(),
-    };
-    stop.stop.cancel();
-    assert!(signals.stop.is_cancelled());
-    assert!(worker.slots.releasing(FIRST).await.is_none());
-    drop(go);
-    worker.slots.writer_done(FIRST).await;
+    stops_as_a_writer(&site, &site.script.release, resolve).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1762,7 +1780,7 @@ async fn a_stuck_queue_report_holds_up_neither_the_deadline_nor_an_end() {
         site.submit(SECOND).await;
         report.reached().await;
         let row = if end {
-            let ended = site.worker.end(site.h.as_ref(), SECOND).await;
+            let ended = site.worker.end(site.h.as_ref(), SECOND, None).await;
             ended.unwrap().value
         } else {
             site.clock.advance(chrono::Duration::minutes(15));
@@ -2004,7 +2022,7 @@ async fn cancellation_wins_over_expiry_while_tree_is_blocked() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     site.list_build();
     let make = site.hold_make().await;
-    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST));
+    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST, None));
     assert!(end.as_mut().now_or_never().is_none());
     site.clock.advance(chrono::Duration::minutes(15));
     let ended = end.await.unwrap().value;
@@ -2027,12 +2045,16 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     let ended = site.ended(FIRST).await;
     assert_eq!(
         ended["reason"],
-        "builder host fault: build job panicked during prepare"
+        "builder host fault: build job panicked during prepare: checkout"
     );
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
     assert_eq!(
-        site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value["status"],
+        site.worker
+            .end(site.h.as_ref(), FIRST, None)
+            .await
+            .unwrap()
+            .value["status"],
         "not-run"
     );
 }
@@ -2477,6 +2499,122 @@ async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
     for name in ["one", "two"] {
         let program = packed.join("pack/bin").join(name);
         assert_eq!(fs::read_to_string(program).unwrap(), name);
+    }
+}
+
+/// hgl-ai#7846
+#[tokio::test(start_paused = true)]
+async fn a_named_test_or_step_runs_what_main_alone_runs_and_a_ready_does_not() {
+    let site = Site::new(
+        "[[step]]\nname='lint'\nrun='true'\n\
+         [[step]]\nname='programs'\nrun='true'\non=['main']\nartifacts=['$HGL_AI_BUILD_DIR/t.tar']\n\
+         [[step]]\nname='slow'\nrun='true'\non=['main']\nneeds=['step:programs']\n\
+         [[step]]\nname='night'\nrun='true'\non=['nightly']\n\
+         [[step]]\nname='mac'\nrun='true'\nplatforms=['macos']\n",
+    )
+    .await;
+    let lane = &site.worker.lane;
+    let src = lane.cfg.root.parent().unwrap().join("task/src");
+    let tests = "repo='hgl-ai'\nunit='demo'\n\
+                 [[step]]\nname='unit'\nrun='tar -xf artifacts/programs/t.tar && tests/unit'\n\
+                 [[step]]\nname='lost'\nrun='tar -xf artifacts/programs/u.tar && tests/unit'\n";
+    fs::write(src.join("units/demo/tests.toml"), tests).unwrap();
+    site.run(|ws, step, _, _| {
+        if step.name == "programs" {
+            fs::write(Path::new(&ws.build).join("t.tar"), "programs").unwrap();
+        }
+        Script::pass()
+    });
+    let ready = site.ask(FIRST);
+    let prepare = |id: &str, more: Value| {
+        let mut ask = site.ask(id);
+        ask["purpose"] = "iterate".into();
+        let request = &mut ask["asked"]["request"];
+        request["env"]["sender"] = "bridge.host-a".into();
+        request["body"]["purpose"] = "iterate".into();
+        for (key, value) in more.as_object().unwrap() {
+            request["body"][key] = value.clone();
+        }
+        lane.prepare(&ask, &[], &Default::default())
+    };
+    let passed = |job: &crate::lane::Prepared| -> Vec<String> {
+        let s = lane
+            .execute_job(job, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(s.status, crate::build::BuildStatus::Pass, "{s:?}");
+        let steps = s.steps.into_iter();
+        steps
+            .filter(|s| s.status == crate::build::StepStatus::Pass)
+            .map(|s| s.name)
+            .filter(|name| !name.starts_with("checks-") && name != "pack")
+            .collect()
+    };
+
+    let named = prepare(SECOND, json!({"test":{"steps":["unit"]}})).unwrap();
+    assert!(named.ready_key.is_none());
+    assert_eq!(passed(&named), ["lint", "programs"]);
+    let file = (lane.cfg.root.join("artifacts").join(SECOND)).join("programs/t.tar");
+    assert_eq!(fs::read_to_string(file).unwrap(), "programs");
+
+    let steps = json!({"steps":["slow"],"worktree_trigger":"manual"});
+    let steps = prepare(THIRD, steps).unwrap();
+    assert!(steps.ready_key.is_none());
+    assert_eq!(passed(&steps), ["programs", "slow"]);
+
+    for (more, part) in [
+        (
+            json!({"test":{"steps":["lost"]}}),
+            "artifacts/programs/u.tar",
+        ),
+        (
+            json!({"steps":["night"],"worktree_trigger":"manual"}),
+            "step night does not run on main",
+        ),
+        (
+            json!({"steps":["mac"],"worktree_trigger":"manual"}),
+            "step mac does not run on linux",
+        ),
+    ] {
+        let error = prepare(SECOND, more).err().unwrap();
+        assert!(error.is::<crate::lane::InvalidSteps>(), "{error}");
+        assert!(error.to_string().contains(part), "{error}");
+    }
+
+    // The plain build and Ready keep to `on`, and share no work with the others.
+    let plain = prepare("20261218-163500-4c2a2f", json!({})).unwrap();
+    assert_eq!(passed(&plain), ["lint"]);
+    let ready = lane.prepare(&ready, &[], &Default::default()).unwrap();
+    assert_eq!(passed(&ready), ["lint"]);
+    let keys = [&named, &steps, &plain, &ready].map(|job| job.work_key.clone());
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
+}
+
+/// hgl-ai#8244: only the place that a task keeps takes part in the two trials.
+#[tokio::test(start_paused = true)]
+async fn the_trials_are_for_their_repository_and_not_for_a_cold_build() {
+    let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
+    let lane = &site.worker.lane;
+    let prepare = |cold: bool| {
+        let mut ask = site.ask(FIRST);
+        ask["asked"]["request"]["body"]["cold"] = cold.into();
+        let job = lane.prepare(&ask, &[], &Default::default()).unwrap();
+        (job.opts.incremental, job.opts.rust_seed_gib)
+    };
+    // Zero has the builder clear what a trial left.
+    assert_eq!(prepare(false), (false, Some(0)));
+    let repo = site.ask(FIRST)["repo"].as_str().unwrap().to_owned();
+    for (named, kept) in [
+        (repo.as_str(), (true, Some(40))),
+        ("other", (false, Some(0))),
+    ] {
+        let section = json!({
+            "cargo_incremental":{&lane.cfg.host:{named:true}},
+            "rust_seed_gib":{&lane.cfg.host:{named:40}},
+        });
+        let (rules, _) = crate::operating::Rules::parse(&section, &lane.cfg.host).unwrap();
+        lane.operating.set(rules);
+        assert_eq!(prepare(false), kept, "{named}");
+        assert_eq!(prepare(true), (false, None), "{named}");
     }
 }
 
@@ -3255,6 +3393,8 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
         "waits":{"host-a":{"kept_retry":45}},
         "source_cache_bytes":{"host-a":0},
         "cxx_history_rows":{"host-a":20},
+        "cargo_incremental":{"host-a":{"demo":true}},
+        "rust_seed_gib":{"host-a":{"demo":40}},
         "source":{"host-a":{"depth":8}},
         "probe_ms":{"host-a":50},
         "peer_slots":{"host-a":{"unconfigured":2}}
@@ -3265,6 +3405,9 @@ async fn operating_rules_change_and_reset_on_the_existing_watch() {
     assert_eq!(applied["in_force"]["figures"]["source_cache_bytes"], 0);
     assert_eq!(applied["in_force"]["figures"]["cxx_history_rows"], 20);
     assert_eq!(applied["in_force"]["figures"]["source"]["depth"], 8);
+    let figures = &applied["in_force"]["figures"];
+    assert_eq!(figures["cargo_incremental"], json!({"demo":true}));
+    assert_eq!(figures["rust_seed_gib"], json!({"demo":40}));
     assert_eq!(
         lane.cfg.waits.get().kept_retry,
         std::time::Duration::from_secs(45)
@@ -3872,5 +4015,223 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
             [vec![expected.to_owned()]],
             "{purpose}"
         );
+    }
+}
+
+async fn run_fixed_main(recipe: &str) -> (Site, Value, Value, String) {
+    use crate::unit::HOME;
+    let site = Site::new(recipe).await;
+    let unit = "demo";
+    let tests = site
+        .root
+        .path()
+        .join("task/src")
+        .join(crate::unit::path(unit, "tests.toml"));
+    let original =
+        format!("repo='{HOME}'\nunit='{unit}'\n[[step]]\nname='suite'\nrun='test'\non=['main']\n");
+    fs::write(&tests, &original).unwrap();
+    let changed = original.replace("run='test'", "run='other'");
+    site.run(move |_, _, _, _| {
+        fs::write(&tests, &changed).unwrap();
+        Script::pass()
+    });
+    let body = json!({"repo":HOME,"unit":unit,"purpose":"main","id":FIRST,"batch":"batch","head":HEAD,"platform":site.worker.lane.exec.platform(),"arch":site.worker.lane.arch});
+    let asked = json!({"request":{"body":body,"env":{"kind":"req.builder.run","v":4,"id":"fixed","sender":"operator","reply":"_INBOX.operator.fixed","time":"20261218T163500Z","until":"20261218T164000Z"}}});
+    let mut row = site.worker.initial(site.h.as_ref(), FIRST, asked);
+    row["batch"] = "batch".into();
+    row["ask"] = "fixed".into();
+    row["main_head"] = crate::lane::scripted::MAIN.into();
+    site.worker
+        .submit(site.h.clone(), row.clone())
+        .await
+        .unwrap();
+    let result = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(
+        result["total_steps"],
+        result["steps"].as_array().unwrap().len()
+    );
+    (site, row, result, original)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_archive_cannot_replace_a_dependency_blocked_pack() {
+    let (_, _, result, _) = run_fixed_main(
+        r#"
+[[step]]
+name="prepare"
+on=["nightly"]
+run="true"
+[[step]]
+name="pack"
+on=["main"]
+needs=["step:prepare"]
+run="true"
+"#,
+    )
+    .await;
+    assert_eq!(result["status"], "fail", "{result}");
+    assert!(result.get("handoff").is_none());
+    let pack = &result["steps"][1];
+    assert_eq!(pack["name"], "pack");
+    assert_eq!(pack["status"], "skipped");
+    assert_eq!(pack["reason"], "needs step prepare, which did not pass");
+}
+
+async fn main_fixture(recipe: &str) -> Value {
+    let (site, mut row, result, original) = run_fixed_main(recipe).await;
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(result["checkout_sha"], HEAD);
+    assert_eq!(
+        result["handoff"]["test_plan"],
+        json!([{"name":"suite","status":"planned"}])
+    );
+    let steps = result["steps"].as_array().unwrap();
+    let archive = steps.last().unwrap();
+    let runs = steps.iter().filter(|step| step["status"] == "pass").count();
+    let writes = site.memory.writes();
+    let packing = writes
+        .iter()
+        .find(|w| {
+            w.name == key(FIRST)
+                && w.value["status"] == "running"
+                && w.value["steps"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|s| s["name"] == archive["name"] && s["status"] == "running")
+                })
+        })
+        .expect("missing archive progress");
+    assert_eq!(packing.value["total_steps"], runs, "{}", packing.value);
+    assert_eq!(archive["status"], "pass");
+    let starts: Vec<_> = site
+        .memory
+        .stored()
+        .into_iter()
+        .filter(|event| event.subject == "evt.builder.progress")
+        .map(|event| event.decode().unwrap().body)
+        .filter(|body| body["fields"][1]["name"] == "step")
+        .map(|body| body["fields"][1]["value"].clone())
+        .collect();
+    assert_eq!(starts.last(), Some(&archive["name"]), "{starts:?}");
+    if archive["name"] != "pack" {
+        assert!(!starts.contains(&json!("pack")));
+    }
+    assert!(
+        archive["artifacts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("artifacts/pack/tests.toml"))
+    );
+    let packed = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(FIRST)
+        .join("pack/tests.toml");
+    assert_eq!(fs::read_to_string(packed).unwrap(), original);
+    let examples = crate::examples::Examples::new();
+    let mut contracts = Contracts::open(&examples.roots()).unwrap();
+    assert_eq!(
+        contracts.check("doc.builder.build.v5", &result),
+        Vec::<String>::new(),
+        "{result}"
+    );
+    site.worker
+        .submit(site.h.clone(), row.clone())
+        .await
+        .unwrap();
+    assert_eq!(site.saved(FIRST).await["handoff"], result["handoff"]);
+    row["asked"]["request"]["body"]["batch"] = "other".into();
+    assert!(site.worker.submit(site.h.clone(), row).await.is_err());
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_builds_the_requested_commit_and_reserves_one_test_plan() {
+    let result = main_fixture(
+        r#"
+[[left_out]]
+what="package"
+package="skip"
+by="review"
+on="2026-12-01"
+why="not shipped"
+[[step]]
+name="compile"
+run="true"
+on=["main"]
+[[step]]
+name="other"
+run="false"
+on=["nightly"]
+[[step]]
+name="omitted"
+package="skip"
+run="false"
+[[step]]
+name="pack"
+platforms=["windows"]
+run="false"
+"#,
+    )
+    .await;
+    assert_eq!(result["steps"][0]["status"], "pass");
+    for index in 1..=3 {
+        assert_eq!(result["steps"][index]["status"], "skipped");
+        assert!(result["steps"][index]["reason"].is_string());
+    }
+    assert_eq!(result["steps"][3]["name"], "pack");
+    assert_eq!(result["steps"][4]["name"], "test-archive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_packs_scripts_when_every_command_is_excluded() {
+    for (name, filter, archive) in [
+        ("build", "platforms=['windows']", "pack"),
+        ("build", "on=['nightly']", "pack"),
+        ("pack", "on=['nightly']", "test-archive"),
+    ] {
+        let result = main_fixture(&format!("[[step]]\nname='{name}'\nrun='false'\n{filter}")).await;
+        assert_eq!(result["steps"][0]["status"], "skipped");
+        assert_eq!(result["steps"][1]["name"], archive);
+    }
+}
+
+/// hgl-ai#7851: a person reads it in the record. No other build has it, and no event.
+#[tokio::test(start_paused = true)]
+async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
+    use crate::unit::HOME;
+
+    for purpose in ["ready", "artifact"] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let mut ask = site.ask(FIRST);
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
+            let body = json!({"id":FIRST,"repo":HOME,"unit":"demo","head":HEAD,
+                "purpose":purpose,"platform":"linux","arch":site.worker.lane.arch});
+            let asked = json!({"event":{"body":body}});
+            ask = site.worker.initial(site.h.as_ref(), FIRST, asked);
+        }
+        site.worker.submit(site.h.clone(), ask).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        assert_eq!(row["status"], "pass", "{row}");
+        let kit = json!({"commit":crate::lane::scripted::MAIN,"time":"20261216T093012Z"});
+        let expected = if purpose == "artifact" {
+            kit
+        } else {
+            Value::Null
+        };
+        assert_eq!(row["kit"], expected, "{row}");
+        let errors = Contracts::built()
+            .unwrap()
+            .check_value("doc.builder.build.v2", &row);
+        assert!(errors.iter().all(|e| !e.contains("kit")), "{errors:?}");
+        let sent = site.memory.stored();
+        let built = sent.iter().find(|s| s.subject == BUILT).unwrap();
+        assert!(built.decode().unwrap().body["kit"].is_null());
     }
 }

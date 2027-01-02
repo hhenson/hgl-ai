@@ -1061,6 +1061,7 @@ impl SeatRt {
         };
         job.with_account(account.as_deref());
         let thread = deputy::thread_of(msg).map(str::to_owned);
+        let wake = deputy::Wake::of(msg);
         let mut again = false;
         if deputy {
             deputy::complete(bus, &mut job, msg, &before).await?;
@@ -1157,6 +1158,7 @@ impl SeatRt {
             warning.clone(),
         );
         relay.thread = thread;
+        relay.wake = wake;
         // Its start is stated once its command runs: a turn that waits for that, and is given
         // back at a stop, says nothing.
         relay.starts = Some(bus.clone());
@@ -1217,6 +1219,8 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");

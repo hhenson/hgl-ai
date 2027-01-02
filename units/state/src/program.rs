@@ -1,5 +1,5 @@
 //! The program: the service with `serve`, else one command of `command.rs`.
-use crate::{BesideReads, Projector, Shown, redact::single_line};
+use crate::{BesideReads, HostVersion, Projector, Shown, redact::single_line};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     Check, UtcClock,
@@ -10,7 +10,7 @@ use hgl_ai_kit::{
 };
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::HashSet, fs, sync::Arc};
+use std::{collections::HashSet, fs, sync::Arc, time::Duration};
 
 const BUILT_SCHEMAS: &str = include_str!(concat!(env!("OUT_DIR"), "/schemas.json"));
 
@@ -22,11 +22,29 @@ struct Settings {
     usual_durations: Option<Value>,
     /// The same.
     beside_reads_per_second: Option<Value>,
+    /// setting: 7200 | no | move: service handoff wait #7284
+    handoff_seconds: Option<Value>,
     rebuild_attempts: Option<Value>,
+    /// As `usual_durations`.
+    ///
+    /// setting: 1 | no | move: version of doc.state.host until its readers take v2 #7995
+    host_version: Option<Value>,
+    /// How long the service waits for the hub's answer to one write or read.
+    answer_for: Option<Value>,
 }
 impl Settings {
     fn load(ctx: &Ctx) -> Result<Self> {
         Ok(settings::load_from(&ctx.host_file()?, "state")?)
+    }
+    fn handoff(&self) -> Result<chrono::Duration> {
+        let seconds = match &self.handoff_seconds {
+            None => 7200,
+            Some(v) => v
+                .as_i64()
+                .filter(|n| (1..=86400).contains(n))
+                .context("[state]: handoff_seconds must be a whole number from 1 to 86400")?,
+        };
+        Ok(chrono::Duration::seconds(seconds))
     }
     fn shown(&self) -> Result<Shown> {
         number(&self.usual_durations, "usual_durations", Shown::new)
@@ -38,9 +56,24 @@ impl Settings {
             crate::rebuild::Attempts::new,
         )
     }
+    /// The hub can stall for longer than the kit waits as it takes the first write to an
+    /// old key, and a stop there loses the whole fold.
+    fn answer_for(&self) -> Result<Duration> {
+        let Some(given) = &self.answer_for else {
+            return Ok(Duration::from_secs(60));
+        };
+        given
+            .as_str()
+            .and_then(settings::parse_duration)
+            .filter(|wait| (6..=600).contains(&wait.as_secs()))
+            .context("[state]: answer_for is not a duration from 6s to 600s")
+    }
     fn beside(&self) -> Result<BesideReads> {
         let name = "beside_reads_per_second";
         number(&self.beside_reads_per_second, name, BesideReads::new)
+    }
+    fn hosts(&self) -> Result<HostVersion> {
+        number(&self.host_version, "host_version", HostVersion::new)
     }
 }
 
@@ -75,6 +108,9 @@ impl Command for Program {
                         .shown()
                         .and_then(|_| settings.beside())
                         .and_then(|_| settings.attempts())
+                        .and_then(|_| settings.handoff())
+                        .and_then(|_| settings.answer_for())
+                        .and_then(|_| settings.hosts())
                     {
                         Ok(_) => Check::ok("settings", "[state.hub] loaded"),
                         Err(error) => Check::fail(
@@ -124,12 +160,15 @@ impl Command for Program {
                     let settings = Settings::load(ctx)?;
                     let cfg = &settings.hub;
                     let (shown, beside) = (settings.shown()?, settings.beside()?);
+                    let limit = settings.handoff()?;
                     let attempts = settings.attempts()?;
+                    let hosts = settings.hosts()?;
                     let clock = Arc::new(UtcClock);
-                    let hub = NatsHub::connect(&cfg.url, &cfg.credential_path()?, clock).await?;
-                    let projector = Projector::configured_with_attempts(shown, beside, attempts);
-                    let running = crate::start_with(Arc::new(hub), projector).await?;
-                    running.join().await?;
+                    let (key, wait) = (cfg.credential_path()?, settings.answer_for()?);
+                    let hub = NatsHub::connect_waiting(&cfg.url, &key, clock, wait).await?;
+                    let projector = Projector::configured_with_attempts(shown, beside, attempts)
+                        .with_hosts(hosts);
+                    crate::serve(Arc::new(hub), projector, limit, stops()?).await?;
                     return Ok(Done::new(Value::Null, ""));
                 }
                 // In a control seat's turn there may be no host file: it is read only
@@ -138,6 +177,20 @@ impl Command for Program {
                 crate::command::run(hub.as_ref(), &ctx.args).await
             })
     }
+}
+
+#[cfg(unix)]
+fn stops() -> Result<impl futures::Stream<Item = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = signal(SignalKind::terminate())?;
+    Ok(futures::stream::unfold(term, |mut term| async move {
+        term.recv().await.map(|()| ((), term))
+    }))
+}
+
+#[cfg(not(unix))]
+fn stops() -> Result<impl futures::Stream<Item = ()>> {
+    Ok(futures::stream::pending())
 }
 
 fn run_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
@@ -302,10 +355,11 @@ mod tests {
     }
 
     /// `good` is a value that `key` takes and what it is then.
-    fn only_the_service_reads<T: Default + PartialEq + std::fmt::Debug>(
+    fn only_the_service_reads<T: PartialEq + std::fmt::Debug>(
         key: &str,
         value: impl Fn(&Settings) -> Result<T>,
-        good: (i64, T),
+        default: T,
+        good: (&str, T),
         bad: &[&str],
     ) {
         let read = |line: &str| {
@@ -314,7 +368,7 @@ mod tests {
             let path = std::path::Path::new("host.toml");
             settings::parse_at::<Settings>(&table, path, "state").unwrap()
         };
-        assert_eq!(value(&read("")).unwrap(), T::default());
+        assert_eq!(value(&read("")).unwrap(), default);
         let given = read(&format!("{key} = {}", good.0));
         assert_eq!(value(&given).unwrap(), good.1);
         for bad in bad {
@@ -331,20 +385,44 @@ mod tests {
         only_the_service_reads(
             "usual_durations",
             Settings::shown,
-            (7, Shown::new(7).unwrap()),
+            Shown::default(),
+            ("7", Shown::new(7).unwrap()),
             &["0", "-3", "51", "1.5", "\"many\"", "[]"],
         );
         only_the_service_reads(
             "rebuild_attempts",
             Settings::attempts,
-            (3, crate::rebuild::Attempts::new(3).unwrap()),
+            crate::rebuild::Attempts::default(),
+            ("3", crate::rebuild::Attempts::new(3).unwrap()),
             &["0", "-3", "256", "1.5", "\"many\"", "[]"],
         );
         only_the_service_reads(
             "beside_reads_per_second",
             Settings::beside,
-            (40, BesideReads::new(40).unwrap()),
+            BesideReads::default(),
+            ("40", BesideReads::new(40).unwrap()),
             &["0", "-3", "10001", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "handoff_seconds",
+            Settings::handoff,
+            chrono::Duration::hours(2),
+            ("30", chrono::Duration::seconds(30)),
+            &["0", "-3", "86401", "1.5", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "answer_for",
+            Settings::answer_for,
+            Duration::from_secs(60),
+            ("\"2m\"", Duration::from_secs(120)),
+            &["60", "\"5s\"", "\"601s\"", "\"many\"", "[]"],
+        );
+        only_the_service_reads(
+            "host_version",
+            Settings::hosts,
+            HostVersion::V1,
+            ("2", HostVersion::V2),
+            &["0", "-1", "3", "1.5", "\"v2\"", "[]"],
         );
     }
 

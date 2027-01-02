@@ -7,7 +7,7 @@ use hgl_ai_kit::{
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 /// Source lines kept that did not parse, at most (v2 `MAX_UNPARSED`).
 pub const MAX_UNPARSED: usize = 20;
@@ -256,12 +256,76 @@ fn agy_login_with(
     max_bytes: u64,
 ) -> Result<String, String> {
     let dir = login_log_dir(home)?;
-    let logs = newest(&dir).map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
-    logs.into_iter()
-        .filter_map(|(_, p)| read_new_tail(&p, before, max_bytes).ok().flatten())
-        .take(AGY_LOGS_TRIED)
-        .find_map(|t| agy_account(&t))
-        .ok_or_else(|| "agy's newest logs name no signed-in account".to_string())
+    let (logs, failed) = newest_changed(&dir, before)
+        .map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
+    account_in(logs, failed, |log| read_new_tail(log, before, max_bytes))
+}
+
+/// The account that the first of `logs` names that names one. `read` gives what a log has
+/// gained; `failed` is why an earlier look at one failed.
+fn account_in(
+    logs: Vec<PathBuf>,
+    mut failed: Option<std::io::Error>,
+    mut read: impl FnMut(&Path) -> std::io::Result<Option<String>>,
+) -> Result<String, String> {
+    for log in logs {
+        match read(&log) {
+            Ok(text) => {
+                if let Some(account) = text.as_deref().and_then(agy_account) {
+                    return Ok(account);
+                }
+            }
+            // Gone since the scan.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("reading a new login log: {e}");
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    Err(match failed {
+        Some(e) => format!("agy's newest logs cannot be read: {e}"),
+        None => "agy's newest logs name no signed-in account".to_string(),
+    })
+}
+
+/// The login logs in `dir` that have grown since `before` or are new, newest first and at
+/// most [`AGY_LOGS_TRIED`], by their metadata alone. Beside them, why one of the logs could
+/// not be looked at.
+fn newest_changed(
+    dir: &Path,
+    before: &std::collections::HashMap<(u64, u64), u64>,
+) -> std::io::Result<(Vec<PathBuf>, Option<std::io::Error>)> {
+    use std::{cmp::Reverse, os::unix::fs::MetadataExt as _};
+    let mut newest = std::collections::BinaryHeap::new();
+    let mut failed = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !is_login_log(&entry) {
+            continue;
+        }
+        let path = entry.path();
+        let (meta, modified) = match std::fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified().map(|modified| (meta, modified)))
+        {
+            Ok(found) => found,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
+        let size = before.get(&(meta.dev(), meta.ino())).copied();
+        if !meta.is_file() || meta.len() <= size.unwrap_or(0) {
+            continue;
+        }
+        newest.push(Reverse((modified, path)));
+        if newest.len() > AGY_LOGS_TRIED {
+            newest.pop();
+        }
+    }
+    let newest = newest.into_sorted_vec().into_iter();
+    Ok((newest.map(|Reverse((_, path))| path).collect(), failed))
 }
 
 /// Read only bytes written since `before`, bounded to at most `max_bytes` from the end.
@@ -315,29 +379,6 @@ fn read_new_tail(
         &buf[..]
     };
     Ok(Some(String::from_utf8_lossy(slice).into_owned()))
-}
-
-/// Login log files in `dir`, newest first (by modification time).
-fn newest(dir: &Path) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
-    let mut found = Vec::new();
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        if is_login_log(&e) && e.file_type()?.is_file() {
-            found.push((mtime(&e.path()), e.path()));
-        }
-    }
-    Ok(sorted(found))
-}
-
-fn mtime(p: &Path) -> SystemTime {
-    std::fs::symlink_metadata(p)
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-fn sorted(mut v: Vec<(SystemTime, PathBuf)>) -> Vec<(SystemTime, PathBuf)> {
-    v.sort_by(|a, b| b.cmp(a));
-    v
 }
 
 pub fn agy_has_models(ok: bool, stdout: &[u8]) -> bool {
@@ -493,6 +534,8 @@ async fn cli_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
+
     fn b(scope: &str, window: &str, used: f64, resets: Option<&str>) -> UsageBucket {
         UsageBucket {
             scope: scope.into(),
@@ -663,5 +706,69 @@ mod tests {
             agy_login_with(d.path(), &before, 128).unwrap_err(),
             "unsafe login log directory"
         );
+    }
+
+    /// #7900: only the newest logs that changed are opened, and one that cannot be read is
+    /// no sign that nobody is signed in.
+    #[test]
+    fn agy_login_opens_the_newest_changed_logs_and_tells_a_failed_read() {
+        use std::fs;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("log");
+        fs::create_dir(&dir).unwrap();
+        let path = |name: &str| dir.join(format!("cli-{name}.log"));
+        let write = |name: &str, body: &str, secs: u64| {
+            fs::write(path(name), body).unwrap();
+            let file = fs::File::options().write(true).open(path(name)).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        let line = "applyAuthResult: email=now@a.example, authMethod=consumer\n";
+        // The newest of all, and it has not changed.
+        write("same", line, 900);
+        let before = snapshot_logs(d.path()).unwrap();
+        let login = || agy_login_with(d.path(), &before, 256);
+        let nobody = Err("agy's newest logs name no signed-in account".to_string());
+        assert_eq!(login(), nobody);
+
+        write("account", line, 100);
+        write("empty", "", 800);
+        for n in 1..AGY_LOGS_TRIED as u64 {
+            write(&format!("new-{n}"), "diagnostic\n", 100 + n);
+        }
+        assert_eq!(login().unwrap(), "now@a.example");
+        let changed = || {
+            let (logs, failed) = newest_changed(&dir, &before).unwrap();
+            assert!(failed.is_none());
+            logs
+        };
+        let logs = changed();
+        assert_eq!(logs.len(), AGY_LOGS_TRIED);
+        assert_eq!((&logs[0], &logs[7]), (&path("new-7"), &path("account")));
+
+        // One more is newer: the limit counts changed logs.
+        write("new-8", "diagnostic\n", 108);
+        assert_eq!(login(), nobody);
+
+        // A failed read, whatever the one who runs this may read.
+        let failing = |kind: std::io::ErrorKind| {
+            account_in(changed(), None, |log| {
+                if log == path("new-8") {
+                    return Err(kind.into());
+                }
+                read_new_tail(log, &before, 256)
+            })
+        };
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let refused = failing(denied).unwrap_err();
+        assert!(refused.starts_with("agy's newest logs cannot be read: "));
+        // One that went since the scan is no failure.
+        assert_eq!(failing(std::io::ErrorKind::NotFound), nobody);
+        // Another log that names the account still does.
+        write("new-7", line, 107);
+        assert_eq!(failing(denied).unwrap(), "now@a.example");
+        // A failed look at a log counts as a failed read.
+        let refused = account_in(Vec::new(), Some(denied.into()), |_| Ok(None));
+        assert!(refused.unwrap_err().contains("cannot be read"));
     }
 }

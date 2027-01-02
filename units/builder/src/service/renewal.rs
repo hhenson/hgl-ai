@@ -219,6 +219,7 @@ impl Worker {
         way: &str,
         id: String,
     ) -> Result<Reply> {
+        ensure!(old["purpose"] != "main", "ask for a new main batch");
         // One revision decides whether another build may start: a fence of the tester can come
         // at any time, and is no leave for that. Only a placed Ready gets one.
         let now = match old["ready_placement"].is_string() {
@@ -288,11 +289,22 @@ impl Worker {
         }
         if known {
             // Submitted again as it is.
-        } else if old["ready_placement"].is_string() && m.env.kind != "req.builder.again" {
-            let b = asked_body(&r["asked"]);
-            self.verify_ready(h.as_ref(), b, &Value::Null, ready::For::Same)
+        } else if accepted::is_placed(old) && m.env.kind != "req.builder.again" {
+            let request = &r["asked"]["request"];
+            let budget = self.budget_for(h.as_ref(), old).await?;
+            let same = ready::For::Same;
+            self.verify_ready(h.as_ref(), request, &Value::Null, same, budget.as_ref())
                 .await?;
-            r["ready_placement"] = "fresh build on the original artifact host".into();
+            r[accepted::reason_key(old)] = "fresh build on the original artifact host".into();
+        } else if way == "again"
+            && let Some(budget) = self.budget_for(h.as_ref(), &r).await?
+        {
+            // However the retry came here, this pair must be one for the rebuild. The tester
+            // beside it runs the tests, as of every placed Ready.
+            let (request, same) = (&r["asked"]["request"], ready::For::Same);
+            self.verify_ready(h.as_ref(), request, &Value::Null, same, Some(&budget))
+                .await?;
+            r["ready_placement"] = "retry of the rebuild on this host".into();
         } else {
             // Only a new placement elects a host. A pass to the saved host
             // says nothing about which builders can serve the original ask.

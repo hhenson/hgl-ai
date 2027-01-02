@@ -38,7 +38,7 @@ pub(in crate::receiver::train) fn verify(
                 .ok()
                 .context("invalid risk record")?;
             ensure!(
-                schemas.check_value("doc.forge.risk.v1", &doc).is_empty(),
+                schemas.check_value("doc.forge.risk.v2", &doc).is_empty(),
                 "invalid risk document"
             );
             risk(
@@ -152,7 +152,6 @@ fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> 
     let (_, repo) = full.split_once('/').context("missing owner")?;
     ensure!(
         doc["state"] == "read"
-            && read["complete"] == true
             && doc["repo"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(repo))
@@ -161,8 +160,14 @@ fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> 
             && read["full_repo"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(full)),
-        "risk record does not cover this PR"
+        "risk record does not cover PR #{pr} at this head"
     );
+    if read["complete"] != true {
+        if let Some(reason) = crate::adaptor::missing_label(doc) {
+            anyhow::bail!("{reason}");
+        }
+        anyhow::bail!("PR #{pr} has incomplete risk evidence");
+    }
     let task = read.get("task").context("missing risk task")?;
     ensure!(
         if task.is_null() {
@@ -184,6 +189,26 @@ fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_landing_refusal_identifies_the_member_and_the_unexplained_label() {
+        let doc = json!({"repo":"demo","pr":7587,"state":"read",
+            "read":{"complete":false,"full_repo":"acme/demo","head":"head",
+                "subjects":[{"full_repo":"acme/demo","number":7587,
+                    "transitions":{"state":"unknown","reason":
+                        crate::adaptor::UNACCOUNTED}}]},
+            "seen":{"whole":true,"labels":[{"full_repo":"acme/demo","number":7587,
+                "label":"tier-2","from":243260}]}});
+        let reason = risk(&doc, "acme/demo", 7587, 12, "head")
+            .unwrap_err()
+            .to_string();
+        assert!(reason.contains("PR #7587") && reason.contains("tier-2"));
+        assert!(reason.contains("owner add and remove"));
+        let other = risk(&doc, "acme/demo", 99, 12, "head")
+            .unwrap_err()
+            .to_string();
+        assert!(other.contains("PR #99") && !other.contains("tier-2"));
+    }
 
     #[test]
     fn a_task_is_bound_to_one_pr_and_an_absent_task_falls_back_to_that_pr() {

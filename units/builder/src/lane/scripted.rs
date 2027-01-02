@@ -2,7 +2,7 @@
 //! Keep the lane's real preparation, admission, driver, collection and packing paths.
 use super::*;
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, HostError, Out, Prep, Probe, StepRun, StepSpec,
+    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, StepRun, StepSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -20,6 +20,14 @@ const MAIN_RECIPE: &str = "ffffffffffffffffffffffffffffffffffffffff";
 const SECOND_RECIPE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 pub(crate) const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+const FIRST_TREE: &str = "4444444444444444444444444444444444444444";
+const SECOND_TREE: &str = "5555555555555555555555555555555555555555";
+const SECOND_MERGE: &str = "6666666666666666666666666666666666666666";
+const UNDO: &str = "7777777777777777777777777777777777777777";
+const FIRST_MERGE: &str = "1111111111111111111111111111111111111111";
+const ONE: &str = "2222222222222222222222222222222222222222";
+const TWO: &str = "3333333333333333333333333333333333333333";
+
 pub(crate) const RESTAGED_TIP: &str = "9999999999999999999999999999999999999999";
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
@@ -33,6 +41,18 @@ pub(crate) enum Train {
     WrongFirstTree,
     Revert,
     Restaged,
+    /// So many members, of `demo` and `second` in turn, with the last one at RESTAGED_TIP.
+    Members(u64),
+}
+
+/// The commit that merges member `i` of `n`, and its tree and head. Member 0 is the base.
+fn member(i: u64, n: u64) -> [String; 3] {
+    let id = |kind: u64| format!("{:040x}", (kind << 16) + i);
+    match i {
+        0 => [MAIN.into(), id(3), MAIN.into()],
+        _ if i == n => [RESTAGED_TIP.into(), TREE.into(), id(2)],
+        _ => [id(1), id(3), id(2)],
+    }
 }
 
 type Run = dyn Fn(&Workspace, &StepSpec, &Path, &Cancel) -> StepRun + Send + Sync;
@@ -59,6 +79,8 @@ pub(crate) struct Script {
     pub list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The health of the installed checks program.
+    pub health: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -71,6 +93,16 @@ pub(crate) struct Script {
     pub kept_outside: AtomicBool,
     pub kit: AtomicBool,
     pub train: Mutex<Train>,
+    /// Before the changes of a train's members are read.
+    pub members: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Before a Rust seed would change the times of the sources.
+    pub seeding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The commits that the clone does not have.
+    pub gone: Mutex<Vec<String>>,
+    /// The output directories whose builds share no download.
+    pub apart: Mutex<Vec<String>>,
+    /// Each process that the lane asked for: a Git command, or `checks`.
+    pub asked: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for Script {
@@ -131,6 +163,99 @@ impl Place {
 }
 
 impl Script {
+    /// The tree, the parents and the subject of a commit.
+    fn commit(&self, at: &str) -> [String; 3] {
+        let batch = |tree: &str, parent: &str, pr: u64, head: &str| {
+            let subject = format!("Batch: merge #{pr} at {head}");
+            [tree.into(), format!("{parent} {head}"), subject]
+        };
+        match (at, *self.train.lock().unwrap()) {
+            (_, Train::Members(n)) => {
+                let i = (1..=n).find(|i| member(*i, n)[0] == at);
+                let i = i.unwrap_or_else(|| panic!("unexpected train commit {at}"));
+                let [_, tree, head] = member(i, n);
+                batch(&tree, &member(i - 1, n)[0], 12 + n - i, &head)
+            }
+            (_, Train::Ordinary) => [TREE.into(), MAIN.into(), "ordinary".into()],
+            (RESTAGED_TIP, Train::Staged(pr)) => batch(TREE, MAIN, pr, HEAD),
+            (HEAD, Train::Single) => batch(TREE, MAIN, 12, ONE),
+            (FIRST_MERGE, _) => batch(FIRST_TREE, MAIN, 11, ONE),
+            (SECOND_MERGE, Train::Revert) => batch(SECOND_TREE, FIRST_MERGE, 13, TWO),
+            (HEAD, Train::Revert) => batch(TREE, SECOND_MERGE, 12, UNDO),
+            (HEAD | RESTAGED_TIP, _) => batch(TREE, FIRST_MERGE, 12, TWO),
+            _ => panic!("unexpected train commit {at}"),
+        }
+    }
+
+    /// The first parents from `tip` back to MAIN.
+    fn first_parents(&self, tip: &str) -> Vec<(String, [String; 3])> {
+        let mut all = Vec::new();
+        let mut at = tip.to_owned();
+        while at != MAIN {
+            let commit = self.commit(&at);
+            let parent = commit[1].split(' ').next().unwrap().to_owned();
+            all.push((std::mem::replace(&mut at, parent), commit));
+        }
+        all
+    }
+
+    /// What a member of [`Train::Members`] changes, by its head or its merge: each one also
+    /// the attributes of its unit.
+    fn member_change(&self, to: &str) -> Option<String> {
+        let Train::Members(n) = *self.train.lock().unwrap() else {
+            return None;
+        };
+        let i = (1..=n).find(|i| member(*i, n).iter().any(|id| id == to))?;
+        let unit = if i % 2 == 1 { "demo" } else { "second" };
+        let paths = [".gitattributes", "change"];
+        Some(
+            paths
+                .map(|path| format!("M\0units/{unit}/{path}\0"))
+                .concat(),
+        )
+    }
+
+    fn merged(&self, parent: &str, head: &str) -> String {
+        let train = *self.train.lock().unwrap();
+        let tree = match (parent, head, train) {
+            (_, _, Train::Members(n)) => {
+                let i = (1..=n).find(|i| member(*i, n)[2] == head).unwrap();
+                assert_eq!(parent, member(i - 1, n)[0]);
+                return member(i, n)[1].clone();
+            }
+            (MAIN, HEAD, Train::Staged(_)) => TREE,
+            (MAIN, ONE, Train::Single | Train::WrongFirstTree) => TREE,
+            (MAIN, ONE, _) => FIRST_TREE,
+            (FIRST_MERGE, TWO, Train::Revert) => SECOND_TREE,
+            (FIRST_MERGE, TWO, _) | (SECOND_MERGE, UNDO, Train::Revert) => TREE,
+            _ => panic!("unexpected train parents {parent} {head}"),
+        };
+        tree.into()
+    }
+
+    /// As one process of `checks` answers them.
+    pub(super) fn checks_changes(&self, requests: &[&Value]) -> Vec<(Option<i32>, Value)> {
+        self.asked.lock().unwrap().push("checks change".into());
+        let areas = requests.iter().map(|request| {
+            if request["tree"]["units/second/change"] == "after" {
+                return "units/second".into();
+            }
+            assert!(
+                request["tree"][self.changed_path()] == "after"
+                    || request["base"][self.changed_path()] == "before"
+            );
+            if request["tree"]["kit/change"] == "after" {
+                return "kit".into();
+            }
+            if self.unit() == crate::unit::REPOSITORY {
+                return "other".into();
+            }
+            crate::unit::dir(self.unit())
+        });
+        let found = areas.map(|area: String| json!({"areas":[area],"findings":[]}));
+        found.map(|result| (Some(0), result)).collect()
+    }
+
     pub(super) fn unit(&self) -> &str {
         self.unit.unwrap_or("demo")
     }
@@ -142,7 +267,7 @@ impl Script {
         if self.unit() == crate::unit::REPOSITORY {
             return "README.md".into();
         }
-        format!("units/{}/change", self.unit())
+        crate::unit::path(self.unit(), "change")
     }
 
     pub(super) fn command(
@@ -238,46 +363,36 @@ impl Script {
     }
 }
 
-impl Executor for Script {
-    fn kind(&self) -> &'static str {
-        "local"
+impl Script {
+    /// The commit that a checkout has.
+    fn tip(&self) -> &'static str {
+        let train = *self.train.lock().unwrap();
+        let changed =
+            self.merged.load(Ordering::Relaxed) && self.merged_recipe.lock().unwrap().is_some();
+        match train {
+            Train::Restaged | Train::Staged(_) | Train::Members(_) => RESTAGED_TIP,
+            _ if changed => RESTAGED_TIP,
+            _ => HEAD,
+        }
     }
-    fn platform(&self) -> Platform {
-        Platform::Linux
-    }
-    fn sdk(&self, _: &str) -> Option<String> {
-        None
-    }
-    fn sdk_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-    fn has_tool(&self, _: &str) -> Result<bool, HostError> {
-        Ok(true)
-    }
-    fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
+
+    /// What Git prints for `args`.
+    fn answer(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         let unit = self.unit();
         let dir = crate::unit::dir(unit);
+        let plan = crate::unit::plan(crate::unit::HOME, unit);
         let recipe = crate::unit::path(unit, "recipe.toml");
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
         let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
+        let tests = crate::unit::path(unit, "tests.toml");
+        let head_tests = format!("HEAD:{tests}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
         let train = *self.train.lock().unwrap();
         let merged_recipe = self.merged_recipe.lock().unwrap().clone();
         let changed = self.merged.load(Ordering::Relaxed) && merged_recipe.is_some();
-        let tip = if matches!(train, Train::Restaged | Train::Staged(_)) || changed {
-            RESTAGED_TIP
-        } else {
-            HEAD
-        };
-        const FIRST_TREE: &str = "4444444444444444444444444444444444444444";
-        const SECOND_TREE: &str = "5555555555555555555555555555555555555555";
-        const SECOND_MERGE: &str = "6666666666666666666666666666666666666666";
-        const UNDO: &str = "7777777777777777777777777777777777777777";
-        const FIRST_MERGE: &str = "1111111111111111111111111111111111111111";
-        const ONE: &str = "2222222222222222222222222222222222222222";
-        const TWO: &str = "3333333333333333333333333333333333333333";
+        let tip = self.tip();
         let file;
         let text = match args {
             [
@@ -310,55 +425,51 @@ impl Executor for Script {
                 "HEAD",
                 "--",
             ] => &format!("{tip} {TREE}"),
+            ["cat-file", "-e", commit] => {
+                let gone = self.gone.lock().unwrap().iter().any(|c| c == commit);
+                return Ok(Out {
+                    ok: !gone,
+                    code: Some(gone.into()),
+                    ..Default::default()
+                });
+            }
+            ["rev-list", "--count", _] => "1",
+            ["log", .., "--format=%H %ct", "-1", HEAD, "--", "kit"] => {
+                &format!("{MAIN} 1797413412")
+            }
             ["rev-parse", "HEAD"] | ["log", ..] => tip,
-            ["--no-replace-objects", "show", "--no-patch", .., at, "--"] => match (*at, train) {
-                (_, Train::Ordinary) => &format!("{TREE}\0{MAIN}\0ordinary"),
-                (RESTAGED_TIP, Train::Staged(pr)) => {
-                    &format!("{TREE}\0{MAIN} {HEAD}\0Batch: merge #{pr} at {HEAD}")
-                }
-                (HEAD, Train::Single) => {
-                    &format!("{TREE}\0{MAIN} {ONE}\0Batch: merge #12 at {ONE}")
-                }
-                (FIRST_MERGE, _) => {
-                    &format!("{FIRST_TREE}\0{MAIN} {ONE}\0Batch: merge #11 at {ONE}")
-                }
-                (SECOND_MERGE, Train::Revert) => {
-                    &format!("{SECOND_TREE}\0{FIRST_MERGE} {TWO}\0Batch: merge #13 at {TWO}")
-                }
-                (HEAD, Train::Revert) => {
-                    &format!("{TREE}\0{SECOND_MERGE} {UNDO}\0Batch: merge #12 at {UNDO}")
-                }
-                (at, _) if at == tip => {
-                    &format!("{TREE}\0{FIRST_MERGE} {TWO}\0Batch: merge #12 at {TWO}")
-                }
-                _ => panic!("unexpected train commit {at}"),
-            },
+            ["--no-replace-objects", "show", "--no-patch", .., at, "--"] => {
+                &self.commit(at).join("\0")
+            }
+            ["--no-replace-objects", "log", "-z", .., range, "--"] => {
+                let (_, tip) = range.split_once("..").unwrap();
+                let all = self.first_parents(tip).into_iter();
+                let all = all.map(|(id, commit)| format!("{id}\0{}\0", commit.join("\0")));
+                &all.collect::<String>()
+            }
+            ["--no-replace-objects", "rev-parse", pair] if pair.contains("...") => {
+                let (parent, head) = pair.split_once("...").unwrap();
+                let start = match (parent, head) {
+                    (SECOND_MERGE, UNDO) => FIRST_MERGE,
+                    _ => self.ready_base.unwrap_or(MAIN),
+                };
+                &format!("{head}\n{parent}\n^{start}\n")
+            }
             [
                 "--no-replace-objects",
-                attr,
+                attributes,
                 "merge-tree",
                 "--write-tree",
                 "--no-messages",
                 parent,
-                member,
+                head,
             ] => {
-                assert_eq!(*attr, format!("--attr-source={parent}"));
-                match (*parent, *member, train) {
-                    (MAIN, HEAD, Train::Staged(_)) => TREE,
-                    (MAIN, ONE, Train::Single | Train::WrongFirstTree) => TREE,
-                    (MAIN, ONE, _) => FIRST_TREE,
-                    (FIRST_MERGE, TWO, Train::Revert) => SECOND_TREE,
-                    (FIRST_MERGE, TWO, _) | (SECOND_MERGE, UNDO, Train::Revert) => TREE,
-                    _ => panic!("unexpected train parents {parent} {member}"),
-                }
+                assert_eq!(*attributes, format!("--attr-source={parent}"));
+                &format!("{}\n", self.merged(parent, head))
             }
-            [
-                "--no-replace-objects",
-                "merge-base",
-                "--all",
-                SECOND_MERGE,
-                UNDO,
-            ] => FIRST_MERGE,
+            ["--no-replace-objects", "diff-tree", .., to] if self.member_change(to).is_some() => {
+                &self.member_change(to).unwrap()
+            }
             ["--no-replace-objects", "diff-tree", .., FIRST_MERGE, UNDO]
             | ["--no-replace-objects", "diff-tree", .., SECOND_MERGE, TREE] => {
                 "D\0units/demo/change\0"
@@ -429,12 +540,58 @@ impl Executor for Script {
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
             ["show", path] if *path == head_recipe => &self.recipe,
-            ["show", path] if *path == "HEAD:tests.toml" || *path == head_pack => {
+            ["ls-tree", "HEAD", "--", path] if *path == tests => {
+                if Path::new(src).join(&tests).is_file() {
+                    "tests"
+                } else {
+                    ""
+                }
+            }
+            ["cat-file", "blob", path] if *path == head_tests => {
+                file = fs::read_to_string(Path::new(src).join(&tests))
+                    .map_err(|error| HostError::Failed(error.to_string()))?;
+                &file
+            }
+            ["show", path]
+                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
+            {
                 file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            // A path in a directory that is named too: Git lists what the directory holds, and
+            // not the directory.
+            ["ls-tree", "HEAD", "--", "kit", path] if path.starts_with("kit/") => {
+                "100644 blob manifest\tkit/Cargo.toml\n040000 tree sources\tkit/src"
+            }
+            ["ls-tree", "HEAD", "--", "kit", path] => {
+                if Path::new(src).join(path).is_file() {
+                    &format!("040000 tree kit\tkit\n100644 blob integration\t{path}")
+                } else {
+                    "040000 tree kit\tkit"
+                }
+            }
+            ["ls-tree", "HEAD", "--", "kit"] => "040000 tree kit\tkit",
+            // The reviewed plan of the kit or the contracts.
+            [
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "-z",
+                MAIN,
+                "--",
+                path,
+            ] if *path == plan => &format!(
+                "100644 blob plan-recipe\t{path}/recipe.toml\0100644 blob plan-tests\t{path}/tests.toml\0"
+            ),
+            ["rev-parse", path] if path.strip_prefix(MAIN) == Some(&format!(":{plan}")) => "plan",
+            ["cat-file", "blob", "plan-recipe"] => &self.recipe,
+            ["cat-file", "blob", "plan-tests"] => {
+                file = fs::read_to_string(Path::new(src).join(&dir).join("tests.toml"))
+                    .map_err(|error| HostError::Failed(error.to_string()))?;
+                &file
+            }
             ["--no-replace-objects", "diff-tree", ..] => &change,
             ["ls-tree", "-r", "HEAD", "--", tests, ..] => {
                 let wait = self.pack.lock().unwrap().take();
@@ -450,14 +607,82 @@ impl Executor for Script {
                 "status" | "submodule",
                 ..,
             ]
-            | ["--literal-pathspecs", "ls-tree", "-r" | "-z", ..]
-            | ["ls-tree", "HEAD", "--", "kit"] => "",
+            | ["--literal-pathspecs", "ls-tree", "-r" | "-z", ..] => "",
             _ => return Err(HostError::Failed(format!("unexpected git {args:?}"))),
         };
         Ok(Out {
             ok: true,
             code: Some(0),
             stdout: text.into(),
+            stderr: String::new(),
+        })
+    }
+}
+
+impl Executor for Script {
+    fn rust_seed(
+        &self,
+        _: &Workspace,
+        _: &str,
+        _: Option<&str>,
+        _: u32,
+        _: &Cancel,
+    ) -> Result<Option<crate::exec::RustSeed>, HostError> {
+        if let Some(seen) = self.seeding.lock().unwrap().take() {
+            seen();
+        }
+        Ok(None)
+    }
+    fn kind(&self) -> &'static str {
+        "local"
+    }
+    fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+    fn sdk(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn has_tool(&self, _: &str) -> Result<bool, HostError> {
+        Ok(true)
+    }
+    fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        self.answer(src, args)
+    }
+    fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        if args.contains(&"diff-tree") {
+            let wait = self.members.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+        }
+        let mut stdout = String::new();
+        for line in lines.text().lines() {
+            stdout += &match (lines, args) {
+                (Lines::Each(_), _) => {
+                    let args: Vec<_> = args.iter().copied().chain(line.split(' ')).collect();
+                    self.answer(src, &args)?.stdout
+                }
+                (_, [_, "diff-tree", .., "--stdin", "--always"]) => {
+                    let (first, second) = line.split_once(' ').unwrap();
+                    // The tree of a merge, and a member's head as it is.
+                    let merges = self.first_parents(self.tip());
+                    let merge = merges.iter().find(|(id, _)| id == first);
+                    let to = merge.map_or(first, |(_, commit)| &commit[0]);
+                    let diff = ["--no-replace-objects", "diff-tree", "-r", second, to];
+                    format!("{first}\0{}", self.answer(src, &diff)?.stdout)
+                }
+                _ => panic!("unexpected input of git {args:?}"),
+            };
+        }
+        Ok(Out {
+            ok: true,
+            code: Some(0),
+            stdout,
             stderr: String::new(),
         })
     }
@@ -492,6 +717,10 @@ impl Executor for Script {
         .collect(ws, cwd, patterns, env, target, cancel)
     }
     fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn keep_apart(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.apart.lock().unwrap().push(ws.build.clone());
         Ok(())
     }
     fn unsettled(&self) -> bool {

@@ -373,6 +373,22 @@
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "says": {
+          "$ref": "../common/wait.v1.schema.json#/properties/says",
+          "description": "Added (hgl-ai#8270): the wait in one plain sentence, in the form of `wait.v1`'s `says`, folded from an event that states it. Absent: no event stated it."
+        },
+        "owed_by": {
+          "$ref": "../common/wait.v1.schema.json#/properties/owed_by",
+          "description": "Added (hgl-ai#8270): who must move next, in the form of `wait.v1`'s `owed_by`, folded from an event that states it. Absent: no event stated it, which does not say that nobody owes it."
+        },
+        "until": {
+          "$ref": "../common/wait.v1.schema.json#/properties/until",
+          "description": "Added (hgl-ai#8270): when the writer looks again or the alarm is due, UTC, in the form of `wait.v1`'s `until`, folded from an event that states it. Absent: no event stated it."
+        },
+        "way": {
+          "$ref": "../common/wait.v1.schema.json#/properties/way",
+          "description": "Added (hgl-ai#8270): the command that gets past the wait, in the form of `wait.v1`'s `way`, folded from an event that states it. Absent: no event stated it, so none is known."
         }
       },
       "required": [
@@ -486,6 +502,11 @@
           "minLength": 1,
           "maxLength": 200,
           "description": "For `turn`, the note kind without the `note.` prefix, such as `assign`, `sendback` or `test`. Otherwise, a detail for a person, such as the change it waits on."
+        },
+        "origin": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "description": "Only where `for` is `owner`: where that wait comes from, since the same `detail` can stand for either. Open list: `report`, `decision`; a reader takes any other as \"other\". `report`: a block that was reported, also once an escalation has passed it to a control seat, and where only the label `blocked` and the note are left. `decision`: the coordinator's own block, park or escalation, also its escalation of a report with `to` null, which leaves it to the owner. Absent: not stated, as in each row from before the field. It can change while `for`, `detail`, `since` and `place` stay; the timeline then has no `change`."
         }
       },
       "required": [

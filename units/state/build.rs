@@ -93,7 +93,11 @@ fn fold(schemas: &[u8]) -> String {
         all.update(Sha256::digest(fs::read(file).unwrap()));
     }
     all.update(Sha256::digest(schemas));
-    format!("{:x}", all.finalize())
+    // Each part that a saved picture names has it in its key, and the head must fit a
+    // document. 64 bits still tell two builds apart.
+    let mut fold = format!("{:x}", all.finalize());
+    fold.truncate(16);
+    fold
 }
 
 fn main() {

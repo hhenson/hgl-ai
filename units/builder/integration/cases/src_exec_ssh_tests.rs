@@ -36,7 +36,7 @@ fn a_stop_ends_a_windows_fence_that_does_not_answer() {
     let cancel = Cancel::default();
     let (started, out) = crate::integration::during(
         &tmp.path().join("started"),
-        || ssh.exec_until("git", &[], None, "exit 0", GIT_TIMEOUT, &cancel),
+        || ssh.exec_until("git", &[], None, ("exit 0", None), GIT_TIMEOUT, &cancel),
         |_| cancel.cancel(),
     );
     assert!(started.starts_with("powershell-hangs "), "{started}");

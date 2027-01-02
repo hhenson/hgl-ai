@@ -1,0 +1,9 @@
+{
+  "stall_limits": {
+    "bucket_keys": {
+      "units": {
+        "state": "400000"
+      }
+    }
+  }
+}

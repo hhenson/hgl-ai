@@ -39,6 +39,7 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "lander" / "landing-attempt.v7",
         "lander" / "landing-attempt.v8",
         "builder" / "evt.builder.built.v2",
+        "lander" / "landing-attempt.v9",
         "owner" / "evt.owner.answer.v1",
         "owner" / "evt.owner.decided.v1",
         "release" / "file.release.release.v1",

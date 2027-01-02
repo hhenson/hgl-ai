@@ -985,3 +985,320 @@ async fn a_release_page_for_another_commit_stops_the_run() {
     );
     assert!(bench.world.out(PLUGIN, |out| out.calls.is_empty()));
 }
+
+#[tokio::test]
+async fn settle_names_only_the_stopped_check_and_survives_redelivery() {
+    use hgl_ai_release::way;
+
+    let case = Case::new("owner").await;
+    case.out(|out| out.ends = vec!["success"]);
+    assert_eq!(case.look().await["state"], "asked");
+    let operator = case.bench.bus.connect("operator");
+    let service = case.bench.start().await;
+    let order = |step, run, id| {
+        way::parse(&[
+            "settle",
+            "hgraph",
+            step,
+            "--run",
+            run,
+            "--reason",
+            "unavailable",
+            "--id",
+            id,
+        ])
+        .unwrap()
+    };
+    let early = order("check-pypi", "ask-1", "early");
+    assert!(way::send(&operator, &early).await.is_err());
+    service.stop().await.unwrap();
+    case.answers(json!({"session":"ses-1"})).await;
+    case.look().await;
+    let stopped = case.after(60).await;
+    assert_eq!(stopped["stop"]["step"], "check-pypi", "{stopped}");
+    let service = case.bench.start().await;
+    for bad in [
+        order("check-pypi", "old", "stale"),
+        order("check-other", "ask-1", "wrong"),
+    ] {
+        assert!(way::send(&operator, &bad).await.is_err());
+    }
+    let settle = order("check-pypi", "ask-1", "settle-1");
+    way::send(&operator, &settle).await.unwrap();
+    service.stop().await.unwrap();
+    let run = case.look().await;
+    assert_eq!(run["state"], "published", "{run}");
+    assert_eq!(run["answer"], stopped["answer"]);
+    assert_eq!(step(&run, "tag"), step(&stopped, "tag"));
+    let service = case.bench.start().await;
+    way::send(&operator, &settle).await.unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(
+        released(&case.bench)["set_aside"],
+        json!([{"step":"check-pypi","override":"settle-1"}])
+    );
+}
+
+#[tokio::test]
+async fn a_tag_failure_before_a_check_cannot_be_settled() {
+    use hgl_ai_release::prepare::Waiver;
+    for moved in [true, false] {
+        let case = Case::new("none").await;
+        case.out(|out| out.ends = vec!["success"]);
+        case.look().await;
+        if moved {
+            let later = case.bench.world.land("hgraph", "Later (#4)", &[]);
+            case.bench.world.move_tag("hgraph", NEXT, &later);
+        } else {
+            case.out(|out| out.tag_goes = Some(0));
+            case.look().await;
+        }
+        let run = case.after(60).await;
+        assert_eq!(run["stop"]["step"], "verify-tag", "{run}");
+        assert!(!shown(&case.bench).await.contains("override settle"));
+        let request = Waiver::Settle {
+            step: "check-pypi",
+            run: Some("ask-1"),
+        };
+        assert!(
+            case.bench
+                .preparer()
+                .waive("skip", "hgraph", request)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(case.bench.run("hgraph").await, run);
+        case.out(|out| out.tag_goes = None);
+        case.bench.world.move_tag("hgraph", NEXT, &case.cut);
+        acts(&case.bench, "hgraph", Act::Again).await;
+        let checked = case.look().await;
+        assert_eq!(checked["stop"]["step"], "check-pypi", "{checked}");
+        assert!(shown(&case.bench).await.contains("override settle"));
+    }
+}
+
+#[tokio::test]
+async fn a_branch_waiver_cannot_skip_the_dry_run_on_a_tag_after_restart() {
+    use hgl_ai_release::{list::Rehearsal, prepare::Waiver};
+    let mut case = Case::new("none").await;
+    case.bench.world.rehearsals("hgraph", |r| {
+        r.there = false;
+        r.ends = None;
+    });
+    let run = case.look().await;
+    assert_eq!(step(&run, "rehearsal")["state"], "open");
+    let change = case
+        .bench
+        .preparer()
+        .waive("allow", "hgraph", Waiver::Publish(&case.cut))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.set_aside, ["rehearsal"]);
+    let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+    list.releases
+        .iter_mut()
+        .find(|r| r.repo == "hgraph")
+        .unwrap()
+        .rehearsal = Rehearsal::Tag;
+    assert_eq!(case.look().await["state"], "asked");
+    case.answers(json!({"session":"ses-1"})).await;
+    let run = case.look().await;
+    assert_eq!(step(&run, "rehearsal")["state"], "open", "{run}");
+    assert_eq!(case.calls(), [case.tagged(), format!("start {FLOW}")]);
+    assert!(!has(&run, "workflow"));
+}
+
+/// The branch's rehearsal passed, and the list asks for one on the tag before the owner's yes.
+#[tokio::test]
+async fn a_rehearsal_on_the_branch_is_none_on_the_tag_after_restart() {
+    use hgl_ai_release::list::Rehearsal;
+    let mut case = Case::new("owner").await;
+    let asked = case.look().await;
+    assert_eq!(asked["state"], "asked", "{asked}");
+    assert_eq!(step(&asked, "rehearsal")["state"], "done");
+    let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+    let entry = list.releases.iter_mut().find(|r| r.repo == "hgraph");
+    entry.unwrap().rehearsal = Rehearsal::Tag;
+    // The question names the rehearsal no more, so it is asked anew.
+    let anew = case.look().await;
+    assert_eq!(anew["state"], "asked", "{anew}");
+    assert_ne!(anew["question"]["id"], asked["question"]["id"]);
+    case.answers(json!({"session":"ses-1"})).await;
+    let run = case.look().await;
+    assert_eq!(step(&run, "tag")["state"], "done", "{run}");
+    assert_eq!(step(&run, "rehearsal")["state"], "open", "{run}");
+    assert!(!has(&run, "workflow"), "{run}");
+    let made = [case.tagged(), format!("start {FLOW}")];
+    assert_eq!(case.calls(), made);
+
+    // The tag's own pass counts, also after a restart, and is asked for once.
+    case.out(|out| {
+        let dry = out.runs.iter_mut().find(|r| r.event == "workflow_dispatch");
+        dry.unwrap().ends = Some("success");
+    });
+    for _ in 0..2 {
+        let run = case.after(1).await;
+        assert_eq!(step(&run, "rehearsal")["state"], "done", "{run}");
+        assert_eq!(step(&run, "workflow")["state"], "open", "{run}");
+        assert_eq!(case.calls(), made);
+    }
+}
+
+/// The list asks for the dry run on the tag while the run is stopped at a check.
+#[tokio::test]
+async fn a_check_is_not_settled_while_the_tag_has_no_rehearsal_of_its_own() {
+    use hgl_ai_release::{list::Rehearsal, prepare::Waiver};
+    let mut case = Case::new("none").await;
+    case.out(|out| out.ends = vec!["success"]);
+    case.look().await;
+    let run = case.after(60).await;
+    assert_eq!(run["stop"]["step"], "check-pypi", "{run}");
+    assert!(shown(&case.bench).await.contains("override settle"));
+    let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+    let entry = list.releases.iter_mut().find(|r| r.repo == "hgraph");
+    entry.unwrap().rehearsal = Rehearsal::Tag;
+    assert!(!shown(&case.bench).await.contains("override settle"));
+    let request = Waiver::Settle {
+        step: "check-pypi",
+        run: Some("ask-1"),
+    };
+    let preparer = case.bench.preparer();
+    let settled = preparer.waive("skip", "hgraph", request).await.unwrap();
+    assert!(settled.is_err());
+    assert_eq!(case.bench.run("hgraph").await, run);
+}
+
+/// The dry run on the tag passed for the one workflow, and then the list names a second.
+#[tokio::test]
+async fn a_workflow_that_the_list_adds_has_its_own_dry_run_on_the_tag() {
+    use hgl_ai_release::{
+        list::{How, Rehearsal},
+        prepare::Waiver,
+    };
+    const ADDED: &str = "Added";
+    let mut case = Case::new("none").await;
+    let entry = |case: &mut Case, with: &dyn Fn(&mut hgl_ai_release::list::Entry)| {
+        let list = std::sync::Arc::get_mut(&mut case.bench.list).unwrap();
+        with(
+            list.releases
+                .iter_mut()
+                .find(|r| r.repo == "hgraph")
+                .unwrap(),
+        );
+    };
+    entry(&mut case, &|r| r.rehearsal = Rehearsal::Tag);
+    // The tag starts the one that publishes, and the unit starts the dry run.
+    case.out(|out| out.ends = vec!["success"; 2]);
+    for _ in 0..2 {
+        case.after(1).await;
+    }
+    let run = case.after(60).await;
+    assert_eq!(run["stop"]["step"], "check-pypi", "{run}");
+    assert_eq!(step(&run, "rehearsal")["state"], "done");
+    assert!(shown(&case.bench).await.contains("override settle"));
+    let made = case.calls();
+
+    entry(&mut case, &|r| match &mut r.how {
+        How::Sources(release) => release.trigger.workflows.push(ADDED.into()),
+        How::Adapter(_) => panic!("hgraph has its sources"),
+    });
+    assert!(!shown(&case.bench).await.contains("override settle"));
+    let request = Waiver::Settle {
+        step: "check-pypi",
+        run: Some("ask-1"),
+    };
+    let preparer = case.bench.preparer();
+    let settled = preparer.waive("skip", "hgraph", request).await.unwrap();
+    assert!(settled.is_err());
+    acts(&case.bench, "hgraph", Act::Again).await;
+    let run = case.look().await;
+    assert_eq!(step(&run, "rehearsal")["state"], "open", "{run}");
+    // The first one's pass stands.
+    assert_eq!(
+        case.calls(),
+        [made, vec![format!("start {ADDED}")]].concat()
+    );
+}
+
+#[tokio::test]
+async fn a_cleared_blocker_still_names_the_waiver_on_the_question_and_event() {
+    cleared_blocker(true).await;
+}
+
+#[tokio::test]
+async fn a_blocker_gone_without_an_event_needs_a_fresh_yes_after_the_landing_wait() {
+    cleared_blocker(false).await;
+}
+
+async fn cleared_blocker(with_event: bool) {
+    use hgl_ai_release::prepare::Waiver;
+    let case = Case::new("none").await;
+    case.bench.board.lock().unwrap().open.insert(
+        793,
+        ("Holds the release".into(), vec!["release-blocker".into()]),
+    );
+    case.look().await;
+    let change = case
+        .bench
+        .preparer()
+        .waive("allow", "hgraph", Waiver::Publish(&case.cut))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.set_aside, ["blockers"]);
+    let asked = case.look().await;
+    assert_eq!(asked["state"], "asked");
+    case.bench.board.lock().unwrap().open.clear();
+    assert!(asked["missing"].to_string().contains("hgraph#793"));
+    let missing = if with_event {
+        let mut closed = fleet::example("forge/evt.forge.issue.v1.examples/ok/closed.json");
+        closed["env"]["about"] = json!({"repo":"hgraph"});
+        closed["body"]["number"] = json!(793);
+        let msg = fleet::event(&case.bench, 2, closed, "evt.forge.issue.v1");
+        case.bench.preparer().issue("hgraph", &msg).await.unwrap();
+        json!(["Blockers were set aside by override."])
+    } else {
+        let waiting = case.look().await;
+        assert_eq!(waiting["state"], "preparing");
+        assert_eq!(step(&waiting, "blockers")["state"], "open");
+        let wait = case.bench.preparer().figures().landed_wait;
+        case.bench.clock.advance(wait + Duration::seconds(1));
+        json!(["Step previously set aside: blockers"])
+    };
+    let updated = case.look().await;
+    assert_eq!(updated["state"], "asked", "{updated}");
+    assert_eq!(updated["commit"], case.cut);
+    assert_ne!(updated["question"]["id"], asked["question"]["id"]);
+    assert_eq!(updated["missing"], missing);
+    if !with_event {
+        assert_eq!(step(&updated, "blockers")["state"], "done");
+    }
+    let question = case
+        .bench
+        .bus
+        .stored()
+        .into_iter()
+        .rev()
+        .find(|m| m.subject == "evt.release.question")
+        .unwrap()
+        .decode()
+        .unwrap()
+        .body;
+    let release = &question["release"];
+    assert_eq!(release["known_bugs"], json!([]));
+    assert_eq!(release["missing"], missing);
+    assert_eq!(release["override"], "allow");
+    assert!(case.calls().is_empty());
+    case.answers(json!({"session":"ses-1"})).await;
+    case.out(|out| {
+        out.ends = vec!["success"];
+        out.index = index();
+    });
+    assert_eq!(case.look().await["state"], "published");
+    let event = released(&case.bench);
+    assert_eq!(event["missing"], missing);
+    assert_eq!(event["override"], "allow");
+    assert!(event["answer"].is_object());
+}

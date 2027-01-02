@@ -81,6 +81,7 @@ impl Mark {
             Some(6) => ("landing-attempt.v6", 1),
             Some(7) => ("landing-attempt.v7", 1),
             Some(8) => ("landing-attempt.v8", 1),
+            Some(9) => ("landing-attempt.v9", 1),
             Some(2) => ("landing-attempt.v2", 2),
             Some(4) => ("landing-attempt.v4", 1),
             _ => {
@@ -108,9 +109,10 @@ impl Mark {
             tasks = Some(scope);
             units = land.get("gate").is_some();
         }
-        if matches!(version, Some(6..=8)) {
+        if matches!(version, Some(6..=9)) {
             let land = &body["land"];
             let mut scope = super::hub::Tasks::read(land, version == Some(6))?;
+            scope.group_of_one = version == Some(9);
             if version == Some(6) {
                 ensure!(
                     ["mode", "gate", "waiver", "members"]
@@ -143,7 +145,14 @@ impl Mark {
                             land.get("gate").is_none() && land.get("waiver").is_none(),
                             "mixed repository gate"
                         );
-                        minimum = 2;
+                        if scope.group_of_one {
+                            ensure!(
+                                scope.members.len() == 1,
+                                "a repository group of one needs exactly one pull request"
+                            );
+                        } else {
+                            minimum = 2;
+                        }
                     }
                     _ => anyhow::bail!("unknown train mode"),
                 }
@@ -257,6 +266,10 @@ impl super::hub::Tasks {
         ensure!(
             scope::destination(dir)?.eq_ignore_ascii_case(&self.repo),
             "wrong landing repository"
+        );
+        ensure!(
+            !self.group_of_one || cfg.repository_train(&self.repo),
+            "repository train admission is not enabled"
         );
         let repository = scope::Gate::scoped(dir, cfg, main, land, self)?;
         let owner = dir

@@ -17,7 +17,7 @@ pub(crate) const SHORT_MINUTES: u32 = 6;
 pub(crate) const SHORT_WAIT_SECONDS: u32 = 180;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
-pub(crate) const FIGURES: [(&str, u32, u32); 13] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 14] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -33,16 +33,59 @@ pub(crate) const FIGURES: [(&str, u32, u32); 13] = [
     ("step_peak_margin_mib", 0, 1 << 20),
     // More than its limit no step can use.
     ("step_unmeasured_gib", 1, LIMIT_GIB),
+    ("step_poll_ms", 100, 60_000),
 ];
 
 /// Figures set only by the tester host file.
 const HOST_FIGURES: [(&str, u32, u32); 2] = [
     ("short_wait_seconds", 0, 86_400),
-    ("step_poll_ms", 100, 60_000),
+    ("step_memory_wait_minutes", 0, 1440),
 ];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
+}
+
+// The same allowlist selects host overrides, validates restored overrides and
+// reports their effective values. Host-file-only fields cannot enter here.
+macro_rules! operating_figures {
+    ($($name:ident $(.$child:ident)? => $key:literal, $low:expr, $high:expr;)*) => {
+        const OPERATING: &[(&str, u32, u32)] = &[$(($key, $low, $high)),*];
+
+        fn apply_operating(out: &mut Figures, set: &Value) -> Result<(), String> {
+            $(
+                if let Some(value) = set.get($key) {
+                    range($key, value, $low, $high)?;
+                    out.$name$(.$child)? = value.as_u64().unwrap() as _;
+                }
+            )*
+            Ok(())
+        }
+
+        pub(crate) fn report_figures(figures: &Figures, report: &mut Value) {
+            $(report[$key] = json!(figures.$name$(.$child)?);)*
+        }
+    };
+}
+
+operating_figures! {
+    scratch_memory_gib => "scratch_memory_gib", 0, 65_536;
+    scratch_free_gib => "scratch_free_gib", 0, 65_536;
+    queue_stall_seconds => "queue_stall_seconds", 0, u32::MAX;
+    reuse_seconds => "reuse_seconds", 0, u32::MAX;
+    program_names => "program_names", 1, 256;
+    artifact_wait_seconds => "artifact_wait_seconds", 1, 3600;
+    artifact_tries => "artifact_tries", 1, 100;
+    progress_per_minute => "progress_per_minute", 1, u32::MAX;
+    progress_wait_seconds => "progress_wait_seconds", 0, 600;
+    step_artifacts_mib => "step_artifacts_mib", 0, 1 << 20;
+    build_artifacts_gib => "build_artifacts_gib", 1, 1024;
+    rules_retry_seconds => "rules_retry_seconds", 1, 3600;
+    cpu_weight => "cpu_weight", 1, 10_000;
+    peer_grace_seconds => "peer_grace_seconds", 1, 86_400;
+    failed.failed_tests => "failed_tests", 1, 20;
+    failed.failed_lines => "failed_lines", 1, 1000;
+    failed.failed_line_bytes => "failed_line_bytes", 40, 4096;
 }
 
 /// The figures in force, as admission uses them.
@@ -51,6 +94,10 @@ pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
     pub pool_gib: u32,
+    /// Whether that setting holds the pool at its size, and whether the reserve does.
+    /// Both do where they come to the same.
+    pub capped: bool,
+    pub reserve_binds: bool,
     /// Memory the host keeps outside the pool.
     pub reserve: u64,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
@@ -62,6 +109,8 @@ pub(crate) struct Rules {
     pub short_slots: u32,
     pub short_minutes: u32,
     pub short_wait_seconds: u32,
+    /// How long a step may wait for reserved memory before that is an alarm. 0: for ever.
+    pub memory_wait_minutes: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub count_percent: u32,
     pub small: u64,
@@ -83,6 +132,8 @@ impl Rules {
         Self {
             total,
             pool_gib: 0,
+            capped: false,
+            reserve_binds: true,
             reserve: 0,
             backfill: Duration::from_secs(120),
             jobs: 8,
@@ -90,6 +141,7 @@ impl Rules {
             short_slots: SHORT_SLOTS,
             short_minutes: SHORT_MINUTES,
             short_wait_seconds: SHORT_WAIT_SECONDS,
+            memory_wait_minutes: 5,
             jobs_by_step: Default::default(),
             count_percent: 100,
             small: 1024 << 20,
@@ -110,7 +162,8 @@ impl Rules {
             0 => u64::MAX,
             gib => u64::from(gib) << 30,
         };
-        let total = pool.min(ram.saturating_sub(reserve));
+        let most = ram.saturating_sub(reserve);
+        let total = pool.min(most);
         if total == 0 {
             return Err("step_reserve_gib leaves no memory for steps".into());
         }
@@ -119,6 +172,8 @@ impl Rules {
         Ok(Self {
             total,
             pool_gib,
+            capped: pool <= most,
+            reserve_binds: most <= pool,
             reserve,
             backfill: match cfg.step_backfill_seconds {
                 Some(0) => Duration::MAX,
@@ -129,6 +184,7 @@ impl Rules {
             short_slots: cfg.short_slots.unwrap_or(was.short_slots),
             short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
             short_wait_seconds: cfg.short_wait_seconds.unwrap_or(was.short_wait_seconds),
+            memory_wait_minutes: (cfg.step_memory_wait_minutes).unwrap_or(was.memory_wait_minutes),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
@@ -149,18 +205,18 @@ impl Rules {
         }
     }
 
-    /// A measured `peak` with its margin.
-    pub fn above(&self, peak: u64) -> u64 {
+    /// A measured `peak` with its margin, counted at `percent`.
+    pub fn above(&self, peak: u64, percent: u32) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
         let padded = peak.saturating_add(share.max(self.least_margin));
-        (u128::from(padded) * u128::from(self.count_percent)).div_ceil(100) as u64
+        (u128::from(padded) * u128::from(percent)).div_ceil(100) as u64
     }
 
     /// What `step` reserves before its first measured run.
     pub fn unmeasured(&self, step: &Step) -> u64 {
         match step.memcap_gb {
             Some(_) => step.memcap_bytes(),
-            None => self.unmeasured,
+            None => self.unmeasured.min(self.total),
         }
     }
 
@@ -182,6 +238,7 @@ impl Rules {
             "short_slots": self.short_slots,
             "short_minutes": self.short_minutes,
             "short_wait_seconds": self.short_wait_seconds,
+            "step_memory_wait_minutes": self.memory_wait_minutes,
             "step_jobs": self.jobs,
             "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
@@ -295,7 +352,11 @@ pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec
             }
             continue;
         }
-        if let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) {
+        if let Some(&(name, low, high)) = FIGURES
+            .iter()
+            .chain(OPERATING)
+            .find(|(known, ..)| known == name)
+        {
             let Some(hosts) = hosts.as_object() else {
                 return Err(format!(
                     "{name} must have a value for each host, not {}",
@@ -352,10 +413,10 @@ fn parse_after_failure(value: &Value) -> Result<AfterFailure, String> {
     })
 }
 
-/// `file`, the host file's `[tester]` figures, with `after_failure` and
-/// `after_failure_minutes` from `set` in their place.
+/// The host figures with the operating and failure overrides in place.
 pub(crate) fn over_figures(file: &Figures, set: &Value) -> Result<Figures, String> {
     let mut out = file.clone();
+    apply_operating(&mut out, set)?;
     if let Some(value) = set.get("after_failure") {
         out.after_failure = parse_after_failure(value)?;
     }
@@ -439,7 +500,7 @@ mod tests {
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
                  slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 short_wait_seconds=180 step_poll_ms=1000"
+                 step_poll_ms=1000 short_wait_seconds=180 step_memory_wait_minutes=5"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -457,7 +518,7 @@ mod tests {
         let rows = rows.unwrap();
         // The contract can add settings before this reader implements them.
         // Check the bounds of every figure we consume.
-        for (name, low, high) in FIGURES {
+        for (name, low, high) in FIGURES.into_iter().chain(OPERATING.iter().copied()) {
             // The contract gets these two in a change of its own (hgl-ai#6528).
             if matches!(name, "short_slots" | "short_minutes") && !rows.contains_key(name) {
                 continue;
@@ -485,22 +546,10 @@ mod tests {
             assert_eq!(entry["minimum"], 0);
             assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
         }
-        for (name, low, high) in HOST_FIGURES {
-            if let Some(prop) = rows.get(name) {
-                let row = &prop["additionalProperties"];
-                assert_eq!(row["minimum"], low, "tester.{name}");
-                assert_eq!(row["maximum"], high, "tester.{name}");
-            }
-            if name == "short_wait_seconds" {
-                continue;
-            }
-            let row = &schema["properties"]["builder"]["properties"][name];
-            let row = &row["additionalProperties"];
-            assert_eq!(
-                (&row["minimum"], &row["maximum"]),
-                (&json!(low), &json!(high))
-            );
-        }
+        let poll =
+            &schema["properties"]["builder"]["properties"]["step_poll_ms"]["additionalProperties"];
+        assert_eq!(poll["minimum"], 100, "builder.step_poll_ms");
+        assert_eq!(poll["maximum"], 60_000, "builder.step_poll_ms");
     }
 
     #[test]
@@ -552,7 +601,10 @@ mod tests {
 
     #[test]
     fn the_host_file_sets_the_times_of_the_readings() {
-        for (name, low, high) in HOST_FIGURES {
+        for (name, low, high) in HOST_FIGURES
+            .into_iter()
+            .chain([("step_poll_ms", 100, 60_000)])
+        {
             for value in [low, high] {
                 let rules = Rules::new(&read(&format!("{name}={value}")), RAM).unwrap();
                 assert_eq!(rules.report()[name], value, "{name}");
@@ -587,11 +639,24 @@ mod tests {
         );
         let rules = Rules::new(&off, RAM).unwrap();
         assert_eq!((rules.total, rules.backfill), (RAM, Duration::MAX));
-        assert_eq!(rules.above(5), 5);
+        assert_eq!(rules.above(5, 100), 5);
         // The share of a large peak, and at least the set amount of a small one.
         let usual = Rules::of(RAM);
-        assert_eq!(usual.above(20 << 30), 22 << 30);
-        assert_eq!(usual.above(100 << 20), 356 << 20);
+        assert_eq!(usual.above(20 << 30, 100), 22 << 30);
+        assert_eq!(usual.above(100 << 20, 100), 356 << 20);
+        assert_eq!(usual.above(20 << 30, 50), 11 << 30);
+    }
+
+    #[test]
+    fn standby_delay_uses_the_host_file() {
+        let section = json!({"standby_return_seconds":{"h":20}});
+        let (set, unknown) = of_host(Some(&section), "h").unwrap();
+        assert_eq!(set, json!({}));
+        assert_eq!(unknown, ["standby_return_seconds"]);
+
+        let file: Figures = toml::from_str("standby_return_seconds = 7").unwrap();
+        let restored = over_figures(&file, &json!({"standby_return_seconds":20})).unwrap();
+        assert_eq!(restored.standby_return_seconds, 7);
     }
 
     #[test]
@@ -622,6 +687,20 @@ mod tests {
         for bad in ["step_peak_runs=1001", "step_unmeasured_gib=0"] {
             let why = Rules::new(&read(bad), RAM).unwrap_err();
             assert!(why.starts_with(bad.split('=').next().unwrap()), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_pool_is_held_by_its_own_size_by_the_reserve_or_by_both() {
+        for (pool, held) in [
+            (0, (false, true)),
+            (47, (true, false)),
+            (48, (true, true)),
+            (49, (false, true)),
+        ] {
+            let file = read(&format!("step_reserve_gib=16\nstep_pool_gib={pool}"));
+            let rules = Rules::new(&file, 64 << 30).unwrap();
+            assert_eq!((rules.capped, rules.reserve_binds), held, "{pool}");
         }
     }
 

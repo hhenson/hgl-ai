@@ -77,6 +77,9 @@ pub struct Config {
     train_repositories: Vec<String>,
     #[serde(default)]
     group_proof: std::collections::BTreeMap<String, String>,
+    /// The repositories where a repository train of one may land with a v9 mark.
+    #[serde(default)]
+    repository_train_repositories: Vec<String>,
     /// The repository for which Builder injects the gate judge.
     judge_repository: Option<String>,
     /// Per-read ceilings for unit train inputs, in bytes.
@@ -159,14 +162,17 @@ impl Config {
                 "invalid group proof default"
             );
         }
-        named.clear();
-        ensure!(
-            cfg.unit_train_repositories
-                .iter()
-                .all(|name| hgl_ai_kit::hub::is_repo(name)
+        for (kind, names) in [
+            ("unit", &cfg.unit_train_repositories),
+            ("repository", &cfg.repository_train_repositories),
+        ] {
+            let mut named = std::collections::BTreeSet::new();
+            ensure!(
+                names.iter().all(|name| hgl_ai_kit::hub::is_repo(name)
                     && named.insert(name.to_ascii_lowercase())),
-            "invalid or repeated unit train repository"
-        );
+                "invalid or repeated {kind} train repository"
+            );
+        }
         ensure!(
             cfg.judge_repository.as_deref().map_or(
                 cfg.unit_train_repositories.is_empty(),
@@ -186,6 +192,12 @@ impl Config {
             "incomplete receiver settings"
         );
         Ok(cfg)
+    }
+
+    fn repository_train(&self, name: &str) -> bool {
+        self.repository_train_repositories
+            .iter()
+            .any(|repo| repo.eq_ignore_ascii_case(name))
     }
 
     fn main(&self) -> String {
