@@ -494,8 +494,12 @@ Keep a host requiring a strict ceiling out of routing until that is enforced.
 The check only reads startup settings. Before routing work, verify the
 running v2 builder's figures separately. Check v3 overrides with
 `build resources` and `test resources`. Reservations can be exceeded.
-On macOS `cap` limits each command tree. Its host-wide admission settings
-apply on Linux only (#6176).
+On macOS `cap` limits each command tree, and does host-wide admission when
+`[cap] shares_dir` is set in the host file. The Mac installers create
+`PARENT/cap-shares` (root-owned, sticky 1770 for a shared role primary GID or
+1777 when they differ) on dedicated Macs and `cap-shares` (0700) inside a
+single-user stack; staging macOS workers forwards any `[cap]` table from
+`host.toml` into `services/builder.toml` and `services/tester.toml`.
 
 ### Fresh dedicated Mac with worker pairs
 

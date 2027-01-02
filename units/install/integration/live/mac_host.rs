@@ -245,6 +245,7 @@ stat)
     %u) echo 0 ;;
     %Lp) mode "$@" ;;
     '%u %Lp') case "$3" in */build) echo '460 700' ;; */stage|*/deploy) echo '461 700' ;; *) exit 1 ;; esac ;;
+    '%u %g %Lp') echo "$(cat "$state/shares-owner" 2>/dev/null || echo 0) $(cat "$state/shares-gid" 2>/dev/null || echo 20) $(mode "$@")" ;;
     '%u %Lp %l') echo "0 $(mode "$@") 1" ;;
     esac ;;
 ls) if [ "$1" = -A ]; then /bin/ls -A "$2"; else echo listed; fi ;;
@@ -624,6 +625,7 @@ esac
     let preview = String::from_utf8(dry.stdout).unwrap();
     assert!(preview.find("stage deploy.toml").unwrap() < preview.find("disable system/").unwrap());
     for part in [
+        "cap-shares",
         "disable system/example.builder",
         "24 GiB",
         "4 default jobs",
@@ -771,6 +773,8 @@ esac
         fs::read_to_string(archive.join("build/kept")).unwrap(),
         "work"
     );
+    assert!(archive.join("cap-shares").is_dir());
+    assert!(!parent.join("cap-shares").exists());
     let corrected = render(&plan.replace(&sha("fixture"), &sha("corrected")), &deploy);
     ok(&corrected);
     let corrected = played(&String::from_utf8(corrected.stdout).unwrap());
@@ -856,6 +860,15 @@ esac
     fs::remove_file(interrupt).unwrap();
     run("--apply", "DONE: initial pairs");
     run("--apply", "DONE: initial pairs");
+    let shares = parent.join("cap-shares");
+    assert!(shares.is_dir());
+    assert_eq!(shares.metadata().unwrap().mode() & 0o7777, 0o1770);
+    fs::set_permissions(&shares, fs::Permissions::from_mode(0o770)).unwrap();
+    run("--check", "STOPPED at release ownership");
+    fs::set_permissions(&shares, fs::Permissions::from_mode(0o1770)).unwrap();
+    write(&root.join("state/shares-gid"), "99");
+    run("--check", "STOPPED at release ownership");
+    fs::remove_file(root.join("state/shares-gid")).unwrap();
     let grant = root.join("sudoers.d/hgl-v3-mac-units");
     let grants = fs::read_to_string(&grant).unwrap();
     assert!(!grants.contains("#460") && !grants.contains("/bridge/"));

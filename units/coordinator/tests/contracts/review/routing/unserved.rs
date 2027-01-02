@@ -1310,3 +1310,80 @@ async fn a_moved_ready_fence_is_seen_without_reading_unrelated_runs() {
         |s| s == "doc_keys doc.tester.run." || s.starts_with("doc_get ") && s.ends_with(other)
     ));
 }
+
+/// #8868: a wrong-branch refusal with `expected_branch` starts no hand-back and
+/// no AI turn; a clean mend emits a new Ready and leaves nothing told. Other
+/// `cause: "branch"` refusals keep their existing controller routing, and
+/// `reader-bad/expected-branch-for-main` is refused.
+#[tokio::test]
+async fn an_expected_branch_refusal_sends_no_hand_back_and_a_clean_mend_stays_quiet() {
+    let (mut p, unit, ctx) = coding().await;
+    let first = sent(&p, &ctx, "ready-1").await;
+
+    let mut mend_refusal = event(
+        "forge/evt.forge.refused.v1.examples/ok/wrong-branch-for-the-service-to-mend",
+        0,
+    );
+    mend_refusal.env.about = first.env.about.clone();
+    mend_refusal.body["ready"] = json!(first.env.id);
+    inject(&p, &mut mend_refusal);
+    for _ in 0..2 {
+        play(&ctx, &mend_refusal).await;
+    }
+    silent(&p);
+    assert!(all(&p, "note.assign").is_empty());
+
+    // The mend starts and ends clean, then emits a new Ready at the same head.
+    let mut mend_start = event("bridge/evt.bridge.turn.v3.examples/ok/failed-mend", 0);
+    mend_start.env.id = "mend-start-1".into();
+    mend_start.body["phase"] = json!("started");
+    mend_start.body["mend"] = json!(mend_refusal.env.id);
+    mend_start.body["start_head"] = json!(HEAD);
+    for key in [
+        "ended_at",
+        "outcome",
+        "ending",
+        "end_head",
+        "forge_has",
+        "error",
+        "ready_refused",
+    ] {
+        mend_start.body.as_object_mut().unwrap().remove(key);
+    }
+    inject(&p, &mut mend_start);
+    play(&ctx, &mend_start).await;
+
+    let mut mend_clean = mend_start.clone();
+    mend_clean.env.id = "mend-clean-1".into();
+    mend_clean.body["phase"] = json!("ended");
+    mend_clean.body["ended_at"] = json!("20261219T091100Z");
+    mend_clean.body["duration_ms"] = json!(1000);
+    mend_clean.body["outcome"] = json!("clean");
+    mend_clean.body["end_head"] = json!(HEAD);
+    mend_clean.body["forge_has"] = json!(true);
+    inject(&p, &mut mend_clean);
+    play(&ctx, &mend_clean).await;
+    silent(&p);
+    assert!(all(&p, "note.assign").is_empty());
+
+    let second = sent(&p, &ctx, "ready-2").await;
+    // The reader-bad example (expected_branch: "main", to: "operator") is refused.
+    let mut bad = event(
+        "forge/evt.forge.refused.v1.examples/reader-bad/expected-branch-for-main",
+        0,
+    );
+    bad.env.about = second.env.about.clone();
+    bad.body["ready"] = json!(second.env.id);
+    inject(&p, &mut bad);
+    let outcome = service().handle(&ctx, &bad).await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+
+    // A branch refusal without `expected_branch` still escalates to the controller.
+    let mut plain_branch = refusal(&second, "operator");
+    plain_branch.body["cause"] = json!("branch");
+    plain_branch.body["line"] = json!("branch main is the main branch: push to a task branch");
+    inject(&p, &mut plain_branch);
+    play(&ctx, &plain_branch).await;
+    assert_eq!((handed(&p).len(), all(&p, "note.escalate").len()), (1, 1));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}

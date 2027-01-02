@@ -25,6 +25,45 @@ pub struct Binding {
     pub level: Option<String>,
 }
 
+/// Whether `runtime` is listed in the seat-vendor table (`file.seat.vendors.v1`).
+pub(crate) fn known_runtime(runtime: &str) -> bool {
+    hgl_ai_kit::adaptor::frame::vendors()
+        .iter()
+        .any(|row| row.runtime == runtime)
+}
+
+impl Binding {
+    /// Validate `self` against the raw `binding` object (which also carries `index` and pin
+    /// fields). `need_number` is false only for a triage pass, which carries no binding number.
+    pub(crate) fn check(&self, raw: &Value, pins: bool, need_number: bool) -> bool {
+        let runs = if pins {
+            // A pin worker's binding names a host alone (review 11006, 6):
+            // no login, model or option of a run. A reader ignores a part
+            // it does not know (V5).
+            crate::pin::host_alone(raw)
+        } else {
+            matches(&self.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
+                && matches(&self.family, r"^[a-z][a-z0-9-]{0,22}$")
+                && known_runtime(&self.runtime)
+                && (1..=128).contains(&self.model.chars().count())
+                && !self.model.contains(char::is_control)
+                && self
+                    .effort
+                    .iter()
+                    .chain(&self.session)
+                    .all(|s| !s.is_empty() && !s.contains(char::is_control))
+                && matches!(
+                    self.level.as_deref(),
+                    None | Some("full" | "replay" | "task-only")
+                )
+        };
+        (self.number > 0) == need_number
+            && raw.get("index").is_none_or(Value::is_u64)
+            && matches(&self.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
+            && runs
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Item {
     pub seq: u64,
@@ -301,28 +340,8 @@ impl Job {
                 "resume_head must be a full commit id"
             );
         }
-        let runs = if pins {
-            crate::pin::host_alone(&v["binding"])
-        } else {
-            matches(&b.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
-                && matches(&b.family, r"^[a-z][a-z0-9-]{0,22}$")
-                && matches!(b.runtime.as_str(), "claude" | "codex" | "agy" | "kimi")
-                && (1..=128).contains(&b.model.chars().count())
-                && !b.model.contains(char::is_control)
-                && b.effort
-                    .iter()
-                    .chain(&b.session)
-                    .all(|s| !s.is_empty() && !s.contains(char::is_control))
-                && matches!(
-                    b.level.as_deref(),
-                    None | Some("full" | "replay" | "task-only")
-                )
-        };
         ensure!(
-            turn_id(&j.turn_id)
-                && (b.number > 0) != triage
-                && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
-                && runs,
+            turn_id(&j.turn_id) && b.check(&v["binding"], pins, !triage),
             "invalid turn id or binding"
         );
         ensure!(
@@ -1302,5 +1321,26 @@ mod tests {
         assert!(takes(&both));
         note["notes"][0]["note"]["body"]["conflict"] = json!({"base":"a".repeat(40)});
         assert!(!takes(&note));
+    }
+
+    #[test]
+    fn binding_runtime_comes_from_the_vendors_table() {
+        let vendors = hgl_ai_kit::adaptor::frame::vendors();
+        assert!(!vendors.is_empty());
+        for row in vendors {
+            let mut v = example("assign");
+            v["binding"]["runtime"] = json!(row.runtime);
+            assert!(Job::parse(&v).is_ok(), "{}", row.runtime);
+        }
+        for bad in ["", "unknown", "Claude", "gpt"] {
+            let mut v = example("assign");
+            v["binding"]["runtime"] = json!(bad);
+            assert!(Job::parse(&v).is_err(), "{bad}");
+        }
+        for bad_index in [json!(-1), json!("0")] {
+            let mut v = example("assign");
+            v["binding"]["index"] = bad_index.clone();
+            assert!(Job::parse(&v).is_err(), "{bad_index}");
+        }
     }
 }
