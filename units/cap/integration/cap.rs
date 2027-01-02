@@ -978,6 +978,7 @@ fn shared_host(space: &str) -> hgl_ai_cap::host::Host {
         recheck: Duration::from_secs(2),
         report_every: Duration::from_secs(60),
         slice_wait: Duration::from_secs(1),
+        held_step: hgl_ai_cap::host::DEFAULT_HELD_STEP,
     };
     if space.starts_with('/') {
         return hgl_ai_cap::host::Host::scripted_in(std::path::PathBuf::from(space), settings);

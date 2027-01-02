@@ -1455,7 +1455,7 @@ pub(super) mod tests {
         (empty_bridge(bus, opts, boot).await, p)
     }
 
-    async fn empty_bridge(bus: Bus, opts: Options, boot: Boot) -> Bridge {
+    pub(crate) async fn empty_bridge(bus: Bus, opts: Options, boot: Boot) -> Bridge {
         Bridge {
             drain: Drain::load(&bus, &opts.host, &boot).await.unwrap(),
             opts,

@@ -583,3 +583,79 @@ async fn override_ready_mend_preserves_override_field_under_new_envelope_id() {
     running.stop().await.unwrap();
     h.check();
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_mend_does_not_starve_closing_note() {
+    let mut h = H::new(json!([])).await;
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Default::default();
+    let seen = seen_requests.clone();
+    h.opts.played_command = Some(Arc::new(move |command, request| {
+        if command != "turn" {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        seen.lock().unwrap().push(request.clone());
+        if request.get("mend").is_some() {
+            return Ok(vec![prepared_mend(request), clean_mend_result(request)]);
+        }
+        Ok(vec![
+            prepared_mend(request),
+            json!({
+                "outcome": "clean",
+                "messages": [],
+                "round_end": {"head": HEAD, "branch": "task", "pushed": true, "commits": []}
+            }),
+        ])
+    }));
+
+    seed_claimed_branch(&h).await;
+    publish_ready(
+        &h,
+        "ready-close-1",
+        json!({"text": "Work.\n", "branch": WRONG_BRANCH}),
+        Some(40),
+    )
+    .await;
+
+    allow_impl_mix(&h).await;
+    let running = h.start().await;
+    bind_and_serve(&h, 12).await;
+
+    // Deliver a closing note and a mend refusal together; the closing note must run and end the task.
+    let close_draft = Draft::new("note.closed", json!({"reason": "closed"}))
+        .id("close-note-1")
+        .about(kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        });
+    let close_place =
+        h.p.connect("coordinator")
+            .send_note_to(&impl_seat(12), close_draft)
+            .await
+            .unwrap()
+            .place;
+    let refusal_place = publish_refusal(
+        &h,
+        "refused-close-1",
+        mend_refusal_body("ready-close-1", CLAIMED_BRANCH),
+        Some(40),
+    )
+    .await;
+
+    h.p.hub
+        .until(|hub| {
+            hub.events(&close_place).contains(&Ev::Ack)
+                && hub.events(&refusal_place).contains(&Ev::Ack)
+        })
+        .await;
+
+    // The closing note must run without being starved by the queued mend.
+    let reqs = seen_requests.lock().unwrap().clone();
+    assert!(
+        reqs.iter()
+            .any(|r| r["notes"][0]["note"]["env"]["id"] == "close-note-1"),
+        "{reqs:?}"
+    );
+    running.stop().await.unwrap();
+    h.check();
+}

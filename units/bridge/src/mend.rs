@@ -55,7 +55,9 @@ pub(super) struct Order {
 pub(super) enum Prepared {
     /// Validated against the refused Ready and `doc.forge.branch.v1`.
     Ready(Box<Order>),
-    /// Permanently inapplicable (not mendable, already handled, missing or mismatched records).
+    /// A mend for this refusal is already active or awaiting publication of its end.
+    Pending(Value),
+    /// Permanently inapplicable (not mendable, already published, missing or mismatched records).
     Drop(&'static str),
 }
 
@@ -115,6 +117,24 @@ pub(super) fn target(bus: &Bus, msg: &Message) -> Option<Target> {
     })
 }
 
+/// Whether the seat document already published the end of a mend for `refusal_id`.
+pub(super) fn settled(seat: &Value, refusal_id: &Value) -> bool {
+    list(seat, "turns")
+        .iter()
+        .any(|t| t["body"]["mend"] == *refusal_id && t["published"] == true)
+}
+
+/// The turn id of a mend for `refusal_id` that is still active or has an unpublished end.
+pub(super) fn pending_turn(seat: &Value, refusal_id: &Value) -> Option<Value> {
+    if seat["turn"]["mend"] == *refusal_id {
+        return seat["turn"].get("id").cloned();
+    }
+    list(seat, "turns")
+        .iter()
+        .find(|t| t["body"]["mend"] == *refusal_id && t["published"] != true)
+        .and_then(|t| t["body"].get("id").cloned())
+}
+
 /// Whether the seat document already runs or finished a mend for `refusal_id`.
 pub(super) fn handled(seat: &Value, refusal_id: &Value) -> bool {
     seat["turn"]["mend"] == *refusal_id
@@ -135,7 +155,14 @@ pub(super) async fn prepare(bus: &Bus, seat: &Value, refusal: &Message) -> Resul
     if ways::over(seat) {
         return Ok(Prepared::Drop("task is over"));
     }
-    if handled(seat, &json!(t.refusal_id)) {
+    let refusal_id = json!(t.refusal_id);
+    if settled(seat, &refusal_id) {
+        return Ok(Prepared::Drop("refusal already mended"));
+    }
+    if let Some(turn_id) = pending_turn(seat, &refusal_id) {
+        return Ok(Prepared::Pending(turn_id));
+    }
+    if handled(seat, &refusal_id) {
         return Ok(Prepared::Drop("refusal already mended"));
     }
     let Some(ready) = bus.hub.fetch(&t.ready_id).await? else {
@@ -356,9 +383,28 @@ mod tests {
         assert_eq!(order.branch, branch);
         assert_eq!(order.ready.env.id, "ready-8865-7c1e");
 
-        // Already handled in turns -> Drop.
+        // Unpublished end in turns -> Pending (must wait for publication before acking).
+        let mut unpublished = seat_value(Some(120345));
+        unpublished["turns"] = json!([
+            {"id":"e1","body":{"id":"turn-mend-1","mend":"refused-8865-7c1e"},"published":false}
+        ]);
+        assert!(!settled(&unpublished, &json!("refused-8865-7c1e")));
+        assert_eq!(
+            pending_turn(&unpublished, &json!("refused-8865-7c1e")),
+            Some(json!("turn-mend-1"))
+        );
+        assert!(matches!(
+            prepare(&bus, &unpublished, &refusal).await.unwrap(),
+            Prepared::Pending(id) if id == "turn-mend-1"
+        ));
+
+        // Published end in turns -> Drop.
         let mut already = seat_value(Some(120345));
-        already["turns"] = json!([{"id":"e1","body":{"mend":"refused-8865-7c1e"}}]);
+        already["turns"] = json!([
+            {"id":"e1","body":{"id":"turn-mend-1","mend":"refused-8865-7c1e"},"published":true}
+        ]);
+        assert!(settled(&already, &json!("refused-8865-7c1e")));
+        assert_eq!(pending_turn(&already, &json!("refused-8865-7c1e")), None);
         assert!(matches!(
             prepare(&bus, &already, &refusal).await.unwrap(),
             Prepared::Drop(_)
