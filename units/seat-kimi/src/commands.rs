@@ -97,7 +97,6 @@ impl Vendor for SeatKimi {
         run::check(cfg, &args)
     }
 
-    // new-copy: exception: Vendor trait impl boilerplate required by kit::adaptor::frame::Vendor.
     fn prompt(
         &self,
         _cfg: &Self::Config,
@@ -107,6 +106,7 @@ impl Vendor for SeatKimi {
         run::read_prompt(input)
     }
 
+    // new-copy: exception: Vendor trait impl boilerplate required by kit::adaptor::frame::Vendor.
     fn turn(
         &self,
         cfg: &Self::Config,
