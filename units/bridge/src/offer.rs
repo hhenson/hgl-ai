@@ -26,18 +26,26 @@ impl Default for Snapshot {
 }
 
 /// Live turn capacity and availability, updated by the seat loop and read by
-/// the load loop at each sample.
+/// the load loop at each sample. Starts unset (`None`) until the seat loop
+/// reads the live rules so a closed or draining host never advertises default
+/// places on startup.
 #[derive(Clone)]
-pub(super) struct State(Arc<watch::Sender<Snapshot>>);
+pub(super) struct State(Arc<watch::Sender<Option<Snapshot>>>);
 
 impl Default for State {
     fn default() -> Self {
-        Self(Arc::new(watch::Sender::new(Snapshot::default())))
+        Self(Arc::new(watch::Sender::new(None)))
     }
 }
 
 impl State {
+    #[cfg(test)]
+    pub fn ready(snapshot: Snapshot) -> Self {
+        Self(Arc::new(watch::Sender::new(Some(snapshot))))
+    }
+
     pub fn update(&self, next: Snapshot) {
+        let next = Some(next);
         self.0.send_if_modified(|current| {
             if *current == next {
                 return false;
@@ -47,12 +55,17 @@ impl State {
         });
     }
 
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn follow(&self) -> watch::Receiver<Option<Snapshot>> {
+        self.0.subscribe()
+    }
+
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Option<Snapshot> {
         self.0.borrow().clone()
     }
 }
 
-pub(super) fn stopped_takes() -> Takes {
+fn stopped_takes() -> Takes {
     Takes::No {
         why: "drain: stopped until host restarts".into(),
     }
@@ -73,60 +86,25 @@ pub(super) fn takes_no(prefix: &str, reason: &str) -> Takes {
     Takes::No { why }
 }
 
-fn platform() -> io::Result<String> {
-    match std::env::consts::OS {
-        "linux" | "macos" | "windows" => Ok(std::env::consts::OS.to_owned()),
-        other => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("unsupported platform: {other}"),
-        )),
-    }
-}
-
-fn arch() -> io::Result<String> {
-    match std::env::consts::ARCH {
-        "x86_64" | "aarch64" => Ok(std::env::consts::ARCH.to_owned()),
-        other => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("unsupported arch: {other}"),
-        )),
-    }
-}
-
-/// Build the offer's machine facts from the load reading, falling back to the
-/// kit's system probe where the reading lacked cores or total memory.
+/// Build the offer's machine facts from the load reading, reusing the kit's
+/// system probe for platform, architecture, and any missing reading field.
 fn machine_from(reading: &load::system::Reading) -> io::Result<(Machine, Option<u64>)> {
-    let cores = reading
+    let mut machine = kit::fleet::offer::machine()?;
+    if let Some(cores) = reading
         .cores
         .filter(|&c| c > 0)
-        .map(|c| u32::try_from(c).unwrap_or(u32::MAX));
-    let memory = reading.memory.filter(|room| room.total > 0);
-    let (platform, arch, fallback_cores, fallback_memory) = match (cores, memory) {
-        (Some(_), Some(_)) => (platform()?, arch()?, 0, 0),
-        _ => {
-            let system = kit::fleet::offer::machine()?;
-            (
-                system.platform,
-                system.arch,
-                system.cores,
-                system.memory_bytes,
-            )
+        .map(|c| u32::try_from(c).unwrap_or(u32::MAX))
+    {
+        machine.cores = cores;
+    }
+    let memory_available_bytes = match reading.memory.filter(|room| room.total > 0) {
+        Some(room) => {
+            machine.memory_bytes = room.total;
+            Some(room.total.saturating_sub(room.used))
         }
+        None => kit::host_memory::available().ok(),
     };
-    let cores = cores.unwrap_or(fallback_cores);
-    let (memory_bytes, memory_available_bytes) = match memory {
-        Some(room) => (room.total, Some(room.total.saturating_sub(room.used))),
-        None => (fallback_memory, kit::host_memory::available().ok()),
-    };
-    Ok((
-        Machine {
-            platform,
-            arch,
-            cores,
-            memory_bytes,
-        },
-        memory_available_bytes,
-    ))
+    Ok((machine, memory_available_bytes))
 }
 
 /// Build the turn offer for this host from the latest load reading and bridge state.
@@ -165,21 +143,15 @@ pub(super) async fn write(
     at: Time,
     tuning: &Tuning,
     reading: &load::system::Reading,
-    state: &State,
+    snapshot: &Snapshot,
 ) -> Result<()> {
-    let snapshot = state.snapshot();
-    let offer = if reading.cores.is_some_and(|c| c > 0)
-        && reading.memory.is_some_and(|room| room.total > 0)
-    {
-        build(host, at, tuning, reading, &snapshot)?
-    } else {
-        let reading = reading.clone();
-        let host = host.to_owned();
-        let tuning = *tuning;
-        tokio::task::spawn_blocking(move || build(&host, at, &tuning, &reading, &snapshot))
-            .await
-            .context("offer machine reading failed")??
-    };
+    let reading = reading.clone();
+    let host = host.to_owned();
+    let tuning = *tuning;
+    let snapshot = snapshot.clone();
+    let offer = tokio::task::spawn_blocking(move || build(&host, at, &tuning, &reading, &snapshot))
+        .await
+        .context("offer machine reading failed")??;
     kit::fleet::offer::write(hub, "bridge", &offer).await?;
     Ok(())
 }
@@ -296,6 +268,36 @@ mod tests {
         (p, bus)
     }
 
+    fn sample_reading() -> Reading {
+        Reading {
+            cores: Some(8),
+            memory: Some(Room {
+                used: 40,
+                total: 100,
+            }),
+            ..Reading::default()
+        }
+    }
+
+    fn start_load(
+        bus: &Bus,
+        file: Option<PathBuf>,
+        reading: Reading,
+        state: State,
+    ) -> (tuning::Shown, Load) {
+        let tuning = tuning::Shown::default();
+        let load = Load::with_offer(
+            bus,
+            PLAYED_HOST,
+            file,
+            &tuning,
+            Arc::new(FixedMachine(reading)),
+            Arc::new(QuietPort),
+            state,
+        );
+        (tuning, load)
+    }
+
     async fn wait_offer(p: &Player, stamp: &str) -> Offer {
         let name = Kind::Turn.doc_name(PLAYED_HOST);
         p.hub
@@ -347,17 +349,7 @@ mod tests {
             }),
             ..Reading::default()
         };
-        let tuning = tuning::Shown::default();
-        let state = State::default();
-        let _load = Load::with_offer(
-            &bus,
-            PLAYED_HOST,
-            None,
-            &tuning,
-            Arc::new(FixedMachine(scripted)),
-            Arc::new(QuietPort),
-            state,
-        );
+        let (_tuning, _load) = start_load(&bus, None, scripted, State::ready(Snapshot::default()));
         let offer = wait_offer(&p, "20270102T120000Z").await;
         let load_doc = bus
             .hub
@@ -392,25 +384,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn live_places_used_and_takes_flow_into_the_offer() {
         let (p, bus) = setup();
-        let reading = Reading {
-            cores: Some(8),
-            memory: Some(Room {
-                used: 40,
-                total: 100,
-            }),
-            ..Reading::default()
-        };
-        let tuning = tuning::Shown::default();
-        let state = State::default();
-        let _load = Load::with_offer(
-            &bus,
-            PLAYED_HOST,
-            None,
-            &tuning,
-            Arc::new(FixedMachine(reading)),
-            Arc::new(QuietPort),
-            state.clone(),
-        );
+        let state = State::ready(Snapshot::default());
+        let (_tuning, _load) = start_load(&bus, None, sample_reading(), state.clone());
 
         let first = wait_offer(&p, "20270102T120000Z").await;
         assert_eq!(first.host, PLAYED_HOST);
@@ -463,6 +438,8 @@ mod tests {
         bridge.opts.data_dir = dir.path().to_path_buf();
         bridge.opts.played_user = Some("played-user".into());
 
+        assert_eq!(bridge.state.offer.snapshot(), None);
+
         let reload = async |bridge: &mut Bridge, rev: u64, value: Value| {
             bridge
                 .reload(Doc {
@@ -504,11 +481,11 @@ mod tests {
         .await;
         assert_eq!(
             bridge.state.offer.snapshot(),
-            Snapshot {
+            Some(Snapshot {
                 places: 3,
                 used: 0,
                 takes: Takes::Yes,
-            }
+            })
         );
 
         // Running turns on both control seats and bound workers count toward `used`.
@@ -520,15 +497,15 @@ mod tests {
         worker.running = Some(RunningTurn::played("turn-2", tx2));
         bridge.bound.insert(worker_name.into(), worker);
         bridge.list_unread();
-        assert_eq!(bridge.state.offer.snapshot().used, 2);
+        assert_eq!(bridge.state.offer.snapshot().unwrap().used, 2);
 
         // A turn whose process ended (waiting to write its end) is no longer running.
         bridge.seats.get_mut("desk").unwrap().done = Some(TurnOut::failed("test"));
         bridge.list_unread();
-        assert_eq!(bridge.state.offer.snapshot().used, 1);
+        assert_eq!(bridge.state.offer.snapshot().unwrap().used, 1);
 
         bridge.cut_short().await;
-        assert_eq!(bridge.state.offer.snapshot().used, 0);
+        assert_eq!(bridge.state.offer.snapshot().unwrap().used, 0);
 
         // Host-scoped hold closes takes with "hold: ...".
         reload(
@@ -550,13 +527,13 @@ mod tests {
         .await;
         assert_eq!(
             bridge.state.offer.snapshot(),
-            Snapshot {
+            Some(Snapshot {
                 places: 5,
                 used: 0,
                 takes: Takes::No {
                     why: "hold: disk check".into(),
                 },
-            }
+            })
         );
 
         // Restart drain hold takes precedence over host hold.
@@ -579,13 +556,13 @@ mod tests {
         .await;
         assert_eq!(
             bridge.state.offer.snapshot(),
-            Snapshot {
+            Some(Snapshot {
                 places: 6,
                 used: 0,
                 takes: Takes::No {
                     why: "drain: kernel update".into(),
                 },
-            }
+            })
         );
 
         // Bad hosts section keeps previous hosts and warns in settings health.
@@ -599,13 +576,13 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(bridge.state.offer.snapshot().places, 6);
+        assert_eq!(bridge.state.offer.snapshot().unwrap().places, 6);
         assert!(bridge.shown.check().line().starts_with("warn"));
 
         // Invalid rules close takes.
         reload(&mut bridge, 5, json!({"hosts": {"places": "bad"}})).await;
         assert_eq!(
-            bridge.state.offer.snapshot().takes,
+            bridge.state.offer.snapshot().unwrap().takes,
             Takes::No {
                 why: passed::UNREAD.into(),
             }
@@ -615,12 +592,15 @@ mod tests {
         bridge.state.invalid = false;
         bridge.state.stopped = true;
         bridge.update_offer();
-        assert_eq!(bridge.state.offer.snapshot().takes, stopped_takes());
+        assert_eq!(
+            bridge.state.offer.snapshot().unwrap().takes,
+            stopped_takes()
+        );
 
         bridge.state.leaving = true;
         bridge.update_offer();
         assert_eq!(
-            bridge.state.offer.snapshot().takes,
+            bridge.state.offer.snapshot().unwrap().takes,
             Takes::No {
                 why: "stopping".into(),
             }
@@ -664,23 +644,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
         std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
-        let reading = Reading {
-            cores: Some(8),
-            memory: Some(Room {
-                used: 40,
-                total: 100,
-            }),
-            ..Reading::default()
-        };
-        let tuning = tuning::Shown::default();
-        let load = Load::with_offer(
+        let (_tuning, load) = start_load(
             &bus,
-            PLAYED_HOST,
             Some(file),
-            &tuning,
-            Arc::new(FixedMachine(reading)),
-            Arc::new(QuietPort),
-            State::default(),
+            sample_reading(),
+            State::ready(Snapshot::default()),
         );
         wait_offer(&p, "20270102T120000Z").await;
 
@@ -706,5 +674,55 @@ mod tests {
         assert_eq!(utc_stamp(recovered.at), "20270102T120100Z");
         let line = load.wait_check(|line| line.starts_with("ok")).await;
         assert!(line.contains("last written: 20270102T120100Z"), "{line}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_for_initial_snapshot_before_writing_offer() {
+        let (p, bus) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
+        let state = State::default();
+        let (_tuning, load) = start_load(&bus, Some(file), sample_reading(), state.clone());
+
+        let load_key = format!("doc.bridge.load.{PLAYED_HOST}");
+        p.hub
+            .until(|hub| {
+                hub.writes()
+                    .into_iter()
+                    .any(|w| w.name == load_key && w.value["at"] == "20270102T120000Z")
+            })
+            .await;
+        let line = load
+            .wait_check(|line| line.contains("last written: 20270102T120000Z"))
+            .await;
+        assert!(line.starts_with("ok"), "{line}");
+        assert!(
+            bus.hub
+                .doc_get(&Kind::Turn.doc_name(PLAYED_HOST))
+                .await
+                .unwrap()
+                .is_none(),
+            "offer must not advertise default places before rules are read"
+        );
+
+        // Once the seat loop publishes its initial snapshot, the offer is written
+        // immediately without waiting for `load_every_s`.
+        state.update(Snapshot {
+            places: 0,
+            used: 0,
+            takes: Takes::No {
+                why: "drain: startup check".into(),
+            },
+        });
+        let offer = wait_offer(&p, "20270102T120000Z").await;
+        assert_eq!(offer.places, 0);
+        assert_eq!(offer.used, 0);
+        assert_eq!(
+            offer.takes,
+            Takes::No {
+                why: "drain: startup check".into(),
+            }
+        );
     }
 }
