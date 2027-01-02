@@ -86,12 +86,12 @@
                   "line",
                   "check"
                 ],
-                "description": "Why the cap waits: `total` (running shares plus this run's expectation exceed the host ceiling), `available` (available memory less reserve and held-back growth is below the expectation), `line` (an earlier waiting run of lower or equal rank holds the line within `block_for`), or `check` (another cap holds the admission gate)."
+                "description": "Why the cap waits: `total` (running shares plus this run's expectation exceed the host ceiling), `available` (available memory less reserve and held-back growth is below the expectation), `line` (a waiting run that goes first, by lower rank or by the same rank and greater age, holds the line within `block_for`), or `check` (another cap holds the admission gate)."
               },
               "ask": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "This run's expected memory in bytes (`--expect`, else `count_percent` of `SIZE`)."
+                "description": "This run's expected memory in bytes (`--expect`, capped at `SIZE`, else `count_percent` of `SIZE`)."
               },
               "counted": {
                 "type": "integer",
@@ -135,7 +135,7 @@
               "ahead",
               "waited_ms"
             ],
-            "description": "One waiting line on stderr, emitted when an admission wait starts and again on `report_every` while the run waits for host memory."
+            "description": "One waiting line on stderr, emitted when an admission wait starts (not for a brief `check`) and again on `report_every` (default 1m) while the run waits for host memory."
           }
         ]
       },
@@ -158,11 +158,11 @@
         },
         "command_status": {
           "type": "integer",
-          "description": "The command's own status, 128 + signal. Required when `admitted` is true; optional (normally absent) when `admitted` is false and nothing ran."
+          "description": "The command's own status, 128 + signal. Required when `admitted` is true; absent when `admitted` is false and nothing ran."
         },
         "admitted": {
           "type": "boolean",
-          "description": "Added (v3): true when the host admitted the cap (or it joined an outer share) and attempted to run the command; false when the host did not admit the cap (nothing ran, status 125)."
+          "description": "Added (v3): true when the host admitted the cap (or it joined an outer share) and attempted to run the command; false when the admission rule refused the cap (never fits, `alone_wait` expired, no room for a cap that may not wait, or a confined sandbox with no outer share; nothing ran, status 125)."
         },
         "waited_ms": {
           "type": "integer",
@@ -232,7 +232,7 @@
         "time_limit",
         "stopped"
       ],
-      "description": "The result line on stderr, last and once, where the command ran or admission produced a structured refusal: every field of v2's result plus `admitted`, `waited_ms` and optional `held_peak_bytes`. When `admitted` is true it tells the command's own exit from a hard limit: memory_limit, else time_limit, else stopped, with status 137 or 143; otherwise none of them, and status is command_status (reader check). When `admitted` is false nothing ran, status is 125 and memory_limit, time_limit and stopped are false. Reader check (beyond the schema): stderr holds at most one result line; two are a failed run.",
+      "description": "The result line on stderr, last and once, where the command ran or the admission rule refused the cap: every field of v2's result plus `admitted`, `waited_ms` and optional `held_peak_bytes`. When `admitted` is true it tells the command's own exit from a hard limit: memory_limit, else time_limit, else stopped, with status 137 or 143; otherwise none of them, and status is command_status (reader check). When `admitted` is false nothing ran, status is 125, `command_status` is absent, and memory_limit, time_limit and stopped are false. Reader check (beyond the schema): stderr holds at most one result line; two are a failed run.",
       "oneOf": [
         {
           "properties": {
@@ -339,16 +339,20 @@
             },
             "status": {
               "const": 125
+            },
+            "command_status": {
+              "type": "null",
+              "description": "No command_status when `admitted` is false: nothing ran."
             }
           },
-          "description": "The host did not admit the cap, so nothing ran: status 125 with `waited_ms`."
+          "description": "The admission rule did not admit the cap (never fits, `alone_wait` expired, no room for a cap that may not wait, or a confined sandbox with no outer share), so nothing ran: status 125 with `waited_ms` and no `command_status`."
         }
       ]
     },
     "error": {
       "type": "string",
       "minLength": 1,
-      "description": "Cap's own error line on stderr where no result is written: `hgl-ai cap: PROGRAM: command not found` (127) or `permission denied` (126), a cap that the host did not admit without a result line (125), cap's own failure (1), a usage error (2). It must be one nonblank line (reader check)."
+      "description": "Cap's own error line on stderr where no result is written: `hgl-ai cap: PROGRAM: command not found` (127) or `permission denied` (126), a host that cannot be read or a signal during the admission wait (125), cap's own failure (1), a usage error (2). It must be one nonblank line (reader check)."
     },
     "exit": {
       "type": "integer",
@@ -361,7 +365,7 @@
     "exit",
     "lines"
   ],
-  "description": "cmd.cap.run, v3 (hgl-ai#8966): stands alone and replaces v2. `hgl-ai cap SIZE [--expect SIZE] [--rank N] [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] [--writable DIR]... [--readable DIR]... [--grant-read FILE]... [--sockets DIR] [--terminal] [--slice-record PATH] -- CMD...`. New in v3: `--expect SIZE` (expected memory to hold, same `SIZE` form as the limit; defaults to `count_percent` of `SIZE`; growing past it does not stop the run, only `SIZE` does); `--rank N` (admission priority `0`..`255`, lower rank first, then oldest; a waiting run holds later ones back for `block_for` except runs expecting at most `small_mib`); admission runs on both Linux and macOS with the same rule and no exemption flag (a cap inside a share still joins it; alone on the host a run starts with `alone_percent` of its expectation available and ends `125` after `alone_wait`); `lines` gains `{\"cap\":\"waiting\", ...}` records with `why` (`total`, `available`, `line`, `check`), `ask`, `counted`, `total`, `available`, `ahead` and `waited_ms` emitted while waiting for admission alongside `soft` lines; `result` gains required `admitted` and `waited_ms` and optional `held_peak_bytes` (peak held memory excluding reclaimable page cache, for `kit/src/peaks.rs`). Kept from v2: `--time`, `--kill-after`, `--no-address-limit`, `--profile` (`seat`, `reviewer`, `build`, `test`, `fetch`, `source`), `--soft`, `--soft-time` (with optional `hard_at_ms`), repeatable `--writable DIR`, `--readable DIR` and `--grant-read FILE`, `--sockets DIR` (Linux only, inside a writable dir, refused with `--profile source`), `--terminal` (Linux pseudo-terminals, refused with `source`/`fetch`), `--slice-record PATH` (Linux only, incompatible with `--dry-run`). SIZE: `^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$` (powers of 1024; reader check: not zero, not over u64). DUR: `^\\s*[0-9]+[smhd]?\\s*$`. Exit equals `result.status` (reader check): memory limit gives command's 137 or 143 else 137; time limit or stop gives 137 if KILL was needed else 143; not admitted gives 125 (`result` with `admitted: false`, or `error` without `result`); otherwise the command's own status. No result, an `error` instead: 125 not admitted, 127 command not found, 126 cannot start, 1 cap failure, 2 usage error. Every exit has a result or an error, never both. So a 125 with `admitted: true` is the command's own status.",
+  "description": "cmd.cap.run, v3 (hgl-ai#8966): stands alone and replaces v2. `hgl-ai cap SIZE [--expect SIZE] [--rank N] [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] [--writable DIR]... [--readable DIR]... [--grant-read FILE]... [--sockets DIR] [--terminal] [--slice-record PATH] -- CMD...`. New in v3: `--expect SIZE` (expected memory to hold, same `SIZE` form as the limit; defaults to `count_percent` of `SIZE`; if `--expect` exceeds `SIZE` it counts as `SIZE` and `ask` reports that value; growing past it does not stop the run, only `SIZE` does); `--rank N` (admission priority `0`..`255`, default `128`, lower rank first, then oldest; a waiting run holds later ones back for `block_for` except runs expecting at most `small_mib`); admission runs on both Linux and macOS with the same rule and no exemption flag (a cap inside a share still joins it; an expectation over the ceiling `total` is refused at once with 125, also when alone on the host; alone on the host `alone_percent` eases only the test of available memory, and after `alone_wait` without that it ends 125); `lines` gains `{\"cap\":\"waiting\", ...}` records with `why` (`total`, `available`, `line`, `check`), `ask`, `counted`, `total`, `available`, `ahead` and `waited_ms` emitted when an admission wait starts and again on `report_every` alongside `soft` lines; `result` gains required `admitted` and `waited_ms` and optional `held_peak_bytes` (peak held memory excluding reclaimable page cache, for `kit/src/peaks.rs`). Profiles (`--profile NAME`): `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`, `build` (aliases `builder`, `builder-step`), `test` (alias `tester`), `fetch`, `source`. `--writable DIR` and `--readable DIR` are repeatable for every profile; either alone applies a sandbox; a `--writable` directory is writable in every profile wherever it stands among the flags; a `--readable` directory equal to or inside a `--writable` one is refused; a `--writable` directory inside a `--readable` one is allowed except with `--profile fetch`, where each `--readable` names a checkout and no `--writable` directory may overlap it. `--profile source` writes its `--writable` run directory and private scratch and has no network, loopback included (`--sockets` with it is refused). `--grant-read FILE` is repeatable for every profile and alone applies a sandbox: FILE is an absolute path (a relative path is refused), opens that file alone (no directory and no other file beside it); a missing FILE gives no grant and the run goes on; a link, a path through a link, a non-regular file, a second hard link, another account's file or one inside a `--writable` directory is refused; paths are for this host's use only. `--sockets DIR` (Linux only; refused on other systems) lets a sandboxed run bind, connect to and send to named Unix sockets below DIR (which must be a `--writable` directory or inside one) and nowhere else (not by another path, a link or an abstract name); without it a sandboxed run on Linux has no named Unix sockets. `--terminal` lets a sandboxed run on Linux open pseudo-terminals, reaching every terminal of its account on the host (other accounts' stay closed by file mode); on macOS it is taken with no change; refused with `--profile source` or `--profile fetch` on both systems. `--slice-record PATH` (Linux only, exit 1 elsewhere; incompatible with `--dry-run`, usage error 2) writes a JSON file at PATH before launch with `slice` (systemd slice name), `cgroup` (control-group path with the `/sys/fs/cgroup` mount prefix removed) and `boot_id` (current boot ID); if the slice or cgroup is unavailable, the record cannot be written or ordinary scope startup fails, cap exits 1 with an error ending in `; the command did not run` (a failed scope launch can leave a record; if startup was interrupted, stopped or hit a limit, cap can report a result). All sandbox and flag refusals above are cap's own failure (exit 1), before the command starts. SIZE: number (digits, fraction allowed: `1.5`, `.5`) and unit in any case (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`, `P`/`PB`/`PiB`, all powers of 1024; surrounding blanks trimmed; pattern `^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$`; reader check: not zero, not over u64). DUR: integer with lower-case `s`, `m`, `h` or `d`, or a bare integer of seconds (`240`; pattern `^\\s*[0-9]+[smhd]?\\s*$`). Exit equals `result.status` (reader check): memory limit gives command's 137 or 143 else 137; time limit or stop gives 137 if KILL was needed else 143; refusal by the admission rule (never fits, `alone_wait` expired, no room for a cap that may not wait, or confined sandbox with no outer share) gives 125 with a `result` having `admitted: false` and no `command_status`; otherwise the command's own status. No result, an `error` line instead: 125 only when the host cannot be read or a signal stops cap during the wait; 127 command not found; 126 permission denied / cannot start; 1 cap failure; 2 usage error. Every exit has a result or an error, never both. So a 125 with `admitted: true` is the command's own status.",
   "oneOf": [
     {
       "properties": {
@@ -973,7 +977,7 @@
       "required": [
         "error"
       ],
-      "description": "No result, an error line instead: the command did not run, or cap failed. With 125 nothing ran. On pre-admission errors (2, 126 or 127), `lines` must be empty (reader check); on 125, `lines` may hold `waiting` lines emitted before admission failed (and no `soft` lines)."
+      "description": "No result, an error line instead: the command did not run, or cap failed. With 125 only when the host cannot be read or a signal stops the cap during the admission wait (refusals by the admission rule write a `result` with `admitted: false`). On pre-admission errors (2, 126 or 127), `lines` must be empty (reader check); on 125 from a signal during the wait, `lines` may hold `waiting` lines emitted before the signal (and no `soft` lines)."
     }
   ]
 }

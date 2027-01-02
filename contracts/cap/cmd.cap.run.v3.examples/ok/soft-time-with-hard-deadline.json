@@ -25,7 +25,7 @@
       "total": 429496729600,
       "available": 68719476736,
       "ahead": 1,
-      "waited_ms": 150
+      "waited_ms": 0
     },
     {
       "cap": "soft",

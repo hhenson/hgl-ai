@@ -19,6 +19,17 @@
       "total": 429496729600,
       "available": 10737418240,
       "ahead": 0,
+      "waited_ms": 0,
+      "text": "hgl-ai cap: waiting for memory (available)"
+    },
+    {
+      "cap": "waiting",
+      "why": "available",
+      "ask": 34359738368,
+      "counted": 0,
+      "total": 429496729600,
+      "available": 10737418240,
+      "ahead": 0,
       "waited_ms": 60000,
       "text": "hgl-ai cap: waiting for memory (available)"
     }

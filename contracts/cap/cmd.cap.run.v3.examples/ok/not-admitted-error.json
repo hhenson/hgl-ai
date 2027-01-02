@@ -1,11 +1,25 @@
 {
   "args": [
-    "500G",
+    "16G",
+    "--expect",
+    "8G",
     "--",
     "cargo",
     "test"
   ],
   "exit": 125,
-  "lines": [],
-  "error": "hgl-ai cap: a cap of 500G never fits this host: all caps together have 400G (cap.total_gib); the command did not run"
+  "lines": [
+    {
+      "cap": "waiting",
+      "why": "available",
+      "ask": 8589934592,
+      "counted": 214748364800,
+      "total": 429496729600,
+      "available": 25769803776,
+      "ahead": 0,
+      "waited_ms": 0,
+      "text": "hgl-ai cap: waiting for memory (available)"
+    }
+  ],
+  "error": "hgl-ai cap: stopped while it waited for the host; the command did not run"
 }
