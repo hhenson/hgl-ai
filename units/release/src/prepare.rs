@@ -57,6 +57,7 @@ mod turn;
 mod waive;
 
 pub use base::{Stands, Word};
+use past::PublishedState;
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
@@ -309,34 +310,52 @@ impl Preparer {
         let mut abandoned = Vec::new();
         if let Some(doc) = &earlier {
             match &doc.run {
-                Err(e) if run::is_tagged_on_forge(repo, &doc.value) => {
-                    return no(format!(
-                        "the run of {repo} cannot be read: {e:#}. The release is already tagged \
-                         on the forge, so it cannot be abandoned: repair the document to finish \
-                         publication"
-                    ));
-                }
                 Err(e) => {
-                    let way = run::way_past(repo, &doc.value);
-                    return no(format!(
-                        "the run of {repo} cannot be read: {e:#}. `{way}` ends it"
-                    ));
+                    return match self.published_state(repo, doc).await? {
+                        PublishedState::Published => no(format!(
+                            "the run of {repo} cannot be read: {e:#}. The release is already \
+                             published, so it cannot be abandoned: repair the document to finish \
+                             publication"
+                        )),
+                        PublishedState::Unknown => {
+                            let way = run::way_past(repo, &doc.value);
+                            no(format!(
+                                "the run of {repo} cannot be read: {e:#}. Whether it is already \
+                                 tagged on the forge could not be checked; if not, `{way}` ends it"
+                            ))
+                        }
+                        PublishedState::No => {
+                            let way = run::way_past(repo, &doc.value);
+                            no(format!(
+                                "the run of {repo} cannot be read: {e:#}. `{way}` ends it"
+                            ))
+                        }
+                    };
                 }
                 Ok(run) if run.id == id => return Ok(Started::Yes),
-                Ok(run) if !run.state.over() && run::is_tagged_on_forge(repo, &doc.value) => {
-                    let state = run.state.word();
-                    return no(format!(
-                        "{repo} has a run that is not over: {state}. The release is already \
-                         tagged on the forge, so it cannot be abandoned; let the service finish \
-                         publication"
-                    ));
-                }
                 Ok(run) if !run.state.over() => {
                     let state = run.state.word();
-                    let way = run::way_past(repo, &doc.value);
-                    return no(format!(
-                        "{repo} has a run that is not over: {state}. `{way}` ends it"
-                    ));
+                    return match self.published_state(repo, doc).await? {
+                        PublishedState::Published => no(format!(
+                            "{repo} has a run that is not over: {state}. The release is already \
+                             published, so it cannot be abandoned; let the service finish \
+                             publication"
+                        )),
+                        PublishedState::Unknown => {
+                            let way = run::way_past(repo, &doc.value);
+                            no(format!(
+                                "{repo} has a run that is not over: {state}. Whether it is \
+                                 already tagged on the forge could not be checked; if not, \
+                                 `{way}` ends it"
+                            ))
+                        }
+                        PublishedState::No => {
+                            let way = run::way_past(repo, &doc.value);
+                            no(format!(
+                                "{repo} has a run that is not over: {state}. `{way}` ends it"
+                            ))
+                        }
+                    };
                 }
                 Ok(run) => abandoned.extend(run.abandoned.iter().map(|a| a.version.clone())),
             }
@@ -689,50 +708,79 @@ impl Preparer {
     /// other: naming the repository would not mend it.
     async fn idles(&self, repo: &str) -> Result<()> {
         let hub = self.hub.as_ref();
-        let Some(doc) = run::of(hub, repo).await? else {
+        let Some(mut doc) = run::of(hub, repo).await? else {
             self.set_idle(repo, None);
             return Ok(());
         };
+        self.reconcile_doc(&mut doc).await?;
         let unnamed = status::unnamed(repo);
-        let tagged = run::is_tagged_on_forge(repo, &doc.value);
-        let ends = (!tagged).then(|| run::way_past(repo, &doc.value));
-        match doc.run {
+        match &doc.run {
             Err(e) => {
                 let why = line(&format!("{e:#}"));
-                let what = match tagged {
-                    true => format!(
-                        "the run of {repo} cannot be read: {why}. {unnamed} either. The release \
-                         is already tagged on the forge, so it cannot be abandoned: repair the \
-                         document and name {repo} in `serves` to finish publication"
+                let state = self.published_state(repo, &doc).await?;
+                let (what, ends) = match state {
+                    PublishedState::Published => (
+                        format!(
+                            "the run of {repo} cannot be read: {why}. {unnamed} either. The \
+                             release is already published, so it cannot be abandoned: repair the \
+                             document and name {repo} in `serves` to finish publication"
+                        ),
+                        None,
                     ),
-                    false => format!(
-                        "the run of {repo} cannot be read: {why}. {unnamed} either. The command \
-                         ends the run"
+                    PublishedState::Unknown => (
+                        format!(
+                            "the run of {repo} cannot be read: {why}. {unnamed} either. Whether \
+                             the release is already tagged on the forge could not be checked; \
+                             restore forge access, or repair the document and name {repo} in \
+                             `serves`"
+                        ),
+                        None,
+                    ),
+                    PublishedState::No => (
+                        format!(
+                            "the run of {repo} cannot be read: {why}. {unnamed} either. The \
+                             command ends the run"
+                        ),
+                        Some(run::way_past(repo, &doc.value)),
                     ),
                 };
                 self.set_idle(repo, Some((what, ends)));
-                self.tell_unread(repo, &doc.value, &e).await?;
+                self.tell_unread(repo, &doc, e, state == PublishedState::Published)
+                    .await?;
             }
             Ok(run) => {
-                let mut held = Held {
-                    value: doc.value,
-                    revision: doc.revision,
-                    run,
-                };
-                self.reconcile_published(&mut held).await?;
-                let run = held.run;
-                let what = match tagged {
-                    true => format!(
-                        "the run of {repo} waits: {unnamed}. The release is already tagged on the \
-                         forge, so it cannot be abandoned: name it there to finish publication"
-                    ),
-                    false => format!(
-                        "the run of {repo} waits: {unnamed}. Name it there, or the command ends \
-                         the run"
-                    ),
-                };
                 let open = !run.state.over();
-                self.set_idle(repo, open.then_some((what, ends)));
+                let idle = if open {
+                    let (what, ends) = match self.published_state(repo, &doc).await? {
+                        PublishedState::Published => (
+                            format!(
+                                "the run of {repo} waits: {unnamed}. The release is already \
+                                 published, so it cannot be abandoned: name it there to finish \
+                                 publication"
+                            ),
+                            None,
+                        ),
+                        PublishedState::Unknown => (
+                            format!(
+                                "the run of {repo} waits: {unnamed}. Whether the release is \
+                                 already tagged on the forge could not be checked; restore forge \
+                                 access or name it there"
+                            ),
+                            None,
+                        ),
+                        PublishedState::No => (
+                            format!(
+                                "the run of {repo} waits: {unnamed}. Name it there, or the \
+                                 command ends the run"
+                            ),
+                            Some(run::way_past(repo, &doc.value)),
+                        ),
+                    };
+                    Some((what, ends))
+                } else {
+                    None
+                };
+                self.set_idle(repo, idle);
                 let of = Of {
                     repo,
                     run: Some(stops::Run {
@@ -966,18 +1014,22 @@ impl Preparer {
         let Some(doc) = run::of(hub, repo).await? else {
             return Ok(None);
         };
-        let run = match doc.run {
+        let run = match &doc.run {
             Ok(run) => run,
-            Err(e) => return self.tell_unread(repo, &doc.value, &e).await,
+            Err(e) => {
+                let published =
+                    self.published_state(repo, &doc).await? == PublishedState::Published;
+                return self.tell_unread(repo, &doc, e, published).await;
+            }
         };
-        let waits = match waits_of(hub, &run).await {
+        let waits = match waits_of(hub, run).await {
             Err(e) if e.is::<HubError>() => return Err(e),
             waits => waits,
         };
         // Of those that cannot be read, nothing that only they say begins or ends.
         let known = waits.is_ok();
         let mut met = Vec::new();
-        for stall in status::stalls(&run, &waits, &self.list) {
+        for stall in status::stalls(run, &waits, &self.list) {
             let Some(alert) = stall.alert else { continue };
             // What else a run waits for is not looked at once it has stopped.
             let now = match run.stop.is_some() {
@@ -1006,7 +1058,7 @@ impl Preparer {
                     (cause, Some(of), when)
                 }
                 Alert::Need(need) => {
-                    let when = match self.brings(&run, &need, began, figures).await? {
+                    let when = match self.brings(run, &need, began, figures).await? {
                         true => When::Held,
                         false => later,
                     };
@@ -1043,9 +1095,11 @@ impl Preparer {
     async fn tell_unread(
         &self,
         repo: &str,
-        value: &Value,
+        doc: &run::Doc,
         why: &anyhow::Error,
+        published: bool,
     ) -> Result<Option<Time>> {
+        let value = &doc.value;
         let id = value["id"].as_str().filter(|id| is_id(id));
         let of = Of {
             repo,
@@ -1054,7 +1108,7 @@ impl Preparer {
                 version: None,
             }),
         };
-        let stall = status::unread_run(repo, value, why);
+        let stall = status::unread_run(repo, value, why, published);
         let stop = Stop {
             cause: stops::UNREAD.into(),
             of: Some(stops::RUN.into()),

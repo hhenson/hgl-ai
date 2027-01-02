@@ -377,10 +377,9 @@ impl Preparer {
                     abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
                 }
                 _ => {
-                    if run::is_tagged_on_forge(repo, &doc.value) {
+                    if self.published_state(repo, &doc).await? == super::PublishedState::Published {
                         return Ok(Err(format!(
-                            "{repo} has a run that is already tagged on the forge: finish \
-                             publication first"
+                            "{repo} has a run that is already published: finish publication first"
                         )));
                     }
                     let way = run::way_past(repo, &doc.value);

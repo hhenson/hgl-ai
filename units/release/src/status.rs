@@ -24,7 +24,7 @@ use crate::{
     redact::line,
     run::{self, Doc, Need, ProofState, Run, State, StepState},
     sync::CHECK,
-    waits::Waits,
+    waits::{self, Waits},
     way::typed,
 };
 
@@ -82,14 +82,23 @@ impl Stall {
 
 const ASKS: &str = "The command asks the owner to approve the release without it";
 
-/// The stop of a run whose document cannot be read.
-pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
-    if run::is_tagged_on_forge(repo, value) {
+/// The stop of a run whose document cannot be read. `published`: the release already has a
+/// delivered `evt.release.published` on the hub or its final forge tag at the cut.
+pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error, published: bool) -> Stall {
+    if published || run::is_tagged_on_forge(repo, value) {
         let reason = format!(
-            "The run cannot be read: {why:#}. The release is already tagged on the forge, so it \
-             cannot be abandoned: repair the document so the service can finish publication."
+            "The run cannot be read: {why:#}. The release is already published, so it cannot be \
+             abandoned: repair the document so the service can finish publication."
         );
         return Stall::new("run", reason, None);
+    }
+    if run::may_have_tag(value) && !run::is_foreign(repo, value) {
+        let reason = format!(
+            "The run cannot be read: {why:#}. If the release is not already published on the \
+             forge, the command ends it, and the next `prepare` begins anew. A number that it says \
+             was abandoned and that cannot be read is not kept."
+        );
+        return Stall::new("run", reason, Some(run::way_past(repo, value)));
     }
     let reason = format!(
         "The run cannot be read: {why:#}. The command ends it, and the next `prepare` begins \
@@ -115,7 +124,11 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     let mut out = Vec::new();
     if let Some(stop) = &run.stop {
         let (id, at) = (stop.id.clone(), stop.at.clone());
-        let stall = Stall::new(&stop.step, &stop.reason, stop.command.clone());
+        let command = stop
+            .command
+            .clone()
+            .filter(|cmd| !(run.done("forge-tag") && cmd.starts_with("hgl-ai release abandon ")));
+        let stall = Stall::new(&stop.step, &stop.reason, command);
         out.push(stall.alert(Some(Alert::Stopped { id, at })));
         let settle = Waiver::Settle {
             step: &stop.step,
@@ -550,6 +563,41 @@ fn idle<'a>(repo: &str, synced: &'a Synced) -> Option<Option<&'a str>> {
     })
 }
 
+/// Whether the service's health check for `repo` already reports that the run is published and
+/// cannot be abandoned.
+fn idle_published(repo: &str, synced: &Synced) -> bool {
+    synced.iter().flatten().any(|c| {
+        c.level != Level::Ok
+            && c.name.strip_prefix(IDLE) == Some(repo)
+            && c.fix.is_none()
+            && c.detail.contains("cannot be abandoned")
+    })
+}
+
+/// Whether `value` (an unreadable run document of `repo`) has a delivered `evt.release.published`
+/// event on the hub by its saved event id in `doc.release.waits.REPO`.
+async fn has_delivered_event(hub: &dyn Hub, repo: &str, value: &Value) -> Result<bool> {
+    if run::is_foreign(repo, value) {
+        return Ok(false);
+    }
+    let Some(id) = run::id_of(value) else {
+        return Ok(false);
+    };
+    let Some(event) = waits::published_event(hub, repo, id).await? else {
+        return Ok(false);
+    };
+    match hub.fetch(&event).await {
+        Ok(Some(m)) => Ok(m.env.kind == "evt.release.published"
+            && m.env
+                .about
+                .as_ref()
+                .and_then(|a| a.repo.as_deref())
+                .is_none_or(|of| of == repo)),
+        Ok(None) | Err(HubError::Denied { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// A message that the service cannot get past, which holds every later one.
 #[derive(Debug, Serialize)]
 struct Stuck {
@@ -657,7 +705,9 @@ pub async fn narrowed(
                 value, run: Err(e), ..
             }) => {
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
-                let mut stall = unread_run(&repo, &value, &e);
+                let published =
+                    has_delivered_event(hub, &repo, &value).await? || idle_published(&repo, synced);
+                let mut stall = unread_run(&repo, &value, &e, published);
                 // One stop, by the document as it is now.
                 if let Some(also) = idle(&repo, synced) {
                     unread_idle = true;

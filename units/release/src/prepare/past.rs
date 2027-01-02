@@ -261,7 +261,59 @@ fn number(repo: &str, raw: &Value, now: &str) -> Option<Value> {
     Some(kept)
 }
 
+/// Whether a run is already published (delivered `evt.release.published` on the hub, `forge-tag`
+/// marked `done`, or the forge holds the tag at the cut), or whether the forge could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PublishedState {
+    No,
+    Published,
+    Unknown,
+}
+
 impl Preparer {
+    /// Inspect publication evidence for operator advice without failing on transient forge errors.
+    /// Hub errors are propagated.
+    pub(super) async fn published_state(&self, repo: &str, doc: &Doc) -> Result<PublishedState> {
+        let hub = self.hub.as_ref();
+        if run::is_foreign(repo, &doc.value) {
+            return Ok(PublishedState::No);
+        }
+        if let Some(id) = run::id_of(&doc.value)
+            && let Some(event) = waits::published_event(hub, repo, id).await?
+            && self.published_at(repo, &event).await?.is_some()
+        {
+            return Ok(PublishedState::Published);
+        }
+        if run::is_tagged_on_forge(repo, &doc.value) {
+            return Ok(PublishedState::Published);
+        }
+        let check_forge = run::forge_tag_step(repo, &doc.value).is_some()
+            || doc
+                .run
+                .as_ref()
+                .is_ok_and(|run| run.state == State::Publishing)
+            || (doc.run.is_err() && run::may_have_tag(&doc.value));
+        if !check_forge {
+            return Ok(PublishedState::No);
+        }
+        let (Some(r), Some(version)) = (self.list.release(repo), run::version_of(&doc.value))
+        else {
+            return Ok(PublishedState::No);
+        };
+        let tag = r.how.tag_of(version);
+        if self.forge.look(repo).await.is_err() {
+            return Ok(PublishedState::Unknown);
+        }
+        let Ok(at) = self.forge.own_tag(repo, &tag).await else {
+            return Ok(PublishedState::Unknown);
+        };
+        let cut = doc.value["commit"].as_str();
+        match at {
+            Some(at) if cut.is_none_or(|cut| cut == at) => Ok(PublishedState::Published),
+            _ => Ok(PublishedState::No),
+        }
+    }
+
     /// Do what the operator asks of the open run. An error is the hub's, and nothing is known
     /// of what was written.
     pub async fn act(&self, asked: &Asked<'_>) -> Result<Started> {

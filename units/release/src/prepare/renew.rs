@@ -37,21 +37,21 @@ impl Preparer {
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
         let held_up = match self.released(repo) {
             Err(why) => Some(why),
-            Ok(_) => run::of(hub, repo).await?.and_then(|doc| {
-                // What it waits for still names the old issue.
-                let over = doc.run.as_ref().is_ok_and(|run| run.state.over());
-                (!over).then(|| {
-                    if run::is_tagged_on_forge(repo, &doc.value) {
-                        format!(
-                            "{repo} has a run that is already tagged on the forge: finish \
-                             publication first"
-                        )
+            Ok(_) => match run::of(hub, repo).await? {
+                Some(doc) if !doc.run.as_ref().is_ok_and(|run| run.state.over()) => {
+                    if self.published_state(repo, &doc).await? == super::PublishedState::Published {
+                        Some(format!(
+                            "{repo} has a run that is already published: finish publication first"
+                        ))
                     } else {
                         let way = run::way_past(repo, &doc.value);
-                        format!("{repo} has a run that is not over: `{way}` ends it first")
+                        Some(format!(
+                            "{repo} has a run that is not over: `{way}` ends it first"
+                        ))
                     }
-                })
-            }),
+                }
+                _ => None,
+            },
         };
         reviews::renew(hub, asked, held_up).await
     }
