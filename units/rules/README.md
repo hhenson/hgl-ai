@@ -147,15 +147,24 @@ one of them still has cannot be taken out of `repos`. Edits and reverts check a
 list when it changes, and a pair when either of its lists does. A stored document
 that breaks one of these blocks no other edit, hold expiry or recovery.
 
+`hosts.order` has no class twice. Edits and reverts check it when it changes, and a
+stored one that breaks this blocks no other edit, hold expiry or recovery.
+
+`stall_limits.hub_store_critical_percent` is above `stall_limits.hub_store_percent`. A
+row that is absent counts with its default, 90 and 70. Edits and reverts check the pair
+when either row changes. A stored pair in another order blocks no other edit, hold
+expiry or recovery.
+
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
 `screen_rules`, `review`, `lander`, `deputy`, `powers`, `ways`, `wakes`, `builder`,
-`tester` and `roles` (their figures), `turn_programs`, an account's host, user or runtime,
-`fleet.bridge_hosts` and `fleet.owner_only`. To widen one, add the asker to its row. The controller
+`tester` and `roles` (their figures), `turn_programs`, `hosts`, an account's host, user or
+runtime, `fleet.bridge_hosts` and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
-even an empty selector can name a group. Elsewhere absent, null and empty
+even an empty selector can name a group. An absent `hosts` is not an
+empty one: two of its keys then have other defaults. Elsewhere absent, null and empty
 maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
 A controller's change, and each hold it adds or restores, is recorded under

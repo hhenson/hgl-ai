@@ -20,6 +20,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `rank` | Who goes first: a `Rank`, the class order and wait of the live rules, and one pure `key` to sort by. The caller decides what can start and counts the running gates. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
+| `replaced` | Judge whether a build or a test run, or its reused source, was replaced or fenced (`ready_run`, `ready_rebuild`), with no hub read. Missing-record policy stays with the caller. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
@@ -55,10 +56,35 @@ the operator by the common `hub.toml`'s.
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
 for stream order. The sender's clock supplies `env.time` by default.
 
+A request passed to another host is a copy, a later record, and `accepted_at()` is the
+copy's time. `Message::original_accepted_at()` is the time of the request that the asker
+sent, on a copy and on any other record. It is `None` for a copy whose original's time was
+not kept: of a request that only reads, or passed by an earlier kit or on a choice that an
+earlier kit wrote. In a test, `Message::with_original_accepted_at(time)` supplies it.
+
 For a durable event, persist the id, firing time and body together. On every
 attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
 still measures the duplicate window from storage. Requests, replies and notes
 use the clock at sending.
+
+`Hub::answer_once` keeps the first reply to a request record. A retry reads
+that reply. When the same id admits a new record, the asker waits for its
+own reply, even if the subject still holds an earlier refusal. A pass carries
+the original request sequence. `answer_if_empty` still tests the whole subject
+and `replace_reply` still replaces a saved target's reply.
+
+Apply the hub layout before using `answer_once`. JetStream grants each unit
+direct reads of its own reply subjects to compare the request sequence
+and condition the write on the current reply sequence.
+
+Programs of both kinds run side by side while hosts are upgraded, in any order.
+A reply with a request sequence is held to it. One without, from an older
+program, is taken by its content binding, so it can still be an earlier
+record's. A pass or saved target without the sequence is answered without it.
+There `answer_once` keeps a reply stored since the record was. A sequence that
+cannot be read is not a missing one: the reply is skipped, the pass malformed.
+Refusing those without is a change of its own, for when no host runs an older
+version.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
@@ -119,7 +145,10 @@ message of each subject. It pulls at most 256 headers at a time. If the
 server refuses the size, it halves the request on the same consumer.
 Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
-`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing. Where a prefix can
+outgrow it, call `Hub::doc_keys_from(prefix, from)`: it gives the first names that the
+budget has room for, and in `next` where to ask again. Each part reads all headers under
+the prefix once more. A hub around another has to pass the call on.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
@@ -287,11 +316,13 @@ neither `request-claim` nor `request-host`.
 - A late delivery goes to `Unit::late_request`, including after an earlier in-time
   delivery. Its default refusal preserves any reply already stored for the request.
 - With no `request-claim`, another body under a used id is not refused for the id.
-- With no host named, `Unit::request_host` is read at each delivery. The pass to another host
-  stays single by the hub: it stores a pass once for its kind and id within the duplicate
-  window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
-  passed copy names its host, so it is not passed on. An original given again may be answered
-  beside its pass, and a pass repeated after the window is one more read.
+- With no host named, the service calls `Unit::request_host` at each delivery.
+  The hub stores one pass per original request record within the `REQ` duplicate
+  window (24 h, at least 600 s where set). A later record with the same kind and
+  id can have its own pass while the first pass is still in that window.
+  A delivery comes again after 300 s. A passed copy names its host, so it is
+  not passed on. A redelivered original may also be answered, and a pass
+  repeated after its window is one more read.
 
 Each read-only name has room for sixteen concurrent deliveries, from routing through
 acknowledgement. They may finish out of order. A full set of artifact reads leaves room
@@ -411,10 +442,10 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 ## Shared service timing
 
 The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
-`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`
-and `pull_for`. Durations in rules are whole seconds. A service starts with
-its local settings and applies the latest rules once it can read them. A unit
-whose identity may not read the rules keeps its local timing.
+`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`,
+`pull_for` and `return_after_s`. Durations in rules are whole seconds. A service
+starts with its local settings and applies the latest rules once it can read
+them. A unit whose identity may not read the rules keeps its local timing.
 Removing a rule restores the host file value or its default. An invalid update
 keeps the last usable overrides and reports a `kit_rules` health warning.
 An interval already in use runs to its original deadline.
@@ -695,8 +726,10 @@ Where `open` is true already as it starts, it is no standby but an ordinary serv
 return_after_s = 2   # when the hub gives a returned request again: the default; from 1 to 300
 ```
 
+- A rule `kit.return_after_s` for the host goes before the table ("Shared service timing").
+  A bad update of the rules keeps the last good ones, and health has the warning `kit_rules`.
 - The table is read again at each return, so a change needs no restart. A bad value keeps the
-  last good one, and health has the warning `return_after_s`.
+  last good one. Health has the warning `return_after_s` for it while no rule gives the wait.
 - The running service of a standby opens the events' consumer, once `open` is true. Where that
   fails, the service ends with the error: `Running::join` and the stops return it. Where
   `open` was true as it started, `start` opens the consumer and returns the error.
@@ -793,7 +826,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
+| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for, `accepted_at` when the hub took that, and `origins` when the hub took other originals forwarded on the same choice) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. A done reply has the record's `set_aside` in its `value`, also when asked again, and no `value` where there is none. |

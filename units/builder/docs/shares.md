@@ -90,7 +90,7 @@ operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 
 ### No place for an author's build
 
-Ready and gate builds go first, so an author's own build can wait for hours.
+By default `gate`, `ready` and `artifact` builds go before `iterate` (a host's `queue_order` can rank `iterate` ahead while a TEST slot is free), and `builder.test_slots` caps them too, so an author's own build can wait for hours.
 With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
 What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
 The time counts from `started_at`, also over a restart and until a host is chosen ([Placement](placement.md#an-authors-own-build)).
@@ -119,9 +119,9 @@ The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
-neither. Among builds that can start, gates go before ordinary builds. Each free place
-goes to the gate whose repository has the fewest gates running on this host.
-Ties and ordinary builds follow arrival order.
+neither. [Order](../../../design/v3/hosts.md#order) says which build that can start goes
+first, and [Until it is built](../../../design/v3/hosts.md#until-it-is-built) has the
+defaults and settings of today.
 A gate whose checkout is in use changes the order of no other build.
 Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.

@@ -46,12 +46,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
+mod check_rules;
 mod gates;
 mod intake;
 mod judge;
 mod rounds;
 #[cfg(feature = "integration")]
-pub use rounds::RISK_RETRY;
+pub use rounds::{RISK_RETRY, ROUND_REST};
 mod told;
 mod ways;
 #[allow(unused_imports)]
@@ -855,6 +856,7 @@ impl Lander {
             .consume(&["evt.>"])
             .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE, QUEUE_RENEW])
             .override_versions(&[1, 2, 3])
+            .read_only(&["check-rules"])
             .start(Front(self.clone()))
             .await
     }
@@ -1356,10 +1358,11 @@ impl Unit for Front {
     }
 
     async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
-        if msg.env.kind != "req.lander.land" || msg.env.v != 1 {
-            return Reply::refused("not a request of the lander");
+        match (msg.env.kind.as_str(), msg.env.v) {
+            ("req.lander.land", 1) => self.0.answer_ask(msg).await,
+            ("req.lander.check-rules", 1) => self.0.check_rules(msg).await,
+            _ => Reply::refused("not a request of the lander"),
         }
-        self.0.answer_ask(msg).await
     }
 
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
