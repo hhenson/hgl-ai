@@ -458,46 +458,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bridge_updates_offer_from_rules_turns_holds_and_stop() {
-        let (_p, bus) = setup();
+        let (mut bridge, _p) = service::tests::maintenance().await;
         let dir = tempfile::tempdir().unwrap();
-        let opts = Options {
-            host: PLAYED_HOST.into(),
-            roles: dir.path().join("roles"),
-            data_dir: dir.path().to_path_buf(),
-            staged: None,
-            tree: None,
-            models: Default::default(),
-            adaptors: Default::default(),
-            tuning: Default::default(),
-            hub: None,
-            logins: Default::default(),
-            file: None,
-            played: None,
-            played_tree: None,
-            played_command: None,
-            played_user: Some("played-user".into()),
-        };
-        let boot = service::Boot::new(bus.hub.clock().now(), None);
-        let drain = service::Drain::load(&bus, PLAYED_HOST, &boot)
-            .await
-            .unwrap();
-        let mut bridge = Bridge {
-            shown: Default::default(),
-            waiting: Default::default(),
-            accounts: Default::default(),
-            claims: Default::default(),
-            drain,
-            opts,
-            boot,
-            seats: BTreeMap::new(),
-            state: Default::default(),
-            bound: BTreeMap::new(),
-            astray: Default::default(),
-            binds: Vec::new(),
-            chores: Default::default(),
-            turns: Turns::new(),
-            bus,
-        };
+        bridge.opts.data_dir = dir.path().to_path_buf();
+        bridge.opts.played_user = Some("played-user".into());
 
         let reload = async |bridge: &mut Bridge, rev: u64, value: Value| {
             bridge
