@@ -552,6 +552,46 @@ echo confined
     }
 
     #[test]
+    fn a_host_file_way_back_can_be_repaired_and_staged_again() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::contracts()?;
+        let adaptor = f.table("seat-claude", "#!/bin/sh\nexit 0\n", "")?;
+        f.stage(&layout, &adaptor, true)?;
+        let file = f.home.path.join("host.toml");
+        let first = fs::read_to_string(&file)?;
+        f.stage(&layout, "[bridge.tuning]\nquiet_beats=3\n", true)?;
+        assert_eq!(
+            fs::read_to_string(f.home.path.join(".host-previous"))?,
+            first
+        );
+
+        // Play a way back that puts the old host file there without its generation.
+        put(&file, &first, 0o600)?;
+        let why = f
+            .home
+            .open()
+            .err()
+            .context("drift was accepted")?
+            .to_string();
+        assert!(why.contains("unexplained host file drift"), "{why}");
+        let mut repair = Host::repair_at(f.home.path.clone(), true)?;
+        repair.show_host_file()?;
+        repair.repair_host_file(HostRepair::Restore, "restore the reviewed way back")?;
+        drop(repair);
+        assert_eq!(fs::read_to_string(&file)?, first);
+        f.home.open()?;
+        f.stage(&layout, "[bridge.tuning]\nquiet_beats=4\n", true)?;
+
+        let current = fs::read_to_string(&file)? + "# Reviewed by the operator.\n";
+        put(&file, &current, 0o600)?;
+        let mut repair = Host::repair_at(f.home.path.clone(), true)?;
+        repair.repair_host_file(HostRepair::Accept, "keep the reviewed comment")?;
+        drop(repair);
+        f.home.open()?;
+        f.stage(&layout, "[bridge.tuning]\nquiet_beats=5\n", true)
+    }
+
+    #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;

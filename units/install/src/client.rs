@@ -655,6 +655,14 @@ fn host_file(base: &Path, home: &Path) -> PathBuf {
     })
 }
 
+const HOST_GENERATION: &str = ".host-generation";
+const HOST_PREVIOUS: &str = ".host-previous";
+
+pub(crate) enum HostRepair {
+    Accept,
+    Restore,
+}
+
 // Accept either side of an interrupted host file rename. Before the first
 // stage the Linux host file must be exactly the reviewed bootstrap stub.
 pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&str>) -> Result<()> {
@@ -903,6 +911,7 @@ impl Host {
             cfg!(target_os = "macos"),
             files::DirectoryLock::shared,
             mac::Queues::Checked,
+            false,
         )
     }
 
@@ -915,12 +924,22 @@ impl Host {
 
     pub(crate) fn to_diagnose(home: PathBuf, mac: bool) -> Result<Self> {
         let lock = files::DirectoryLock::after_shared;
-        Self::open_with(home, mac, lock, mac::Queues::Shown)
+        Self::open_with(home, mac, lock, mac::Queues::Shown, false)
     }
 
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
         let lock = files::DirectoryLock::after_shared;
-        Self::open_with(home, mac, lock, mac::Queues::Checked)
+        Self::open_with(home, mac, lock, mac::Queues::Checked, false)
+    }
+
+    pub fn open_to_repair() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+        Self::repair_at(home, cfg!(target_os = "macos"))
+    }
+
+    pub(crate) fn repair_at(home: PathBuf, mac: bool) -> Result<Self> {
+        let lock = files::DirectoryLock::after_shared;
+        Self::open_with(home, mac, lock, mac::Queues::Checked, true)
     }
 
     fn open_with(
@@ -928,6 +947,7 @@ impl Host {
         mac: bool,
         lock_as: fn(File) -> Result<files::DirectoryLock>,
         queues: mac::Queues,
+        repair: bool,
     ) -> Result<Self> {
         real_home(&home, "invalid service home")?;
         let uid = unsafe { libc::geteuid() };
@@ -955,12 +975,17 @@ impl Host {
         };
         let lock = lock_as(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
-        verify_host(&managed, &base, &home, previous.as_deref())?;
-        let text = previous.as_deref().unwrap_or_default();
-        let tables: toml::Table = parsed(text, "invalid host file", &file)?;
-        if let Some(settings) = tables.get("install") {
-            role.holds(&settings.clone().try_into()?)?;
-        }
+        let tables = if repair {
+            toml::Table::new()
+        } else {
+            verify_host(&managed, &base, &home, previous.as_deref())?;
+            let text = previous.as_deref().unwrap_or_default();
+            let tables: toml::Table = parsed(text, "invalid host file", &file)?;
+            if let Some(settings) = tables.get("install") {
+                role.holds(&settings.clone().try_into()?)?;
+            }
+            tables
+        };
         Ok(Self {
             root: crate::root_of(&home),
             base,
@@ -981,6 +1006,83 @@ impl Host {
     /// stays as it was, and nothing may be saved after this.
     pub fn unlock(&self) -> Result<()> {
         Ok(self._lock.unlock()?)
+    }
+
+    pub fn show_host_file(&self) -> Result<()> {
+        let current = host_digest(self.previous.as_deref());
+        let journal = self.managed.read(&self.base.join(HOST_GENERATION))?;
+        let drift = journal.as_ref().is_none_or(|record| {
+            self.previous.is_some() || !record.lines().any(|line| line == current)
+        });
+        report!("host file: {}", self.file.display());
+        report!("current digest: {current}");
+        match &journal {
+            Some(record) => {
+                for line in record.lines() {
+                    report!("recorded digest: {line}");
+                }
+            }
+            None => report!("recorded digest: none"),
+        }
+        if let Some(saved) = self.managed.read(&self.base.join(HOST_PREVIOUS))? {
+            let text = (!saved.is_empty()).then_some(saved.as_str());
+            report!("saved digest: {}", host_digest(text));
+        } else {
+            report!("saved digest: none");
+        }
+        report!(
+            "{}",
+            if drift {
+                "host file drift: use --accept REASON or --restore REASON"
+            } else {
+                "host file matches its generation"
+            }
+        );
+        Ok(())
+    }
+
+    pub fn repair_host_file(&mut self, repair: HostRepair, reason: &str) -> Result<()> {
+        ensure!(
+            !reason.trim().is_empty() && !reason.chars().any(char::is_control),
+            "give a non-empty, single-line reason"
+        );
+        let journal = self.base.join(HOST_GENERATION);
+        let before = self.managed.read(&journal)?;
+        let current = host_digest(self.previous.as_deref());
+        match repair {
+            HostRepair::Accept => {
+                self.managed.write(&journal, &current, before.as_deref())?;
+                report!("accepted host file {current}: {reason}");
+            }
+            HostRepair::Restore => {
+                let saved = self
+                    .managed
+                    .read(&self.base.join(HOST_PREVIOUS))?
+                    .context("no saved host file to restore")?;
+                let restored = (!saved.is_empty()).then_some(saved);
+                let next = host_digest(restored.as_deref());
+                if next == current {
+                    self.managed.write(&journal, &next, before.as_deref())?;
+                } else {
+                    let intent = format!("{current}\n{next}");
+                    self.managed.write(&journal, &intent, before.as_deref())?;
+                    match restored.as_ref() {
+                        Some(text) => {
+                            self.managed
+                                .write(&self.file, text, self.previous.as_deref())?;
+                        }
+                        None if self.previous.is_some() => {
+                            self.managed.remove_temp(&self.file)?;
+                        }
+                        None => {}
+                    }
+                    self.previous = restored;
+                    self.managed.write(&journal, &next, Some(&intent))?;
+                }
+                report!("restored host file {next}: {reason}");
+            }
+        }
+        Ok(())
     }
 
     /// The figures in force: the defaults before the first stage.
@@ -1126,11 +1228,18 @@ impl Host {
         let text = self.record(&mut tables, settings);
         self.tables = tables;
         let text = text?;
-        let journal = self.base.join(".host-generation");
+        let journal = self.base.join(HOST_GENERATION);
         let before = self.managed.read(&journal)?;
         if Some(&text) != self.previous.as_ref() {
             let current = host_digest(self.previous.as_deref());
             let next = host_digest(Some(&text));
+            let saved = self.base.join(HOST_PREVIOUS);
+            let old = self.managed.read(&saved)?;
+            self.managed.write(
+                &saved,
+                self.previous.as_deref().unwrap_or_default(),
+                old.as_deref(),
+            )?;
             let intent = format!("{current}\n{next}");
             self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
@@ -1985,6 +2094,54 @@ mod tests {
         assert_eq!(
             why(image(Path::new("bin/program"), Some(1))),
             "absolute path required: bin/program"
+        );
+    }
+
+    #[test]
+    fn a_saved_host_file_and_its_generation_are_restored_together() {
+        use crate::client::mac::home::{Home, SEAT_DIRS, put};
+
+        let home = Home::new(SEAT_DIRS).unwrap();
+        let file = home.path.join("host.toml");
+        let journal = home.path.join(".host-generation");
+        let saved = home.path.join(".host-previous");
+        let mut host = home.open().unwrap();
+        let first = Settings::bootstrap("one", "svc", "nats://127.0.0.1:0");
+        host.save(&first).unwrap();
+        let first_text = fs::read_to_string(&file).unwrap();
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "");
+        let mut second = first.clone();
+        second.endpoint = "nats://127.0.0.1:1".into();
+        host.save(&second).unwrap();
+        assert_eq!(fs::read_to_string(&saved).unwrap(), first_text);
+        drop(host);
+
+        put(&file, &first_text, 0o600).unwrap();
+        let why = home.open().err().unwrap().to_string();
+        assert_eq!(why, "unexplained host file drift");
+        let mut repair = Host::repair_at(home.path.clone(), true).unwrap();
+        let before = fs::read_to_string(&journal).unwrap();
+        assert!(repair.repair_host_file(HostRepair::Accept, "").is_err());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), before);
+        repair
+            .repair_host_file(HostRepair::Restore, "put back the first stage")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), first_text);
+        assert_eq!(
+            fs::read_to_string(&journal).unwrap(),
+            host_digest(Some(&first_text))
+        );
+        drop(repair);
+
+        let current = format!("{first_text}# reviewed\n");
+        put(&file, &current, 0o600).unwrap();
+        Host::repair_at(home.path.clone(), true)
+            .unwrap()
+            .repair_host_file(HostRepair::Accept, "accept the reviewed edit")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&journal).unwrap(),
+            host_digest(Some(&current))
         );
     }
 
