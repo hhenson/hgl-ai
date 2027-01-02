@@ -61,7 +61,7 @@ The following keys belong to `[lander]` in the host's settings file.
 | `recipe_wait.REPO.min_others` | `figures.recipe_min_others` | repository minimum for passing a recipe edit |
 | `recipe_wait.REPO.max_trains` | `figures.recipe_max_trains` | repository limit on trains passing a recipe edit |
 | `group_proof.<repo>` | `full` | `full` or `compile`: the group proof that [the check of landing rules](check-rules.md) takes where no rule sets one. Until #8822 each group still has its full gate, whatever it says |
-| `judge_repository` | none | exact repository name for which the builder generates the built-in `checks-*` steps itself, aligned with the builder and `[receiver].judge_repository`. Elsewhere `compile_ahead.<repo>.checks` requires those steps in the landed recipe |
+| `judge_repository` | none | exact repository name for which the builder generates the built-in `checks-*` steps itself and falls back to reviewed plans for missing units, aligned with the builder and `[receiver].judge_repository`. Elsewhere `compile_ahead.<repo>.checks` is refused |
 | `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
 | `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |

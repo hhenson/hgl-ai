@@ -316,18 +316,28 @@ impl StepContext<'_> {
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
         let resource = |key: &str| key.starts_with("HGL_AI_RESOURCE_");
+        let skipped_env = |key: &str| {
+            matches!(
+                key,
+                "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD" | "HGL_AI_REUSE_DIR"
+            ) || reserved(key)
+                || resource(key)
+        };
         env.retain(|(key, _)| !reserved(key) && !resource(key));
         env.extend_from_slice(&paths);
         #[cfg(unix)]
         {
             use crate::lane::reuse::VAR;
             env.retain(|(k, _)| k != VAR);
-            if self.opts.reuse.is_some()
-                && step
-                    .env
-                    .values()
-                    .any(|v| matches!(v.as_str(), "$HGL_AI_REUSE_DIR" | "${HGL_AI_REUSE_DIR}"))
-            {
+            let wants_reuse = self
+                .recipe
+                .env
+                .iter()
+                .filter(|(k, _)| !step.env.contains_key(*k))
+                .chain(&step.env)
+                .filter(|(k, _)| !skipped_env(k))
+                .any(|(_, v)| matches!(v.as_str(), "$HGL_AI_REUSE_DIR" | "${HGL_AI_REUSE_DIR}"));
+            if self.opts.reuse.is_some() && wants_reuse {
                 env.push((VAR.into(), format!("{scratch}/reuse")));
             }
         }
@@ -377,10 +387,7 @@ impl StepContext<'_> {
             }
         }
         for (k, v) in self.recipe.env.iter().chain(&step.env) {
-            if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
-                continue;
-            }
-            if reserved(k) || resource(k) || k == "HGL_AI_REUSE_DIR" {
+            if skipped_env(k) {
                 continue;
             }
             if let Some(v) = step_value(v, &env) {
