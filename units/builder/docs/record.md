@@ -9,9 +9,9 @@ and the next one makes it good.
   a drain. `queue_position` is its place among the waiting builds of its host.
   Those whose checkout is free come first, in [the order of builds](../../../design/v3/hosts.md#order),
   with the defaults and settings of today in [Until it is built](../../../design/v3/hosts.md#until-it-is-built).
-  Those that wait for a checkout follow in the order asked, and in that same
-  order among those that wait for the same one. A build that starts at once
-  states neither.
+  Those that wait for a checkout follow: across different checkouts they keep
+  the order asked, while those waiting for the same checkout are ranked by the
+  configured order of builds. A build that starts at once states neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the

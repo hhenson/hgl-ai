@@ -9,6 +9,7 @@ unit = "kit"
 # Not in the root of the pack: a test of it expects no `contracts/` where it runs.
 [[step]]
 name = "unit"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 cwd = "tests"
 run = "./hgl_ai_kit"
 parser = "cargo"
@@ -19,6 +20,7 @@ time = "20m"
 
 [[step]]
 name = "unit-macos"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 cwd = "tests"
 run = "./hgl_ai_kit"
 parser = "cargo"
@@ -34,6 +36,7 @@ time = "10m"
 
 [[step]]
 name = "harness"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/harness"
 parser = "cargo"
 time = "10m"
@@ -41,11 +44,13 @@ time = "10m"
 # Its own `main`: each case is a fresh process, and the exit code is the result.
 [[step]]
 name = "command-main"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/command_main"
 time = "10m"
 
 [[step]]
 name = "sample-unit"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/sample_unit"
 parser = "cargo"
 platforms = ["linux"]
@@ -54,6 +59,7 @@ time = "10m"
 
 [[step]]
 name = "sample-unit-macos"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/sample_unit"
 parser = "cargo"
 platforms = ["macos"]
@@ -61,6 +67,7 @@ time = "10m"
 
 [[step]]
 name = "nats"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/nats"
 parser = "cargo"
 needs = ["tool:nats-server"]
@@ -68,6 +75,7 @@ time = "20m"
 
 [[step]]
 name = "proc"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/proc"
 parser = "cargo"
 platforms = ["linux"]
@@ -76,6 +84,7 @@ time = "10m"
 
 [[step]]
 name = "proc-macos"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/proc"
 parser = "cargo"
 platforms = ["macos"]
