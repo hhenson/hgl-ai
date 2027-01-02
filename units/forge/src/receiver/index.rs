@@ -57,7 +57,7 @@ async fn range(source: &Reader, b: &Bound, mut start: u64, end: u64, row: Row) -
     Ok(sql)
 }
 
-fn gap_after(saved: u64, prior: Option<u64>, first: u64) -> u64 {
+pub(super) fn gap_after(saved: u64, prior: Option<u64>, first: u64) -> u64 {
     let mut gap = match prior {
         Some(g) => g,
         // An older index row without gap tracking cannot prove continuous
