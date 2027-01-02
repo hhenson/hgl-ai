@@ -386,7 +386,7 @@ pub struct Host {
     sample: Sample,
     pub allows_slices: bool,
     pub profiles: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     records: Option<crate::exec::record::Records>,
     pub(crate) fence: std::sync::OnceLock<String>,
     session: bool,
@@ -660,7 +660,7 @@ impl Host {
     /// The memory pool with the figures that `source` gives.
     pub(crate) fn native(
         profiles: bool,
-        #[cfg(target_os = "macos")] records: crate::exec::record::Records,
+        #[cfg(unix)] records: crate::exec::record::Records,
         cores: usize,
         ledger: &std::path::Path,
         source: impl Fn() -> Rules + Send + Sync + 'static,
@@ -680,7 +680,7 @@ impl Host {
         host.readings = super::resident::Readings::live().map(Mutex::new);
         host.pressure = super::memory::pressure;
         host.profiles = profiles;
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         {
             host.records = Some(records);
         }
@@ -740,7 +740,7 @@ impl Host {
             largest: AtomicU64::new(rules.total),
             sample: Box::new(sample),
             profiles: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             records: None,
             fence: Default::default(),
             session: false,
@@ -830,11 +830,17 @@ impl Host {
         (self.sample)(&self.rules())
     }
 
+    /// Wake waiting steps in this pool (e.g. after cap recovery clears an orphaned record).
+    #[cfg(unix)]
+    pub(crate) fn wake(&self) {
+        self.state.lock().unwrap().notify();
+    }
+
     /// The ledger's gate covers both the peers' records and the memory sample.
-    fn snapshot(&self, state: &State, class: u8) -> std::io::Result<Snapshot> {
+    fn snapshot(&self, state: &State, class: u8, clean_stale: bool) -> std::io::Result<Snapshot> {
         let mut running: Vec<_> = state.running.values().cloned().collect();
         let peers = match &self.ledger {
-            Some(ledger) => ledger.peers(&mut running, class)?,
+            Some(ledger) => ledger.peers(&mut running, class, clean_stale)?,
             None => Peers::default(),
         };
         let charge = |step, before, after, known| Charge {
@@ -881,6 +887,36 @@ impl Host {
 
     /// What is free for a start, in the host's memory and in the pool.
     fn free(&self, state: &State, class: u8) -> std::io::Result<(Capacity, u64, Peers)> {
+        // Check orphaned launch records under the ledger gate before discounting any dead
+        // peer ledger or granting a new step (design/v3/tester-handover.md).
+        #[cfg(unix)]
+        if let Some(records) = &self.records {
+            use crate::exec::launch::{DeadState, RECOVERY, inspect_dead};
+            match inspect_dead(records)? {
+                DeadState::Clear => {}
+                DeadState::Busy | DeadState::Pending => {
+                    return Ok((
+                        Capacity { bytes: 0 },
+                        0,
+                        Peers {
+                            paused: true,
+                            ..Peers::default()
+                        },
+                    ));
+                }
+                DeadState::Unproven => {
+                    let _ = self.fence.set(RECOVERY.into());
+                    return Ok((
+                        Capacity { bytes: 0 },
+                        0,
+                        Peers {
+                            paused: true,
+                            ..Peers::default()
+                        },
+                    ));
+                }
+            }
+        }
         let Snapshot {
             charges,
             mut free,
@@ -888,7 +924,7 @@ impl Host {
             mut peers,
             #[cfg(not(target_os = "macos"))]
             peers,
-        } = self.snapshot(state, class)?;
+        } = self.snapshot(state, class, true)?;
         // The pool may be larger now than the one that a reduced grant holds whole.
         let mut pool = match state.running.values().any(|r| r.exclusive) {
             true => 0,
@@ -934,7 +970,7 @@ impl Host {
         let rules = self.rules();
         let (snapshot, mut waits) = {
             let _gate = self.ledger.as_ref().map(Ledger::gate).transpose()?;
-            let snapshot = self.snapshot(&state, GATE)?;
+            let snapshot = self.snapshot(&state, GATE, false)?;
             let waits = (snapshot.peers.paths.iter())
                 .filter_map(|path| Ledger::waits(path).transpose())
                 .collect::<std::io::Result<Vec<_>>>()?;
@@ -1976,7 +2012,12 @@ impl Ledger {
     }
 
     /// Gates ignore other queues, and a fixed main waits for each. Every step counts all live reservations.
-    fn peers(&self, running: &mut Vec<Running>, class: u8) -> std::io::Result<Peers> {
+    fn peers(
+        &self,
+        running: &mut Vec<Running>,
+        class: u8,
+        clean_stale: bool,
+    ) -> std::io::Result<Peers> {
         let mut peers = Peers::default();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -1990,7 +2031,7 @@ impl Ledger {
                 continue;
             }
             if let Some(stale) = crate::lock::FileLock::try_lock_existing(&path)? {
-                if stale.is_at(&path) {
+                if clean_stale && stale.is_at(&path) {
                     std::fs::remove_file(&path)?;
                     let _ = std::fs::remove_file(details(&path));
                     let _ = std::fs::remove_file(waiter(&path));
@@ -4638,5 +4679,88 @@ mod tests {
             before
         );
         drop(all);
+    }
+
+    /// Under the ledger gate, orphaned launch records pause grants and keep dead ledgers
+    /// from being discounted until recovery clears them; an unproven record fences the pool.
+    #[cfg(unix)]
+    #[test]
+    fn dead_ledger_is_kept_and_grants_pause_while_an_orphaned_launch_record_exists() {
+        use crate::exec::record::{Container, Record, Records};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_dir = dir.path().join("ledger");
+        let records_dir = dir.path().join("records");
+        let records = Records::new(records_dir.clone());
+
+        let outgoing = shared_pool(&ledger_dir);
+        let dead_path = outgoing.ledger.as_ref().unwrap().path.clone();
+        let old = outgoing.build().client(|| {});
+        let _held = old.take(100, false).unwrap();
+
+        let mut incoming = shared_pool(&ledger_dir);
+        Arc::get_mut(&mut incoming).unwrap().records = Some(records.clone());
+        let new = incoming.build().client(|| {});
+
+        let nonce = crate::exec::launch::new_nonce().unwrap();
+        let rec = records
+            .create(Record {
+                nonce: nonce.clone(),
+                what: "step".into(),
+                owner: std::process::id(),
+                container: Container::Cap { pid: 1, leader: 1 },
+                roots: vec![],
+                boot: hgl_ai_kit::way::boot_id(),
+            })
+            .unwrap();
+        let cap = rec.evidence();
+        std::fs::write(
+            &cap,
+            b"{\"cap\":\"result\",\"status\":0,\"command_status\":0,\
+              \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+        )
+        .unwrap();
+
+        // Simulate the outgoing tester crashing: its ledger lock and record lock drop,
+        // leaving both the ledger file and the launch record behind.
+        drop((_held, old));
+        // Keep the ledger file on disk as after SIGKILL (Drop unlinks on clean exit).
+        std::fs::write(&dead_path, b"100\n").unwrap();
+        drop(outgoing);
+        std::fs::write(&dead_path, b"100\n").unwrap();
+        drop(rec);
+
+        // Pending orphaned record: no grant, dead ledger is NOT removed, pool is not fenced.
+        assert!(new.take(50, false).is_none());
+        assert!(dead_path.exists(), "dead ledger must not be discounted yet");
+        assert!(incoming.fence.get().is_none());
+
+        // Recovery clears the provable record: now the dead ledger is removed and grant succeeds.
+        for dead in records.dead().unwrap() {
+            dead.remove().unwrap();
+        }
+        let permit = new.take(100, false).expect("grant after recovery");
+        assert!(!dead_path.exists(), "dead ledger removed once clear");
+        drop(permit);
+
+        // Unproven orphaned record (empty cap file): no grant and pool fence is raised.
+        let bad_nonce = crate::exec::launch::new_nonce().unwrap();
+        let bad = records
+            .create(Record {
+                nonce: bad_nonce,
+                what: "step".into(),
+                owner: std::process::id(),
+                container: Container::Cap { pid: 1, leader: 1 },
+                roots: vec![],
+                boot: hgl_ai_kit::way::boot_id(),
+            })
+            .unwrap();
+        std::fs::write(bad.evidence(), b"").unwrap();
+        drop(bad);
+        assert!(new.take(1, false).is_none());
+        assert_eq!(
+            incoming.fence.get().map(String::as_str),
+            Some(crate::exec::launch::RECOVERY)
+        );
     }
 }

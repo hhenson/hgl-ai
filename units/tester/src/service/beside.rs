@@ -147,7 +147,7 @@ impl Worker {
     /// as its steps has started no command, so for it the fence says nothing.
     pub(super) fn note_ended(&self, held: &Held) {
         if let Some(run) = held
-            && (!self.lane.launcher.fenced() || !self.executing.borrow().contains(run.id()))
+            && (self.lane.launcher.recheck().is_ok() || !self.executing.borrow().contains(run.id()))
             && let Err(e) = run.note_ended()
         {
             tracing::warn!(id = run.id(), %e, "the place of this run stays taken until it is sent");
@@ -254,19 +254,12 @@ impl Worker {
 
     /// A run that has its result keeps no place while that is still to be sent. Its file is
     /// read each second. Its record proves nothing: it says nothing while the hub is away,
-    /// and another host can have ended the run while the steps go on here. Until then a
-    /// command of the run can also be lost, which is looked for as often. Never ends.
+    /// and another host can have ended the run while the steps go on here. Never ends.
     pub(super) async fn free_place(&self, clock: &dyn hgl_ai_kit::Clock, id: &str) {
-        let place = async {
-            while !self.lane.live.has_ended(id) {
-                pause(clock).await;
-            }
-            self.line.send_modify(|line| line.leave(id));
-        };
-        #[cfg(unix)]
-        tokio::join!(place, self.watch_commands(clock, id));
-        #[cfg(windows)]
-        place.await;
+        while !self.lane.live.has_ended(id) {
+            pause(clock).await;
+        }
+        self.line.send_modify(|line| line.leave(id));
         std::future::pending().await
     }
 
@@ -308,38 +301,62 @@ impl Worker {
         }
     }
 
-    /// Look each second whether an earlier tester that still runs has lost a command of the
-    /// run `id` (hgl-ai#8186). Its own fence is not seen here, but the launch record that it
-    /// let go is. Each start looks for itself: this tells the line and `health`.
+    /// Recover orphaned launch records while this tester holds the work: wakes immediately
+    /// when the fence changes (e.g. a local step loses its cap result or a read-only check
+    /// sees an unproven/unreadable record), and checks each second while earlier testers
+    /// hold runs or a local loss/unreadable record directory is unresolved.
     #[cfg(unix)]
-    async fn watch_commands(&self, clock: &dyn hgl_ai_kit::Clock, id: &str) {
+    pub(super) async fn watch_host_commands(&self, h: &Bus) {
+        let mut stop = self.stop.subscribe();
+        let clock = h.clock();
+        let mut changes = self.lane.launcher.fenced.changes();
+        let mut stopped = std::pin::pin!(async {
+            let _ = stop.wait_for(|s| *s).await;
+        });
         loop {
-            // First, as the look takes time too.
-            let next = clock.now() + chrono::Duration::seconds(1);
+            changes.borrow_and_update();
+            let beside = !self.beside.lock().unwrap().is_empty();
             let why = self.lane.launcher.why();
-            // Nothing lifts an unproven command before the next start. A look that failed is
-            // made again also after the steps of the run.
-            let due = match why {
+            let active = match why {
                 Some(Why::Unproven) => !self.line.borrow().fenced,
-                Some(Why::Unseen) => true,
-                None => !self.lane.live.has_ended(id),
+                Some(Why::Pending | Why::Unseen) => true,
+                None => beside,
             };
-            if due {
-                // Kept by the look itself, which goes on when nobody waits for it any more.
-                let held = self.root_cleanup.clone().lock_owned().await;
-                let worker = self.clone();
-                let look = tokio::task::spawn_blocking(move || {
-                    let _held = held;
-                    worker.look_at_commands()
-                });
-                match look.await {
-                    Ok(Ok(true)) => {}
-                    Ok(Ok(false)) => tracing::error!("{RECOVERY}"),
-                    Ok(Err(e)) => tracing::warn!(%e, "no test starts: launch records are unclear"),
-                    Err(e) => tracing::warn!(%e, "the look at the launch records failed"),
+            if !active {
+                tokio::select! {
+                    biased;
+                    () = &mut stopped => return,
+                    res = changes.changed() => if res.is_err() { return },
                 }
+                continue;
             }
-            clock.until(next).await;
+            let next = clock.now() + chrono::Duration::seconds(1);
+            let held = tokio::select! {
+                biased;
+                () = &mut stopped => return,
+                held = self.root_cleanup.clone().lock_owned() => held,
+            };
+            let w = self.clone();
+            let look = tokio::task::spawn_blocking(move || {
+                let _held = held;
+                w.look_at_commands()
+            });
+            match look.await {
+                Ok(Ok(true)) => {
+                    if let Some(pool) = self.lane.pool() {
+                        pool.wake();
+                    }
+                }
+                Ok(Ok(false)) => tracing::error!("{RECOVERY}"),
+                Ok(Err(e)) => tracing::warn!(%e, "no test starts: launch records are unclear"),
+                Err(e) => tracing::warn!(%e, "the look at the launch records failed"),
+            }
+            tokio::select! {
+                biased;
+                () = &mut stopped => return,
+                res = changes.changed() => if res.is_err() { return },
+                () = clock.until(next) => {}
+            }
         }
     }
 
@@ -361,11 +378,11 @@ impl Worker {
         });
     }
 
-    /// Whether a run may start beside those of an earlier tester: none of its commands is
+    /// Whether a run may start: no command of an earlier tester or of a sibling run here is
     /// lost at this moment.
     #[cfg(unix)]
     pub(super) async fn none_lost(&self, cancel: &Cancel) -> bool {
-        if self.beside.lock().unwrap().is_empty() {
+        if self.beside.lock().unwrap().is_empty() && !self.lane.launcher.fenced() {
             return true;
         }
         // The next tester waits for this look as for any other that has the root.
