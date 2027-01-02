@@ -427,9 +427,6 @@ impl Handling<'_> {
             boxed(|| self.main_result(hub, m)).await?;
             return Ok(Handled::Done);
         }
-        if m.env.kind == "evt.lander.landed" {
-            boxed(|| self.main_landed(hub, m)).await?;
-        }
         if m.env.kind == "evt.rules.changed" {
             boxed(|| self.main_failures(hub)).await?;
         }

@@ -1,6 +1,8 @@
 //! What the coordinator tells of the full runs of a fixed main (#7984).
 use super::*;
 
+const LINE: &str = "line-1";
+
 struct Rig {
     p: Player,
     ctx: Ctx,
@@ -12,13 +14,27 @@ fn sha(n: u8) -> String {
     format!("{n:02x}").repeat(20)
 }
 
+/// On one line of main, where each commit is newer than those of a lower number.
+fn on(mut m: Message, line: &str, head: u8, tip: u8) -> Message {
+    m.body["main_head"] = json!(sha(tip));
+    m.body["main_place"] =
+        json!({"line":line,"head":u64::from(head) + 1,"main_head":u64::from(tip) + 1});
+    m
+}
+
+fn unplaced(mut m: Message) -> Message {
+    m.body.as_object_mut().unwrap().remove("main_place");
+    m
+}
+
+/// A test run has `main_head` and `main_place` as its build's, and `Rig::give` puts them
+/// into that record.
 fn given(path: &str, head: u8) -> Message {
     let bytes = serde_json::to_vec(&example(&format!("{path}.json"))).unwrap();
     let mut m = Message::decode(&bytes, Place::new("EVT", 0)).unwrap();
     m.body["head"] = json!(sha(head));
-    m.body["main_head"] = json!(sha(head));
     m.body["checkout_sha"] = json!(sha(head));
-    m
+    on(m, LINE, head, head)
 }
 
 fn built(head: u8, pass: bool) -> Message {
@@ -52,22 +68,49 @@ impl Rig {
         Self { p, ctx, d }
     }
 
+    async fn write(&self, key: &str, value: Value) {
+        let h = self.p.connect("builder.build-a");
+        match h.doc_get(key).await.unwrap() {
+            Some(doc) => h.doc_update(key, value, doc.revision).await.unwrap(),
+            None => h.doc_create(key, value).await.unwrap(),
+        };
+    }
+
+    /// Give it to the hub, with the record of its build if it is of a test run.
+    async fn give(&self, m: &mut Message) {
+        if m.env.kind == "evt.tester.verdict" {
+            let mut build = example("builder/doc.builder.build.v5.examples/ok/passed.json");
+            for field in ["repo", "head", "tree", "unit", "platform", "arch", "ask"] {
+                build[field] = m.body[field].clone();
+            }
+            build["id"] = m.body["build"].clone();
+            build["checkout_sha"] = m.body["head"].clone();
+            let body = m.body.as_object_mut().unwrap();
+            for field in ["main_head", "main_place"] {
+                if let Some(value) = body.remove(field) {
+                    build[field] = value;
+                }
+            }
+            let key = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+            self.write(&key, build).await;
+        }
+        inject(&self.p, m);
+    }
+
     /// Give it as a new event, and then once more.
     async fn play(&self, mut m: Message) -> Message {
         m.env.id = format!("main-result-{}", self.p.hub.stored().len());
-        inject(&self.p, &mut m);
+        self.give(&mut m).await;
         for _ in 0..2 {
             assert_eq!(self.d.handle(&self.ctx, &m).await, Handled::Done);
         }
         m
     }
 
-    async fn lands(&self, head: u8) {
-        let mut m = given("lander/evt.lander.landed.v1.examples/ok/by-rules", head);
-        m.env.about.as_mut().unwrap().repo = Some("demo".into());
-        m.body["merge"]["merge_commit"] = json!(sha(head));
-        m.body["merge"]["resulting_main"] = json!(sha(head));
-        self.play(m).await;
+    /// Main stands on this line now.
+    async fn stands_on(&self, line: &str) {
+        let doc = json!({"repo":"demo","line":line,"tip":sha(9),"place":10});
+        self.write("doc.builder.main-line.demo", doc).await;
     }
 
     async fn rules(&self, edit: impl FnOnce(&mut Value)) {
@@ -148,6 +191,8 @@ async fn the_examples_of_the_contract_are_what_goes_out() {
         for field in ["head", "main_head", "checkout_sha"] {
             m.body[field] = json!(head);
         }
+        let place = u64::from_str_radix(&head[..2], 16).unwrap() + 1;
+        m.body["main_place"] = json!({"line":LINE,"head":place,"main_head":place});
         for (field, value) in fields.as_object().unwrap() {
             m.body[field] = value.clone();
         }
@@ -176,7 +221,7 @@ async fn the_examples_of_the_contract_are_what_goes_out() {
     ];
     for (id, mut m) in play {
         m.env.id = id.into();
-        inject(&r.p, &mut m);
+        r.give(&mut m).await;
         assert_eq!(r.d.handle(&r.ctx, &m).await, Handled::Done, "{id}");
     }
     assert_eq!(r.told().len(), 3);
@@ -335,22 +380,142 @@ async fn work_that_did_not_run_neither_begins_nor_ends_a_failure() {
 
 #[tokio::test]
 async fn an_earlier_main_that_is_tested_later_changes_nothing() {
-    let r = Rig::new().await;
-    r.play(built(1, true)).await;
-    for head in [2, 3, 4] {
-        r.lands(head).await;
+    type Outcome = fn(u8) -> Message;
+    let builds: [Outcome; 2] = [|head| built(head, true), |head| built(head, false)];
+    let tests: [Outcome; 2] = [passed, |head| failed(head, 0, &[])];
+    for [pass, fail] in [builds, tests] {
+        let r = Rig::new().await;
+        // Its place tells the order, with no landing and whatever main has become since.
+        r.play(on(fail(3), LINE, 3, 7)).await;
+        assert_eq!(r.told().len(), 1);
+        r.play(on(pass(2), LINE, 2, 8)).await;
+        r.play(fail(4)).await;
+        assert_eq!(r.told().len(), 1);
+        // The same main can be tested again.
+        r.play(pass(4)).await;
+        r.play(fail(3)).await;
+        assert_eq!(r.told().len(), 1);
+        r.play(fail(4)).await;
+        assert_eq!(r.told().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn the_tests_of_a_main_count_after_the_build_of_a_newer_one() {
+    let r = Rig::new().await;
+    r.play(built(2, false)).await;
+    r.play(failed(1, 1, &["a"])).await;
+    assert_eq!(r.told().len(), 2);
+    assert!(r.told()[1].starts_with(&title(1, OF_TESTS)));
+}
+
+/// A main of unknown order is told when it fails, and its pass proves nothing.
+async fn is_unknown(r: &Rig, change: &dyn Fn(Message) -> Message, name: &str) {
+    let before = r.told().len();
     r.play(built(3, false)).await;
-    assert_eq!(r.told().len(), 1);
-    // Neither a landing that is known nor one from before the first run ends it.
-    r.play(built(2, true)).await;
-    r.play(built(9, true)).await;
+    r.play(change(built(5, true))).await;
+    r.play(built(3, false)).await;
+    assert_eq!(r.told().len(), before + 1, "{name}");
+    r.play(built(3, true)).await;
+    for _ in 0..2 {
+        r.play(change(built(5, false))).await;
+        assert_eq!(r.told().len(), before + 2, "{name}");
+    }
+    let last = r.told().pop().unwrap();
+    assert!(
+        last.contains("not known whether this main is older"),
+        "{last}"
+    );
+    assert!(last.contains(&sha(5)), "{last}");
+    r.play(built(3, true)).await;
+}
+
+#[tokio::test]
+async fn an_unknown_order_is_not_settled_by_arrival() {
+    let r = Rig::new().await;
+    is_unknown(&r, &unplaced, "no place").await;
+    is_unknown(&r, &|m| on(m, "line-2", 5, 5), "another line").await;
+    let places = |head: Option<u64>, tip: u64, main: u8| {
+        move |mut m: Message| {
+            m.body["main_head"] = json!(sha(main));
+            m.body["main_place"] = json!({"line":LINE,"main_head":tip});
+            if let Some(head) = head {
+                m.body["main_place"]["head"] = json!(head);
+            }
+            m
+        }
+    };
+    for (name, head, tip, main) in [
+        ("a head above the tip", Some(9), 8, 7),
+        ("one place for head and tip", Some(8), 8, 7),
+        ("two places for the tip", Some(6), 8, 5),
+        ("a tip without its place as head", None, 6, 5),
+        ("the place of another commit", Some(4), 8, 7),
+        ("another place of a known commit", Some(6), 7, 3),
+        ("a side parent of a newer main", None, 8, 7),
+    ] {
+        is_unknown(&r, &places(head, tip, main), name).await;
+    }
+}
+
+#[tokio::test]
+async fn a_side_parent_is_older_than_the_main_that_has_it() {
+    let side = |mut m: Message, tip: u8| {
+        m.body["main_head"] = json!(sha(tip));
+        m.body["main_place"] = json!({"line":LINE,"main_head":u64::from(tip) + 1});
+        m
+    };
+    let r = Rig::new().await;
+    r.play(built(3, false)).await;
+    r.play(side(built(5, true), 3)).await;
     r.play(built(4, false)).await;
     assert_eq!(r.told().len(), 1);
-    // The same main can be tested again.
-    r.play(built(4, true)).await;
+
+    let r = Rig::new().await;
+    r.play(side(built(5, false), 3)).await;
+    r.play(built(2, true)).await;
+    r.play(built(3, true)).await;
     r.play(built(4, false)).await;
     assert_eq!(r.told().len(), 2);
+    assert!(r.told()[1].ends_with(&last(3)));
+}
+
+#[tokio::test]
+async fn judging_goes_over_to_the_line_on_which_main_stands() {
+    let r = Rig::new().await;
+    r.stands_on(LINE).await;
+    r.play(built(7, false)).await;
+    // Main was forced back, so its places are lower now.
+    r.stands_on("line-2").await;
+    r.play(on(built(2, true), "line-2", 2, 2)).await;
+    r.play(on(built(3, false), "line-2", 3, 3)).await;
+    assert_eq!(r.told().len(), 2);
+    assert!(r.told()[1].ends_with(&last(2)));
+    // One of the line before does not take it back.
+    r.play(built(8, true)).await;
+    r.play(on(built(4, false), "line-2", 4, 4)).await;
+    assert_eq!(r.told().len(), 2);
+}
+
+#[tokio::test]
+async fn a_test_run_without_the_record_of_its_build_has_no_place() {
+    for field in [None, Some("repo"), Some("head"), Some("arch")] {
+        let r = Rig::new().await;
+        r.play(failed(1, 1, &["a"])).await;
+        let mut m = passed(2);
+        m.env.id = "of-a-lost-build".into();
+        r.give(&mut m).await;
+        let key = format!("doc.builder.build.{}", m.body["build"].as_str().unwrap());
+        let mut build = r.ctx.hub.doc_get(&key).await.unwrap().unwrap().value;
+        match field {
+            Some(field) => build[field] = failed(3, 0, &[]).body["id"].clone(),
+            None => build = json!({}),
+        }
+        r.write(&key, build).await;
+        assert_eq!(r.d.handle(&r.ctx, &m).await, Handled::Done);
+        r.play(failed(3, 1, &["a"])).await;
+        assert_eq!(r.told().len(), 1, "{field:?}");
+    }
 }
 
 #[tokio::test]
@@ -419,6 +584,97 @@ async fn what_still_fails_is_told_once_the_rules_name_a_controller() {
 }
 
 #[tokio::test]
+async fn a_test_that_passed_before_there_was_a_controller_is_not_told() {
+    let r = Rig::new().await;
+    r.controlled(false).await;
+    r.play(failed(1, 2, &["a", "b"])).await;
+    r.play(counted(failed(2, 1, &["b"]), 0, &["a"])).await;
+    r.play(failed(3, 2, &["a", "b"])).await;
+    r.controlled(true).await;
+    r.rules_changed().await;
+    let told = r.told();
+    // The failure of `a` on main 1 is over. That on main 3 is another.
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].contains("Test b") && !told[0].contains("Test a"));
+    assert!(told[1].starts_with(&title(3, OF_TESTS)));
+    assert!(told[1].contains(&format!("Test a. {}", last(2))) && !told[1].contains("Test b"));
+}
+
+/// The step `name` failed too, in these tests.
+fn and_step(mut m: Message, name: &str, tests: &[&str]) -> Message {
+    let mut step = m.body["steps"][0].clone();
+    step["name"] = json!(name);
+    step["tests"]["failed"] = json!(tests.len());
+    m.body["steps"].as_array_mut().unwrap().push(step);
+    for test in tests {
+        let failure =
+            json!({"step":name,"name":test,"message":"assertion failed","start":0,"end":1});
+        m.body["tests"]["failures"]
+            .as_array_mut()
+            .unwrap()
+            .push(failure);
+    }
+    m
+}
+
+#[tokio::test]
+async fn a_cut_keeps_the_order_and_leaves_no_failing_step_without_its_new_test() {
+    // The long names fill the text but for some room, which differs each time.
+    for spare in (0..180).step_by(15) {
+        let r = Rig::new().await;
+        r.play(and_step(failed(1, 0, &[]), "later", &[])).await;
+        let mut names: Vec<_> = (0..7).map(|n| format!("{n}{}", "x".repeat(999))).collect();
+        names.push(format!("7{}", "x".repeat(470 + spare)));
+        names.push(format!("8{}", "y".repeat(900)));
+        names.push("9".into());
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let m = failed(2, names.len() as u64, &names);
+        r.play(and_step(m, "later", &["new"])).await;
+        let told = r.told().pop().unwrap();
+        assert!(told.chars().count() <= 8192);
+        let lines: Vec<_> = told.lines().collect();
+        // What comes after the first that has no room is left out too.
+        assert!(!told.contains("Test 9") && !told.contains("Step later"));
+        let tests = lines.iter().filter(|line| line.starts_with("  - ")).count();
+        assert!(tests == 7 || tests == 8, "{tests}");
+        let left = format!("Left out: {} of 13 entries.", 12 - tests);
+        assert_eq!(*lines.last().unwrap(), left);
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_failed_before_goes_with_its_first_new_test_or_not_at_all() {
+    let (mut with, mut without) = (0, 0);
+    for spare in (200..700).step_by(25) {
+        let r = Rig::new().await;
+        r.play(and_step(failed(1, 0, &[]), "later", &[])).await;
+        let mut names: Vec<_> = (0..7).map(|n| format!("{n}{}", "x".repeat(999))).collect();
+        names.push(format!("7{}", "x".repeat(spare)));
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let late = ["a".repeat(100), "b".repeat(900)];
+        let m = failed(2, names.len() as u64, &names);
+        r.play(and_step(m, "later", &[&late[0], &late[1]])).await;
+        let told = r.told().pop().unwrap();
+        assert!(told.chars().count() <= 8192);
+        assert_eq!(told.contains("Step later"), told.contains(&late[0]));
+        *(if told.contains("Step later") {
+            &mut with
+        } else {
+            &mut without
+        }) += 1;
+    }
+    assert!(with > 0 && without > 0, "{with} {without}");
+}
+
+#[tokio::test]
+async fn a_very_long_name_is_cut() {
+    let r = Rig::new().await;
+    r.play(failed(1, 2, &[&"a".repeat(9000), "b"])).await;
+    let told = r.told().pop().unwrap();
+    assert!(told.contains("a…. No earlier pass known.") && told.contains("Test b."));
+}
+
+#[tokio::test]
 async fn a_long_list_is_cut_between_entries_and_counted() {
     let r = Rig::new().await;
     let names: Vec<_> = (0..300).map(|n| format!("suite::cäse_{n:03}")).collect();
@@ -457,12 +713,30 @@ async fn a_result_of_a_task_or_of_another_sender_is_refused() {
     elsewhere.env.about = serde_json::from_value(json!({"repo":"other"})).unwrap();
     let mut foreign = built(1, false);
     foreign.env.sender = "tester.build-a".into();
+    let mut bare = built(1, false);
+    bare.env.sender = "builder".into();
+    let mut other_host = built(1, false);
+    other_host.env.sender = "builder.build-b".into();
+    let mut other_tester = passed(1);
+    other_tester.env.sender = "tester.test-b".into();
+    let mut other_checkout = built(1, false);
+    other_checkout.body["checkout_sha"] = json!(sha(2));
+    let mut unrun = given("builder/evt.builder.not_run.v2.examples/ok/main", 1);
+    unrun.body["checkout_sha"] = json!(sha(2));
     let mut running = built(1, false);
     running.body["steps"][0]["status"] = json!("running");
-    for (n, mut m) in [of_task, elsewhere, foreign, running]
-        .into_iter()
-        .enumerate()
-    {
+    let wrong = [
+        of_task,
+        elsewhere,
+        foreign,
+        bare,
+        other_host,
+        other_tester,
+        other_checkout,
+        unrun,
+        running,
+    ];
+    for (n, mut m) in wrong.into_iter().enumerate() {
         m.env.id = format!("wrong-{n}");
         inject(&r.p, &mut m);
         let done = r.d.handle(&r.ctx, &m).await;

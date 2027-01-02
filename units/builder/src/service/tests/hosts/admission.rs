@@ -690,6 +690,39 @@ async fn an_implementor_can_name_no_steps_and_keeps_to_the_test_slots() {
     service.stop().await.unwrap();
 }
 
+/// hgl-ai#8509: the rules of the host say which steps an author may name.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_the_rules_do_not_list_is_refused_by_its_name() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let service = site.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    let until = bridge.clock().now() + chrono::Duration::seconds(30);
+    let allow = |steps: Value| {
+        let section = json!({"author_steps":{LINUX:{"demo":steps}}});
+        let (rules, _) = crate::operating::Rules::parse(&section, LINUX).unwrap();
+        site.worker.lane.operating.set(rules);
+    };
+    let ask = async |name: &str| {
+        let mut ask = worker_iterate(FIRST, name, "impl", "implementor");
+        ask.body["steps"] = json!(["lint"]);
+        ask.body["worktree_trigger"] = "manual".into();
+        reply(bridge.request(ask, until).await).body
+    };
+    for (name, steps) in [("none", json!([])), ("other", json!(["fmt"]))] {
+        allow(steps);
+        let answer = ask(name).await;
+        assert_eq!(answer["state"], "refused", "{answer}");
+        assert!(answer["reason"].as_str().unwrap().contains("step lint"));
+    }
+    assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+    allow(json!(["lint"]));
+    let answer = ask("listed").await;
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    service.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gate() {
     let (memory, _) = fleet();

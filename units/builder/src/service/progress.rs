@@ -270,7 +270,7 @@ impl Worker {
         Ok(())
     }
     /// The record `name` of a pending build of this worker, as the hub has it.
-    async fn stated(&self, h: &dyn Hub, name: &str) -> Result<Doc> {
+    pub(super) async fn stated(&self, h: &dyn Hub, name: &str) -> Result<Doc> {
         let now = h.doc_get(name).await?.context("lost build record")?;
         self.check_owner(&now.value)?;
         ensure!(pending(&now.value), "the build has ended");
@@ -307,13 +307,11 @@ impl Worker {
         h: Bus,
         d: &mut Doc,
         job: Prepared,
+        usual: Option<u64>,
         cancel: Cancel,
     ) -> Result<Summary> {
         let r = &d.value;
         let lane = self.lane.clone();
-        let history = self.history(h.as_ref()).await?;
-        let usual = median(history.values().map(|doc| &doc.value), r, true);
-        drop(history);
         deadline::usual(usual);
         let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
@@ -404,6 +402,23 @@ impl Worker {
         Ok(summary)
     }
 }
+/// The passes here of the unit of `r`, of each recipe.
+pub(super) fn passes(history: &hgl_ai_kit::HeldDocs, r: &Value) -> Vec<Arc<Doc>> {
+    let passes = history.values().filter(|doc| timed(&doc.value, r));
+    passes.cloned().collect()
+}
+
+/// Whether `v` is a pass whose time tells something of `r`.
+fn timed(v: &Value, r: &Value) -> bool {
+    ["unit", "repo", "host", "platform", "arch"]
+        .iter()
+        .all(|k| v[*k] == r[*k])
+        && v["status"] == "pass"
+        && ["reused", "replaced", "without"]
+            .iter()
+            .all(|k| v[*k].is_null())
+}
+
 /// Median pass of this unit here, restricted to this recipe once it is known.
 pub(super) fn median<'a>(
     rows: impl Iterator<Item = &'a Value>,
@@ -411,18 +426,7 @@ pub(super) fn median<'a>(
     exact: bool,
 ) -> Option<u64> {
     let mut times: Vec<_> = rows
-        .filter(|v| {
-            v["unit"] == r["unit"]
-                && v["repo"] == r["repo"]
-                && v["host"] == r["host"]
-                && v["platform"] == r["platform"]
-                && v["arch"] == r["arch"]
-                && (!exact || v["recipe_rev"] == r["recipe_rev"])
-                && v["status"] == "pass"
-                && v["reused"].is_null()
-                && v["replaced"].is_null()
-                && v["without"].is_null()
-        })
+        .filter(|v| timed(v, r) && (!exact || v["recipe_rev"] == r["recipe_rev"]))
         .filter_map(|v| v["wall_ms"].as_u64())
         .collect();
     times.sort_unstable();

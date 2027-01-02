@@ -802,8 +802,6 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         }
         // dispatch/main_results.rs takes them. They are of no task.
         _ if main_results::of_main(m) => {
-            let unit = m.env.kind.split('.').nth(1).unwrap_or_default();
-            ensure!(sent_by(m, unit), "invalid sender of a main run");
             main_results::check(m)?;
             Ok(Fact::Other)
         }

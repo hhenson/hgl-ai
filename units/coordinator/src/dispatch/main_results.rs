@@ -7,6 +7,7 @@ use crate::schema::accepts;
 use hgl_ai_kit::{About, Draft, Time};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 
 const RULE: &str = "main-failure";
 
@@ -18,8 +19,12 @@ const TEXT: usize = 8192;
 /// How long an outcome and its decision stay on record. EVT keeps an event for 14 days.
 const KEEP_DAYS: i64 = 28;
 
-/// How many landings of a repository are kept to put its mains in order.
-const MAINS: usize = 1024;
+/// The longest name of a test in the text, in bytes, so that each entry fits.
+const NAME: usize = 1024;
+
+const BUILDS: &str = "doc.builder.build.";
+
+const LINES: &str = "doc.builder.main-line.";
 
 /// Whether this is an outcome of a run of `main`.
 pub(crate) fn of_main(m: &Message) -> bool {
@@ -32,13 +37,22 @@ pub(crate) fn of_main(m: &Message) -> bool {
     )
 }
 
-/// The contract's rules for the body and for the envelope (`main-envelope.v1`). The caller
-/// has checked the sender.
+/// The contract's rules for the body, the envelope (`main-envelope.v1`) and the sender, whose
+/// host the body names.
 pub(crate) fn check(m: &Message) -> Result<()> {
     let (env, b) = (&m.env, &m.body);
     ensure!(
         accepts(&format!("{}.v{}", env.kind, env.v), b) && b["repo"].as_str().is_some_and(is_repo),
         "invalid result of a main run"
+    );
+    let unit = env.kind.split('.').nth(1).unwrap_or_default();
+    ensure!(
+        b["host"].as_str() == env.sender.strip_prefix(&format!("{unit}.")),
+        "invalid sender of a main run"
+    );
+    ensure!(
+        unit != "builder" || b.get("checkout_sha").is_none_or(|sha| *sha == b["head"]),
+        "a main run has another checkout than its head"
     );
     let agrees = env.about.as_ref().is_none_or(|a| {
         a.issue.is_none()
@@ -53,39 +67,82 @@ pub(crate) fn check(m: &Message) -> Result<()> {
     Ok(())
 }
 
-/// The mains of a repository in the order in which they landed, oldest first. It begins
-/// with the first result of a main run.
-#[derive(Default, Serialize, Deserialize)]
-struct Mains {
-    through: Option<At>,
-    order: Vec<String>,
+/// The `main_place` of a build record: its places count on one line of main.
+#[derive(Clone, Serialize, Deserialize)]
+struct MainPlace {
+    line: String,
+    /// The tip of main at the admission, and its place.
+    tip: (String, u64),
+    /// None where the head came in by another parent of a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<u64>,
 }
 
-impl Mains {
-    fn key(repo: &str) -> Result<String> {
-        Ok(format!("doc.coordinator.main-order.{}", token(repo)?))
+/// A tested commit as its build record places it (`contracts/README.md`, "The place of a
+/// tested commit on main").
+#[derive(Clone, Serialize, Deserialize)]
+struct Tested {
+    head: String,
+    /// None where the record has no place, or a faulty one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<MainPlace>,
+}
+
+impl Tested {
+    /// `build` is the record of the build or its outcome.
+    fn new(head: &str, build: Option<&Value>) -> Self {
+        let place = build.and_then(|build| {
+            let place = &build["main_place"];
+            let main = build["main_head"].as_str()?;
+            let (own, tip) = (place["head"].as_u64(), place["main_head"].as_u64()?);
+            let sound = match own {
+                Some(own) if head == main => own == tip,
+                Some(own) => own < tip,
+                None => head != main,
+            };
+            sound.then_some(MainPlace {
+                line: place["line"].as_str()?.to_owned(),
+                tip: (main.to_owned(), tip),
+                head: own,
+            })
+        });
+        Self {
+            head: head.to_owned(),
+            place,
+        }
     }
 
-    /// Whether `head` landed before `than`. One that is not in the list landed before all
-    /// that are. Two that are not in it count in the order of their results.
-    fn older(&self, head: &str, than: &str) -> bool {
-        let place = |main: &str| self.order.iter().position(|known| known == main);
-        head != than && place(head) < place(than)
+    fn line(&self) -> Option<&str> {
+        self.place.as_ref().map(|place| place.line.as_str())
     }
 
-    fn landed(&mut self, at: At, mains: [Option<&str>; 2]) -> bool {
-        if self.through.is_some_and(|through| !at.newer(&through)) {
-            return false;
+    /// How it stands to `other` on main. None is unknown.
+    fn order(&self, other: &Self) -> Option<Ordering> {
+        let same = self.head == other.head;
+        let (Some(a), Some(b)) = (&self.place, &other.place) else {
+            return same.then_some(Ordering::Equal);
+        };
+        if a.line != b.line {
+            return same.then_some(Ordering::Equal);
         }
-        self.through = Some(at);
-        for main in mains.into_iter().flatten() {
-            if !self.order.iter().any(|known| known == main) {
-                self.order.push(main.to_owned());
-            }
+        let places = |of: &Self, place: &MainPlace| {
+            let own = place.head.map(|at| (of.head.clone(), at));
+            [Some(place.tip.clone()), own].into_iter().flatten()
+        };
+        // One place for two commits, or two places for one.
+        let clash = places(self, a).any(|x| places(other, b).any(|y| (x.0 == y.0) != (x.1 == y.1)));
+        if clash {
+            return None;
         }
-        let extra = self.order.len().saturating_sub(MAINS);
-        self.order.drain(..extra);
-        true
+        if same {
+            return Some(Ordering::Equal);
+        }
+        match (a.head, b.head) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            (None, Some(other)) if other >= a.tip.1 => Some(Ordering::Less),
+            (Some(own), None) if own >= b.tip.1 => Some(Ordering::Greater),
+            _ => None,
+        }
     }
 }
 
@@ -158,16 +215,28 @@ struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Failed {
     name: String,
-    new: bool,
+    /// The outcome with which the streak began that it had then.
+    streak: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     passed: Option<String>,
 }
 
 impl Step {
-    /// Take its row, `pass` or `fail`, with the names in `tests.failures` under it.
-    fn take(&mut self, row: &Value, listed: &[&str], head: &str, outcome: &str) -> Option<Entry> {
+    /// Take its row, `pass` or `fail`, with the names in `tests.failures` under it. Where
+    /// the order of this main is not `known`, a pass in it proves nothing of now.
+    fn take(
+        &mut self,
+        row: &Value,
+        listed: &[&str],
+        head: &str,
+        outcome: &str,
+        known: bool,
+    ) -> Option<Entry> {
         let name = row["name"].as_str().unwrap_or_default();
         let passes = row["status"] == "pass";
+        if passes && !known {
+            return None;
+        }
         // Under the step's own name the tester says that it could read no failed test.
         let failed: BTreeSet<&str> = listed.iter().copied().filter(|t| *t != name).collect();
         let new = if passes {
@@ -191,13 +260,17 @@ impl Step {
             if begins || new {
                 tests.push(Failed {
                     name: (*test).to_owned(),
-                    new: begins,
+                    streak: case
+                        .streak
+                        .as_ref()
+                        .map(|s| s.outcome.clone())
+                        .unwrap_or_default(),
                     passed: case.passed.clone(),
                 });
             }
         }
         let counts = &row["tests"];
-        if counts["failed"].as_u64() == Some(failed.len() as u64) {
+        if known && counts["failed"].as_u64() == Some(failed.len() as u64) {
             if passes && counts["skipped"] == 0 {
                 self.tests.retain(|test, _| failed.contains(test.as_str()));
                 self.all = Some(head.to_owned());
@@ -256,6 +329,9 @@ struct Told {
     sent: Option<Sent>,
 }
 
+/// What the first line says of a main whose order is unknown.
+const UNKNOWN: &str = " It is not known whether this main is older than the newest one judged.";
+
 fn last_pass(passed: Option<&String>) -> String {
     match passed {
         Some(main) => format!("Last known pass on {main}."),
@@ -264,20 +340,21 @@ fn last_pass(passed: Option<&String>) -> String {
 }
 
 impl Told {
-    fn new(m: &Message, build: bool, at: Time, entries: Vec<Entry>) -> Self {
+    fn new(m: &Message, build: bool, known: bool, at: Time, entries: Vec<Entry>) -> Self {
         let text = |field: &str| m.body[field].as_str().unwrap_or_default();
         let arch = match text("arch") {
             "aarch64" => "arm64",
             arch => arch,
         };
         let title = format!(
-            "[coord] Main failed: {} at {}, unit {}, {}-{arch}, {} {}.\n",
+            "[coord] Main failed: {} at {}, unit {}, {}-{arch}, {} {}.{}\n",
             text("repo"),
             text("head"),
             text("unit"),
             text("platform"),
             if build { "build" } else { "test run" },
             text("id"),
+            if known { "" } else { UNKNOWN },
         );
         Self {
             outcome: m.env.id.clone(),
@@ -305,8 +382,7 @@ impl Told {
             let new = entry.new;
             entry.tests.retain_mut(|test| {
                 let case = step.and_then(|s| s.tests.get(&test.name));
-                test.new &= case.is_some_and(|c| c.began_with(outcome));
-                test.new || new
+                case.is_some_and(|c| c.began_with(&test.streak)) && (new || test.streak == outcome)
             });
             new || !entry.tests.is_empty()
         });
@@ -315,46 +391,45 @@ impl Told {
 
     /// The text, cut between two entries where it is longer than `max` characters.
     fn text(&self, max: usize) -> String {
-        let blocks = self.entries.iter().map(|entry| {
+        // What stays together, with the number of its entries.
+        let mut parts: Vec<(String, usize)> = Vec::new();
+        for entry in &self.entries {
             let since = entry.since.as_ref();
             let since = since.map_or(String::new(), |main| format!(" Failing since {main}."));
             let passed = last_pass(entry.passed.as_ref());
-            let step = format!("- Step {}.{since} {passed}\n", entry.step);
-            let tests = entry.tests.iter().map(|test| {
+            parts.push((format!("- Step {}.{since} {passed}\n", entry.step), 1));
+            for (n, test) in entry.tests.iter().enumerate() {
                 let name = crate::redact::plain(&test.name);
-                format!("  - Test {name}. {}\n", last_pass(test.passed.as_ref()))
-            });
-            (step, tests.collect::<Vec<_>>())
-        });
-        let blocks: Vec<_> = blocks.collect();
-        let size = |line: &String| line.chars().count();
-        let lines = || {
-            blocks
-                .iter()
-                .flat_map(|(step, tests)| [step].into_iter().chain(tests))
-        };
-        let (title, all) = (size(&self.title), lines().count());
-        if title + lines().map(size).sum::<usize>() <= max {
-            return self.title.clone() + &lines().map(String::as_str).collect::<String>();
+                let name = crate::redact::bound(name, NAME);
+                let line = format!("  - Test {name}. {}\n", last_pass(test.passed.as_ref()));
+                match parts.last_mut() {
+                    // A step that failed before is there for its new tests alone.
+                    Some((step, entries)) if n == 0 && !entry.new => {
+                        step.push_str(&line);
+                        *entries += 1;
+                    }
+                    _ => parts.push((line, 1)),
+                }
+            }
+        }
+        let size = |text: &str| text.chars().count();
+        let all: usize = parts.iter().map(|(_, entries)| entries).sum();
+        let whole = self.title.clone() + &parts.iter().map(|(p, _)| p.as_str()).collect::<String>();
+        if size(&whole) <= max {
+            return whole;
         }
         let rest = |left: usize| format!("Left out: {left} of {all} entries.\n");
-        let mut room = max.saturating_sub(title + rest(all).len());
-        let mut fits = |line: &String| {
-            let fits = size(line) <= room;
-            room -= if fits { size(line) } else { 0 };
-            fits
-        };
-        let (mut text, mut shown) = (self.title.clone(), 0);
-        for (step, tests) in &blocks {
-            if !fits(step) {
-                continue;
-            }
-            for line in std::iter::once(step).chain(tests.iter().filter(|test| fits(test))) {
-                text.push_str(line);
-                shown += 1;
-            }
+        let mut room = max.saturating_sub(size(&self.title) + rest(all).len());
+        let (mut text, mut left) = (self.title.clone(), all);
+        for (part, entries) in &parts {
+            let Some(after) = room.checked_sub(size(part)) else {
+                break;
+            };
+            room = after;
+            text.push_str(part);
+            left -= entries;
         }
-        text + &rest(all - shown)
+        text + &rest(left)
     }
 
     fn about(&self) -> About {
@@ -385,19 +460,49 @@ impl Told {
     }
 }
 
+/// What is known of the builds or of the test runs of one platform of a unit.
+#[derive(Default, Serialize, Deserialize)]
+struct Results {
+    /// The newest main that was judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<Tested>,
+    #[serde(default)]
+    steps: Steps,
+}
+
+impl Results {
+    /// Whether the order of `tested` to the newest main judged is known. None is for one
+    /// that is older, which says nothing of how main stands. `current` is the line on which
+    /// main stands now: judging goes over to it from an earlier line.
+    fn judge(&mut self, tested: &Tested, current: Option<&str>) -> Option<bool> {
+        let Some(newest) = &self.newest else {
+            self.newest = Some(tested.clone());
+            return Some(true);
+        };
+        let order = tested.order(newest);
+        let on = |main: &Tested| current.is_some() && main.line() == current;
+        let moves = on(tested) && !on(newest);
+        if order == Some(Ordering::Less) {
+            return None;
+        }
+        let placed = order == Some(Ordering::Equal) && newest.place.is_none();
+        if moves || placed || order == Some(Ordering::Greater) {
+            self.newest = Some(tested.clone());
+        }
+        Some(moves || order.is_some())
+    }
+}
+
 /// The record of one platform of a unit.
 #[derive(Default, Serialize, Deserialize)]
 struct Target {
-    /// The newest main of which an outcome counted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    head: Option<String>,
     /// The outcomes that were read, by their `env.id`, and when.
     #[serde(default)]
     counted: BTreeMap<String, Time>,
     #[serde(default)]
-    build: Steps,
+    build: Results,
     #[serde(default)]
-    tests: Steps,
+    tests: Results,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     told: Vec<Told>,
 }
@@ -414,8 +519,23 @@ impl Target {
         ))
     }
 
+    fn results(&mut self, build: bool) -> &mut Results {
+        if build {
+            &mut self.build
+        } else {
+            &mut self.tests
+        }
+    }
+
     /// Take an outcome whose body the contract accepts.
-    fn take(&mut self, m: &Message, build: bool, mains: &Mains, now: Time) {
+    fn take(
+        &mut self,
+        m: &Message,
+        build: bool,
+        tested: &Tested,
+        current: Option<&str>,
+        now: Time,
+    ) {
         let b = &m.body;
         let old = now - chrono::Duration::days(KEEP_DAYS);
         self.counted.retain(|_, at| *at > old);
@@ -424,20 +544,9 @@ impl Target {
             told.at > old || sent.is_none_or(|sent| sent.note == Delivery::Pending)
         });
         self.counted.insert(m.env.id.clone(), now);
-        let head = b["head"].as_str().unwrap_or_default();
-        // A later main has been judged, and this one says nothing of how that stands.
-        if self
-            .head
-            .as_ref()
-            .is_some_and(|last| mains.older(head, last))
-        {
+        let results = self.results(build);
+        let Some(known) = results.judge(tested, current) else {
             return;
-        }
-        self.head = Some(head.to_owned());
-        let steps = if build {
-            &mut self.build
-        } else {
-            &mut self.tests
         };
         let failures = || b["tests"]["failures"].as_array().into_iter().flatten();
         let mut entries = Vec::new();
@@ -451,11 +560,11 @@ impl Target {
                 .filter(|f| f["step"] == name)
                 .filter_map(|f| f["name"].as_str())
                 .collect();
-            let step = steps.entry(name.to_owned()).or_default();
-            entries.extend(step.take(row, &listed, head, &m.env.id));
+            let step = results.steps.entry(name.to_owned()).or_default();
+            entries.extend(step.take(row, &listed, &tested.head, &m.env.id, known));
         }
         if !entries.is_empty() {
-            self.told.push(Told::new(m, build, now, entries));
+            self.told.push(Told::new(m, build, known, now, entries));
         }
     }
 
@@ -465,7 +574,7 @@ impl Target {
 
     /// Word what waits for its recipient, and drop what no longer fails.
     fn settle(&mut self, to: Option<&str>) {
-        let (build, tests) = (&self.build, &self.tests);
+        let (build, tests) = (&self.build.steps, &self.tests.steps);
         self.told.retain_mut(|told| {
             if told.sent.is_some() {
                 return true;
@@ -492,26 +601,32 @@ async fn controller(hub: &dyn Hub) -> Result<Option<String>> {
     })
 }
 
-impl Handling<'_> {
-    /// Keep the order of the mains of a repository that has had a main run.
-    pub(super) async fn main_landed(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
-        let Some(repo) = m.env.about.as_ref().and_then(|a| a.repo.as_deref()) else {
-            return Ok(());
-        };
-        let key = Mains::key(repo)?;
-        let Some((mut mains, revision)) = crate::evidence::recover::<Mains>(hub, &key).await?
-        else {
-            return Ok(());
-        };
-        let at = self.place_of(hub, m.place.seq).await?;
-        let merge = &m.body["merge"];
-        let named = ["merge_commit", "resulting_main"].map(|field| merge[field].as_str());
-        if mains.landed(at, named) {
-            crate::evidence::save(hub, &key, Some(revision), json!(mains)).await?;
-        }
-        Ok(())
+/// The tested commit of a checked outcome. The place of a test run is that of its build.
+async fn tested(hub: &dyn Hub, b: &Value, build: bool) -> Result<Tested> {
+    let head = b["head"].as_str().context("missing head")?;
+    if build {
+        return Ok(Tested::new(head, Some(b)));
     }
+    let id = b["build"].as_str().context("missing build")?;
+    let record = hub.doc_get(&format!("{BUILDS}{id}")).await?;
+    let record = record.map(|doc| doc.value).filter(|record| {
+        let same = ["repo", "head", "tree", "unit", "platform", "arch", "ask"];
+        record["id"] == id
+            && same.iter().all(|field| record[field] == b[field])
+            && accepts("main-build.v1", record)
+    });
+    Ok(Tested::new(head, record.as_ref()))
+}
 
+/// The line on which the main of a repository stands now.
+async fn current_line(hub: &dyn Hub, repo: &str) -> Result<Option<String>> {
+    let doc = hub.doc_get(&format!("{LINES}{}", token(repo)?)).await?;
+    Ok(doc
+        .filter(|doc| doc.value["repo"] == repo)
+        .and_then(|doc| doc.value["line"].as_str().map(str::to_owned)))
+}
+
+impl Handling<'_> {
     /// Take a checked outcome of a main run. Work that did not run is no result of the
     /// main: it begins no failure and ends none.
     pub(super) async fn main_result(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
@@ -521,15 +636,6 @@ impl Handling<'_> {
             "evt.tester.verdict" if b["status"] != "skipped" => false,
             _ => return Ok(()),
         };
-        let order = Mains::key(b["repo"].as_str().context("missing repo")?)?;
-        let mains = match crate::evidence::recover::<Mains>(hub, &order).await? {
-            Some((mains, _)) => mains,
-            None => {
-                let mains = Mains::default();
-                crate::evidence::save(hub, &order, None, json!(mains)).await?;
-                mains
-            }
-        };
         let key = Target::key(b)?;
         let (mut target, mut revision) = match crate::evidence::recover::<Target>(hub, &key).await?
         {
@@ -537,7 +643,14 @@ impl Handling<'_> {
             None => (Target::default(), None),
         };
         if !target.counted.contains_key(&m.env.id) {
-            target.take(m, build, &mains, hub.clock().now());
+            let tested = tested(hub, b, build).await?;
+            let newest = target.results(build).newest.as_ref();
+            let current = if newest.is_some_and(|newest| newest.line() != tested.line()) {
+                current_line(hub, b["repo"].as_str().context("missing repo")?).await?
+            } else {
+                None
+            };
+            target.take(m, build, &tested, current.as_deref(), hub.clock().now());
             if target.waits() {
                 target.settle(controller(hub).await?.as_deref());
             }

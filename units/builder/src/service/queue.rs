@@ -29,7 +29,7 @@ mod tests {
             let places = Places::new(2);
             if later == 2 {
                 let ranks = Order::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
-                places.configure(2, BTreeMap::new(), ranks);
+                places.configure(2, BTreeMap::new(), BTreeMap::new(), ranks);
             }
             let ask = |repo, n| places.build(places.number(), &gate(repo, n)).unwrap();
             let a: Vec<_> = (1..=24).map(|n| ask("a", n)).collect();
@@ -71,7 +71,7 @@ mod tests {
         {
             let places = Places::new(1);
             let ranks = Order::read(&section, "a").unwrap();
-            places.configure(1, BTreeMap::new(), ranks);
+            places.configure(1, BTreeMap::new(), BTreeMap::new(), ranks);
             let ask = |n, asked: &str| {
                 let mut r = gate("demo", n);
                 r["rank"] = json!({"class":"gate","asked":asked});
@@ -165,7 +165,12 @@ mod tests {
             "a",
         )
         .unwrap();
-        places.configure(2, BTreeMap::from([("demo".into(), 1)]), ranks);
+        places.configure(
+            2,
+            BTreeMap::from([("demo".into(), 1)]),
+            BTreeMap::new(),
+            ranks,
+        );
         let holder = places
             .build(
                 places.number(),
@@ -255,7 +260,7 @@ mod tests {
         }
         // The empty order keeps to arrival.
         let ranks = Order::read(&json!({"queue_order": {"a": []}}), "a").unwrap();
-        places.configure(1, BTreeMap::new(), ranks);
+        places.configure(1, BTreeMap::new(), BTreeMap::new(), ranks);
         let later = ask("later", "ready", 1, "20261218T100100Z");
         let earlier = ask("earlier", "ready", 2, "20261218T100000Z");
         assert!(earlier.take().is_none());
@@ -282,6 +287,7 @@ mod tests {
 pub(super) enum For {
     Slot,
     TestSlot,
+    NamedSlot,
     Tree(String),
     Activation,
     Inputs,
@@ -297,6 +303,8 @@ struct Build {
     id: String,
     repo: String,
     test_repo: Option<String>,
+    /// An implementor named its steps, so `author_step_slots` counts it too.
+    named: bool,
 }
 
 impl Build {
@@ -305,6 +313,7 @@ impl Build {
             id: id.into(),
             repo: r["repo"].as_str().unwrap_or_default().into(),
             test_repo: test_repo(r).map(str::to_owned),
+            named: request::author_names_steps(&r["asked"]["request"]),
         }
     }
 }
@@ -345,6 +354,8 @@ pub(super) struct Held {
     // Iterate counts are a subset of the host's places, including a draining predecessor.
     test_slots: BTreeMap<String, u32>,
     testing: BTreeMap<String, u32>,
+    /// Within those, for builds whose steps an implementor named. Without an entry: no limit.
+    named_slots: BTreeMap<String, u32>,
     /// The places that the builds of this builder have.
     used: usize,
     /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
@@ -393,15 +404,21 @@ impl Users {
 }
 
 impl Held {
-    fn capped(&self, ask: &Ask) -> bool {
+    /// The limit within the places that keeps `ask` from one.
+    fn cap(&self, ask: &Ask) -> Option<For> {
         let Ask::Build(_, build, _) = ask else {
-            return false;
+            return None;
         };
-        let Some(repo) = &build.test_repo else {
-            return false;
-        };
-        self.testing.get(repo).copied().unwrap_or(0)
+        let repo = build.test_repo.as_ref()?;
+        if self.testing.get(repo).copied().unwrap_or(0)
             >= self.test_slots.get(repo).copied().unwrap_or(0)
+        {
+            return Some(For::TestSlot);
+        }
+        let most = self.named_slots.get(repo).filter(|_| build.named)?;
+        let same = |b: &Build| b.named && b.test_repo.as_ref() == Some(repo);
+        let running = self.running.values().filter(|(_, b)| same(b)).count();
+        (running >= *most as usize).then_some(For::NamedSlot)
     }
 
     fn start(&mut self, rank: Rank, build: Build) -> u64 {
@@ -470,7 +487,7 @@ impl Held {
         };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree, _, gate) => {
-                !self.capped(ask)
+                self.cap(ask).is_none()
                     && !self.retiring.contains(tree)
                     && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
             }
@@ -510,8 +527,8 @@ impl Held {
                 deferred.push((*n, For::Tree(id.clone())));
             } else if after_activation(*n, ask) {
                 deferred.push((*n, For::Activation));
-            } else if self.capped(ask) {
-                deferred.push((*n, For::TestSlot));
+            } else if let Some(cap) = self.cap(ask) {
+                deferred.push((*n, cap));
             } else if let Ask::Build(tree, ..) = ask
                 && !starts.contains(n)
             {
@@ -786,6 +803,7 @@ impl Places {
             used: 0,
             test_slots: Default::default(),
             testing: Default::default(),
+            named_slots: Default::default(),
             stopped: 0,
             closed: false,
             first: First::Over,
@@ -804,17 +822,28 @@ impl Places {
 
     #[cfg(test)]
     pub(super) fn resize(&self, slots: u32, tests: BTreeMap<String, u32>) {
-        self.configure(slots, tests, Order::default());
+        self.configure(slots, tests, BTreeMap::new(), Order::default());
     }
 
-    pub(super) fn configure(&self, slots: u32, tests: BTreeMap<String, u32>, ranks: Order) {
+    pub(super) fn configure(
+        &self,
+        slots: u32,
+        tests: BTreeMap<String, u32>,
+        named: BTreeMap<String, u32>,
+        ranks: Order,
+    ) {
         self.0.send_if_modified(|held| {
             let limit = slots as isize;
-            if limit == held.limit && tests == held.test_slots && held.ranks == ranks {
+            if limit == held.limit
+                && tests == held.test_slots
+                && named == held.named_slots
+                && held.ranks == ranks
+            {
                 return false;
             }
             held.ranks = ranks;
             held.test_slots = tests;
+            held.named_slots = named;
             held.free += limit - held.limit;
             held.limit = limit;
             true
@@ -824,6 +853,11 @@ impl Places {
     /// How many TEST builds of `repo` may run at a time, by the figures in force.
     pub(super) fn test_slots(&self, repo: &str) -> u32 {
         self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
+    }
+
+    /// How many of them may have steps that an implementor named. `None`: no limit of its own.
+    pub(super) fn named_slots(&self, repo: &str) -> Option<u32> {
+        self.0.borrow().named_slots.get(repo).copied()
     }
 
     pub(super) fn counts(&self) -> (u32, usize, usize) {
@@ -1215,6 +1249,11 @@ impl Worker {
                 "waits for a TEST slot (builder.test_slots.{host}.{})",
                 r["repo"].as_str().unwrap_or_default()
             ),
+            (For::NamedSlot, _) => format!(
+                "waits for a slot for steps that an author names \
+                 (builder.author_step_slots.{host}.{})",
+                r["repo"].as_str().unwrap_or_default()
+            ),
             (For::Resume, _) => format!(
                 "waits until {host} starts builds again: it is drained, and \
                  `hgl-ai build override resume {host} --reason TEXT` ends that"
@@ -1491,7 +1530,7 @@ impl Worker {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
     /// End the build of an author that has waited for a place too long. `false`: it has not.
-    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+    pub(super) async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
         let Some(waited) = self.waited_out(h, &row.doc.value) else {
             return Ok(false);
         };
@@ -1587,7 +1626,13 @@ impl Worker {
             }
             // A producer needs the checkout and a slot too, so wait without them.
             if row.doc.value["unit"] == "release"
-                && let Some(input) = self.replaced_input(h, &row.doc.value).await?
+                && let Some(input) = listed!(
+                    self,
+                    h,
+                    row.doc,
+                    cancel,
+                    self.replaced_input(h, &row.doc.value)
+                )
             {
                 drop(peer_turn.take());
                 let ended = async {
@@ -1636,7 +1681,14 @@ impl Worker {
             // An input can have been replaced while this waited, and its new build needs
             // both of these.
             if row.doc.value["unit"] == "release"
-                && self.replaced_input(h, &row.doc.value).await?.is_some()
+                && listed!(
+                    self,
+                    h,
+                    row.doc,
+                    cancel,
+                    self.replaced_input(h, &row.doc.value)
+                )
+                .is_some()
             {
                 drop((tree, slot));
                 deadline::queued();
@@ -1648,8 +1700,11 @@ impl Worker {
                 row.doc.value["starting_unit"] = true.into();
                 self.save(h, row.doc).await?;
             }
+            // Whether the record says more than a queued build's may.
+            let mut stated = fleet;
             if fleet || row.doc.value["landing"].is_u64() {
-                let decision = self.unit_turn(h, row.doc).await?;
+                let (decision, waited) = self.listed_unit_turn(h, row.doc, cancel).await?;
+                stated |= waited;
                 row.doc
                     .value
                     .as_object_mut()
@@ -1697,7 +1752,7 @@ impl Worker {
                 }
             }
             if self.starts_none() {
-                if fleet {
+                if stated {
                     self.save(h, row.doc).await?;
                 }
                 return Ok(None);
@@ -1707,7 +1762,7 @@ impl Worker {
             let id = field(&row.doc.value, "id")?;
             if !self.live.take(id).context("cannot hold the build")? {
                 tracing::error!(%id, "another process of this host runs this queued build");
-                if fleet {
+                if stated {
                     self.save(h, row.doc).await?;
                 }
                 return Ok(None);

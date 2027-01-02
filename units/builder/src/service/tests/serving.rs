@@ -1,5 +1,6 @@
 //! The worker on a scripted hub, checkout, executor and clock.
 mod gates;
+mod listed;
 mod merged;
 mod newer;
 mod programs;
@@ -1570,7 +1571,8 @@ async fn release_git_runs_as_a_writer_after_the_hub_reads() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
+    let (cancel, told) = (Cancel::default(), tokio::sync::mpsc::unbounded_channel().0);
+    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job, &cancel, &told);
     stops_as_a_writer(&site, &site.script.release, resolve).await;
 }
 
