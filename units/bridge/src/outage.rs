@@ -14,6 +14,10 @@ use kit::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
 
+#[cfg(test)]
+#[path = "../tests/support/paging.rs"]
+mod paging;
+
 /// The loop and the renewals wait independently. A slow step is never
 /// restarted halfway through a delivery or an admission.
 pub(super) struct Step(Arc<Mutex<&'static str>>);
@@ -684,6 +688,7 @@ impl Hub for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paging::{PagedOnce, ScriptedRequest};
 
     #[tokio::test(start_paused = true)]
     async fn a_turn_admitted_after_the_warning_gets_the_extension() {
@@ -705,167 +710,88 @@ mod tests {
         renewal.await.unwrap();
     }
 
-    struct Stub {
-        inner: Arc<dyn Hub>,
-        fail_answer_once: Mutex<usize>,
-        fail_doc_keys_from: Mutex<usize>,
-        answer_once_calls: AtomicUsize,
-        doc_keys_from_calls: Mutex<Vec<(String, Option<String>)>>,
-    }
-
-    impl Stub {
-        fn new(inner: Arc<dyn Hub>, fail_answer_once: usize, fail_doc_keys_from: usize) -> Self {
-            Self {
-                inner,
-                fail_answer_once: Mutex::new(fail_answer_once),
-                fail_doc_keys_from: Mutex::new(fail_doc_keys_from),
-                answer_once_calls: AtomicUsize::new(0),
-                doc_keys_from_calls: Mutex::new(Vec::new()),
-            }
+    fn take_failure(left: &Mutex<usize>, what: &str) -> Result<()> {
+        let mut left = left.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: format!("{what}: away"),
+            });
         }
-
-        fn take_failure(left: &Mutex<usize>, what: &str) -> Result<()> {
-            let mut left = left.lock().unwrap();
-            if *left > 0 {
-                *left -= 1;
-                return Err(HubError::Unreachable {
-                    url: "memory".into(),
-                    reason: format!("{what}: away"),
-                });
-            }
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Hub for Stub {
-        fn identity(&self) -> &str {
-            self.inner.identity()
-        }
-        fn host(&self) -> Option<&str> {
-            self.inner.host()
-        }
-        fn clock(&self) -> Arc<dyn Clock> {
-            self.inner.clock()
-        }
-        async fn publish(&self, _: Draft) -> Result<SendReceipt> {
-            unimplemented!()
-        }
-        async fn send_note(&self, _: &str, _: Draft) -> Result<SendReceipt> {
-            unimplemented!()
-        }
-        async fn send_note_to(&self, _: &Seat, _: Draft) -> Result<SendReceipt> {
-            unimplemented!()
-        }
-        async fn request(&self, _: Draft, _: Time) -> Result<Answer> {
-            unimplemented!()
-        }
-        async fn requests(&self, unit: &str) -> Result<Deliveries> {
-            self.inner.requests(unit).await
-        }
-        async fn pass(&self, _: &Message, _: &str) -> Result<SendReceipt> {
-            unimplemented!()
-        }
-        async fn answer(&self, _: &Message, _: Value) -> Result<()> {
-            panic!("answer must not be called")
-        }
-        async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
-            self.answer_once_calls.fetch_add(1, Ordering::Relaxed);
-            Self::take_failure(&self.fail_answer_once, &request.env.kind)?;
-            self.inner.answer_once(request, body).await
-        }
-        async fn consume(&self, _: &str, _: &[String]) -> Result<Deliveries> {
-            unimplemented!()
-        }
-        async fn fetch(&self, _: &str) -> Result<Option<Message>> {
-            unimplemented!()
-        }
-        async fn settled(&self, _: &str, _: &str, _: &Place) -> Result<bool> {
-            unimplemented!()
-        }
-        async fn doc_get(&self, _: &str) -> Result<Option<Doc>> {
-            unimplemented!()
-        }
-        async fn doc_get_at(&self, _: &str, _: Revision) -> Result<Option<Doc>> {
-            unimplemented!()
-        }
-        async fn doc_create(&self, _: &str, _: Value) -> Result<Revision> {
-            unimplemented!()
-        }
-        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> Result<Revision> {
-            unimplemented!()
-        }
-        async fn doc_watch(&self, _: &str) -> Result<Revisions> {
-            unimplemented!()
-        }
-        async fn doc_keys(&self, _: &str) -> Result<Vec<String>> {
-            panic!("unpaged doc_keys must not be called")
-        }
-        async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
-            self.doc_keys_from_calls
-                .lock()
-                .unwrap()
-                .push((prefix.into(), from.map(str::to_owned)));
-            Self::take_failure(&self.fail_doc_keys_from, prefix)?;
-            Ok(KeyPart {
-                names: vec![from.unwrap_or(prefix).into()],
-                next: Some(format!("{prefix}next")),
-            })
-        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
     async fn answer_once_waits_out_an_outage_and_keeps_the_first_reply() {
-        let (memory, clock) = kit::hub::memory::MemoryHub::scripted();
-        let inner = Arc::new(memory.connect("bridge"));
-        let mut requests = inner.requests("bridge").await.unwrap();
-        let (mut env, body) = Draft::new("req.bridge.run", json!({}))
-            .id("req-once")
-            .stamp("operator", &clock);
-        let subject = "_INBOX.operator.req-once".to_string();
-        env.until = Some(clock.now() + chrono::Duration::minutes(1));
-        env.reply = Some(subject.clone());
-        let injected = Message {
-            env,
-            body,
-            place: Place::new("REQ", 0),
+        let scripted = ScriptedRequest::new().await;
+        let answer_once_calls = Arc::new(AtomicUsize::new(0));
+        let fail_answer_once = Arc::new(Mutex::new(1));
+        let paged = {
+            let calls = answer_once_calls.clone();
+            let failures = fail_answer_once.clone();
+            PagedOnce::on_calls(
+                scripted.inner.clone(),
+                move |request| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    take_failure(&failures, &request.env.kind)
+                },
+                |_, _| Ok(()),
+            )
         };
-        memory.inject(&injected.env.kind, injected.encode());
-        let delivery = requests.next().await.unwrap().unwrap();
-        let request = delivery.message.as_ref().unwrap();
-
-        let stub = Arc::new(Stub::new(inner, 1, 0));
-        let link = Link::new(stub.clone(), Default::default());
+        let link = Link::new(paged, Default::default());
         link.serves();
 
+        let request = scripted.request();
         let first = Reply::value(json!("first")).body(&request.env.id);
         let call = link.answer_once(request, first.clone());
         tokio::pin!(call);
         assert!(futures::poll!(&mut call).is_pending());
-        assert_eq!(stub.answer_once_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(answer_once_calls.load(Ordering::Relaxed), 1);
 
-        clock.advance(tuning::Shown::default().tuning().hub_retry());
+        scripted
+            .clock
+            .advance(tuning::Shown::default().tuning().hub_retry());
         call.await.unwrap();
-        assert_eq!(stub.answer_once_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(answer_once_calls.load(Ordering::Relaxed), 2);
 
         let second = Reply::value(json!("second")).body(&request.env.id);
         link.answer_once(request, second).await.unwrap();
-        assert_eq!(memory.take_reply(&subject).unwrap().body, first);
-        delivery.ack().await.unwrap();
+        assert_eq!(
+            scripted.memory.take_reply(&scripted.subject).unwrap().body,
+            first
+        );
+        scripted.delivery.ack().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn doc_keys_from_forwards_paging_and_waits_out_an_outage() {
         let (memory, clock) = kit::hub::memory::MemoryHub::scripted();
         let inner = Arc::new(memory.connect("bridge.one"));
-        let stub = Arc::new(Stub::new(inner, 0, 1));
-        let link = Link::new(stub.clone(), Default::default());
+        let doc_keys_from_calls = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let fail_doc_keys_from = Arc::new(Mutex::new(1));
+        let paged = {
+            let calls = doc_keys_from_calls.clone();
+            let failures = fail_doc_keys_from.clone();
+            PagedOnce::on_calls(
+                inner,
+                |_| Ok(()),
+                move |prefix, from| {
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push((prefix.into(), from.map(str::to_owned)));
+                    take_failure(&failures, prefix)
+                },
+            )
+        };
+        let link = Link::new(paged, Default::default());
         link.serves();
 
         let call = link.doc_keys_from("doc.demo.", Some("doc.demo.b"));
         tokio::pin!(call);
         assert!(futures::poll!(&mut call).is_pending());
-        assert_eq!(stub.doc_keys_from_calls.lock().unwrap().len(), 1);
+        assert_eq!(doc_keys_from_calls.lock().unwrap().len(), 1);
 
         clock.advance(tuning::Shown::default().tuning().hub_retry());
         let part = call.await.unwrap();
@@ -877,7 +803,7 @@ mod tests {
             }
         );
         assert_eq!(
-            *stub.doc_keys_from_calls.lock().unwrap(),
+            *doc_keys_from_calls.lock().unwrap(),
             vec![
                 ("doc.demo.".into(), Some("doc.demo.b".into())),
                 ("doc.demo.".into(), Some("doc.demo.b".into())),

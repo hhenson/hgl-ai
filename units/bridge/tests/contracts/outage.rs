@@ -1,6 +1,7 @@
 //! A hub that goes away under a control seat (#3021): the seat loop waits up
 //! to its lease deadline, and past it the service ends in the loop's error.
 use super::*;
+use crate::paging::{PagedOnce, ScriptedRequest};
 use hgl_ai_kit::hub::{self, Acker, KeyPart, Revision, Revisions, Seat, SendReceipt};
 use hgl_ai_kit::{Answer, Deliveries, Delivery, Doc, Hub, HubError, Time};
 use std::sync::{Arc, Mutex};
@@ -352,116 +353,21 @@ impl Hub for Away {
     }
 }
 
-/// A hub over [`MemoryHub`] whose `doc_keys_from` returns a paged part and refuses `doc_keys`.
-pub(crate) struct PagedOnce {
-    inner: Arc<dyn Hub>,
-}
-
-impl PagedOnce {
-    pub(crate) fn new(inner: Arc<dyn Hub>) -> Arc<Self> {
-        Arc::new(Self { inner })
-    }
-}
-
-#[async_trait::async_trait]
-impl Hub for PagedOnce {
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn host(&self) -> Option<&str> {
-        self.inner.host()
-    }
-    fn clock(&self) -> Arc<dyn Clock> {
-        self.inner.clock()
-    }
-    async fn publish(&self, _: Draft) -> hub::Result<SendReceipt> {
-        unimplemented!()
-    }
-    async fn send_note(&self, _: &str, _: Draft) -> hub::Result<SendReceipt> {
-        unimplemented!()
-    }
-    async fn send_note_to(&self, _: &Seat, _: Draft) -> hub::Result<SendReceipt> {
-        unimplemented!()
-    }
-    async fn request(&self, _: Draft, _: Time) -> hub::Result<Answer> {
-        unimplemented!()
-    }
-    async fn requests(&self, unit: &str) -> hub::Result<Deliveries> {
-        self.inner.requests(unit).await
-    }
-    async fn pass(&self, _: &Message, _: &str) -> hub::Result<SendReceipt> {
-        unimplemented!()
-    }
-    async fn answer(&self, _: &Message, _: Value) -> hub::Result<()> {
-        panic!("answer must not be called")
-    }
-    async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
-        self.inner.answer_once(request, body).await
-    }
-    async fn consume(&self, _: &str, _: &[String]) -> hub::Result<Deliveries> {
-        unimplemented!()
-    }
-    async fn fetch(&self, _: &str) -> hub::Result<Option<Message>> {
-        unimplemented!()
-    }
-    async fn settled(&self, _: &str, _: &str, _: &Place) -> hub::Result<bool> {
-        unimplemented!()
-    }
-    async fn doc_get(&self, _: &str) -> hub::Result<Option<Doc>> {
-        unimplemented!()
-    }
-    async fn doc_get_at(&self, _: &str, _: Revision) -> hub::Result<Option<Doc>> {
-        unimplemented!()
-    }
-    async fn doc_create(&self, _: &str, _: Value) -> hub::Result<Revision> {
-        unimplemented!()
-    }
-    async fn doc_update(&self, _: &str, _: Value, _: Revision) -> hub::Result<Revision> {
-        unimplemented!()
-    }
-    async fn doc_watch(&self, _: &str) -> hub::Result<Revisions> {
-        unimplemented!()
-    }
-    async fn doc_keys(&self, _: &str) -> hub::Result<Vec<String>> {
-        panic!("unpaged doc_keys must not be called")
-    }
-    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> hub::Result<KeyPart> {
-        Ok(KeyPart {
-            names: vec![from.unwrap_or(prefix).into()],
-            next: Some(format!("{prefix}next")),
-        })
-    }
-}
-
 pub(crate) async fn check_forwarded_once_and_paging(
     wrap: impl FnOnce(Arc<dyn Hub>) -> Arc<dyn Hub>,
 ) {
-    use futures::StreamExt;
-    let (memory, clock) = MemoryHub::scripted();
-    let inner = Arc::new(memory.connect("bridge"));
-    let mut requests = inner.requests("bridge").await.unwrap();
-    let (mut env, body) = Draft::new("req.bridge.run", json!({}))
-        .id("req-once")
-        .stamp("operator", &clock);
-    let subject = "_INBOX.operator.req-once".to_string();
-    env.until = Some(clock.now() + chrono::Duration::minutes(1));
-    env.reply = Some(subject.clone());
-    let injected = Message {
-        env,
-        body,
-        place: Place::new("REQ", 0),
-    };
-    memory.inject(&injected.env.kind, injected.encode());
-    let delivery = requests.next().await.unwrap().unwrap();
-    let request = delivery.message.as_ref().unwrap();
-
-    let wrapped = wrap(PagedOnce::new(inner));
+    let scripted = ScriptedRequest::new().await;
+    let wrapped = wrap(PagedOnce::new(scripted.inner.clone()));
+    let request = scripted.request();
     let first = kit::Reply::value(json!("first")).body(&request.env.id);
     let second = kit::Reply::value(json!("second")).body(&request.env.id);
     wrapped.answer_once(request, first.clone()).await.unwrap();
     wrapped.answer_once(request, second).await.unwrap();
-    assert_eq!(memory.take_reply(&subject).unwrap().body, first);
-    delivery.ack().await.unwrap();
+    assert_eq!(
+        scripted.memory.take_reply(&scripted.subject).unwrap().body,
+        first
+    );
+    scripted.delivery.ack().await.unwrap();
 
     let part = wrapped
         .doc_keys_from("doc.demo.", Some("doc.demo.b"))
