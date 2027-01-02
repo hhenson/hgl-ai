@@ -91,6 +91,15 @@ async fn start(hub: &MemoryHub, unit: Keyed) -> Running {
         .unwrap()
 }
 
+async fn start_jammed() -> (MemoryHub, Keyed, Running) {
+    let (hub, _) = MemoryHub::scripted();
+    hub.only("req.worker.override", &["operator"]);
+    let unit = Keyed::default();
+    unit.jammed.store(true, Ordering::SeqCst);
+    let running = start(&hub, unit.clone()).await;
+    (hub, unit, running)
+}
+
 async fn send(hub: &MemoryHub, kind: &str, id: &str, body: Value) -> crate::Place {
     hub.connect("worker")
         .publish(Draft::new(kind, body).id(id))
@@ -253,12 +262,7 @@ async fn shared_lane_hold_blocks_keyed_lanes_until_resolved() {
 
 #[tokio::test]
 async fn skip_and_unskip_act_on_a_held_lane_entry() {
-    let (hub, _) = MemoryHub::scripted();
-    hub.only("req.worker.override", &["operator"]);
-    let unit = Keyed::default();
-    unit.jammed.store(true, Ordering::SeqCst);
-    let mut running = start(&hub, unit.clone()).await;
-
+    let (hub, unit, mut running) = start_jammed().await;
     send(
         &hub,
         "evt.worker.task",

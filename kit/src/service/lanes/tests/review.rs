@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::json;
 
-use super::{Keyed, ask, health_check, send, start};
+use super::{Keyed, ask, health_check, send, start, start_jammed};
 use crate::clock::Clock as _;
 use crate::hub::memory::{Ev, MemoryHub};
 use crate::hub::{Answer, Draft, Hub};
@@ -130,12 +130,7 @@ async fn cut_skip_and_crash(
 #[tokio::test]
 async fn skip_by_lane_key_and_entry_replay_and_past_stuck() {
     // 1. Skip by lane key on a held Cause::Message writes an aside and allows unskip.
-    let (hub, _) = MemoryHub::scripted();
-    hub.only("req.worker.override", &["operator"]);
-    let unit = Keyed::default();
-    unit.jammed.store(true, Ordering::SeqCst);
-    let mut running = start(&hub, unit.clone()).await;
-
+    let (hub, unit, mut running) = start_jammed().await;
     send(
         &hub,
         "evt.worker.task",
