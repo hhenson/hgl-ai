@@ -230,6 +230,7 @@ impl Live {
         Ok(true)
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     /// A sweep after restart can have no original build lock. Cover its
     /// filesystem work too, without releasing an active job's lock.
     pub fn recovery<'a>(&'a self, id: &'a str) -> io::Result<impl Drop + 'a> {
@@ -276,6 +277,7 @@ impl Live {
         drop(self.own().builds.remove(id).expect("it is held"));
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     /// What other processes hold now, and which of them are gone. The file of a build that
     /// nobody holds is removed, unless its process still held its own file: the system lets
     /// the files of a killed process go one after the other, and the look can come between.
@@ -336,6 +338,7 @@ impl Live {
         }
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     /// Wait until the process whose file has the name `process` is gone.
     pub async fn ended(&self, process: &str) -> io::Result<()> {
         // From a file, so not every name is a process's.
