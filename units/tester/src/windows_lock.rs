@@ -2,7 +2,7 @@
 //! from run and pool records so readers can inspect them while held.
 use hgl_ai_kit::windows::{Directory, Lock};
 use std::{
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -66,12 +66,6 @@ impl FileLock {
         let name = self.path.file_name().unwrap().to_str().unwrap();
         let mut file = self.parent.lock_file(name, false)?;
         file.set_len(0)?;
-        file.write_all(bytes)
-    }
-    pub fn append(&self, bytes: &[u8]) -> io::Result<()> {
-        let name = self.path.file_name().unwrap().to_str().unwrap();
-        let mut file = self.parent.lock_file(name, false)?;
-        file.seek(SeekFrom::End(0))?;
         file.write_all(bytes)
     }
     pub fn is_at(&self, path: &Path) -> bool {
