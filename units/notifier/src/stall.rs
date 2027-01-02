@@ -46,6 +46,7 @@ const GB: u64 = 1_000_000_000;
 pub(crate) const BUCKET: &str = "bucket_size";
 pub(crate) const HUB_STORE: &str = "hub_store";
 pub(crate) const TRAIN_HELD: &str = "train_held";
+pub(crate) const WAIT_OVERDUE: &str = "wait_overdue";
 /// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
 const BUCKET_EVERY_SECS: u64 = 86_400;
 /// The watcher counts from its own clock, so its repeat can come this much early.
@@ -54,9 +55,9 @@ const BUCKET_EARLY_SECS: u64 = 60;
 /// Core short scalar identifiers retained alongside fields explicitly named in
 /// `doc.rules.urgent`, so rule narrowing (e.g. filtering by `level`, `host`, `on`, or
 /// `target`) keeps working while unrelated or arbitrary extra fields stay bounded out.
-const CORE_FIELDS: [&str; 15] = [
+const CORE_FIELDS: [&str; 16] = [
     "kind", "level", "on", "target", "host", "repo", "platform", "role", "state", "problem",
-    "schedule", "seat", "builder", "priority", "unit",
+    "schedule", "seat", "builder", "priority", "unit", "cause",
 ];
 
 /// Current state backing an active stall, checked on `watch` ticks so reminders rely on
@@ -352,6 +353,9 @@ impl Ledger {
             superseded: None,
         };
         let base = key(&msg.body);
+        if msg.body["key"].as_str().is_some_and(|k| !k.is_empty()) {
+            return single(base);
+        }
         let Some(wait) = ReaderWait::of(&msg.body) else {
             return single(base);
         };
@@ -498,10 +502,9 @@ pub(crate) fn gate_ids(b: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What the schemas from v6 on cannot say (`contracts/README.md`). An older version has none
-/// of it.
+/// What the schemas from v9 on cannot say (`contracts/README.md`). v2 has none of it.
 pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
-    if msg.env.v < 6 {
+    if msg.env.v < 9 {
         return Ok(());
     }
     let b = &msg.body;
@@ -566,6 +569,36 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
             }
             if parse_stamp(text(b, "since")).is_none() {
                 return Err("since is no time");
+            }
+        }
+        WAIT_OVERDUE => {
+            let Some(item) = b["item"].as_object().filter(|m| m.len() == 1) else {
+                return Err("item must have one key");
+            };
+            let unit = text(b, "unit");
+            let Some(rest) = text(b, "key")
+                .strip_prefix("wait:")
+                .and_then(|s| s.strip_prefix(unit))
+                .and_then(|s| s.strip_prefix(':'))
+                .filter(|s| !s.is_empty())
+            else {
+                return Err("key does not match unit");
+            };
+            if let Some(expected) = wait_item_key(item)
+                && rest != expected
+            {
+                return Err("key does not match item");
+            }
+            if text(b, "cause") != "unnamed"
+                && b["owed_by"].as_object().is_none_or(|m| m.len() != 1)
+            {
+                return Err("owed_by must have one key");
+            }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
+            if b.get("until").is_some() && parse_stamp(text(b, "until")).is_none() {
+                return Err("until is no time");
             }
         }
         _ => {}
@@ -886,7 +919,11 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
         });
         return seen.await.map(drop);
     }
-    let reader_wait = ReaderWait::of(&msg.body);
+    let reader_wait = msg.body["key"]
+        .as_str()
+        .is_none_or(str::is_empty)
+        .then(|| ReaderWait::of(&msg.body))
+        .flatten();
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
         Some(_) if matches!(target, StateTarget::TrainHeld { .. }) => true,
@@ -1945,6 +1982,33 @@ pub fn about(msg: &Message) -> Option<About> {
             ..About::default()
         });
     }
+    if text(b, "kind") == WAIT_OVERDUE {
+        let item = &b["item"];
+        if let (Some(repo), Some(issue)) = (
+            item["task"]["repo"].as_str(),
+            item["task"]["issue"].as_u64(),
+        ) {
+            return Some(About {
+                repo: bound_opt(Some(repo), 128),
+                issue: Some(issue),
+                ..About::default()
+            });
+        }
+        if let (Some(repo), Some(pr)) = (item["pull"]["repo"].as_str(), item["pull"]["pr"].as_u64())
+        {
+            return Some(About {
+                repo: bound_opt(Some(repo), 128),
+                pr: Some(pr),
+                ..About::default()
+            });
+        }
+        if let Some(repo) = item["pass"]["repo"].as_str() {
+            return Some(About {
+                repo: bound_opt(Some(repo), 128),
+                ..About::default()
+            });
+        }
+    }
     msg.env.about.as_ref().map(strip_about)
 }
 
@@ -1999,11 +2063,15 @@ fn seat_parts_display(v: &Value) -> String {
 }
 
 /// Canonical deduplication key for an `evt.watcher.stall` body, naming the stalled thing
-/// rather than moving counters or event ids. Includes `since` for `ready_stalled` and
-/// `reader_stopped` and `not_run_wait` build/run so a fresh wait alerts immediately;
-/// gate stalls key by `(repo, pr, head, main)` and track `named_ids`. `turns_at_limit` keys
-/// by the turn that reached the number.
+/// rather than moving counters or event ids. From v10 on, uses the event's own `key`.
+/// For earlier versions, includes `since` for `ready_stalled`, `reader_stopped` and
+/// `not_run_wait` build/run so a fresh wait alerts immediately; gate stalls key by
+/// `(repo, pr, head, main)` and track `named_ids`; `turns_at_limit` keys by the turn that
+/// reached the number.
 pub fn key(b: &Value) -> String {
+    if let Some(k) = b["key"].as_str().filter(|k| !k.is_empty()) {
+        return short(k.to_owned());
+    }
     let raw = match text(b, "kind") {
         "nightly" => format!(
             "nightly:{}:{}:{}:{}",
@@ -2167,12 +2235,20 @@ pub(crate) fn reminder_title(detail: &str, suffix: Option<&str>, max: usize) -> 
     }
 }
 
-/// Optional un-truncated suffix line for a stall event body (currently `train_held`'s command).
+/// Optional un-truncated suffix line for a stall event body (`train_held`'s command or
+/// `wait_overdue`'s `way`).
 pub(crate) fn suffix_for(b: &Value) -> Option<String> {
-    (text(b, "kind") == TRAIN_HELD).then(|| {
-        let command = hgl_ai_kit::redact::redact(text(b, "command"));
-        format!("To go on: {command}")
-    })
+    match text(b, "kind") {
+        TRAIN_HELD => {
+            let command = hgl_ai_kit::redact::redact(text(b, "command"));
+            Some(format!("To go on: {command}"))
+        }
+        WAIT_OVERDUE => b["way"].as_str().map(|way| {
+            let way = shown(way, usize::MAX);
+            format!("To go on: {way}")
+        }),
+        _ => None,
+    }
 }
 
 /// Human-readable one-line title for an `evt.watcher.stall` body (before masking/cutting).
@@ -2185,7 +2261,7 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 /// `turns_at_limit` or the streams of `hub_store` do not fit there, they follow whole on a line
 /// of their own, as many as a channel takes with `link` and the longest message of the deputy.
 /// The rest is counted, for tasks with the command that shows all. The command of a `train_held`
-/// has its own line, whole.
+/// or `way` of a `wait_overdue` has its own line, whole.
 pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
     let line = title(on, b, repeat);
     let (field, heading, show, all): (_, _, fn(&Value) -> String, _) = match text(b, "kind") {
@@ -2193,6 +2269,12 @@ pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str)
             // One line by its schema. Its spaces can be part of an argument.
             let command = hgl_ai_kit::redact::redact(text(b, "command"));
             return format!("{}\nTo go on: {command}", shown(&line, max));
+        }
+        WAIT_OVERDUE => {
+            return match suffix_for(b) {
+                Some(suffix) => format!("{}\n{suffix}", shown(&line, max)),
+                None => shown(&line, max),
+            };
         }
         "turns_at_limit" => {
             let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
@@ -2479,7 +2561,79 @@ fn detail(on: &str, b: &Value) -> String {
         TRAIN_HELD => train_held_detail(b),
         BUCKET => bucket_detail(b),
         HUB_STORE => hub_store(b),
+        WAIT_OVERDUE => wait_overdue_detail(b),
         other => format!("{other} on {on}"),
+    }
+}
+
+fn wait_item_key(item: &serde_json::Map<String, Value>) -> Option<String> {
+    let (kind, v) = item.iter().next()?;
+    match kind.as_str() {
+        "task" => Some(format!(
+            "task.{}.{}",
+            key_token(text(v, "repo")).ok()?,
+            v["issue"].as_u64()?
+        )),
+        "pull" => Some(format!(
+            "pull.{}.{}",
+            key_token(text(v, "repo")).ok()?,
+            v["pr"].as_u64()?
+        )),
+        "message" => Some(format!("message.{}", key_token(text(v, "id")).ok()?)),
+        "pass" => Some(format!("pass.{}", key_token(text(v, "repo")).ok()?)),
+        _ => None,
+    }
+}
+
+fn wait_item_display(item: &Value) -> String {
+    let Some((kind, v)) = item.as_object().and_then(|m| m.iter().next()) else {
+        return "other".into();
+    };
+    match kind.as_str() {
+        "task" => format!("{}#{}", text(v, "repo"), num(v, "issue")),
+        "pull" => format!("{}#{}", text(v, "repo"), num(v, "pr")),
+        "message" => format!("message {}", text(v, "id")),
+        "pass" => format!("pass {}", text(v, "repo")),
+        _ => "other".into(),
+    }
+}
+
+fn wait_debtor_display(owed_by: &Value) -> String {
+    let Some((kind, v)) = owed_by.as_object().and_then(|m| m.iter().next()) else {
+        return "other".into();
+    };
+    match kind.as_str() {
+        "unit" => match v["host"].as_str() {
+            Some(host) if !host.is_empty() => format!("{} on {host}", text(v, "name")),
+            _ => text(v, "name").to_owned(),
+        },
+        "seat" => seat_parts_display(v),
+        "owner" => "owner".into(),
+        "operator" => "operator".into(),
+        _ => "other".into(),
+    }
+}
+
+fn wait_overdue_detail(b: &Value) -> String {
+    let item = wait_item_display(&b["item"]);
+    if text(b, "cause") == "unnamed" {
+        return format!(
+            "{item} ({}) has no wait record since {}",
+            text(b, "unit"),
+            text(b, "since")
+        );
+    }
+    let debtor = wait_debtor_display(&b["owed_by"]);
+    let timing = match text(b, "cause") {
+        "old" => format!("since {}", text(b, "since")),
+        _ => format!("due {}", text(b, "until")),
+    };
+    match b["says"].as_str() {
+        Some(says) if !says.is_empty() => format!("{says} (owed by {debtor}, {timing})"),
+        _ => format!(
+            "{item} waiting on {} (owed by {debtor}, {timing})",
+            text(b, "on")
+        ),
     }
 }
 
@@ -2751,6 +2905,23 @@ mod tests {
             "build_id": "20261218-164830-8a0f32", "since": "20261218T170000Z"
         });
         assert_ne!(key(&build1), key(&build2));
+
+        let with_key = json!({
+            "kind": "wait_overdue",
+            "key": "wait:coordinator:task.demo.12",
+            "unit": "coordinator",
+            "item": { "task": { "repo": "demo", "issue": 12 } },
+            "cause": "unnamed",
+            "since": "20270102T113000Z"
+        });
+        assert_eq!(key(&with_key), "wait:coordinator:task.demo.12");
+        let v10_disk = json!({
+            "kind": "disk",
+            "key": "disk:host-a:critical",
+            "host": "host-a",
+            "level": "critical"
+        });
+        assert_eq!(key(&v10_disk), "disk:host-a:critical");
     }
 
     #[test]
