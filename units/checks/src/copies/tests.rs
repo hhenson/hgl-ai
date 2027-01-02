@@ -470,3 +470,18 @@ fn a_run_that_passes_says_what_it_reads() {
     );
     assert_eq!(done.value["reads"]["new-copy"], serde_json::json!(["rust"]));
 }
+
+#[test]
+fn a_production_copy_past_many_test_places_still_fails() {
+    let block = steps(0..10);
+    let tests: String = (0..MANY)
+        .map(|n| format!("fn test_{n}() {{\n{block}    unique_{n}();\n}}\n"))
+        .collect();
+    let base_a = format!("#[cfg(test)]\nmod tests {{\n{tests}}}\nfn prod() {{\n{block}}}\n");
+    let copy_b = format!("fn prod_copy() {{\n{block}}}\n");
+    let told = found(&[(A, &base_a)], &[(A, &base_a), (B, &copy_b)]);
+    let [(file, _, advisory, _)] = &told[..] else {
+        panic!("{told:?}");
+    };
+    assert_eq!((file.as_str(), *advisory), (B, false));
+}

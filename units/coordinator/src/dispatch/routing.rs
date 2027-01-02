@@ -566,6 +566,14 @@ impl Routing {
         }
     }
 
+    /// The bindings that the outstanding review and send-back choices name.
+    pub(super) fn reviewers(&self) -> impl Iterator<Item = &Binding> {
+        [&self.review, &self.sendback]
+            .into_iter()
+            .flatten()
+            .filter_map(|order| order.intent.reviewer.as_ref().map(|(_, binding)| binding))
+    }
+
     /// Binds whose outcome is not on record, each with the decision that
     /// records it: a review's, and that of an implementor who takes over a
     /// pin update.

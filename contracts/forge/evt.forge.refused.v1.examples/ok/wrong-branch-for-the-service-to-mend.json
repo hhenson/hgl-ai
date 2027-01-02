@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "refused-8865-7c1e",
+    "kind": "evt.forge.refused",
+    "v": 1,
+    "time": "20270102T101500Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+      "pr": 40
+    }
+  },
+  "body": {
+    "ready": "ready-8865-7c1e",
+    "cause": "branch",
+    "expected_branch": "v3/q12-task",
+    "to": "worker",
+    "line": "the task's branch is v3/q12-task, not q12-assign: the service will mend the clean copy and send the Ready again"
+  }
+}

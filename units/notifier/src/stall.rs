@@ -1165,7 +1165,8 @@ fn open_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> 
 /// Active `ready_stalled` wait backing `on` (`"review"` or `"landing"`), matching
 /// `watcher`'s `check_ready_stalled` precedence between `doc.state.task` and `doc.state.pr`.
 fn ready_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
-    let gate = open_wait(pr, task, "gate");
+    let gate = open_wait(pr, task, "gate")
+        .or_else(|| (pr["waits"]["on"] == "gate").then_some(&pr["waits"]));
     match on {
         "review" => gate
             .is_none()
@@ -1226,36 +1227,66 @@ async fn pr_task(hub: &dyn Hub, pr: &Value, head: &str) -> PrTask {
         };
     }
     let prefix = format!("doc.state.task.{repo_key}.");
-    let mut keys = match hub.doc_keys(&prefix).await {
-        Ok(keys) => keys,
-        Err(why) => {
-            tracing::warn!(prefix, "could not list PR task state: {why}");
-            return PrTask::Uncertain;
-        }
-    };
-    keys.sort();
+    let mut from: Option<String> = None;
     let mut matched = None;
-    for key in keys {
-        match hub.doc_get(&key).await {
-            Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
-                if task_matches_pr(&doc.value, repo, number, head, None) {
-                    matched = Some(doc.value);
+    loop {
+        let part = match hub.doc_keys_from(&prefix, from.as_deref()).await {
+            Ok(part) => part,
+            Err(why) => {
+                tracing::warn!(prefix, "could not list PR task state: {why}");
+                return PrTask::Uncertain;
+            }
+        };
+        let mut keys = part.names;
+        keys.sort();
+        for key in keys {
+            match hub.doc_get(&key).await {
+                Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
+                    if task_matches_pr(&doc.value, repo, number, head, None) {
+                        matched = Some(doc.value);
+                    }
+                }
+                Ok(Some(_)) => {
+                    // Without `pr.task.issue`, any invalid or unreadable task in the repo could
+                    // carry this PR number and head (matching `watcher`'s uncertainty scope).
+                    tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
+                    return PrTask::Uncertain;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    tracing::warn!(doc = key, "could not read PR task state: {why}");
+                    return PrTask::Uncertain;
                 }
             }
-            Ok(Some(_)) => {
-                // Without `pr.task.issue`, any invalid or unreadable task in the repo could
-                // carry this PR number and head (matching `watcher`'s uncertainty scope).
-                tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
-                return PrTask::Uncertain;
-            }
-            Ok(None) => {}
-            Err(why) => {
-                tracing::warn!(doc = key, "could not read PR task state: {why}");
-                return PrTask::Uncertain;
-            }
+        }
+        from = part.next;
+        if from.is_none() {
+            break;
         }
     }
     PrTask::Known(matched)
+}
+
+/// Check current `doc.state.*` evidence for a queued reminder, falling back to
+/// `ledger.active` only for legacy items serialized without `target`.
+pub async fn check_ref(
+    hub: &dyn Hub,
+    stall_ref: &StallRef,
+    ledger: Option<&Ledger>,
+    rules: &Value,
+) -> hub::Result<StateCheck> {
+    let legacy = ledger
+        .and_then(|l| l.active.get(&stall_ref.key))
+        .filter(|_| stall_ref.target.is_none());
+    let (target, named_ids, state_backed) = match legacy {
+        Some(e) => (&e.target, e.named_ids.as_slice(), e.state_backed),
+        None => (
+            &stall_ref.target,
+            stall_ref.named_ids.as_slice(),
+            stall_ref.state_backed,
+        ),
+    };
+    check_target(hub, target, named_ids, state_backed, rules).await
 }
 
 /// Check current `doc.state.*` evidence for a stall target (used for both active ledger
@@ -1292,6 +1323,24 @@ pub async fn check_target(
         Err(e) => return Err(e),
     };
     let v = &doc.value;
+    const HOST_VERSIONS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
+    let schema_ok = match target {
+        StateTarget::PrReady { .. } | StateTarget::PrGate { .. } => {
+            crate::schema::accepts("doc.state.pr.v1", v)
+        }
+        StateTarget::SeatNotRun { .. }
+        | StateTarget::SeatBoundAfterTask { .. }
+        | StateTarget::SeatHandover { .. } => crate::schema::accepts("doc.state.seat.v2", v),
+        StateTarget::HostDisk { .. } | StateTarget::HostReboot { .. } => {
+            HOST_VERSIONS.iter().any(|id| crate::schema::accepts(id, v))
+        }
+        StateTarget::TaskUnbound { .. } => crate::schema::accepts("doc.state.task.v1", v),
+        StateTarget::TrainHeld { .. } | StateTarget::None => true,
+    };
+    if !schema_ok {
+        tracing::warn!(doc = doc_key, "stall state does not match its schema");
+        return Ok(StateCheck::Uncertain);
+    }
     let active_plain = || StateCheck::Active {
         detail: None,
         suffix: None,
@@ -2911,6 +2960,24 @@ mod tests {
             Some("20261220T120000Z")
         );
         assert_eq!(ready_wait(&pr_review, &task_open_review, "landing"), None);
+
+        // State puts a running gate on the PR while `task.open_waits` still lists `review` and
+        // `queue`: review pauses (resolves), and landing stays backed by the PR gate.
+        let task_open_review_queue = json!({
+            "open_waits": [
+                { "on": "review", "since": "20261220T110000Z" },
+                { "on": "queue", "since": "20261220T120000Z" }
+            ]
+        });
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_review_queue, "review"),
+            None
+        );
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_review_queue, "landing")
+                .and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
 
         // Empty `open_waits` clears review even when PR/task summaries name it, while PR
         // landing/gate still counts for `landing`.

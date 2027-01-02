@@ -318,29 +318,57 @@ impl Handling<'_> {
 
     /// Try a bind again that got no answer. With none again it waits on, and
     /// holds back nothing else.
-    pub(super) async fn bind_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+    pub(super) async fn bind_again(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+        mut touched: BTreeSet<touch::Key>,
+    ) -> Result<()> {
+        if let Some(host) = again::host_of(hub, task).await? {
+            touched.insert(touch::Key::Host(host));
+        }
         let reads = self.tuning.get().history_reads;
         let (mut j, mut rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
-        if let Some(mut at) = rev.filter(|_| j.row.work.ended) {
+        let add_hosts = |touched: &mut BTreeSet<touch::Key>, row: &Row| {
+            if let Some(pick) = row.pending.as_ref().and_then(|p| p.choice.as_ref().ok()) {
+                touched.insert(touch::Key::Host(pick.binding.host.clone()));
+            }
+            for binding in row
+                .refused_offers
+                .iter()
+                .map(|offer| &offer.binding)
+                .chain(row.routing.reviewers())
+            {
+                touched.insert(touch::Key::Host(binding.host.clone()));
+            }
+        };
+        add_hosts(&mut touched, &j.row);
+        if j.row.work.ended {
+            touched.insert(touch::Key::Hand);
             // One that was opened again is still ended only if something held
             // that up. Any other can still owe what its end left open.
-            let done = if j.row.reopens() {
-                Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await
-            } else {
-                match Box::pin(self.close_out(hub, &mut j, &mut at)).await {
-                    Ok(Some(silent)) => Err(silent.into()),
-                    Ok(None) => Ok(()),
-                    Err(e) => Err(e),
+            if let Some(mut at) = rev {
+                let done = if j.row.reopens() {
+                    Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await
+                } else {
+                    match Box::pin(self.close_out(hub, &mut j, &mut at)).await {
+                        Ok(Some(silent)) => Err(silent.into()),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Err(e) = done {
+                    return self.bind_later(hub, task, trigger, e).await;
                 }
-            };
-            if let Err(e) = done {
-                return self.bind_later(hub, task, trigger, e).await;
+                (j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
+                add_hosts(&mut touched, &j.row);
             }
-            (j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
         }
         // The route below takes up a repeated request and a review.
         let own = j.row.open_step().is_some_and(|p| p.resent.is_none());
         if let Some(rev) = rev.filter(|_| own) {
+            touched.insert(touch::Key::Hand);
             let offer = Some(trigger);
             let done = self.try_finish(hub, &mut j, rev, true, offer, trigger);
             let Some((_, rev)) = done.await? else {
@@ -354,7 +382,15 @@ impl Handling<'_> {
             // One that the route could not come to is tried again. Its host is
             // not known to be silent any more.
             let row = Row::newest(hub, task).await?;
+            add_hosts(&mut touched, &row);
             let mut seats = self.reading.seats(hub, &[task]).await?;
+            for (worker, history) in &seats.workers {
+                if worker.task == *task
+                    && let Some(binding) = &history.current
+                {
+                    touched.insert(touch::Key::Host(binding.host.clone()));
+                }
+            }
             let unread = seats.unread.remove(task);
             if let Some(why) = unread.filter(|_| !row.work.ended) {
                 // The entry stays as long as the fault does.
@@ -369,8 +405,12 @@ impl Handling<'_> {
                 }
             }
         }
+        if !touched.iter().any(|key| matches!(key, touch::Key::Host(_))) {
+            touched.insert(touch::Key::any_host());
+        }
         // A host that answers again can take what was refused for it.
-        self.route_reviews(hub, trigger, Look::all(), Some(task), None)
+        let look = Look::all().touched(touched);
+        self.route_reviews(hub, trigger, look, Some(task), None)
             .await?;
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
@@ -379,7 +419,13 @@ impl Handling<'_> {
     /// account, to what waits for one: first the reviews of work in hand, then new
     /// tasks. A task that waits for a place of `tasks_in_hand` can have another
     /// word, as where its account is spent too.
-    pub(super) async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, left: Left) -> Result<()> {
+    pub(super) async fn fill_moved(
+        &self,
+        hub: &dyn Hub,
+        trigger: u64,
+        left: Left,
+        touched: BTreeSet<touch::Key>,
+    ) -> Result<()> {
         let Some((all, _)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
@@ -393,8 +439,8 @@ impl Handling<'_> {
         };
         let starts = all.iter().any(|r| room(r) || landed(r));
         if reviews {
-            self.route_reviews(hub, trigger, Look::all(), None, None)
-                .await?;
+            let look = Look::all().touched(touched);
+            self.route_reviews(hub, trigger, look, None, None).await?;
         }
         if starts {
             Box::pin(self.fill_room(hub, trigger, false)).await?;
