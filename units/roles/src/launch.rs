@@ -909,6 +909,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_authors_kimi_prompt_uses_the_adaptors_limit() {
+        let host = crate::limits::HostFile::new();
+        let mut v = crate::job::example("assign");
+        v["binding"]["runtime"] = json!("kimi");
+        let job = Job::parse(&v).unwrap();
+        check_prompt_size(&host.env, &job, &"x".repeat(100 * 1024)).unwrap();
+        let why = check_prompt_size(&host.env, &job, &"x".repeat(100 * 1024 + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("too large for kimi") && why.contains("102400 bytes"),
+            "{why}"
+        );
+    }
+
+    #[test]
     fn only_a_lost_make_reply_requires_release_after_failure() {
         use std::os::unix::process::ExitStatusExt as _;
         let host = crate::limits::HostFile::new();
