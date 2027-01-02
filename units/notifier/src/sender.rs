@@ -297,7 +297,7 @@ impl Sender {
         if let Some(meta) = item.digest.as_ref() {
             let (hub, q, w) = (self.hub.as_ref(), &self.queue, &self.waker);
             let (after, seq, from) = (meta.after, meta.through, self.from);
-            digest::settle(hub, item, after, seq, from, settings, q, w).await?;
+            digest::settle(hub, item, (after, seq), from, settings, q, w).await?;
         }
         Ok(())
     }

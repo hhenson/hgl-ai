@@ -722,6 +722,7 @@ async fn settle_pending(
     hub: &dyn Hub,
     item_id: &str,
     after: u64,
+    expected_hub_store_after: Option<u64>,
     through: u64,
     hub_store_after: Option<u64>,
 ) -> hub::Result<()> {
@@ -732,7 +733,11 @@ async fn settle_pending(
             cursor.hub_store_after = hub_store_after.filter(|&s| s < cursor.through);
             cursor.pending = None;
             changed = true;
-        } else if cursor.pending.is_none() && cursor.through == after && through > cursor.through {
+        } else if cursor.pending.is_none()
+            && cursor.through == after
+            && cursor.hub_store_after == expected_hub_store_after
+            && through > cursor.through
+        {
             cursor.through = through;
             cursor.hub_store_after = hub_store_after.filter(|&s| s < cursor.through);
             changed = true;
@@ -767,18 +772,27 @@ async fn settle_item_cursor(
     fallback_after: u64,
     fallback_through: u64,
 ) -> hub::Result<()> {
-    let (after, through, next_hub_store_after) = if let Some(meta) = item.digest.as_ref() {
-        let next = if item.state == ItemState::Sent {
-            record_sent_hub_stores(hub, meta).await?;
-            meta.next_hub_store_after()
+    let (after, expected_hub_store_after, through, next_hub_store_after) =
+        if let Some(meta) = item.digest.as_ref() {
+            let next = if item.state == ItemState::Sent {
+                record_sent_hub_stores(hub, meta).await?;
+                meta.next_hub_store_after()
+            } else {
+                None
+            };
+            (meta.after, meta.hub_store_after, meta.through, next)
         } else {
-            None
+            (fallback_after, None, fallback_through, None)
         };
-        (meta.after, meta.through, next)
-    } else {
-        (fallback_after, fallback_through, None)
-    };
-    settle_pending(hub, &item.id, after, through, next_hub_store_after).await
+    settle_pending(
+        hub,
+        &item.id,
+        after,
+        expected_hub_store_after,
+        through,
+        next_hub_store_after,
+    )
+    .await
 }
 
 async fn clear_stale_deferred(hub: &dyn Hub) -> hub::Result<()> {
@@ -816,14 +830,13 @@ async fn clear_missing_pending(hub: &dyn Hub, item_id: &str) -> hub::Result<Curs
 pub(crate) async fn settle(
     hub: &dyn Hub,
     item: &Item,
-    fallback_after: u64,
-    fallback_through: u64,
+    fallback: (u64, u64),
     from: Time,
     settings: &Settings,
     queue: &Queue,
     waker: &Waker,
 ) -> hub::Result<()> {
-    settle_item_cursor(hub, item, fallback_after, fallback_through).await?;
+    settle_item_cursor(hub, item, fallback.0, fallback.1).await?;
     delete_item_overflow(hub, &item.id).await;
     drain_deferred(hub, from, settings, queue, waker).await
 }
@@ -1031,7 +1044,7 @@ pub(crate) async fn prepare_tick(
                     }
                 }
                 ItemState::Sent | ItemState::Dropped => {
-                    settle(hub, &item, after, seq, from, settings, queue, waker).await?;
+                    settle(hub, &item, (after, seq), from, settings, queue, waker).await?;
                     return Ok(TickPlan::Done { has_item: true });
                 }
                 ItemState::Pending => return Ok(TickPlan::Done { has_item: true }),
@@ -1260,9 +1273,7 @@ async fn prepare_send_bounded(
             }
         }
         updated.hub_stores = kept;
-        if (updated.hub_stores.len() < before || updated.hub_stores.is_empty())
-            && updated.extra_hub_stores > 0
-        {
+        if updated.extra_hub_stores > 0 {
             let scan = assemble_hub_stores(
                 hub,
                 meta.hub_store_start(),
@@ -1271,7 +1282,10 @@ async fn prepare_send_bounded(
                 settings.tuning.batch(),
             )
             .await?;
-            if !scan.gapped {
+            if !scan.gapped
+                && (updated.hub_stores.len() < before
+                    || scan.hub_stores.len() < before + updated.extra_hub_stores)
+            {
                 updated.hub_stores = scan.hub_stores;
                 updated.extra_hub_stores = 0;
                 need_compact = true;
@@ -1417,7 +1431,7 @@ async fn prune_pending_bounded(
         if matches!(item.state, ItemState::Sent | ItemState::Dropped) {
             let after = item.digest.as_ref().map_or(cursor.through, |d| d.after);
             let seq = pending.through;
-            settle(hub, &item, after, seq, from, settings, queue, waker).await?;
+            settle(hub, &item, (after, seq), from, settings, queue, waker).await?;
             queue.drop_entry(&name);
             return Ok(());
         }
@@ -1435,7 +1449,7 @@ async fn prune_pending_bounded(
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
                         queue.bump_epoch();
-                        settle(hub, &item, after, seq, from, settings, queue, waker).await?;
+                        settle(hub, &item, (after, seq), from, settings, queue, waker).await?;
                         queue.drop_entry(&name);
                         return Ok(());
                     }

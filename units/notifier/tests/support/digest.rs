@@ -397,6 +397,276 @@ async fn long_stream_names_of_the_hub_store_are_in_the_digest() {
     }
 }
 
+/// An unhandled (set-aside) `hub_store` event delivered by a digest records its crossing identity
+/// at settlement so later reports of the same store, level and `since` are neither sent urgently
+/// nor listed in a later digest.
+#[tokio::test]
+async fn an_unhandled_hub_store_delivered_in_a_digest_is_not_told_again() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.bus.only("req.notifier.override", &["operator"]);
+    fleet
+        .rule("urgent", json!([{ "event": "evt.watcher.stall" }]))
+        .await;
+    let mut up = fleet.start().await;
+
+    // Set aside the first report before any item or told record is created.
+    fleet.bus.cut("doc.notifier.item.aside-high", 0);
+    let mut event = example("watcher/evt.watcher.stall.v9", "hub-store-file-high");
+    event["env"]["id"] = json!("aside-high");
+    fleet.inject(&event);
+    stuck(&mut up, "aside-high").await;
+    assert_eq!(fleet.item("aside-high").await, None);
+    let operator = fleet.bus.connect("operator");
+    hgl_ai_notifier::way::parse(&["skip", "aside-high", "--reason", "set aside for test"])
+        .unwrap()
+        .send(&operator)
+        .await
+        .unwrap();
+    assert_eq!(
+        fleet
+            .notifier()
+            .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Digest delivers the set-aside warning and records its durable crossing identity.
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert!(title.contains("hub file store high: 70%"), "{title}");
+    fleet.settled("tick-digest-1", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| v.get("pending").is_none())
+        .await;
+    assert_eq!(
+        fleet
+            .notifier()
+            .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A later report of the same store, level and `since` is suppressed urgently and in digests.
+    event["env"]["id"] = json!("aside-high-urgent");
+    fleet.inject(&event);
+    assert_eq!(handled(&mut up, "aside-high-urgent").await, Handled::Done);
+    assert_eq!(fleet.item("aside-high-urgent").await, None);
+
+    fleet.rule("urgent", json!([])).await;
+    event["env"]["id"] = json!("aside-high-digest");
+    fleet.inject(&event);
+    assert_eq!(handled(&mut up, "aside-high-digest").await, Handled::Done);
+    fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
+    assert_eq!(fleet.item("tick-digest-2").await, None);
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// Crossings omitted from a digest by rendering or compaction get no told record yet, remain
+/// eligible for immediate urgent delivery, and otherwise carry forward to the next digest.
+#[tokio::test]
+async fn omitted_hub_store_warnings_carry_forward_and_stay_eligible_for_urgent_delivery() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.rule("urgent", json!([])).await;
+    let mut up = fleet.start().await;
+
+    let mut base = example("watcher/evt.watcher.stall.v9", "hub-store-file-high");
+    for (n, c) in ["a", "b", "c"].into_iter().enumerate() {
+        base["body"]["largest"][n]["stream"] = json!(c.repeat(255));
+    }
+    let count = 10_usize;
+    for i in 0..count {
+        let mut event = base.clone();
+        let id = format!("store-{i}");
+        event["env"]["id"] = json!(id);
+        event["body"]["since"] = json!(format!("20270102T1639{i:02}Z"));
+        // Distinct percentage so we can identify each crossing in digest titles.
+        let used = 48_000_000_000_u64 + (i as u64) * 1_000_000_000;
+        event["body"]["used_bytes"] = json!(used);
+        fleet.inject(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+    }
+
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let title1 = fleet.attempts.recv().await.unwrap().title;
+    fleet.settled("tick-digest-1", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| v.get("pending").is_none())
+        .await;
+
+    let shown1 = title1.matches("- hub file store high:").count();
+    assert!(shown1 > 0 && shown1 < count, "{title1}");
+    assert!(
+        title1.ends_with(&format!("and {} more", count - shown1)),
+        "{title1}"
+    );
+    let told_count = fleet
+        .notifier()
+        .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(told_count, shown1);
+    assert!(
+        fleet
+            .cursor()
+            .await
+            .unwrap()
+            .get("hub_store_after")
+            .is_some()
+    );
+
+    // An omitted crossing reported under urgent rules goes out at once instead of being lost.
+    let urgent_idx = shown1;
+    fleet
+        .rule("urgent", json!([{ "event": "evt.watcher.stall" }]))
+        .await;
+    let mut urgent_event = base.clone();
+    urgent_event["env"]["id"] = json!("store-urgent-omitted");
+    urgent_event["body"]["since"] = json!(format!("20270102T1639{urgent_idx:02}Z"));
+    urgent_event["body"]["used_bytes"] =
+        json!(48_000_000_000_u64 + (urgent_idx as u64) * 1_000_000_000);
+    fleet.inject(&urgent_event);
+    assert_eq!(
+        handled(&mut up, "store-urgent-omitted").await,
+        Handled::Done
+    );
+    let urgent_sent = fleet.attempts.recv().await.unwrap();
+    assert!(
+        urgent_sent.title.starts_with("stall: hub file store high:"),
+        "{}",
+        urgent_sent.title
+    );
+
+    // Remaining omitted crossings carry forward across subsequent digests with no new events.
+    fleet.rule("urgent", json!([])).await;
+    let mut delivered = shown1 + 1;
+    for tick_n in 2_u64..=6 {
+        let tick = format!("tick-digest-{tick_n}");
+        fleet.schedule_tick(&tick, "digest", tick_n, 300).await;
+        assert_eq!(handled(&mut up, &tick).await, Handled::Done);
+        if fleet.item(&tick).await.is_none() {
+            break;
+        }
+        let title = fleet.attempts.recv().await.unwrap().title;
+        fleet.settled(&tick, "sent", "").await;
+        fleet
+            .once(digest::RECORD, |v| v.get("pending").is_none())
+            .await;
+        delivered += title.matches("- hub file store high:").count();
+    }
+    assert_eq!(delivered, count);
+    assert_eq!(fleet.cursor().await.unwrap().get("hub_store_after"), None);
+    assert_eq!(
+        fleet
+            .notifier()
+            .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+            .await
+            .unwrap()
+            .len(),
+        count
+    );
+
+    // A later tick sends nothing, and later urgent reports of any crossing are suppressed.
+    fleet
+        .rule("urgent", json!([{ "event": "evt.watcher.stall" }]))
+        .await;
+    for i in 0..count {
+        let mut event = base.clone();
+        let id = format!("store-after-{i}");
+        event["env"]["id"] = json!(id);
+        event["body"]["since"] = json!(format!("20270102T1639{i:02}Z"));
+        fleet.inject(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+        assert_eq!(fleet.item(&id).await, None, "{id}");
+    }
+    fleet
+        .schedule_tick("tick-digest-final", "digest", 7, 300)
+        .await;
+    assert_eq!(handled(&mut up, "tick-digest-final").await, Handled::Done);
+    assert_eq!(fleet.item("tick-digest-final").await, None);
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// While a digest with compacted `hub_store` warnings waits to retry, urgent delivery of either a
+/// listed or an overflowed crossing prunes the pending digest before retry so nothing duplicates
+/// and the count stays exact.
+#[tokio::test]
+async fn a_pending_digest_prunes_listed_and_overflowed_hub_stores_told_urgently() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    fleet.rule("urgent", json!([])).await;
+    let mut up = fleet.start().await;
+
+    let base = example("watcher/evt.watcher.stall.v9", "hub-store-file-high");
+    // 12 crossings > default digest_listed (10): 10 listed, 2 in extra_hub_stores.
+    for i in 0..12_usize {
+        let mut event = base.clone();
+        let id = format!("compacted-{i}");
+        event["env"]["id"] = json!(id);
+        event["body"]["since"] = json!(format!("20270103T1639{i:02}Z"));
+        fleet.inject(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+    }
+
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let first = fleet.attempts.recv().await.unwrap();
+    assert!(
+        first.title.contains("12 hub store warnings"),
+        "{}",
+        first.title
+    );
+    assert!(first.title.ends_with("and 2 more"), "{}", first.title);
+    fleet.settled("tick-digest-1", "unsent", "down").await;
+
+    // Report crossing 0 (listed) and crossing 11 (overflowed) urgently while Digest 1 retries.
+    fleet
+        .rule("urgent", json!([{ "event": "evt.watcher.stall" }]))
+        .await;
+    for i in [0_usize, 11] {
+        let mut event = base.clone();
+        let id = format!("urgent-{i}");
+        event["env"]["id"] = json!(id);
+        event["body"]["since"] = json!(format!("20270103T1639{i:02}Z"));
+        fleet.inject(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert!(sent.title.starts_with("stall: hub file store high:"));
+        fleet.settled(&id, "sent", "").await;
+    }
+
+    // Retry sends all 10 remaining crossings with no "and N more" and clears hub_store_after.
+    fleet.after(30);
+    let retried = fleet.attempts.recv().await.unwrap();
+    assert!(
+        retried.title.contains("10 hub store warnings"),
+        "{}",
+        retried.title
+    );
+    assert!(!retried.title.contains("and "), "{}", retried.title);
+    assert_eq!(retried.title.matches("- hub file store high:").count(), 10);
+    fleet.settled("tick-digest-1", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| v.get("pending").is_none())
+        .await;
+    assert_eq!(fleet.cursor().await.unwrap().get("hub_store_after"), None);
+    assert_eq!(
+        fleet
+            .notifier()
+            .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+            .await
+            .unwrap()
+            .len(),
+        12
+    );
+}
+
 /// Restart before delivery keeps the cursor unadvanced and retries once; a later valid tick
 /// while a digest is pending is retained as deferred and materializes on settlement (even
 /// across restarts) without a third tick; restart after `sent` reconciles without duplicating.

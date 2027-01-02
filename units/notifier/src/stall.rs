@@ -604,21 +604,31 @@ fn is_late(b: &Value, at: Time) -> bool {
         && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
-/// Record a crossing as told so no later report of the same key and `since` is told again.
-async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
-    let since = text(body, "since");
+async fn write_told(
+    hub: &dyn Hub,
+    key: &str,
+    since: &str,
+    tasks: Option<&Value>,
+) -> hub::Result<()> {
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
     let at = parse_stamp(since).map_or(now, |since| since.max(now));
-    let mut value = json!({ "key": key, "since": body["since"], "at": utc_stamp(at) });
-    // Another kind can have a field of this name that its schema does not bound.
-    if text(body, "kind") == "turns_at_limit" {
-        value["tasks"] = body["tasks"].clone();
+    let mut value = json!({ "key": key, "since": since, "at": utc_stamp(at) });
+    if let Some(tasks) = tasks {
+        value["tasks"] = tasks.clone();
     }
     match hub.doc_create(&told_name_of(key, since), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Record a crossing as told so no later report of the same key and `since` is told again.
+async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let since = text(body, "since");
+    // Another kind can have a field of this name that its schema does not bound.
+    let tasks = (text(body, "kind") == "turns_at_limit").then_some(&body["tasks"]);
+    write_told(hub, key, since, tasks).await
 }
 
 /// Record a `hub_store` crossing delivered in a digest so neither a later digest nor a later
@@ -628,13 +638,7 @@ pub(crate) async fn record_hub_store_told(
     key: &str,
     since: &str,
 ) -> hub::Result<()> {
-    let now = hub.clock().now();
-    let at = parse_stamp(since).map_or(now, |s| s.max(now));
-    let value = json!({ "key": key, "since": since, "at": utc_stamp(at) });
-    match hub.doc_create(&told_name_of(key, since), value).await {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e),
-    }
+    write_told(hub, key, since, None).await
 }
 
 /// Delete the records that no event can need. One of `turns_at_limit` that is not late came at
