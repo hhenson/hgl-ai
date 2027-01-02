@@ -329,6 +329,72 @@ async fn a_hub_store_that_is_not_urgent_is_in_the_digest() {
          - hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left; \
          largest: KV_doc_state 21.5 GB, EVT 15.0 GB, KV_doc_forge 9.7 GB"
     );
+    fleet.settled("tick-digest-1", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| v.get("pending").is_none())
+        .await;
+
+    // Later reports of both crossings, also where each is urgent by now.
+    for (n, urgent) in [
+        (2, json!([row])),
+        (3, json!([{ "event": "evt.watcher.stall" }])),
+    ] {
+        fleet.rule("urgent", urgent).await;
+        for name in ["hub-store-file-high", "hub-store-file-critical"] {
+            let id = format!("{name}-{n}");
+            let mut event = example("watcher/evt.watcher.stall.v9", name);
+            event["env"]["id"] = json!(id);
+            fleet.inject(&event);
+            assert_eq!(handled(&mut up, &id).await, Handled::Done);
+            assert_eq!(fleet.item(&id).await, None, "{id}");
+        }
+        let tick = format!("tick-digest-{n}");
+        fleet.schedule_tick(&tick, "digest", n, 300).await;
+        assert_eq!(handled(&mut up, &tick).await, Handled::Done);
+        assert_eq!(fleet.item(&tick).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// A long name hides neither its size nor the other streams, and is whole where there is room.
+#[tokio::test]
+async fn long_stream_names_of_the_hub_store_are_in_the_digest() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.rule("urgent", json!([])).await;
+    let mut up = fleet.start().await;
+    let mut event = example("watcher/evt.watcher.stall.v9", "hub-store-file-high");
+    let names = ["a", "b", "c"].map(|c| c.repeat(255));
+    for (n, name) in names.iter().enumerate() {
+        event["body"]["largest"][n]["stream"] = json!(name);
+    }
+    // One crossing has room for whole names, and ten have not.
+    for (n, count) in [(1, 1), (2, 10)] {
+        for crossing in 0..count {
+            let id = format!("store-{n}-{crossing}");
+            event["env"]["id"] = json!(id);
+            event["body"]["since"] = json!(format!("2027010{n}T16390{crossing}Z"));
+            fleet.inject(&event);
+            assert_eq!(handled(&mut up, &id).await, Handled::Done);
+        }
+        let tick = format!("tick-digest-{n}");
+        fleet.schedule_tick(&tick, "digest", n, 300).await;
+        let title = fleet.attempts.recv().await.unwrap().title;
+        fleet.settled(&tick, "sent", "").await;
+        fleet
+            .once(digest::RECORD, |v| v.get("pending").is_none())
+            .await;
+        let line = "- hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left\n";
+        assert!(title.contains(line), "{title}");
+        let [a, b, c] = &names;
+        let whole = format!("  Largest streams: {a} 21.5 GB, {b} 15.0 GB, {c} 9.7 GB");
+        assert_eq!(title.contains(&whole), count == 1, "{title}");
+        let shown = title.matches(line).count();
+        assert_eq!(title.matches(" 9.7 GB").count(), shown, "{title}");
+        assert!(title.len() <= 4000, "{title}");
+        if shown < count {
+            assert!(title.ends_with(&format!("and {} more", count - shown)));
+        }
+    }
 }
 
 /// Restart before delivery keeps the cursor unadvanced and retries once; a later valid tick

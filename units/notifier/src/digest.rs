@@ -46,6 +46,8 @@ pub const QUESTIONS: usize = 8;
 const MAX_UNIT_RETRIES: usize = 3;
 /// Characters to which parts are cut before items are left out.
 const LEAST_CHARS: usize = 100;
+/// The longest name of a stream, by the contract of `hub_store`.
+const NAME_CHARS: usize = 255;
 /// Bytes of a digest link; longer addresses are omitted rather than broken (as in `release`).
 const LINK_BYTES: usize = 1000;
 /// Cap on the serialized `Summary` kept inside a digest `doc.notifier.item.<tick id>`,
@@ -142,6 +144,44 @@ pub struct Aside {
     pub kind: String,
 }
 
+/// A level of the hub's store, and its largest streams, each with its name and its size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubStore {
+    pub line: String,
+    #[serde(default)]
+    pub streams: Vec<(String, String)>,
+}
+
+impl HubStore {
+    fn of(body: &Value) -> Self {
+        let largest = body["largest"].as_array().map(Vec::as_slice);
+        let streams = largest.unwrap_or_default().iter();
+        Self {
+            line: stall::hub_store_use(body),
+            streams: streams.map(stall::stream_size).collect(),
+        }
+    }
+
+    /// Streams that do not fit in the line follow on one of their own. Only a name is cut, to
+    /// `names` characters, so that no size and no other stream is hidden.
+    fn show(&self, chars: usize, names: usize) -> String {
+        let line = shown(&self.line, chars);
+        let streams = self.streams.iter();
+        let streams: Vec<_> = streams
+            .map(|(name, size)| format!("{} {size}", shown(name, names)))
+            .collect();
+        if streams.is_empty() {
+            return line;
+        }
+        let streams = streams.join(", ");
+        let whole = format!("{line}; largest: {streams}");
+        if whole.chars().count() <= chars {
+            return whole;
+        }
+        format!("{line}\n  Largest streams: {streams}")
+    }
+}
+
 /// Everything assembled for one scheduled digest, bounded to fit safely in a hub document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -149,9 +189,9 @@ pub struct Summary {
     pub questions: Vec<Question>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub extra_questions: usize,
-    /// Levels of the hub's store that no row made urgent, a line for each crossing.
+    /// Levels of the hub's store that no row made urgent, one for each crossing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hub_stores: Vec<String>,
+    pub hub_stores: Vec<HubStore>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub extra_hub_stores: usize,
     #[serde(default)]
@@ -230,7 +270,13 @@ impl Summary {
         let mut listed = tuning.digest_listed as usize;
         let questions = tuning.digest_questions as usize;
         self.limit_lists(listed);
-        for line in self.hub_stores.iter_mut().chain(&mut self.landings) {
+        for h in &mut self.hub_stores {
+            h.line = shown(&h.line, title_chars);
+            for (name, _) in &mut h.streams {
+                *name = shown(name, NAME_CHARS);
+            }
+        }
+        for line in &mut self.landings {
             *line = shown(line, title_chars);
         }
         for ov in &mut self.overrides {
@@ -1458,10 +1504,16 @@ async fn assemble_item(
     };
 
     let mut hub_stores = Vec::new();
-    for (event_id, told, line) in &scan.hub_stores {
-        // Also where another report of the same crossing was told.
-        if !has_item(hub, event_id).await? && hub.doc_get(told).await?.is_none() {
-            hub_stores.push(line.clone());
+    let mut crossings = HashSet::new();
+    for (event_id, told, store) in &scan.hub_stores {
+        // The record of a crossing names the one report that is left to a digest. There is none
+        // where the event was not handled, such as one that was set aside.
+        let listed = match hub.doc_get(told).await? {
+            Some(record) => record.value["digest"] == event_id.as_str(),
+            None => !has_item(hub, event_id).await?,
+        };
+        if listed && crossings.insert(told) {
+            hub_stores.push(store.clone());
         }
     }
 
@@ -1527,8 +1579,8 @@ struct Scan {
     seen: HashSet<String>,
     p2_order: Vec<String>,
     p2_map: BTreeMap<String, (String, String, String)>,
-    /// The event's ID, the name of the record of a told crossing, and the line.
-    hub_stores: Vec<(String, String, String)>,
+    /// The event's ID, the name of the record of its crossing, and what is shown.
+    hub_stores: Vec<(String, String, HubStore)>,
     landings: Vec<(String, String)>,
     overrides: Vec<(String, String, String, bool)>,
 }
@@ -1537,13 +1589,13 @@ impl Scan {
     fn take(&mut self, m: &Message) {
         let kind = m.env.kind.as_str();
         if kind == stall::KIND {
-            if m.body["kind"] != stall::HUB_STORE || !report::accepts_event(m) {
-                return;
-            }
-            let told = stall::told_name(&m.body);
-            if self.seen.insert(told.clone()) {
-                let line = stall::hub_store(&m.body);
-                self.hub_stores.push((m.env.id.clone(), told, line));
+            if m.body["kind"] == stall::HUB_STORE
+                && report::accepts_event(m)
+                && self.seen.insert(m.env.id.clone())
+            {
+                let told = stall::told_name(&m.body);
+                let store = HubStore::of(&m.body);
+                self.hub_stores.push((m.env.id.clone(), told, store));
             }
             return;
         }
@@ -1732,13 +1784,17 @@ fn push_asides(unit: &str, doc: &Value, out: &mut Vec<Aside>) {
 
 struct Limits {
     chars: usize,
+    /// Of the name of a stream.
+    names: usize,
     questions: usize,
     listed: usize,
 }
 
 impl Limits {
     fn shrink(&mut self) -> bool {
-        if self.chars > LEAST_CHARS {
+        if self.names > LEAST_CHARS {
+            self.names = (self.names / 2).max(LEAST_CHARS);
+        } else if self.chars > LEAST_CHARS {
             self.chars = (self.chars / 2).max(LEAST_CHARS);
         } else if self.questions > 1 {
             self.questions -= (self.questions / 16).max(1);
@@ -1789,6 +1845,11 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
     }
     let mut limits = Limits {
         chars: settings.tuning.title_chars as usize,
+        names: if summary.hub_stores.is_empty() {
+            LEAST_CHARS
+        } else {
+            NAME_CHARS
+        },
         questions: (settings.tuning.digest_questions as usize)
             .min(summary.questions.len())
             .min(release::MOST_BYTES),
@@ -1818,6 +1879,27 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
 
 fn question_label(q: &Question) -> &str {
     if q.title.is_empty() { &q.id } else { &q.title }
+}
+
+/// A section of the digest: its heading, `most` of `items`, and how many more of `total` there are.
+fn list<T>(
+    lines: &mut Vec<String>,
+    heading: &str,
+    items: &[T],
+    most: usize,
+    total: usize,
+    show: impl Fn(&T) -> String,
+) {
+    if total == 0 {
+        return;
+    }
+    lines.push(heading.into());
+    let displayed = items.len().min(most);
+    lines.extend(items[..displayed].iter().map(|x| format!("- {}", show(x))));
+    let rest = total.saturating_sub(displayed);
+    if rest > 0 {
+        lines.push(format!("and {rest} more"));
+    }
 }
 
 fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
@@ -1864,70 +1946,53 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
     let head = format!("Digest: {}", parts.join(", "));
     let mut lines = vec![shown(&head, limits.chars)];
 
-    if total_questions > 0 {
-        lines.push("Questions (p2):".into());
-        let displayed = summary.questions.len().min(limits.questions);
-        for q in summary.questions.iter().take(displayed) {
-            lines.push(format!("- {}", shown(question_label(q), limits.chars)));
-        }
-        let rest = total_questions.saturating_sub(displayed);
-        if rest > 0 {
-            lines.push(format!("and {rest} more"));
-        }
-    }
-    if total_hub_stores > 0 {
-        lines.push("Hub store:".into());
-        let displayed = summary.hub_stores.len().min(limits.listed);
-        for line in summary.hub_stores.iter().take(displayed) {
-            lines.push(format!("- {}", shown(line, limits.chars)));
-        }
-        let rest = total_hub_stores.saturating_sub(displayed);
-        if rest > 0 {
-            lines.push(format!("and {rest} more"));
-        }
-    }
-    if total_landings > 0 {
-        lines.push("Landed:".into());
-        let displayed = summary.landings.len().min(limits.listed);
-        for landing in summary.landings.iter().take(displayed) {
-            lines.push(format!("- {}", shown(landing, limits.chars)));
-        }
-        let rest = total_landings.saturating_sub(displayed);
-        if rest > 0 {
-            lines.push(format!("and {rest} more"));
-        }
-    }
-    if total_override_groups > 0 {
-        lines.push("Overrides:".into());
-        let displayed = summary.overrides.len().min(limits.listed);
-        for ov in summary.overrides.iter().take(displayed) {
-            let line = if ov.refused > 0 {
-                format!(
-                    "{} {}: {} ({} refused)",
-                    ov.unit, ov.way, ov.count, ov.refused
-                )
-            } else {
-                format!("{} {}: {}", ov.unit, ov.way, ov.count)
-            };
-            lines.push(format!("- {}", shown(&line, limits.chars)));
-        }
-        let rest = total_override_groups.saturating_sub(displayed);
-        if rest > 0 {
-            lines.push(format!("and {rest} more"));
-        }
-    }
-    if total_aside > 0 {
-        lines.push("Set aside:".into());
-        let displayed = summary.aside.len().min(limits.listed);
-        for a in summary.aside.iter().take(displayed) {
-            let line = format!("{}: {} {}", a.unit, a.kind, a.id);
-            lines.push(format!("- {}", shown(&line, limits.chars)));
-        }
-        let rest = total_aside.saturating_sub(displayed);
-        if rest > 0 {
-            lines.push(format!("and {rest} more"));
-        }
-    }
+    let (chars, listed) = (limits.chars, limits.listed);
+    list(
+        &mut lines,
+        "Questions (p2):",
+        &summary.questions,
+        limits.questions,
+        total_questions,
+        |q| shown(question_label(q), chars),
+    );
+    list(
+        &mut lines,
+        "Hub store:",
+        &summary.hub_stores,
+        listed,
+        total_hub_stores,
+        |h| h.show(chars, limits.names),
+    );
+    list(
+        &mut lines,
+        "Landed:",
+        &summary.landings,
+        listed,
+        total_landings,
+        |landing| shown(landing, chars),
+    );
+    list(
+        &mut lines,
+        "Overrides:",
+        &summary.overrides,
+        listed,
+        total_override_groups,
+        |ov| {
+            let mut line = format!("{} {}: {}", ov.unit, ov.way, ov.count);
+            if ov.refused > 0 {
+                line += &format!(" ({} refused)", ov.refused);
+            }
+            shown(&line, chars)
+        },
+    );
+    list(
+        &mut lines,
+        "Set aside:",
+        &summary.aside,
+        listed,
+        total_aside,
+        |a| shown(&format!("{}: {} {}", a.unit, a.kind, a.id), chars),
+    );
     lines.join("\n")
 }
 

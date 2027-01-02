@@ -32,8 +32,9 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
-/// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by [`told_id`].
-/// `at` is when it was told. Only `turns_at_limit` has `tasks`.
+/// One for each crossing that is told once, `{ "key", "since", "at", "tasks", "digest" }`, by
+/// [`told_id`]. `at` is when it was told. Only `turns_at_limit` has `tasks`. `digest` is the ID of
+/// the `hub_store` event that no row made urgent: the digest tells it, and no later report.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 /// Days for which the hub holds an event.
 const HUB_DAYS: i64 = 14;
@@ -596,7 +597,9 @@ fn is_late(b: &Value, at: Time) -> bool {
         && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
-async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+/// Record a crossing as told at once (`pushed`), or as left to the digest.
+async fn record_told(hub: &dyn Hub, key: &str, msg: &Message, pushed: bool) -> hub::Result<()> {
+    let body = &msg.body;
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
     let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
@@ -604,6 +607,9 @@ async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> 
     // Another kind can have a field of this name that its schema does not bound.
     if text(body, "kind") == "turns_at_limit" {
         value["tasks"] = body["tasks"].clone();
+    }
+    if !pushed {
+        value["digest"] = json!(msg.env.id);
     }
     match hub.doc_create(&told_name(body), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
@@ -788,8 +794,9 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = input.key;
     if is_told_once(&msg.body) {
-        if input.pushed {
-            record_told(hub, k, &msg.body).await?;
+        // The digest has no `turns_at_limit`, so one that is not urgent can be told later.
+        if input.pushed || text(&msg.body, "kind") == HUB_STORE {
+            record_told(hub, k, msg, input.pushed).await?;
         }
         let seen = change(hub, None, |ledger| {
             if ledger.seen_events.contains(&msg.env.id) {
@@ -2154,11 +2161,27 @@ fn detail(on: &str, b: &Value) -> String {
 }
 
 fn stream_display(stream: &Value) -> String {
-    let bytes = stream["bytes"].as_u64().unwrap_or_default();
-    format!("{} {}", text(stream, "stream"), size(bytes))
+    let (name, size) = stream_size(stream);
+    format!("{name} {size}")
 }
 
-pub(crate) fn hub_store(b: &Value) -> String {
+/// A stream's name, and its size as it is shown.
+pub(crate) fn stream_size(stream: &Value) -> (String, String) {
+    let bytes = stream["bytes"].as_u64().unwrap_or_default();
+    (text(stream, "stream").to_owned(), size(bytes))
+}
+
+fn hub_store(b: &Value) -> String {
+    let mut out = hub_store_use(b);
+    let largest = joined(&b["largest"], stream_display);
+    if !largest.is_empty() {
+        out += &format!("; largest: {largest}");
+    }
+    out
+}
+
+/// A level of the hub's store without its streams.
+pub(crate) fn hub_store_use(b: &Value) -> String {
     let count = |field: &str| b[field].as_u64().unwrap_or_default();
     let (used, limit) = (count("used_bytes"), count("limit_bytes"));
     // Rounded down, so that it never shows a share that is not reached.
@@ -2181,10 +2204,6 @@ pub(crate) fn hub_store(b: &Value) -> String {
         Some(0) => out += ", less than 1h left",
         Some(hours) => out += &format!(", {}h left", grouped(hours)),
         None => {}
-    }
-    let largest = joined(&b["largest"], stream_display);
-    if !largest.is_empty() {
-        out += &format!("; largest: {largest}");
     }
     out
 }
