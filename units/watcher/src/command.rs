@@ -8,7 +8,7 @@ use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk;
-use crate::hub_store::{Look, Port};
+use crate::hub_store::{Absent, Look, Source};
 use crate::readers::{self, Placements};
 use crate::{schema, service, stall};
 
@@ -60,14 +60,14 @@ pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,
 /// without publishing anything or touching the ledger.
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
-    run_check_with(hub, &Placements::new(), None).await
+    run_check_with(hub, &Placements::new(), Err(Absent::Unnamed)).await
 }
 
 /// [`run_check`] with what the host file gives.
 pub async fn run_check_with(
     hub: &dyn Hub,
     fallback: &Placements,
-    store: Option<&dyn Port>,
+    store: Source<'_>,
 ) -> Result<Done> {
     let (stalls, picture) = service::check_once_with(hub, fallback, store).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
@@ -93,8 +93,8 @@ pub async fn run_check_with(
     for stall in &stalls {
         writeln!(text, "{}", stall.summary).expect("string write");
     }
-    if matches!(picture.hub_store, Look::Off) {
-        text.push_str("the hub's store is not checked: the host file has no [hub_store] monitor\n");
+    if let Look::Off(absent) = picture.hub_store {
+        writeln!(text, "the hub's store is not checked: {}", absent.why()).expect("string write");
     }
     let count = picture.rules.watcher.largest as usize;
     if let Some(budget_gb) = picture.rules.limits().target_budget_gb.filter(|&b| b > 0) {

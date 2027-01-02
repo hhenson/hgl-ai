@@ -154,20 +154,53 @@ fn body(answer: &[u8]) -> Result<&[u8]> {
     Ok(&answer[end + END.len()..])
 }
 
+/// Why there is no port to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Absent {
+    /// The host file names none, as on each host that is not the hub's.
+    Unnamed,
+    /// A command that runs through a turn's relay reaches the hub alone.
+    Relayed,
+}
+
+impl Absent {
+    pub fn why(self) -> &'static str {
+        match self {
+            Self::Unnamed => "the host file has no [hub_store] monitor",
+            Self::Relayed => "the hub's monitor port is unavailable through the relay",
+        }
+    }
+
+    pub fn fix(self) -> &'static str {
+        match self {
+            Self::Unnamed => "run the watcher on the hub's host, where install writes it",
+            Self::Relayed => "run it on the hub's host with --host-file",
+        }
+    }
+}
+
+/// The port, or why there is none.
+pub type Source<'a> = std::result::Result<&'a dyn Port, Absent>;
+
 /// What one look at the hub gave.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub enum Look {
-    /// The host file names no monitor port, as on each host that is not the hub's.
-    #[default]
-    Off,
+    Off(Absent),
     Failed(String),
     Read(Reading),
 }
 
+impl Default for Look {
+    fn default() -> Self {
+        Self::Off(Absent::Unnamed)
+    }
+}
+
 impl Look {
-    pub async fn take(port: Option<&dyn Port>) -> Self {
-        let Some(port) = port else {
-            return Self::Off;
+    pub async fn take(source: Source<'_>) -> Self {
+        let port = match source {
+            Ok(port) => port,
+            Err(absent) => return Self::Off(absent),
         };
         match port.jsz().await.and_then(|body| Reading::parse(&body)) {
             Ok(reading) => Self::Read(reading),
@@ -186,7 +219,7 @@ impl Look {
                     // A store without a limit is not judged, so nothing holds of it.
                     None => continue,
                 },
-                Self::Off | Self::Failed(_) => {
+                Self::Off(_) | Self::Failed(_) => {
                     keys.extend([Level::High, Level::Critical].map(|level| key(store, level)));
                     continue;
                 }
@@ -520,7 +553,7 @@ mod tests {
     use crate::{Placements, command, schema, service};
     use hgl_ai_kit::clock::{ScriptedClock, utc_stamp};
     use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
-    use hgl_ai_kit::{Clock, Draft, Hub, Running};
+    use hgl_ai_kit::{Answer, Clock, Draft, Hub, Running};
 
     const G: u64 = 1_000_000_000;
     const HIGH: &str = "hub-store:file:high";
@@ -691,7 +724,7 @@ mod tests {
         assert_eq!(active(&farm.mem), [CRITICAL, HIGH]);
 
         // The check names what it could not read, and so does health.
-        let port = Some(farm.port.as_ref() as &dyn Port);
+        let port: Source = Ok(farm.port.as_ref());
         let none = Placements::new();
         let check = command::run_check_with(farm.watcher.as_ref(), &none, port).await;
         let error = format!("{:#}", check.unwrap_err());
@@ -720,6 +753,41 @@ mod tests {
             done.text
         );
         assert_eq!(done.value, json!([]));
+        // Through a relay the host file is not the reason.
+        let (hub, none) = (farm.watcher.as_ref(), Placements::new());
+        let relayed = command::run_check_with(hub, &none, Err(Absent::Relayed)).await;
+        let text = relayed.unwrap().text;
+        assert!(
+            text.contains("through the relay") && !text.contains("host file"),
+            "{text}"
+        );
+        let health = service::health_checks_with(hub, None, Err(Absent::Relayed)).await;
+        let row = health.iter().find(|c| c.name == "hub-store").unwrap();
+        assert!(row.line().contains("through the relay"), "{}", row.line());
+        farm.running.stop().await.unwrap();
+    }
+
+    /// The service reads the port for each answer: before its first tick too, and not as the
+    /// last tick saw it.
+    #[tokio::test]
+    async fn the_running_service_reads_the_port_for_its_health() {
+        let farm = Farm::start().await;
+        farm.mem.only("req.watcher.health", &["operator"]);
+        let operator = farm.mem.connect("operator");
+        for (used, want) in [
+            (Some(61 * G), "file 61% of 100.0 GB used"),
+            (Some(62 * G), "file 62% of 100.0 GB used"),
+            (None, "no answer"),
+        ] {
+            *farm.port.0.lock().unwrap() = used;
+            let until = farm.clock.now() + TimeDelta::minutes(1);
+            let ask = Draft::new("req.watcher.health", json!({}));
+            let Answer::Reply(reply) = operator.request(ask, until).await.unwrap() else {
+                panic!("no health reply");
+            };
+            let text = reply.body.to_string();
+            assert!(text.contains(want), "{text}");
+        }
         farm.running.stop().await.unwrap();
     }
 

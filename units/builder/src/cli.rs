@@ -452,7 +452,10 @@ pub(crate) async fn serve(
     } else {
         tokio::select! {
             biased;
-            () = worker.drained() => {}
+            () = async {
+                worker.drained().await;
+                worker.programs_ended().await;
+            } => {}
             () = worker.ended_running() => {
                 // It can be at the end of a build that waits for the hub.
                 if let Some(ownership) = &owning {

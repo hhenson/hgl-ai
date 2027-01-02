@@ -16,7 +16,7 @@ The integration test reads them from a real `nats-server`.
 The port needs no key, and no right on the hub is needed.
 It is on the hub's loopback address, and the watcher runs on the hub's host.
 Install writes the address as `[hub_store] monitor` into the host file there.
-The service reads it at its start.
+The service reads the address at its start, and the port on each tick and for each answer on its health.
 
 The other ways fall short:
 
@@ -37,5 +37,6 @@ So the watcher's schedule must not be slower than `hub_store_growth_over`.
 | --- | --- | --- |
 | The port gives no answer in 5 seconds, or a wrong one | None begins and none ends | `hub-store` of health warns, `watcher check` fails as incomplete |
 | The host file has no address | The same | `hub-store` of health warns, `watcher check` says so and passes |
+| The command runs through a relay | The same | As above, with the relay as the reason |
 | The growth is not measured yet | The time left begins no alarm, and ends none that is open | The alarm's text |
 | A store has no limit | It is not judged | `hub-store` of health |

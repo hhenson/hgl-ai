@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use hgl_ai_kit::hub::relay::RELAY_ENV;
 use hgl_ai_kit::{Check, UtcClock, command, hub::nats::NatsHub, settings};
-use hgl_ai_watcher::{Monitor, Placements, Port, command as cmd, service, way};
+use hgl_ai_watcher::{Absent, Monitor, Placements, Port, command as cmd, service, way};
 
 #[derive(serde::Deserialize)]
 struct Settings {
@@ -27,13 +28,18 @@ struct HubStore {
     monitor: Option<SocketAddr>,
 }
 
-/// The monitor port of the hub, where this host runs it. Through a relay there is no host file.
-fn store(ctx: &command::Ctx) -> Result<Option<Monitor>> {
-    if relayed(ctx) {
-        return Ok(None);
-    }
-    let own: HubStore = settings::load_from(&ctx.host_file()?, "hub_store")?;
+/// The monitor port of the hub, where the host of this file runs it.
+fn monitor(path: &Path) -> Result<Option<Monitor>> {
+    let own: HubStore = settings::load_from(path, "hub_store")?;
     Ok(own.monitor.map(Monitor))
+}
+
+/// The port for a command, which has no host file where it runs through a relay.
+fn store(ctx: &command::Ctx) -> Result<Result<Monitor, Absent>> {
+    if relayed(ctx) {
+        return Ok(Err(Absent::Relayed));
+    }
+    Ok(monitor(&ctx.host_file()?)?.ok_or(Absent::Unnamed))
 }
 
 fn relayed(ctx: &command::Ctx) -> bool {
@@ -80,7 +86,7 @@ impl command::Command for WatcherCmd {
             rt.block_on(async {
                 let hub = command::hub(ctx, || reader(ctx)).await?;
                 let store = store(ctx)?;
-                let store = store.as_ref().map(|port| port as &dyn Port);
+                let store = store.as_ref().map(|port| port as &dyn Port).map_err(|e| *e);
                 let placements = placements(ctx)?;
                 Ok(service::health_checks_with(hub.as_ref(), placements.as_ref(), store).await)
             })
@@ -127,7 +133,7 @@ impl command::Command for WatcherCmd {
                 cmd::Action::Check => {
                     let hub = command::hub(ctx, || reader(ctx)).await?;
                     let store = store(ctx)?;
-                    let store = store.as_ref().map(|port| port as &dyn Port);
+                    let store = store.as_ref().map(|port| port as &dyn Port).map_err(|e| *e);
                     let placements = placements(ctx)?.unwrap_or_default();
                     cmd::run_check_with(hub.as_ref(), &placements, store).await
                 }
@@ -136,7 +142,7 @@ impl command::Command for WatcherCmd {
                     let cfg: Settings = settings::load_from(&path, "watcher")?;
                     let cred = cfg.hub.credential_path()?;
                     let hub = NatsHub::connect(&cfg.hub.url, &cred, Arc::new(UtcClock)).await?;
-                    let store = store(ctx)?.map(|port| Arc::new(port) as Arc<dyn Port>);
+                    let store = monitor(&path)?.map(|port| Arc::new(port) as Arc<dyn Port>);
                     service::start_with(Arc::new(hub), cfg.placements, store)
                         .await?
                         .join()

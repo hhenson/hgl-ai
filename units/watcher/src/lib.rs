@@ -20,5 +20,5 @@ mod tests;
 mod turns;
 pub mod way;
 
-pub use hub_store::{Monitor, Port};
+pub use hub_store::{Absent, Monitor, Port};
 pub use readers::Placements;

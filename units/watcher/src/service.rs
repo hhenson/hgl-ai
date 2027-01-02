@@ -19,7 +19,7 @@ use crate::checks::{
 use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
 use crate::heartbeat::{self, Deadline, HEARTBEAT_KEY};
-use crate::hub_store::{self, Look, Port};
+use crate::hub_store::{self, Absent, Look, Port, Source};
 use crate::ledger::{self, Ledger};
 use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
@@ -62,7 +62,7 @@ impl Picture {
     pub(crate) fn warnings(&self) -> impl Iterator<Item = String> + '_ {
         let store = match &self.hub_store {
             Look::Failed(why) => Some(format!("the hub's store: {why}")),
-            Look::Off | Look::Read(_) => None,
+            Look::Off(_) | Look::Read(_) => None,
         };
         self.state_warnings().chain(store)
     }
@@ -97,7 +97,7 @@ impl Picture {
 async fn read_picture(
     hub: &dyn Hub,
     fallback: &Placements,
-    store: Option<&dyn Port>,
+    store: Source<'_>,
     cache: &mut state::Cache,
     live: bool,
     now: DateTime<Utc>,
@@ -257,13 +257,13 @@ pub(crate) fn evaluate_picture(
 
 /// Read-only evaluation for `hgl-ai watcher check`: publishes nothing and writes no ledger.
 pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError> {
-    check_once_with(hub, &Placements::new(), None).await
+    check_once_with(hub, &Placements::new(), Err(Absent::Unnamed)).await
 }
 
 pub(crate) async fn check_once_with(
     hub: &dyn Hub,
     fallback: &Placements,
-    store: Option<&dyn Port>,
+    store: Source<'_>,
 ) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
     let mut cache = state::Cache::default();
@@ -322,6 +322,10 @@ struct Watcher {
 }
 
 impl Watcher {
+    fn source(&self) -> Source<'_> {
+        self.store.as_deref().ok_or(Absent::Unnamed)
+    }
+
     async fn run_tick(&self, ctx: &Ctx, msg: &Message) -> Result<(), HubError> {
         let _guard = self.round.lock().await;
         let body = &msg.body;
@@ -351,7 +355,7 @@ impl Watcher {
             return Ok(());
         }
         let mut cache = self.state.lock().await;
-        let store = self.store.as_deref();
+        let store = self.source();
         read_picture(hub, &self.placements, store, &mut cache, true, now).await?;
         let picture = &cache.picture;
         let before_meta = (
@@ -394,15 +398,19 @@ impl Watcher {
 pub async fn health_checks_with(
     hub: &dyn Hub,
     fallback: Option<&Placements>,
-    store: Option<&dyn Port>,
+    store: Source<'_>,
 ) -> Vec<Check> {
     let mut cache = state::Cache::default();
     cache.refresh(hub, false).await;
-    cache.picture.hub_store = Look::take(store).await;
-    health(hub, fallback, &cache.picture).await
+    health(hub, fallback, &cache.picture, &Look::take(store).await).await
 }
 
-async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture) -> Vec<Check> {
+async fn health(
+    hub: &dyn Hub,
+    fallback: Option<&Placements>,
+    picture: &Picture,
+    store: &Look,
+) -> Vec<Check> {
     let mut out = Vec::new();
     match hub.doc_get(RULES_KEY).await {
         Ok(Some(doc)) => match Rules::from_value(&doc.value) {
@@ -457,17 +465,17 @@ async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture)
             "inspect doc.watcher.ledger",
         )),
     }
-    out.push(match &picture.hub_store {
+    out.push(match store {
         Look::Read(reading) => Check::ok("hub-store", reading.to_string()),
         Look::Failed(why) => Check::warn(
             "hub-store",
             why,
             "check that the hub's monitor port answers at [hub_store] monitor of the host file",
         ),
-        Look::Off => Check::warn(
+        Look::Off(absent) => Check::warn(
             "hub-store",
-            "not read: the host file has no [hub_store] monitor",
-            "run the watcher on the hub's host, where install writes it",
+            format!("not read: {}", absent.why()),
+            absent.fix(),
         ),
     });
     out.extend(picture.state_warnings().map(|warning| {
@@ -483,8 +491,11 @@ async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture)
 #[async_trait]
 impl Unit for Watcher {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        // Before the lock, which a tick needs: the port may take seconds.
+        let store = Look::take(self.source()).await;
         let cache = self.state.lock().await;
-        health(ctx.hub.as_ref(), Some(&self.placements), &cache.picture).await
+        let hub = ctx.hub.as_ref();
+        health(hub, Some(&self.placements), &cache.picture, &store).await
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {

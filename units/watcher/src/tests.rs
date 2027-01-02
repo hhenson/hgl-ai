@@ -26,6 +26,7 @@ use crate::fleet_health::{
     SeatActivity, SeatHeld, SeatRecord, SeatTurn, ShutdownRequeue, Snapshot, Summary, TaskKey,
     assigned_idle_incident, check_builder, evaluate,
 };
+use crate::hub_store::Absent;
 use crate::ledger::{self, LEDGER_KEY, Ledger};
 use crate::rules::{FleetRules, Hold, Holds, Limits, Rules, ScheduleKind};
 use crate::stall::Stall;
@@ -71,7 +72,7 @@ fn check_v3_workers(
 }
 
 async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    service::health_checks_with(hub, Some(&Placements::new()), None).await
+    service::health_checks_with(hub, Some(&Placements::new()), Err(Absent::Unnamed)).await
 }
 
 fn default_health_limits() -> HealthLimits {
@@ -2666,7 +2667,7 @@ async fn placement_entries_override_and_fall_back_individually() {
         .await
         .unwrap();
     let current = || async {
-        service::check_once_with(&watcher, &fallback, None)
+        service::check_once_with(&watcher, &fallback, Err(Absent::Unnamed))
             .await
             .unwrap()
             .1
