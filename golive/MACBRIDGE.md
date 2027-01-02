@@ -154,6 +154,11 @@ with an installed CLI. Check both registrations before HUB releases.
 Both sign-ins survive. Roll back the same way with a set containing both
 adaptors, `builder`, `tester` and `forge`. To go back to a set missing a client,
 put its own `account.sh` back first.
+If restoring files by hand instead of running `add`, restore `host.toml`,
+`.host-generation` and every staged copy pinned by `host.toml` together
+(including both `bin/` and `.local/bin/v3/bin/` for each changed adaptor).
+If `host.toml` alone was restored, run `install host-file` and
+`--restore REASON` (or `--accept REASON`) to mend the drift before staging again.
 A bridge from before hgl-ai#5684 reads only the host file's tables, not
 `bridge/logins/*.toml`. After going back to one, a login first signed in under
 the new set is missing, and one of the tables that was removed is registered again.
