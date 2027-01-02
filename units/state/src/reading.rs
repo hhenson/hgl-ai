@@ -99,31 +99,43 @@ pub(super) struct Progress {
     /// How many counted steps of it have begun, and how far the last one is.
     phase: u64,
     done: u64,
+    steps: Steps,
 }
+
+/// The highest count of each step of a round, in the step's own unit: those that ended and
+/// the one in work. A step that came more than once has a count for each time.
+type Steps = BTreeMap<String, Vec<u64>>;
 
 /// The furthest that the writer was told for one request.
 ///
 /// Of later events, a round of fewer than each before is further, as the standby comes
 /// closer; then a later step is, then a higher count. A read of the whole history can begin
-/// again, when the history has grown. It is further by what no such read did before: in each
-/// step, the events past the highest count of it. Work that is done again is not.
+/// again, when the history has grown. It is further by what no such read did before: a step
+/// that none had, or a higher count in one. Work that is done again is not.
 #[derive(Default)]
 pub(super) struct Furthest {
-    /// The highest count that was told of each step, and the largest size of a read in it.
-    whole: BTreeMap<u64, (u64, u64)>,
+    /// The highest counts of all reads of the whole history. None: none was told.
+    whole: Option<Steps>,
     later: Option<Progress>,
 }
 impl Furthest {
     /// Whether `told` is further.
     pub fn take(&mut self, told: Progress) -> bool {
         if told.whole {
-            // A read that was in a later step had ended this one, whatever was told of it.
-            let later = self.whole.iter().filter(|(phase, _)| **phase > told.phase);
-            let ended = later.map(|(_, (_, size))| *size).max();
-            let best = self.whole.get(&told.phase).map(|(done, _)| *done);
-            let (done, size) = self.whole.entry(told.phase).or_default();
-            (*done, *size) = (told.done.max(*done), told.size.max(*size));
-            return Some(told.done) > best.max(ended);
+            let mut further = self.whole.is_none();
+            let whole = self.whole.get_or_insert_default();
+            for (what, counts) in told.steps {
+                let best = whole.entry(what).or_default();
+                for (n, done) in counts.into_iter().enumerate() {
+                    match best.get_mut(n) {
+                        Some(best) if done <= *best => continue,
+                        Some(best) => *best = done,
+                        None => best.push(done),
+                    }
+                    further = true;
+                }
+            }
+            return further;
         }
         let key = |p: &Progress| (Reverse(p.size), p.phase, p.done);
         let further = self
@@ -163,8 +175,9 @@ struct Now {
     far: Option<Far>,
     /// How many events that round reads, once it has listed them.
     size: Option<u64>,
-    /// How many counted steps of it have begun.
+    /// How many counted steps of it have begun, and the counts of each.
     phase: u64,
+    steps: Steps,
     /// How many events were folded since the process began, each time that one was.
     folds: u64,
     /// When the next entry's turn is. It outlasts a round, so that short ones do not
@@ -176,6 +189,7 @@ impl Now {
     /// A round begins, or begins again with the whole history.
     fn anew(&mut self) {
         (self.far, self.size, self.phase) = (None, None, 0);
+        self.steps.clear();
         self.step = "the index is listed".into();
     }
     fn count(&mut self, what: &str, done: usize, total: usize) {
@@ -188,10 +202,14 @@ impl Now {
             Some(far) if far.what == what && far.done <= done => {
                 far.total = total;
                 far.go(done, now);
+                if let Some(last) = self.steps.get_mut(what).and_then(|s| s.last_mut()) {
+                    *last = done as u64;
+                }
             }
             far => {
                 *far = Some(Far::new(what, done, total, now));
                 self.phase += 1;
+                self.steps.entry(what.into()).or_default().push(done as u64);
             }
         }
     }
@@ -359,6 +377,7 @@ impl Reading {
             size,
             phase: now.phase,
             done: now.far.as_ref().map_or(0, |far| far.done as u64),
+            steps: now.steps.clone(),
         })
     }
     /// So many events are to be read. The first listing of a round tells its size.
@@ -732,38 +751,64 @@ mod tests {
     #[test]
     fn only_a_standby_that_comes_closer_is_further() {
         let mut furthest = Furthest::default();
-        let mut take = |whole, size, phase, done| {
+        let mut take = |size, phase, done| {
             furthest.take(Progress {
-                whole,
+                whole: false,
                 size,
                 phase,
                 done,
+                steps: Steps::new(),
             })
         };
-        assert!(take(false, 90, 1, 5));
-        assert!(take(true, 1_000, 1, 0));
-        assert!(take(true, 1_000, 1, 700));
-        assert!(take(true, 1_000, 2, 3));
-        // It begins again, and is further only once it is past where it was.
-        assert!(!take(true, 1_001, 1, 900));
-        assert!(!take(true, 1_000, 2, 3));
-        assert!(take(true, 1_000, 2, 4));
-        // The history has grown meanwhile. In each step only what no read did before counts.
-        assert!(!take(true, 10_000, 1, 1_000));
-        assert!(take(true, 10_000, 1, 1_001));
-        assert!(take(true, 10_000, 1, 9_000));
-        assert!(!take(true, 10_000, 2, 4));
-        assert!(take(true, 10_000, 2, 5));
-        assert!(take(true, 10_000, 4, 0));
-        // Nothing was told of the third step, but a read of 10,000 was past it.
-        assert!(!take(true, 10_001, 3, 10_000));
-        assert!(take(true, 10_001, 3, 10_001));
-        assert!(!take(true, 10_001, 1, 10_000));
+        assert!(take(50, 1, 0));
+        assert!(!take(50, 1, 0));
+        assert!(take(50, 1, 7));
+        assert!(take(50, 2, 0));
         // Rounds that come no closer, and one that does.
-        assert!(take(false, 50, 1, 0));
-        assert!(!take(false, 50, 1, 0));
-        assert!(!take(false, 60, 4, 60));
-        assert!(take(false, 49, 1, 0));
+        assert!(!take(50, 1, 50));
+        assert!(!take(60, 4, 60));
+        assert!(take(49, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_whole_read_is_further_by_what_none_did_before() {
+        let (_, clock) = MemoryHub::scripted();
+        let reading = Reading::default();
+        reading.begin(Arc::new(clock), true);
+        let _beside = reading.beside();
+        let mut furthest = Furthest::default();
+        let (read, packed, saved) = ("events read", "parts compressed", "parts saved");
+        // Each row: whether the read begins again, its steps since the last word, and
+        // whether the word of them is further.
+        type Row<'a> = (bool, &'a [(&'a str, usize)], bool);
+        let rows: [Row; 12] = [
+            (true, &[], true),
+            (false, &[(read, 700)], true),
+            (false, &[(read, 700)], false),
+            // Nothing is told while the first step ends and the second is in work.
+            (false, &[(read, 1_000), (packed, 20), (saved, 3)], true),
+            (true, &[], false),
+            (false, &[(read, 1_000)], false),
+            (false, &[(read, 1_001)], true),
+            (false, &[(read, 9_000), (packed, 20)], true),
+            (false, &[(packed, 20)], false),
+            // Fewer than the events that the read before had, and still new.
+            (false, &[(packed, 21)], true),
+            (false, &[(saved, 3)], false),
+            // A step that comes once more in the same read.
+            (false, &[(packed, 1)], true),
+        ];
+        for (n, (again, steps, further)) in rows.into_iter().enumerate() {
+            if again {
+                reading.whole("a skip came", None);
+                reading.listed(1_000_000);
+            }
+            for (what, done) in steps {
+                reading.step(what, *done, 1_000_000).await;
+            }
+            let told = reading.progress().unwrap();
+            assert_eq!(furthest.take(told), further, "row {n}");
+        }
     }
 
     #[derive(Default)]

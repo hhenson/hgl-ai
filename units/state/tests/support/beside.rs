@@ -1331,7 +1331,7 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
         reading,
     } = serving(None, 801).await;
     // What another standby told before.
-    let progress = json!({"whole":true,"size":1,"phase":9,"done":9});
+    let progress = json!({"whole":true,"size":1,"phase":9,"done":9,"steps":{"more":[9]}});
     let other = json!({"next":"another","request":"another","progress":progress});
     c.hub.doc_create(PROGRESS, other.clone()).await.unwrap();
     let lost = faults.fail_watch(PROGRESS);
@@ -1370,17 +1370,21 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
     assert_ne!(again.value["request"], asked.value["request"]);
     deliver(&bus, &c, 803).await;
     assert_eq!(writer(&c).await, original);
-    // In the second wait a whole read had ended this step, and begins again on a history that
-    // has grown. It is at work in the step for two hours and a half, and each minute counts.
+    // In the second wait a whole read had ended both steps, and begins again on a history that
+    // has grown. It is at work in each for two hours and a half, and each minute counts, also
+    // in the step that counts parts and never comes near the number of events.
     first.unbounded_send(()).unwrap();
     renewals(&c, &clock, 1).await;
     let mut word = get(&c, "handoff.progress").await;
     assert_eq!(word["request"], again.value["request"]);
-    word["progress"]["done"] = json!(size);
+    word["progress"]["size"] = json!(1_000_000);
+    word["progress"]["steps"] = json!({"events read":[1_000_000],"parts":[20],"saved":[3]});
     overwrite(&c, "handoff.progress", word.clone()).await;
-    word["progress"]["size"] = json!(10_000);
-    for minute in 1..=150 {
-        word["progress"]["done"] = json!(minute * 60);
+    word["progress"]["size"] = json!(1_010_000);
+    for minute in 1..=300 {
+        let (events, parts) = (minute.min(150) * 60, (minute - 150).max(0));
+        let steps = json!({"events read":[1_000_000 + events],"parts":[20 + parts]});
+        word["progress"]["steps"] = steps;
         overwrite(&c, "handoff.progress", word.clone()).await;
         renewals(&c, &clock, 1).await;
     }
