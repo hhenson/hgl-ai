@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "cmd.roles.run-build: `hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] [--tests A,B [--times N]] [--custom] --json` in a running turn of an implementor or a debugger (hgl-ai#7386). It gives the turn's role an ask for a build. The role sends req.builder.run after the round end has pushed the head, and the bridge stamps it. The result of the build, or of the tests that follow it, starts a later turn as note.build or note.test. A build or a test run that cannot run gives no result and no note: the seat keeps waiting until it is asked again and has run. `--unit` and `--platform` are the implementor's: a debugger's build has the unit and the platform of its ask. In a repository with units an implementor names `--unit`, and is refused without it: a directory under `units/`, `kit`, `contracts` or `repository`. Where there are no units, the build is `repository`. Without `--platform` the role chooses. `--tests` names steps of `tests.toml` to run once it has built. Without it no tests follow. `--times`, 1 to 1000 and only with `--tests`, runs each that often; 1 where absent. `--custom` is the debugger's, only with `--tests`: it compiles those tests alone against the build whose test run failed. An option that the role of the turn does not take is refused, and so is a call outside a turn. No v2 type.",
+  "description": "cmd.roles.run-build: `hgl-ai roles run-build [--unit U] [--platform linux|macos|windows] [--steps A,B] [--tests A,B [--times N] [--at COMMIT]] [--custom] --json` in a running turn of an implementor or a debugger (hgl-ai#7386). It gives the turn's role an ask for a build. The role sends req.builder.run after the round end has pushed the head, and the bridge stamps it; with `--at COMMIT` the build is of that earlier commit of the task's branch in place of its head (hgl-ai#8521). The result of the build, or of the tests that follow it, starts a later turn as note.build or note.test. A build or a test run that cannot run gives no result and no note: the seat keeps waiting until it is asked again and has run. `--unit`, `--platform`, `--steps` and `--at` are the implementor's: a debugger's build has the unit and the platform of its ask and uses its own edits. In a repository with units an implementor names `--unit`, and is refused without it: a directory under `units/`, `kit`, `contracts` or `repository`. Where there are no units, the build is `repository`. Without `--platform` the role chooses. `--steps` (hgl-ai#7867), alone or beside `--tests`, names steps of `recipe.toml` to build in place of those selected for a pull request, such as a step whose `on` lists `main` and not `pull-request`; a step whose `on` lacks `main` is refused. `--tests` names steps of `tests.toml` to run once it has built. Without it no tests follow. `--times`, 1 to 1000 and only with `--tests`, runs each that often; 1 where absent. `--at COMMIT`, only with `--tests`, takes a lower-case hex commit ID of 7 to 40 characters on the task's branch since it left `main` and resolves it to the full 40-character ID in `result.at`. `--custom` is the debugger's, only with `--tests`: it compiles those tests alone against the build whose test run failed. An option that the role of the turn does not take is refused, and so is a call outside a turn. No v2 type.",
   "type": "object",
   "properties": {
     "args": {
@@ -17,7 +17,7 @@
       "properties": {
         "exit": {"const": 0},
         "result": {
-          "description": "The ask as the role took it; its fields differ by the role of the turn. A debugger's has `tests`, `times` and `custom`, as named. An implementor's has `unit`, `platform`, `arch`, and `test` with `--tests` or `steps` without, as the role chose them from the checkout, also where the caller named none. For `repository`, `platform` and `arch` can be absent: the builder then chooses. The round end chooses again at the pushed head.",
+          "description": "The ask as the role took it; its fields differ by the role of the turn. A debugger's has `tests`, `times` and `custom`, as named. An implementor's has `unit`, `platform`, `arch`, and `test` with `--tests` or `steps` without (or both with `--steps` and `--tests`), as the role chose them from the checkout, also where the caller named none; with `--steps` it also has `worktree_trigger` (\"manual\"), and with `--at` it also has `at`, the full commit ID. For `repository`, `platform` and `arch` can be absent: the builder then chooses. The round end chooses again at the pushed head (or at `at` with `--at`).",
           "type": "object",
           "properties": {
             "deferred": {
@@ -38,9 +38,18 @@
               "enum": ["x86_64", "aarch64"]
             },
             "steps": {
-              "description": "The implementor's, without `--tests`: the steps of the build recipe, by name as the checkout's recipe has them. The role does not check the names here.",
+              "description": "The implementor's, without `--tests` or with `--steps`: the steps of the build recipe. Without `--steps` the names are the recipe's and are not checked against a form here; names given with `--steps` are checked against the recipe, and a wrong one is refused.",
               "type": "array",
               "items": {"type": "string"}
+            },
+            "worktree_trigger": {
+              "description": "The implementor's, with `--steps`: runs the named steps under the manual trigger rather than filtering them to pull-request steps.",
+              "const": "manual"
+            },
+            "at": {
+              "description": "The implementor's, with `--at`: the full ID of the branch commit to build and test in place of the branch's head (hgl-ai#8521).",
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
             },
             "test": {
               "description": "The implementor's, with `--tests`: the tests to run once it has built.",

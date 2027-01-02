@@ -120,6 +120,32 @@
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$"
         },
+        "row": {
+          "type": "object",
+          "description": "The `turn_programs` row that failed (hgl-ai#8610): `unit`, `step`, `file`, `with` and the effective `max_age_hours`. Absent in records written by an older builder. Only builders read it, to tell a changed row from the one that failed at the same tip after a restart.",
+          "properties": {
+            "unit": {
+              "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/unit"
+            },
+            "step": {
+              "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/step"
+            },
+            "file": {
+              "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/file"
+            },
+            "with": {
+              "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/with"
+            },
+            "max_age_hours": {
+              "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/max_age_hours"
+            }
+          },
+          "required": [
+            "unit",
+            "step",
+            "file"
+          ]
+        },
         "reason": {
           "type": "string",
           "minLength": 1,

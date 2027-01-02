@@ -1,0 +1,36 @@
+{
+  "repo": "demo",
+  "platform": "linux-x86_64",
+  "name": "demo-check",
+  "kept": {
+    "main_sha": "4f1d2c3b4a5968778695a4b3c2d1e0f901234567",
+    "tree": "6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8",
+    "recipe_rev": 7,
+    "unit": "repository",
+    "step": "compile",
+    "file": "bin/demo-check",
+    "host": "lab1",
+    "built_at": "20270101T080400Z",
+    "current_at": "20270101T093000Z",
+    "size": 4194304,
+    "digest": "9c1185a5c5e9fc54612808977ee8f548b2258d31ddadef707ba62c166051b9e3",
+    "with": [
+      "lib"
+    ]
+  },
+  "failed": {
+    "main_sha": "5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+    "host": "lab1",
+    "at": "20270101T101200Z",
+    "row": {
+      "unit": "repository",
+      "step": "compile",
+      "file": "bin/demo-check",
+      "with": [
+        "lib"
+      ],
+      "max_age_hours": 72
+    },
+    "reason": "step compile failed"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "args": ["--unit", "demo", "--steps", "slow", "--tests", "unit", "--json"],
+  "exit": 0,
+  "result": {
+    "unit": "demo",
+    "platform": "linux",
+    "arch": "x86_64",
+    "steps": ["slow"],
+    "worktree_trigger": "manual",
+    "test": {"steps": ["unit"], "times": 1},
+    "deferred": true
+  }
+}
