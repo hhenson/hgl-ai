@@ -33,7 +33,11 @@ fn fixture(item: Item) -> Wait {
 async fn put_keeps_a_retry_and_clear_is_idempotent() {
     let (memory, _clock) = MemoryHub::scripted();
     let hub = memory.connect("demo");
-    let original = fixture(task());
+    let original = Wait {
+        since: at(0) + Duration::milliseconds(123),
+        until: at(3600) + Duration::milliseconds(456),
+        ..fixture(task())
+    };
     let name = "doc.demo.wait.task.demo_2eio.12";
     put(&hub, "demo", &original).await.unwrap();
     let first = hub.doc_get(name).await.unwrap().unwrap();
@@ -61,6 +65,17 @@ async fn put_keeps_a_retry_and_clear_is_idempotent() {
             ..retry.clone()
         }]
     );
+    let retried = hub.doc_get(name).await.unwrap().unwrap();
+    let repeated = Wait {
+        since: at(60),
+        tries: 0,
+        ..retry.clone()
+    };
+    put(&hub, "demo", &repeated).await.unwrap();
+    assert_eq!(
+        hub.doc_get(name).await.unwrap().unwrap().revision,
+        retried.revision
+    );
 
     let replacement = Wait {
         owed_by: Debtor::Operator,
@@ -73,6 +88,23 @@ async fn put_keeps_a_retry_and_clear_is_idempotent() {
     clear(&hub, "demo", &original.item).await.unwrap();
     clear(&hub, "demo", &original.item).await.unwrap();
     assert!(list(&hub, "demo", 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn put_refuses_a_record_outside_the_contract() {
+    let (memory, _clock) = MemoryHub::scripted();
+    let hub = memory.connect("demo");
+    let invalid = Wait {
+        on: "two words".into(),
+        ..fixture(task())
+    };
+    assert!(put(&hub, "demo", &invalid).await.is_err());
+    assert!(
+        hub.doc_get("doc.demo.wait.task.demo_2eio.12")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -141,6 +173,26 @@ fn item_keys_and_debtors_match_the_contract() {
         assert_eq!(encoded, wire);
         assert_eq!(serde_json::from_value::<Debtor>(encoded).unwrap(), debtor);
     }
+}
+
+#[test]
+fn wait_records_match_every_contract_example() {
+    for (kind, good) in [("ok", true), ("bad", false), ("reader-bad", false)] {
+        let dir = crate::testing::data::contracts()
+            .join("common")
+            .join(format!("wait.v1.examples/{kind}"));
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let read = decode(value.clone());
+            assert_eq!(read.is_ok(), good, "{}", path.display());
+            if good {
+                assert_eq!(serde_json::to_value(read.unwrap()).unwrap(), value);
+            }
+        }
+    }
+    let unknown = Item::Other(json!({"release": {"unit": "kit", "version": "3.2.0"}}));
+    assert!(unknown.key().is_err());
 }
 
 #[test]

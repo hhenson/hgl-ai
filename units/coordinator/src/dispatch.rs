@@ -58,6 +58,7 @@ mod join;
 mod landing;
 pub(crate) mod main_results;
 mod reading;
+mod record;
 mod refill;
 mod room;
 mod routing;
@@ -72,7 +73,7 @@ use closing::Lands;
 use ends::Look;
 pub(crate) use held::Questions;
 pub use reading::{Judged, Kept};
-pub(crate) use reading::{Reading, Text};
+pub(crate) use reading::{Reading, RulesAt, Text};
 pub use refill::Refiller;
 pub(crate) use routing::control;
 pub use triage::watch_retries;
@@ -901,7 +902,8 @@ impl Handling<'_> {
         let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
+        let rules = &rules.rules;
         let reads = self.tuning.get().history_reads;
         let mut open = Vec::new();
         for row in &rows {
@@ -914,7 +916,7 @@ impl Handling<'_> {
             let due = || {
                 row.routing.nothing_out() && {
                     self.kept.judges(|j| j.planned += 1);
-                    let step = row.review.current(&row.task, &rules, &self.landing);
+                    let step = row.review.current(&row.task, rules, &self.landing);
                     step.is_some_and(|step| step.choice.is_ok())
                 }
             };
@@ -929,11 +931,11 @@ impl Handling<'_> {
         let mut out = Vec::new();
         for (task, review) in open {
             self.kept.judges(|j| j.planned += 1);
-            if let Some(step) = review.current(task, &rules, &self.landing) {
+            if let Some(step) = review.current(task, rules, &self.landing) {
                 out.push(step);
             }
         }
-        out.sort_by(|a, b| a.order(&rules).cmp(&b.order(&rules)));
+        out.sort_by(|a, b| a.order(rules).cmp(&b.order(rules)));
         Ok(out)
     }
 
@@ -952,45 +954,44 @@ impl Handling<'_> {
     ) -> Result<()> {
         if let Some(now) = j.row.review.lowered(&self.landing)
             && let Some(step) = &j.row.review.step
-            && hub.fetch(&step.id()).await?.is_none()
+            && !self.kept.has_record(hub, &step.id()).await?
         {
             j.row.review.recall(now);
             *rev = Some(j.save(hub, *rev).await?);
         }
-        if Self::on_record(hub, &j.row).await? {
+        if self.on_record(hub, &j.row).await? {
             return Ok(());
         }
         ensure!(j.row.review.outrun(), DECISION_USED);
         *rev = Some(j.save(hub, *rev).await?);
-        Self::publish_review(hub, &j.row).await
+        self.publish_review(hub, &j.row).await
     }
 
-    async fn publish_review(hub: &dyn Hub, row: &Row) -> Result<()> {
-        ensure!(Self::on_record(hub, row).await?, DECISION_USED);
+    async fn publish_review(&self, hub: &dyn Hub, row: &Row) -> Result<()> {
+        ensure!(self.on_record(hub, row).await?, DECISION_USED);
         Ok(())
     }
 
     /// Publish the step, if nothing has its ID. False: the hub has another decision
     /// under it.
-    async fn on_record(hub: &dyn Hub, row: &Row) -> Result<bool> {
+    async fn on_record(&self, hub: &dyn Hub, row: &Row) -> Result<bool> {
         let Some(step) = &row.review.step else {
             return Ok(true);
         };
-        let id = step.id();
         let event = step.decision_event();
-        let mut found = hub.fetch(&id).await?;
-        if found.is_none() {
-            if !hub.publish(step.decision_event()).await?.duplicate {
-                return Ok(true);
-            }
-            found = hub.fetch(&id).await?;
+        match self.kept.check_record(hub, &event, None).await? {
+            record::Record::Same(_) => return Ok(true),
+            record::Record::Other => return Ok(false),
+            record::Record::Absent => (),
         }
-        let m = found.context("a review decision is not on record yet")?;
-        Ok(m.env.sender == hub.identity()
-            && m.env.kind == event.kind
-            && m.env.v == event.v
-            && m.env.about == event.about
-            && m.body == event.body)
+        if !self.kept.publish(hub, event.clone()).await?.duplicate {
+            return Ok(true);
+        }
+        match self.kept.check_record(hub, &event, None).await? {
+            record::Record::Same(_) => Ok(true),
+            record::Record::Other => Ok(false),
+            record::Record::Absent => bail!("a review decision is not on record yet"),
+        }
     }
 
     /// The seat documents that cannot be read, for the health check.

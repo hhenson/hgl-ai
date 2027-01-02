@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Duration;
+use chrono::{Duration, SubsecRound};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::compact;
+use crate::contract::Contract;
 use crate::hub::some;
 use crate::{Hub, HubError, Seat, Time, key_token};
+
+mod wire;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait {
@@ -30,13 +33,13 @@ pub struct Wait {
     pub way: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Task { repo: String, issue: u64 },
     Pull { repo: String, pr: u64 },
     Message { id: String },
     Pass { repo: String },
+    Other(Value),
 }
 
 impl Item {
@@ -47,56 +50,22 @@ impl Item {
             Self::Pull { repo, pr } => format!("pull.{}.{pr}", token(repo)?),
             Self::Message { id } => format!("message.{}", token(id)?),
             Self::Pass { repo } => format!("pass.{}", token(repo)?),
+            Self::Other(_) => {
+                return Err(HubError::Invalid(
+                    "an unknown item kind has no document key".into(),
+                ));
+            }
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase", from = "DebtorWire", into = "DebtorWire")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Debtor {
     Unit { name: String, host: Option<String> },
     Seat(Seat),
     Owner,
     Operator,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum DebtorWire {
-    Unit {
-        name: String,
-        #[serde(
-            default,
-            deserialize_with = "some",
-            skip_serializing_if = "Option::is_none"
-        )]
-        host: Option<String>,
-    },
-    Seat(Seat),
-    Owner {},
-    Operator {},
-}
-
-impl From<Debtor> for DebtorWire {
-    fn from(debtor: Debtor) -> Self {
-        match debtor {
-            Debtor::Unit { name, host } => Self::Unit { name, host },
-            Debtor::Seat(seat) => Self::Seat(seat),
-            Debtor::Owner => Self::Owner {},
-            Debtor::Operator => Self::Operator {},
-        }
-    }
-}
-
-impl From<DebtorWire> for Debtor {
-    fn from(wire: DebtorWire) -> Self {
-        match wire {
-            DebtorWire::Unit { name, host } => Self::Unit { name, host },
-            DebtorWire::Seat(seat) => Self::Seat(seat),
-            DebtorWire::Owner {} => Self::Owner,
-            DebtorWire::Operator {} => Self::Operator,
-        }
-    }
+    Other(Value),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,39 +75,53 @@ pub enum Then {
     Alarm,
 }
 
+impl Contract for Wait {
+    const ID: &'static str = "wait.v1";
+    const KIND: &'static str = "wait";
+    const V: u32 = 1;
+}
+
 fn name(unit: &str, item: &Item) -> Result<String, HubError> {
     Ok(format!("doc.{unit}.wait.{}", item.key()?))
 }
 
 fn decode(value: Value) -> Result<Wait, HubError> {
-    serde_json::from_value(value)
+    crate::contract::read(&value)
         .map_err(|e| HubError::Invalid(format!("invalid wait record: {e}")))
+}
+
+fn encode(wait: &Wait) -> Result<Value, HubError> {
+    let value = serde_json::to_value(wait)
+        .map_err(|e| HubError::Invalid(format!("invalid wait record: {e}")))?;
+    decode(value.clone())?;
+    Ok(value)
 }
 
 /// Store the next wait of an item. An unchanged record costs no write. A retry of the same
 /// `on` and debtor keeps the original `since` and saturates the previous `tries` plus one.
 pub async fn put(hub: &dyn Hub, unit: &str, wait: &Wait) -> Result<(), HubError> {
     let name = name(unit, &wait.item)?;
+    let mut next = wait.clone();
+    next.since = next.since.trunc_subsecs(0);
+    next.until = next.until.trunc_subsecs(0);
+    let mut value = encode(&next)?;
     let Some(doc) = hub.doc_get(&name).await? else {
-        hub.doc_create(&name, serde_json::to_value(wait).expect("a wait is JSON"))
-            .await?;
+        hub.doc_create(&name, value).await?;
         return Ok(());
     };
     let previous = decode(doc.value)?;
-    if &previous == wait {
-        return Ok(());
-    }
-    let mut next = wait.clone();
     if next.on == previous.on && next.owed_by == previous.owed_by {
-        next.since = previous.since;
-        next.tries = previous.tries.saturating_add(1);
+        let mut effective = next.clone();
+        effective.since = previous.since;
+        effective.tries = previous.tries;
+        if effective == previous {
+            return Ok(());
+        }
+        effective.tries = previous.tries.saturating_add(1);
+        next = effective;
+        value = encode(&next)?;
     }
-    hub.doc_update(
-        &name,
-        serde_json::to_value(next).expect("a wait is JSON"),
-        doc.revision,
-    )
-    .await?;
+    hub.doc_update(&name, value, doc.revision).await?;
     Ok(())
 }
 

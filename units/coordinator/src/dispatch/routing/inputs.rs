@@ -205,6 +205,7 @@ fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static st
 
 pub(in crate::dispatch) async fn check(
     hub: &dyn Hub,
+    reading: &Reading,
     task: &Task,
     at: Revision,
     original: Option<&Value>,
@@ -234,6 +235,7 @@ pub(in crate::dispatch) async fn check(
         );
         return Err(Changed.into());
     }
+    reading.seen_rules(now);
     Ok(())
 }
 
