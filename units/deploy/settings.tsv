@@ -33,6 +33,5 @@ deploy	deploy.limits.restarts	local value or 16	rules	yes	rules: doc.rules.v2	do
 deploy	deploy.limits.retire	local value or 0.375	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.retire
 deploy	deploy.limits.rights_seconds	local value or 120	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.rights_seconds
 deploy	deploy.limits.signed	local value or 1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.signed
-deploy	deploy.limits.takeover_seconds	local value or 10800	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.takeover_seconds
 deploy	deploy.limits.warn	local value or 0.5	rules	yes	rules: doc.rules.v2	doc.rules.v2#deploy.limits.warn
 # Windows pair waits remain local. See docs/windows.md.

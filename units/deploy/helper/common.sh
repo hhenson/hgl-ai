@@ -185,11 +185,16 @@ pair() {
             select_slot "start $old"
             "$manager" start "$old" ;;
         drain)
-            if [ "$selection" = "$incoming" ]; then ask_again "$old" "$incoming"; return; fi
-            "$manager" ready "$incoming"
-            select_slot "switch $incoming"
-            "$manager" "$retire" "$old" "$incoming"
-            select_slot "$incoming" ;;
+            if [ "$selection" = "$incoming" ]; then
+                ask_again "$old" "$incoming"
+            else
+                "$manager" ready "$incoming"
+                select_slot "switch $incoming"
+                "$manager" "$retire" "$old" "$incoming"
+                select_slot "$incoming"
+            fi
+            # `pending` while the old process works on. Any other has ended by now.
+            [ -z "$hands_over" ] || "$manager" works "$old" "$incoming" ;;
         abandon)
             case $selection in
                 "start "*) "$manager" "$abandon" "$incoming"; select_slot "$old"; incoming=$old ;;

@@ -4,7 +4,9 @@ use super::*;
 
 /// How the detail of an OK check begins while its process waits for the other one to hand
 /// over what both need, as the writer of state does. A standby that only waits for the end
-/// of the old one's work, such as a bridge, does not say it: nobody waits for that.
+/// of the old one's work, such as a bridge, does not say it: nobody waits for that. One can
+/// also say it that waits for a process of another host, as a scheduler does. So the helper
+/// has to see the old process of this host still at work, too.
 const STANDBY: &str = "standby: ";
 
 /// The process of a healthy answer that stands by, with what it says of that.
@@ -37,6 +39,9 @@ pub struct Takeover {
     /// When it last gave a healthy answer, Unix microseconds.
     pub answered_us: i64,
     pub process: String,
+    /// What it said at its last healthy answer.
+    #[serde(default)]
+    pub says: String,
     /// For a person, with why a handoff failed.
     pub shown: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,41 +58,80 @@ impl Takeover {
             since_us: now_us,
             answered_us: now_us,
             process: standby.process.clone(),
+            says: standby.says.clone(),
             shown: format!("waits to take over: {}", standby.says),
             failed: None,
         }
     }
 
-    /// Take the next look: a healthy process that still stands by, or none that is healthy.
-    /// An error is why the wait is over without a takeover.
+    /// What is left of `takeover_seconds`.
+    pub(crate) fn left(&self, now_us: i64, limits: &limits::Limits) -> Duration {
+        Duration::from_secs(limits.takeover_seconds).saturating_sub(spent(self.since_us, now_us))
+    }
+
+    fn fails(&mut self, why: String) {
+        if self.failed.as_ref() != Some(&why) {
+            tracing::warn!(%why, "a handoff failed, and the old process serves on");
+            self.failed = Some(why);
+        }
+    }
+
+    /// Take the next look: a healthy process that still stands by, or none. `failed` is what
+    /// the old process says of its last handoff. An error is why the wait is over without a
+    /// takeover.
     pub(crate) fn look(
         &mut self,
         standby: Option<&Standby>,
+        failed: Option<String>,
         now_us: i64,
         limits: &limits::Limits,
     ) -> Result<(), String> {
         let mut says = "no healthy answer";
         if let Some(standby) = standby {
             if standby.process != self.process {
-                self.failed = Some("the new process started again".into());
+                self.fails("the new process started again".into());
                 self.process.clone_from(&standby.process);
             }
             self.answered_us = now_us;
+            self.says.clone_from(&standby.says);
             says = &standby.says;
-        } else if spent(self.answered_us, now_us).as_secs() >= limits.health_seconds {
-            return Err("was not healthy any more while it waited to take over".into());
+        }
+        if let Some(why) = failed {
+            self.fails(why);
         }
         let last = self.failed.as_ref();
         let last = last.map_or(String::new(), |why| format!(", last handoff failed: {why}"));
         self.shown = format!("waits to take over: {says}{last}");
-        let most = limits.takeover_seconds;
-        if spent(self.since_us, now_us).as_secs() >= most {
+        if self.left(now_us, limits).is_zero() {
+            // What it said comes last, where a long text is cut.
             return Err(format!(
-                "did not take over in {most} s (takeover_seconds): {says}{last}"
+                "did not take over in {} s (takeover_seconds){last}: {}",
+                limits.takeover_seconds, self.says
+            ));
+        }
+        if spent(self.answered_us, now_us).as_secs() >= limits.health_seconds {
+            return Err(format!(
+                "was not healthy any more while it waited to take over{last}"
             ));
         }
         Ok(())
     }
+}
+
+/// Why the last handoff failed, as the old process says: a check `handoff` that is not OK.
+pub(crate) fn failed_handoff(health: &Value) -> Option<String> {
+    let checks = health["checks"].as_array()?;
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff" && check["level"] != "ok")?;
+    let detail = string(&check["detail"]);
+    (!detail.is_empty()).then(|| hgl_ai_kit::redact::single_line(detail, 90))
+}
+
+/// A whole reason. Rules takes a pin with one of at most 200 bytes, and refuses a longer one
+/// each time.
+pub(crate) fn reason(who: &str, why: &str) -> String {
+    hgl_ai_kit::redact::single_line(&format!("{who} {why}"), 200)
 }
 
 #[cfg(test)]
@@ -124,11 +168,15 @@ mod tests {
         let limits = limits::Limits::default();
         let most = limits.takeover_seconds as i64 * SECOND;
         let mut wait = Takeover::new(&standby("new"), 0);
-        wait.look(Some(&standby("new")), most - 1, &limits).unwrap();
+        wait.look(Some(&standby("new")), None, most - 1, &limits)
+            .unwrap();
         assert_eq!(wait.shown, "waits to take over: standby: reading");
-        let why = wait.look(Some(&standby("new")), most, &limits);
+        let why = wait.look(Some(&standby("new")), None, most, &limits);
         let why = why.unwrap_err();
-        assert!(why.contains("takeover_seconds): standby: reading"), "{why}");
+        assert!(
+            why.contains("(takeover_seconds): standby: reading"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -136,7 +184,7 @@ mod tests {
         let limits = limits::Limits::default();
         let mut wait = Takeover::new(&standby("new"), 0);
         for at in [1, 2] {
-            wait.look(Some(&standby("again")), at * SECOND, &limits)
+            wait.look(Some(&standby("again")), None, at * SECOND, &limits)
                 .unwrap();
             assert!(
                 wait.shown
@@ -150,13 +198,49 @@ mod tests {
         let limits = limits::Limits::default();
         let most = limits.health_seconds as i64 * SECOND;
         let mut wait = Takeover::new(&standby("new"), 0);
-        wait.look(Some(&standby("new")), 10 * SECOND, &limits)
+        wait.look(Some(&standby("new")), None, 10 * SECOND, &limits)
             .unwrap();
         // It counts from the last healthy answer.
-        wait.look(None, most, &limits).unwrap();
+        wait.look(None, None, most, &limits).unwrap();
         assert!(wait.shown.contains("no healthy answer"), "{}", wait.shown);
-        wait.look(None, 10 * SECOND + most, &limits).unwrap_err();
+        wait.look(None, None, 10 * SECOND + most, &limits)
+            .unwrap_err();
         // The clock was set back.
-        wait.look(None, 0, &limits).unwrap();
+        wait.look(None, None, 0, &limits).unwrap();
+    }
+
+    /// The reader stays healthy, and only the old process knows that its wait was over.
+    #[test]
+    fn a_handoff_that_timed_out_is_told_by_the_old_process() {
+        let why = "standby did not catch up in time";
+        let check = |name, level| json!({"checks":[{"name":name,"level":level,"detail":why}]});
+        assert_eq!(failed_handoff(&check("handoff", "ok")), None);
+        assert_eq!(failed_handoff(&check("picture", "warn")), None);
+        let failed = failed_handoff(&check("handoff", "warn"));
+        assert_eq!(failed.as_deref(), Some(why));
+        let (limits, new) = (limits::Limits::default(), standby("new"));
+        let mut wait = Takeover::new(&new, 0);
+        wait.look(Some(&new), failed, SECOND, &limits).unwrap();
+        // It stays shown while the next try runs.
+        wait.look(Some(&new), None, 2 * SECOND, &limits).unwrap();
+        let shown = format!("waits to take over: standby: reading, last handoff failed: {why}");
+        assert_eq!(wait.shown, shown);
+    }
+
+    #[test]
+    fn the_longest_reason_fits_a_pin_and_keeps_why_the_handoff_failed() {
+        let long = format!("standby: {}", "\u{e9}".repeat(300));
+        let check = json!({"name":"picture","level":"ok","detail":long});
+        let long = Standby::of(&json!({"id":"new","checks":[check]})).unwrap();
+        let limits = limits::Limits::default();
+        let mut wait = Takeover::new(&long, 0);
+        let most = limits.takeover_seconds as i64 * SECOND;
+        let failed = Some("the new process started again".into());
+        let why = wait.look(Some(&long), failed, most, &limits).unwrap_err();
+        for who in ["the new version", "the version put back"] {
+            let reason = reason(who, &why);
+            assert!(reason.len() <= 200, "{} {reason}", reason.len());
+            assert!(reason.contains("the new process started again"), "{reason}");
+        }
     }
 }

@@ -6,7 +6,7 @@ const PIN: &str = "req.rules.set";
 struct Answer {
     id: Option<&'static str>,
     ok: bool,
-    /// The detail of a check that is OK.
+    /// The detail of a check that is OK. Of the old process, why its handoff failed.
     detail: Option<&'static str>,
 }
 const fn says(id: &'static str, ok: bool) -> Answer {
@@ -69,7 +69,11 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
                 health["id"] = json!(id);
             }
             if let Some(detail) = a.detail {
-                let check = json!({"name":"picture","level":"ok","detail":detail});
+                let (name, level) = match a.id {
+                    Some("old") => ("handoff", "warn"),
+                    _ => ("picture", "ok"),
+                };
+                let check = json!({"name":name,"level":level,"detail":detail});
                 health["checks"].as_array_mut().unwrap().push(check);
             }
             match a.id {
@@ -677,6 +681,11 @@ async fn a_new_process_of_the_same_boot_is_kept_whatever_its_clock_said() {
     }
 }
 
+/// Longer than a whole reason may be.
+const LONG: &str = "standby: reads its history from the start: 1234567 of 7654321 entries of the \
+                    index, 1234 of 4321 archived parts, and then the events that came since the \
+                    last round of the reader, one after the other";
+
 /// What the report shows of the wait for a takeover.
 async fn waits(f: &Fleet) -> String {
     let report = f.report().await;
@@ -727,7 +736,11 @@ async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
     apply(&f, &p, &local, &[stands_by("new")]).await;
     up(&f, "again", MAIN).await;
     let p = later(&f, 60).await;
-    apply(&f, &p, &local, &[stands_by("again")]).await;
+    let long = || Answer {
+        detail: Some(LONG),
+        ..stands_by("again")
+    };
+    apply(&f, &p, &local, &[long()]).await;
     assert_eq!(state(&f).await, "verifying");
     let shown = waits(&f).await;
     assert!(
@@ -737,17 +750,18 @@ async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
     assert_eq!(drains(&local), [1, 1]);
 
     let p = later(&f, 10_800).await;
-    apply(&f, &p, &local, &[stands_by("again")]).await;
+    apply(&f, &p, &local, &[long()]).await;
     assert_eq!(
         (state(&f).await.as_str(), installed(&f).await),
         ("restoring", json!(OLD))
     );
     let failed = f.report().await["units"]["builder"]["failed"][MAIN].clone();
     let why = failed.as_str().unwrap();
-    assert!(
-        why.starts_with("the new version did not take over in 10800 s"),
-        "{why}"
-    );
+    let start = "the new version did not take over in 10800 s (takeover_seconds), \
+                 last handoff failed: the new process started again: standby: ";
+    assert!(why.starts_with(start), "{why}");
+    // What rules takes as the reason of a pin.
+    assert!(why.len() <= 200, "{why}");
 
     up(&f, "restored", OLD).await;
     let p = f.tick().await;
@@ -762,6 +776,7 @@ async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
         f.answer("rules", PIN, json!({"changed":1}))
     );
     assert_eq!(pin.body["value"]["version"], OLD);
+    assert_eq!(pin.body["reason"], why);
     assert_eq!(state(&f).await, "idle");
     running.stop().await.unwrap();
 }
@@ -816,5 +831,98 @@ async fn a_standby_that_needs_nothing_of_the_old_process_ends_the_roll_at_once()
     };
     apply(&f, &p, &local, &[bridge]).await;
     assert_eq!((state(&f).await.as_str(), drains(&local)), ("idle", [1, 0]));
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557: a scheduler waits for a lease that another host can hold for good. Its old
+/// process here has ended, so there is no handoff to wait for, in a roll and in a roll-back.
+#[tokio::test(start_paused = true)]
+async fn a_standby_with_no_old_process_on_this_host_ends_the_roll_and_the_roll_back() {
+    const ELSEWHERE: &str = "standby: waiting for generator lease";
+    let waits = |id| Answer {
+        detail: Some(ELSEWHERE),
+        ..says(id, true)
+    };
+    for good in [true, false] {
+        let (f, running) = memory().await;
+        let (p, mut local) = verifying(&f).await;
+        local.old_works = false;
+        if good {
+            apply(&f, &p, &local, &[waits("new")]).await;
+            assert_eq!(installed(&f).await, MAIN);
+            assert_eq!((state(&f).await.as_str(), drains(&local)), ("idle", [1, 0]));
+        } else {
+            apply(&f, &p, &local, &[says("new", false)]).await;
+            restored(&f, &local, &[waits("restored")]).await;
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+/// hgl-ai#8557: the reader is the same healthy process throughout. Only the old one knows that
+/// it gave up the wait.
+#[tokio::test(start_paused = true)]
+async fn a_handoff_that_timed_out_is_shown_as_the_old_process_tells_it() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[stands_by("new")]).await;
+    let old = Answer {
+        detail: Some("standby did not catch up in time"),
+        ..says("old", true)
+    };
+    let p = later(&f, 7200).await;
+    apply(&f, &p, &local, &[old, stands_by("new")]).await;
+    for _ in 0..2 {
+        assert_eq!(state(&f).await, "verifying");
+        assert_eq!(
+            waits(&f).await,
+            "waits to take over: standby: reading, last handoff failed: standby did not catch \
+             up in time"
+        );
+        let p = later(&f, 60).await;
+        apply(&f, &p, &local, &[stands_by("new")]).await;
+    }
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557: the first answer of a process that serves comes after the limit, or none does.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_counts_only_within_its_limit() {
+    for (after, asked, expected) in [(10_799, 1, "idle"), (10_800, 0, "restoring")] {
+        let (f, running) = memory().await;
+        let (p, local) = verifying(&f).await;
+        apply(&f, &p, &local, &[stands_by("new")]).await;
+        let p = later(&f, after).await;
+        assert_eq!(apply(&f, &p, &local, &[says("new", true)]).await, asked);
+        assert_eq!(state(&f).await, expected);
+        running.stop().await.unwrap();
+    }
+    // The questions end with the limit, too.
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[stands_by("new")]).await;
+    let p = later(&f, 10_790).await;
+    let start = tokio::time::Instant::now();
+    apply(&f, &p, &local, &[says("old", true)]).await;
+    assert!(start.elapsed() <= std::time::Duration::from_secs(11));
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8557: nothing is left to go back to, so a late one is kept.
+#[tokio::test(start_paused = true)]
+async fn a_version_put_back_can_take_over_after_the_limit() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    up(&f, "restored", OLD).await;
+    let p = f.tick().await;
+    apply(&f, &p, &local, &[stands_by("restored")]).await;
+    let p = later(&f, 10_800).await;
+    let answers = [says("restored", true)];
+    tokio::join!(
+        apply(&f, &p, &local, &answers),
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!(state(&f).await, "idle");
     running.stop().await.unwrap();
 }

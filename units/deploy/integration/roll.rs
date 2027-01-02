@@ -603,6 +603,8 @@ struct Fake {
     pending: Mutex<usize>,
     // How often the old process was asked to hand over: by the switch, and again.
     drains: Mutex<[usize; 2]>,
+    // The old process works on this host after the switch.
+    old_works: bool,
     // The process that the drain has to keep.
     proved: Mutex<Option<u32>>,
     // The helper gives no status before an install.
@@ -645,6 +647,7 @@ impl Fake {
             alone: false,
             pending: Mutex::new(0),
             drains: Mutex::default(),
+            old_works: true,
             proved: Mutex::new(None),
             mute: false,
             looks: Mutex::new(vec![]),
@@ -798,6 +801,9 @@ impl Helper for Fake {
     }
     async fn settle(&self, success: bool) -> Result<Settled> {
         self.drains.lock().unwrap()[0] += usize::from(success);
+        if success && self.old_works {
+            return Ok(Settled::Pending);
+        }
         let mut works = self.pending.lock().unwrap();
         if !success && *works > 0 {
             *works -= 1;
@@ -813,9 +819,12 @@ impl Helper for Fake {
             false => Settled::Done,
         })
     }
-    async fn ask_again(&self) -> Result<()> {
+    async fn ask_again(&self) -> Result<Settled> {
         self.drains.lock().unwrap()[1] += 1;
-        Ok(())
+        Ok(match self.old_works {
+            true => Settled::Pending,
+            false => Settled::Done,
+        })
     }
     async fn command_health(&self) -> Result<Value> {
         self.log("health");

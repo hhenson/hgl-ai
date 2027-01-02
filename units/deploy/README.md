@@ -373,7 +373,7 @@ can be set in `deploy.limits` in `doc.rules.rules`. An omitted field uses
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_seconds` | 300 | From a hand-over to a healthy answer, and from the start of a roll-back to a restored service. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
-| `takeover_seconds` | 10800 | How long a healthy process may stand by until the old one hands over, see [A new process that stands by](docs/takeover.md). Keep it above `handoff_seconds` of state. |
+| `takeover_seconds` | 10800 | How long a healthy process may stand by until the old one hands over, see [A new process that stands by](docs/takeover.md). Keep it above `handoff_seconds` of state. In the host file alone, until the contract of the rules has it (hgl-ai#8594). |
 | `own_end_seconds` | 120 | The least time a roll of `deploy` waits for the old agent to see its new program and end. `health_seconds` if that is more. |
 | `authorisation_seconds` | 30 | How long the agent's last look at the set authorises the start of the incoming slot of a hand-over, counted from before its save. The agent looks again at its next pass, with no build marked failed, if the start has not reached its worker by then. An end decided after that look counts as an end after the hand-over: the slot is then judged by its health. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |

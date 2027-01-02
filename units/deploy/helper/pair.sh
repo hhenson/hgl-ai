@@ -189,6 +189,20 @@ case $1 in
         ' again "$scope" "$unit"; then
             run /usr/bin/systemctl "$scope" kill --signal=SIGTERM --kill-whom=main "$unit" || :
         fi ;;
+    # Says `pending` unless it has ended. Right after a queued stop it can still be active.
+    works)
+        if run /bin/sh -c '
+            state=$(/usr/bin/systemctl "$1" show --property=ActiveState --value "$2") || exit 20
+            case $state in inactive|failed) exit 21 ;; esac
+        ' works "$scope" "$unit"; then
+            echo pending
+        else
+            case $? in
+                21) ;;
+                124) die "$where: no answer within $limit" ;;
+                *) die "$where does not answer" ;;
+            esac
+        fi ;;
     keep)
         [ -z "$3" ] || end_rejected "$unit" "$3" "$4"
         clear_failed "$unit"
