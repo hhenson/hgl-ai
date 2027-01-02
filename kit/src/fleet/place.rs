@@ -49,19 +49,30 @@ pub fn fits(need: &Need, offer: &Offer, s: &Hosts) -> Result<(), String> {
 /// Choose one host for `need` among `offers` under live settings `s` at `now`.
 pub fn place(need: &Need, offers: &[Offer], s: &Hosts, now: Time) -> Result<Choice, NoHost> {
     let by_host = index_offers(offers, need.kind);
+    let mut all_hosts: BTreeSet<&str> = by_host.keys().copied().collect();
+    if let Some(pin) = &need.pin {
+        all_hosts.insert(pin.as_str());
+    }
+
     let mut candidates = Vec::new();
     let mut reasons = Vec::new();
     let mut away = Vec::new();
 
-    for (host, offer) in &by_host {
-        match check_offer(need, need.kind, offer, s, now) {
+    for host in all_hosts {
+        let offer = by_host.get(host).copied();
+        let check = match offer {
+            Some(o) => check_offer(need, need.kind, o, s, now),
+            None => check_missing(need, host, need.kind, s),
+        };
+        match check {
             Check::Candidate => {
+                let offer = offer.expect("candidate has offer");
                 let ahead = asks_ahead(&need.asked, offer, s, now);
                 let free = has_free_place(offer, ahead);
                 let ratio = (ahead as u128, u128::from(offer.places));
-                let near = need.near.as_deref() == Some(*host);
+                let near = need.near.as_deref() == Some(host);
                 candidates.push(Candidate {
-                    host: (*host).to_owned(),
+                    host: host.to_owned(),
                     free,
                     ratio,
                     ahead,
@@ -69,26 +80,17 @@ pub fn place(need: &Need, offers: &[Offer], s: &Hosts, now: Time) -> Result<Choi
                 });
             }
             Check::Away(why) => {
-                reasons.push(((*host).to_owned(), why.clone()));
-                away.push(((*host).to_owned(), why));
+                reasons.push((host.to_owned(), why.clone()));
+                away.push((host.to_owned(), why));
             }
             Check::Ineligible(why) => {
-                reasons.push(((*host).to_owned(), why));
+                reasons.push((host.to_owned(), why));
             }
         }
     }
 
     if let Some(choice) = pick_best(candidates, need.pin.is_some(), false) {
         return Ok(choice);
-    }
-
-    if let Some(pin) = &need.pin
-        && !by_host.contains_key(pin.as_str())
-    {
-        return Err(NoHost::Away {
-            host: pin.clone(),
-            why: "no offer".into(),
-        });
     }
 
     if away.len() == 1 {
@@ -115,126 +117,75 @@ pub fn pair(
     let mut all_hosts: BTreeSet<&str> = BTreeSet::new();
     all_hosts.extend(build_by_host.keys().copied());
     all_hosts.extend(test_by_host.keys().copied());
+    if let Some(pin) = &need.pin {
+        all_hosts.insert(pin.as_str());
+    }
 
     let mut candidates = Vec::new();
     let mut reasons = Vec::new();
     let mut away = Vec::new();
 
-    for host in &all_hosts {
+    for host in all_hosts {
         let b = build_by_host.get(host).copied();
         let t = test_by_host.get(host).copied();
-        let is_pinned = need.pin.as_deref() == Some(*host);
+        let is_pinned = need.pin.as_deref() == Some(host);
 
-        match (b, t) {
-            (Some(b_offer), Some(t_offer)) => {
-                let b_check = check_offer(need, Kind::Build, b_offer, s, now);
-                let t_check = check_offer(need, Kind::Test, t_offer, s, now);
-                match (b_check, t_check) {
-                    (Check::Candidate, Check::Candidate) => {
-                        let b_ahead = asks_ahead(&need.asked, b_offer, s, now);
-                        let t_ahead = asks_ahead(&need.asked, t_offer, s, now);
-                        let b_free = has_free_place(b_offer, b_ahead);
-                        let t_free = has_free_place(t_offer, t_ahead);
-                        let b_ratio = (b_ahead as u128, u128::from(b_offer.places));
-                        let t_ratio = (t_ahead as u128, u128::from(t_offer.places));
-                        let (ratio, ahead) = match ratio_cmp(b_ratio, t_ratio) {
-                            Ordering::Greater => (b_ratio, b_ahead),
-                            Ordering::Less => (t_ratio, t_ahead),
-                            Ordering::Equal => (b_ratio, b_ahead.max(t_ahead)),
-                        };
-                        let near = need.near.as_deref() == Some(*host);
-                        candidates.push(Candidate {
-                            host: (*host).to_owned(),
-                            free: b_free && t_free,
-                            ratio,
-                            ahead,
-                            near,
-                        });
-                    }
-                    (Check::Away(bw), Check::Away(tw)) => {
-                        let why = format!("builder: {bw}; tester: {tw}");
-                        reasons.push(((*host).to_owned(), why.clone()));
-                        away.push(((*host).to_owned(), why));
-                    }
-                    (Check::Away(bw), Check::Candidate) => {
-                        let why = format!("builder: {bw}");
-                        reasons.push(((*host).to_owned(), why.clone()));
-                        away.push(((*host).to_owned(), why));
-                    }
-                    (Check::Candidate, Check::Away(tw)) => {
-                        let why = format!("tester: {tw}");
-                        reasons.push(((*host).to_owned(), why.clone()));
-                        away.push(((*host).to_owned(), why));
-                    }
-                    (b_res, t_res) => {
-                        let why = combine_reasons(b_res, t_res);
-                        reasons.push(((*host).to_owned(), why));
-                    }
-                }
+        let check_half = |offer: Option<&Offer>, kind: Kind| match offer {
+            Some(o) => check_offer(need, kind, o, s, now),
+            None if is_pinned => check_missing(need, host, kind, s),
+            None => Check::Ineligible("no offer".into()),
+        };
+
+        let b_check = check_half(b, Kind::Build);
+        let t_check = check_half(t, Kind::Test);
+
+        match (b_check, t_check) {
+            (Check::Candidate, Check::Candidate) => {
+                let b_offer = b.expect("candidate has offer");
+                let t_offer = t.expect("candidate has offer");
+                let b_ahead = asks_ahead(&need.asked, b_offer, s, now);
+                let t_ahead = asks_ahead(&need.asked, t_offer, s, now);
+                let b_free = has_free_place(b_offer, b_ahead);
+                let t_free = has_free_place(t_offer, t_ahead);
+                let b_ratio = (b_ahead as u128, u128::from(b_offer.places));
+                let t_ratio = (t_ahead as u128, u128::from(t_offer.places));
+                let (ratio, ahead) = match ratio_cmp(b_ratio, t_ratio) {
+                    Ordering::Greater => (b_ratio, b_ahead),
+                    Ordering::Less => (t_ratio, t_ahead),
+                    Ordering::Equal => (b_ratio, b_ahead.max(t_ahead)),
+                };
+                let near = need.near.as_deref() == Some(host);
+                candidates.push(Candidate {
+                    host: host.to_owned(),
+                    free: b_free && t_free,
+                    ratio,
+                    ahead,
+                    near,
+                });
             }
-            (Some(b_offer), None) => {
-                if is_pinned {
-                    match check_offer(need, Kind::Build, b_offer, s, now) {
-                        Check::Candidate => {
-                            let why = "tester: no offer".to_owned();
-                            reasons.push(((*host).to_owned(), why.clone()));
-                            away.push(((*host).to_owned(), why));
-                        }
-                        Check::Away(bw) => {
-                            let why = format!("builder: {bw}; tester: no offer");
-                            reasons.push(((*host).to_owned(), why.clone()));
-                            away.push(((*host).to_owned(), why));
-                        }
-                        Check::Ineligible(bw) => {
-                            reasons.push((
-                                (*host).to_owned(),
-                                format!("builder: {bw}; tester: no offer"),
-                            ));
-                        }
-                    }
-                } else {
-                    reasons.push(((*host).to_owned(), "no test offer".into()));
-                }
+            (Check::Away(bw), Check::Away(tw)) => {
+                let why = format!("builder: {bw}; tester: {tw}");
+                reasons.push((host.to_owned(), why.clone()));
+                away.push((host.to_owned(), why));
             }
-            (None, Some(t_offer)) => {
-                if is_pinned {
-                    match check_offer(need, Kind::Test, t_offer, s, now) {
-                        Check::Candidate => {
-                            let why = "builder: no offer".to_owned();
-                            reasons.push(((*host).to_owned(), why.clone()));
-                            away.push(((*host).to_owned(), why));
-                        }
-                        Check::Away(tw) => {
-                            let why = format!("builder: no offer; tester: {tw}");
-                            reasons.push(((*host).to_owned(), why.clone()));
-                            away.push(((*host).to_owned(), why));
-                        }
-                        Check::Ineligible(tw) => {
-                            reasons.push((
-                                (*host).to_owned(),
-                                format!("builder: no offer; tester: {tw}"),
-                            ));
-                        }
-                    }
-                } else {
-                    reasons.push(((*host).to_owned(), "no build offer".into()));
-                }
+            (Check::Away(bw), Check::Candidate) => {
+                let why = format!("builder: {bw}");
+                reasons.push((host.to_owned(), why.clone()));
+                away.push((host.to_owned(), why));
             }
-            (None, None) => unreachable!("host came from build_by_host or test_by_host"),
+            (Check::Candidate, Check::Away(tw)) => {
+                let why = format!("tester: {tw}");
+                reasons.push((host.to_owned(), why.clone()));
+                away.push((host.to_owned(), why));
+            }
+            (b_res, t_res) => {
+                reasons.push((host.to_owned(), combine_reasons(b_res, t_res)));
+            }
         }
     }
 
     if let Some(choice) = pick_best(candidates, need.pin.is_some(), true) {
         return Ok(choice);
-    }
-
-    if let Some(pin) = &need.pin
-        && !all_hosts.contains(pin.as_str())
-    {
-        return Err(NoHost::Away {
-            host: pin.clone(),
-            why: "no build or test offer".into(),
-        });
     }
 
     if away.len() == 1 {
@@ -326,6 +277,16 @@ fn fits_for_kind(need: &Need, kind: Kind, offer: &Offer, s: &Hosts) -> Result<()
     Ok(())
 }
 
+fn check_missing(need: &Need, host: &str, kind: Kind, s: &Hosts) -> Check {
+    if !need.repo.is_empty() && s.closed(host, &need.repo) {
+        return Check::Ineligible(format!("closed to repo {}", need.repo));
+    }
+    if s.places(host, kind) == 0 {
+        return Check::Ineligible("closed: 0 places".into());
+    }
+    Check::Away("no offer".into())
+}
+
 fn check_offer(need: &Need, kind: Kind, offer: &Offer, s: &Hosts, now: Time) -> Check {
     if let Err(why) = fits_for_kind(need, kind, offer, s) {
         return Check::Ineligible(why);
@@ -409,12 +370,12 @@ fn is_waiting_ahead(asked: &Asked, waiting: &Asked, offer: &Offer, s: &Hosts, no
             let my_rank = rank_with_gates(asked, 0, s, now);
             let w_rank = rank_with_gates(waiting, 0, s, now);
             // When `running_gates` is absent (`None`, not 0) and places are in use, another
-            // repository's un-aged gate of equal priority could have fewer running gates.
+            // repository's gate or an unlisted non-gate (always 0 running gates) sharing the
+            // same class and priority could have fewer running gates than `asked`.
             if offer.used > 0
                 && asked.class() == Class::Gate
-                && waiting.class() == Class::Gate
                 && asked.repo.is_some()
-                && waiting.repo != asked.repo
+                && (waiting.class() != Class::Gate || waiting.repo != asked.repo)
                 && let (
                     Rank::Ordinary {
                         class: my_class,
@@ -879,6 +840,43 @@ mod tests {
         unknown_idle.running_gates = None;
         unknown_idle.waiting = vec![later_beta];
         assert_eq!(asks_ahead(&req.asked, &unknown_idle, &s, now()), 0);
+
+        // When `s.order()` omits `Class::Gate` (empty or partial) and `running_gates` is `None`
+        // with `used > 0`, an unlisted non-gate (always 0 running gates) shares the gate's class
+        // index and could outrank it despite a later `asked_at`.
+        let later_iterate = ask("it-later", Class::Iterate, false, "alpha", 10);
+        let later_same_gate = ask("g-alpha-later", Class::Gate, false, "alpha", 10);
+        let later_ready = ask("r-later", Class::Ready, false, "alpha", 10);
+        for (label, order_s, expected_with_ready) in [
+            ("empty order", hosts(json!({"hosts": {"order": []}})), 2),
+            (
+                "partial order omitting gate",
+                hosts(json!({"hosts": {"order": ["ready"]}})),
+                2,
+            ),
+        ] {
+            let mut o = offer("host-e", Kind::Build, "linux", 2, 2);
+            o.running_gates = None;
+            o.waiting = vec![
+                later_iterate.clone(),
+                later_same_gate.clone(),
+                later_ready.clone(),
+            ];
+            // `later_iterate` counts as ahead (unlisted non-gate vs gate with unknown count);
+            // `later_same_gate` does NOT (same repo cancels out, later `asked_at` loses);
+            // `later_ready` counts as ahead (in empty order unlisted non-gate; in partial order
+            // listed ahead of unlisted gate).
+            assert_eq!(
+                asks_ahead(&req.asked, &o, &order_s, now()),
+                expected_with_ready,
+                "{label}"
+            );
+            // When `running_gates` is known empty (`Some({})`), `later_iterate` does NOT beat
+            // an earlier `Gate` (both have 0 running gates, so `asked_at` decides).
+            o.running_gates = Some(BTreeMap::new());
+            o.waiting = vec![later_iterate.clone(), later_same_gate.clone()];
+            assert_eq!(asks_ahead(&req.asked, &o, &order_s, now()), 0, "{label}");
+        }
     }
 
     #[test]
@@ -947,14 +945,35 @@ mod tests {
             })
         );
 
-        // Pinned host with no offer -> `NoHost::Away`.
+        // Pinned host with no offer -> `NoHost::Away` when open, `NoHost::Nobody` when closed
+        // by live rules (`places == 0` or `closed(host, repo)`).
+        let s_pin_closed = hosts(json!({
+            "hosts": {
+                "places": {"by_host": {"closed-places": {"build": 0}}},
+                "closed": {"closed-repo": ["demo"]}
+            }
+        }));
         let mut pinned = req.clone();
         pinned.pin = Some("missing-host".into());
         assert_eq!(
-            place(&pinned, &[], &s, now()),
+            place(&pinned, &[], &s_pin_closed, now()),
             Err(NoHost::Away {
                 host: "missing-host".into(),
                 why: "no offer".into(),
+            })
+        );
+        pinned.pin = Some("closed-places".into());
+        assert_eq!(
+            place(&pinned, &[], &s_pin_closed, now()),
+            Err(NoHost::Nobody {
+                why: vec![("closed-places".into(), "closed: 0 places".into())],
+            })
+        );
+        pinned.pin = Some("closed-repo".into());
+        assert_eq!(
+            place(&pinned, &[], &s_pin_closed, now()),
+            Err(NoHost::Nobody {
+                why: vec![("closed-repo".into(), "closed to repo demo".into())],
             })
         );
 
@@ -977,8 +996,8 @@ mod tests {
             pair(&req, &[b_only], &[t_only], &s, now()),
             Err(NoHost::Nobody {
                 why: vec![
-                    ("build-only".into(), "no test offer".into()),
-                    ("test-only".into(), "no build offer".into()),
+                    ("build-only".into(), "tester: no offer".into()),
+                    ("test-only".into(), "builder: no offer".into()),
                 ],
             })
         );
@@ -994,6 +1013,73 @@ mod tests {
             Err(NoHost::Away {
                 host: "host-a".into(),
                 why: "tester: handover".into(),
+            })
+        );
+
+        // Pinned host missing one or both offers: `Away` when open, `Nobody` when closed in rules.
+        let s_closed = hosts(json!({
+            "hosts": {
+                "places": {
+                    "by_host": {
+                        "closed-test": {"test": 0},
+                        "closed-build": {"build": 0}
+                    }
+                },
+                "closed": {"closed-repo": ["demo"]}
+            }
+        }));
+        let mut pin_open = req.clone();
+        pin_open.pin = Some("host-a".into());
+        assert_eq!(
+            pair(
+                &pin_open,
+                std::slice::from_ref(&b_ok),
+                &[],
+                &s_closed,
+                now()
+            ),
+            Err(NoHost::Away {
+                host: "host-a".into(),
+                why: "tester: no offer".into(),
+            })
+        );
+        assert_eq!(
+            pair(&pin_open, &[], &[], &s_closed, now()),
+            Err(NoHost::Away {
+                host: "host-a".into(),
+                why: "builder: no offer; tester: no offer".into(),
+            })
+        );
+
+        let mut pin_closed_test = req.clone();
+        pin_closed_test.pin = Some("closed-test".into());
+        let b_ct = offer("closed-test", Kind::Build, "linux", 2, 0);
+        assert_eq!(
+            pair(&pin_closed_test, &[b_ct], &[], &s_closed, now()),
+            Err(NoHost::Nobody {
+                why: vec![("closed-test".into(), "tester: closed: 0 places".into())],
+            })
+        );
+
+        let mut pin_closed_build = req.clone();
+        pin_closed_build.pin = Some("closed-build".into());
+        let t_cb = offer("closed-build", Kind::Test, "linux", 2, 0);
+        assert_eq!(
+            pair(&pin_closed_build, &[], &[t_cb], &s_closed, now()),
+            Err(NoHost::Nobody {
+                why: vec![("closed-build".into(), "builder: closed: 0 places".into())],
+            })
+        );
+
+        let mut pin_closed_repo = req.clone();
+        pin_closed_repo.pin = Some("closed-repo".into());
+        assert_eq!(
+            pair(&pin_closed_repo, &[], &[], &s_closed, now()),
+            Err(NoHost::Nobody {
+                why: vec![(
+                    "closed-repo".into(),
+                    "builder: closed to repo demo; tester: closed to repo demo".into(),
+                )],
             })
         );
 

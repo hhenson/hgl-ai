@@ -4,8 +4,9 @@ The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.m
 for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
 no limit in its code but the defaults of `hub_store` and of the size of a bucket.
 
-- **Provides:** `evt.watcher.stall.v2`, `.v4`, `.v6` and `.v9`.
-  It writes every stall as v9. The others stay for the events that the hub still holds.
+- **Provides:** `evt.watcher.stall.v10` and `evt.watcher.cleared.v1`.
+  It writes every stall as v10 (with its incident `key`) and publishes `evt.watcher.cleared.v1`
+  through the same outbox when an incident leaves the active ledger.
 - **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
   `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, `doc.tester.resources.v1`,
@@ -130,10 +131,11 @@ ledger as it is then, and is not stuck. What one leaves owed the other sends, un
 id.
 
 Both instances must support the same ledger and outbox. For the transition to or
-from stall v6 or v9, stop every running watcher and confirm each has exited before
+from stall v6, v9 or v10, stop every running watcher and confirm each has exited before
 starting the other version. A pre-v6 instance can discard turn history, clear
 an active crossing or send an owed v6 report as v2. One from before v9 would send an
-owed report as v6, which has no `hub_store` and no `bucket_size`. Before going back, drain the
+owed report as v6, which has no `hub_store` and no `bucket_size`. One from before v10
+would send an owed cleared event as a stall or an owed stall without `key`. Before going back, drain the
 outbox as below. Keep the existing durable and ledger on upgrade.
 The same holds between a version with `test_queue_idle` and one without: the older
 one would clear the incident or send an owed report as v2. One without `bucket_size`
@@ -226,7 +228,7 @@ Copied and adapted from v2 at `main` `96f595fd`:
 
 | v2 path | v3 path | Change |
 | --- | --- | --- |
-| `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v9`. |
+| `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v10`. |
 | `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; an event that is not confirmed is kept whole (#5959); controller notes go to coordinator. |
 | `crates/gh/src/fleet_priority.rs` | `src/fleet_health.rs` (`priority_join`, `snapshot_from_state`) | Reads open priority tasks and handoff times from `doc.state.task.*` and holds from `doc.rules.v2`. |
 | `crates/gh/src/coord/idle.rs` | `src/checks.rs` (`idle`) | Standing-seat idle tracking moves; notes become `dispatch_idle` stalls; v3 worker stalls (`unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`) added per `#2445`. |
