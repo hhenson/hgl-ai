@@ -1,9 +1,9 @@
 //! The command frame shared by seat adaptors. A vendor supplies settings and the
 //! operations of its CLI; the kit owns dispatch, request validation and JSON output.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -86,9 +86,9 @@ pub trait Vendor: Default {
     type Args;
     type Ready;
 
-    fn load(&self, host_file: &Path, ctx: &Ctx) -> anyhow::Result<Self::Config>;
+    fn load(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config>;
 
-    fn look(&self, host_file: &Path, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+    fn look(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
         self.load(host_file, ctx)
     }
 
@@ -116,7 +116,7 @@ pub trait Vendor: Default {
         cfg: &Self::Config,
         account: &str,
         by: &str,
-        input: &mut dyn BufRead,
+        input: &LoginInput,
         line: &mut dyn FnMut(&Value),
     ) -> Result<Value, Refusal>;
 
@@ -132,13 +132,91 @@ pub trait Vendor: Default {
     fn checks(&self, cfg: anyhow::Result<Self::Config>) -> Vec<Check>;
 }
 
+enum LoginInputKind<'a> {
+    Direct(RefCell<&'a mut dyn BufRead>),
+    Paste(&'a Paste),
+}
+
+/// A login's pasted-code input. `main_with` reads it on a thread; a direct command call
+/// reads it synchronously, as the contract player expects.
+pub struct LoginInput<'a>(LoginInputKind<'a>);
+
+impl LoginInput<'_> {
+    /// Make a pasted line ready without blocking the vendor's async login deadline.
+    pub async fn prepare(&self) {
+        if let LoginInputKind::Paste(paste) = &self.0 {
+            paste.prepare().await;
+        }
+    }
+}
+
+impl Read for &LoginInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.0 {
+            LoginInputKind::Direct(input) => input.borrow_mut().read(buf),
+            LoginInputKind::Paste(paste) => {
+                let mut paste = *paste;
+                paste.read(buf)
+            }
+        }
+    }
+}
+
+// new-copy: exception: the four adaptors move to this frame one by one after hgl-ai#8855.
+struct Paste {
+    input: Cell<Option<Input>>,
+    line: RefCell<Cursor<Vec<u8>>>,
+}
+
+impl Paste {
+    fn new(input: Input) -> Self {
+        Self {
+            input: Cell::new(Some(input)),
+            line: RefCell::new(Cursor::new(Vec::new())),
+        }
+    }
+
+    // new-copy: exception: the four adaptors move to this frame one by one after hgl-ai#8855.
+    async fn prepare(&self) {
+        const MAX_CODE: u64 = 4096;
+
+        let Some(input) = self.input.take() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            if input
+                .take(MAX_CODE + 1)
+                .read_until(b'\n', &mut line)
+                .is_ok()
+            {
+                let _ = tx.send(line);
+            }
+        });
+        if let Ok(line) = rx.await {
+            *self.line.borrow_mut() = Cursor::new(line);
+        }
+    }
+}
+
+impl Read for &Paste {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.line.borrow_mut().read(buf)
+    }
+}
+
 pub struct Frame<V> {
     vendor: V,
+    paste: Option<Paste>,
 }
 
 impl<V> Frame<V> {
     pub fn new(vendor: V) -> Self {
-        Self { vendor }
+        Self {
+            vendor,
+            paste: None,
+        }
     }
 }
 
@@ -150,14 +228,11 @@ impl<V: Default> Default for Frame<V> {
 
 impl<V: Vendor> Frame<V> {
     fn config_by(&self, ctx: &Ctx, look: bool) -> anyhow::Result<V::Config> {
-        let host = match &ctx.host_file {
-            Some(path) => path.clone(),
-            None => crate::settings::host_file_from(|key| ctx.env.get(OsStr::new(key)).cloned())?,
-        };
+        let host = ctx.host_file.as_deref();
         if look {
-            self.vendor.look(&host, ctx)
+            self.vendor.look(host, ctx)
         } else {
-            self.vendor.load(&host, ctx)
+            self.vendor.load(host, ctx)
         }
     }
 
@@ -210,8 +285,12 @@ impl<V: Vendor> Frame<V> {
     ) -> anyhow::Result<Value> {
         let account = str_of(req, "account");
         let by = str_of(req, "by");
+        let input = match &self.paste {
+            Some(paste) => LoginInput(LoginInputKind::Paste(paste)),
+            None => LoginInput(LoginInputKind::Direct(RefCell::new(input))),
+        };
         let mut written = Ok(());
-        let signed = self.vendor.sign_in(cfg, account, by, input, &mut |value| {
+        let signed = self.vendor.sign_in(cfg, account, by, &input, &mut |value| {
             if written.is_ok() {
                 written = command::write_line(out, value);
             }
@@ -574,6 +653,13 @@ pub fn main_with<V: Vendor>(
     if verb != Some("health") && !args.iter().any(|arg| arg == "--json") {
         flags.push("--json".into());
     }
+    if verb == Some("login") {
+        let frame = Frame {
+            vendor,
+            paste: Some(Paste::new(input)),
+        };
+        return command::run_parsed(&frame, &flags, parsed, &mut io::empty(), out, err);
+    }
     command::run_parsed(&Frame::new(vendor), &flags, parsed, &mut input, out, err)
 }
 
@@ -608,14 +694,17 @@ mod tests {
         type Args = Vec<String>;
         type Ready = Vec<String>;
 
-        fn load(&self, host_file: &Path, _ctx: &Ctx) -> anyhow::Result<Self::Config> {
-            anyhow::ensure!(!host_file.is_dir(), "the host file is a directory");
+        fn load(&self, host_file: Option<&Path>, _ctx: &Ctx) -> anyhow::Result<Self::Config> {
+            let host = host_file
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("stand-in.toml"));
+            anyhow::ensure!(!host.is_dir(), "the host file is a directory");
             anyhow::ensure!(
-                host_file.file_name().is_none_or(|name| name != "bad.toml"),
+                host.file_name().is_none_or(|name| name != "bad.toml"),
                 "the host file does not read"
             );
             Ok(Config {
-                host: host_file.to_path_buf(),
+                host,
                 installed: self.installed,
             })
         }
@@ -694,7 +783,7 @@ mod tests {
             _cfg: &Self::Config,
             account: &str,
             by: &str,
-            input: &mut dyn BufRead,
+            input: &LoginInput,
             line: &mut dyn FnMut(&Value),
         ) -> Result<Value, Refusal> {
             line(&json!({"line": "code", "code": "ABCD-EFGH"}));
@@ -706,7 +795,16 @@ mod tests {
             }
             let mut pasted = String::new();
             if by == "pasted" {
-                input.read_line(&mut pasted).map_err(|error| Refusal {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| Refusal {
+                        code: None,
+                        error: format!("preparing the pasted code: {error}"),
+                    })?;
+                runtime.block_on(input.prepare());
+                let mut reader = io::BufReader::new(input);
+                reader.read_line(&mut pasted).map_err(|error| Refusal {
                     code: None,
                     error: format!("reading the pasted code: {error}"),
                 })?;
@@ -1176,5 +1274,34 @@ mod tests {
         );
         assert_eq!((code, out.as_str()), (command::EXIT_USAGE, ""));
         assert!(err.contains("health takes --json alone"));
+    }
+
+    #[test]
+    fn direct_commands_use_vendor_fallback_and_synchronous_paste_input() {
+        let frame = Frame::new(StandIn::default());
+        let described = frame
+            .run(&Ctx {
+                args: vec!["describe".into()],
+                ..Ctx::default()
+            })
+            .unwrap();
+        assert_eq!(described.value["version"], "stand-in.toml");
+
+        let request = json!({"account": "codex-a", "by": "pasted"});
+        let mut input = io::Cursor::new(b"direct code\n".to_vec());
+        let mut out = Vec::new();
+        let signed = frame
+            .run_with_io(
+                &Ctx {
+                    args: vec!["login".into()],
+                    request: Some(request),
+                    ..Ctx::default()
+                },
+                &mut input,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(signed.value["signed_in"], true);
+        assert_eq!(signed.value["pasted"], "direct code");
     }
 }
