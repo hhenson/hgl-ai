@@ -16,8 +16,8 @@ impl Handling<'_> {
             && order.intent.action != "sendback"
         {
             let decision = order.decision(&j.row.task);
-            if published(hub, &decision, None).await?.is_none() {
-                hub.publish(decision).await?;
+            if self.kept.on_record(hub, &decision).await?.is_none() {
+                self.kept.publish(hub, decision).await?;
             }
         }
         Ok(evidence)
@@ -34,7 +34,7 @@ impl Handling<'_> {
         };
         let step = step.of_life(j.row.life());
         let b = step.binding;
-        if hub.fetch(&order.id).await?.is_some() {
+        if self.kept.has_record(hub, &order.id).await? {
             return Ok(Evidence::Written);
         }
         let mut evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
@@ -122,7 +122,7 @@ impl Handling<'_> {
         let decision = order.decision(&j.row.task);
         let task = j.row.task.clone();
         let check = async |rev: Revision| {
-            inputs::check(hub, &task, rules, None, step).await?;
+            inputs::check(hub, &self.reading, &task, rules, None, step).await?;
             ensure!(
                 hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
                 "routing inputs changed"
@@ -136,7 +136,7 @@ impl Handling<'_> {
             self.tell(hub, &j.row.task, order).await?;
             return Ok(Delivery::Sent);
         }
-        if published(hub, &decision, None).await?.is_none() {
+        if self.kept.on_record(hub, &decision).await?.is_none() {
             if let Some(step) = order.step() {
                 let step = step.of_life(j.row.life());
                 let b = step.binding;
@@ -220,14 +220,14 @@ impl Handling<'_> {
                 return Ok(Delivery::Superseded);
             }
             check(*rev).await?;
-            hub.publish(decision).await?;
+            self.kept.publish(hub, decision).await?;
         }
         if let Some(to) = &order.intent.recipient {
             check(*rev).await?;
             let Some(note) = order.note(&j.row.task, self.notes.as_ref()) else {
                 return Ok(Delivery::Pending);
             };
-            let seq = if let Some(seq) = published(hub, &note, Some(to)).await? {
+            let seq = if let Some(seq) = self.kept.on_record_to(hub, &note, Some(to)).await? {
                 seq
             } else {
                 // The binding can have changed since the decision went out.
@@ -258,9 +258,9 @@ impl Handling<'_> {
             .v(2)
             .id(format!("family-{}", order.id))
             .about(order.about(&j.row.task));
-            if published(hub, &park, None).await?.is_none() {
+            if self.kept.on_record(hub, &park).await?.is_none() {
                 check(*rev).await?;
-                hub.publish(park).await?;
+                self.kept.publish(hub, park).await?;
             }
         }
         Ok(Delivery::Sent)

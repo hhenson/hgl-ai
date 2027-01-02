@@ -1073,7 +1073,7 @@ impl Handling<'_> {
                 Halt::Blocked => turn_at(&doc, m),
                 _ => m.body["id"].as_str().map(str::to_owned),
             };
-            let to = control(&rules(hub).await?, "controller");
+            let to = control(&self.reading.rules(hub).await?.rules, "controller");
             // The turn can still move the head.
             let waits = matches!(halt, Halt::Blocked);
             if waits && row.one_more.waits_for_head(&worker, at) {
@@ -1165,7 +1165,7 @@ impl Handling<'_> {
         if row.reports.iter().any(|r| r.place().is(&at)) || told(hub, &row.task, at).await? {
             return Ok(false);
         }
-        let to = control(&rules(hub).await?, "controller");
+        let to = control(&self.reading.rules(hub).await?.rules, "controller");
         let served = !self.landing.followed(&row.task.repo);
         let told = (id(&row.task, at), at);
         let decides = row.stalled(told, &worker, (binding, None), to, served);
@@ -1250,8 +1250,8 @@ impl Handling<'_> {
             if reminder {
                 if !over && report.stop_stands(hub, &j.row).await? {
                     let decision = report.decision(true);
-                    if published(hub, &decision, None).await?.is_none() {
-                        hub.publish(decision).await?;
+                    if self.kept.on_record(hub, &decision).await?.is_none() {
+                        self.kept.publish(hub, decision).await?;
                     }
                 }
                 j.row.reports.remove(at);
@@ -1260,13 +1260,13 @@ impl Handling<'_> {
             }
             if !report.decided {
                 let decision = report.decision(false);
-                if !over && published(hub, &decision, None).await?.is_none() {
-                    hub.publish(decision).await?;
+                if !over && self.kept.on_record(hub, &decision).await?.is_none() {
+                    self.kept.publish(hub, decision).await?;
                 }
             }
             let to = report.to.as_ref().filter(|_| !over);
             if let Some(to) = to
-                && control(&rules(hub).await?, "controller").as_ref() == Some(to)
+                && control(&self.reading.rules(hub).await?.rules, "controller").as_ref() == Some(to)
             {
                 let body = json!({"text":report.text});
                 match self.notes.escalation(body) {
@@ -1276,7 +1276,12 @@ impl Handling<'_> {
                             step: Some(id),
                             ..report.about()
                         });
-                        if published(hub, &note, Some(to)).await?.is_none() {
+                        if self
+                            .kept
+                            .on_record_to(hub, &note, Some(to))
+                            .await?
+                            .is_none()
+                        {
                             self.notes.send(hub, to, note).await?;
                         }
                     }

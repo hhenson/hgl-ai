@@ -169,7 +169,12 @@ impl Block {
 impl Row {
     /// The original stop was consumed when the push was verified. If that
     /// proof disappears while waiting, put the stop back for the controller.
-    pub(super) async fn recheck_pin(&mut self, hub: &dyn Hub, tuning: &Tuning) -> Result<Recheck> {
+    pub(super) async fn recheck_pin(
+        &mut self,
+        hub: &dyn Hub,
+        reading: &Reading,
+        tuning: &Tuning,
+    ) -> Result<Recheck> {
         let Some(pin) = self.pending_pin() else {
             return Ok(Recheck::Unchanged);
         };
@@ -178,7 +183,7 @@ impl Row {
             Proof::Pushed => return Ok(Recheck::Unchanged),
             Proof::Superseded => (),
             Proof::Missing => {
-                let report = pin.lost(self, &rules(hub).await?, tuning);
+                let report = pin.lost(self, &reading.rules(hub).await?.rules, tuning);
                 self.reports.push(report);
             }
         }
