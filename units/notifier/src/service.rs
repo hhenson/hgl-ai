@@ -215,16 +215,11 @@ async fn restore(
                     // matching fields) so a newer gate report or ledger eviction never mixes two
                     // items' work sets; fall back to `ledger.active` only for legacy items
                     // serialized without `target`.
-                    let active_entry = ledger.as_ref().and_then(|l| l.active.get(&s.key));
-                    let in_active = active_entry.is_some();
+                    let in_active = ledger
+                        .as_ref()
+                        .is_some_and(|l| l.active.contains_key(&s.key));
                     let was_evicted = ledger.as_ref().is_some_and(|l| l.was_evicted(&s.key));
-                    let legacy = active_entry.filter(|_| s.target.is_none());
-                    let (target, named_ids, state_backed) = match legacy {
-                        Some(e) => (&e.target, e.named_ids.as_slice(), e.state_backed),
-                        None => (&s.target, s.named_ids.as_slice(), s.state_backed),
-                    };
-                    let checked =
-                        stall::check_target(hub, target, named_ids, state_backed, &rules).await?;
+                    let checked = stall::check_ref(hub, s, ledger.as_ref(), &rules).await?;
                     match checked {
                         stall::StateCheck::Resolved => drop_reminder = true,
                         stall::StateCheck::Active {
@@ -388,10 +383,12 @@ impl Notify {
     }
 
     /// Reconcile unsent stall reminders in `self.queue`: on a `watch` tick, verify every
-    /// item against its OWN `StallRef` (state target, `named_ids`, and matching fields);
+    /// item against its OWN `StallRef` (state target, `named_ids`, and matching fields),
+    /// falling back to `ledger.active` only for legacy items serialized without `target`;
     /// on a single non-urgent or suppressed fresh stall event, drop or retitle only that
-    /// stall's pending reminders. Returns live non-deferred reminders (`stall_key -> (id, named_ids)`)
-    /// so `on_watch_tick` coalesces a due retry with a repeat for the same stall.
+    /// stall's pending reminders. Returns live non-deferred reminders
+    /// (`stall_key -> (id, named_ids, due_now)`) so `on_watch_tick` avoids creating a
+    /// duplicate item while only counting repeats that are actually due for an attempt now.
     async fn reconcile_reminders(
         &self,
         hub: &dyn Hub,
@@ -399,8 +396,13 @@ impl Notify {
         rules: &Value,
         rows: &[Row],
         settings: &Settings,
-    ) -> hub::Result<BTreeMap<String, (String, Vec<String>)>> {
-        let mut live_queued = BTreeMap::new();
+    ) -> hub::Result<BTreeMap<String, (String, Vec<String>, bool)>> {
+        let now = hub.clock().now();
+        let tick_ledger = match scope {
+            Reconcile::Tick(_, ledger) => Some(ledger),
+            _ => None,
+        };
+        let mut live_queued: BTreeMap<String, (String, Vec<String>, bool)> = BTreeMap::new();
         for name in self.queue.names() {
             loop {
                 let Some(doc) = hub.doc_get(&name).await? else {
@@ -443,18 +445,11 @@ impl Notify {
                             Some((obs_id, obs_seq, snap, rows_ref)),
                         )
                     }
-                    Reconcile::Tick(resolved) if resolved.contains(&s.key) => {
+                    Reconcile::Tick(resolved, _) if resolved.contains(&s.key) => {
                         (true, None, None, None)
                     }
-                    Reconcile::Tick(_) => {
-                        let checked = stall::check_target(
-                            hub,
-                            &s.target,
-                            &s.named_ids,
-                            s.state_backed,
-                            rules,
-                        )
-                        .await?;
+                    Reconcile::Tick(_, ledger) => {
+                        let checked = stall::check_ref(hub, s, Some(ledger), rules).await?;
                         match checked {
                             stall::StateCheck::Resolved => (true, None, None, None),
                             stall::StateCheck::Active {
@@ -536,13 +531,31 @@ impl Notify {
                             changed = true;
                         }
                     }
-                    if !changed {
-                        if defer_it == Some(false) {
-                            if let Some(s) = item.stall.as_ref() {
-                                live_queued
-                                    .insert(s.key.clone(), (item.id.clone(), s.named_ids.clone()));
+                    let record_live = |live: &mut BTreeMap<String, (String, Vec<String>, bool)>,
+                                       item: &Item,
+                                       due_now: bool| {
+                        if let Some(s) = item.stall.as_ref() {
+                            let named_ids = if s.target.is_none() {
+                                tick_ledger
+                                    .and_then(|l| l.active.get(&s.key))
+                                    .map(|e| e.named_ids.clone())
+                                    .unwrap_or_else(|| s.named_ids.clone())
+                            } else {
+                                s.named_ids.clone()
+                            };
+                            let entry = live
+                                .entry(s.key.clone())
+                                .or_insert_with(|| (item.id.clone(), named_ids.clone(), due_now));
+                            if due_now && !entry.2 {
+                                *entry = (item.id.clone(), named_ids, true);
                             }
-                            self.queue.set_deferred(&name, false);
+                        }
+                    };
+                    if !changed {
+                        if defer_it == Some(false)
+                            && let Some(due_now) = self.queue.set_deferred_at(&name, false, now)
+                        {
+                            record_live(&mut live_queued, &item, due_now);
                         }
                         break;
                     }
@@ -552,14 +565,10 @@ impl Notify {
                             self.queue.retitle(&name, &item);
                             // Release deferral only after the refreshed item is persisted so
                             // `Sender::one` reads the updated title and measurements.
-                            if defer_it == Some(false) {
-                                if let Some(s) = item.stall.as_ref() {
-                                    live_queued.insert(
-                                        s.key.clone(),
-                                        (item.id.clone(), s.named_ids.clone()),
-                                    );
-                                }
-                                self.queue.set_deferred(&name, false);
+                            if defer_it == Some(false)
+                                && let Some(due_now) = self.queue.set_deferred_at(&name, false, now)
+                            {
+                                record_live(&mut live_queued, &item, due_now);
                             }
                             break;
                         }
@@ -651,7 +660,13 @@ impl Notify {
             }
         }
         let live_queued = match self
-            .reconcile_reminders(hub, Reconcile::Tick(&resolved), &rules, &rows, &settings)
+            .reconcile_reminders(
+                hub,
+                Reconcile::Tick(&resolved, &ledger),
+                &rules,
+                &rows,
+                &settings,
+            )
             .await
         {
             Ok(queued) => queued,
@@ -662,10 +677,12 @@ impl Notify {
         }
         let mut pushed: BTreeMap<String, String> = BTreeMap::new();
         for (key, entry, detail, suffix) in &due {
-            if let Some((existing_id, queued_ids)) = live_queued.get(key)
+            if let Some((existing_id, queued_ids, due_now)) = live_queued.get(key)
                 && queued_ids == &entry.named_ids
             {
-                pushed.insert(key.clone(), existing_id.clone());
+                if *due_now {
+                    pushed.insert(key.clone(), existing_id.clone());
+                }
                 continue;
             }
             let item = Item::stall_reminder(
@@ -1142,7 +1159,7 @@ impl Unit for Notify {
 
 #[derive(Clone, Copy)]
 enum Reconcile<'a> {
-    Tick(&'a BTreeSet<String>),
+    Tick(&'a BTreeSet<String>, &'a stall::Ledger),
     DropKey(&'a str),
     RefreshKey {
         key: &'a str,
