@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use anyhow::{Result, anyhow};
 use hgl_ai_kit::Hub;
 use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::disk;
 use crate::hub_store::{Absent, Look, Source};
@@ -70,11 +70,13 @@ pub async fn run_check_with(
     store: Source<'_>,
 ) -> Result<Done> {
     let (stalls, picture) = service::check_once_with(hub, fallback, store).await?;
-    let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
+    let mut bodies = Vec::with_capacity(stalls.len());
     for stall in &stalls {
-        if !schema::accepts(stall::CONTRACT, &stall.body) {
+        let body = stall.body_with_key();
+        if !schema::accepts(stall::CONTRACT, &body) {
             return Err(anyhow!("{}: invalid {}", stall.key, stall::CONTRACT));
         }
+        bodies.push(body);
     }
     let incomplete = if picture.rules.limits().reader_stopped.is_some()
         && readers::placements_missing(&picture.rules.watcher.placements)

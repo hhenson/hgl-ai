@@ -7,6 +7,7 @@
 
 mod admit;
 pub mod agent;
+pub mod conclusion;
 mod end;
 mod files;
 pub mod flight;
@@ -37,6 +38,7 @@ pub mod upgrade;
 mod ways;
 pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
+pub use conclusion::{HostConclusion, RollState, UnitConclusion};
 pub use held::{Hold, Would};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};

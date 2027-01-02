@@ -3,9 +3,11 @@
 //!
 //! Each active stall is recorded under its incident key. Its event is written to the
 //! `outbox`, whole and under a fixed id, before `evt.watcher.stall` is published, and
-//! leaves it once the hub has it. So a crash or redelivery resends the same event under the
-//! same id, also where the condition has cleared or changed since. What is owed goes out
-//! before anything new is written, and a whole round is written before any of it goes out.
+//! leaves it once the hub has it. When an incident leaves `active`, its
+//! `evt.watcher.cleared` event goes through the same outbox under a fixed id. So a crash
+//! or redelivery resends the same event under the same id, also where the condition has
+//! cleared or changed since. What is owed goes out before anything new is written, and a
+//! whole round is written before any of it goes out.
 //! A ledger too large for one document is kept in several ([`save`]). Absent keys clear.
 //! Gate `not_run_wait` keys keep the work `ids` already named, so new work not run on the
 //! same `(repo, pr, head, main)` reopens reporting.
@@ -22,7 +24,10 @@ use serde_json::{Value, json, to_value};
 use crate::checks::FirstSeen;
 use crate::checks::idle::IdleSnapshot;
 use crate::schema;
-use crate::stall::{CONTRACT, Stall, VERSION};
+use crate::stall::{
+    self, CLEARED_CONTRACT, CLEARED_KIND, CLEARED_VERSION, CONTRACT, KIND as STALL_KIND, Stall,
+    VERSION,
+};
 
 pub(crate) const LEDGER_KEY: &str = "doc.watcher.ledger";
 /// The room for a value in one document. JetStream counts the header of a write too.
@@ -70,12 +75,38 @@ pub(crate) struct Fault {
     pub level: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub gate_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+}
+
+/// Which watcher event an outbox entry publishes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PendingKind {
+    #[default]
+    Stall,
+    Cleared,
+}
+
+impl PendingKind {
+    fn is_stall(&self) -> bool {
+        matches!(self, Self::Stall)
+    }
+
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Stall => STALL_KIND,
+            Self::Cleared => CLEARED_KIND,
+        }
+    }
 }
 
 /// One event as it was first to be published. It never changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pending {
-    /// The incident that it reports.
+    #[serde(default, skip_serializing_if = "PendingKind::is_stall")]
+    pub kind: PendingKind,
+    /// The incident that it reports or clears.
     pub key: String,
     pub event_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,19 +115,37 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    fn new(event_id: &str, stall: &Stall) -> Self {
+    fn stall(event_id: &str, stall: &Stall) -> Self {
         Self {
+            kind: PendingKind::Stall,
             key: stall.key.clone(),
             event_id: event_id.to_owned(),
             about: stall.about.clone(),
-            body: stall.body.clone(),
+            body: stall.body_with_key(),
+        }
+    }
+
+    fn cleared(event_id: &str, key: &str, fault: &Fault, body: Value) -> Self {
+        Self {
+            kind: PendingKind::Cleared,
+            key: key.to_owned(),
+            event_id: event_id.to_owned(),
+            about: fault.about.clone(),
+            body,
         }
     }
 
     fn draft(&self) -> Draft {
-        let mut draft = Draft::new("evt.watcher.stall", self.body.clone())
-            .v(VERSION)
-            .id(&self.event_id);
+        let mut draft = match self.kind {
+            PendingKind::Stall => {
+                Draft::new(STALL_KIND, stall::with_key(self.body.clone(), &self.key))
+                    .v(VERSION)
+                    .id(&self.event_id)
+            }
+            PendingKind::Cleared => Draft::new(CLEARED_KIND, self.body.clone())
+                .v(CLEARED_VERSION)
+                .id(&self.event_id),
+        };
         draft.about.clone_from(&self.about);
         draft
     }
@@ -131,17 +180,41 @@ impl Ledger {
         for stall in stalls {
             current.entry(stall.key.as_str()).or_insert(stall);
         }
-        let before = self.active.len();
-        self.active
-            .retain(|k, _| !in_scope(k) || current.contains_key(k.as_str()));
-        let mut changed = self.active.len() != before;
         let since = utc_stamp(now);
+        let cleared: Vec<String> = self
+            .active
+            .keys()
+            .filter(|k| in_scope(k) && !current.contains_key(k.as_str()))
+            .cloned()
+            .collect();
+        let mut changed = !cleared.is_empty();
+        for key in cleared {
+            if let Some(fault) = self.active.remove(&key) {
+                let body = json!({
+                    "key": key,
+                    "event": fault.event_id,
+                    "at": since,
+                });
+                if schema::accepts(CLEARED_CONTRACT, &body) {
+                    let event_id = format!("cleared-{since}-{}", self.next);
+                    self.next += 1;
+                    self.outbox
+                        .push(Pending::cleared(&event_id, &key, &fault, body));
+                } else {
+                    tracing::warn!(
+                        key = key,
+                        event = fault.event_id,
+                        "skipping invalid {CLEARED_CONTRACT}"
+                    );
+                }
+            }
+        }
         for (key, stall) in current {
             match self.active.get_mut(key) {
                 None => {
                     let event_id = format!("stall-{since}-{}", self.next);
                     self.next += 1;
-                    self.outbox.push(Pending::new(&event_id, stall));
+                    self.outbox.push(Pending::stall(&event_id, stall));
                     self.active.insert(
                         key.to_owned(),
                         Fault {
@@ -151,6 +224,7 @@ impl Ledger {
                             notified_at: None,
                             level: stall.level_tag.clone(),
                             gate_ids: stall.gate_ids.iter().cloned().collect(),
+                            about: stall.about.clone(),
                         },
                     );
                     changed = true;
@@ -170,11 +244,12 @@ impl Ledger {
                     if new_gate_work || level_changed || repeat_due {
                         let event_id = format!("stall-{since}-{}", self.next);
                         self.next += 1;
-                        self.outbox.push(Pending::new(&event_id, stall));
+                        self.outbox.push(Pending::stall(&event_id, stall));
                         fault.event_id = event_id;
                         fault.notified = false;
                         fault.level = stall.level_tag.clone();
                         fault.gate_ids.extend(stall.gate_ids.iter().cloned());
+                        fault.about = stall.about.clone();
                         changed = true;
                     } else if !fault.notified
                         && !self.outbox.iter().any(|p| p.event_id == fault.event_id)
@@ -183,7 +258,8 @@ impl Ledger {
                         // The best there is: the present observation under the old id, whose
                         // figures may differ from the lost one. Where the condition has
                         // changed or cleared, the old event is given up.
-                        self.outbox.push(Pending::new(&fault.event_id, stall));
+                        self.outbox.push(Pending::stall(&fault.event_id, stall));
+                        fault.about = stall.about.clone();
                         changed = true;
                     }
                 }
@@ -305,7 +381,8 @@ async fn drain(
         match hub.publish(pending.draft()).await {
             Ok(_) => {
                 // The incident may have cleared, or have a later event, since.
-                if let Some(fault) = ledger.active.get_mut(&pending.key)
+                if pending.kind == PendingKind::Stall
+                    && let Some(fault) = ledger.active.get_mut(&pending.key)
                     && fault.event_id == pending.event_id
                 {
                     fault.notified = true;
@@ -314,7 +391,11 @@ async fn drain(
                 published += 1;
             }
             Err(e) => {
-                tracing::warn!(key = pending.key, "publishing evt.watcher.stall: {e}");
+                tracing::warn!(
+                    key = pending.key,
+                    "publishing {}: {e}",
+                    pending.kind.subject()
+                );
                 first_err.get_or_insert(e);
                 ledger.outbox.push(pending);
             }
@@ -340,7 +421,7 @@ pub(crate) async fn publish_scoped(
 ) -> Result<usize, HubError> {
     let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
         .iter()
-        .partition(|stall| schema::accepts(CONTRACT, &stall.body));
+        .partition(|stall| schema::accepts(CONTRACT, &stall.body_with_key()));
     let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
     let mut published = drain(hub, ledger, &mut revision, now).await?;
     let changed =

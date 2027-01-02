@@ -51,6 +51,7 @@ pub struct Stall {
 
 impl Stall {
     pub fn simple(key: String, about: Option<About>, body: Value, summary: String) -> Self {
+        let body = with_key(body, &key);
         Self {
             key,
             gate_ids: Vec::new(),
@@ -61,13 +62,35 @@ impl Stall {
             summary,
         }
     }
+
+    /// The stall body carrying `self.key`, matching what the ledger validates and publishes.
+    pub(crate) fn body_with_key(&self) -> Value {
+        with_key(self.body.clone(), &self.key)
+    }
 }
 
+/// Stamp `key` onto a stall event body, leaving every other field unchanged.
+pub(crate) fn with_key(mut body: Value, key: &str) -> Value {
+    if let Some(map) = body.as_object_mut() {
+        map.insert("key".to_owned(), Value::String(key.to_owned()));
+    }
+    body
+}
+
+/// The subject kind of every stall event.
+pub(crate) const KIND: &str = "evt.watcher.stall";
 /// The contract of every stall that the watcher writes, whatever its kind, also of one
 /// that an earlier version left in the outbox.
-pub(crate) const CONTRACT: &str = "evt.watcher.stall.v9";
+pub(crate) const CONTRACT: &str = "evt.watcher.stall.v10";
 /// The version of [`CONTRACT`].
-pub(crate) const VERSION: u32 = 9;
+pub(crate) const VERSION: u32 = 10;
+
+/// The subject kind of every cleared event.
+pub(crate) const CLEARED_KIND: &str = "evt.watcher.cleared";
+/// The contract of every cleared event that the watcher writes.
+pub(crate) const CLEARED_CONTRACT: &str = "evt.watcher.cleared.v1";
+/// The version of [`CLEARED_CONTRACT`].
+pub(crate) const CLEARED_VERSION: u32 = 1;
 
 /// The `limit` object on a stall event body.
 pub fn limit_secs(name: &str, limit: TimeDelta) -> Value {
@@ -100,5 +123,18 @@ mod tests {
     fn single_line_collapses_controls_and_bounds_length() {
         assert_eq!(single_line("  a\nb\tc\r\nd  ", 10), "a b c d");
         assert_eq!(single_line("abcdef", 4), "abcd");
+    }
+
+    #[test]
+    fn with_key_adds_key_and_keeps_every_other_field_equal() {
+        let old = json!({ "kind": "disk", "host": "host-a", "level": "low" });
+        let stall = Stall::simple("disk:host-a".into(), None, old.clone(), "low".into());
+        assert_eq!(stall.body["key"], "disk:host-a");
+        let mut stripped = stall.body.clone();
+        stripped.as_object_mut().unwrap().remove("key");
+        assert_eq!(
+            serde_json::to_vec(&stripped).unwrap(),
+            serde_json::to_vec(&old).unwrap()
+        );
     }
 }
