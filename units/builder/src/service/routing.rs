@@ -17,8 +17,9 @@ enum Target<'a> {
     // Local admission or retry, with the request that elected this host
     // and its live envelope when the election is new.
     Delivery(&'a str, &'a Value, Option<&'a Message>),
-    // A build that moves, as a request, with what its former attempt chose from main.
-    Moved(Option<&'a str>, &'a Value),
+    // A build that moves, as a request, with what its former attempt chose from main, and
+    // its record.
+    Moved(Option<&'a str>, &'a Value, &'a Value),
     // A Ready on this host alone, by the recipe that is installed there.
     Pair(&'a str, &'a Value, &'a crate::Recipe),
     // An election is provisional until the owner commits the submission.
@@ -58,9 +59,15 @@ struct Room {
 }
 
 impl Room {
-    /// Whether a build is accepted there, and starts at all.
-    fn rank(&self) -> (bool, bool) {
-        (self.allowed, self.tests.min(self.most) > 0)
+    /// How good the host of `room` is for a build: it starts there, waits there, or is refused.
+    /// A host that tells nothing may still take it, so it comes before one that surely refuses.
+    fn rank(room: Option<&Self>) -> u8 {
+        match room {
+            Some(room) if !room.allowed => 0,
+            None => 1,
+            Some(room) if room.tests.min(room.most) == 0 => 2,
+            Some(_) => 3,
+        }
     }
 }
 
@@ -338,13 +345,13 @@ impl Worker {
         let resolved = absent::resolved(r);
         let without = r["without"].as_str();
         if shut {
-            let target = Target::Moved(None, &resolved);
+            let target = Target::Moved(None, &resolved, r);
             let best = self.select_plan(h, &b, by, target, without, task_issue(r));
             if best.await?.host().as_deref() != here {
                 return Ok(None);
             }
         }
-        let target = Target::Moved(here, &resolved);
+        let target = Target::Moved(here, &resolved, r);
         let plan = self.select_plan(h, &b, by, target, without, task_issue(r));
         Ok(match plan.await? {
             Placement::Run(host) => Some(host),
@@ -466,16 +473,29 @@ impl Worker {
         let addressed = |row: &BuilderRecord| match target {
             Target::Request(Some(host))
             | Target::Delivery(host, ..)
-            | Target::Moved(Some(host), _)
+            | Target::Moved(Some(host), ..)
             | Target::Pair(host, ..) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
+        if let Target::Moved(here, _, r) = target {
+            // One that could not run it before does not take it again.
+            rows.retain(|row| !absent::sdk_mismatch(r, &row.label));
+            if here.is_none() && by.author {
+                // Nor does one without a TEST slot. One that tells nothing may have none.
+                let rooms = self.rooms(h, b, &rows).await?;
+                let starts =
+                    |row: &BuilderRecord| rooms.get(&row.label).is_some_and(|room| room.tests > 0);
+                if rows.iter().any(|row| live(row) && starts(row)) {
+                    rows.retain(|row| !live(row) || starts(row));
+                }
+            }
+        }
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
         let (resolved, installed) = match target {
-            Target::Moved(_, resolved) => (resolved, None),
+            Target::Moved(_, resolved, _) => (resolved, None),
             Target::Pair(_, resolved, recipe) => (resolved, Some(recipe)),
             _ => (&Value::Null, None),
         };
@@ -601,7 +621,9 @@ impl Worker {
             let rooms = self.rooms(h, b, &fit).await?;
             rooms.get(own).is_some_and(|here| {
                 (!here.allowed || here.most == 0)
-                    && rooms.values().any(|room| room.rank() > here.rank())
+                    && fit
+                        .iter()
+                        .any(|r| Room::rank(rooms.get(&r.label)) > Room::rank(Some(here)))
             })
         } else {
             false
@@ -761,7 +783,7 @@ impl Worker {
                     BTreeMap::new()
                 };
                 let rank = |row: &BuilderRecord| {
-                    let room = rooms.get(&row.label)?;
+                    let room = rooms.get(&row.label);
                     let used = |named: bool| {
                         let same = saved.iter().filter(|r| {
                             r["host"] == row.label
@@ -771,8 +793,8 @@ impl Worker {
                         });
                         same.count() as u64
                     };
-                    let free = room.tests > used(false) && room.most > used(true);
-                    Some((room.rank(), free))
+                    let free = |r: &Room| r.tests > used(false) && r.most > used(true);
+                    (Room::rank(room), room.is_some_and(free))
                 };
                 if let Some(best) = rows.iter().map(rank).max() {
                     rows.retain(|row| rank(row) == best);

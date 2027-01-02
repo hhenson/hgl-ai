@@ -86,7 +86,7 @@ fn read(ws: &Workspace, rows: &[(&str, &str)]) -> BTreeMap<String, Source> {
 /// A build's hold on the trial, with the sources as they are now.
 fn begun(work: &Path, ws: &Workspace, rows: &[(&str, &str)]) -> RustSeed {
     let mut sources = read(ws, rows);
-    measure(Path::new(&ws.src), &mut sources);
+    measure(Path::new(&ws.src), &mut sources).unwrap();
     RustSeed {
         store: store(work),
         sources,
@@ -219,8 +219,9 @@ fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
     write(&build.join(ID).join("target/one"), "cold", at(500));
     write(&src.join("a.rs"), "changed", at(500));
     write(&src.join("sub/new.rs"), "new", at(500));
+    let mut checkout = Checkout::open(src).unwrap();
     for dir in ["", "sub"] {
-        set_modified(&src.join(dir), at(500)).unwrap();
+        checkout.set_modified(dir, at(500)).unwrap();
     }
     assert!(is_fresh(build).unwrap());
     let sources = read(&ws, &[("a.rs", "2"), ("sub/new.rs", "3")]);
@@ -302,7 +303,7 @@ fn only_what_the_index_names_is_read_and_within_its_bounds() {
         ("", DIRECTORY.to_owned()),
         ("sub/a.rs", digest("a")),
         ("b.rs", digest("b")),
-        ("link.rs", LINK.into()),
+        ("link.rs", digest("b.rs")),
         ("was-a-file.rs", String::new()),
         ("away", String::new()),
         ("away/a.rs", String::new()),
@@ -316,14 +317,32 @@ fn only_what_the_index_names_is_read_and_within_its_bounds() {
     old.values_mut().for_each(|source| source.bytes.clear());
     for (path, same) in [
         ("", true),
-        ("link.rs", true),
+        ("link.rs", false),
         ("b.rs", false),
         ("was-a-file.rs", false),
         ("sub", false),
     ] {
         assert_eq!(unchanged(&old[path], &sources[path]), same, "{path}");
     }
-    assert!(unchanged(&sources["b.rs"], &sources["b.rs"]));
+    for path in ["b.rs", "link.rs"] {
+        assert!(unchanged(&sources[path], &sources[path]), "{path}");
+    }
+    // It leads elsewhere, and its index is as before.
+    let then = sources["link.rs"].clone();
+    fs::remove_file(src.join("link.rs")).unwrap();
+    link("sub/a.rs", "link.rs");
+    read_bytes(src, &mut sources, 2, &cancel).unwrap();
+    assert_eq!(then.id, sources["link.rs"].id);
+    assert!(!unchanged(&then, &sources["link.rs"]));
+
+    // No time is read or set through a link on the way, and a link gets its own.
+    let mut checkout = Checkout::open(src).unwrap();
+    assert!(checkout.stat("away/a.rs").is_none());
+    checkout.set_modified("away/a.rs", at(9)).unwrap_err();
+    assert_eq!(modified(&work.join("outside/a.rs")), at(1));
+    checkout.set_modified("link.rs", at(9)).unwrap();
+    assert_eq!(checkout.stat("link.rs").unwrap().1, at(9));
+    assert_eq!(modified(&src.join("sub/a.rs")), at(1));
 
     let error = read_bytes(src, &mut sources, 1, &cancel).unwrap_err();
     assert!(error.to_string().contains("too large"), "{error}");

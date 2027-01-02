@@ -285,31 +285,19 @@ async fn worker_affinity_requires_a_builder_that_can_serve_the_recipe() {
     }
 }
 
-/// Put `set` in force for the repository at `host`, as its builder tells it. Each of `workers`
-/// has its own.
-pub(super) async fn in_force(memory: &MemoryHub, workers: &[&Worker], host: &str, set: Value) {
+/// A live builder at `host` with the limits `set` in force.
+async fn in_force(memory: &MemoryHub, workers: &[&Worker], host: &str, set: Value) {
     super::ready_placement::offer(memory, host, json!(["demo"]), 0).await;
+    super::own::limits(memory, workers, host, &set).await;
+}
+
+/// The builder of `host` lives, and does not tell its limits yet.
+async fn tells_nothing(memory: &MemoryHub, host: &str) {
     let h = memory.connect(&format!("builder.{host}"));
     let name = format!("doc.builder.resources.{host}");
     let mut shown = h.doc_get(&name).await.unwrap().unwrap().value;
-    shown["in_force"]["set"] = json!({});
-    let mut section = json!({});
-    for (figure, value) in set.as_object().unwrap() {
-        shown["in_force"]["set"][figure] = json!({"demo":value});
-        section[figure] = json!({host:{"demo":value}});
-    }
+    shown["owner"] = 1.into();
     owner::replace(&h, &name, shown).await.unwrap();
-    for worker in workers.iter().filter(|w| w.lane.cfg.host == host) {
-        let of = |figure: &str| {
-            let n = set[figure].as_u64().map(|n| ("demo".to_owned(), n as u32));
-            n.into_iter().collect()
-        };
-        let policy = queue::policy::Policy::default();
-        let (tests, named) = (of("test_slots"), of("author_step_slots"));
-        (worker.slots).configure(worker.slots.limit(), tests, named, policy);
-        let (rules, _) = crate::operating::Rules::parse(&section, host).unwrap();
-        worker.lane.operating.set(rules);
-    }
 }
 
 /// An implementor's ask beside `host` that names a step.
@@ -428,6 +416,17 @@ async fn an_author_keeps_its_sibling_where_the_peer_makes_no_checkout() {
         assert_eq!(chosen(&named).await, host);
         assert_eq!(chosen(&debugger).await, usual);
     }
+    // One that tells nothing may take it, where the other one surely refuses. It comes after
+    // one where the build waits.
+    tells_nothing(&memory, MAC).await;
+    for (limits, host) in [
+        (barred, MAC),
+        (with("author_step_slots", json!(0)), LINUX),
+        (json!({"test_slots":1}), LINUX),
+    ] {
+        in_force(&memory, &[&worker], LINUX, limits.clone()).await;
+        assert_eq!(chosen(&named).await, host, "{limits}");
+    }
 }
 
 /// hgl-ai#8509: with no slot for named steps a build waits, here if no other builder is better.
@@ -443,15 +442,32 @@ async fn a_build_moves_to_a_host_without_slots_for_named_steps_only_as_the_last_
         "purpose":"iterate","platform":"linux","arch":"x86_64"});
     let shut = with("author_step_slots", json!(0));
     in_force(&memory, &[&worker], LINUX, shut).await;
-    let here = async || {
-        let fit = worker.takeover(linux.h.as_ref(), &row, Some(LINUX));
+    let takes = async |row: &Value| {
+        let fit = worker.takeover(linux.h.as_ref(), row, Some(LINUX));
         fit.await.unwrap().is_some()
     };
+    let here = async || takes(&row).await;
     in_force(&memory, &[&worker], MAC, json!({"test_slots":1})).await;
     assert!(!here().await);
+    // The other one could not run it before.
+    let mut back = row.clone();
+    back["moved"] = json!([{"from":MAC,"sdk_mismatch":true}]);
+    assert!(takes(&back).await);
     let barred = with("author_steps", json!([]));
-    in_force(&memory, &[&worker], MAC, barred).await;
+    in_force(&memory, &[&worker], MAC, barred.clone()).await;
     assert!(here().await);
+    // Without a TEST slot, or perhaps without one, the other one may never take it. This one
+    // does, also where its rules bar the steps by now.
+    let shut = with("author_step_slots", json!(0));
+    let mut both = shut.clone();
+    both["author_steps"] = json!([]);
+    for limits in [shut, both] {
+        in_force(&memory, &[&worker], LINUX, limits.clone()).await;
+        in_force(&memory, &[&worker], MAC, json!({"test_slots":0})).await;
+        assert!(here().await, "{limits}");
+        tells_nothing(&memory, MAC).await;
+        assert!(here().await, "{limits}");
+    }
     in_force(&memory, &[&worker], LINUX, json!({"test_slots":0})).await;
     assert!(!here().await);
 }

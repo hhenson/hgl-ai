@@ -25,16 +25,34 @@ fn open(id: &str, head: &str) -> Message {
 /// The TEST slots for the repository that are in force, by host. Each of `workers` has its own.
 async fn slots(memory: &MemoryHub, workers: &[&Worker], hosts: &[(&str, u32)]) {
     for (host, n) in hosts {
-        let h = memory.connect(&format!("builder.{host}"));
-        let name = format!("doc.builder.resources.{host}");
-        let shown = h.doc_get(&name).await.unwrap();
-        let mut shown = shown.map_or(json!({"host":host,"owner":0}), |d| d.value);
-        shown["in_force"]["set"] = json!({"test_slots":{"demo":n}});
-        owner::replace(&h, &name, shown).await.unwrap();
-        for worker in workers.iter().filter(|w| w.lane.cfg.host == *host) {
-            let tests = BTreeMap::from([("demo".to_owned(), *n)]);
-            worker.slots.resize(worker.slots.limit(), tests);
-        }
+        limits(memory, workers, host, &json!({"test_slots":n})).await;
+    }
+}
+
+/// Put the limits `set` in force for the repository at `host`, as its builder tells it. Each of
+/// `workers` has its own.
+pub(super) async fn limits(memory: &MemoryHub, workers: &[&Worker], host: &str, set: &Value) {
+    let h = memory.connect(&format!("builder.{host}"));
+    let name = format!("doc.builder.resources.{host}");
+    let shown = h.doc_get(&name).await.unwrap();
+    let mut shown = shown.map_or(json!({"host":host,"owner":0}), |d| d.value);
+    let (mut told, mut section) = (json!({}), json!({}));
+    for (figure, value) in set.as_object().unwrap() {
+        told[figure] = json!({"demo":value});
+        section[figure] = json!({host:{"demo":value}});
+    }
+    shown["in_force"]["set"] = told;
+    owner::replace(&h, &name, shown).await.unwrap();
+    for worker in workers.iter().filter(|w| w.lane.cfg.host == host) {
+        let of = |figure: &str| {
+            let n = set[figure].as_u64().map(|n| ("demo".to_owned(), n as u32));
+            n.into_iter().collect()
+        };
+        let policy = queue::policy::Policy::default();
+        let (tests, named) = (of("test_slots"), of("author_step_slots"));
+        (worker.slots).configure(worker.slots.limit(), tests, named, policy);
+        let (rules, _) = crate::operating::Rules::parse(&section, host).unwrap();
+        worker.lane.operating.set(rules);
     }
 }
 

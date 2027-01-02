@@ -20,7 +20,6 @@ const INCOMING: &str = ".rust-seed";
 const DEPTH: usize = 64;
 /// In [`Source::bytes`], where no digest is needed.
 const DIRECTORY: &str = "directory";
-const LINK: &str = "link";
 /// The most bytes of sources that are compared, as for a source that is unpacked.
 const SOURCE_BYTES: u64 = crate::exec::source::LIMITS.bytes;
 
@@ -46,8 +45,9 @@ struct Source {
     id: String,
     size: u64,
     modified: SystemTime,
-    /// The digest of a file in the checkout, [`DIRECTORY`] or [`LINK`]. Empty where it is not
-    /// what the index says or cannot be read, and in a seed from before this was noted.
+    /// The digest of a file in the checkout or of where a link leads, or [`DIRECTORY`]. Empty
+    /// where it is not what the index says or cannot be read, and in a seed from before this
+    /// was noted.
     #[serde(default)]
     bytes: String,
 }
@@ -137,7 +137,7 @@ impl Local {
                     None => "no Rust seed: none of a landed main yet".into(),
                 });
             }
-            measure(Path::new(&ws.src), &mut sources);
+            measure(Path::new(&ws.src), &mut sources)?;
             Ok((sources, note))
         })();
         match begun {
@@ -226,12 +226,76 @@ fn is_fresh(build: &Path) -> io::Result<bool> {
 }
 
 /// Note the size and the time of each source, after its bytes are read.
-fn measure(src: &Path, sources: &mut BTreeMap<String, Source>) {
+fn measure(src: &Path, sources: &mut BTreeMap<String, Source>) -> io::Result<()> {
+    let mut checkout = Checkout::open(src)?;
     for (path, source) in sources.iter_mut() {
-        match stat(src, path) {
+        match checkout.stat(path) {
             Some((size, modified)) => (source.size, source.modified) = (size, modified),
             None => source.bytes.clear(),
         }
+    }
+    Ok(())
+}
+
+/// A checkout that an earlier build may have written: each entry is reached by descriptor from
+/// its root, and no link on the way or in its place is followed.
+struct Checkout {
+    root: OwnedFd,
+    /// The files of a directory follow each other, so the last one stays open.
+    last: Option<(PathBuf, OwnedFd)>,
+}
+
+impl Checkout {
+    fn open(src: &Path) -> io::Result<Self> {
+        let root = at::open_pinned(src)?;
+        Ok(Self { root, last: None })
+    }
+
+    /// The directory that holds `path`, and the name there. The root is its own `.`.
+    fn entry(&mut self, path: &str) -> io::Result<(&OwnedFd, CString)> {
+        let path = Path::new(path);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok((&self.root, c".".to_owned()));
+        };
+        let name = CString::new(name.as_bytes())?;
+        let last = match self.last.take() {
+            Some(last) if last.0 == parent => last,
+            _ => (parent.to_owned(), at::open_dir(&self.root, parent)?),
+        };
+        Ok((&self.last.insert(last).1, name))
+    }
+
+    /// A directory's size says nothing of its names.
+    fn stat(&mut self, path: &str) -> Option<(u64, SystemTime)> {
+        let (dir, name) = self.entry(path).ok()?;
+        let stat = statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        let size = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => 0,
+            _ => stat.st_size as u64,
+        };
+        let secs = u64::try_from(stat.st_mtime).ok()?;
+        let since = Duration::new(secs, stat.st_mtime_nsec as u32);
+        Some((size, SystemTime::UNIX_EPOCH + since))
+    }
+
+    /// Of the entry itself, also where it is a link.
+    fn set_modified(&mut self, path: &str, modified: SystemTime) -> io::Result<()> {
+        use rustix::fs::{Timespec, Timestamps, UTIME_OMIT, utimensat};
+        let since = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let times = Timestamps {
+            last_access: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            last_modification: Timespec {
+                tv_sec: since.as_secs() as _,
+                tv_nsec: since.subsec_nanos() as _,
+            },
+        };
+        let (dir, name) = self.entry(path)?;
+        Ok(utimensat(dir, &name, &times, AtFlags::SYMLINK_NOFOLLOW)?)
     }
 }
 
@@ -245,43 +309,40 @@ fn kind(source: &Source) -> FileType {
 }
 
 /// Note in `bytes` what the checkout holds: Git's filters make the bytes of a file, so they can
-/// differ while the blob does not (hgl-ai#8509). An earlier build may have written the checkout,
-/// so it is walked by descriptor. `most` bounds the bytes of all files.
+/// differ while the blob does not (hgl-ai#8509). `most` bounds the bytes of all files.
 fn read_bytes(
     src: &Path,
     sources: &mut BTreeMap<String, Source>,
     most: u64,
     cancel: &Cancel,
 ) -> io::Result<()> {
-    let root = at::open_pinned(src)?;
+    let mut checkout = Checkout::open(src)?;
     let mut left = most;
     let mut buffer = vec![0; 1 << 16];
-    // The files of a directory follow each other, so it mostly stays open.
-    let mut open: Option<(&Path, OwnedFd)> = None;
     for (path, source) in sources.iter_mut() {
         if cancel.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         source.bytes.clear();
-        let path = Path::new(path);
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            // The root itself.
-            source.bytes = DIRECTORY.into();
+        let Ok((dir, name)) = checkout.entry(path) else {
             continue;
         };
-        if open.as_ref().is_none_or(|(dir, _)| *dir != parent) {
-            open = at::open_dir(&root, parent).ok().map(|dir| (parent, dir));
-        }
-        let Some((_, dir)) = &open else { continue };
-        let name = CString::new(name.as_bytes())?;
-        let kind = kind(source);
-        if kind != FileType::RegularFile {
-            let found = statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW);
-            if found.is_ok_and(|found| FileType::from_raw_mode(found.st_mode) == kind) {
-                let link = kind == FileType::Symlink;
-                source.bytes = if link { LINK } else { DIRECTORY }.into();
+        match kind(source) {
+            FileType::Symlink => {
+                // It fails for anything else.
+                if let Ok(target) = rustix::fs::readlinkat(dir, &name, Vec::new()) {
+                    source.bytes = hex::encode(Sha256::digest(target.to_bytes()));
+                }
+                continue;
             }
-            continue;
+            FileType::Directory => {
+                let found = statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW);
+                if found.is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory) {
+                    source.bytes = DIRECTORY.into();
+                }
+                continue;
+            }
+            _ => {}
         }
         let Some(mut file) = at::open_file(dir, &name) else {
             continue;
@@ -306,18 +367,12 @@ fn read_bytes(
     Ok(())
 }
 
-/// A directory's size says nothing of its names.
-fn stat(src: &Path, path: &str) -> Option<(u64, SystemTime)> {
-    let meta = src.join(path).symlink_metadata().ok()?;
-    let size = if meta.is_dir() { 0 } else { meta.len() };
-    Some((size, meta.modified().ok()?))
-}
-
 /// Whether the checkout holds the source `now` as the saved build had it `then`.
 fn unchanged(then: &Source, now: &Source) -> bool {
-    // A seed from before `bytes` says nothing of a file. For the others the index is enough.
+    // A seed from before `bytes` says nothing of a file or a link. For a directory the index
+    // is enough.
     let same = match then.bytes.is_empty() {
-        true => kind(now) != FileType::RegularFile,
+        true => kind(now) == FileType::Directory,
         false => then.bytes == now.bytes,
     };
     then.id == now.id && !now.bytes.is_empty() && same
@@ -341,7 +396,7 @@ impl Seed {
         let entry = self.path.parent().unwrap_or(&self.path);
         let saved = io::BufReader::new(File::open(entry.join(SOURCES))?.take(INDEX_LIMIT));
         let saved: BTreeMap<String, Source> = serde_json::from_reader(saved)?;
-        let src = Path::new(&ws.src);
+        let mut checkout = Checkout::open(Path::new(&ws.src))?;
         let (same, changed): (Vec<_>, Vec<_>) = sources
             .iter()
             .partition(|(path, now)| saved.get(*path).is_some_and(|then| unchanged(then, now)));
@@ -366,9 +421,12 @@ impl Seed {
                 return Err(late());
             }
             for (path, _) in &changed {
-                set_modified(&src.join(path), now)?;
+                checkout.set_modified(path, now)?;
                 // The file system can keep a coarser time.
-                if stat(src, path).is_none_or(|(_, kept)| kept <= tree.newest) {
+                if checkout
+                    .stat(path)
+                    .is_none_or(|(_, kept)| kept <= tree.newest)
+                {
                     return Err(late());
                 }
             }
@@ -382,7 +440,10 @@ impl Seed {
         // One that keeps its time is compiled again, and no more.
         let same = same
             .iter()
-            .filter(|(path, _)| set_modified(&src.join(path), saved[*path].modified).is_ok())
+            .filter(|(path, _)| {
+                let then = saved[*path].modified;
+                checkout.set_modified(path, then).is_ok()
+            })
             .count();
         let note = format!(
             "Rust seed of main {}: {} MiB, {same} of {} sources the same, {} ms",
@@ -425,25 +486,6 @@ fn install(ws: &Workspace, incoming: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Of the entry itself: no link is followed.
-fn set_modified(path: &Path, modified: SystemTime) -> io::Result<()> {
-    use rustix::fs::{CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
-    let since = modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let times = Timestamps {
-        last_access: Timespec {
-            tv_sec: 0,
-            tv_nsec: UTIME_OMIT,
-        },
-        last_modification: Timespec {
-            tv_sec: since.as_secs() as _,
-            tv_nsec: since.subsec_nanos() as _,
-        },
-    };
-    Ok(utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
 impl CxxStore {
@@ -507,13 +549,13 @@ impl RustSeed {
             return Ok(None);
         }
         let started = Instant::now();
-        let src = Path::new(&ws.src);
+        let mut checkout = Checkout::open(Path::new(&ws.src))?;
         // One that a step wrote has another time, and counts as changed for the next build.
         let sources: BTreeMap<_, _> = self
             .sources
             .iter()
             .filter(|(path, was)| {
-                !was.bytes.is_empty() && stat(src, path) == Some((was.size, was.modified))
+                !was.bytes.is_empty() && checkout.stat(path) == Some((was.size, was.modified))
             })
             .collect();
         let sources = serde_json::to_vec(&sources)?;
