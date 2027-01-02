@@ -840,8 +840,9 @@ After each reservation the bridge reads again the run and the build that the
 Ready names in `tested`. Where one is of another head, was replaced or
 fenced, or has no valid record, the Ready is refused with the reason. So it
 is where the run is no clean release pass of a Ready build that passed, or
-another attempt at it has a result of its own. To find a fenced retry it uses
-the index of the runs that the replies use. At the end of each try one
+another attempt at it has a result of its own. The same holds for a build that
+is a retry, as where a reply is taken. To find the retries it uses the index of
+the runs and the builds that the replies use. At the end of each try one
 catch-up of the index, with a list where it needs one, shows that no retry is
 missing and that nothing read has changed. Otherwise the bridge reads again.
 It reads at most five times in all for one reservation, then refuses the
