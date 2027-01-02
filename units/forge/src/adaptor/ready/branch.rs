@@ -1,7 +1,8 @@
 //! `doc.forge.branch.v1`: the branch claimed by the forge adaptor for one task,
 //! and its pull request where known. Private `doc.forge.binding.*` is written
 //! first and this public document second; startup reconciles every saved claim.
-use super::{Attempt, Hub, Ingress, Intent, Result, branch_ok, hub_away};
+use super::refused::{Cause, Refusal};
+use super::{Attempt, Hub, Ingress, Intent, Ready, Result, Stop, branch_ok, hub_away};
 use hgl_ai_kit::{HubError, hub::is_repo, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -96,6 +97,46 @@ pub(super) async fn sync(
             Err(_) => return Err(hub_away()),
         }
     }
+}
+
+/// The refusal of a Ready on another branch than the task's active claim, whose pull
+/// request is not closed. The worker's bridge mends it where nothing else is wrong with
+/// it. The coordinator hands such a refusal to nobody, so any other stays the operator's.
+pub(super) async fn wrong(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    key: &str,
+    ready: &Ready<'_>,
+    intent: &Intent,
+) -> Result<Stop> {
+    let work = ready.work;
+    let line = format!(
+        "the task's branch is {}, not {}",
+        intent.branch, work.branch
+    );
+    let own = intent.pr.or(intent.created);
+    let mut mends = work.mendable
+        && intent.repository == ready.repo.full(&work.repo)
+        && intent.issue == work.issue
+        && intent.base == ready.base
+        && intent.writer_id == ready.row.writer_id
+        && own.zip(work.pr).is_none_or(|(own, named)| own == named)
+        && document(&work.repo, ready.base, intent).is_some();
+    if mends {
+        // The Ready's branch can be another task's.
+        let asked = ready.claim(Vec::new());
+        mends = match ingress.claims.is_free(hub, key, &asked).await {
+            Ok(()) => true,
+            Err(Stop::Refused(_)) => false,
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(Stop::Refused(if mends {
+        let line = format!("{line}: the service will mend the clean copy and send the Ready again");
+        Refusal::new(Cause::Branch, line).expecting(&intent.branch)
+    } else {
+        Refusal::new(Cause::Branch, format!("{line}: push the work there"))
+    }))
 }
 
 fn bare_repo<'a>(ingress: &Ingress, binding_key: &str, intent: &'a Intent) -> Option<&'a str> {

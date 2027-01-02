@@ -32,7 +32,7 @@ impl Ask {
     }
 }
 
-/// A custom run is work of none of the classes, whatever its build was for.
+/// A custom run is work of none of the classes, unless it is for an `iterate`.
 fn class(r: &Value) -> Class {
     match (r["kind"].as_str(), r["purpose"].as_str()) {
         (_, Some("iterate")) => Class::Iterate,
@@ -243,7 +243,8 @@ mod tests {
         fn enters(&self, r: &Value, checking: bool) -> line::Turn {
             let id = field(r, "id").unwrap();
             let ask = Ask::of(r, Time::UNIX_EPOCH);
-            self.enter_run_checking(id, "demo", lane::landing(r), checking, false, ask)
+            let last = plan::fixed::is(r);
+            self.enter_run_checking(id, "demo", lane::landing(r), checking, last, ask)
         }
     }
 
@@ -372,13 +373,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_run_that_waits_for_its_recipe_is_not_listed_and_a_long_line_is_cut() {
+    async fn a_run_that_waits_for_a_recipe_is_not_listed_and_a_long_line_is_cut() {
         let site = Site::new();
         let w = site.worker(1);
         let offers = Offers::new(&w);
         let held = w.enters(&run(0, "release", "ready"), false);
         held.acquire(&Cancel::default()).await.unwrap();
         let checking = w.enters(&run(1, "release", "ready"), true);
+        // It waits for that recipe too: the Ready goes first if it has work.
+        let main = w.enters(&run(3, plan::fixed::KIND, "main"), false);
         let offer = || {
             let work = offers.line.borrow().offer();
             offers.offer(site.clock.now(), work).unwrap()
@@ -386,7 +389,9 @@ mod tests {
         assert!(offer().waiting.is_empty());
         assert_eq!(offer().waiting_more, 0);
         checking.recipe_checked();
-        assert_eq!(ids(&offer()), ["20270102-115901-00000a"]);
+        let both = ["20270102-115901-00000a", "20270102-115903-00000a"];
+        assert_eq!(ids(&offer()), both);
+        drop(main);
         let _more: Vec<_> = (0..MOST)
             .map(|_| w.enters(&run(2, "release", "ready"), false))
             .collect();
@@ -395,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_has_the_class_of_its_purpose_and_a_custom_one_has_none() {
+    fn a_custom_run_has_a_class_only_for_an_iterate_and_others_that_of_their_purpose() {
         for (kind, purpose, class) in [
             ("release", "gate", Class::Gate),
             ("release", "ready", Class::Ready),

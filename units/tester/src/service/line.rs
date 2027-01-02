@@ -235,19 +235,20 @@ impl Line {
         (entry.class(), load)
     }
 
-    fn next(&self, at: At) -> Option<usize> {
-        let running = self.running_gates();
+    /// The runs that wait for a place and for nothing else, with their index in the line.
+    fn eligible(&self) -> impl Iterator<Item = (usize, &Entry)> {
         // A Ready whose recipe is still read has its place before a fixed main already.
         let checking = self.entries.iter().any(|e| e.checking_recipe);
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.at == At::Place
-                    && !e.checking_recipe
-                    && !(e.last && checking)
-                    && (at == At::Runs || self.may_be_short(e))
-            })
+            .filter(move |(_, e)| e.at == At::Place && !e.checking_recipe && !(e.last && checking))
+    }
+
+    fn next(&self, at: At) -> Option<usize> {
+        let running = self.running_gates();
+        self.eligible()
+            .filter(|(_, e)| at == At::Runs || self.may_be_short(e))
             .min_by_key(|(_, e)| Self::priority(e, &running))
             .filter(|(_, e)| at == At::Runs || e.usual != Usual::Pending)
             .map(|(index, _)| index)
@@ -308,15 +309,10 @@ impl Line {
     }
 
     /// What this host offers now. Extra places for short runs are not counted, as in `used`
-    /// of the resource row. Nor is a run listed whose recipe is still read: it waits for more
-    /// than a place.
+    /// of the resource row. A run that waits for more than a place is not listed.
     pub(super) fn offer(&self) -> offer::Work {
         let running = self.running_gates();
-        let mut waiting: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|e| e.at == At::Place && !e.checking_recipe)
-            .collect();
+        let mut waiting: Vec<_> = self.eligible().map(|(_, e)| e).collect();
         // Stable, so those alike keep their order in the line.
         waiting.sort_by_key(|e| Self::priority(e, &running));
         let all = waiting.len() + self.returned.len();
