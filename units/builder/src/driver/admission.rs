@@ -285,6 +285,7 @@ struct PeakHistory {
     scratch_file: Option<PathBuf>,
     peaks: KitPeaks,
     attached: bool,
+    has_peaks: bool,
     kept: usize,
     kept_dirty: bool,
     seen: Option<FileVersion>,
@@ -306,6 +307,7 @@ impl PeakHistory {
                         scratch_file: None,
                         peaks,
                         attached: true,
+                        has_peaks: version.is_some(),
                         kept,
                         kept_dirty: false,
                         seen: version,
@@ -327,6 +329,7 @@ impl PeakHistory {
                         scratch_file: Some(scratch_file),
                         peaks,
                         attached: false,
+                        has_peaks: false,
                         kept,
                         kept_dirty: false,
                         seen: None,
@@ -347,6 +350,7 @@ impl PeakHistory {
             scratch_file: None,
             peaks,
             attached: true,
+            has_peaks: false,
             kept,
             kept_dirty: false,
             seen: None,
@@ -368,14 +372,16 @@ impl PeakHistory {
         self.kept = kept;
         if self.attached && self.pending.is_empty() {
             match file_version(&self.file) {
-                Ok(None) if self.seen.is_some() => {
+                Ok(None) if self.has_peaks => {
                     self.kept_dirty = true;
                 }
                 Ok(version) => match KitPeaks::open(&self.file, kept) {
                     Ok(peaks) => {
                         self.peaks = peaks;
                         self.seen = version;
+                        self.has_peaks |= version.is_some();
                         self.kept_dirty = false;
+                        self.fallback = None;
                         self.scaled_cache = None;
                         self.told(Ok(()));
                     }
@@ -434,6 +440,7 @@ impl PeakHistory {
             }
             self.peaks = real;
             self.attached = true;
+            self.has_peaks = wrote || version.is_some();
             self.pending.clear();
             self.kept_dirty = false;
             self.fallback = None;
@@ -447,6 +454,7 @@ impl PeakHistory {
                     return self.told(Err(e));
                 }
             }
+            self.has_peaks = true;
             self.pending.clear();
             self.fallback = None;
             self.scaled_cache = None;
@@ -467,7 +475,7 @@ impl PeakHistory {
         };
         if version.is_none() {
             if self.kept_dirty
-                && self.seen.is_none()
+                && !self.has_peaks
                 && let Ok(peaks) = KitPeaks::open(&self.file, self.kept)
             {
                 self.peaks = peaks;
@@ -475,14 +483,16 @@ impl PeakHistory {
             }
             return self.told(Ok(()));
         }
-        if version == self.seen && !self.kept_dirty {
+        if version == self.seen && !self.kept_dirty && self.fallback.is_none() {
             return self.told(Ok(()));
         }
         match KitPeaks::open(&self.file, self.kept) {
             Ok(peaks) => {
                 self.peaks = peaks;
                 self.seen = version;
+                self.has_peaks |= version.is_some();
                 self.kept_dirty = false;
+                self.fallback = None;
                 self.scaled_cache = None;
                 self.told(Ok(()))
             }
@@ -501,7 +511,9 @@ impl PeakHistory {
         if self.attached && self.pending.is_empty() {
             match self.peaks.record(&key, &run, m) {
                 Ok(()) => {
+                    self.has_peaks = true;
                     self.seen = None;
+                    self.fallback = None;
                     if self.kept_dirty {
                         let version = file_version(&self.file).ok().flatten();
                         if let Ok(peaks) = KitPeaks::open(&self.file, self.kept) {
@@ -592,8 +604,10 @@ impl PeakHistory {
         drop(_gate);
         self.peaks = peaks;
         self.attached = true;
+        self.has_peaks |= version.is_some();
         self.kept_dirty = false;
         self.seen = version;
+        self.fallback = None;
         self.scaled_cache = None;
         Ok(())
     }
@@ -660,6 +674,9 @@ impl PeakHistory {
             .map(|(k, r, _)| (k.clone(), r.clone()))
             .collect();
         for (key, runs) in by_key {
+            if self.attached && Self::raw_peak_in(&self.peaks, &key, usize::MAX, self.kept) > 0 {
+                continue;
+            }
             let mut newest: Vec<_> = runs
                 .into_iter()
                 .filter(|(run, _)| !pending_set.contains(&(key.clone(), run.clone())))
@@ -4070,6 +4087,93 @@ mod tests {
         assert_eq!(state.peaks.highest("demo", "compile", 10), Some(22));
         assert_eq!(state.peaks.highest("demo", "compile", 2), Some(7));
         assert_eq!(state.peaks.highest("demo", "compile", 1), Some(5));
+    }
+
+    #[test]
+    fn set_kept_and_sync_keep_in_memory_peaks_when_file_is_removed_after_a_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(PEAKS);
+        let host = shared_pool(dir.path());
+        let mut s = StepSummary::new("compile", StepStatus::Pass);
+        (s.peak_bytes, s.peak_at_us) = (Some(22), Some(1));
+        host.record("demo", "run-1", &s);
+        // Deleting the file right after record (while seen is None) + changing kept must not wipe memory.
+        std::fs::remove_file(&file).unwrap();
+        host.adjust(&crate::config::Builder {
+            step_reserve_gib: Some(0),
+            step_peaks_kept: Some(70),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            host.state
+                .lock()
+                .unwrap()
+                .peaks
+                .highest("demo", "compile", 10),
+            Some(22)
+        );
+        // Corrupt -> set_kept -> delete -> sync must also keep earlier in-memory peaks.
+        std::fs::write(&file, "{").unwrap();
+        host.adjust(&crate::config::Builder {
+            step_reserve_gib: Some(0),
+            step_peaks_kept: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let mut state = host.state.lock().unwrap();
+        assert!(state.peaks.sync());
+        assert_eq!(state.peaks.highest("demo", "compile", 10), Some(22));
+    }
+
+    #[test]
+    fn offline_learn_after_attached_startup_never_shadows_live_peaks_or_sticks_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(PEAKS);
+        let build = |id: &str, unit: &str, at: i64, peak: u64| {
+            json!({"id":id,"host":"h","repo":"demo","unit":unit,"purpose":"ready",
+                "ended_at":"20261222T100005Z","steps":[
+                    {"name":"compile","status":"pass","peak_bytes":peak,"peak_at_us":at}]})
+        };
+        let known_scope = super::super::peaks::scope(&build("r", "known", 1, 1));
+        let other_scope = super::super::peaks::scope(&build("r", "other", 1, 1));
+
+        let seed = shared_pool(dir.path());
+        let mut live = StepSummary::new("compile", StepStatus::Pass);
+        (live.peak_bytes, live.held_bytes, live.peak_at_us) = (Some(90), Some(7), Some(1));
+        seed.record(&known_scope, "run-1", &live);
+
+        // Next process opens valid file (attached == true), then file becomes corrupt before learn.
+        let host = shared_pool(dir.path());
+        let saved = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        host.learn(
+            &[
+                build("run-1", "known", 1, 90),
+                build("run-2", "other", 2, 40),
+            ],
+            "h",
+        );
+        // Live held_bytes=7 is not shadowed by hub peak_bytes=90; unmeasured key gets offline 40.
+        {
+            let state = host.state.lock().unwrap();
+            assert_eq!(state.peaks.highest(&known_scope, "compile", 10), Some(7));
+            assert_eq!(state.peaks.highest(&other_scope, "compile", 10), Some(40));
+        }
+        // Once the file recovers and sync runs, fallback is cleared and does not stick forever.
+        std::fs::write(&file, saved).unwrap();
+        assert!(host.state.lock().unwrap().peaks.sync());
+        (live.peak_bytes, live.held_bytes, live.peak_at_us) = (Some(5), Some(5), Some(3));
+        host.record(&other_scope, "run-3", &live);
+        assert_eq!(
+            host.state
+                .lock()
+                .unwrap()
+                .peaks
+                .highest(&other_scope, "compile", 1),
+            Some(5)
+        );
     }
 
     /// Two builder processes on one host, whose memory for steps is `available`. Each
