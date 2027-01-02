@@ -1,6 +1,10 @@
 //! Whole-text repository globs. Each state holds the positions reachable
 //! after reading a prefix, including positions reachable by skipping stars.
-use std::collections::BTreeSet;
+use hgl_ai_kit::hub;
+use std::collections::{BTreeSet, VecDeque};
+
+/// The longest repository name (`hub::is_repo`).
+const REPO_CHARS: usize = 100;
 
 fn closure(pattern: &[char], positions: &mut Vec<usize>) {
     let mut next = Vec::new();
@@ -48,6 +52,15 @@ impl Budget {
 /// True when every string matched by `later` is covered, false when there
 /// is a counterexample, and None when the diagnostic budget runs out.
 pub fn covers(earlier: &[&str], later: &str, budget: &mut Budget) -> Option<bool> {
+    covers_of(earlier, later, false, budget)
+}
+
+/// As [`covers`], for the strings that can name a repository alone.
+pub fn covers_repos(earlier: &[&str], later: &str, budget: &mut Budget) -> Option<bool> {
+    covers_of(earlier, later, true, budget)
+}
+
+fn covers_of(earlier: &[&str], later: &str, repos: bool, budget: &mut Budget) -> Option<bool> {
     for &pattern in earlier {
         budget.spend(pattern.len() + later.len() + 1)?;
         if pattern == "*" || pattern == later {
@@ -55,17 +68,34 @@ pub fn covers(earlier: &[&str], later: &str, budget: &mut Budget) -> Option<bool
         }
     }
     for &pattern in earlier {
-        if includes(&[pattern], later, budget)? {
+        if includes(&[pattern], later, repos, budget)? {
             return Some(true);
         }
     }
-    if earlier.len() <= 1 {
+    if earlier.len() == 1 {
         return Some(false);
     }
-    includes(earlier, later, budget)
+    includes(earlier, later, repos, budget)
 }
 
-fn includes(earlier: &[&str], later: &str, budget: &mut Budget) -> Option<bool> {
+/// Whether a character that is no literal of the patterns can stand in a repository
+/// name, by whether it is the first.
+fn other_repo_char(alphabet: &BTreeSet<char>, first: bool) -> bool {
+    (0..128u8)
+        .map(char::from)
+        .any(|c| !alphabet.contains(&c) && repo_char(c, first))
+}
+
+fn repo_char(c: char, first: bool) -> bool {
+    let name = if first {
+        c.to_string()
+    } else {
+        format!("a{c}")
+    };
+    hub::is_repo(&name)
+}
+
+fn includes(earlier: &[&str], later: &str, repos: bool, budget: &mut Budget) -> Option<bool> {
     // Charge setup and every candidate transition by total pattern size.
     // This includes scans of all active positions and ordered-set operations.
     let width = earlier.iter().map(|p| p.len() + 1).sum::<usize>() + later.len() + 1;
@@ -87,16 +117,26 @@ fn includes(earlier: &[&str], later: &str, budget: &mut Budget) -> Option<bool> 
         closure(pattern, &mut positions);
         initial.push(positions);
     }
-    let mut pending = vec![initial.clone()];
-    let mut seen = BTreeSet::from([initial]);
-    while let Some(state) = pending.pop() {
+    let other = [false, true].map(|first| !repos || other_repo_char(&alphabet, first));
+    // Shortest first, so that a state is seen at the least length that reaches it. The
+    // empty start is not marked as seen: no name ends there or begins with a dot.
+    let mut pending = VecDeque::from([(0, initial)]);
+    let mut seen = BTreeSet::new();
+    while let Some((length, state)) = pending.pop_front() {
         budget.spend(cost)?;
         let accepts = |i: usize| state[i].last() == Some(&patterns[i].len());
-        if accepts(0) && !(1..patterns.len()).any(accepts) {
+        let first = length == 0;
+        if !(repos && first) && accepts(0) && !(1..patterns.len()).any(accepts) {
             return Some(false);
         }
+        if repos && length == REPO_CHARS {
+            continue;
+        }
         // Characters absent from all literals have the same transitions.
-        for symbol in alphabet.iter().copied().map(Some).chain([None]) {
+        let literals = alphabet.iter().copied();
+        let literals = literals.filter(|&c| !repos || repo_char(c, first));
+        let unnamed = other[usize::from(first)].then_some(None);
+        for symbol in literals.map(Some).chain(unnamed) {
             budget.spend(cost)?;
             let narrower = advance(&patterns[0], &state[0], symbol);
             if narrower.is_empty() {
@@ -111,7 +151,7 @@ fn includes(earlier: &[&str], later: &str, budget: &mut Budget) -> Option<bool> 
                 )
                 .collect();
             if seen.insert(next.clone()) {
-                pending.push(next);
+                pending.push_back((length + 1, next));
             }
         }
     }
@@ -132,6 +172,34 @@ mod tests {
         assert_eq!(covers(&["hgl-?"], "hgl-*"), Some(false));
         assert_eq!(covers(&["compiler"], "hgl-compiler"), Some(false));
         assert_eq!(covers(&["hgl-**", "*a?????????????"], "hgl-*"), Some(true));
+    }
+
+    #[test]
+    fn repository_coverage_looks_at_repository_names_alone() {
+        let covers =
+            |earlier: &[&str], later| covers_repos(earlier, later, &mut Budget::new(usize::MAX));
+        let (long, longest) = ("?".repeat(101), "?".repeat(100));
+        // The empty string, a leading dot, a slash and 101 characters name none.
+        assert_eq!(covers(&["?*"], "*"), Some(true));
+        assert_eq!(covers(&["a*"], ".*"), Some(true));
+        assert_eq!(covers(&["a"], "a/*"), Some(true));
+        assert_eq!(covers(&["a"], &long), Some(true));
+        assert_eq!(covers(&[], ""), Some(true));
+        assert_eq!(covers(&["a"], &longest), Some(false));
+        assert_eq!(covers(&["??*"], "*"), Some(false));
+        assert_eq!(covers(&["a"], "a*"), Some(false));
+        assert_eq!(covers(&["a", "a?*"], "a*"), Some(true));
+        // A dot may follow the first character.
+        let first: Vec<_> = ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain(['_', '-'])
+            .map(|c| format!("a{c}"))
+            .collect();
+        let mut first: Vec<_> = first.iter().map(String::as_str).collect();
+        assert_eq!(covers(&first, "a?"), Some(false));
+        first.push("a.");
+        assert_eq!(covers(&first, "a?"), Some(true));
     }
 
     #[test]

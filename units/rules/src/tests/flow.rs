@@ -1,4 +1,169 @@
 use super::*;
+use futures::StreamExt;
+
+/// Play the active lander for one check of the rules. The request that it got.
+async fn lander(bus: &MemoryHub, reply: Reply) -> Message {
+    let hub = bus.connect("lander");
+    let got = hub.requests("lander").await.unwrap().next().await;
+    let got = got.unwrap().unwrap();
+    let m = got.message.as_ref().unwrap().clone();
+    assert_eq!(m.env.kind, "req.lander.check-rules");
+    assert!(
+        schema::accepts("req.lander.check-rules.v1", &m.body),
+        "{}",
+        m.body
+    );
+    hub.answer(&m, reply.body(&m.env.id)).await.unwrap();
+    got.ack().await.unwrap();
+    m
+}
+/// The reply to `m` and what the lander was asked for it. An edit that ends without an
+/// ask fails the test at once.
+async fn checked(bus: &MemoryHub, ctx: &Ctx, m: &Message, reply: Reply) -> (Reply, Message) {
+    let edit = Rules.request(ctx, m);
+    tokio::pin!(edit);
+    let asked = tokio::select! {
+        biased;
+        asked = lander(bus, reply) => asked,
+        early = &mut edit => panic!("the lander was not asked: {early:?}"),
+    };
+    (edit.await, asked)
+}
+fn nothing_affected() -> Reply {
+    Reply::value(json!({"scope":[],"repositories":[]}))
+}
+fn result(repo: &str, field: &str, why: &str) -> Value {
+    let mut row = json!({"repo":repo,"existing":[],"introduced":[],"resolved":[],"unavailable":[]});
+    row[field] = json!([why]);
+    row
+}
+fn wide() -> Value {
+    json!([{"id":"wide","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":["tested"]}}}])
+}
+
+#[tokio::test]
+async fn a_wider_landing_policy_is_not_published_while_the_lander_is_down() {
+    let (bus, clock) = MemoryHub::scripted();
+    let ctx = context(&bus);
+    let before = ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
+    let m = set("wide", "flow", wide());
+    let mut asked = Rules.request(&ctx, &m);
+    assert!((&mut asked).now_or_never().is_none(), "nobody was asked");
+    clock.advance(chrono::Duration::minutes(2));
+    let reply = asked.await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("it gave no answer"));
+    let doc = ctx.hub.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(before["revision"], doc.revision.0);
+    assert!(doc.value.get("flow").is_none());
+}
+
+#[tokio::test]
+async fn the_landers_answer_decides_a_wider_landing_policy() {
+    let (bus, ctx) = fixture();
+    let start = json!({
+        "lander":{"group_proof":{"hgl-a":"compile"}},
+        "rules":{"max_warnings":1},
+    });
+    ctx.hub.doc_create(RULES, start.clone()).await.unwrap();
+    let answer = |rows: Value| {
+        let scope: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["repo"])
+            .collect();
+        Reply::value(json!({"scope":scope,"repositories":rows}))
+    };
+    for (i, (reply, why)) in [
+        (Reply::refused("no active defaults"), "no active defaults"),
+        (
+            answer(json!([result(
+                "hgl-a",
+                "introduced",
+                "compile conflicts with land"
+            )])),
+            "for hgl-a: compile conflicts with land",
+        ),
+        (
+            answer(json!([result("hgl-a", "unavailable", "no landed plan")])),
+            "for hgl-a: no landed plan",
+        ),
+        (nothing_affected(), "its scope lacks hgl-a"),
+        (
+            Reply::value(json!({"scope":["hgl-a"],"repositories":[]})),
+            "do not match its scope",
+        ),
+        (Reply::done(), "breaks check-rules-answer.v1"),
+        (
+            answer(json!([result("hgl-a", "resolved", "")])),
+            "breaks check-rules-answer.v1",
+        ),
+        (
+            answer(json!([
+                result("hgl-a", "existing", "no train"),
+                {"repo":"bad/name","existing":[],"introduced":[],"resolved":[],"unavailable":[]}
+            ])),
+            "breaks check-rules-answer.v1",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = set(&format!("no-{i}"), "flow", wide());
+        let (refused, asked) = checked(&bus, &ctx, &m, reply).await;
+        assert_eq!(refused.state, State::Refused, "{why}");
+        let reason = refused.reason.unwrap();
+        assert!(reason.contains(why), "{reason}, not {why}");
+        assert_eq!(asked.body["current"], json!({"lander":start["lander"]}));
+        assert_eq!(asked.body["proposed"]["lander"], start["lander"]);
+        assert_eq!(asked.body["proposed"]["flow"][0]["id"], "wide");
+        assert_eq!(current(&ctx).await, start);
+    }
+
+    let known = answer(json!([
+        result("hgl-a", "existing", "no train"),
+        result("hgl-b", "existing", "no plan"),
+    ]));
+    let m = set("yes", "flow", wide());
+    let (reply, _) = checked(&bus, &ctx, &m, known).await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let changed = reply.value.unwrap();
+    // Each fault is told, whatever the limit for the offers of the mix.
+    for (i, (repo, why)) in [("hgl-a", "no train"), ("hgl-b", "no plan")]
+        .iter()
+        .enumerate()
+    {
+        let line = changed["warnings"][i].as_str().unwrap();
+        assert!(line.contains(repo) && line.contains(why), "{line}");
+    }
+    assert_eq!(ok(&ctx, &m).await, changed);
+
+    // Faults of any size and number refuse no edit.
+    ok(&ctx, &set("narrow", "flow", Value::Null)).await;
+    for (i, existing) in [json!(["\\".repeat(300 * 1024)]), json!(vec!["x"; 100_000])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = result("hgl-a", "existing", "");
+        row["existing"] = existing;
+        let m = set(&format!("big-{i}"), "flow", wide());
+        let (reply, _) = checked(&bus, &ctx, &m, answer(json!([row]))).await;
+        assert_eq!(reply.state, State::Done, "{:?}", reply.reason);
+        let value = reply.value.unwrap();
+        let first = value["warnings"][0].as_str().unwrap();
+        assert!(first.starts_with("landing of hgl-a") && first.len() <= 200);
+        ok(&ctx, &set(&format!("undo-{i}"), "flow", Value::Null)).await;
+    }
+
+    // Less coverage needs no answer. A revert that widens it again does.
+    ok(&ctx, &set("clear", "flow", Value::Null)).await;
+    let back = revert("back", &changed["revision"]);
+    let conflict = answer(json!([result("hgl-a", "introduced", "conflict")]));
+    let (refused, _) = checked(&bus, &ctx, &back, conflict).await;
+    assert_eq!(refused.state, State::Refused);
+    assert!(current(&ctx).await.get("flow").is_none());
+}
 
 #[tokio::test]
 async fn row_metadata_survives_reorder_and_unrelated_edits_and_tracks_reverts() {
@@ -291,7 +456,7 @@ async fn a_stored_group_conflict_of_no_repository_is_not_published_again() {
 
 #[tokio::test]
 async fn default_document_has_no_flow_and_show_reports_active_omissions() {
-    let (_, ctx) = fixture();
+    let (bus, ctx) = fixture();
     store::apply(ctx.hub.as_ref(), store::Input::Initialize)
         .await
         .unwrap();
@@ -302,18 +467,17 @@ async fn default_document_has_no_flow_and_show_reports_active_omissions() {
     assert!(current(&ctx).await.get("flow").is_none());
     assert!(current(&ctx).await.get("lander").is_none());
 
-    let active = ok(
-        &ctx,
-        &set(
-            "policy",
-            "flow",
-            json!([
-                    {"id":"broad","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":["tested"]}}},
+    let policy = set(
+        "policy",
+        "flow",
+        json!([
+            {"id":"broad","when":{"repo":["hgl-*"]},"steps":{"land":{"needs":["tested"]}}},
             {"id":"narrow","when":{"repo":["hgl-compiler*"]},"steps":{}}
-                ]),
-        ),
-    )
-    .await;
+        ]),
+    );
+    let (reply, _) = checked(&bus, &ctx, &policy, nothing_affected()).await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let active = reply.value.unwrap();
     let shown = command::run(ctx.hub.as_ref(), &show, None).await.unwrap();
     assert_eq!(shown.value["flow"], current(&ctx).await["flow"]);
     assert_eq!(shown.value["warnings"], active["warnings"]);
@@ -332,20 +496,18 @@ async fn default_document_has_no_flow_and_show_reports_active_omissions() {
 
 #[tokio::test]
 async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
-    let (_, ctx) = fixture();
-    ok(
-        &ctx,
-        &set(
-            "policy",
-            "flow",
-            json!([{
-                "id":"compiler",
-                "when":{"repo":["hgl-compiler*"]},
-                "steps":{"ready":{"needs":[]},"join":{"needs":[]},"land":{"needs":[]}}
-            }]),
-        ),
-    )
-    .await;
+    let (bus, ctx) = fixture();
+    let policy = set(
+        "policy",
+        "flow",
+        json!([{
+            "id":"compiler",
+            "when":{"repo":["hgl-compiler*"]},
+            "steps":{"ready":{"needs":[]},"join":{"needs":[]},"land":{"needs":[]}}
+        }]),
+    );
+    let (reply, _) = checked(&bus, &ctx, &policy, nothing_affected()).await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
 
     // This unit writes the policy. Exercise the contract's selection and
     // fallback against what a consumer reads from the stored document.
@@ -376,6 +538,51 @@ async fn a_repository_outside_the_configured_flow_keeps_the_default_proofs() {
             needs("hgl-ai", step),
             baseline["flow"][0]["steps"][step]["needs"]
         );
+    }
+}
+
+#[tokio::test]
+async fn landing_faults_and_other_warnings_fit_one_answer_together() {
+    let (bus, ctx) = fixture();
+    let accounts: Vec<_> = (0..10).map(|i| format!("a{i}")).collect();
+    let mut old = json!({"accounts":{},"models":{},"rules":{"max_warnings":1_000_000}});
+    for account in &accounts {
+        old["accounts"][account] = json!({"host":"host-a","runtime":"claude","user":account});
+    }
+    let models: Vec<_> = (0..600).map(|i| format!("m{i:0>90}")).collect();
+    for model in &models {
+        old["models"][model] = json!({"family":"gpt"});
+    }
+    let offers: Vec<_> = models
+        .iter()
+        .map(|model| json!({"model":model,"accounts":accounts}))
+        .collect();
+    let mut wider = old.clone();
+    wider["mix"] = json!([{"role":"impl","class":"complex","models":offers}]);
+    wider["flow"] = wide();
+    let h = ctx.hub.as_ref();
+    let first = h.doc_create(RULES, wider).await.unwrap();
+    h.doc_update(RULES, old, first).await.unwrap();
+
+    let mut row = result("hgl-a", "existing", "");
+    row["existing"] = json!(vec!["x".repeat(100); 5_000]);
+    let found = Reply::value(json!({"scope":["hgl-a"],"repositories":[row]}));
+    let m = revert("back", &json!(first));
+    let (reply, _) = checked(&bus, &ctx, &m, found).await;
+    assert_eq!(reply.state, State::Done, "{:?}", reply.reason);
+    let value = reply.value.clone().unwrap();
+    let (landing, other): (Vec<_>, Vec<_>) = value["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .partition(|line| line.as_str().unwrap().contains("landing"));
+    assert!(json!(other).to_string().len() > 800 * 1024);
+    assert!(landing.len() > 100, "{}", landing.len());
+    let receipt = h.doc_get(&store::receipt("back")).await.unwrap().unwrap();
+    for sent in [reply.body("back"), receipt.value] {
+        // Room for the envelope of the reply.
+        let size = sent.to_string().len() + 8 * 1024;
+        assert!(size <= hub::nats::MAX_MESSAGE_BYTES, "{size}");
     }
 }
 

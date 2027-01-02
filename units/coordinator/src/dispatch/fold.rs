@@ -423,6 +423,13 @@ impl Handling<'_> {
             boxed(|| allowance::ran_out(hub, &m.body)).await?;
             boxed(|| self.seat_failures(hub, m)).await?;
         }
+        if main_results::of_main(m) {
+            boxed(|| self.main_result(hub, m)).await?;
+            return Ok(Handled::Done);
+        }
+        if m.env.kind == "evt.rules.changed" {
+            boxed(|| self.main_failures(hub)).await?;
+        }
         if m.env.kind == "evt.coordinator.decision"
             && m.env.sender == hub.identity()
             && m.body["state"] == "not-acted"

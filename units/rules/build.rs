@@ -157,6 +157,11 @@ fn main() {
             &mut schemas,
         );
     }
+    // The reply's body. Its id names no unit, so it cannot stand in this unit.toml's lists.
+    include_schema(
+        &root.join("lander/check-rules-answer.v1.schema.json"),
+        &mut schemas,
+    );
     fs::write(
         out.join("schemas.json"),
         serde_json::to_vec(&schemas).unwrap(),

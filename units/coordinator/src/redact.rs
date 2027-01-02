@@ -45,6 +45,11 @@ pub fn turn_summary(body: &serde_json::Value) -> Option<String> {
 /// The line that ends a quote which does not have the whole text.
 pub const QUOTE_CUT: &str = "> … (cut here; the receipt has the rest)\n";
 
+/// Mask sensitive text and take control and hidden characters out.
+pub fn plain(s: &str) -> String {
+    HIDDEN.replace_all(&redact(s), "").replace('\t', "")
+}
+
 /// Render multiline display data without terminal controls.
 pub fn multiline(s: &str) -> String {
     let safe = redact(s).replace("\r\n", "\n");

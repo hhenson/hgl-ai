@@ -56,6 +56,7 @@ mod held;
 mod helper;
 mod join;
 mod landing;
+pub(crate) mod main_results;
 mod reading;
 mod refill;
 mod room;
@@ -870,6 +871,7 @@ impl Dispatch {
                     &TASK_EVENTS[..],
                     &[
                         "evt.rules.changed",
+                        "evt.builder.built",
                         "evt.coordinator.decision",
                         "evt.bridge.account",
                         "evt.bridge.note",
@@ -1193,6 +1195,10 @@ impl Unit for Dispatch {
         Box::pin(Handling::new(self).take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        // Of the builds that passed or failed, only those of a fixed main count here.
+        if m.env.kind == "evt.builder.built" && m.env.v < 5 {
+            return Handled::Done;
+        }
         let hub = ctx.hub.as_ref();
         let seat = m.env.kind == "evt.bridge.seat";
         let mut seconds = 0;
