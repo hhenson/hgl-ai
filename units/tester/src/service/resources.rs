@@ -419,15 +419,17 @@ impl Following {
             self.lane.set_step_figures(set.clone())?;
             Ok((set, unknown))
         });
-        match applied {
+        let refresh = match applied {
             Ok((set, unknown)) => {
                 (self.refused, self.unknown) = (Value::Null, unknown);
-                self.adopt(h, set, revision);
+                self.adopt(h, set, revision)
             }
             Err(error) => {
-                if self.good.is_null() {
-                    self.restore(h).await?;
-                }
+                let refresh = if self.good.is_null() {
+                    self.restore(h).await?
+                } else {
+                    false
+                };
                 if self.refused["error"] != error {
                     tracing::warn!(
                         %revision,
@@ -436,18 +438,21 @@ impl Following {
                 }
                 self.refused = json!({"rules_revision":revision,"error":error});
                 self.unknown.clear();
+                refresh
             }
+        };
+        // The first look is by the figures in force, and a change of them refreshes its
+        // advice. An idle pool writes no second one.
+        if refresh {
+            look_at_memory(&self.lane).await;
         }
-        // The look is by the figures in force. The first row has it, and a change of them
-        // refreshes its advice, so an idle pool writes no second one.
-        look_at_memory(&self.lane).await;
         self.show(h).await;
         Ok(())
     }
 
     /// After a start with a bad set in the rules: what a former start had in force by them
     /// goes over the host file's figures as they are now, if this host can have it.
-    async fn restore(&mut self, h: &dyn Hub) -> Result<()> {
+    async fn restore(&mut self, h: &dyn Hub) -> Result<bool> {
         let row = h.doc_get(&self.name()).await?;
         let last = row.map(|mut d| d.value["in_force"].take());
         let (mut set, mut revision) = (json!({}), Value::Null);
@@ -457,20 +462,20 @@ impl Following {
                 Err(error) => tracing::warn!("the last good step figures: {error}"),
             }
         }
-        self.adopt(h, set, revision);
-        Ok(())
+        Ok(self.adopt(h, set, revision))
     }
 
     /// Take down what is in force now, which `set` of the document's `revision` is part of.
-    /// Another change of the document leaves it as it was.
-    fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) {
+    /// Another change of the document leaves it as it was. Whether the effective figures changed.
+    fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) -> bool {
         let (figures, pool_bytes) = self.lane.step_figures();
         if let Some(limits) = line::Limits::of_figures(&figures) {
             self.line.send_if_modified(|line| line.resize(limits));
         }
         let before = &self.good;
-        if before["figures"] == figures && before["set"] == set {
-            return;
+        let refresh = before["figures"] != figures;
+        if !refresh && before["set"] == set {
+            return false;
         }
         for (name, value) in figures.as_object().into_iter().flatten() {
             let was = &before["figures"][name];
@@ -480,13 +485,16 @@ impl Following {
         }
         self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
             "since":utc_stamp(h.clock().now()),"rules_revision":revision,"set":set});
+        refresh
     }
 
     /// The host file changed.
     async fn reread(&mut self, h: &dyn Hub) {
         let (set, revision) = (&self.good["set"], &self.good["rules_revision"]);
         let (set, revision) = (set.clone(), revision.clone());
-        self.adopt(h, set, revision);
+        if self.adopt(h, set, revision) {
+            look_at_memory(&self.lane).await;
+        }
         self.show(h).await;
     }
 
@@ -1533,6 +1541,76 @@ mod tests {
         assert!(row["memory"]["alarm"].is_string(), "{row}");
         let fix = row["memory"]["fix"].as_str().unwrap();
         assert!(!fix.contains("step_count_percent"), "{fix}");
+        pair.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_periodic_look_cannot_restore_advice_superseded_by_a_rules_change() {
+        let pair = Handover::new();
+        let site = &pair.site;
+        site.set(json!({"step_count_percent":{"test-a":50}})).await;
+        pair.hand_over().await;
+        let h = site.h.as_ref();
+        let mut figures = Following::new(&pair.next);
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        rows.next().await.unwrap().unwrap();
+
+        let (sampled_tx, sampled_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *pair.next.lane.after_memory_sample.lock().unwrap() = Some(Box::new(move || {
+            sampled_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let lane = pair.next.lane.clone();
+        let periodic = tokio::spawn(async move { look_at_memory(&lane).await });
+        tokio::task::spawn_blocking(move || sampled_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        site.set(json!({"step_count_percent":{"test-a":1}})).await;
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 1);
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("step_count_percent"), "{fix}");
+
+        release_tx.send(()).unwrap();
+        periodic.await.unwrap();
+        figures.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 1);
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("step_count_percent"), "{fix}");
+        pair.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unrelated_rules_edit_leaves_the_memory_row_untouched() {
+        let pair = Handover::new();
+        let site = &pair.site;
+        site.set(json!({"step_count_percent":{"test-a":50}})).await;
+        pair.hand_over().await;
+        let h = site.h.as_ref();
+        let mut figures = Following::new(&pair.next);
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        let before = site.row().await;
+        for clock in &pair.clocks {
+            clock(1);
+        }
+
+        let mut doc = site.rules.doc_get(RULES).await.unwrap().unwrap();
+        doc.value["builder"]["step_jobs"] = json!(4);
+        site.rules
+            .doc_update(RULES, doc.value.clone(), doc.revision)
+            .await
+            .unwrap();
+        let doc = site.rules.doc_get(RULES).await.unwrap();
+        figures.take(h, doc.as_ref()).await.unwrap();
+        assert_eq!(site.row().await, before);
         pair.shutdown().await;
     }
 
