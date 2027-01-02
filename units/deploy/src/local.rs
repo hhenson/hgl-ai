@@ -1442,9 +1442,7 @@ mod tests {
         assert_eq!(ranges(&fetched.asked, &[0]), want);
     }
 
-    /// hgl-ai#8982: paths under `artifacts/<step>@first/` are failed attempts and never match.
-    #[tokio::test(start_paused = true)]
-    async fn first_attempt_artifacts_are_excluded_from_inventory() {
+    async fn assert_missing_in_inventory(artifact: &str, inventory: &str) {
         let build = json!({
             "host": "host-a",
             "steps": [{
@@ -1454,6 +1452,29 @@ mod tests {
                 "artifacts_total": 3
             }]
         });
+        let fetched = fetch_with(
+            &build,
+            artifact,
+            inventory.as_bytes(),
+            &[],
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        let e = fetched.hash.unwrap_err();
+        assert_eq!(e.to_string(), "missing program artifact");
+        assert!(!passing(&e));
+        let steps: Vec<_> = fetched
+            .asked
+            .iter()
+            .map(|m| string(&m.body["step"]))
+            .collect();
+        assert_eq!(steps, [INVENTORY]);
+        assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#8982: paths under `artifacts/<step>@first/` are failed attempts and never match.
+    #[tokio::test(start_paused = true)]
+    async fn first_attempt_artifacts_are_excluded_from_inventory() {
         for (artifact, inventory) in [
             (
                 "artifacts/pack@first/program",
@@ -1464,24 +1485,7 @@ mod tests {
                 "artifacts/pack@first/program\nartifacts/pack/other\n",
             ),
         ] {
-            let fetched = fetch_with(
-                &build,
-                artifact,
-                inventory.as_bytes(),
-                &[],
-                tempfile::tempdir().unwrap(),
-            )
-            .await;
-            let e = fetched.hash.unwrap_err();
-            assert_eq!(e.to_string(), "missing program artifact");
-            assert!(!passing(&e));
-            let steps: Vec<_> = fetched
-                .asked
-                .iter()
-                .map(|m| string(&m.body["step"]))
-                .collect();
-            assert_eq!(steps, [INVENTORY]);
-            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+            assert_missing_in_inventory(artifact, inventory).await;
         }
     }
 
@@ -1489,37 +1493,11 @@ mod tests {
     /// fail with `"missing program artifact"` and do not fetch the program.
     #[tokio::test(start_paused = true)]
     async fn missing_or_partial_match_in_inventory_fails_without_fetching_program() {
-        let build = json!({
-            "host": "host-a",
-            "steps": [{
-                "name": "pack",
-                "status": "pass",
-                "artifacts": ["artifacts/pack/other"],
-                "artifacts_total": 3
-            }]
-        });
         for inventory in [
             "",
             "artifacts/pack/other\nartifacts/pack/program-extra\nprefix/artifacts/pack/program\n",
         ] {
-            let fetched = fetch_with(
-                &build,
-                "artifacts/pack/program",
-                inventory.as_bytes(),
-                &[],
-                tempfile::tempdir().unwrap(),
-            )
-            .await;
-            let e = fetched.hash.unwrap_err();
-            assert_eq!(e.to_string(), "missing program artifact");
-            assert!(!passing(&e));
-            let steps: Vec<_> = fetched
-                .asked
-                .iter()
-                .map(|m| string(&m.body["step"]))
-                .collect();
-            assert_eq!(steps, [INVENTORY]);
-            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+            assert_missing_in_inventory("artifacts/pack/program", inventory).await;
         }
     }
 
