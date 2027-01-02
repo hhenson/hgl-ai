@@ -78,9 +78,6 @@ pub struct Args {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usage(pub String);
 
-pub const USAGE: &str = "usage: seat-codex run --account NAME --serves NAME --binding FILE \
---cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT";
-
 impl Args {
     pub fn parse(args: &[String]) -> Result<Self, Usage> {
         let mut a = Args::default();
