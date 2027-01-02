@@ -462,11 +462,11 @@ async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim(
         let claim = service.hub.doc_get(&keys[0]).await.unwrap().unwrap().value;
         assert_eq!(claim["created"].is_null(), lose_reply);
         assert!(claim["pr"].is_null());
-        // While it is open, a push to its branch is the way on.
+        // While it is open, its branch is the way on.
         msg.body["branch"] = json!("tasks/demo-12b");
         let outcome = apply(&service, &msg).await;
         assert!(
-            matches!(&outcome, Handled::Refused(why) if why.contains("push the work there")),
+            matches!(&outcome, Handled::Refused(why) if why.contains("the service will mend")),
             "{outcome:?}"
         );
         {

@@ -334,6 +334,23 @@ impl Row {
         self.routing_unanswered_order()
     }
 
+    /// First sent escalation that has a recipient, and that seat.
+    pub(crate) fn escalated(&self) -> Option<(String, Seat)> {
+        self.routing_escalated()
+    }
+
+    /// Who wrote this head by the turns: a control seat's topic or a pin worker. In any
+    /// other case it is the implementor's, as it is while one is bound.
+    pub(crate) fn author(&self, head: &str) -> Seat {
+        let author = self.review.writers.unassigned_author(head);
+        author.unwrap_or_else(|_| self.task.worker("impl").seat())
+    }
+
+    pub(crate) async fn implementor_bound(&self, hub: &dyn Hub) -> Result<bool> {
+        let bound = self.bound_now(hub, &self.task.worker("impl")).await?;
+        Ok(bound.is_some())
+    }
+
     /// First sent review/sendback park order waiting on room or allowance.
     pub(crate) fn parked_order(&self) -> Option<(&'static str, String)> {
         self.routing_parked()

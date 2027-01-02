@@ -282,6 +282,11 @@ impl Row {
                 seat.clone(),
             ));
         }
+        None
+    }
+
+    /// First sent escalation with a recipient.
+    pub(super) fn routing_escalated(&self) -> Option<(String, Seat)> {
         self.escalations().find_map(|order| {
             let seat = order.intent.recipient.as_ref().filter(|_| order.sent)?;
             let says = if order.intent.pr > 0 {
@@ -289,7 +294,7 @@ impl Row {
             } else {
                 "Escalated to the controller.".into()
             };
-            Some(("escalate", says, seat.clone()))
+            Some((says, seat.clone()))
         })
     }
 

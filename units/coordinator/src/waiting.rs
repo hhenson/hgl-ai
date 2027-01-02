@@ -25,6 +25,8 @@ const MAX_SAYS: usize = 400;
 pub(crate) struct Lists {
     pub retry: Option<Retry>,
     pub declared: Option<Waiting>,
+    /// An implementor is bound, so the change is its own whoever wrote it.
+    pub implementor: bool,
 }
 
 fn unit(name: &str, host: Option<String>) -> Debtor {
@@ -55,11 +57,12 @@ fn bounded(text: &str, fallback: &str) -> String {
 /// 7. the `parked` word (`room`, `allowance`, `family` are `Then::Retry`; the rest `Then::Alarm`);
 /// 8. an order sent and not answered (that seat, `Then::Alarm`);
 /// 9. an escalation with no one controller to take it (`controller-seat`, `Operator`, `Then::Alarm`);
-/// 10. a parked review/sendback order (`room`, `allowance`, `Then::Retry`);
-/// 11. a refused land step waiting for `main` to move (`lander`, `Then::Retry`);
-/// 12. a land step that only a new head or a person moves on (`new-head`, the author, `Then::Alarm`);
-/// 13. a `doc.coordinator.waiting` document (`on: "declared"`, `Then::Alarm`);
-/// 14. else `on: "unnamed"` (`Then::Alarm`).
+/// 10. a land step that only a new head or a person moves on (`new-head`, the author, `Then::Alarm`);
+/// 11. an escalation (`escalate`, the controller, `Then::Alarm`);
+/// 12. a parked review/sendback order (`room`, `allowance`, `Then::Retry`);
+/// 13. a refused land step waiting for `main` to move (`lander`, `Then::Retry`);
+/// 14. a `doc.coordinator.waiting` document (`on: "declared"`, `Then::Alarm`);
+/// 15. else `on: "unnamed"` (`Then::Alarm`).
 ///
 /// `Then::Retry` waits outside retry lists set `until = now + look`.
 /// `Then::Alarm` waits set `until = limits.until(on, now)`, but for `controller-seat`,
@@ -293,7 +296,8 @@ pub(crate) fn of(
         return Some(alarm(on, says, Debtor::Seat(seat)));
     }
 
-    if row.unheard_escalation() {
+    let escalated = row.escalated();
+    if escalated.is_none() && row.unheard_escalation() {
         return Some(Wait {
             until: now + limits.grace.max(Duration::seconds(1)),
             way: Some("hgl-ai rules set seat JSON --reason TEXT".into()),
@@ -306,21 +310,7 @@ pub(crate) fn of(
         });
     }
 
-    if let Some((on, says)) = row.parked_order() {
-        return Some(retry_look(on, says, unit(UNIT, None)));
-    }
-
-    if let Some((pr, renewable)) = row.main_wait() {
-        return Some(Wait {
-            way: renewable.then(|| step("land")),
-            ..retry_look(
-                "main",
-                format!("Waiting for main to move before retrying PR #{pr}."),
-                unit("lander", None),
-            )
-        });
-    }
-
+    // The controller was told once. What gets past it is the command or a new head.
     if let Some((pr, head, end)) = row.land_dead_end() {
         let (says, way) = match end {
             DeadEnd::Dropped => (
@@ -342,7 +332,30 @@ pub(crate) fn of(
             ..alarm(
                 "new-head",
                 says,
-                Debtor::Seat(row.task.worker("impl").seat()),
+                Debtor::Seat(if lists.implementor {
+                    row.task.worker("impl").seat()
+                } else {
+                    row.author(&head)
+                }),
+            )
+        });
+    }
+
+    if let Some((says, seat)) = escalated {
+        return Some(alarm("escalate", says, Debtor::Seat(seat)));
+    }
+
+    if let Some((on, says)) = row.parked_order() {
+        return Some(retry_look(on, says, unit(UNIT, None)));
+    }
+
+    if let Some((pr, renewable)) = row.main_wait() {
+        return Some(Wait {
+            way: renewable.then(|| step("land")),
+            ..retry_look(
+                "main",
+                format!("Waiting for main to move before retrying PR #{pr}."),
+                unit("lander", None),
             )
         });
     }
@@ -390,7 +403,7 @@ pub(crate) async fn sync(hub: &dyn Hub, reading: &Reading, row: &Row) -> Result<
     let look = Duration::seconds(reading.wait_look_seconds() as i64);
     let mut lists = Lists {
         retry,
-        declared: None,
+        ..Lists::default()
     };
     let mut wait = of(row, &lists, &limits, look, now);
     // `declared` is right before `unnamed`, so only read
@@ -403,6 +416,11 @@ pub(crate) async fn sync(hub: &dyn Hub, reading: &Reading, row: &Row) -> Result<
         if lists.declared.is_some() {
             wait = of(row, &lists, &limits, look, now);
         }
+    }
+    // Only the debtor of `new-head` rests on who is bound now.
+    if wait.as_ref().is_some_and(|w| w.on == "new-head") && row.implementor_bound(hub).await? {
+        lists.implementor = true;
+        wait = of(row, &lists, &limits, look, now);
     }
     match wait {
         Some(wait) => put_retry(hub, &wait).await,
@@ -505,6 +523,7 @@ mod tests {
         let mut lists = Lists {
             retry: None,
             declared: Some(declared),
+            ..Lists::default()
         };
         let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "declared");
@@ -591,7 +610,7 @@ mod tests {
                 unanswered: true,
                 failing: false,
             }),
-            declared: None,
+            ..Lists::default()
         };
         let w = of(&row, &lists, &limits, look(), t).unwrap();
         assert_eq!(w.on, "hold");
@@ -627,6 +646,7 @@ mod tests {
                     waits_for: entries,
                     said: json!({"sender": "worker"}),
                 }),
+                ..Lists::default()
             };
             let w = of(&row, &lists, &limits, look(), t).unwrap();
             assert_eq!(w.on, "declared");
@@ -788,8 +808,14 @@ mod tests {
             ("dropped", json!({"routing": {"land": land(json!("Dropped"), none.clone())}}),
                 "new-head", author(), day("new-head"), Then::Alarm, Some(merge)),
             ("told by this step",
-                json!({"routing": {"land": land(refused("build_not_run", "WAIT"), stood)}}),
+                json!({"routing": {"land": land(refused("build_not_run", "WAIT"), stood.clone()),
+                    "alert": escalation(control.clone())}}),
                 "new-head", author(), day("new-head"), Then::Alarm, Some(step("land"))),
+            ("told to nobody",
+                json!({"routing": {"land": land(refused("build_not_run", "BLOCKED"), stood),
+                    "alert": escalation(json!(null))}}),
+                "controller-seat", Debtor::Operator, t + limits.grace, Then::Alarm,
+                Some("hgl-ai rules set seat JSON --reason TEXT".to_owned())),
             ("told once", json!({"routing": {"land": land(refused("build_not_run", "BLOCKED"), known)}}),
                 "new-head", author(), day("new-head"), Then::Alarm, Some(step("land"))),
             ("one more try is due",
@@ -978,7 +1004,7 @@ mod tests {
                     unanswered: false,
                     failing: false,
                 }),
-                declared: None,
+                ..Lists::default()
             };
             let w = of(&row, &lists, &limits, look(), t).unwrap();
             assert_eq!(w.on, "fault");
