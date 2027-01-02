@@ -1084,3 +1084,153 @@ async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
         assert_eq!(host, if warm { THIRD_HOST } else { MAC }, "{case}");
     }
 }
+
+/// Without a pair, an author's build still avoids a 0-TEST-slot sibling while another
+/// eligible host has TEST slots in force (live, away or refusing checkouts).
+#[tokio::test(start_paused = true)]
+async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    enable(&a);
+    enable(&b);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    slots(&memory, &[&a.worker, &b.worker], &[(LINUX, 0), (MAC, 4)]).await;
+    let ask = open(FIRST, &"a".repeat(40));
+
+    // A new unit not yet activated on main has no pair, yet routes to MAC with slots.
+    let mut new_unit = ask.clone();
+    new_unit.body["unit"] = "new".into();
+    assert!(
+        !a.worker
+            .place_ready(a.h.as_ref(), &new_unit, &new_unit.to_json())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        a.worker
+            .route(a.h.as_ref(), &new_unit)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(MAC)
+    );
+    let mut r = b
+        .worker
+        .initial(b.h.as_ref(), FIRST, json!({"request":new_unit.to_json()}));
+    b.worker
+        .admit_request(b.h.as_ref(), &new_unit, &mut r)
+        .await
+        .unwrap();
+    assert!(pending(&r), "{r}");
+    let mut wrong = a
+        .worker
+        .initial(a.h.as_ref(), FIRST, json!({"request":new_unit.to_json()}));
+    assert!(
+        a.worker
+            .admit_request(a.h.as_ref(), &new_unit, &mut wrong)
+            .await
+            .is_err()
+    );
+
+    // While tester.host-b is restarting, has_pair is false, yet builder.host-b is up with slots.
+    let t = memory.connect(&format!("tester.{MAC}"));
+    let alive = format!("doc.tester.alive.{MAC}");
+    let rev = t.doc_get(&alive).await.unwrap().unwrap().revision;
+    t.doc_delete(&alive, rev).await.unwrap();
+    assert!(
+        !a.worker
+            .has_pair(a.h.as_ref(), &ask.to_json(), For::Ask, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+        Some(MAC)
+    );
+    let mut r = b
+        .worker
+        .initial(b.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    b.worker
+        .admit_request(b.h.as_ref(), &ask, &mut r)
+        .await
+        .unwrap();
+    assert!(pending(&r), "{r}");
+
+    // While builder.host-b itself is away, do not trap the build on 0-slot LINUX.
+    let away_to_mac = async || {
+        assert_eq!(a.worker.route(a.h.as_ref(), &ask).await.unwrap(), None);
+        let mut row = a
+            .worker
+            .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+        a.worker
+            .admit_request(a.h.as_ref(), &ask, &mut row)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&row["status"], &row["away"]),
+            (&json!("not-run"), &json!(MAC)),
+            "{row}"
+        );
+    };
+    let b_hub = memory.connect(&format!("builder.{MAC}"));
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.sign.{MAC}"),
+        json!({"host":MAC,"owner":0,"holds_secs":0,"runs":false}),
+    )
+    .await
+    .unwrap();
+    away_to_mac().await;
+
+    // During restart, B claims a new owner epoch before publishing its new resources row;
+    // the old 4-slot row fails the epoch check, yet A must still not trap the build on 0 slots.
+    owner::replace(&b_hub, &owner::owner_doc(MAC), json!({"epoch":1}))
+        .await
+        .unwrap();
+    away_to_mac().await;
+
+    // Once B's sign is live for epoch 1, before its new resources row is posted, route to B.
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.sign.{MAC}"),
+        json!({"host":MAC,"owner":1,"holds_secs":120,"runs":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+        Some(MAC)
+    );
+    let mut wrong = a
+        .worker
+        .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    assert!(
+        a.worker
+            .admit_request(a.h.as_ref(), &ask, &mut wrong)
+            .await
+            .is_err()
+    );
+    let mut admitted_b = b
+        .worker
+        .initial(b.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    b.worker
+        .admit_request(b.h.as_ref(), &ask, &mut admitted_b)
+        .await
+        .unwrap();
+    assert!(pending(&admitted_b), "{admitted_b}");
+
+    // Once B publishes confirmed 0 slots for epoch 1, both are confirmed 0 and A takes it.
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.resources.{MAC}"),
+        json!({"host":MAC,"owner":1,"in_force":{"figures":{"slots":4},"set":{"test_slots":{"demo":0}}},"used":0,"waiting":0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+        Some(LINUX)
+    );
+}

@@ -36,6 +36,7 @@ enum Target<'a> {
 #[derive(Clone, Copy, Default)]
 struct By<'a> {
     sender: Option<&'a str>,
+    role: Option<&'a str>,
     /// An implementor that names its steps, which the rules limit by host.
     author: bool,
 }
@@ -44,6 +45,7 @@ impl<'a> By<'a> {
     fn of(request: &'a Value) -> Self {
         Self {
             sender: request["env"]["sender"].as_str(),
+            role: request["env"]["role"].as_str(),
             author: request::author_names_steps(request),
         }
     }
@@ -278,6 +280,7 @@ impl Worker {
     ) -> Result<Option<String>> {
         let by = By {
             sender,
+            role: None,
             author: false,
         };
         Ok(
@@ -420,6 +423,7 @@ impl Worker {
         Ok(rooms)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn select_plan(
         &self,
         h: &dyn Hub,
@@ -640,9 +644,40 @@ impl Worker {
         } else {
             false
         };
+        let needs_test_slot =
+            b["purpose"] == "iterate" && !request::debugger(by.sender.unwrap_or_default(), by.role);
+        let mut test_limits = HashMap::new();
+        if needs_test_slot
+            && !matches!(
+                target,
+                Target::Pair(..) | Target::Later | Target::Resumed(_)
+            )
+        {
+            let repo = field(b, "repo")?;
+            for row in &rows {
+                let limit = self.in_force_test_slots(h, &row.label, repo).await?;
+                test_limits.insert(row.label.clone(), limit);
+            }
+        }
+        let test_slots = |host: &str| {
+            test_limits
+                .get(host)
+                .copied()
+                .unwrap_or(own::TestSlots::InForce(0))
+        };
+        let has_test_slot = |row: &BuilderRecord| test_slots(&row.label).confirmed();
+        let may_have_test_slot = |row: &BuilderRecord| test_slots(&row.label).may_have_slot();
+        let keep_own = |own: &str| {
+            !needs_test_slot
+                || test_slots(own).confirmed()
+                || !rows
+                    .iter()
+                    .any(|r| r.label != own && can_serve(r) && may_have_test_slot(r))
+        };
         if let Some(own) = own
             && !defer_affinity
             && !yields
+            && keep_own(own)
             && rows.iter().any(|r| r.label == own && can_serve(r))
         {
             rows.retain(|r| r.label == own);
@@ -685,6 +720,36 @@ impl Worker {
         let (mut rows, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(live);
         if rows.is_empty() {
             return Ok(Placement::away(&gone, &why));
+        }
+        // Do not trap an iterate build on a host with 0 TEST slots while
+        // another eligible host has one (or has not published its new epoch's
+        // figures yet), live or away.
+        if needs_test_slot && !matches!(target, Target::Pair(..)) {
+            // One that refuses the steps of an author hides no other one. A build that moves was
+            // accepted before, and nobody refuses it.
+            let rooms = match by.author && !matches!(target, Target::Moved(..)) {
+                true => self.rooms(h, b, &rows).await?,
+                false => BTreeMap::new(),
+            };
+            let takes = |row: &BuilderRecord| rooms.get(&row.label).is_none_or(|room| room.allowed);
+            if rows.iter().any(|r| has_test_slot(r) && takes(r)) {
+                rows.retain(|r| has_test_slot(r) && takes(r));
+            } else if rows.iter().any(|r| may_have_test_slot(r) && takes(r)) {
+                rows.retain(|r| may_have_test_slot(r) && takes(r));
+            } else if rows.iter().any(has_test_slot) {
+                rows.retain(has_test_slot);
+            } else if rows.iter().any(may_have_test_slot) {
+                rows.retain(may_have_test_slot);
+            } else {
+                let away: Vec<_> = gone
+                    .iter()
+                    .filter(|r| may_have_test_slot(r))
+                    .cloned()
+                    .collect();
+                if !away.is_empty() {
+                    return Ok(Placement::away(&away, &why));
+                }
+            }
         }
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
@@ -778,27 +843,24 @@ impl Worker {
             }
             // Prefer a host with room for this repository. The host rechecks
             // its live limit under the same lock that grants the checkout.
-            if rows.len() > 1 && b["purpose"] == "iterate" {
+            if rows.len() > 1 && needs_test_slot {
                 let repo = field(b, "repo")?;
                 let rooms = if by.author {
                     self.rooms(h, b, &rows).await?
-                } else if let Some(doc) = h.doc_get("doc.rules.rules").await? {
-                    let tests = &doc.value["builder"]["test_slots"];
+                } else {
                     let room = |row: &BuilderRecord| Room {
                         allowed: true,
-                        tests: tests[&row.label][repo].as_u64().unwrap_or(0),
+                        tests: test_slots(&row.label).count(),
                         most: u64::MAX,
                     };
                     let rooms = rows.iter().map(|row| (row.label.clone(), room(row)));
                     rooms.collect()
-                } else {
-                    BTreeMap::new()
                 };
                 let rank = |row: &BuilderRecord| {
                     let room = rooms.get(&row.label);
                     let used = |named: bool| {
                         let same = saved.iter().filter(|r| {
-                            r["host"] == row.label
+                            own::host_of(r) == Some(row.label.as_str())
                                 && queue::test_repo(r) == Some(repo)
                                 && pending(r)
                                 && (!named || request::author_names_steps(&r["asked"]["request"]))
@@ -1198,6 +1260,7 @@ impl Worker {
         }
         let by = By {
             sender: Some(&m.env.sender),
+            role: m.env.role.as_deref(),
             author: false,
         };
         let plan = self.select_plan(h, b, by, Target::Passed(here), None, None);

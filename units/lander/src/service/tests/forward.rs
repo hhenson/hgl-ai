@@ -34,6 +34,9 @@ macro_rules! forward_hub {
             async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
                 self.0.answer(request, body).await
             }
+            async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
+                self.0.answer_once(request, body).await
+            }
             async fn answer_first(&self, request: &Message, body: Value) -> hub::Result<bool> {
                 self.0.answer_first(request, body).await
             }
@@ -59,3 +62,36 @@ macro_rules! forward_hub {
 }
 
 pub(crate) use forward_hub;
+
+use futures::StreamExt;
+use hgl_ai_kit::{Clock, Draft, Hub, Message, Place, Reply, ScriptedClock, hub::memory::MemoryHub};
+use serde_json::{Value, json};
+
+pub(crate) async fn answer_once_keeps_the_first_reply(
+    hub: &dyn Hub,
+    memory: &MemoryHub,
+    clock: &ScriptedClock,
+) -> anyhow::Result<()> {
+    let mut requests = hub.requests("lander").await?;
+    let (mut env, body) = Draft::new("req.lander.land", Value::Null)
+        .id("once-1")
+        .stamp("operator", clock);
+    let subject = "_INBOX.operator.once-1".to_owned();
+    env.until = Some(clock.now() + chrono::Duration::minutes(1));
+    env.reply = Some(subject.clone());
+    let request = Message {
+        env,
+        body,
+        place: Place::new("REQ", 0),
+    };
+    memory.inject(&request.env.kind, request.encode());
+    let delivery = requests.next().await.unwrap()?;
+    let req = delivery.message.as_ref().unwrap();
+    let first = Reply::value(json!("first")).body(&req.env.id);
+    let second = Reply::value(json!("second")).body(&req.env.id);
+    hub.answer_once(req, first.clone()).await?;
+    hub.answer_once(req, second).await?;
+    assert_eq!(memory.take_reply(&subject).unwrap().body, first);
+    delivery.ack().await?;
+    Ok(())
+}

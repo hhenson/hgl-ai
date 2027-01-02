@@ -1035,6 +1035,24 @@ test("conflicting or unreferenced readings stay separate, past end times drop on
   assert.deepEqual([short["kimi-a"].main, short["kimi-a"].work.until], [null, null]);
 });
 
+test("a host with builder records alone shows its running and finished builds", () => {
+  const docs = {
+    "doc.builder.build.running": build("running", { host: "build-only", unit: "kit" }),
+    "doc.builder.build.finished": build("finished", {
+      host: "build-only", unit: "forge", purpose: "ready", status: "pass", ended_at: "20261223T115900Z",
+    }),
+  };
+  const [machine] = model.machines(docs, NOW);
+  assert.equal(machine.host, "build-only");
+  assert.deepEqual(machine.activity.map((a) => [a.id, a.kind, a.status, a.current]), [
+    ["running", "Build", "Runs", true],
+    ["finished", "Build", "pass", false],
+  ]);
+  assert.deepEqual(machine.activity.map((a) => [a.of, a.why]), [["demo, kit", "to land"], ["demo, forge", "for a review"]]);
+  assert.deepEqual(model.runs(docs, STATUS).map((r) => r.id), ["running"]);
+  assert.deepEqual([machine.at, machine.silent, machine.usage], [undefined, true, false]);
+});
+
 test("a machine without history_every_s keeps its current figures and draws no history", () => {
   const load = {
     host: "a", at: "20261223T120000Z", every_s: 30, now: { cpu_pct: 37 },

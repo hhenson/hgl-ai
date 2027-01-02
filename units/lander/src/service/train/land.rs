@@ -41,8 +41,23 @@ impl Lander {
         Ok((place, turns))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn land_train(
+    pub(super) fn land_train<'f, 'a: 'f>(
+        &'f self,
+        s: &'f Settings,
+        r: &'f Repo,
+        remote: &'f Remotes,
+        mark: String,
+        work: TrainWork,
+        candidates: &'f [Candidate<'a>],
+        live: Option<Batch>,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.land_train_inner(s, r, remote, mark, work, candidates, live))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn land_train_inner(
         &self,
         s: &Settings,
         r: &Repo,
