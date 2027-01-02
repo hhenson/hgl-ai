@@ -21,6 +21,9 @@ pub(crate) struct Store {
     repo: String,
     publish: bool,
     age: Duration,
+    /// Fixed main runs get a private empty directory without reading, sweeping,
+    /// or publishing the host's store.
+    cold: bool,
 }
 
 pub(crate) struct View {
@@ -118,6 +121,16 @@ fn directory(path: &Path) -> Result<()> {
 }
 
 impl Store {
+    pub(crate) fn cold() -> Self {
+        Self {
+            root: PathBuf::new(),
+            repo: String::new(),
+            publish: false,
+            age: Duration::ZERO,
+            cold: true,
+        }
+    }
+
     pub(crate) fn new(root: &Path, age: u64, repo: &str, run: &Value, build: &Value) -> Self {
         // Builder resolves artifact and release on main. Exclude a pack
         // testing another build and work reused from another producer.
@@ -138,6 +151,7 @@ impl Store {
             repo: hex::encode(Sha256::digest(repo.as_bytes())),
             publish,
             age: Duration::from_secs(age),
+            cold: false,
         }
     }
 
@@ -167,7 +181,9 @@ impl Store {
             entries: BTreeSet::new(),
             pins: None,
         };
-        if let Err(e) = view.load(now) {
+        if !self.cold
+            && let Err(e) = view.load(now)
+        {
             view.entries.clear();
             tracing::warn!(%e, "could not read reusable test entries");
         }
