@@ -12,6 +12,7 @@
 //! on. The build stamp, the start time and the stop between units of work are v2's
 //! (`crates/bus/src/upgrade.rs`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
+use crate::hub::ack_wait;
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
@@ -38,6 +40,7 @@ use crate::way::{
 pub(crate) mod alive;
 mod bucket;
 mod cost;
+mod keep;
 mod open_files;
 mod ready;
 #[cfg(any(windows, test))]
@@ -169,7 +172,8 @@ pub trait Unit: Send + Sync + 'static {
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
     /// after its `until` where it was first given in time, unless it only reads
     /// ([`Service::read_only`]): key the work by its id, and answer what was done.
-    /// [`Message::accepted_at`] gives the REQ record's original hub time.
+    /// [`Message::accepted_at`] gives the REQ record's original hub time, and
+    /// [`Message::original_accepted_at`] that of the request before it was passed here.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
@@ -271,7 +275,7 @@ pub struct Service {
     boot_id: Option<String>,
     host: Option<String>,
     started: Option<crate::Time>,
-    retry: chrono::Duration,
+    retry: Option<chrono::Duration>,
     history: usize,
     host_file: Option<PathBuf>,
     notify: Option<ready::Target>,
@@ -294,7 +298,7 @@ impl Service {
             boot_id: None,
             host: way::host(),
             started: None,
-            retry: chrono::Duration::seconds(30),
+            retry: None,
             history: 1024,
             host_file: settings::process_path().ok(),
             notify: ready::target(),
@@ -372,9 +376,9 @@ impl Service {
     }
 
     /// How long a stuck message, a deferred reply, or an override left waiting takes
-    /// before it is tried again, on the hub's clock.
+    /// before it is tried again, on the hub's clock, in place of `[kit] retry`.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
-        self.retry = every;
+        self.retry = Some(every);
         self
     }
 
@@ -400,9 +404,10 @@ impl Service {
 
     /// Start beside the service that this one replaces. Until `open` is true it takes no
     /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
-    /// own, gives every other request that it can read back to the hub after
-    /// `[kit] return_after_s`, and opens no consumer of events. Once seen true it stays open.
-    /// A sender that is dropped before that leaves it a standby.
+    /// own, gives every other request that it can read back to the hub, and opens no consumer of
+    /// events. A request given back comes again after the live rule `kit.return_after_s` of the
+    /// host, or where there is none after `[kit] return_after_s` of the host file. Once seen
+    /// true it stays open. A sender that is dropped before that leaves it a standby.
     pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
         self.standby = Some(open);
         self
@@ -416,17 +421,20 @@ impl Service {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
         };
+        let waits = keep::Waits::read(self.host_file.clone());
         let timing = self.hub.kit_timing();
         let standby = self.standby.take();
-        let standby = standby.map(|open| standby::Standby::new(open, self.host_file.clone()));
+        let standby =
+            standby.map(|open| standby::Standby::new(open, self.host_file.clone(), timing.clone()));
         let standby = standby.filter(|s| !s.is_open());
         let former = Former::default();
         let (requests, messages) = settings::SERVICE_TIMING
             .scope(timing.clone(), async {
                 let requests = match self.addressed_only {
-                    true => self.hub.addressed_requests(&self.unit).await?,
-                    false => self.hub.requests(&self.unit).await?,
+                    true => self.hub.addressed_requests(&self.unit),
+                    false => self.hub.requests(&self.unit),
                 };
+                let requests = ack_wait::of(waits.ack_wait, requests).await?;
                 let requests = match &standby {
                     Some(standby) => standby.requests(&self.unit, requests),
                     None => requests,
@@ -518,7 +526,7 @@ impl Service {
             ways: self.ways,
             read_only: self.read_only,
             overrides: self.overrides,
-            retry: self.retry,
+            retry: self.retry.unwrap_or(waits.retry),
             history: self.history.max(1),
             stuck: None,
             status,
@@ -762,11 +770,13 @@ impl Running {
 }
 
 struct Stuck {
-    delivery: Delivery,
+    delivery: Arc<Delivery>,
     message: Message,
     why: String,
     /// When it is tried again, on the hub's clock.
     again: crate::Time,
+    /// When its delivery is extended next, where that is before.
+    beat: crate::Time,
 }
 
 /// Where the delivery of a message that the unit could not get past stands.
@@ -861,6 +871,10 @@ struct At {
 }
 
 impl Route {
+    /// Keep at most this many later original records per request id so the route document
+    /// stays bounded.
+    const MAX_ORIGINS: usize = 64;
+
     fn to(self) -> To {
         match self.refused {
             Some(refused) => To::Refused(refused.why),
@@ -871,6 +885,43 @@ impl Route {
             },
             None => To::Here,
         }
+    }
+
+    /// Record when the hub took an original other than [`Self::from`] before passing it
+    /// on this choice. Returns whether the route changed.
+    fn record_origin(&mut self, m: &Message) -> bool {
+        let Some(at) = m.accepted_at() else {
+            return false;
+        };
+        if self.from.as_ref() == Some(&m.place) {
+            return false;
+        }
+        if self.origins.get(&m.place.seq) == Some(&at) {
+            return false;
+        }
+        if self.origins.len() >= Self::MAX_ORIGINS
+            && self
+                .origins
+                .first_key_value()
+                .is_some_and(|(&oldest, _)| m.place.seq < oldest)
+        {
+            return false;
+        }
+        self.origins.insert(m.place.seq, at);
+        while self.origins.len() > Self::MAX_ORIGINS {
+            self.origins.pop_first();
+        }
+        true
+    }
+
+    /// When the hub took the original record at `origin` (`Message::env.origin`), if this
+    /// route recorded it.
+    fn accepted_at_for(&self, origin: Option<u64>) -> Option<crate::Time> {
+        let seq = origin?;
+        if self.from.as_ref().is_some_and(|from| from.seq == seq) {
+            return self.accepted_at;
+        }
+        self.origins.get(&seq).copied()
     }
 }
 
@@ -968,6 +1019,14 @@ struct Route {
     /// record under the id. An earlier kit did not write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from: Option<Place>,
+    /// When the hub took that original, which its place does not write. An earlier kit did
+    /// not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<crate::Time>,
+    /// When the hub took other originals forwarded on this choice, by REQ sequence. Kept
+    /// separate from `from` so an untaken copy of an earlier record is not dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    origins: BTreeMap<u64, crate::Time>,
     /// No host has it: refused, as the one that it is for is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<Unserved>,
@@ -1037,6 +1096,7 @@ enum Work {
     Request(Delivery),
     Message(Delivery),
     Retry,
+    Beat,
 }
 
 impl<U: Unit> Runner<U> {
@@ -1189,17 +1249,21 @@ impl<U: Unit> Runner<U> {
         pull: bool,
     ) -> Option<Result<Work>> {
         let clock = self.ctx.hub.clock();
-        let again = self.stuck.as_ref().map(|s| s.again);
-        let retry = async {
-            match again {
-                Some(t) => clock.until(t).await,
-                None => futures::future::pending().await,
+        let stuck = self.stuck.as_ref().map(|s| (s.again, s.beat));
+        let held = async {
+            let Some((again, beat)) = stuck else {
+                return futures::future::pending().await;
+            };
+            clock.until(again.min(beat)).await;
+            match clock.now() >= again {
+                true => Work::Retry,
+                false => Work::Beat,
             }
         };
         tokio::select! {
             r = requests.next(), if pull => r.map(|d| d.map(Work::Request)),
             m = messages.next(), if self.stuck.is_none() => m.map(|d| d.map(Work::Message)),
-            () = retry => Some(Ok(Work::Retry)),
+            work = held => Some(Ok(work)),
         }
     }
 
@@ -1210,13 +1274,29 @@ impl<U: Unit> Runner<U> {
                     .instance
                     .take()
                     .map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
-                let result = self.request(d, false).await;
+                // A stuck message waits out the request, however long that runs.
+                let held = self.stuck.as_ref().map(|s| s.delivery.clone());
+                let clock = self.ctx.hub.clock();
+                let request = self.request(d, false);
+                let result = match &held {
+                    Some(held) => keep::kept(&*clock, held, request).await,
+                    None => request.await,
+                };
                 if let Some(hub) = original {
                     self.ctx.hub = hub;
                 }
                 result
             }
             Work::Message(d) => self.message(d).await,
+            Work::Beat => {
+                let now = self.ctx.hub.clock().now();
+                let stuck = self.stuck.as_mut().expect("stuck");
+                stuck.beat = now + keep::BEAT;
+                if let Err(error) = stuck.delivery.in_progress().await {
+                    tracing::warn!(%error, "could not keep a stuck message");
+                }
+                Ok(())
+            }
             Work::Retry => {
                 let Stuck {
                     delivery, message, ..
@@ -1247,7 +1327,7 @@ impl<U: Unit> Runner<U> {
 
     async fn message(&mut self, d: Delivery) -> Result<()> {
         match d.message.clone() {
-            Ok(m) => self.handle(d, m).await,
+            Ok(m) => self.handle(Arc::new(d), m).await,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
                     "a message the kit cannot read");
@@ -1264,15 +1344,34 @@ impl<U: Unit> Runner<U> {
     /// One message, given or tried again. Where its stuck document is at its place, the
     /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
     /// stuck is taken to try, so that no `skip` takes it meanwhile.
-    async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
-        let (at, handled) = match self.begin(&m).await? {
+    async fn handle(&mut self, d: Arc<Delivery>, m: Message) -> Result<()> {
+        let clock = self.ctx.hub.clock();
+        // From the first read of the hub through the settlement.
+        let work = self.handle_kept(&d, &m);
+        if let Some(why) = keep::kept(&*clock, &d, work).await? {
+            let now = clock.now();
+            self.stuck = Some(Stuck {
+                delivery: d,
+                message: m,
+                why,
+                again: now + self.retry,
+                beat: now + keep::BEAT,
+            });
+        }
+        Ok(())
+    }
+
+    /// Why the unit cannot get past the message, which is then held; `None`: it has its end
+    /// here.
+    async fn handle_kept(&mut self, d: &Delivery, m: &Message) -> Result<Option<String>> {
+        let (at, handled) = match self.begin(m).await? {
             Begin::Hand(at) => {
-                let run = self.run_of(&m, None);
-                (at, run.handle(&*self.unit, &m).await)
+                let run = self.run_of(m, None);
+                (at, run.handle(&*self.unit, m).await)
             }
-            Begin::Retry(revision, held) => match self.try_again(&m, revision, held).await {
+            Begin::Retry(revision, held) => match self.try_again(m, revision, held).await {
                 Some(result) => result,
-                None => return self.lost(d).await,
+                None => return self.lost(d).await.map(|()| None),
             },
             settled => {
                 let handled = match settled {
@@ -1290,7 +1389,7 @@ impl<U: Unit> Runner<U> {
                     }
                     Begin::Ack(past) => {
                         d.ack().await?;
-                        self.trim_past(&m, past).await;
+                        self.trim_past(m, past).await;
                         Handled::Done
                     }
                     Begin::Hand(_) | Begin::Retry(..) => unreachable!(),
@@ -1299,26 +1398,20 @@ impl<U: Unit> Runner<U> {
                     s.stuck = None;
                     s.handled.push((m.place.clone(), m.env.id.clone(), handled));
                 });
-                return Ok(());
+                return Ok(None);
             }
         };
         if let Handled::Stuck(why) = &handled {
             let why = short_refusal(why);
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            if self.mark(&m, at, Hold::Stuck, &why).await?.is_none() {
+            if self.mark(m, at, Hold::Stuck, &why).await?.is_none() {
                 // Another instance took it, given again: it comes again, and is not held.
-                return self.lost(d).await;
+                return self.lost(d).await.map(|()| None);
             }
             let stuck = (m.env.id.clone(), why.clone());
             self.note(|s| s.stuck = Some(stuck));
-            self.stuck = Some(Stuck {
-                delivery: d,
-                message: m,
-                why,
-                again: self.ctx.hub.clock().now() + self.retry,
-            });
-            return Ok(());
+            return Ok(Some(why));
         }
         if let Handled::Refused(why) = &handled {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
@@ -1326,30 +1419,30 @@ impl<U: Unit> Runner<U> {
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
         let mut past = None;
         if matches!(at, Had::Taken(_)) {
-            past = self.mark(&m, at, Hold::Past, "got past it").await?;
+            past = self.mark(m, at, Hold::Past, "got past it").await?;
             if past.is_none() {
                 let held = self.read_at::<Held>(&self.held_name(&m.env.id)).await?;
                 let Some((h, revision)) = held else {
-                    return self.lost(d).await;
+                    return self.lost(d).await.map(|()| None);
                 };
                 if h.place != m.place
                     || h.hold != Hold::Past
                     || h.consumer != self.ctx.hub.identity()
                 {
-                    return self.lost(d).await;
+                    return self.lost(d).await.map(|()| None);
                 }
                 past = Some(revision);
             }
         }
         d.ack().await?;
         if let Some(revision) = past {
-            self.trim_past(&m, revision).await;
+            self.trim_past(m, revision).await;
         }
         self.note(|s| {
             s.stuck = None;
-            s.handled.push((m.place, m.env.id.clone(), handled));
+            s.handled.push((m.place.clone(), m.env.id.clone(), handled));
         });
-        Ok(())
+        Ok(None)
     }
 
     // Only after confirmed settlement. Cleanup failure cannot undo the ack.
@@ -1379,7 +1472,7 @@ impl<U: Unit> Runner<U> {
     }
 
     /// A delivery whose stuck document another instance moved on: left to come again.
-    async fn lost(&self, d: Delivery) -> Result<()> {
+    async fn lost(&self, d: &Delivery) -> Result<()> {
         self.note(|s| s.stuck = None);
         d.nak(self.retry.to_std().unwrap_or_default()).await
     }
@@ -1576,7 +1669,13 @@ impl<U: Unit> Runner<U> {
                 Some(refused) if refused.place >= m.place => return Ok(route.to()),
                 Some(_) => self.choose(m, here, route.moves + 1).await?,
                 None if route.passed => match self.moved(m, here, &route).await? {
-                    Some(next) => next,
+                    Some(mut next) => {
+                        if next.refused.is_none() {
+                            next.record_origin(m);
+                        }
+                        next
+                    }
+                    None if route.record_origin(m) => route,
                     None => return Ok(route.to()),
                 },
                 None if route.host == here => return Ok(To::Here),
@@ -1586,6 +1685,7 @@ impl<U: Unit> Runner<U> {
                 // It may have acted, so its copy counts as taken.
                 None => {
                     route.passed = true;
+                    route.record_origin(m);
                     route
                 }
             };
@@ -1612,6 +1712,8 @@ impl<U: Unit> Runner<U> {
             host,
             moves,
             from: Some(m.place.clone()),
+            accepted_at: m.accepted_at(),
+            origins: BTreeMap::new(),
             refused: None,
         })
     }
@@ -1696,10 +1798,10 @@ impl<U: Unit> Runner<U> {
     }
 
     /// Whether this host acts on its copy of a request passed to it: it says so before it
-    /// does, at the revision that it read. `false`: the request was moved meanwhile, or the
-    /// copy is of an earlier record under its id, which was refused before a later one was
-    /// passed here.
-    async fn take(&self, m: &Message, here: &str) -> Result<bool> {
+    /// does, at the revision that it read, and gets the choice as it stands then. `None`: the
+    /// request was moved meanwhile, or the copy is of an earlier record under its id, which
+    /// was refused before a later one was passed here.
+    async fn take(&self, m: &Message, here: &str) -> Result<Option<Route>> {
         let key = self.route_name(m);
         loop {
             let found = self.read_at::<Route>(&key).await?;
@@ -1709,16 +1811,21 @@ impl<U: Unit> Runner<U> {
                 taken: true,
                 moves: found.as_ref().map_or(0, |(route, _)| route.moves),
                 from: found.as_ref().and_then(|(route, _)| route.from.clone()),
+                accepted_at: found.as_ref().and_then(|(route, _)| route.accepted_at),
+                origins: found
+                    .as_ref()
+                    .map(|(route, _)| route.origins.clone())
+                    .unwrap_or_default(),
                 refused: None,
             };
             let written = match found {
                 Some((route, _)) if route.host != here || route.refused.is_some() => {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 Some((route, _)) if route.from.as_ref().is_some_and(|from| m.place <= *from) => {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                Some((route, _)) if route.taken => return Ok(true),
+                Some((route, _)) if route.taken => return Ok(Some(route)),
                 Some((_, revision)) => self.put_at(&key, &own, revision).await?.is_some(),
                 None => match self.ctx.hub.doc_create(&key, to_value(&own)).await {
                     Ok(_) => true,
@@ -1727,13 +1834,19 @@ impl<U: Unit> Runner<U> {
                 },
             };
             if written {
-                return Ok(true);
+                return Ok(Some(own));
             }
         }
     }
 
     async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
-        let m = match d.message.clone() {
+        let clock = self.ctx.hub.clock();
+        // From the first read of the hub through the settlement.
+        keep::kept(&*clock, &d, self.request_kept(&d, expired)).await
+    }
+
+    async fn request_kept(&mut self, d: &Delivery, expired: bool) -> Result<()> {
+        let mut m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
@@ -1747,7 +1860,8 @@ impl<U: Unit> Runner<U> {
         };
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
-        let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
+        let kind = m.env.kind.clone();
+        let name = kind.strip_prefix(&own).unwrap_or_default();
         let kit = matches!(name, "override" | "health");
         let read_only = self.read_only.iter().any(|r| r == name);
         let here = self.ctx.hub.host();
@@ -1791,12 +1905,16 @@ impl<U: Unit> Runner<U> {
             && !read_only
             && m.env.passed
             && let Some(here) = here
-            && !self.take(&m, here).await?
         {
-            tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
-            d.ack().await?;
-            self.note(|s| s.settled.push(m.place));
-            return Ok(());
+            let Some(route) = self.take(&m, here).await? else {
+                tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
+                d.ack().await?;
+                self.note(|s| s.settled.push(m.place));
+                return Ok(());
+            };
+            if let Some(at) = route.accepted_at_for(m.env.origin) {
+                m = m.with_original_accepted_at(at);
+            }
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
@@ -2901,8 +3019,9 @@ impl Hub for Fence {
     }
 
     async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_once(request, body).await
+        self.write(&request.env.kind)?
+            .answer_once(request, body)
+            .await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
@@ -3052,6 +3171,10 @@ impl Hub for Fence {
         self.write(name)?.doc_create(name, value).await
     }
 
+    async fn doc_create_new(&self, name: &str, value: Value) -> Result<Revision> {
+        self.write(name)?.doc_create_new(name, value).await
+    }
+
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.write(name)?.doc_update(name, value, revision).await
     }
@@ -3092,7 +3215,7 @@ impl Hub for Fence {
     }
 
     async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
-        self.hub.doc_keys_from(prefix, from).await
+        self.call().doc_keys_from(prefix, from).await
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
@@ -3497,6 +3620,84 @@ mod tests {
         *fence.count.lock().unwrap() = (u32::MAX, u32::MAX);
         fence.count(1);
         assert_eq!(fence.counted(), (u32::MAX, u32::MAX));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_once_and_doc_keys_from_are_counted_and_fenced() {
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let client: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        client
+            .doc_create("doc.worker.a", Value::Null)
+            .await
+            .unwrap();
+        let mut requests = client.requests("worker").await.unwrap();
+        let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let request = delivery.message.as_ref().unwrap();
+        let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
+
+        let fence = Fence::new(client.clone(), until);
+        assert_eq!(fence.counted(), (0, 0));
+        let part = fence.doc_keys_from("doc.worker.", None).await.unwrap();
+        assert_eq!(part.names, ["doc.worker.a"]);
+        assert_eq!(fence.counted(), (1, 0));
+        fence.answer_once(request, body("first")).await.unwrap();
+        assert_eq!(fence.counted(), (2, 1));
+        assert_eq!(hub.take_reply(&subject).unwrap().body, body("first"));
+
+        fence.close();
+        assert!(matches!(
+            fence.answer_once(request, body("closed")).await,
+            Err(HubError::Invalid(reason)) if reason.contains("unskip")
+        ));
+        assert_eq!(fence.counted(), (2, 1));
+        assert!(hub.take_reply(&subject).is_none());
+        let part = fence.doc_keys_from("doc.worker.", None).await.unwrap();
+        assert_eq!(part.names, ["doc.worker.a"]);
+        assert_eq!(fence.counted(), (3, 1));
+        delivery.ack().await.unwrap();
+
+        struct UsesBoth(Message);
+
+        #[async_trait]
+        impl Unit for UsesBoth {
+            async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+                let part = ctx.hub.doc_keys_from("doc.worker.", None).await.unwrap();
+                assert_eq!(part.names, ["doc.worker.a"]);
+                let reply = Reply::value("handled".into()).body(&self.0.env.id);
+                ctx.hub.answer_once(&self.0, reply).await.unwrap();
+                Handled::Done
+            }
+        }
+
+        let (_, handled_subject) = inject_worker_request(&hub, &clock, "worked", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let pending = delivery.message.clone().unwrap();
+        drop(requests);
+        let mut running = Service::new("worker", "v1", client.clone())
+            .boot(clock.now(), None)
+            .consume(&["evt.worker.x"])
+            .start(UsesBoth(pending))
+            .await
+            .unwrap();
+        let draft = Draft::new("evt.worker.x", Value::Null).id("m1");
+        client.publish(draft).await.unwrap();
+        let status = running.wait(|s| s.handled.len() == 1).await;
+        assert_eq!(
+            status.worked[0].cost,
+            Cost {
+                ms: 0,
+                hub_calls: 2,
+                writes: 1,
+            }
+        );
+        assert_eq!(
+            hub.take_reply(&handled_subject).unwrap().body,
+            Reply::value("handled".into()).body("worked")
+        );
+        running.stop().await.unwrap();
+        delivery.ack().await.unwrap();
     }
 
     #[tokio::test]
@@ -3986,6 +4187,69 @@ mod tests {
         assert_eq!(
             until_stopped(&gate, async { 7 }, std::future::pending()).await,
             Some(7)
+        );
+    }
+
+    #[test]
+    fn route_origins_match_by_origin_round_trip_and_stay_bounded() {
+        let base = crate::Time::UNIX_EPOCH + chrono::Duration::nanoseconds(123_456_789);
+        let msg = |seq: u64, at: Option<crate::Time>| {
+            let mut place = Place::new("REQ", seq);
+            if let Some(t) = at {
+                place = place.with_accepted_at(t);
+            }
+            let wire = json!({
+                "env": {
+                    "id": "r1",
+                    "kind": "req.worker.work",
+                    "v": 1,
+                    "time": utc_stamp(base),
+                    "sender": "asker",
+                },
+                "body": {},
+            });
+            Message::from_value(wire, place).unwrap()
+        };
+        let mut route = Route {
+            host: "host-a".into(),
+            passed: true,
+            taken: true,
+            moves: 0,
+            from: Some(Place::new("REQ", 1)),
+            accepted_at: Some(base),
+            origins: BTreeMap::new(),
+            refused: None,
+        };
+        // `from` itself is not duplicated into `origins`, and a missing time makes no write.
+        assert!(!route.record_origin(&msg(1, Some(base))));
+        assert!(!route.record_origin(&msg(2, None)));
+        assert!(route.origins.is_empty());
+        assert_eq!(route.accepted_at_for(Some(1)), Some(base));
+        assert_eq!(route.accepted_at_for(Some(2)), None);
+        assert_eq!(route.accepted_at_for(None), None);
+
+        // Recording later originals is idempotent and survives JSON round-trip.
+        let t5 = base + chrono::Duration::seconds(5);
+        assert!(route.record_origin(&msg(5, Some(t5))));
+        assert!(!route.record_origin(&msg(5, Some(t5))));
+        let encoded = serde_json::to_value(&route).unwrap();
+        let decoded: Route = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, route);
+        assert_eq!(decoded.accepted_at_for(Some(1)), Some(base));
+        assert_eq!(decoded.accepted_at_for(Some(5)), Some(t5));
+
+        // Filling past `MAX_ORIGINS` evicts the oldest kept sequences and ignores older ones.
+        for n in 10..(10 + Route::MAX_ORIGINS as u64 + 5) {
+            let t = base + chrono::Duration::seconds(n as i64);
+            assert!(route.record_origin(&msg(n, Some(t))));
+        }
+        assert_eq!(route.origins.len(), Route::MAX_ORIGINS);
+        assert_eq!(route.accepted_at_for(Some(5)), None);
+        assert!(!route.record_origin(&msg(5, Some(t5))));
+        let newest = 10 + Route::MAX_ORIGINS as u64 + 4;
+        assert_eq!(
+            route.accepted_at_for(Some(newest)),
+            Some(base + chrono::Duration::seconds(newest as i64))
         );
     }
 }

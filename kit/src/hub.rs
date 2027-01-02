@@ -14,6 +14,7 @@
 //! result.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ use serde_json::{Map, Value};
 use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
+
+pub(crate) mod ack_wait;
 
 tokio::task_local! {
     // The kit's own watch, which no unit's code can enter. It gets an initial absence
@@ -227,6 +230,9 @@ pub struct Envelope {
     /// has a copy of its own at the hub, which stores one pass once. Never sent.
     #[serde(skip)]
     pub(crate) moves: u32,
+    /// Of a passed copy: when the hub took the original. Set by the service, never sent.
+    #[serde(skip)]
+    original: OriginalTime,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -243,6 +249,17 @@ pub struct Envelope {
     pub reply: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Reader metadata, as the time in a [`Place`]: an envelope with it is the same as the one
+/// without, which the hub holds.
+#[derive(Debug, Clone, Copy, Default)]
+struct OriginalTime(Option<Time>);
+
+impl PartialEq for OriginalTime {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What a message is about: a repository, an issue or pull request, a head; for a
@@ -765,6 +782,25 @@ impl Message {
         self.place.accepted_at
     }
 
+    /// When the hub took the request as its asker sent it. Of a copy that the kit passed
+    /// to this host that is the time of the original, and [`Self::accepted_at`] the later
+    /// one of the copy; of any other record the two are the same. `None` for a copy whose
+    /// original's time was not kept: of a request that only reads, or passed by an earlier
+    /// kit or on a choice that an earlier kit wrote.
+    pub fn original_accepted_at(&self) -> Option<Time> {
+        match self.env.original.0 {
+            None if !self.env.passed => self.accepted_at(),
+            original => original,
+        }
+    }
+
+    /// Attach the time of the original to a copy, as the service does
+    /// ([`Self::original_accepted_at`]).
+    pub fn with_original_accepted_at(mut self, time: Time) -> Self {
+        self.env.original = OriginalTime(Some(time));
+        self
+    }
+
     /// Derive the subject and envelope from the same destination on both hubs.
     fn address_note(&mut self, target: NoteTarget<'_>) -> Result<String> {
         if !self.env.kind.starts_with("note.") || !is_kind(&self.env.kind) {
@@ -935,7 +971,7 @@ impl EventsFence {
 }
 
 /// What a sender gives; the kit stamps the rest of the envelope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub kind: String,
     pub v: u32,
@@ -944,7 +980,9 @@ pub struct Draft {
     pub id: Option<String>,
     /// Original occurrence time for a durable event. Other messages use the hub clock.
     pub event_time: Option<Time>,
-    /// What the tail of the event stream has to be when appending.
+    /// What the tail of the event stream has to be when appending. Only the journal writes a
+    /// draft down, and it takes none that has this.
+    #[serde(skip)]
     pub expected_events_tail: Option<ExpectedTail>,
     pub about: Option<About>,
     pub seat: Option<String>,
@@ -1087,12 +1125,44 @@ impl Draft {
             passed: false,
             origin: None,
             moves: 0,
+            original: OriginalTime::default(),
             until: None,
             reply: None,
             extra: Map::new(),
         };
         (env, self.body)
     }
+}
+
+/// For whom a draft is, as the sends take it.
+pub(crate) enum For<'a> {
+    Events,
+    Seat(&'a Seat),
+    /// A request that waits until then.
+    Unit(Time),
+}
+
+/// Refuse a draft that no later send could get to the hub, by what the sends themselves
+/// check: its name, its envelope, its recipient and its size. Its id, a new one where it has
+/// none.
+pub(crate) fn preflight(hub: &dyn Hub, draft: &Draft, to: For<'_>) -> Result<String> {
+    let (env, body) = draft.clone().stamp(hub.identity(), &*hub.clock());
+    let place = Place::new("", 0);
+    let mut msg = Message { env, body, place };
+    let kind = msg.env.kind.clone();
+    match to {
+        For::Events => check_name("evt", &kind)?,
+        For::Seat(seat) => drop(msg.address_note(NoteTarget::Seat(seat))?),
+        For::Unit(until) => {
+            check_name("req", &kind)?;
+            // As long as any asker's.
+            nats::stamp_request(&mut msg, &"U".repeat(nats::NKEY), until);
+        }
+    }
+    let invalid = |why: String| HubError::Invalid(format!("{kind}: {why}"));
+    msg.env.check().map_err(&invalid)?;
+    nats::check_size(&kind, msg.encode().len(), nats::MAX_MESSAGE_BYTES)?;
+    Ok(msg.env.id)
 }
 
 /// Host requests have a separate prefix from the shared queue. Keep the entire
@@ -1200,6 +1270,7 @@ pub struct UnreadDoc {
 
 enum DocWrite {
     Create(Value),
+    New(Value),
     Update(Value, Revision),
     Delete(Revision),
 }
@@ -1207,7 +1278,7 @@ enum DocWrite {
 impl DocWrite {
     fn expected(&self) -> Option<Revision> {
         match self {
-            Self::Create(_) => None,
+            Self::Create(_) | Self::New(_) => None,
             Self::Update(_, r) | Self::Delete(r) => Some(*r),
         }
     }
@@ -1304,6 +1375,35 @@ impl Delivery {
     /// Still at work on it: the hub waits longer before it gives it again.
     pub async fn in_progress(&self) -> Result<()> {
         self.acker.in_progress().await
+    }
+
+    /// Run `work`, and while it is polled tell the hub after each `every` that it goes on. A
+    /// try that fails goes to `failed`, and the next one is made in its turn.
+    pub fn keep_while<T>(
+        &self,
+        clock: &dyn Clock,
+        every: Duration,
+        failed: impl Fn(HubError),
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
+        // Boxed before the loop has it, or each caller holds the whole work twice.
+        let mut work = Box::pin(work);
+        async move {
+            loop {
+                let next = clock.now() + every;
+                let extend = async {
+                    clock.until(next).await;
+                    self.in_progress().await
+                };
+                tokio::select! {
+                    biased;
+                    done = &mut work => return done,
+                    extended = extend => if let Err(error) = extended {
+                        failed(error);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1744,6 +1844,16 @@ pub trait Hub: Send + Sync {
     /// Write the document only if it does not exist (`state_create`); else
     /// [`HubError::Conflict`] with `expected` 0.
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision>;
+
+    /// [`Self::doc_create`] of a name that was never used: it has a conflict also where the
+    /// document was deleted. So one that reaches the hub only after that deletion is
+    /// refused, for as long as the hub keeps the mark of it, half a day at least. A hub
+    /// around another passes this call on.
+    async fn doc_create_new(&self, _name: &str, _value: Value) -> Result<Revision> {
+        Err(HubError::Invalid(
+            "creating under a new name is unsupported".into(),
+        ))
+    }
 
     /// Write the document only if it is still at `revision` (`state_update`); else
     /// [`HubError::Conflict`].
@@ -2484,6 +2594,11 @@ mod tests {
         assert_eq!(m.env.about.as_ref().unwrap().extra["later"], 1);
         let again = Message::decode(&m.encode(), Place::new(EVENTS, 4)).unwrap();
         assert_eq!(again, m);
+        // The hub knows its own record by it, and nothing of the time is sent.
+        let timed = m.clone().with_original_accepted_at(Time::UNIX_EPOCH);
+        assert_eq!(timed.original_accepted_at(), Some(Time::UNIX_EPOCH));
+        assert_eq!(timed, m);
+        assert_eq!(timed.encode(), m.encode());
         assert!(m.to_json()["env"]["time"] == "20261218T000000Z");
         assert!(Message::decode(b"{\"env\":{}}", Place::new(EVENTS, 1)).is_err());
         let mut three = m.to_json();

@@ -492,6 +492,16 @@ impl Worker {
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
         Ok(())
     }
+    /// [`Self::stamp`] of the build that `m` asks for. Two asks can come between the same two
+    /// events, so an author's build, whose last attempt tells the author, also has the place
+    /// of its request.
+    async fn stamp_asked(&self, h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
+        self.stamp(h, r).await?;
+        if superseded::by_author(r) {
+            r["admitted"]["req"] = superseded::asked_at(h, m).await?.into();
+        }
+        Ok(())
+    }
     /// The successor may already have scanned the queue before a create,
     /// replacement mark or renumber commits. Finish the submission even
     /// across a fence. Only start_queued decides which owner runs it.
@@ -709,7 +719,7 @@ impl Worker {
                     bail!(why);
                 }
                 self.check_deadline(h.as_ref(), &r)?;
-                self.stamp(h.as_ref(), &mut r).await?;
+                self.stamp_asked(h.as_ref(), m, &mut r).await?;
                 self.note_order(h.as_ref(), m, &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;

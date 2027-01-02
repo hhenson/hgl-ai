@@ -15,6 +15,7 @@ use hgl_ai_kit::{
     hub::{self, Seat},
 };
 use serde_json::json;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Copy)]
@@ -28,7 +29,7 @@ pub struct Target<'a> {
 
 /// The hub can retain a redelivery beyond its deduplication window. A
 /// replay cannot move evidence past a finding or a revocation cutoff.
-pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+pub(crate) fn originals<M: Borrow<Message>>(events: &[M]) -> Result<Vec<&Message>, String> {
     ordered_originals(events, None)
 }
 
@@ -39,8 +40,8 @@ pub type Passed = [std::ops::RangeInclusive<u64>];
 /// A tier check rebuilds label history from the whole EVT prefix: each place
 /// is one of `events` or in `passed`.
 /// Check places before deduplication: a second delivery can occupy a new place.
-pub(crate) fn complete_originals<'a>(
-    events: &'a [Message],
+pub(crate) fn complete_originals<'a, M: Borrow<Message>>(
+    events: &'a [M],
     passed: &Passed,
 ) -> Result<Vec<&'a Message>, String> {
     ordered_originals(events, Some(passed))
@@ -63,12 +64,16 @@ fn unbroken(places: impl Iterator<Item = u64>, passed: &Passed) -> bool {
     !spans.is_empty()
 }
 
-fn ordered_originals<'a>(
-    events: &'a [Message],
+fn ordered_originals<'a, M: Borrow<Message>>(
+    events: &'a [M],
     complete: Option<&Passed>,
 ) -> Result<Vec<&'a Message>, String> {
     let mut places = BTreeMap::new();
-    for m in events.iter().filter(|m| m.place.stream == hub::EVENTS) {
+    for m in events
+        .iter()
+        .map(Borrow::borrow)
+        .filter(|m| m.place.stream == hub::EVENTS)
+    {
         if m.place.seq == 0 || places.insert(m.place.seq, m).is_some_and(|old| old != m) {
             return Err("invalid or conflicting EVT place".into());
         }

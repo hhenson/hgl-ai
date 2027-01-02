@@ -431,17 +431,18 @@ impl Checkout {
         Ok(())
     }
     /// Keep which comments the run's prompt showed its session, once the run ended well.
-    /// Without that a later turn shows them again. `limits` are the prompt's.
-    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, limits: &Limits) {
+    /// Without that a later turn shows them again. `shown` are the texts actually included
+    /// in the fitted prompt.
+    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, shown: Option<&work::Given>) {
         // A control seat has no rounds, and no prompt of it chooses by this.
         let reads = j.review.as_ref().is_none_or(|r| r.kind == Kind::Review);
         let well = run.launched && run.error.is_none() && !run.quota && control.ended().is_none();
-        let Some(thread) = j.thread.as_ref().filter(|_| reads && well) else {
+        let Some(shown) = shown.filter(|_| j.thread.is_some() && reads && well) else {
             return;
         };
         let kept = self.journal(|rec| {
             let given = rec.given.entry(j.session_name()).or_default();
-            *given = prompt::given(thread, Some(&*given), limits);
+            given.extend(shown.iter().map(|(k, v)| (k.clone(), v.clone())));
         });
         if let Err(e) = kept {
             tracing::warn!("the next turn shows the task's comments again: {e}");
@@ -785,11 +786,14 @@ impl Checkout {
         head: &str,
         wanted: &crate::run_build::Wanted,
     ) -> Result<Option<Value>> {
-        let kept = work::read_work(&self.dir)?.build;
+        let rec = work::read_work(&self.dir)?;
+        let (commit, at) =
+            crate::run_build::commit_of(&self.trees, wanted, head, rec.main.as_deref())?;
         let id = note_send::new_build_id();
         let target =
-            |choice: &Choice, named: Named| choice.trial_at(&self.trees, head, j.repo(), named);
-        let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
+            |choice: &Choice, named: Named| choice.trial_at(&self.trees, &commit, j.repo(), named);
+        let of = (commit.as_str(), at);
+        let made = crate::run_build::request(j, rec.build.as_ref(), wanted, of, id, target)?;
         let Some((message, asked)) = made else {
             return Ok(None);
         };
@@ -926,7 +930,7 @@ fn sole_order(j: &Job) -> Result<String> {
 }
 
 /// Keep the author's words for the Readys at `head`. Gives the formatter's diagnostics there
-/// and the text with them.
+/// and the text with them and with the results of `run-build --at`.
 fn keep_words(
     rec: &mut WorkRecord,
     j: &Job,
@@ -939,6 +943,7 @@ fn keep_words(
         text.push_str("\n\nTurn-end formatter diagnostics\n");
         text.push_str(errors);
     }
+    text.push_str(&crate::run_build::shown(&rec.shown, head));
     rec.ready = Some((head.to_owned(), text.clone()));
     rec.ready_order = j.order();
     rec.headline = Some((head.to_owned(), said.headline));
@@ -1738,6 +1743,7 @@ async fn run_held(
     }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
+        crate::run_build::show(j, rec.build.as_ref(), &mut rec.shown);
         crate::run_build::hear(j, &mut rec.build);
         // A later Ready build of that head failed, so the pass is no longer its result.
         let failed = |pass: &mut Pass| j.items().iter().any(|i| failed_ready(i, &pass.head));
@@ -1939,35 +1945,43 @@ async fn run_held(
     let unsent = kept.unsent.as_ref().map(|u| &u.said.headline);
     let untold = unsent.or(kept.untold.as_ref());
     let mut run = Run::default();
+    let mut shown_given = None;
     let limits = Limits::read(env);
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
             let merge = control.step(ck.merge(env, j)).await?;
             ensure!(control.ended().is_none(), "ended before the run");
-            record::reset_audit(&ck.dir);
-            ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
-            let task = prompt::build(prompt::Context {
-                job: j,
-                file: &ck.meta,
-                held: held.as_deref(),
-                refresh: refresh.as_deref(),
-                formatted: kept.formatted.as_deref(),
-                format_errors: kept.format_errors(&start),
-                unsent: untold.map(String::as_str),
-                passed: kept.passed(&start),
-                pass: kept.pass(&start).as_ref(),
-                elsewhere: &elsewhere,
-                build: kept.build.as_ref(),
-                merge: merge.as_ref(),
-                ready: &ready,
-                given: kept.given.get(&j.session_name()),
-                limits: &limits,
-                relay: control.bridge.is_some(),
-            });
-            let prompt = prompt::start(&base) + &task;
+            let prompt_limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+            let fitted = prompt::build_fitted(
+                prompt::Context {
+                    job: j,
+                    file: &ck.meta,
+                    held: held.as_deref(),
+                    refresh: refresh.as_deref(),
+                    formatted: kept.formatted.as_deref(),
+                    format_errors: kept.format_errors(&start),
+                    unsent: untold.map(String::as_str),
+                    passed: kept.passed(&start),
+                    pass: kept.pass(&start).as_ref(),
+                    elsewhere: &elsewhere,
+                    build: kept.build.as_ref(),
+                    merge: merge.as_ref(),
+                    ready: &ready,
+                    given: j.resume().and_then(|_| kept.given.get(&j.session_name())),
+                    limits: &limits,
+                    relay: control.bridge.is_some(),
+                },
+                &prompt::start(&base),
+                &ck.dir,
+                prompt_limit,
+            )?;
+            shown_given = Some(fitted.given);
+            record::reset_audit(&ck.dir);
+            ck.forget_given(j)?;
+            let prompt = fitted.prompt;
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
         if let Err(e) = launched.await {
@@ -2036,7 +2050,7 @@ async fn run_held(
         previous.insert("pushed".into(), true.into());
         previous.remove("refusal");
     }
-    ck.keep_given(j, &run, control, &limits);
+    ck.keep_given(j, &run, control, shown_given.as_ref());
     base.state(env, j, &mut result, &run);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
@@ -2360,17 +2374,13 @@ async fn review_turn(
     };
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
-    let task = match review.kind {
-        Kind::Review => {
-            let given = prior.given.get(&j.session_name());
-            prompt::review(j, review, &scope, given, &limits, relay)
-        }
-        Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
-        Kind::Read => prompt::read(j, review, &scope, &limits, relay),
-    };
-    let mut prompt = prompt::start(&base) + &task;
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
-    scope.append_diff(&ck.trees, review, &mut prompt, limit)?;
+    let diff = scope.render_diff(&ck.trees, review, limit)?;
+    let base_text = prompt::start(&base);
+    let given = j.resume().and_then(|_| prior.given.get(&j.session_name()));
+    let fitted = prompt::review_fitted(
+        j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
+    )?;
     let prepared = prepared::request(
         (&j.turn_id, j.binding.number),
         false,
@@ -2384,6 +2394,7 @@ async fn review_turn(
     }
     ck.forget_given(j)?;
     let mut run = Run::default();
+    let prompt = fitted.prompt;
     if let Err(e) =
         launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     {
@@ -2391,7 +2402,7 @@ async fn review_turn(
     }
     // What is left of the run can still write, so the checkout is looked at after its end.
     let over = runs.settle().await;
-    ck.keep_given(j, &run, control, &limits);
+    ck.keep_given(j, &run, control, Some(&fitted.given));
     let mut result = json!({"outcome":"clean","messages":[]});
     base.state(env, j, &mut result, &run);
     let mut messages = handler.out.into_inner().messages;

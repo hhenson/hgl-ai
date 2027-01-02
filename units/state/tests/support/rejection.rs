@@ -2,8 +2,8 @@
 //! cut models a disconnect, so delegate everything except one chosen call.
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, KeyPart, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, Time, hub::Result,
 };
 use hgl_ai_state::Projector;
 use serde_json::Value;
@@ -101,6 +101,29 @@ impl RejectOnce {
         {
             log.lock().unwrap().push(format!("{who}: saved"));
         }
+    }
+
+    fn told_answer(&self, body: &Value) {
+        if let Some((name, log, of)) = &*self.answers.lock().unwrap() {
+            let checks = body["value"]["checks"].as_array().into_iter().flatten();
+            let picture = checks.filter(|check| check["name"] == "picture");
+            let told =
+                picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
+            let mut log = log.lock().unwrap();
+            log.push(format!("folds {}", of.folds()));
+            log.extend(told);
+        }
+    }
+
+    fn check_list(&self, prefix: &str) -> Result<()> {
+        self.reads.lock().unwrap().push(format!("list:{prefix}"));
+        if self.check(&format!("listing timeout:{prefix}")).is_err() {
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "opening the listing timed out".into(),
+            });
+        }
+        self.check(prefix)
     }
 
     pub fn hold_consumer(&self, durable: &str) -> Arc<Held> {
@@ -270,16 +293,12 @@ impl Hub for RejectOnce {
         self.hub.pass(request, host).await
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        if let Some((name, log, of)) = &*self.answers.lock().unwrap() {
-            let checks = body["value"]["checks"].as_array().into_iter().flatten();
-            let picture = checks.filter(|check| check["name"] == "picture");
-            let told =
-                picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
-            let mut log = log.lock().unwrap();
-            log.push(format!("folds {}", of.folds()));
-            log.extend(told);
-        }
+        self.told_answer(&body);
         self.hub.answer(request, body).await
+    }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.told_answer(&body);
+        self.hub.answer_once(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.wait(&self.consumer, durable).await;
@@ -371,14 +390,88 @@ impl Hub for RejectOnce {
         Ok(futures::stream::select(changes, failure).boxed())
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.reads.lock().unwrap().push(format!("list:{prefix}"));
-        if self.check(&format!("listing timeout:{prefix}")).is_err() {
-            return Err(HubError::Unreachable {
-                url: "memory".into(),
-                reason: "opening the listing timed out".into(),
-            });
-        }
-        self.check(prefix)?;
+        self.check_list(prefix)?;
         self.hub.doc_keys(prefix).await
+    }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.check_list(prefix)?;
+        self.hub.doc_keys_from(prefix, from).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Reply, hub::memory::MemoryHub};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn reject_once_forwards_doc_keys_from_and_answer_once_with_hooks() {
+        let (bus, _) = MemoryHub::scripted();
+        let expected = KeyPart {
+            names: vec!["doc.state.event.00000000000000000002".into()],
+            next: Some("doc.state.event.00000000000000000003".into()),
+        };
+        let spy = crate::forward::ForwardSpy::new(Arc::new(bus.connect("state")), expected.clone());
+        let hub = RejectOnce::new(spy.clone());
+
+        hub.arm("listing timeout:doc.state.event.");
+        assert!(matches!(
+            hub.doc_keys_from("doc.state.event.", None).await,
+            Err(HubError::Unreachable { .. })
+        ));
+        hub.arm("doc.state.event.");
+        assert!(matches!(
+            hub.doc_keys_from("doc.state.event.", None).await,
+            Err(HubError::Invalid(_))
+        ));
+        let part = hub
+            .doc_keys_from(
+                "doc.state.event.",
+                Some("doc.state.event.00000000000000000002"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(part, expected);
+        assert_eq!(
+            spy.key_calls(),
+            vec![(
+                "doc.state.event.".into(),
+                Some("doc.state.event.00000000000000000002".into())
+            )]
+        );
+        assert_eq!(
+            hub.take_reads(),
+            vec![
+                "list:doc.state.event.",
+                "list:doc.state.event.",
+                "list:doc.state.event.",
+            ]
+        );
+
+        let answers = Log::default();
+        hub.tell_answers("writer", answers.clone(), Projector::default());
+        let id = "health-1";
+        let first = Reply::value(json!({
+            "checks": [{"name": "picture", "detail": "ready"}]
+        }))
+        .body(id);
+        let second = Reply::value(json!({
+            "checks": [{"name": "picture", "detail": "later"}]
+        }))
+        .body(id);
+        crate::forward::assert_answer_once_keeps_first(
+            &bus,
+            hub.as_ref(),
+            Draft::new("req.state.health", json!({})).id(id),
+            first,
+            second,
+        )
+        .await;
+        assert_eq!(spy.answer_once_calls(), 2);
+        assert_eq!(
+            *answers.lock().unwrap(),
+            vec!["folds 0", "writer: ready", "folds 0", "writer: later",]
+        );
     }
 }

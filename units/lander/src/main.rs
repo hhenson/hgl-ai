@@ -155,6 +155,10 @@ impl command::Command for Land {
         env!("CARGO_PKG_VERSION")
     }
 
+    fn groups(&self) -> &[&str] {
+        &["land"]
+    }
+
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
         // The front passes its group word on. `land` alone never starts the service.
         let (front, args) = match ctx.args.as_slice() {
@@ -344,6 +348,64 @@ mod tests {
             assert_eq!(
                 err,
                 "lander: expected land pending, status, override, upgrade-decisions or serve\n"
+            );
+        }
+    }
+
+    #[test]
+    fn land_handled_is_dispatched_by_the_kit() {
+        let call = |args: &[&str], relay: bool, stdin: &[u8]| {
+            let args = strings(args);
+            let mut input = stdin;
+            let parsed = command::parse(&args, &mut input).map(|mut ctx| {
+                if relay {
+                    ctx.env.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+                }
+                ctx
+            });
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(&args, parsed, &mut std::io::empty(), &mut out, &mut err);
+            let text = |b| String::from_utf8(b).unwrap();
+            (code, text(out), text(err))
+        };
+
+        // The kit intercepts `land handled` (and `lander handled`) before `Land::run`.
+        // The unusable relay fails inside the kit's `handled::run`, proving dispatch.
+        for args in [
+            &["land", "handled"][..],
+            &["land", "handled", "--unit", "builder", "--host", "host-w"],
+            &["lander", "handled"],
+        ] {
+            let (code, out, err) = call(args, true, b"");
+            assert_eq!((code, out.as_str()), (command::EXIT_FAIL, ""), "{args:?}");
+            assert!(err.contains("HGL_AI_RELAY"), "{args:?}: {err}");
+        }
+        let none = "/nonexistent/host.toml";
+        assert_eq!(
+            call(&["land", "handled", "--host-file", none], false, b""),
+            call(&["lander", "handled", "--host-file", none], false, b""),
+        );
+
+        // Usage errors for `land handled` come from the kit with exit code 2.
+        let usage = "lander: usage: hgl-ai land handled [--unit UNIT] [--host HOST] [--json]\n";
+        assert_eq!(
+            call(&["land", "handled", "--other", "x"], true, b""),
+            (command::EXIT_USAGE, String::new(), usage.to_string()),
+        );
+        assert_eq!(
+            call(&["land", "handled", "--request", "-"], true, b"{}"),
+            (command::EXIT_USAGE, String::new(), usage.to_string()),
+        );
+
+        // Bare `land` and non-group invocations still reach `Land::run` and are refused.
+        let expected =
+            "lander: expected land pending, status, override, upgrade-decisions or serve\n";
+        for args in [&["land"][..], &["handled"], &["land", "land", "handled"]] {
+            let (code, out, err) = call(args, true, b"");
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (command::EXIT_FAIL, "", expected),
+                "{args:?}"
             );
         }
     }

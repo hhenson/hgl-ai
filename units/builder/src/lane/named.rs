@@ -4,10 +4,7 @@
 use crate::{
     build::{Platform, Trigger},
     client::selection::Purpose,
-    recipe::{
-        CompileKind, Need, ParserKind, Recipe, RecipeError, Step, StepTrigger, expand_vars,
-        wildcard,
-    },
+    recipe::{Need, ParserKind, Recipe, RecipeError, Step, StepTrigger, expand_vars, wildcard},
     request,
 };
 use hgl_ai_kit::command_path::resolve;
@@ -361,9 +358,7 @@ fn makes(step: &Step, program: &str, platform: Platform) -> Makes {
             return Makes::Surely;
         }
     }
-    if step.parser != ParserKind::Cargo
-        || super::compile::compile_kind(step, platform) == Some(CompileKind::Check)
-    {
+    if step.parser != ParserKind::Cargo || super::compile::is_check(step, platform) {
         return Makes::No;
     }
     let Some(program) = target(program) else {

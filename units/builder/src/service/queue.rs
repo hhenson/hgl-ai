@@ -85,6 +85,107 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn fixed_main_still_trails_new_ready_after_wait_threshold() {
+        let places = Places::new(1);
+        let now = crate::parse_stamp("20261218T170100Z").unwrap();
+        let clock = Arc::new(hgl_ai_kit::clock::ScriptedClock::new(now));
+        places.0.send_modify(|held| held.clock = Some(clock));
+        let busy = places.acquire().await.unwrap();
+        let main = places
+            .build(
+                places.number(),
+                &json!({
+                    "id": "main", "repo": "demo", "purpose": "main",
+                    "unit": "repository", "started_at": "20261218T160000Z"
+                }),
+            )
+            .unwrap();
+        let ready = places
+            .build(
+                places.number(),
+                &json!({
+                    "id": "ready", "repo": "demo", "purpose": "ready",
+                    "issue": 1, "started_at": "20261218T170100Z"
+                }),
+            )
+            .unwrap();
+        {
+            let held = places.0.borrow();
+            let (ready_at, ready_for, ready_rule, ready_deadline) = ready.position(&held, now);
+            assert_eq!(
+                (ready_at, ready_for, ready_rule.as_str()),
+                (1, For::Slot, "ready")
+            );
+            assert!(ready_deadline.is_some());
+            let (main_at, main_for, main_rule, main_deadline) = main.position(&held, now);
+            assert_eq!(
+                (main_at, main_for, main_rule.as_str(), main_deadline),
+                (2, For::Slot, "after foreground builds", None)
+            );
+        }
+        drop(busy);
+        assert!(main.take().is_none());
+        drop(ready.take().unwrap());
+        assert!(main.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn iterate_first_ranks_ahead_of_fresh_gate_on_the_same_checkout() {
+        let places = Places::new(2);
+        let policy = Policy::read(
+            &json!({"queue_order": {"a": ["iterate", "ready", "artifact", "gate"]}}),
+            "a",
+        )
+        .unwrap();
+        places.configure(
+            2,
+            BTreeMap::from([("demo".into(), 1)]),
+            BTreeMap::new(),
+            policy,
+        );
+        let holder = places
+            .build(
+                places.number(),
+                &json!({"id": "holder", "repo": "demo", "purpose": "ready", "issue": 7}),
+            )
+            .unwrap();
+        let held_tree = holder.take().unwrap();
+        let gate_req = json!({
+            "id": "g1", "repo": "demo", "purpose": "gate",
+            "started_at": "20261218T163500Z",
+            "asked": {"request": {"env": {"about": {"issue": 7}}}}
+        });
+        let iterate_req = json!({
+            "id": "i1", "repo": "demo", "purpose": "iterate", "issue": 7,
+            "started_at": "20261218T163500Z",
+            "asked": {"request": {"env": {"sender": "worker.impl.demo.7", "role": "impl", "about": {"issue": 7}}}}
+        });
+        let queued_gate = places.build(places.number(), &gate_req).unwrap();
+        let queued_iterate = places.build(places.number(), &iterate_req).unwrap();
+        assert!(queued_gate.take().is_none());
+        assert!(queued_iterate.take().is_none());
+        let now = crate::parse_stamp("20261218T163500Z").unwrap();
+        {
+            let held = places.0.borrow();
+            let (it_at, it_for, it_rule, _) = queued_iterate.position(&held, now);
+            let (gate_at, gate_for, gate_rule, _) = queued_gate.position(&held, now);
+            assert_eq!(
+                (it_at, it_for, it_rule.as_str()),
+                (1, For::Tree("holder".into()), "iterate")
+            );
+            assert_eq!(gate_at, 2);
+            assert_eq!(gate_for, For::Tree("holder".into()));
+            assert!(gate_rule.starts_with("gate"), "{gate_rule}");
+        }
+        drop(held_tree);
+        assert!(queued_gate.take().is_none());
+        let running = queued_iterate.take().unwrap();
+        assert!(queued_gate.take().is_none());
+        drop(running);
+        assert!(queued_gate.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn gates_keep_arrival_order_within_one_repo_and_pass_ordinary_builds() {
         let places = Places::new(2);
         let ordinary = json!({"id":"ordinary", "repo":"b", "purpose":"ready", "issue":1});
@@ -108,6 +209,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn equal_builds_start_by_the_time_asked_after_a_move() {
+        let places = Places::new(1);
+        let ask = |id: &str, purpose: &str, issue: u64, at: &str| {
+            let about = json!({"request": {"env": {"about": {"issue": issue}}}});
+            let r = json!({"id": id, "repo": "demo", "purpose": purpose, "issue": issue,
+                "asked": about, "started_at": at});
+            places.build(places.number(), &r).unwrap()
+        };
+        let now = crate::parse_stamp("20261218T100500Z").unwrap();
+        for purpose in ["ready", "gate", "main"] {
+            let later = ask("later", purpose, 1, "20261218T100100Z");
+            let earlier = ask("earlier", purpose, 2, "20261218T100000Z");
+            for (asker, expected) in [(&earlier, 1), (&later, 2)] {
+                let (position, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(position, expected, "{purpose}");
+                assert_eq!(rule.ends_with(", then time asked"), purpose == "gate");
+            }
+            assert!(later.take().is_none(), "{purpose}");
+            drop(earlier.take().unwrap());
+            drop(later.take().unwrap());
+        }
+        // The empty order keeps to arrival.
+        let policy = Policy::read(&json!({"queue_order": {"a": []}}), "a").unwrap();
+        places.configure(1, BTreeMap::new(), BTreeMap::new(), policy);
+        let later = ask("later", "ready", 1, "20261218T100100Z");
+        let earlier = ask("earlier", "ready", 2, "20261218T100000Z");
+        assert!(earlier.take().is_none());
+        assert!(later.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_predecessors_gate_counts_until_its_place_returns() {
         let places = Places::new(2);
         let old = gate("a", 1);
@@ -123,7 +255,7 @@ mod tests {
 }
 
 /// What a queued build waits for. Those that need only a place start first.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum For {
     Slot,
     TestSlot,
@@ -319,7 +451,7 @@ impl Held {
         };
         let mut order = Vec::new();
         let mut taken = BTreeMap::new();
-        // Recount on each grant. Stable sorting keeps arrival order on ties.
+        // Recount on each grant. Stable sorting keeps arrival order among equal ranks.
         let mut counts = BTreeMap::new();
         for (turn, build) in self.running.values() {
             if self.is_gate(*turn, build) {
@@ -341,7 +473,7 @@ impl Held {
                 };
                 self.rank(gate, build, now, running)
             }
-            _ => policy::Rank::Ordinary(usize::MAX, true, 0),
+            _ => policy::Rank::LAST,
         });
         for (n, (_, ask)) in ready {
             if after_activation(*n, ask) {

@@ -95,7 +95,7 @@ operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 
 ### No place for an author's build
 
-Ready and gate builds go first, so an author's own build can wait for hours.
+By default `gate`, `ready` and `artifact` builds go before `iterate` (a host's `queue_order` can rank `iterate` ahead while a TEST slot is free), and `builder.test_slots` caps them too, so an author's own build can wait for hours.
 With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
 What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
 The time counts from `started_at`, also over a restart and until a host is chosen ([Placement](placement.md#an-authors-own-build)).
@@ -104,6 +104,14 @@ One that is overdue ends so even if a place is free by then or comes free in tha
 
 Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
+The bridge takes the note only from the host that the record names.
+So a builder that ends the build of another one puts its own host in the record.
+An end that the other left untold is told by any builder once that one no longer answers.
+The hub keeps the first note of a build (`build-<id>`), and the record names the host that it is from.
+The event goes out before the note: if the first event is from the builder that tells now, the note is its own too, else the hub's receipt tells.
+Where the host changes, the former one is in `away` and `moved`.
+Of several attempts at one ask the last one's note counts.
+`admitted` tells which that is: how far the hub's events were, and where no event came between two, the place of the request (`req`).
 The author or the operator can ask anew.
 No note is owed where a newer ask or another build of the same ask answers the author.
 With the setting on, the coordinator's retry that has no host yet therefore waits for another build of the same ask, and ends silently once that one has a result.

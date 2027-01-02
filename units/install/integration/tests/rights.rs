@@ -282,3 +282,45 @@ async fn a_cut_off_change_of_rights_ends_at_the_next_run() -> Result<()> {
     }
     Ok(())
 }
+
+/// hgl-ai#7911: a hub from before the sweep.
+#[tokio::test]
+async fn the_sweep_keeps_no_right_back_and_joins_a_hub_in_use() -> Result<()> {
+    let mut live = Live::start(hub::contracts()?).await?;
+    let unit = live.paths.unit(sweep::ROLE);
+    let text = fs::read_to_string(&unit)?;
+    fs::remove_file(&unit)?;
+    let sweeps = live.manager.sweeps.get();
+    live.give(request(&[1], &[(1, false)])?).await?;
+    live.untouched(0).await?;
+    assert!(!unit.exists() && live.manager.sweeps.get() == sweeps);
+
+    // No service stops for it, and the hub reads nothing again.
+    live.apply().await?;
+    live.untouched(0).await?;
+    assert_eq!(fs::read_to_string(&unit)?, text);
+    assert_eq!(live.manager.sweeps.get(), sweeps + 1);
+
+    // So are its settings.
+    let file = live.paths.root.join(sweep::FILE);
+    assert!(!file.exists());
+    let wanted = sweep::Settings::of(Some("marker_hours = 48"))?;
+    live.p.sweep = Some(wanted.clone());
+    let verify = run(&live.p, &live.manager, Mode::Verify).await;
+    assert!(
+        verify
+            .unwrap_err()
+            .to_string()
+            .contains("run install apply")
+    );
+    live.apply().await?;
+    run(&live.p, &live.manager, Mode::Verify).await?;
+    // A profile that names none leaves them.
+    live.p.sweep = None;
+    live.apply().await?;
+    assert_eq!(
+        sweep::Settings::of(Some(&fs::read_to_string(&file)?))?,
+        wanted
+    );
+    live.untouched(0).await
+}

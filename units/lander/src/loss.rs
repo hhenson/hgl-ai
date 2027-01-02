@@ -10,6 +10,7 @@ use hgl_ai_kit::{
     hub::{self, Seat},
 };
 use serde_json::Value;
+use std::borrow::Borrow;
 use std::ops::RangeInclusive;
 
 const PREFIX: &str = "doc.bridge.seat.";
@@ -137,12 +138,16 @@ fn writing(doc: &Value, key: &str) -> Option<Vec<Turn>> {
 
 /// Why something lost can be about the change. `None`: nothing can.
 /// `events`: those about the change in the lander's copy.
-pub(crate) fn unproved(lost: &Lost, turns: &Turns, events: &[Message]) -> Option<String> {
+pub(crate) fn unproved<M: Borrow<Message>>(
+    lost: &Lost,
+    turns: &Turns,
+    events: &[M],
+) -> Option<String> {
     let turns = match turns {
         Ok(turns) => turns,
         Err(why) => return Some(format!("{lost} is lost, and {why}: nothing lands")),
     };
-    let began = |t: &&Turn| events.iter().any(|m| t.began(m, lost.last()));
+    let began = |t: &&Turn| events.iter().any(|m| t.began(m.borrow(), lost.last()));
     if let Some(turn) = turns.iter().find(|t| !began(t)) {
         let seat = turn.seat.key().unwrap_or_default();
         return Some(format!(
@@ -152,11 +157,12 @@ pub(crate) fn unproved(lost: &Lost, turns: &Turns, events: &[Message]) -> Option
         ));
     }
     // The writer chain then ends at that head, not on `main`.
-    let carried = |m: &&Message| {
+    let carried = |m: &&M| {
+        let m = (*m).borrow();
         let stamped = ["carried", "wrote"].iter().any(|k| m.body.get(k).is_some());
         stamped && turns.iter().any(|t| t.is_of(m))
     };
-    let turn = events.iter().find(carried)?.body["id"].as_str();
+    let turn = events.iter().find(carried)?.borrow().body["id"].as_str();
     Some(format!(
         "{lost} is lost, and turn {} started from a carried head, which can be older: \
          land the change by a new task and pull request that start from main",

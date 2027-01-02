@@ -32,6 +32,8 @@ builder	builder.waits.*.alive_for	120s	rules	yes	rules: doc.rules.v2	doc.rules.v
 builder	builder.waits.*.artifact_cache	16	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.artifact_cache
 builder	builder.waits.*.artifact_copy	60s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.artifact_copy
 builder	builder.waits.*.artifact_retry	5s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.artifact_retry
+builder	builder.waits.*.author_late	1800s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.author_late
+builder	builder.waits.*.author_wait	0s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.author_wait
 builder	builder.waits.*.build_limit	0s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.build_limit
 builder	builder.waits.*.cap_grace	25s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.cap_grace
 builder	builder.waits.*.claim_late	3600s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.claim_late
@@ -61,7 +63,8 @@ builder	builder.waits.*.rules_retry	30s	rules	yes	rules: doc.rules.v2	doc.rules.
 builder	builder.waits.*.standby_return	2s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.standby_return
 builder	builder.waits.*.step_output	5s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.step_output
 builder	builder.waits.*.transfer_idle	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.transfer_idle
+builder	builder.waits.*.warm_wait	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.warm_wait
 builder	main_platforms	empty	service	no	rights: repositories and platforms allowed for fixed main builds	builder/lane:Settings
 builder	main_platforms.*.platforms	empty	service	no	rights: default platforms admitted for this repository	builder/lane/fixed:MainPlatforms
 builder	main_platforms.*.units	empty	service	no	rights: platform allowlist replacing the repository default per unit	builder/lane/fixed:MainPlatforms
-builder	waits.warm_wait	300s	service	file	move: service policy #7614	builder/waits:Waits
+builder	waits.warm_wait	300s	service	file	rules: fallback for builder.waits.*.warm_wait	builder/waits:Waits

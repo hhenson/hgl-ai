@@ -2,13 +2,13 @@
 //! and contracts the two recipes run from the kit package.
 use super::*;
 
-pub(super) fn check(
+pub(super) fn check<'a>(
     src: &impl Source,
     train: &Train,
-    gate: &[Pass],
+    mut targets: impl Iterator<Item = &'a str>,
     unit: &str,
     dir: &str,
-    recipes: [&Recipe; 2],
+    recipes: &[&Recipe],
 ) -> Result<()> {
     let plan = src.files_below(&train.base, dir)?;
     ensure!(
@@ -41,10 +41,7 @@ pub(super) fn check(
             plan.contains_key("unit.toml")
                 && manifest["name"] == unit
                 && platforms.iter().all(Value::is_string)
-                && gate
-                    .iter()
-                    .filter(|p| p.unit == unit)
-                    .all(|p| platforms.iter().any(|v| *v == p.platform)),
+                && targets.all(|p| platforms.iter().any(|v| *v == p)),
             "wrong reviewed unit or platform"
         );
         ensure!(
@@ -63,7 +60,7 @@ pub(super) fn check(
 
     // Match Builder's command word and cwd rules for every platform,
     // without interpreting a command or checking out either tree.
-    for step in recipes.into_iter().flat_map(|r| &r.step) {
+    for step in recipes.iter().flat_map(|r| &r.step) {
         let commands = step.run.as_str().into_iter().chain(
             step.run
                 .as_object()
