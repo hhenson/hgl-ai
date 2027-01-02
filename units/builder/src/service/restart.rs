@@ -295,7 +295,8 @@ impl Worker {
                 {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
-                self.finish(h, d, Some(&error.to_string())).await
+                let reason = error.to_string();
+                self.finish(h, d, Some(&reason)).await
             } else {
                 self.finish(h, d, Some("builder restarted")).await
             }

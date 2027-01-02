@@ -46,11 +46,11 @@ pub(crate) use ask::PreviewNested;
 #[cfg(target_os = "linux")]
 pub use ask::in_sandbox;
 #[cfg(any(target_os = "macos", test))]
-#[doc(hidden)]
-pub use ask::in_sandbox_share;
-#[cfg(any(target_os = "macos", test))]
 pub(crate) use ask::preview_nested_in;
 pub use ask::{Host, Inside, Nested, Share};
+#[cfg(any(target_os = "macos", test))]
+#[doc(hidden)]
+pub use ask::{MacOsDecision, in_sandbox_share, macos_decision};
 #[cfg(target_os = "linux")]
 pub(crate) use ask::{preview_nested, unshared};
 pub(crate) use memory::host_ram;
@@ -59,8 +59,11 @@ pub use names::confined;
 #[doc(hidden)]
 pub use names::confined_in;
 pub use room::Settings;
+#[cfg(any(target_os = "macos", test))]
+#[doc(hidden)]
+pub use settings::SharesDir;
 pub use settings::host_settings;
 pub(crate) use settings::inspect_settings;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use settings::{SharesDirError, shares_dir};
+pub use settings::shares_dir;

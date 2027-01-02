@@ -13,6 +13,8 @@ use super::names::{Files, Name, Names};
 #[cfg(target_os = "linux")]
 use super::names::{PREFIX, Sockets, parse_sockets};
 use super::room::{Settings, Wait, room, sum, tenths, within_total};
+#[cfg(any(target_os = "macos", test))]
+use super::settings::SharesDir;
 #[cfg(target_os = "linux")]
 use super::settings::host_settings;
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
@@ -550,6 +552,62 @@ pub fn in_sandbox_share(share: Option<&str>) -> io::Result<()> {
     Err(io::Error::other(
         "in this sandbox a cap can take no share of the host, and it has no outer cap share around it",
     ))
+}
+
+/// Resolved macOS admission mode from `POOLED_ENV`, `[cap] shares_dir`, Seatbelt
+/// confinement, and `HGL_AI_CAP_SHARE`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum MacOsDecision {
+    /// `HGL_AI_STEP_POOLED` is set: asks for nothing.
+    Pooled,
+    /// `cap.shares_dir` is unset (and not hidden by Seatbelt): admission is off.
+    Unset,
+    /// Confined in Seatbelt inside an admitted outer cap (`HGL_AI_CAP_SHARE`).
+    InsideSandbox,
+    /// Confined in Seatbelt without a valid outer share while `shares_dir` is denied or hidden.
+    SandboxRefused(String),
+    /// Invalid or unreadable `cap.shares_dir`.
+    Invalid(String),
+    /// Active admission using lock files in this directory.
+    Active(PathBuf),
+}
+
+/// Decide macOS admission mode so `admit()` and `--dry-run` follow the exact same rules.
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_decision(
+    pooled: bool,
+    shares_dir: SharesDir,
+    confined: bool,
+    dir_confined: impl FnOnce(&Path) -> bool,
+    share: Option<&str>,
+) -> MacOsDecision {
+    if pooled {
+        return MacOsDecision::Pooled;
+    }
+    let sandbox_check = || match in_sandbox_share(share) {
+        Ok(()) => MacOsDecision::InsideSandbox,
+        Err(e) => MacOsDecision::SandboxRefused(e.to_string()),
+    };
+    match shares_dir {
+        SharesDir::Set(dir) => {
+            if dir_confined(&dir) {
+                sandbox_check()
+            } else {
+                MacOsDecision::Active(dir)
+            }
+        }
+        SharesDir::Unset => {
+            if confined && in_sandbox_share(share).is_ok() {
+                MacOsDecision::InsideSandbox
+            } else {
+                MacOsDecision::Unset
+            }
+        }
+        SharesDir::Missing | SharesDir::Denied(_) if confined => sandbox_check(),
+        SharesDir::Missing => MacOsDecision::Unset,
+        SharesDir::Denied(msg) | SharesDir::Invalid(msg) => MacOsDecision::Invalid(msg),
+    }
 }
 
 /// Whether the cgroup path `group` is in the slice of one of the `running` caps.

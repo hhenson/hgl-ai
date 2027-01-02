@@ -174,26 +174,25 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
 #[cfg(target_os = "macos")]
 fn admit(bytes: u64) -> std::io::Result<Admission> {
     let var = |name| std::env::var(name).ok();
-    let share = var(SHARE_ENV);
-    let file = hgl_ai_kit::settings::default_path().ok();
-    let dir = match host::shares_dir(file.as_deref()) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return Ok(Admission::Exempt),
-        Err(why) if why.permission_denied && host::confined() => {
-            if host::in_sandbox_share(share.as_deref()).is_ok() {
-                return Ok(Admission::Inside { _share: None });
-            }
-            return Ok(Admission::Exempt);
-        }
-        Err(why) => return Err(std::io::Error::other(why.message)),
-    };
     if var(POOLED_ENV).is_some() {
         return Ok(Admission::Exempt);
     }
-    if host::confined_in(&dir) {
-        host::in_sandbox_share(share.as_deref())?;
-        return Ok(Admission::Inside { _share: None });
-    }
+    let share = var(SHARE_ENV);
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let dir = match host::macos_decision(
+        false,
+        host::shares_dir(file.as_deref()),
+        host::confined(),
+        host::confined_in,
+        share.as_deref(),
+    ) {
+        host::MacOsDecision::Pooled | host::MacOsDecision::Unset => return Ok(Admission::Exempt),
+        host::MacOsDecision::InsideSandbox => return Ok(Admission::Inside { _share: None }),
+        host::MacOsDecision::SandboxRefused(why) | host::MacOsDecision::Invalid(why) => {
+            return Err(std::io::Error::other(why));
+        }
+        host::MacOsDecision::Active(dir) => dir,
+    };
     let (default, read) = host::host_settings(file);
     let host = Host::native_in(dir, default, read)?;
     admit_with(host, bytes, share.as_deref(), None)

@@ -34,6 +34,8 @@ pub(super) const PREFIX: &str = "hgl-ai-cap/";
 
 /// Suffix of lock files in a shares directory.
 const LOCK_EXT: &str = ".lock";
+/// Persistent lock serializing stale-file cleanup without ever taking `LOCK_EX` on share files.
+const GC_LOCK: &str = ".gc.lock";
 
 /// Abstract Unix sockets starting with `prefix` (Linux).
 #[cfg(target_os = "linux")]
@@ -96,8 +98,73 @@ impl Files {
         self.list_with(false)
     }
 
+    /// Acquire the persistent lock at `target` (never unlinked), creating it atomically if
+    /// absent. Retries briefly if `WouldBlock` came only from a transient `LOCK_SH` peek.
+    fn lock_persistent(&self, target: &Path, label: &str) -> io::Result<Option<FileName>> {
+        loop {
+            match open_readonly_nofollow(target) {
+                Ok(file) => {
+                    if !file.metadata()?.is_file() {
+                        return Err(io::Error::other(format!("{label} is not a regular file")));
+                    }
+                    if try_lock_ex(&file)? {
+                        return Ok(Some(FileName { file, path: None }));
+                    }
+                    if try_lock_sh(&file)? {
+                        let _ = file.unlock();
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+
+            let (tmp_path, file) = self.create_temp_locked()?;
+            let mut tmp_guard = TempGuard(Some(tmp_path.clone()));
+            match std::fs::hard_link(&tmp_path, target) {
+                Ok(()) => {
+                    tmp_guard.remove();
+                    return Ok(Some(FileName { file, path: None }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Create and exclusively lock a hidden temporary file in `self.dir`, retrying on
+    /// `AlreadyExists` in case a prior SIGKILLed process with a reused PID left one behind.
+    fn create_temp_locked(&self) -> io::Result<(PathBuf, File)> {
+        let (tmp_path, file) = loop {
+            let candidate = self
+                .dir
+                .join(format!(".tmp.{}.{}", std::process::id(), next_tmp()));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut guard = TempGuard(Some(tmp_path.clone()));
+        let _ = file.set_permissions(Permissions::from_mode(0o644));
+        if !try_lock_ex(&file)? {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        guard.0 = None;
+        Ok((tmp_path, file))
+    }
+
     fn list_with(&self, clean_stale: bool) -> io::Result<Vec<String>> {
         let mut live = Vec::new();
+        let mut gc: Option<FileName> = None;
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let file_name = entry.file_name();
@@ -118,14 +185,22 @@ impl Files {
                 )));
             }
             let stem = String::from_utf8_lossy(&bytes[..bytes.len() - LOCK_EXT.len()]);
+            // Never take LOCK_EX on a share file here: holding LOCK_SH excludes LOCK_EX
+            // while still letting concurrent readers see the file as unlocked (stale),
+            // and `.gc.lock` ensures at most one cleaner unlinks stale files at a time.
             if try_lock_sh(&file)? {
-                let _ = file.unlock();
-                if clean_stale && stem != "gate" && try_lock_ex(&file).unwrap_or(false) {
-                    if same_inode(&file, &path) {
+                if clean_stale && stem != "gate" {
+                    if gc.is_none() {
+                        gc = self
+                            .lock_persistent(&self.dir.join(GC_LOCK), "share gc lock")
+                            .ok()
+                            .flatten();
+                    }
+                    if gc.is_some() && same_inode(&file, &path) {
                         let _ = std::fs::remove_file(&path);
                     }
-                    let _ = file.unlock();
                 }
+                let _ = file.unlock();
             } else if same_inode(&file, &path) {
                 live.push(decode_stem(&stem));
             }
@@ -138,41 +213,17 @@ impl Names for Files {
     fn bind(&self, name: &str) -> io::Result<Name> {
         let file_name = encode_file(name)?;
         let target = self.dir.join(&file_name);
-        let removable = name != "gate";
-
-        // `gate.lock` is never unlinked, so steady-state checks open and lock it directly.
-        if !removable {
-            match open_readonly_nofollow(&target) {
-                Ok(file) => {
-                    if !file.metadata()?.is_file() {
-                        return Err(io::Error::other("share gate is not a regular file"));
-                    }
-                    if try_lock_ex(&file)? {
-                        return Ok(Box::new(FileName { file, path: None }));
-                    }
-                    return Err(io::ErrorKind::AddrInUse.into());
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        if name == "gate" {
+            return match self.lock_persistent(&target, "share gate")? {
+                Some(held) => Ok(Box::new(held)),
+                None => Err(io::ErrorKind::AddrInUse.into()),
+            };
         }
 
         // Create and exclusively lock a hidden temporary file before publishing it at
         // `target`, so a concurrent `list()` never sees a newly created share unlocked.
-        let tmp_path = self
-            .dir
-            .join(format!(".tmp.{}.{}", std::process::id(), next_tmp()));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)?;
+        let (tmp_path, file) = self.create_temp_locked()?;
         let mut tmp_guard = TempGuard(Some(tmp_path.clone()));
-        let _ = file.set_permissions(Permissions::from_mode(0o644));
-        if !try_lock_ex(&file)? {
-            return Err(io::ErrorKind::AddrInUse.into());
-        }
 
         loop {
             match std::fs::hard_link(&tmp_path, &target) {
@@ -180,7 +231,7 @@ impl Names for Files {
                     tmp_guard.remove();
                     return Ok(Box::new(FileName {
                         file,
-                        path: removable.then_some(target),
+                        path: Some(target),
                     }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -195,12 +246,19 @@ impl Names for Files {
                         )));
                     }
                     if !try_lock_ex(&existing)? {
+                        // A transient `LOCK_SH` from `list()` does not mean a live share;
+                        // a live holder holds `LOCK_EX`, which blocks `try_lock_sh` too.
+                        if try_lock_sh(&existing)? {
+                            let _ = existing.unlock();
+                            std::thread::yield_now();
+                            continue;
+                        }
                         return Err(io::ErrorKind::AddrInUse.into());
                     }
                     if same_inode(&existing, &target) {
                         return Ok(Box::new(FileName {
                             file: existing,
-                            path: removable.then_some(target),
+                            path: Some(target),
                         }));
                     }
                     let _ = existing.unlock();
@@ -217,7 +275,7 @@ impl Names for Files {
 
 struct FileName {
     file: File,
-    /// `Some` for share files removed on drop; `None` for the persistent `gate.lock`.
+    /// `Some` for share files removed on drop; `None` for persistent locks (`gate.lock`, `.gc.lock`).
     path: Option<PathBuf>,
 }
 
@@ -248,9 +306,15 @@ impl Drop for TempGuard {
     }
 }
 
+static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
+
 fn next_tmp() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn peek_tmp() -> u32 {
+    NEXT_TMP.load(Ordering::Relaxed)
 }
 
 fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
@@ -341,6 +405,23 @@ pub(super) fn decode_stem(stem: &str) -> String {
     out
 }
 
+/// Canonicalize `dir`, or its deepest existing ancestor when `dir` does not exist yet.
+/// On macOS this resolves `/var` -> `/private/var` and avoids querying `sandbox_check`
+/// on a nonexistent path (which can report a false denial under an allowed directory).
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn existing_canonical(dir: &Path) -> io::Result<PathBuf> {
+    let mut cur = dir;
+    loop {
+        match std::fs::canonicalize(cur) {
+            Ok(base) => return Ok(base),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                cur = cur.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Whether this process is in a cap's sandbox, whose filter refuses it every name.
 #[cfg(target_os = "linux")]
 pub fn confined() -> bool {
@@ -365,12 +446,12 @@ pub fn confined_in(dir: &Path) -> bool {
     if !confined() {
         return false;
     }
-    match std::fs::canonicalize(dir) {
+    match existing_canonical(dir) {
         Ok(canon) => {
             crate::seatbelt::probe::denies_path(c"file-write-create", &canon).unwrap_or(true)
                 || crate::seatbelt::probe::denies_path(c"file-read-data", &canon).unwrap_or(true)
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
-        Err(_) => crate::seatbelt::probe::denies_path(c"file-read-metadata", dir).unwrap_or(false),
+        Err(_) => false,
     }
 }

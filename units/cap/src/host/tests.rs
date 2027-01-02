@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use super::ask::{BUSY, held};
 use super::entry::Entry;
-use super::names::{Files, Name, Names, decode_stem, encode_file, parse_sockets};
+use super::names::{
+    Files, Name, Names, decode_stem, encode_file, existing_canonical, parse_sockets, peek_tmp,
+};
 use super::room::{Wait, tenths};
 use super::*;
 use crate::{Admitted, SLICED, cap_level};
@@ -1015,4 +1017,164 @@ fn preview_nested_in_and_in_sandbox_share_reflect_lock_files() {
     let file = dir.path().join("regular");
     std::fs::write(&file, b"").unwrap();
     assert!(Host::native_in(file, SETTINGS, || None).is_err());
+}
+
+#[test]
+fn macos_decision_handles_confinement_pooling_and_missing_or_denied_host_file() {
+    use std::path::PathBuf;
+
+    let valid = Some("run/1024/42/0/1000");
+    let invalid = Some("wait/1024/42/0/1000");
+    let shares = PathBuf::from("/shares");
+
+    // POOLED_ENV takes precedence even over invalid or denied host files.
+    for state in [
+        SharesDir::Invalid("bad".into()),
+        SharesDir::Denied("denied".into()),
+        SharesDir::Missing,
+        SharesDir::Set(shares.clone()),
+    ] {
+        assert_eq!(
+            macos_decision(true, state, true, |_| true, None),
+            MacOsDecision::Pooled
+        );
+    }
+
+    // Unconfined: Missing and Unset disable admission; Denied and Invalid fail closed.
+    assert_eq!(
+        macos_decision(false, SharesDir::Missing, false, |_| false, None),
+        MacOsDecision::Unset
+    );
+    assert_eq!(
+        macos_decision(false, SharesDir::Unset, false, |_| false, None),
+        MacOsDecision::Unset
+    );
+    assert!(matches!(
+        macos_decision(
+            false,
+            SharesDir::Denied("perm".into()),
+            false,
+            |_| false,
+            valid
+        ),
+        MacOsDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        macos_decision(
+            false,
+            SharesDir::Invalid("bad".into()),
+            false,
+            |_| false,
+            valid
+        ),
+        MacOsDecision::Invalid(_)
+    ));
+
+    // Confined with hidden (Missing) or denied (Denied) host file: require valid outer share.
+    for state in [SharesDir::Missing, SharesDir::Denied("perm".into())] {
+        assert_eq!(
+            macos_decision(false, state, true, |_| true, valid),
+            MacOsDecision::InsideSandbox
+        );
+    }
+    for share in [None, invalid] {
+        assert!(matches!(
+            macos_decision(false, SharesDir::Missing, true, |_| true, share),
+            MacOsDecision::SandboxRefused(_)
+        ));
+        assert!(matches!(
+            macos_decision(
+                false,
+                SharesDir::Denied("perm".into()),
+                true,
+                |_| true,
+                share
+            ),
+            MacOsDecision::SandboxRefused(_)
+        ));
+    }
+
+    // Confined with readable host file where shares_dir is unset: nested share stays inside-sandbox,
+    // unshared stays unset.
+    assert_eq!(
+        macos_decision(false, SharesDir::Unset, true, |_| true, valid),
+        MacOsDecision::InsideSandbox
+    );
+    assert_eq!(
+        macos_decision(false, SharesDir::Unset, true, |_| true, None),
+        MacOsDecision::Unset
+    );
+
+    // Set shares_dir: accessible dir runs active admission; denied dir requires valid outer share.
+    assert_eq!(
+        macos_decision(false, SharesDir::Set(shares.clone()), true, |_| false, None),
+        MacOsDecision::Active(shares.clone())
+    );
+    assert_eq!(
+        macos_decision(false, SharesDir::Set(shares.clone()), true, |_| true, valid),
+        MacOsDecision::InsideSandbox
+    );
+    assert!(matches!(
+        macos_decision(false, SharesDir::Set(shares), true, |_| true, None),
+        MacOsDecision::SandboxRefused(_)
+    ));
+}
+
+#[test]
+fn stale_cleanup_never_resurrects_dead_share_and_retries_temp_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path());
+
+    // Simulate another cleaner holding LOCK_SH on a stale share file: concurrent list and
+    // list_readonly must still treat it as dead (not live).
+    let stale_path = dir.path().join(encode_file("run/100/7/0/10").unwrap());
+    std::fs::write(&stale_path, b"").unwrap();
+    let reader = std::fs::File::open(&stale_path).unwrap();
+    reader.try_lock_shared().unwrap();
+    assert!(files.list_readonly().unwrap().is_empty());
+    // While `.gc.lock` is held by another cleaner, list() still sees the share as dead and
+    // skips cleanup without blocking.
+    let gc_path = dir.path().join(".gc.lock");
+    let gc = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&gc_path)
+        .unwrap();
+    gc.try_lock().unwrap();
+    assert!(files.list().unwrap().is_empty());
+    assert!(stale_path.exists());
+    drop(gc);
+    drop(reader);
+    // Once uncontended, list() cleans up the stale share.
+    assert!(files.list().unwrap().is_empty());
+    assert!(!stale_path.exists());
+
+    // Pre-existing `.tmp.<pid>.<n>` leftovers from a reused PID must not fail bind().
+    let pid = std::process::id();
+    let base = peek_tmp();
+    for offset in 0..64 {
+        let path = dir
+            .path()
+            .join(format!(".tmp.{pid}.{}", base.wrapping_add(offset)));
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path);
+    }
+    let held = files.bind("run/200/8/0/20").unwrap();
+    assert_eq!(files.list().unwrap(), ["run/200/8/0/20"]);
+    drop(held);
+
+    // existing_canonical resolves symlinked parent of a missing leaf directory.
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let missing = link.join("missing/nested");
+    assert_eq!(
+        existing_canonical(&missing).unwrap(),
+        real.canonicalize().unwrap()
+    );
 }

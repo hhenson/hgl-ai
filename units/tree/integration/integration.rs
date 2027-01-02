@@ -346,6 +346,86 @@ fn one_place_across_turns_and_builds() {
     );
 }
 
+#[test]
+fn set_branch_request_mends_active_holders_copy_and_keeps_claim() {
+    let f = Fixture::new();
+    let mut wrong = make();
+    wrong["create"]["branch"] = "q12-assign".into();
+    let made = f.ok(&["make"], wrong);
+    let root = dir(&made);
+    assert_eq!(made["file"]["branch"], "q12-assign");
+
+    // Existing copy on a wrong branch still refuses `make` with a differing `create.branch`
+    // (`checkout.rs` BranchBlocked), while opening without `create.branch` gives the copy so
+    // round end can mend it while holding its claim.
+    f.free(KEY, turn("impl"));
+    let mut claimed_make = make();
+    claimed_make["create"]["branch"] = "v3/q12-task".into();
+    f.err(&["make"], claimed_make.clone(), "not-clean");
+    let opened = f.ok(&["make"], make());
+    assert_eq!(opened["reused"], true);
+    assert_eq!(opened["file"]["branch"], "q12-assign");
+
+    // Round end pushes to the claimed branch and switches the clean copy to it while still holding the claim.
+    f.git
+        .run(&root.join("src"), ["checkout", "-b", "v3/q12-task"])
+        .unwrap();
+    f.git
+        .run(&root.join("src"), ["push", "origin", "v3/q12-task"])
+        .unwrap();
+
+    // Direct CLI, omitted user, and a different user are all refused `in-use` with `holder`.
+    let active = turn("impl");
+    let (code, direct) = f.call(&["set-branch", KEY, "v3/q12-task"], Value::Null);
+    assert_eq!(
+        (code, &direct["code"], &direct["holder"]),
+        (1, &json!("in-use"), &active)
+    );
+    let (code, omitted) = f.call(
+        &["set-branch"],
+        json!({"key": KEY, "branch": "v3/q12-task"}),
+    );
+    assert_eq!(
+        (code, &omitted["code"], &omitted["holder"]),
+        (1, &json!("in-use"), &active)
+    );
+    let (code, other) = f.call(
+        &["set-branch"],
+        json!({"key": KEY, "branch": "v3/q12-task", "user": turn("review")}),
+    );
+    assert_eq!(
+        (code, &other["code"], &other["holder"]),
+        (1, &json!("in-use"), &active)
+    );
+
+    // Dirty checkout refuses `not-clean` even for the active holder, and keeps the claim.
+    let draft = root.join("src/draft");
+    fs::write(&draft, "draft").unwrap();
+    f.err(
+        &["set-branch"],
+        json!({"key": KEY, "branch": "v3/q12-task", "user": active}),
+        "not-clean",
+    );
+    fs::remove_file(draft).unwrap();
+    assert_eq!(f.ok(&["list", "--no-size"], Value::Null)[0]["user"], active);
+
+    // Active holder succeeds, registers the claimed branch, and keeps its claim throughout.
+    let set = f.ok(
+        &["set-branch"],
+        json!({"key": KEY, "branch": "v3/q12-task", "user": active}),
+    );
+    assert_eq!(set, json!({"key": KEY, "branch": "v3/q12-task"}));
+    let listed = f.ok(&["list", "--no-size"], Value::Null);
+    assert_eq!(listed[0]["branch"], "v3/q12-task");
+    assert_eq!(listed[0]["user"], active);
+    assert_eq!(f.free(KEY, active), true);
+
+    // Subsequent `make` with the claimed `create.branch` now succeeds directly.
+    let after = f.ok(&["make"], claimed_make);
+    assert_eq!(after["reused"], true);
+    assert_eq!(after["file"]["branch"], "v3/q12-task");
+}
+
 /// hgl-ai#3756: a shared clone stores the host file's `clone_url`, so a fetch in a task
 /// tree with no global Git configuration reads the forge, also after the clone held
 /// another address.
@@ -2260,6 +2340,58 @@ fn a_removed_place_is_opened_again_by_hand_and_the_record_stays() {
     let record = &mark["opened"][0];
     assert_eq!(record["reason"], REOPEN[3]);
     assert_eq!(record["at"], opened["opened_at"]);
+    assert_eq!(record["branch"], "topic");
+    assert_eq!(record["after"]["result"]["branch"], "topic");
+}
+
+#[test]
+fn reopen_with_branch_starts_reopened_copy_on_claimed_branch() {
+    let f = Fixture::new();
+    // Create the forge's claimed branch with a distinct commit from the stale branch.
+    f.git
+        .run(&f.seed, ["checkout", "-b", "v3/q12-task", "main"])
+        .unwrap();
+    let claimed_head = commit(&f.git, &f.seed, "claimed", "claimed work", "claimed");
+    f.git
+        .run(&f.seed, ["push", "origin", "v3/q12-task"])
+        .unwrap();
+
+    // Make and remove the copy on the stale branch `topic`.
+    let path = f.topic();
+    f.free(KEY, turn("impl"));
+    let gone = f.ok(&["remove", KEY], Value::Null);
+    assert_eq!(gone["branch"], "topic");
+
+    // Reopen with `--branch v3/q12-task` records and returns the claimed branch.
+    let opened = f.ok(
+        &[
+            "reopen",
+            KEY,
+            "--reason",
+            "use forge claimed branch",
+            "--branch",
+            "v3/q12-task",
+        ],
+        Value::Null,
+    );
+    assert_eq!(opened["branch"], "v3/q12-task");
+    assert_eq!(opened["life"], 0);
+
+    // Next `make` (even without `create.branch`) starts directly on `v3/q12-task` at its tip.
+    let made = f.ok(&["make"], make());
+    assert_eq!(made["reused"], false);
+    assert_eq!(made["file"]["branch"], "v3/q12-task");
+    assert_eq!(f.head(&path), claimed_head);
+    f.free(KEY, turn("impl"));
+
+    // Next removal keeps the claimed branch and preserves the opening history + prior mark branch.
+    let gone2 = f.ok(&["remove", KEY], Value::Null);
+    assert_eq!(gone2["branch"], "v3/q12-task");
+    let mark = fs::read(f.root.join("work/.tasks/.removed-demo-12")).unwrap();
+    let mark: Value = serde_json::from_slice(&mark).unwrap();
+    let record = &mark["opened"][0];
+    assert_eq!(record["reason"], "use forge claimed branch");
+    assert_eq!(record["branch"], "v3/q12-task");
     assert_eq!(record["after"]["result"]["branch"], "topic");
 }
 

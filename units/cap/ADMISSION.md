@@ -37,6 +37,6 @@ holds them all. Where the outer one has no slice (including unconfined runs on m
 inner one takes a share at once or is refused (125). In a sandbox it can take none: on
 Linux it runs only if its cgroup is in the slice of a cap with a share, else it is refused,
 also where some other memory limit holds it; on macOS inside Seatbelt where `shares_dir`
-is denied, it runs under the outer admitted cap's share (`HGL_AI_CAP_SHARE`), else it is
-refused. A step that the pool of v2's builder admitted (`HGL_AI_STEP_POOLED`) asks for
-nothing, as in v2.
+is denied or the host file is hidden or denied, it runs under the outer admitted cap's
+share (`HGL_AI_CAP_SHARE`), else it is refused. A step that the pool of v2's builder
+admitted (`HGL_AI_STEP_POOLED`) asks for nothing, as in v2.

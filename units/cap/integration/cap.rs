@@ -1024,13 +1024,15 @@ fn killed_cap_frees_share(space: &str) {
 fn a_killed_cap_frees_its_share_of_the_host() {
     let dir = tempfile::tempdir().unwrap();
     killed_cap_frees_share(dir.path().to_str().unwrap());
-    // Stale lock file from the SIGKILLed holder was cleaned up; only gate.lock may remain.
+    // Stale lock file from the SIGKILLed holder was cleaned up; only persistent locks may remain.
     let entries: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        entries.iter().all(|name| name == "gate.lock"),
+        entries
+            .iter()
+            .all(|name| matches!(name.as_str(), "gate.lock" | ".gc.lock")),
         "leftover lock files: {entries:?}"
     );
     #[cfg(target_os = "linux")]
