@@ -60,8 +60,8 @@ pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, Draft, Envelope, EnvelopeSeat,
-    EventStep, EventsFence, Held, HeldDocs, Hub, HubError, Malformed, Message, NoteInbox, Place,
-    ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
+    EventStep, EventsFence, Held, HeldDocs, Hub, HubError, KeyPart, Malformed, Message, NoteInbox,
+    Place, ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
     UnreadDoc, key_token, read_key_token,
 };
 pub use lease::{
