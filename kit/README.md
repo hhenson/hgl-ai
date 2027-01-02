@@ -141,15 +141,19 @@ the publish.
 
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
-On NATS, `doc_keys` uses a filtered, headers-only consumer for the last
-message of each subject. It pulls at most 256 headers at a time. If the
-server refuses the size, it halves the request on the same consumer.
+On NATS, `doc_keys` takes a small place from one direct batch. For any other it
+uses a filtered, headers-only consumer for the last message of each subject. It
+pulls at most 256 headers at a time. If the server refuses the size, it halves
+the request on the same consumer.
 Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
-`NatsHub::with_key_listing_limit`. Exceeding it fails the listing. Where a prefix can
-outgrow it, call `Hub::doc_keys_from(prefix, from)`: it gives the first names that the
-budget has room for, and in `next` where to ask again. Each part reads all headers under
-the prefix once more. A hub around another has to pass the call on.
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing, whichever way
+the names come, as soon as they are too many. Split reads (below) also count the
+deleted names that `STREAM.INFO` lists under the prefix. Where a prefix can
+outgrow the budget, call `Hub::doc_keys_from(prefix, from)`: it gives the first names
+that the budget has room for, and in `next` where to ask again. Each part reads all
+headers under the prefix once more, always with a reader: an identity that is refused
+one gets no parts. A hub around another has to pass the call on.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
@@ -158,10 +162,29 @@ read rights. A narrower grant keeps its filtered reader.
 
 A wildcard matching over 1,024 subjects gets a 413. The kit asks for 4 MiB
 per batch. The server otherwise uses `max_pending` (64 MiB by default).
-At either limit the kit starts over with a `STREAM.INFO` subject list and
+At either limit `doc_list` starts over with a `STREAM.INFO` subject list and
 reads each piece at its `up_to_seq`. The bucket must retain those revisions.
 The stream creation time and connection generation must hold throughout.
 An incomplete batch is retried from scratch or fails.
+
+`doc_keys` first asks for one batch, values included, and takes the names from a complete
+reply. Where the reply is partial it drops what came and starts over with a reader that
+gives headers only. It does the same where the batch fails or gets no answer in 10 s. A 413
+past 1,024 subjects brings no value. The reader costs the hub a look through the bucket,
+which is why a small place does not use one. An identity that is refused the reader goes on
+with the split reads of `doc_list`, which bring each value.
+The kit keeps that refusal for the connection and for the filter of that reader alone.
+
+`[kit] names_bytes` limits that first batch. The server also sends the value that crosses
+the limit, and a reply that ends with it is complete. So a large place can bring up to the
+limit and one value more before the reader starts.
+
+```toml
+[kit]
+names_bytes = 4194304   # the default; a whole number from 1 to 4194304
+```
+
+Each listing reads the setting again. A bad value keeps the last good one.
 
 When the server or the identity refuses batching, the kit warns once per
 refused subject and uses a consumer. A refusal of `STREAM.INFO` affects
