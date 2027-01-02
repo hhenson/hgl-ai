@@ -318,6 +318,9 @@ impl Rules {
                 rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
             }
         }
+        for granted in &opts.grant_read {
+            rules.grant_fd(&granted.file, LANDLOCK_ACCESS_FS_READ_FILE)?;
+        }
         // Grant the directories that were checked. A swapped parent must not
         // redirect either kind.
         for root in &opts.writable {
