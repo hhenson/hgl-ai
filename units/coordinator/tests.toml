@@ -3,7 +3,6 @@ unit = "coordinator"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tar -xf artifacts/compile/coordinator-tests.tar && cd units/coordinator && tests/lib && tests/unit"
 parser = "cargo"
 needs = ["tool:tar"]

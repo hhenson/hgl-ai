@@ -3,7 +3,6 @@ unit = "forge"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_forge"
 time = "10m"
 memcap_gb = 24
