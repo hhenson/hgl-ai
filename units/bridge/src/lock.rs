@@ -50,7 +50,7 @@ pub struct Locks {
 
 enum OwnLock {
     Exclusive(FileLock),
-    Shared(SharedLock),
+    Shared { _held: SharedLock },
 }
 
 impl From<FileLock> for OwnLock {
@@ -61,7 +61,7 @@ impl From<FileLock> for OwnLock {
 
 impl From<SharedLock> for OwnLock {
     fn from(lock: SharedLock) -> Self {
-        Self::Shared(lock)
+        Self::Shared { _held: lock }
     }
 }
 

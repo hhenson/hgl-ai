@@ -33,7 +33,7 @@ pub(super) async fn lock(
     service::check_identity(&**hub, &opts.host)?;
     let shown = tuning::Shown::default();
     shown.set(opts.tuning, None);
-    let link = outage::Link::new(hub.clone(), shown.clone());
+    let link = outage::Link::new(hub.clone(), shown.clone()).standby();
     let unit = Standby {
         shown,
         programs: program::Programs::of(opts),
@@ -59,6 +59,11 @@ pub(super) async fn lock(
             anyhow::bail!("the standby stopped")
         }
     };
+    // A stop that came with the takeover must not wait for a change in the service's status.
+    if futures::FutureExt::now_or_never(&mut stop).is_some() {
+        running.stop_unless(std::future::ready(())).await;
+        return Ok(None);
+    }
     // The next service of this process starts once this one is idle, or a stop ends both.
     match running.stop_unless(&mut stop).await {
         Some(ended) => ended?,

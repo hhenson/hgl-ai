@@ -63,9 +63,12 @@ base already has passes:
 - `version-limit` (`units`): a change adds no version of an id while all `unit.toml`
   together name more than two. `version-exceptions.tsv` has the exceptions: an id and
   every version it may stand in, and no other.
-- `reader-behind` (`units`): a unit that provides a newer version in place of `v<N>` waits
-  until each unit that consumes `v<N>` also consumes a version that it still provides. Whether
-  those readers are installed is Deploy's to ask.
+- `reader-behind` (`units`): a unit that adds a newer version of an id (whether or not it
+  keeps older versions in `provides`) waits until each unit that consumes an older version
+  also consumes the new version; dropping a version in favor of a newer one also waits until
+  each consumer takes a remaining version. For a request, command or override, which the
+  provider accepts, adding a newer version alongside an old one passes until the old version
+  is dropped. Whether those readers are installed is Deploy's to ask.
 
 `units` takes its base from `--base REV`, else from the merge base with `origin/main` or
 `main`. Where git finds none, as in a shallow clone, it says that it compared no versions and

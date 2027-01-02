@@ -4456,3 +4456,109 @@ async fn judge_repository_configuration_drives_checks_plans_and_train_merges() {
     assert_eq!(*site.script.merge_repos.lock().unwrap(), ["second"]);
     assert!(site.worker.lane.free_owned(FIRST).unwrap());
 }
+
+/// hgl-ai#8782: built-in `checks-units` compares against the prepared base rather than
+/// a moving `origin/main`, and pre-fix judged Ready keys do not answer a gate.
+#[tokio::test(start_paused = true)]
+async fn built_in_checks_units_uses_prepared_base_and_invalidates_unbased_ready_keys() {
+    use crate::lane::scripted::MAIN;
+    use crate::unit::HOME;
+    use sha2::{Digest, Sha256};
+
+    const STAGED: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const MOVED: &str = "1111111111111111111111111111111111111111";
+    const COMPILE: &str = "[[step]]\nname='compile'\nrun='cargo test --no-run --message-format=json'\nparser='cargo'\n";
+
+    for (purpose, base, compile_only, expected_base) in [
+        ("ready", Some(STAGED), false, STAGED),
+        ("ready", None, false, MAIN),
+        ("gate", Some(STAGED), false, STAGED),
+        ("gate", Some(STAGED), true, STAGED),
+        ("artifact", None, false, HEAD),
+    ] {
+        let site = Site::with_unit("demo", COMPILE, None, |_| {}).await;
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
+        }
+        let mut body = json!({
+            "repo": HOME, "unit": "demo", "head": HEAD, "purpose": purpose, "issue": 12
+        });
+        if let Some(base) = base {
+            body["base"] = base.into();
+        }
+        if compile_only {
+            body["compile_only"] = json!({"quick_steps": ["checks-units"]});
+        }
+        let mut record = json!({
+            "id": FIRST, "repo": HOME, "unit": "demo", "head": HEAD,
+            "purpose": purpose, "issue": 12,
+            "asked": {"request": {
+                "env": {"about": {"issue": 12}},
+                "body": body
+            }}
+        });
+        if let Some(base) = base {
+            if purpose == "ready" {
+                record["ready_main"] = base.into();
+            } else {
+                record["base"] = base.into();
+            }
+        }
+        let prepared = site
+            .worker
+            .lane
+            .prepare(&record, &[], &Cancel::default())
+            .unwrap();
+        // Another task advances origin/main after preparation; the prepared command stays pinned.
+        *site.script.main.lock().unwrap() = Some(MOVED);
+        let units = prepared
+            .recipe
+            .steps
+            .iter()
+            .find(|s| s.name == "checks-units")
+            .expect("checks-units step");
+        assert_eq!(
+            units.run_for(site.worker.lane.exec.platform()),
+            Some(format!("\"$HGL_AI_CHECKS\" units --base {expected_base}").as_str()),
+            "{purpose} base={base:?} compile_only={compile_only}"
+        );
+        assert!(site.worker.lane.free_owned(FIRST).unwrap());
+    }
+
+    // A Ready pass recorded before checks-units took --base must not answer a gate.
+    let site = Site::with_unit("demo", COMPILE, None, |_| {}).await;
+    let lane = &site.worker.lane;
+    let installed = lane.installed_checks(HOME).unwrap();
+    let checks = lane.checks_choice(installed.as_ref(), &[]);
+    assert!(!checks.is_null());
+    let ready = json!({"repo": HOME, "unit": "demo", "head": HEAD, "purpose": "ready"});
+    let input = lane.ready_input(&ready, MAIN, &checks).unwrap();
+    let pre_fix = hex::encode(Sha256::digest(json!(["ready.v7", input]).to_string()));
+    let current = lane.ready_key(&ready, MAIN, &checks).unwrap();
+    assert_ne!(pre_fix, current);
+
+    std::fs::create_dir_all(lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+    let mut gate = record(SECOND, "running");
+    gate["repo"] = HOME.into();
+    gate["purpose"] = "gate".into();
+    gate["head"] = HEAD.into();
+    gate["base"] = MAIN.into();
+    gate["asked"] = json!({"request":{"body":{
+        "repo": HOME, "unit": "demo", "head": HEAD, "base": MAIN, "purpose": "gate"
+    }}});
+    let name = key(FIRST);
+    for (stored, answers) in [(pre_fix, false), (current, true)] {
+        let mut proof = record(FIRST, "pass");
+        proof["repo"] = HOME.into();
+        proof["head"] = HEAD.into();
+        proof["ready_key"] = stored.into();
+        owner::replace(site.h.as_ref(), &name, proof).await.unwrap();
+        let answer = site
+            .worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .unwrap();
+        assert_eq!(answer.is_some(), answers);
+    }
+}
