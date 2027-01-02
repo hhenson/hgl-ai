@@ -1528,6 +1528,7 @@ mod tests {
         for branch in [
             json!({"required": ["target"]}),
             json!({"properties": {"target": {"items": {"required": ["a"]}}}}),
+            json!({"properties": {"target": {"items": {"default": {"b": 0}}}}}),
             // It names the field of another object.
             json!({"required": ["b"]}),
             json!({"properties": {"kind": {"required": ["b"]}}}),
@@ -1831,7 +1832,7 @@ mod tests {
         // Branches that overlapped before and accept no more are as they were.
         let before = json!([{"required": ["k"]}, {"properties": {"k": {"maxLength": 3}}}]);
         let after = json!([
-            {"required": ["k"], "description": "told"},
+            {"required": ["k"], "description": "told", "default": {"k": "x"}},
             {"properties": {"k": {"maxLength": 3}, "new": {}}}
         ]);
         assert!(!second_match(&old, before, after));
