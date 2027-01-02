@@ -70,12 +70,16 @@ impl TurnOut {
         }
     }
 
-    /// The end of a turn that gave no result. Of the errors only that of a command that
-    /// did not start is stated: another can quote what the command said.
+    /// The end of a turn that gave no result. Of the errors only these are stated: that of a
+    /// command that did not start, and what roles itself gave as the error of one that failed.
+    /// Another can quote what the command said.
     pub fn crashed(error: &anyhow::Error) -> Self {
         let mut out = Self::failed("crashed");
         if let Some(why) = error.downcast_ref::<NotStarted>() {
             out.diagnostics.insert("error".into(), why.stated());
+        } else if let Some(Failed { why: Some(_) }) = error.downcast_ref() {
+            let why = error.to_string();
+            out.diagnostics.insert("error".into(), json!(why));
         }
         out
     }
@@ -166,6 +170,42 @@ impl std::fmt::Display for NotStarted {
 }
 
 impl std::error::Error for NotStarted {}
+
+/// The command of a turn exited with a failure.
+#[derive(Debug)]
+struct Failed {
+    /// The `error` of its last line, fit for the log and for the end of the turn. None where
+    /// it gave none.
+    why: Option<String>,
+}
+
+impl Failed {
+    const TEXT: &str = "roles turn failed";
+
+    /// `said` is the last line of the command, where it printed one.
+    fn new(said: Option<&Value>) -> Self {
+        let why = said.and_then(|said| said["error"].as_str()).map(str::trim);
+        // With the text before it, within what the contract gives the event's `error`.
+        let most = 512 - Self::TEXT.len() - ": ".len();
+        Self {
+            why: why
+                .filter(|why| !why.is_empty())
+                .map(|why| kit::redact::single_line(why, most)),
+        }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::TEXT)?;
+        match &self.why {
+            Some(why) => write!(f, ": {why}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// Why a turn that waited for its command to start runs none.
 #[derive(Debug, PartialEq)]
@@ -629,7 +669,9 @@ async fn run_command(
         }
     }
     drop(input);
-    ensure!(child.wait().await?.success(), "roles turn failed");
+    if !child.wait().await?.success() {
+        return Err(Failed::new(result.as_ref().map(|(said, _)| said)).into());
+    }
     let (result, last_message) = result.context("no result")?;
     check_result(job, handler, &result)?;
     Ok((result, last_message))
@@ -852,6 +894,48 @@ mod tests {
         assert!(text.contains("request file"), "{text}");
         assert!(text.contains("permission denied"), "{text}");
         assert!(!text.contains(&secret), "{text}");
+    }
+
+    /// hgl-ai#8587: the reason that roles gives is in the end of the turn, in the words of the
+    /// log. Without one the end states none, and no reader counts it as the same one again.
+    #[test]
+    fn a_failed_command_states_the_error_that_it_printed() {
+        let bus = Bus::test_bus();
+        let now = bus.hub.clock().now();
+        let turn = json!({"started_at":"20261231T183000Z",
+            "start":{"phase":"started","id":"20261231T183000Z-host-a-review-1","host":"host-a",
+                "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
+                "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
+                "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
+        let end = |said: Option<Value>| {
+            let error = anyhow::Error::from(Failed::new(said.as_ref()));
+            let end = TurnOut::crashed(&error).end_event(&turn, now).unwrap();
+            bus.check("evt.bridge.turn.v3", &end).unwrap();
+            assert_eq!(end["ending"], json!({"kind":"crashed"}));
+            (error.to_string(), end.get("error").cloned())
+        };
+        let (logged, stated) = end(Some(json!({"error":"no room\nfor the tree"})));
+        assert_eq!(logged, r"roles turn failed: no room\nfor the tree");
+        assert_eq!(stated, Some(json!(logged)));
+
+        // A secret is masked before the text is cut, also where the cut is within it.
+        let secret = format!("ghp_{}", "a1".repeat(18));
+        for before in [0, 470] {
+            let text = format!("{} token={secret} {}", "x".repeat(before), "é".repeat(600));
+            let (logged, stated) = end(Some(json!({"error":text})));
+            assert!(!logged.contains("ghp_"), "{logged}");
+            assert!(logged.len() <= 512, "{logged}");
+            assert_eq!(stated, Some(json!(logged)));
+        }
+
+        for said in [
+            None,
+            Some(json!({"outcome":"clean"})),
+            Some(json!({"error":7})),
+            Some(json!({"error":" \n"})),
+        ] {
+            assert_eq!(end(said), ("roles turn failed".into(), None));
+        }
     }
 
     fn not_started(code: i32) -> NotStarted {

@@ -438,7 +438,7 @@ fn not_started(hub: &MemoryHub) -> Option<String> {
 }
 
 /// The failure reason where a turn crashed with no command result (either the command did
-/// not start or it exited without giving a result).
+/// not start or it exited without giving a result). One that exited can have said why.
 fn turn_crashed(hub: &MemoryHub) -> Option<String> {
     not_started(hub).or_else(|| {
         let stored = hub.stored().into_iter();
@@ -446,11 +446,15 @@ fn turn_crashed(hub: &MemoryHub) -> Option<String> {
             let Ok(turn) = turn.decode() else {
                 continue;
             };
-            if turn.body["phase"] == "failed"
-                && turn.body["ending"] == json!({"kind": "crashed"})
-                && turn.body.get("error").is_none()
-            {
-                return Some(format!("turn {} crashed with no result", turn.body["id"]));
+            if turn.body["phase"] == "failed" && turn.body["ending"] == json!({"kind": "crashed"}) {
+                let id = &turn.body["id"];
+                match turn.body.get("error").map(Value::as_str) {
+                    None => return Some(format!("turn {id} crashed with no result")),
+                    Some(Some(error)) if error.starts_with("roles turn failed") => {
+                        return Some(format!("turn {id} crashed with no result: {error}"));
+                    }
+                    Some(_) => {}
+                }
             }
         }
         None
