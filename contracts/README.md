@@ -1985,7 +1985,15 @@ producer for compile ahead.
    packing, built-in checks or test steps. A producer may itself emit an
    archive. Require neither a test inventory nor a release plan.
    In `group-build-only.json` the train runs `generate` then `build`.
-   The four `build-only.json` examples show the corresponding exchange.
+   The `build-only.json` examples of `req.builder.compile.v1`,
+   `evt.builder.compiled.v1`, `doc.builder.compile-receipt.v1` and
+   `landing-attempt.v8` pair with
+   `doc.builder.compile.v1.examples/ok/with-publish-bound.json` at
+   revision 870 (`after` 4000, original `seq` 4001) to show the
+   corresponding passing exchange. Keep the published
+   `doc.builder.compile.v1.examples/ok/build-only.json` unchanged as
+   readable legacy data without `publish_bound`, which cannot prove a
+   compile gate.
 
 Only the lander sends the request. Bind `env.about` to the repository,
 tip, last PR and its task as for a train build. Use the ordinary build
@@ -2063,7 +2071,10 @@ EVT sequence across EVT retention gaps (#8726). Together with create-only
   - If an interior deletion precedes any match, or `created != C`, or
     `first_seq > floor + 1`, or `publish_bound` is absent, create the
     receipt with `status: "unproved"` and a concise `reason`; never
-    certify `proved`.
+    certify `proved`. If `publish` returned `duplicate: true`, confirm
+    the exact saved event is retained in EVT before settling delivery
+    (keeping delivery pending to retry with the same `env.id` if the
+    duplicate place was deleted).
   - Otherwise let `S_orig` be the earliest match in `(floor, S]` with
     `(floor, S_orig]` intact. Verify exact stored event equality
     (`env.fixed()` and `body` equal) at `S_orig` and at every subsequent
@@ -2088,16 +2099,22 @@ EVT sequence across EVT retention gaps (#8726). Together with create-only
     permanently `unproved` (never overwrite or delete it). While terminal
     delivery has not yet been confirmed, ensure idempotent delivery of
     the exact saved `evt.builder.compiled.v1` with the same `env.id`
-    (skipping publish if `fetch(event_id)` already finds the exact saved
-    event retained, else publishing with the same `env.id`, and alarming
-    on conflicting content) before settling recovery so state always
-    clears progress (`design/v3/3-contracts.md`, What holds for every
-    contract, points 5 and 7).
+    before settling recovery so state always clears progress
+    (`design/v3/3-contracts.md`, What holds for every contract, points 5
+    and 7): skip publish only if `fetch(event_id)` already finds the
+    exact saved event retained (alarming on conflicting content);
+    otherwise publish with the same `env.id`. If `publish` returns
+    `duplicate: true`, confirm via `read_at(place)` (or `fetch(event_id)`)
+    that the exact saved event is actually retained in EVT (alarming on
+    conflicting content); a duplicate acknowledgement for a deleted place
+    stores no event, so if missing, do not settle—keep delivery pending
+    and retry with the same `env.id`, leaving the receipt permanently
+    `unproved`.
   - If the receipt is absent, retry on transient hub errors without
     writing any receipt. If `publish_bound` is absent, EVT `created`
     differs from `publish_bound.created`, or `first_seq > floor + 1`,
-    create the `unproved` receipt first, then ensure idempotent delivery
-    of the saved event with the same `env.id` before settling recovery.
+    create the `unproved` receipt first, then run the `unproved` delivery
+    confirmation above before settling recovery.
     Otherwise scan `evt.builder.compiled` from `floor + 1` through `tail`
     in ascending order checking for interior deletions:
     1. If `env.id == event_id` or `body.job.id == job_id` is found at
@@ -2105,13 +2122,16 @@ EVT sequence across EVT retention gaps (#8726). Together with create-only
        match/conflict check and `proved` receipt creation at `S_orig`
        above without republishing, then settle recovery.
     2. If an interior deletion precedes any match, create the `unproved`
-       receipt first, then ensure idempotent delivery of the saved event
-       with the same `env.id` before settling recovery.
+       receipt first, then run the `unproved` delivery confirmation
+       above before settling recovery.
     3. If the scan reaches `tail` with no match and `(floor, tail]`
        intact, publish the exact saved event with the same `env.id` to
-       obtain `S` and certify `S` by the single rule above (writing
-       `proved` at `S_orig`, or `unproved` if continuity or coverage
-       broke), then settle recovery.
+       obtain `S` and certify `S` by the single rule above. Settle
+       recovery once `proved` is written at `S_orig`; if certification
+       writes `unproved`, settle only after confirming a non-duplicate
+       store or retained exact event for a `duplicate: true` reply
+       (keeping delivery pending to retry with the same `env.id` if the
+       duplicate place is missing).
 
 ### Receiver and recovery
 
@@ -2166,14 +2186,19 @@ Replace only the full gate proof as follows.
   `doc.builder.compile.<job_id>` (with matching `publish_bound.created`
   and `seq > publish_bound.after`) prove it is an exact identical replay
   of an event originally published on the same `evt_created` strictly
-  before `C`. A replay can never become the original: for an expired pass at 5
-  (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`), a
-  failure at 7 and an identical replay at 9
+  before `C`. A replay can never become the original: for an expired
+  pass at 5 (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`,
+  job `20261231-120000-aa0005`, event `compiled-train-14-pass-5`, host
+  `lab1`, revision 865), a failure at 7 and an identical replay at 9
   (`landing-attempt.v8.examples/reader-bad/replay-after-failure.json`),
-  citing 9 is refused because the receipt fixes the original at 5 (and if
-  the receipt was lost before 5 expired, `ok/unproved-coverage-lost.json`
-  or an absent receipt also refuses 9). Citing 5 is refused because 5 is
-  unretained and 7 supersedes it.
+  citing 9 is refused because the receipt fixes the original at 5. If
+  the receipt was lost before 5 expired, citing 9 is likewise refused
+  either when the receipt is absent or when it is replaced by a matching
+  `unproved` receipt for the same job, event `compiled-train-14-pass-5`,
+  host `lab1` and revision 865 (replacing only `status`, `evt_created`
+  and `seq` in `expired-original.json` with `status: "unproved"` and a
+  `reason`, in the shape of `ok/unproved-coverage-lost.json`). Citing 5
+  is refused because 5 is unretained and 7 supersedes it.
 - Match all routing and job fields including base, tip, Git tree, pair
   (write `aarch64` as `arm64` in the mark), recipe revision and purpose.
   Require pass with exactly the expected ordered passing rows. Reject
