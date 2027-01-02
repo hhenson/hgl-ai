@@ -5,12 +5,16 @@ Use `sh account.sh KIND LOGIN ACTION [SET]` for each account. Copy
 role's `$HOME/golive`. Run there
 as the named role with its own HOME. HUB uses the existing `lib.sh` and
 `values`. BUILD uses `mac.sh` and `mac.values`. SEAT needs `mac.values` too,
-including `REPOS` for its checkouts. Use the running main commit on both hosts.
-Only HUB has an operator key.
+including `REPOS` for its checkouts. Put Mac host, login, peer and expected
+print settings in `values` on HUB and `MAC_AGY_LOGIN`/`MAC_CODEX_LOGIN` in
+`mac.values` on SEAT, or pass them in the environment. Use the running main
+commit on both hosts. Only HUB has an operator key.
 
 ## Add GPT beside Agy on the Mac
 
-1. HUB runs `sh macbridge.sh check`. Note the running commit, repositories,
+1. HUB configures `MAC_HOST`, `MAC_AGY_LOGIN` and `MAC_CODEX_LOGIN` (in
+   `values` or the environment) and runs `sh macbridge.sh check`. Note the
+   running commit, repositories,
    bridge key and current offers. The hub profile must include the Mac in
    `other_hosts`. Keep Agy's key, Git configuration, CLI and login in place.
 2. BUILD runs `sh macbridge.sh build SET` on native arm64. Use the set of
@@ -30,56 +34,61 @@ Only HUB has an operator key.
    `sh macbridge.sh put cred` as SEAT. Feed a read-only Git configuration with
    the forge HTTP extraHeader to `sh macbridge.sh put forge` on stdin. Keep
    keys and headers off command lines and logs.
-4. SEAT runs `sh account.sh codex codex-h-hn-mac192 put < ARM64_CLI`, then
-   `sh account.sh codex codex-h-hn-mac192 check sets/NAME`. Supply a standalone macOS executable.
+4. SEAT runs `sh account.sh codex codex-host-1 put < ARM64_CLI`, then
+   `sh account.sh codex codex-host-1 check sets/NAME`. Supply a standalone macOS executable.
    The version probe uses an empty private home. No package manager is needed.
-5. HUB uses `export ACCOUNT_HOST=mac192` for the following account commands.
-   Run `sh account.sh codex codex-h-hn-mac192 hold` and wait for the Mac to drain (#5684).
+5. HUB uses `export ACCOUNT_HOST=host-1` for the following account commands.
+   Run `sh account.sh codex codex-host-1 hold` and wait for the Mac to drain (#5684).
    Serialize all stage, sign-in and removal commands on this host.
-6. SEAT runs `sh account.sh codex codex-h-hn-mac192 add sets/NAME`. This places the program
+6. SEAT runs `sh account.sh codex codex-host-1 add sets/NAME`. This places the program
    in the seat's `.local/bin`, stages both adaptors and leaves a running
    bridge in place. If the bridge binary differs, use the roll below.
    The owner runs the printed line from their terminal on the Mac or via
    `ssh -t`, opens the displayed URL and enters the device code.
 
-       sudo -u SEAT -H env PATH=SEATHOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin SET/bin/install install login codex-h-hn-mac192 --runtime codex --user SEAT
+       sudo -u SEAT -H env PATH=SEATHOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin SET/bin/install install login codex-host-1 --runtime codex --user SEAT
 
-7. HUB runs `sh account.sh codex codex-h-hn-mac192 release` after sign-in, or immediately if the
+7. HUB runs `sh account.sh codex codex-host-1 release` after sign-in, or immediately if the
    owner defers it. Hold again for a retry. Add `--reauth` for a new sign-in.
 8. For this shared account, pipe a fresh SEAT reading into HUB after sign-in
    or reauthentication. Run the pipe from HUB with the Mac's SSH alias and seat
    paths. Both ends need jq. Only the host, login, runtime, print and OS user cross the pipe.
 
-       ssh MAC sudo -n -H -u SEAT sh SEATHOME/golive/account.sh codex codex-h-hn-mac192 reading |
-         sh account.sh codex codex-h-hn-mac192 rules --reading
+       ssh MAC sudo -n -H -u SEAT sh SEATHOME/golive/account.sh codex codex-host-1 reading |
+         sh account.sh codex codex-host-1 rules --reading
 
    The hub keeps one usage record per runtime and print. Linux may have
    reported last. The preview uses those shared windows and the verified Mac
    user. Later previews can use plain `rules` with the existing guarded login.
 9. Check the print, worker count, guards and diff.
-   Run `sh account.sh codex codex-h-hn-mac192 set` only after inspection.
+   Run `sh account.sh codex codex-host-1 set` only after inspection.
    A stale edit stops the sequence. Earlier writes stand. Run `rules` again
    and inspect before retrying. Watch the first review and coding receipts.
    Coding that pushes needs a worker Git identity and write access. Check
    the seat's compiler and tools before assigning builds.
 
-For Agy substitute `agy agy-mac192` for `codex codex-h-hn-mac192` throughout.
+For Agy substitute `agy agy-host-1` for `codex codex-host-1` throughout.
 The owner pastes Google's code with the printed `--pasted` line. For a
 distinct account use plain `rules` in step 8 once the bridge reports it.
 Agy keeps one native login per OS user. Run Agy rules again if a later hub
 edit replaces the peer's review offers.
 
-| Default Mac login | Peer and placement | Expected print | Limits |
+| Mac login setting | Peer setting and placement | Print setting | Default limits |
 | --- | --- | --- | --- |
-| `codex-h-hn-mac192` | `codex-h-hn` in matching GPT offers, including review and impl | `ed531c3480fa` | all, week 98% |
-| `agy-mac192` | `agy-linux192` in Gemini review offers | `906e1adabbc4` | gemini, 5h 97%, week 95% |
+| `MAC_CODEX_LOGIN` (e.g. `codex-host-1`) | `CODEX_LOGIN` in matching GPT offers, including review and impl | `MAC_CODEX_PRINT` or `CODEX_PRINT` | all, week 98% |
+| `MAC_AGY_LOGIN` (e.g. `agy-host-1`) | `AGY_LOGIN` in Gemini review offers | `MAC_AGY_PRINT` | gemini, 5h 97%, week 95% |
 
 Each starts with two workers. The hub uses one guard per distinct matching model.
 Codex can report both `all` windows. A weekly guard needs only `week`.
-Set `MAC_CODEX_5H` to require a five-hour bucket too. Override defaults with
-`MAC_HOST`, `MAC_{AGY,CODEX}_{LOGIN,PRINT,WORKERS,WEEK,5H}`,
-`AGY_LOGIN`, `CODEX_LOGIN` or `AGY_MODEL` (one review model).
-Confirm any print override with the owner. Use the same login names on both sides.
+Set `MAC_CODEX_5H` to require a five-hour bucket too. Configure `MAC_HOST`,
+`MAC_{AGY,CODEX}_{LOGIN,PRINT}`, and optionally `AGY_LOGIN`, `CODEX_LOGIN`,
+`MAC_{AGY,CODEX}_{WORKERS,WEEK,5H}` or `AGY_MODEL` (one review model) in
+`values` on HUB (and `MAC_AGY_LOGIN`, `MAC_CODEX_LOGIN` in `mac.values` on
+SEAT) or in the environment. Environment variables override the settings file.
+`macbridge.sh` requires `MAC_HOST` on HUB and the relevant `MAC_*_LOGIN`
+(and `MAC_*_PRINT` for `rules`); `account.sh KIND LOGIN` selects any login
+without configuring a Mac pair. Confirm every expected print with the owner,
+and use the same login names on both sides.
 
 ## One command for other accounts
 
@@ -95,8 +104,9 @@ support multiple logins per home. The installer enforces native login limits.
   point for a hold and its release.
 - For a Linux login unset `ACCOUNT_HOST`, run `check`, then `add SET` on HUB.
   Use a CLI on the service PATH, an executable `golive/KIND-cli` or an
-  absolute `ACCOUNT_PROGRAM` to link. For `agy-linux192` the expected print
-  defaults to `93d5398435b7` and the Gemini stops to 90% for 5h and 95% for week.
+  absolute `ACCOUNT_PROGRAM` to link. When `AGY_LOGIN` is configured and
+  matches `LOGIN`, `rules` reads `AGY_PRINT` (or `ACCOUNT_PRINT`),
+  `AGY_WORKERS` and `AGY_5H` (default 90%).
   Stage requires checksum entries for the adaptor, manifest, installer,
   roles and commit of the running release. The command holds every seat on
   that host, including the controller. Run `rules` to release and
@@ -170,5 +180,5 @@ No live provider, forge push, NATS or coordinator receipt is involved.
 
 Use `BENCH_INHERITED=1` only inside an existing Seatbelt seat. When cap
 confirms nested profiles are refused, the turns use the outer Seatbelt
-and cap limits. This was the scope on mac256. Run from an unconfined
+and cap limits. Run from an unconfined
 Mac to verify separate reviewer and implementor profiles.
