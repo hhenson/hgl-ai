@@ -1455,6 +1455,9 @@ async fn an_update_of_the_installed_checks_does_not_reach_a_prepared_build() {
     artifact["repo"] = HOME.into();
     artifact["unit"] = "checks".into();
     artifact["purpose"] = "artifact".into();
+    artifact["host"] = lane.cfg.host.clone().into();
+    artifact["platform"] = lane.exec.platform().as_str().into();
+    artifact["arch"] = lane.arch.clone().into();
     artifact["version"] = HEAD.into();
     site.h.doc_create(&key(SECOND), artifact).await.unwrap();
     assert!(
