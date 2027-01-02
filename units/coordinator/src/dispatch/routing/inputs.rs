@@ -256,6 +256,25 @@ mod tests {
     }
 
     #[test]
+    fn contract_read_delivery_checks_this_repositorys_hold_labels() {
+        let task = Task {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let before = json!({"lander":{"hold_labels":{"demo":["hold"],"other":["freeze"]}}});
+        let step = Step::contract_read(&Snapshot::default());
+        let mut other = before.clone();
+        other["lander"]["hold_labels"]["other"] = json!(["hold"]);
+        assert_eq!(changed(&before, &other, &task, &step), None);
+        let mut own = before.clone();
+        own["lander"]["hold_labels"]["demo"] = json!(["freeze"]);
+        assert_eq!(
+            changed(&before, &own, &task, &step),
+            Some("lander.hold_labels")
+        );
+    }
+
+    #[test]
     fn only_rows_for_this_repository_and_task_intervene() {
         let task = Task {
             repo: "demo".into(),

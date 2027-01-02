@@ -436,28 +436,125 @@ async fn a_failed_read_escalates_once_per_turn_and_once_when_a_hold_ends() {
     .await;
     give(&ctx, &m).await;
     let note = requests(&p).remove(0);
-    for (seq, count) in [(41, 1), (42, 2)] {
-        let mut end = ended(&note, seq);
-        end.body["phase"] = json!("failed");
-        end.body["outcome"] = json!("failed");
-        end.body["ending"] = json!({"kind":"crashed"});
-        give(&ctx, &end).await;
-        assert_eq!(reasons(&p, "contract-read").len(), count);
-        assert_eq!(all(&p, "note.escalate").len(), count);
-    }
+    let mut first = ended(&note, 41);
+    first.body["phase"] = json!("failed");
+    first.body["outcome"] = json!("failed");
+    first.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &first).await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(42)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
 
     hold_label(&p, &ctx, 43, true).await;
     for seq in 44..=46 {
         revise(&p, "rules", "doc.rules.rules", |_| {}).await;
         give(&ctx, &changed(seq)).await;
-        assert_eq!(reasons(&p, "contract-read").len(), 2);
-        assert_eq!(all(&p, "note.escalate").len(), 2);
+        assert_eq!(reasons(&p, "contract-read").len(), 1);
+        assert_eq!(all(&p, "note.escalate").len(), 1);
     }
-    hold_label(&p, &ctx, 47, false).await;
+    let mut second = ended(&note, 47);
+    second.body["phase"] = json!("failed");
+    second.body["outcome"] = json!("failed");
+    second.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &second).await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(48)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 2);
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+
+    hold_label(&p, &ctx, 49, false).await;
     assert_eq!(reasons(&p, "contract-read").len(), 3);
     assert_eq!(all(&p, "note.escalate").len(), 3);
-    give(&ctx, &changed(48)).await;
+    give(&ctx, &changed(50)).await;
     assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_sent_read_alert_keeps_its_cause_across_upgrade_controller_and_slot_changes() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    let mut end = ended(&note, 41);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &end).await;
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    row::edit(&p, |row| {
+        row["routing"]["review"]["intent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cause");
+        row["routing"]["read"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reported");
+    })
+    .await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(42)).await;
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    for (seq, name) in [(43, "controller-2"), (44, "controller")] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for seat in r["seat"].as_array_mut().unwrap() {
+                if seat["role"] == "controller" {
+                    seat["name"] = json!(name);
+                }
+            }
+        })
+        .await;
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+    }
+
+    row::edit(&p, |row| row["routing"]["review"] = Value::Null).await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(45)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn hold_release_supersedes_an_escalation_whose_note_was_pending() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["lander"]["hold_labels"] = json!({"demo":["hold"]});
+    })
+    .await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    hold_label(&p, &ctx, 41, true).await;
+    let mut end = ended(&note, 42);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    let pending = Dispatch {
+        notes: Arc::new(HeldEscalations),
+        ..reads()
+    };
+    assert_eq!(pending.handle(&ctx, &end).await, Handled::Done);
+    let first = decisions(&p, "escalate").remove(0);
+    assert!(all(&p, "note.escalate").is_empty());
+
+    hold_label(&p, &ctx, 43, false).await;
+    let said = decisions(&p, "escalate");
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1].body["supersedes"], json!(first.env.id));
+    let notes = all(&p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].env.about.as_ref().unwrap().step.as_ref(),
+        Some(&said[1].env.id)
+    );
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }

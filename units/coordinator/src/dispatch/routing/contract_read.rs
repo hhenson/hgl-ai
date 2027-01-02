@@ -93,6 +93,27 @@ pub(in crate::dispatch) struct Read {
     /// Older rows used a boolean for the earlier round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+    /// The refusal whose note went out, even after its routing slot changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported: Option<AlertCause>,
+    /// The hold has ended, so this cause is told once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    renew: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct AlertCause {
+    turn: Option<String>,
+    reason: String,
+}
+
+impl AlertCause {
+    fn of(intent: &Intent) -> Self {
+        Self {
+            turn: intent.cause.clone(),
+            reason: intent.whole.clone(),
+        }
+    }
 }
 
 fn is_zero(rounds: &usize) -> bool {
