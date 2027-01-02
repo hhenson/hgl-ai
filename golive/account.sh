@@ -725,18 +725,14 @@ stop() {
         kill -TERM "$p" || true
     done
     end=$(($(date +%s) + STOP_SECONDS))
-    while running=$(pids) || no "cannot check processes"; [ -n "$running" ] || [ "$(job_state)" != "not running" ]; do
-        [ "$(date +%s)" -lt "$end" ] || no "job still $(job_state). Repeat stop to wait again"
-        # launchd can miss that the queue directory is empty, and starts the job again and
-        # again: a change in it makes launchd look.
-        if [ -z "$running" ]; then
-            (: >"${ready%/*}/look") 2>/dev/null || true
-            rm -f "${ready%/*}/look"
-        fi
+    while running=$(pids) || no "cannot check processes"; [ -n "$running" ]; do
+        [ "$(date +%s)" -lt "$end" ] || no "bridge still running ($running). Repeat stop to wait again"
         sleep "$RETRY_SECONDS"
     done
     rm -f "$here/stopping"
     echo "bridge stopped"
+    state=$(job_state)
+    [ "$state" = "not running" ] || echo "note: launch job $state"
 }
 
 case $step in
