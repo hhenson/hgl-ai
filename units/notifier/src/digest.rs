@@ -133,8 +133,12 @@ impl DigestItem {
         self.hub_store_after.unwrap_or(self.after).min(self.after)
     }
 
-    fn next_hub_store_after(&self) -> Option<u64> {
-        let shown = self.shown_hub_stores.min(self.summary.hub_stores.len());
+    fn next_hub_store_after(&self, sent: bool) -> Option<u64> {
+        let shown = if sent {
+            self.shown_hub_stores.min(self.summary.hub_stores.len())
+        } else {
+            0
+        };
         let omitted = shown < self.summary.hub_stores.len() || self.summary.extra_hub_stores > 0;
         if !omitted {
             return None;
@@ -756,11 +760,15 @@ async fn settle_pending(
     Ok(())
 }
 
-async fn record_sent_hub_stores(hub: &dyn Hub, meta: &DigestItem) -> hub::Result<()> {
+pub(crate) async fn record_sent_hub_stores(
+    hub: &dyn Hub,
+    meta: &DigestItem,
+    item_id: &str,
+) -> hub::Result<()> {
     let shown = meta.shown_hub_stores.min(meta.summary.hub_stores.len());
     for store in &meta.summary.hub_stores[..shown] {
         if !store.key.is_empty() && !store.since.is_empty() {
-            stall::record_hub_store_told(hub, &store.key, &store.since).await?;
+            stall::record_hub_store_delivered(hub, &store.key, &store.since, item_id).await?;
         }
     }
     Ok(())
@@ -774,12 +782,11 @@ async fn settle_item_cursor(
 ) -> hub::Result<()> {
     let (after, expected_hub_store_after, through, next_hub_store_after) =
         if let Some(meta) = item.digest.as_ref() {
-            let next = if item.state == ItemState::Sent {
-                record_sent_hub_stores(hub, meta).await?;
-                meta.next_hub_store_after()
-            } else {
-                None
-            };
+            let sent = item.state == ItemState::Sent;
+            if sent {
+                record_sent_hub_stores(hub, meta, &item.id).await?;
+            }
+            let next = meta.next_hub_store_after(sent);
             (meta.after, meta.hub_store_after, meta.through, next)
         } else {
             (fallback_after, None, fallback_through, None)
@@ -1360,6 +1367,10 @@ async fn prepare_send_bounded(
 
     if updated.is_empty() {
         swap.finish(hub, &item.id, false).await;
+        if let Some(meta) = item.digest.as_mut() {
+            meta.summary = updated;
+            meta.shown_hub_stores = 0;
+        }
         return Ok(DigestSend::Drop);
     }
     let (title, priority, link, shown_hub_stores) = render_counted(&updated, settings);
@@ -2121,20 +2132,32 @@ fn render_counted(summary: &Summary, settings: &Settings) -> (String, Priority, 
             )
             .min(release::MOST_BYTES),
     };
-    let mut text = loop {
-        let text = within(&limits, summary, single_question);
+    let (mut text, hub_store_ends) = loop {
+        let (text, ends) = within(&limits, summary, single_question);
         if text.len() + link.len() <= release::MOST_BYTES || !limits.shrink() {
-            break text;
+            break (text, ends);
         }
     };
     let max_text = release::MOST_BYTES.saturating_sub(link.len());
-    if text.len() > max_text {
-        text = bound(text, max_text);
-    }
+    let kept_bytes = if text.len() > max_text {
+        let clipped = bound(text, max_text);
+        let prefix = if max_text >= 3 {
+            clipped.len().saturating_sub(3)
+        } else {
+            clipped.len()
+        };
+        text = clipped;
+        prefix
+    } else {
+        text.len()
+    };
     let shown_hub_stores = if single_question {
         0
     } else {
-        summary.hub_stores.len().min(limits.listed)
+        hub_store_ends
+            .into_iter()
+            .take_while(|&end| end <= kept_bytes)
+            .count()
     };
     (text, priority, link, shown_hub_stores)
 }
@@ -2164,10 +2187,10 @@ fn list<T>(
     }
 }
 
-fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
+fn within(limits: &Limits, summary: &Summary, single_question: bool) -> (String, Vec<usize>) {
     if single_question {
         let title = format!("p2 question: {}", question_label(&summary.questions[0]));
-        return shown(&title, limits.chars);
+        return (shown(&title, limits.chars), Vec::new());
     }
     let total_questions = summary.questions.len() + summary.extra_questions;
     let total_hub_stores = summary.hub_stores.len() + summary.extra_hub_stores;
@@ -2217,6 +2240,7 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
         total_questions,
         |q| shown(question_label(q), chars),
     );
+    let hub_start = lines.len();
     list(
         &mut lines,
         "Hub store:",
@@ -2225,6 +2249,19 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
         total_hub_stores,
         |h| h.show(chars, limits.names),
     );
+    let displayed_hub = summary.hub_stores.len().min(listed);
+    let hub_store_ends = if total_hub_stores == 0 {
+        Vec::new()
+    } else {
+        let mut offset = lines[..=hub_start].iter().map(String::len).sum::<usize>() + hub_start;
+        lines[hub_start + 1..hub_start + 1 + displayed_hub]
+            .iter()
+            .map(|line| {
+                offset += 1 + line.len();
+                offset
+            })
+            .collect()
+    };
     list(
         &mut lines,
         "Landed:",
@@ -2255,7 +2292,7 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
         total_aside,
         |a| shown(&format!("{}: {} {}", a.unit, a.kind, a.id), chars),
     );
-    lines.join("\n")
+    (lines.join("\n"), hub_store_ends)
 }
 
 /// Health check for the scheduled digest cursor.
@@ -3711,5 +3748,49 @@ mod tests {
         delete_item_overflow(hub.as_ref(), "tick-lost-2").await;
         let err = prepare_send(hub.as_ref(), &mut missing_item, now, &s).await;
         assert!(matches!(err, Err(HubError::Invalid(_))));
+    }
+
+    #[test]
+    fn clipped_hub_store_is_not_counted_as_shown_and_carries_forward() {
+        let mut s = settings();
+        // Long allowed console URL leaves ~3039 bytes for text after link.
+        s.console_url = Some(format!("https://console.example/{}", "p".repeat(920)));
+        let wide = "🦀".repeat(100);
+        let summary = Summary {
+            questions: vec![Question {
+                id: "q-00000001".into(),
+                seat: "seat-a".into(),
+                title: wide.clone(),
+            }],
+            hub_stores: vec![HubStore {
+                key: "hub_store:file:high".into(),
+                since: "20270102T000000Z".into(),
+                seq: 5,
+                line: "hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left"
+                    .into(),
+                streams: vec![(wide.clone(), "21.5 GB".into()); 8],
+            }],
+            ..Summary::default()
+        };
+        let (text, _, link, shown) = render_counted(&summary, &s);
+        assert!(text.len() + link.len() <= release::MOST_BYTES);
+        assert!(
+            text.ends_with('…'),
+            "expected final byte bound to clip text"
+        );
+        assert_eq!(
+            shown, 0,
+            "clipped hub_store entry must not be counted shown"
+        );
+        let meta = DigestItem {
+            after: 2,
+            hub_store_after: None,
+            through: 10,
+            summary,
+            shown_hub_stores: shown,
+            overflow_id: String::new(),
+            overflow_parts: 0,
+        };
+        assert_eq!(meta.next_hub_store_after(true), Some(2));
     }
 }

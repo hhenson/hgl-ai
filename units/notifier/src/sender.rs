@@ -21,6 +21,7 @@ use crate::{
     item::{Failed, Item, ItemState, QUESTION, Said, item_asked, question_resolved},
     notify::{self, Notification, Notifier, Priority},
     settings::{Live, Settings},
+    stall,
     wake::{Hold, Waker},
 };
 
@@ -335,33 +336,38 @@ impl Sender {
                     self.queue.remove(name);
                     return Ok(());
                 }
-                if let Some(source) = item.source.as_ref().filter(|s| s.kind == QUESTION) {
-                    let asked = item_asked(self.hub.as_ref(), &item, source).await?;
-                    let resolved = if let Some(asked) = asked {
-                        let result = question_resolved(
-                            self.hub.as_ref(),
-                            &asked,
-                            &mut checked,
-                            settings.tuning.batch(),
-                        )
-                        .await;
-                        self.queue.change(name, |e| e.question_through = checked);
-                        result?
+                let drop_it =
+                    if let Some(source) = item.source.as_ref().filter(|s| s.kind == QUESTION) {
+                        let asked = item_asked(self.hub.as_ref(), &item, source).await?;
+                        if let Some(asked) = asked {
+                            let result = question_resolved(
+                                self.hub.as_ref(),
+                                &asked,
+                                &mut checked,
+                                settings.tuning.batch(),
+                            )
+                            .await;
+                            self.queue.change(name, |e| e.question_through = checked);
+                            result?
+                        } else {
+                            false
+                        }
+                    } else if let Some(told) = item.hub_store_told.as_deref() {
+                        stall::delivered_by_other(self.hub.as_ref(), told, &item.id).await?
                     } else {
                         false
                     };
-                    if resolved {
-                        item.state = ItemState::Dropped;
-                        item.next_at = None;
-                        let value = to_value(&item).expect("an item is JSON");
-                        match self.hub.doc_update(name, value, doc.revision).await {
-                            Ok(_) => {
-                                self.queue.remove(name);
-                                return Ok(());
-                            }
-                            Err(HubError::Conflict { .. }) => continue,
-                            Err(e) => return Err(e),
+                if drop_it {
+                    item.state = ItemState::Dropped;
+                    item.next_at = None;
+                    let value = to_value(&item).expect("an item is JSON");
+                    match self.hub.doc_update(name, value, doc.revision).await {
+                        Ok(_) => {
+                            self.queue.remove(name);
+                            return Ok(());
                         }
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e),
                     }
                 }
                 if item.digest.is_some() {
@@ -470,6 +476,11 @@ impl Sender {
                 return Ok(());
             }
             let sent = took.as_ref().expect("a channel took it");
+            if let Some(meta) = &sent.digest {
+                digest::record_sent_hub_stores(self.hub.as_ref(), meta, &item.id).await?;
+            } else if let Some(told) = item.hub_store_told.as_deref() {
+                stall::mark_told_delivered(self.hub.as_ref(), told, &item.id).await?;
+            }
             item.state = ItemState::Sent;
             item.channel = Some(sent.channel.into());
             item.sent_at = Some(sent.at);

@@ -604,18 +604,16 @@ fn is_late(b: &Value, at: Time) -> bool {
         && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
-async fn write_told(
-    hub: &dyn Hub,
-    key: &str,
-    since: &str,
-    tasks: Option<&Value>,
-) -> hub::Result<()> {
+/// Record a crossing as told so no later report of the same key and `since` is told again.
+async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let since = text(body, "since");
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
     let at = parse_stamp(since).map_or(now, |since| since.max(now));
     let mut value = json!({ "key": key, "since": since, "at": utc_stamp(at) });
-    if let Some(tasks) = tasks {
-        value["tasks"] = tasks.clone();
+    // Another kind can have a field of this name that its schema does not bound.
+    if text(body, "kind") == "turns_at_limit" {
+        value["tasks"] = body["tasks"].clone();
     }
     match hub.doc_create(&told_name_of(key, since), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
@@ -623,22 +621,71 @@ async fn write_told(
     }
 }
 
-/// Record a crossing as told so no later report of the same key and `since` is told again.
-async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
-    let since = text(body, "since");
-    // Another kind can have a field of this name that its schema does not bound.
-    let tasks = (text(body, "kind") == "turns_at_limit").then_some(&body["tasks"]);
-    write_told(hub, key, since, tasks).await
+/// Mark an existing `doc.notifier.stall-told.<digest>` record as delivered by `item_id`
+/// if no earlier sender already recorded delivery. Returns `false` if the record does not exist.
+pub(crate) async fn mark_told_delivered(
+    hub: &dyn Hub,
+    told: &str,
+    item_id: &str,
+) -> hub::Result<bool> {
+    loop {
+        let Some(mut doc) = hub.doc_get(told).await? else {
+            return Ok(false);
+        };
+        if doc.value.get("delivered_by").is_some() {
+            return Ok(true);
+        }
+        doc.value["delivered_by"] = json!(item_id);
+        match hub.doc_update(told, doc.value, doc.revision).await {
+            Ok(_) => return Ok(true),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
-/// Record a `hub_store` crossing delivered in a digest so neither a later digest nor a later
-/// urgent report tells it again.
-pub(crate) async fn record_hub_store_told(
+/// Record a `hub_store` crossing delivered by `item_id` (a digest) so neither a later digest
+/// nor an urgent item queued while delivery was in flight sends it again.
+pub(crate) async fn record_hub_store_delivered(
     hub: &dyn Hub,
     key: &str,
     since: &str,
+    item_id: &str,
 ) -> hub::Result<()> {
-    write_told(hub, key, since, None).await
+    let name = told_name_of(key, since);
+    let now = hub.clock().now();
+    let at = parse_stamp(since).map_or(now, |s| s.max(now));
+    let value = json!({
+        "key": key,
+        "since": since,
+        "at": utc_stamp(at),
+        "delivered_by": item_id,
+    });
+    loop {
+        match hub.doc_create(&name, value.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => {
+                if mark_told_delivered(hub, &name, item_id).await? {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether another item (such as an in-flight digest) already delivered this crossing.
+pub(crate) async fn delivered_by_other(
+    hub: &dyn Hub,
+    told: &str,
+    item_id: &str,
+) -> hub::Result<bool> {
+    let Some(doc) = hub.doc_get(told).await? else {
+        return Ok(false);
+    };
+    Ok(doc.value["delivered_by"]
+        .as_str()
+        .is_some_and(|by| by != item_id))
 }
 
 /// Delete the records that no event can need. One of `turns_at_limit` that is not late came at
