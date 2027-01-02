@@ -35,6 +35,12 @@ impl Routing {
             .as_deref()
             .filter(|rounds| rounds.pr == pr)
     }
+
+    /// The author's next head can have another reason than the findings that went
+    /// back. A head that is handed in keeps the review that it has.
+    pub(in crate::dispatch) fn other_reason(&mut self) {
+        self.mending = self.mending.take().filter(|m| !m.open());
+    }
 }
 
 /// A conflict that the forge alone stated.
@@ -616,6 +622,7 @@ pub(super) async fn correct(
         }
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
+        intent.mends = why.len() == 1 && objections.iter().any(|o| o.role != ARCHITECT);
         intent.untold = intent.objection.is_some() && !note.architect_shown;
         if let Some((r, _)) = faults.iter().rfind(|pair| main_conflict(pair)) {
             intent.conflict = r.main.clone();
@@ -849,6 +856,17 @@ impl Row {
                     count: rounds.map_or(1, |rounds| rounds.count.saturating_add(1)),
                     last: last.clone(),
                 }));
+            }
+        }
+        if order.intent.action == "sendback" {
+            let i = &order.intent;
+            if i.mends {
+                let old = self.routing.mending.take().map(|m| *m);
+                let told = i.told_findings.clone().unwrap_or_default();
+                let now = Mending::with(old, i.pr, &i.head, told);
+                self.routing.mending = Some(Box::new(now));
+            } else {
+                self.routing.other_reason();
             }
         }
         self.routing.returned(order);

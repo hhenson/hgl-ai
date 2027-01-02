@@ -191,6 +191,36 @@ member's wait only after recording the landing in the pool.
 Unlisted tasks can route immediately, including when a brought merge names
 a later main and carries no list.
 
+### A head that mends small findings
+
+The live list `review.repeat_after` names the worst findings after which the next head
+is read again (#9086). Without it that is `P1`. A receipt with findings that does not
+state its `worst` counts as `P1`.
+
+After any other findings the author gets the send-back as ever, and the next head with a
+Ready needs no second review: the receipts of the head before count there as clean ones,
+for the stages that they were asked for. A stage that nobody took yet is still asked for.
+The stage's `carry` does not apply. Its `main` does: a stage with `current` is asked for
+again once `main` has moved. The land decision and the wait for the lander say
+`reviewed at HEAD, small points mended since`.
+
+The head is read again as before this if one of these holds:
+
+- it changes `contracts/` or a path of `read_paths`, or its task is `risk:sensitive`;
+- the send-back was also for an objection, the designer's edits, a failed gate or a
+  conflict, or another such send-back followed it;
+- the author disputed the findings;
+- the operator, the controller or a new assignment gave the author a note before that
+  Ready. A note that did not come from this unit is not seen;
+- a finding at the head before is not in the send-back's note;
+- the head is not the first with a Ready after the send-back.
+
+Small findings in a row add up: with two stages, each reviewer reads the change once.
+
+The lander judges the review itself. Until it knows this rule (#9089) it does not count
+such a head. Its word then ends it, and the review is asked for at that head as before.
+So each such head costs one more answer of the lander, and no change lands unread.
+
 ### The area of a change
 
 The lander gives a change one gate, by the rows `units` of the landing settings.

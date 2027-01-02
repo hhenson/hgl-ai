@@ -168,12 +168,8 @@ pub(crate) fn of(
         way: None,
     };
 
-    if let Some(pr) = row.open_land() {
-        return Some(retry_look(
-            "landing",
-            format!("Waiting for the lander on PR #{pr}."),
-            unit("lander", None),
-        ));
+    if let Some(says) = row.open_land() {
+        return Some(retry_look("landing", says, unit("lander", None)));
     }
 
     if let Some(through) = row.awaits {

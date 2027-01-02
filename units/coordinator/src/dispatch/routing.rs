@@ -7,7 +7,7 @@ use crate::{
     Bar, Candidate,
     again::Later,
     evt::{At, Origin},
-    proof::{Checked, Named, Proofs, Withheld},
+    proof::{Checked, Mending, Named, Proofs, Withheld},
     redact::single_line,
     review::History,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
@@ -105,6 +105,10 @@ pub(super) struct Routing {
     // A finding still goes back when join did not require a review.
     #[serde(default)]
     sendback: Option<Order>,
+    // The heads in a row that went back for review findings alone. Any other note
+    // that gives the author work before the next Ready ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mending: Option<Box<Mending>>,
     // Each Ready folded after its head was sent back, with that order, until
     // it opens a dispute or its wait is on record.
     #[serde(default)]
@@ -372,6 +376,7 @@ impl Row {
             last_review: _,
             signoff,
             sendback: None,
+            mending: _,
             repeated,
             repeated_in: _,
             disputes,
@@ -705,6 +710,7 @@ impl Intent {
             objection: None,
             objected: None,
             told_findings: None,
+            mends: false,
             edits: None,
             excerpt: false,
             architect_whole: false,
@@ -852,6 +858,7 @@ impl Order {
                 // An earlier version saved less of what the note is for.
                 old.objected = old.objected.or_else(|| want.objected.clone());
                 old.needs_effort = want.needs_effort;
+                old.mends = want.mends;
                 // The text says which findings those are.
                 old.told_findings.clone_from(&want.told_findings);
                 if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
@@ -1017,6 +1024,7 @@ impl<'a> ReviewChecks<'a> {
             main,
             carry,
             self.after,
+            (self.row.routing.mending.as_deref(), self.denied),
         )
     }
 
@@ -1662,6 +1670,12 @@ impl Handling<'_> {
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
+        if let Some(c) = candidate.as_ref()
+            && let Some(mending) = &mut j.row.routing.mending
+            && mending.handed_in(c.pr, &c.head)
+        {
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
             let at = (sendback.is_none() && !held).then_some(trigger);
@@ -1738,6 +1752,8 @@ impl Handling<'_> {
                     {
                         j.row.sent_back(&order);
                     }
+                    // What the author disputes is not mended.
+                    j.row.routing.other_reason();
                     j.row.routing.disputes.extend(found);
                 } else {
                     for (ready, order) in &later {
@@ -1949,16 +1965,11 @@ impl Handling<'_> {
                     .carries()
                     .into_iter()
                     .filter_map(|carry| checks.check(base, carry).ok())
-                    .find(|facts| {
-                        landing::reviewed(
-                            doc,
-                            facts,
-                            &tuning,
-                            &contract_read::held(read, facts),
-                            require_clear,
-                        )
+                    .find_map(|facts| {
+                        let held = contract_read::held(read, &facts);
+                        landing::reviewed(doc, &facts, &tuning, &held, require_clear)
+                            .then(|| (facts.newest, landing::mended(doc, &facts, &tuning, &held)))
                     })
-                    .map(|facts| facts.newest)
             };
             let reviewed = if sendback.is_none() && dispute.is_none() {
                 proof(true)
@@ -1980,13 +1991,13 @@ impl Handling<'_> {
                 && (!join.findings || (facts.open_finding.is_none() && dispute.is_none()) || holds)
             {
                 let newest = if !join.review {
-                    Some(facts.newest)
+                    Some((facts.newest, None))
                 } else if holds || (sendback.is_none() && dispute.is_none() && join.findings) {
                     reviewed
                 } else {
                     proof(join.findings)
                 };
-                evidence = newest.map(|at| (at, join));
+                evidence = newest.map(|(at, mended)| (at, join, mended));
             }
             if !holds
                 && dispute.is_none()
@@ -2103,21 +2114,25 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate.as_ref().zip(evidence).map(|(c, (newest, join))| {
-            let ready = ready_at.unwrap_or_default();
-            Ask {
-                group: group.as_deref(),
-                change: c,
-                join,
-                ready,
-                newest: newest.or_newer(ready),
-                rules: rules_doc.revision,
-                main,
-                known,
-                limits: Limits::new(rules, &tuning),
-                now: hub.clock().now(),
-            }
-        });
+        let ask = candidate
+            .as_ref()
+            .zip(evidence)
+            .map(|(c, (newest, join, mended))| {
+                let ready = ready_at.unwrap_or_default();
+                Ask {
+                    group: group.as_deref(),
+                    change: c,
+                    join,
+                    mended,
+                    ready,
+                    newest: newest.or_newer(ready),
+                    rules: rules_doc.revision,
+                    main,
+                    known,
+                    limits: Limits::new(rules, &tuning),
+                    now: hub.clock().now(),
+                }
+            });
         let mut alert = None;
         let mut unrun_alert = false;
         if !held

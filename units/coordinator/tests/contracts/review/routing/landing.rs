@@ -1662,6 +1662,8 @@ async fn the_life_of_an_ask_follows_the_host_file() {
 mod drops;
 #[path = "landing_entries.rs"]
 mod entries;
+#[path = "landing_mended.rs"]
+mod mended;
 #[path = "landing_reconcile.rs"]
 mod reconcile;
 #[path = "landing_restored.rs"]
