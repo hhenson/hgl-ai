@@ -1,0 +1,43 @@
+{
+  "args": [
+    "8G",
+    "--expect",
+    "2G",
+    "--rank",
+    "5",
+    "--time",
+    "30m",
+    "--profile",
+    "test",
+    "--readable",
+    "work/demo#12",
+    "--writable",
+    "runs/demo/work",
+    "--grant-read",
+    "/srv/agy-a/.gemini/antigravity-cli/token",
+    "--sockets",
+    "runs/demo/work",
+    "--terminal",
+    "--slice-record",
+    "runs/demo/slice.json",
+    "--",
+    "tests/integration"
+  ],
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "admitted": true,
+    "waited_ms": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 209715200,
+    "held_peak_bytes": 134217728,
+    "mem_bytes": 8589934592,
+    "started": true
+  }
+}

@@ -54,7 +54,6 @@ use refusal::tests::root_of;
 mod tools;
 mod tty;
 mod weight;
-mod window;
 mod worker;
 
 use anyhow::{Context, Result, ensure};
@@ -248,8 +247,6 @@ enum Mode {
     Prepare,
     Apply,
     Verify,
-    Switch,
-    RecoverRemoval,
     /// Change what units may do and nothing else, while they run.
     Rights,
 }
@@ -478,13 +475,6 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install"] | ["install", "prepare"] => Mode::Prepare,
         ["install", "apply"] => Mode::Apply,
         ["install", "verify"] => Mode::Verify,
-        ["install", "switch", "--quiesced", "--effects-settled"] => Mode::Switch,
-        [
-            "install",
-            "recover-removal",
-            "--quiesced",
-            "--effects-settled",
-        ] => Mode::RecoverRemoval,
         ["install", "landing", file, rest @ ..]
             if matches!(rest, [] | ["--undo"] | ["--policy"]) =>
         {
@@ -519,31 +509,6 @@ async fn install(args: &[&str]) -> Result<()> {
             };
             owner::stop_by_signals();
             return whole(owner.release(file.as_ref()));
-        }
-        ["install", "window", file, rest @ ..] => {
-            let words = window::Words::read(rest)?;
-            let owner = owner::Owner {
-                sys: &sys::RealSystem,
-                uid: 0,
-                base: "/".into(),
-                installer: std::env::current_exe()?,
-            };
-            owner::stop_by_signals();
-            return whole(owner.window(file.as_ref(), words));
-        }
-        // Its parts: two as the v3 user, and two as the forge's.
-        ["install", "window-lander"] => {
-            return whole(window::lander(&client::Host::open()?, &request()?).await);
-        }
-        ["install", "window-landed"] => {
-            let started = tokio::time::Instant::now();
-            let host = client::Host::open()?;
-            return whole(window::landed(started, &host, &request()?).await);
-        }
-        ["install", "window-guard"] => return whole(receiver::guards(&request()?)),
-        ["install", "window-forge"] => {
-            let request: access::window::Request = request()?;
-            return whole(request.run(&request.door.limits.system()));
         }
         ["install", "pairs", file] => {
             let owner = owner::Owner {
@@ -763,17 +728,6 @@ async fn install(args: &[&str]) -> Result<()> {
             let control = |args: &[&str]| linux::control(&host.home, args);
             return whole(start::run(&host, &names, wait, control).await);
         }
-        ["install", "migrate-workers"] => {
-            return client::Host::open()?.migrate_workers(false).await;
-        }
-        [
-            "install",
-            "migrate-workers",
-            "--quiesced",
-            "--effects-settled",
-        ] => {
-            return client::Host::open()?.migrate_workers(true).await;
-        }
         ["install", "host-file"] => {
             return whole(client::Host::open_to_repair()?.show_host_file());
         }
@@ -861,7 +815,7 @@ async fn install(args: &[&str]) -> Result<()> {
                 "install deploy-setup [--repo NAME] [--key KEY] [--build FILE] [--units A,B|none] [--root DIR] (in the seat home of a Mac)"
             );
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall host-file [--accept REASON|--restore REASON]\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall login ACCOUNT --remove [--single-user]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall mac-pairs --build (in the build home, for that FILE)\ninstall stopped SERVICE (in a home of the Mac bootstrap)\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]] (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall maintain --coordinated SECONDS RECORDS UNIT...\ninstall sweep (the service of the hub's host)\ninstall hold-bucket UNIT\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall host-file [--accept REASON|--restore REASON]\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall login ACCOUNT --remove [--single-user]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall mac-pairs --build (in the build home, for that FILE)\ninstall stopped SERVICE (in a home of the Mac bootstrap)\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall clear-reads\ninstall maintain --coordinated SECONDS RECORDS UNIT...\ninstall sweep (the service of the hub's host)\ninstall hold-bucket UNIT\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

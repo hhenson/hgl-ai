@@ -127,7 +127,8 @@ impl Worker {
             }
         }
         let why = replaced.as_deref().or(why);
-        if let Some(reason) = stop.as_deref().or(why) {
+        let chosen = stop.as_deref().or(why);
+        if let Some(reason) = chosen {
             let r = &mut d.value;
             r["status"] = "not-run".into();
             r["reason"] = crate::build::not_run_reason(reason).into();
@@ -159,6 +160,15 @@ impl Worker {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
         fixed::finish(&mut d.value);
         self.store_result(h, &mut d).await?;
+        if d.value["status"] == "not-run"
+            && d.value["not_run_cause"] != "ended"
+            && let (Some(id), Some(reason)) = (
+                d.value["id"].as_str(),
+                chosen.or_else(|| d.value["reason"].as_str()),
+            )
+        {
+            self.note_record_refusal(id, reason);
+        }
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
         publish(h, &d.value, &self.lane).await

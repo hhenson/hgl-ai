@@ -1,0 +1,23 @@
+{
+  "args": [
+    "500G",
+    "--expect",
+    "450G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 125,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 125,
+    "admitted": false,
+    "waited_ms": 0,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "mem_bytes": 536870912000,
+    "text": "hgl-ai cap: a cap expecting 450G never fits this host: ceiling is 400G; the command did not run"
+  }
+}

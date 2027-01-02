@@ -1,0 +1,12 @@
+{
+  "args": [
+    "8G",
+    "--rank",
+    "300",
+    "--",
+    "make"
+  ],
+  "exit": 2,
+  "lines": [],
+  "error": "hgl-ai cap: invalid value '300' for '--rank <N>': 300 is not in 0..=255"
+}
