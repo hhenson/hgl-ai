@@ -9,7 +9,7 @@ root: a repository without `units/` is that one unit, with `recipe.toml`,
 of main that changed a file. For a unit under `units/` a commit that changed
 the kit too, and no more of the unit than its `Cargo.lock`, does not count: such
 a landing builds no artifact, and a release would wait for one for good. The
-checks of `units/checks` run for `hgl-ai` alone.
+checks of `units/checks` run for `[builder].judge_repository` alone.
 
 Ported from v2 at `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`.
 The matching source map and the reasons for adapting the service, CLI
@@ -38,7 +38,10 @@ compiler fingerprint), `tree` and `checks`. The last two are executable
 paths. The builder checks messages with the contracts that it was built with
 (#4085). It ignores a former `contracts` setting, which an older builder still
 needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
-`resources`, `rust_default` and `remote` configure the executor.
+`resources`, `rust_default`, `judge_repository` and `remote` configure the executor.
+Set `judge_repository` to the exact repository name whose builds run generated
+`checks-*` steps, target checks and reviewed first-unit plans; when omitted, no
+repository is judged.
 In `[builder]`, `source_cache_bytes` bounds retained source archives or
 profiled trees (8 GiB by default). Legacy and current archives share the
 budget. Trees count file contents and one stat record per entry. Zero
@@ -142,6 +145,11 @@ size limit can reduce the available budget.
 
 [Order](../../design/v3/hosts.md#order) says which waiting build starts first.
 [Until it is built](../../design/v3/hosts.md#until-it-is-built) has the defaults and settings of today.
+Two builder rules apply there too: a fixed `main` build never ages and always comes last (behind foreground builds), and with `queue_order` set to `[]` gates still go by fewer running gates of the repository before arrival (with no priority or age).
+
+The record carries this as `rank`: `class`, `priority` and `asked`. The steps of
+the build wait in the [step pool](docs/shares.md#gates-go-first) in the same order.
+They have the priority that was known when the build got its place.
 
 `build list` shows the position and reason in QUEUE. `build status` shows
 them in the queue and reason lines. A blocked build names what it needs.

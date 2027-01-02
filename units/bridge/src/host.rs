@@ -177,6 +177,19 @@ impl Room {
         look: Arc<dyn Look>,
         first: oneshot::Sender<Vec<Value>>,
     ) -> Self {
+        let (shown, run) = Self::prepare(bus, host, file, tuning, look, first);
+        let task = tokio::spawn(run);
+        Self { task, shown }
+    }
+
+    fn prepare(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        look: Arc<dyn Look>,
+        first: oneshot::Sender<Vec<Value>>,
+    ) -> (Shown, impl Future<Output = ()> + Send + 'static) {
         let shown = Shown::default();
         let reporter = Reporter {
             bus: bus.clone(),
@@ -186,8 +199,7 @@ impl Room {
             shown: shown.clone(),
             first: Mutex::new(Some(first)),
         };
-        let task = tokio::spawn(reporter.run(tuning.follow()));
-        Self { task, shown }
+        (shown, reporter.run(tuning.follow()))
     }
 
     pub fn check(&self) -> Check {

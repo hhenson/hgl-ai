@@ -71,6 +71,7 @@ If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout, the session directory from
 the adaptor's `where` and its two Cargo directories under cap.
+What an implementor or a reviewer can run of landed `main` is in [Programs of landed main](docs/programs.md).
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
 each command of its agent, and so does a debugger's, for the program that it
 starts. It then reaches every terminal of its account
@@ -758,6 +759,27 @@ Where the bridge gives no line within `relay_answer`:
 A `send` without a line may have been sent. `unknown` names a request's ID,
 which only the bridge knows.
 
+## An exchange of the program
+
+A staged exchange of roles leaves the turns that run alone (hgl-ai#8575). The process that
+serves a turn goes on with the program it was started from, and the commands in the turn come
+from that program too. Before all else roles opens its own file. macOS has that by its path
+alone: where another program took the place since the start, roles starts that one in its
+stead. For the run it copies the file into a directory of the turn in `TMPDIR`, which the run
+can read and not write, and names the copy in `HGL_AI_ROLES_CLIENT`. The front, `hgl-ai` of
+unit `cli`, starts that for the groups of this unit (hgl-ai#8638). The directory goes when the run ends. A role
+that is killed leaves it, as it does its other temporary files. The next turn has the new
+program.
+
+Where the copy cannot be made or started, as with a `TMPDIR` mounted `noexec`, or the front
+does not know that name yet, the turn has the staged client. A command of a later program then
+reaches the earlier one. The endpoint takes a request with members that it does not know if
+those that it needs are there, and leaves the others out of account.
+
+So a turn is left alone only once the front on the host starts the named client. Stage such a
+`cli` before the next exchange of roles. A turn that began with a roles from before this is not
+helped: exchange that one while no turn runs.
+
 ## Proposing an issue
 
 Inside a worker's turn (#4456, `cmd.roles.issue.v1`):
@@ -909,7 +931,8 @@ platform and arch, and the kind of test. A mismatch refuses the request. A
 build or test note must also come from the builder or the tester, by the
 identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
 Where those are per host, the sender's host must be the one the note
-states. A note without a match is news and ends nothing. Two versions of
+states. Only the word that a build did not run (`note.build.v2`) may come from another
+builder, as its own can be gone. A note without a match is news and ends nothing. Two versions of
 `note.report` come from no helper and end the wait too: the bridge's word that
 no report came (v2) and the coordinator's that none starts (v3, #4338).
 
@@ -1008,10 +1031,16 @@ and the prompt says so and names any file that conflicts. A stack or
 fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
 with replacement characters, and the prompt names its files. An unreadable
 patch or a prompt over the selected seat's limit fails preparation before
-the run. Roles counts the entire prompt, including the diff. The host table's
-`max_prompt` sets the UTF-8 byte limit, which defaults to 16 MiB. For Codex,
-`max_prompt_chars` separately limits Unicode scalar values and defaults to
-1,048,576.
+the run. Roles counts the entire prompt, including the diff.
+The host table's `[seat-<runtime>] max_prompt` sets the UTF-8 byte limit for runtimes whose adaptor accepts it (currently `seat-codex`, defaulting to 16 MiB).
+For Agy, roles enforces a 160 KiB (163,840-byte) default — headroom under Agy CLI's ~192 KB user-input truncation — and bounds `[seat-agy] max_prompt` to that ceiling; setting `[seat-agy] max_prompt` in the host file is pending companion support in `seat-agy` (hgl-ai#8727).
+For Codex, `max_prompt_chars` separately limits Unicode scalar values and defaults to 1,048,576.
+When a prompt fits under the limit, it is sent unchanged.
+When it exceeds the limit, the starting note, the last sendback, and open review findings always go in whole.
+Open review findings are never capped by `comment_bytes`, and a `cut` or `wire_cut` open finding fails preparation before launch.
+Older notes go first into a read-only file under `tmp/prompt-history/` in the worker's place, and the prompt names that file and how many notes are there.
+If the prompt still does not fit, older comments, reviews, and resolved findings are omitted, shrinking or yielding their inline omission notices when space is tight so mandatory content and any spill notice still fit.
+If it still cannot fit, the turn ends before launch with the size and limit, without reaching the model cut.
 
 At Ready, roles checks the full diff against the task class's review offers.
 Every stage of a fitting review path needs an offer that meets both limits.
@@ -1183,8 +1212,9 @@ ends well without one fails the turn.
 
 A controller's turn without a topic takes one `note.place.v1` from the coordinator
 (#8585, `src/place.rs`): another standing seat moved to another account, waits for room, or
-has room again. `to` names the controller's seat, and the note's ID is `note-` and that of
-its `event`. Anything else is refused, as is a text over the contract's 1024 characters.
+has room again. `to` names the controller's seat, `about` is absent, and the note's ID is
+`note-` and that of its `event`. Anything else is refused, as is a text over the contract's
+1024 characters.
 
 It runs as the turn for a failure of main does, with the same commands. The prompt has
 `skills/place.md`: most such notes need no act, and the turn then ends with one line. A run
@@ -1192,11 +1222,14 @@ without last words does not fail the turn.
 
 ## A note of an unknown kind
 
-A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model and
-takes no tree (#8585, `src/unknown.rs`). The result is `blocked`, and its `why` names the
-kind. The turn has ended, so the bridge settles the note and does not give it again. The
-deputy's is `clean` with the same `why`: after a first turn that is `blocked` and published
-nothing, the bridge would run its note once more.
+A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model
+(#8585, `src/unknown.rs`). Without an owed round end it takes no tree and returns `blocked`,
+with a `why` that names the kind. With `owed` it runs the owed round end alone first
+(#8712): where that succeeds, it returns `blocked` with that `why`, `owed_end` and
+`handoff`; where the owed round end fails, that failure stands as-is. In either case the
+turn has ended, so the bridge settles the note and does not give it again. The deputy's is
+`clean` with the same `why`: after a first turn that is `blocked` and published nothing,
+the bridge would run its note once more.
 
 ## The owner's words to a control seat
 

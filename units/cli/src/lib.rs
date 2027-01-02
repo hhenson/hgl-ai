@@ -7,7 +7,7 @@ mod worker_client;
 
 pub use worker_client::execute as execute_installed;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 
@@ -87,6 +87,50 @@ fn failure(json: bool, code: i32, mut result: Value, message: String) -> Reply {
     reply
 }
 
+fn shared_json(words: &[OsString]) -> bool {
+    let mut args = words.iter();
+    let mut word_count = 0;
+    let mut after_override = false;
+    let mut message_way = false;
+    let mut needs_message = false;
+    let mut value_of: Option<&OsStr> = None;
+    while let Some(arg) = args.next() {
+        let is_value = value_of
+            .is_some_and(|flag| matches!(flag.to_str(), Some("--reason" | "--thread" | "--id")));
+        if std::mem::take(&mut needs_message) || is_value {
+            value_of = None;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .to_str()
+            .and_then(|a| a.split_once('='))
+            .map_or((arg.as_os_str(), false), |(flag, _)| {
+                (OsStr::new(flag), true)
+            });
+        match flag.to_str() {
+            Some("--json") if !inline => return true,
+            Some("--host-file" | "--request") if !inline => {
+                args.next();
+            }
+            _ if message_way => {
+                if value_of.take().is_none() {
+                    value_of = Some(arg);
+                }
+            }
+            _ => {
+                message_way = after_override && matches!(arg.to_str(), Some("skip" | "unskip"));
+                needs_message = message_way;
+                after_override = word_count < 2 && arg == "override";
+                word_count += 1;
+            }
+        }
+    }
+    false
+}
+
 pub struct Invocation<'a> {
     pub group: &'a str,
     pub unit: &'a str,
@@ -121,8 +165,8 @@ fn dispatch_inner(
 ) -> Result<Reply, clap::Error> {
     let cli =
         Cli::try_parse_from(std::iter::once(OsString::from("hgl-ai")).chain(args.iter().cloned()))?;
-    // Clap leaves everything after an external group untouched. Only front
-    // errors need to know if --json appeared there, before any child argv.
+    // Clap leaves everything after an external group untouched. Front errors
+    // use a shared --json, not one that is an override message or option value.
     let mut json = cli.json;
     if matches!(cli.command, Some(Command::Health)) && !cli.help {
         return Ok(health::report(
@@ -134,10 +178,7 @@ fn dispatch_inner(
     }
     let group = match &cli.command {
         Some(Command::Group(words) | Command::Help { words }) if !cli.help => {
-            json |= words
-                .iter()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "--json");
+            json |= shared_json(words);
             // Bare help and help on a built-in stay here. For nested help
             // the owner receives the entire request, including the help word.
             words

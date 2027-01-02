@@ -114,6 +114,12 @@ impl Host {
         std::fs::write(&self.host_file, text).unwrap();
     }
 
+    /// Add `line` to the adaptor's table of the host file.
+    fn set(&self, line: &str) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        std::fs::write(&self.host_file, format!("{text}{line}\n")).unwrap();
+    }
+
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
         let mut child = Command::new(binary())
@@ -482,6 +488,55 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
     fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(two.join("key"), link).unwrap();
     assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "tampered").code, 1);
+}
+
+#[test]
+fn the_configured_prompt_limit_is_checked_before_starting_agy() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let base = fs::read_to_string(&h.host_file).unwrap();
+
+    // Default limit is 160 KiB: exact limit starts, one byte over refuses without prompt text.
+    let at_default = "a".repeat(160 << 10);
+    let ok = h.run("agy-a", 1, NEON, None, &at_default);
+    assert_eq!(ok.code, 0, "{}", ok.stdout);
+    assert_eq!(ok.lines[0]["line"], "started");
+
+    let secret = "confidential-prompt-text";
+    let over_default = format!("{secret}{}", "a".repeat((160 << 10) - secret.len() + 1));
+    let over = h.run("agy-a", 1, NEON, None, &over_default);
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    let expected = "Agy prompt is 163841 bytes, over the max_prompt limit of 163840 bytes";
+    assert_eq!(over.result()["error"], expected);
+    assert_eq!(over.result()["ended"]["why"], expected);
+    assert!(!over.stdout.contains(secret));
+    assert!(!over.stderr.contains(secret));
+
+    // Explicit max_prompt counts UTF-8 bytes.
+    h.set("max_prompt = 2");
+    let over = h.run("agy-a", 1, NEON, None, "é!");
+    assert_eq!(kinds(&over), ["result"]);
+    assert_eq!(over.result()["ended"]["kind"], "cannot-start");
+    assert_eq!(
+        over.result()["error"],
+        "Agy prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+    );
+    assert!(!over.stdout.contains("é!"));
+    assert!(!over.stderr.contains("é!"));
+    let at = h.run("agy-a", 1, NEON, None, "é");
+    assert_eq!(at.code, 0, "{}", at.stdout);
+    assert_eq!(at.lines[0]["line"], "started");
+
+    // Invalid max_prompt settings are refused as cannot-start and fail health.
+    for bad in ["0", "16777217", "-1", "\"160k\""] {
+        fs::write(&h.host_file, format!("{base}max_prompt = {bad}\n")).unwrap();
+        let refused = h.run("agy-a", 1, NEON, None, "go");
+        assert_eq!(kinds(&refused), ["result"], "{bad}");
+        assert_eq!(refused.result()["ended"]["kind"], "cannot-start", "{bad}");
+        let health = h.call(&["health", "--json"], b"");
+        assert_eq!(health.code, 1, "{bad}: {}", health.stdout);
+    }
 }
 
 #[test]

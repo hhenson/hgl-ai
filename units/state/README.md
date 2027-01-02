@@ -624,8 +624,9 @@ its service has a longer `TimeoutStopSec`. A pair that `hgl-ai install pair` wro
 none for state. Check on the host first that the writer serves on after a refused handoff,
 and that the standby serves after one that it took.
 
-If the standby dies or misses the deadline, the writer keeps serving. Start a
-replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
+If the standby dies or misses the deadline, the writer keeps serving and adds a
+`handoff` warning to its health with the one-line reason until a later handoff is
+accepted. Start a replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
 to stop withdraws until the writer accepts its reply. Once accepted it stays
 through the transfer, even if asked to stop. To stop the new writer, send
 a fresh SIGTERM after takeover. `state health` checks the host settings.

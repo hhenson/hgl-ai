@@ -30,6 +30,31 @@ pub(super) fn answer(h: &dyn Hub, r: &mut Value, reason: &str) {
     r["note_owed"] = true.into();
 }
 
+/// Whether `r` owes a note that is not out, and another host than `here` has the record.
+pub(super) fn owed_elsewhere(r: &Value, here: &str) -> bool {
+    r["note_owed"] == true && r["published"] != true && r["host"] != here
+}
+
+/// Give the record `r`, which owes a note, to the host `here`: the readers of the note take it
+/// only from the host that the record names. The former host stays in `away` and `moved`, so
+/// that its builder frees what it has of the build. `false`: `here` has the record already.
+pub(super) fn takes_note(h: &dyn Hub, r: &mut Value, here: &str) -> bool {
+    if r["note_owed"] != true || r["host"] == here {
+        return false;
+    }
+    let from = r["host"].clone();
+    absent::moves(h, r, &from, false);
+    if r["away"].is_null() || r["away"] == here {
+        r["away"] = from;
+    }
+    r["host"] = here.into();
+    // Both are of the former builder alone.
+    for k in ["taking_tree", "owner"] {
+        r.as_object_mut().unwrap().remove(k);
+    }
+    true
+}
+
 fn since(r: &Value) -> Option<Time> {
     r["started_at"].as_str().and_then(crate::parse_stamp)
 }
@@ -155,6 +180,7 @@ impl Worker {
     pub(super) fn end_for(&self, h: &dyn Hub, r: &mut Value, reason: &str) {
         if self.answers(r) {
             answer(h, r, &by_operator(reason));
+            takes_note(h, r, &self.lane.cfg.host);
         }
     }
 

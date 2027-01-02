@@ -180,6 +180,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(holds_what_was_written_before_it_was_asked(f)).await;
     Box::pin(holds_a_bucket_made_again(f)).await;
     deletes_only_the_current_revision(f).await;
+    a_new_name_is_used_once(f).await;
     a_purge_cannot_cross_bucket_replacement(f).await;
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
@@ -4151,6 +4152,24 @@ async fn purges_only_earlier_revisions_of_one_key() {
     );
     assert_eq!(hub.doc_get_at(name, past).await.unwrap().unwrap().value, 3);
     assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, newer);
+}
+
+/// A late create of a document that was deleted is refused; only [`Hub::doc_create`] makes
+/// it again.
+pub async fn a_new_name_is_used_once(f: &dyn Fixture) {
+    let hub = f.connect("docs").await;
+    let name = "doc.docs.item.once";
+    let conflict = Err(HubError::Conflict {
+        key: name.into(),
+        expected: 0,
+    });
+    let first = hub.doc_create_new(name, json!(1)).await.unwrap();
+    assert_eq!(hub.doc_create_new(name, json!(2)).await, conflict);
+    hub.doc_delete(name, first).await.unwrap();
+    assert_eq!(hub.doc_create_new(name, json!(3)).await, conflict);
+    assert_eq!(hub.doc_get(name).await.unwrap(), None);
+    hub.doc_create(name, json!(4)).await.unwrap();
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().value, json!(4));
 }
 
 pub async fn deletes_only_the_current_revision(f: &dyn Fixture) {

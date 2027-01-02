@@ -1003,6 +1003,148 @@ async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
     old.await.unwrap().unwrap();
 }
 
+async fn health_checks(hub: &dyn hgl_ai_kit::Hub) -> Vec<Value> {
+    let until = hub.clock().now() + Duration::minutes(1);
+    let ask = hgl_ai_kit::Draft::new("req.state.health", json!({}));
+    let hgl_ai_kit::Answer::Reply(reply) = hub.request(ask, until).await.unwrap() else {
+        panic!("no health report")
+    };
+    reply.body["value"]["checks"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn writer_health_reports_failed_handoff_until_a_later_handoff_is_accepted() {
+    let limit = Duration::seconds(10);
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let operator = bus.connect("operator");
+    let (first, stop) = mpsc::unbounded();
+    let old_fold = of("old");
+    let old = tokio::spawn(serve(c.hub.clone(), old_fold.clone(), limit, stop));
+    let seq = deliver(&bus, &c, 250).await;
+    let original = writer(&c).await;
+
+    // Before the first handoff, writer health has no handoff check.
+    assert!(
+        health_checks(&operator)
+            .await
+            .iter()
+            .all(|check| check["name"] != "handoff")
+    );
+
+    let reading = bus.gate(&format!("get:doc.state.event.{seq:020}"));
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let new_fold = of("new");
+    let (second, second_stops) = mpsc::unbounded();
+    let new = tokio::spawn(serve(
+        counted.clone(),
+        new_fold.clone(),
+        limit,
+        second_stops,
+    ));
+    reading.reached().await;
+
+    // Still none while the standby reads before any handoff has failed.
+    counted.take_requests(false);
+    assert!(
+        health_checks(&operator)
+            .await
+            .iter()
+            .all(|check| check["name"] != "handoff")
+    );
+    counted.take_requests(true);
+
+    // First handoff times out with the same standby still blocked.
+    let (mut tickets, asked) = ask_to_stop(&c, &first).await;
+    // Two lease renewals cross the 10s deadline and ensure `own` finished the
+    // failed handoff arm and returned to waiting for the next stop.
+    renewals(&c, &clock, 2).await;
+    assert_eq!(writer(&c).await, original);
+
+    counted.take_requests(false);
+    let checks = health_checks(&operator).await;
+    counted.take_requests(true);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff")
+        .expect("writer reports failed handoff");
+    assert_eq!(check["level"], "warn");
+    assert_eq!(check["detail"], "standby did not catch up in time");
+    assert!(!check["detail"].as_str().unwrap().starts_with("standby: "));
+    assert!(
+        new_fold
+            .checks(&c)
+            .await
+            .iter()
+            .all(|check| check.name != "handoff")
+    );
+
+    // The warning stays while a retry is in flight.
+    first.unbounded_send(()).unwrap();
+    let retry = tickets.try_next().await.unwrap().unwrap();
+    assert_ne!(retry.value["request"], asked.value["request"]);
+    counted.take_requests(false);
+    let checks = health_checks(&operator).await;
+    counted.take_requests(true);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff")
+        .expect("warning persists across retry");
+    assert_eq!(check["level"], "warn");
+    assert_eq!(check["detail"], "standby did not catch up in time");
+
+    // A later failure replaces the detail with the latest reason.
+    overwrite(
+        &c,
+        "handoff",
+        json!({"owner": retry.value["owner"], "next": retry.value["next"]}),
+    )
+    .await;
+    let _replaced = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let third = tickets.try_next().await.unwrap().unwrap();
+    assert!(third.value["request"].is_string());
+    counted.take_requests(false);
+    let checks = health_checks(&operator).await;
+    counted.take_requests(true);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff")
+        .expect("warning updates to latest reason");
+    assert_eq!(check["level"], "warn");
+    assert_eq!(check["detail"], "standby changed");
+
+    // Acceptance of a later handoff clears the warning on the writer.
+    reading.open();
+    let ready = tickets.try_next().await.unwrap().unwrap();
+    assert_eq!(ready.value["ready"], third.value["request"]);
+    let accepted = tickets.try_next().await.unwrap().unwrap();
+    assert_eq!(accepted.value["accepted"], true);
+    old.await.unwrap().unwrap();
+    assert!(
+        old_fold
+            .checks(&c)
+            .await
+            .iter()
+            .all(|check| check.name != "handoff")
+    );
+
+    deliver(&bus, &c, 251).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    assert!(
+        health_checks(&operator)
+            .await
+            .iter()
+            .all(|check| check["name"] != "handoff")
+    );
+    second.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn takeover_publishes_an_unrelated_change_after_a_late_link() {
     let (_, c) = context();
@@ -1713,14 +1855,6 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
         ..
     } = serving(None, 920).await;
     reading.open();
-    // Keep the takeover threshold at 1 event so rounds of 3 events never catch up.
-    bus.connect("rules")
-        .doc_create(
-            "doc.rules.rules",
-            json!({"state":{"beside_reads_per_second":1}}),
-        )
-        .await
-        .unwrap();
     let new = tokio::spawn(serve(
         Arc::new(bus.connect("state")),
         of("new"),
@@ -1730,13 +1864,39 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
     // Wait for the standby's initial round to finish and save its picture.
     let mut saved = c.hub.doc_watch("doc.state.picture.head.new").await.unwrap();
     while saved.try_next().await.unwrap().unwrap().value["through"].is_null() {}
+    let through = get(&c, "picture.head.new").await["through"]
+        .as_u64()
+        .unwrap();
+    // Keep the takeover threshold at 1 event so rounds of 3 events never catch up.
+    bus.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"state":{"beside_reads_per_second":1}}),
+        )
+        .await
+        .unwrap();
 
-    // Queue 3 events for round 1, and pause before the 2nd event (done = 1 of 3).
-    let mut seqs = Vec::new();
-    for n in 921..=923 {
-        seqs.push(deliver(&bus, &c, n).await);
-    }
-    clock.advance(Duration::seconds(1));
+    // Queue exactly 3 events after `through` for round 1 (including the standby's `up`
+    // if the writer committed it after the initial round), and pause before the 2nd event.
+    deliver(&bus, &c, 921).await;
+    let mut next_issue = 922;
+    let seqs = loop {
+        let mut seqs: Vec<u64> = c
+            .hub
+            .doc_keys("doc.state.event.")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|k| k.strip_prefix("doc.state.event.")?.parse::<u64>().ok())
+            .filter(|&seq| seq > through)
+            .collect();
+        seqs.sort_unstable();
+        if seqs.len() == 3 {
+            break seqs;
+        }
+        deliver(&bus, &c, next_issue).await;
+        next_issue += 1;
+    };
     let r1_first = bus.gate(&format!("get:doc.state.event.{:020}", seqs[0]));
     let pause_r1 = bus.gate(&format!("get:doc.state.event.{:020}", seqs[1]));
     let (mut tickets, asked) = ask_to_stop(&c, &first).await;
@@ -1754,14 +1914,16 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
 
     // Queue 3 more events during round 1 so round 2 has the exact same size (3 > 1).
     let mut next_seqs = Vec::new();
-    for n in 924..=926 {
-        next_seqs.push(deliver(&bus, &c, n).await);
+    for _ in 0..3 {
+        next_seqs.push(deliver(&bus, &c, next_issue).await);
+        next_issue += 1;
     }
     // Pause round 2 before its 3rd event (done = 2 of 3, higher than round 1's 1).
     let r2_first = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[0]));
     let r2_second = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[1]));
     let pause_r2 = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[2]));
     pause_r1.open();
+    clock.advance(Duration::seconds(1));
     r2_first.reached().await;
     r2_first.open();
     clock.advance(Duration::seconds(1));
@@ -1788,10 +1950,12 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
         () = renewals(&c, &clock, 5) => panic!("an equal-sized round extended the handoff wait"),
     };
     assert_ne!(again.value["request"], asked.value["request"]);
-    deliver(&bus, &c, 927).await;
+    deliver(&bus, &c, next_issue).await;
     assert_eq!(writer(&c).await, original);
+    // Let the standby finish and take over on the second handoff request.
     pause_r2.open();
-    new.abort();
-    drop(first);
     old.await.unwrap().unwrap();
+    deliver(&bus, &c, next_issue + 1).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    new.abort();
 }

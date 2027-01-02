@@ -127,3 +127,46 @@ fn a_tar_that_is_gone_is_not_kept() {
     let error = store.keep(&of, &built).unwrap_err();
     assert_eq!(error.to_string(), "the tar of the program is gone");
 }
+
+#[test]
+fn a_file_that_cannot_be_run_is_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let from = root.path().join("artifacts");
+    for file in ["out/bin/democ", "out/lib/core"] {
+        let path = from.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "bytes").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut step = StepSummary::new("build", StepStatus::Pass);
+    step.artifacts = [
+        "artifacts/build/out/bin/democ".into(),
+        "artifacts/build/out/lib/core".into(),
+    ]
+    .into();
+    let row = row(&["out/lib"]);
+    let id = "20261218-163500-4c2a19";
+    let error = pack(&store, id, &row, &step, &from, 1 << 20, "b".repeat(40), 7)
+        .err()
+        .expect("it was taken");
+    assert_eq!(
+        error.to_string(),
+        "out/bin/democ of step build is not executable"
+    );
+
+    fs::set_permissions(
+        from.join("out/bin/democ"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let built = pack(&store, id, &row, &step, &from, 1 << 20, "b".repeat(40), 7).unwrap();
+    let unpacked = root.path().join("unpacked");
+    resource::untar(&built.dir.path().join(TAR), &unpacked).unwrap();
+    let mode = fs::metadata(unpacked.join("out/bin/democ"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0, "packed mode: {mode:o}");
+    assert!(unpacked.join("out/lib/core").is_file());
+}

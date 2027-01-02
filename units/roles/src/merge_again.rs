@@ -14,7 +14,6 @@ use std::sync::{
 };
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Again {
     /// From the root of the checkout; none for the whole merge.
     file: Option<String>,
