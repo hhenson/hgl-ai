@@ -69,16 +69,13 @@ impl Source {
         Ok(())
     }
 
-    pub fn recipe(&self) -> Result<Vec<u8>> {
-        ensure!(
-            self.size <= crate::recipe::MAX_BYTES,
-            "oversized tests.toml"
-        );
-        let mut text = Vec::new();
-        (&self.file).take(self.size).read_to_end(&mut text)?;
-        ensure!(text.len() as u64 == self.size, "short recipe");
+    pub fn read_bytes(&self, max_bytes: u64) -> Result<Vec<u8>> {
+        ensure!(self.size <= max_bytes, "oversized artifact");
+        let mut bytes = Vec::new();
+        (&self.file).take(self.size).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == self.size, "short artifact");
         self.check()?;
-        Ok(text)
+        Ok(bytes)
     }
 
     pub fn copy(&self, target: &Path, cancel: &Cancel, progress: &Progress) -> Result<[u8; 32]> {
