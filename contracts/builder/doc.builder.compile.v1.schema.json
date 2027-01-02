@@ -28,7 +28,7 @@
       "required": ["env", "body"]
     },
     "publish_bound": {
-      "description": "EVT stream creation time and last sequence observed immediately before persisting this record and attempting first publication. Allows recovery to prove original publication across an expired prefix while (after, seq] stays intact. If present on the receipt's EVT stream, readers require receipt seq strictly greater than after.",
+      "description": "EVT stream creation time and last sequence observed immediately before persisting this record and attempting first publication. Required by writers and by compile-gate and recovery readers to prove continuity with the original EVT stream; missing publish_bound or a recreated EVT stream is refused and cannot be certified proved. Readers require receipt evt_created equal to created and seq strictly greater than after.",
       "type": "object",
       "properties": {
         "created": {"$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"},

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. doc.builder.compile-receipt.<event_id>, immutable create-only first-publication receipt for evt.builder.compiled.v1. Written once by the executing builder after confirming original EVT publication, or as unproved when EVT coverage is lost before recovery can prove the original sequence. Never updated or deleted. Key token is event_id. Readers verify create-only immutability, matching doc.builder.compile.<job_id> at compile_rev, matching host and EVT stream identity, and proved seq equal to the cited EVT place. See Compile group gates in contracts/README.md.",
+  "description": "Level: the task's. doc.builder.compile-receipt.<event_id>, immutable create-only first-publication receipt for evt.builder.compiled.v1. Written once by the executing builder after certifying the earliest original EVT publication on the job's publish_bound stream, or as unproved when continuity or EVT coverage is lost before the original sequence can be proved. Never updated or deleted. Key token is event_id. Readers verify create-only immutability, matching doc.builder.compile.<job_id> at compile_rev with matching publish_bound.created and seq > publish_bound.after, matching host and EVT stream identity, and proved seq equal to the cited EVT place. See Compile group gates in contracts/README.md.",
   "type": "object",
   "properties": {
     "status": {

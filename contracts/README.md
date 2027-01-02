@@ -2032,47 +2032,86 @@ EVT sequence across EVT retention gaps (#8726). Together with create-only
   fresh job id). No change to `hub.toml` is needed: builder already writes
   `doc.builder.>` and reads `EVT`, receiver already reads `KV_doc_builder`
   and `EVT` by sequence, and lander gains read access via `unit.toml`.
-- **Normal write:** after publishing the exact stored event and obtaining
-  EVT place `seq`, verify `EVT` stream `created == publish_bound.created`,
-  `seq > publish_bound.after`, intact coverage of `(publish_bound.after, seq]`
-  (no expiry past `after + 1` and no interior deletions), and exact stored
-  event match if `duplicate` is true. If EVT was recreated between persist
-  and publish, certify `seq` on the new stream only when `duplicate` is
-  false, the stored event matches at `seq`, and `[1, seq]` is intact with
-  no earlier copy of `event_id` or `job_id`. Then create the receipt with
-  `status: "proved"`, `job_id`, `event_id`, `host`, `compile_rev`,
-  `evt_created` and `seq`. On `Conflict`, accept only an identical existing
-  receipt for that job and event.
-- **Lost-receipt recovery:** when `doc.builder.compile.<job_id>` exists
-  without a receipt (for example, crash after publication and before
-  receipt creation), check `doc.builder.compile-receipt.<event_id>` first;
-  if present, verify matching `(job_id, event_id, host, compile_rev)` and
-  stop without overwriting or republishing. Otherwise take `floor` from
-  `publish_bound` (`after` on `created`), or `0` on the current EVT stream
-  for a legacy record without `publish_bound`. Retry on transient hub
-  errors without writing a receipt. Inspect EVT stream state and coverage
-  for `(floor, tail]`:
-  1. If `EVT` matches the target stream (`created` matches when
-     `publish_bound` is present) and `first_seq <= floor + 1`, scan
-     `evt.builder.compiled` from `floor + 1` through `tail` in ascending
-     order while checking for interior deletions. If `env.id == event_id`
-     or `body.job.id == job_id` is found at earliest sequence `S` with
-     `(floor, S]` intact, verify the event at `S` matches the stored
-     event (refuse and alarm on conflict) and create the `proved` receipt
-     at `S` without republishing. If the scan reaches `tail` with no
-     match and `(floor, tail]` intact, publish the stored event with the
-     same `env.id`, inspect `(tail, S]` for any earlier copy, verify
-     intact coverage from `floor` through the earliest match `S_orig`
-     (`S_orig > floor`, or intact `[1, S_orig]` with `duplicate == false`
-     if EVT was recreated) and exact stored event match at `S_orig`, and
-     create the `proved` receipt at `S_orig`.
-  2. Otherwise—if EVT was recreated away from `publish_bound.created`,
-     `first_seq > floor + 1`, or an interior deletion precedes any
-     verified match—original publication is permanently unprovable.
-     Create the receipt with `status: "unproved"` and a concise `reason`;
-     never certify a later or replayed position as `proved`. Only after
-     the `unproved` receipt is durable may recovery republish the saved
-     event with the same `env.id` if needed to clear state progress.
+- **Continuity and certification (normal write and recovery):** both
+  normal publication and recovery certify original publication by one
+  rule, requiring `publish_bound` (`created`, `after`) on
+  `doc.builder.compile.<job_id>` to prove continuity with the original
+  publication attempt. Missing `publish_bound` (unknown origin) or EVT
+  stream recreation (`now.created != publish_bound.created`) never
+  certifies `proved`—even when the replacement EVT stream is intact from
+  sequence 1 and `publish` returns `duplicate: false`. For example, a
+  pass can land on stream A at 5, lose its acknowledgement, and retry on
+  replacement stream B at 9 after a failure at B:7; B holds no earlier
+  copy, so continuity with A is unprovable. On recreation or missing
+  `publish_bound`, record `status: "unproved"` (for example,
+  `doc.builder.compile-receipt.v1.examples/ok/unproved-evt-recreated.json`),
+  refuse any citation of that job, and require a fresh job id.
+- **Certifying a candidate sequence `S`:** after publishing the exact
+  stored event on the normal path (or after recovery publishes when no
+  earlier copy was found), first check whether
+  `doc.builder.compile-receipt.<event_id>` already exists (verify
+  matching `(job_id, event_id, host, compile_rev)` and keep an existing
+  `proved` or `unproved` receipt without overwriting). Otherwise require
+  `publish_bound` present (`floor = publish_bound.after`,
+  `C = publish_bound.created`), current EVT `created == C`, `S > floor`,
+  and `first_seq <= floor + 1`. Scan `evt.builder.compiled` in ascending
+  order across `(floor, S]` while checking for interior deletions and
+  matching `env.id == event_id` or `body.job.id == job_id`. This prevents
+  a delayed writer that resumes after recovery published at 5 (and
+  crashed before writing the receipt) from certifying a post-window
+  republication at 9 over a failure at 7 once 5 expires.
+  - If an interior deletion precedes any match, or `created != C`, or
+    `first_seq > floor + 1`, or `publish_bound` is absent, create the
+    receipt with `status: "unproved"` and a concise `reason`; never
+    certify `proved`.
+  - Otherwise let `S_orig` be the earliest match in `(floor, S]` with
+    `(floor, S_orig]` intact. Verify exact stored event equality
+    (`env.fixed()` and `body` equal) at `S_orig` and at every subsequent
+    match in `(S_orig, S]` (including `S`). If any match has conflicting
+    content, alarm and create `status: "unproved"` (never `proved`).
+  - Re-verify EVT `created == C` and intact `(floor, S_orig]` after
+    reading, then create `doc.builder.compile-receipt.<event_id>`
+    create-only (`doc_create`) with `status: "proved"`, `job_id`,
+    `event_id`, `host`, `compile_rev`, `evt_created: C` and
+    `seq: S_orig`. On `Conflict`, accept only an identical `proved`
+    receipt at `S_orig` or an existing matching `unproved` receipt;
+    never overwrite or delete.
+- **Lost-receipt recovery:** when `doc.builder.compile.<job_id>` has an
+  unsettled publication or receipt obligation (for example, crash after
+  persist or after publication and before receipt creation), check
+  `doc.builder.compile-receipt.<event_id>` first:
+  - If `status: "proved"` is present, verify matching
+    `(job_id, event_id, host, compile_rev)` and stop without
+    republishing, then settle recovery.
+  - If `status: "unproved"` is present, verify matching
+    `(job_id, event_id, host, compile_rev)` and keep the receipt
+    permanently `unproved` (never overwrite or delete it). While terminal
+    delivery has not yet been confirmed, ensure idempotent delivery of
+    the exact saved `evt.builder.compiled.v1` with the same `env.id`
+    (skipping publish if `fetch(event_id)` already finds the exact saved
+    event retained, else publishing with the same `env.id`, and alarming
+    on conflicting content) before settling recovery so state always
+    clears progress (`design/v3/3-contracts.md`, What holds for every
+    contract, points 5 and 7).
+  - If the receipt is absent, retry on transient hub errors without
+    writing any receipt. If `publish_bound` is absent, EVT `created`
+    differs from `publish_bound.created`, or `first_seq > floor + 1`,
+    create the `unproved` receipt first, then ensure idempotent delivery
+    of the saved event with the same `env.id` before settling recovery.
+    Otherwise scan `evt.builder.compiled` from `floor + 1` through `tail`
+    in ascending order checking for interior deletions:
+    1. If `env.id == event_id` or `body.job.id == job_id` is found at
+       earliest `S_orig` with `(floor, S_orig]` intact, run the exact
+       match/conflict check and `proved` receipt creation at `S_orig`
+       above without republishing, then settle recovery.
+    2. If an interior deletion precedes any match, create the `unproved`
+       receipt first, then ensure idempotent delivery of the saved event
+       with the same `env.id` before settling recovery.
+    3. If the scan reaches `tail` with no match and `(floor, tail]`
+       intact, publish the exact saved event with the same `env.id` to
+       obtain `S` and certify `S` by the single rule above (writing
+       `proved` at `S_orig`, or `unproved` if continuity or coverage
+       broke), then settle recovery.
 
 ### Receiver and recovery
 
@@ -2106,10 +2145,14 @@ Replace only the full gate proof as follows.
   `status: "proved"`, matching `job_id`, `event_id`, `host`,
   `compile_rev` equal to the bound `$KV.doc_builder.compile.<id>` revision,
   `evt_created` equal to the bound `EVT` stream `created`, and `seq == C`.
-  If `doc.builder.compile.<id>` carries `publish_bound` on the same EVT
-  stream, require `seq > publish_bound.after`. Refuse missing, modified,
-  deleted, `unproved`, mismatched or conflicting receipts, and refuse if
-  any retained event in `[first_seq, C)` shares `event_id` or `job_id`.
+  Require `doc.builder.compile.<id>` to carry `publish_bound` with
+  `publish_bound.created == receipt.evt_created` and
+  `receipt.seq > publish_bound.after` (refusing missing `publish_bound`
+  or a recreated EVT stream such as
+  `doc.builder.compile-receipt.v1.examples/reader-bad/recreated-evt-stream.json`).
+  Refuse missing, modified, deleted, `unproved`, mismatched or
+  conflicting receipts, and refuse if any retained event in
+  `[first_seq, C)` shares `event_id` or `job_id`.
 - An expired prefix (`first_seq <= C`) or interior deletion strictly
   before `C` does not refuse a fresh job whose receipt proves `seq == C`.
   Require continuous intact EVT coverage (no expiry past `C`, no interior
@@ -2120,9 +2163,10 @@ Replace only the full gate proof as follows.
   conflicting reuse of `event_id` or `job_id`. Refuse any other
   conflicting or superseding `evt.builder.compiled` in `(C, bound.after]`
   unless an immutable `proved` receipt and matching immutable
-  `doc.builder.compile.<job_id>` prove it is an exact identical replay of
-  an event originally published on the same `evt_created` strictly before
-  `C`. A replay can never become the original: for an expired pass at 5
+  `doc.builder.compile.<job_id>` (with matching `publish_bound.created`
+  and `seq > publish_bound.after`) prove it is an exact identical replay
+  of an event originally published on the same `evt_created` strictly
+  before `C`. A replay can never become the original: for an expired pass at 5
   (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`), a
   failure at 7 and an identical replay at 9
   (`landing-attempt.v8.examples/reader-bad/replay-after-failure.json`),
