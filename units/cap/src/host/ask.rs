@@ -81,12 +81,18 @@ impl AdmitError {
 }
 
 /// Memory of the host held for one cap until this is dropped or its process ends.
+///
+/// `_base` stays bound to `entry.base_name()` for the full lifetime of the share so
+/// lockless and concurrent readers (`in_sandbox_v3`, `preview_nested`, `Host::check`,
+/// `Host::join_inner`) never hit a visibility gap while `held_name` is replaced by
+/// [`Share::holds`].
 pub struct Share {
     pub(super) entry: Entry,
     slice_wait: Duration,
     held_step: u64,
     names: Rc<dyn Names>,
-    _name: Name,
+    _base: Name,
+    held_name: Option<Name>,
 }
 
 impl fmt::Debug for Share {
@@ -125,7 +131,9 @@ impl Share {
     }
 
     /// Update what this running share says it holds now (`now`) and its running peak
-    /// (`most`). Binds the new name before dropping the old one so readers never see a gap.
+    /// (`most`). Keeps the initial base binding alive for the full lifetime of the share
+    /// while replacing the secondary held binding, so concurrent readers never miss the
+    /// share across hash-bucket or directory-scan races.
     pub fn holds(&mut self, now: u64, most: u64) -> io::Result<()> {
         let mut next = self.entry;
         next.held = now;
@@ -135,7 +143,7 @@ impl Share {
         }
         let bound = self.names.bind(&next.name())?;
         self.entry = next;
-        self._name = bound;
+        self.held_name = Some(bound);
         Ok(())
     }
 }
@@ -769,8 +777,16 @@ impl Host {
 
     pub(super) fn hold(&self, entry: Entry) -> io::Result<Share> {
         let settings = self.settings.get();
+        let base_name = entry.base_name();
+        let _base = self.names.bind(&base_name)?;
+        let held_name = if entry.held != 0 || entry.most != 0 {
+            Some(self.names.bind(&entry.name())?)
+        } else {
+            None
+        };
         Ok(Share {
-            _name: self.names.bind(&entry.name())?,
+            _base,
+            held_name,
             slice_wait: settings.slice_wait,
             held_step: settings.held_step,
             names: Rc::clone(&self.names),

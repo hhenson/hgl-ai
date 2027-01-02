@@ -1296,11 +1296,17 @@ fn share_holds_updates_held_and_most_without_losing_nested_joins() {
         let (mut outer, waited_ms) = host.admit_ask(ask, |_| panic!("waited")).unwrap();
         assert_eq!(waited_ms, 0);
         assert_eq!((outer.held(), outer.most()), (0, 0));
+        let base_name = outer.entry.base_name();
         let (share_env, slice) = names(&outer);
 
-        // Publish held growth, then drop: `most` never shrinks.
+        // Publish held growth, then drop: `most` never shrinks and `_base` stays bound
+        // continuously alongside the replaceable held binding.
         outer.holds(8 * G, 8 * G).unwrap();
         assert_eq!((outer.held(), outer.most()), (8 * G, 8 * G));
+        let raw_names = host.names.list().unwrap();
+        assert!(raw_names.contains(&base_name), "{raw_names:?}");
+        assert!(raw_names.contains(&outer.entry.name()), "{raw_names:?}");
+        assert_eq!(raw_names.len(), 2, "{raw_names:?}");
         let list = host.entries().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(
@@ -1327,17 +1333,22 @@ fn share_holds_updates_held_and_most_without_losing_nested_joins() {
 
         outer.holds(3 * G, 5 * G).unwrap();
         assert_eq!((outer.held(), outer.most()), (3 * G, 8 * G));
+        let raw_names = host.names.list().unwrap();
+        assert!(raw_names.contains(&base_name), "{raw_names:?}");
+        assert!(raw_names.contains(&outer.entry.name()), "{raw_names:?}");
         let list = host.entries().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].held, list[0].most), (3 * G, 8 * G));
 
-        // Dropping the outer cap leaves the inner holder keeping the share alive.
+        // Dropping the outer cap leaves only the inner holder keeping the share alive;
+        // dropping the inner holder clears all share names.
         drop(outer);
         let list = host.entries().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].limit, 40 * G);
         drop(inside);
         assert!(host.entries().unwrap().is_empty());
+        assert!(host.names.list().unwrap().is_empty());
     }
 }
 

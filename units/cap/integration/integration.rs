@@ -255,12 +255,7 @@ fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
         let start = lines.len();
         assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
         let line = lines[start..].trim_end_matches(['\r', '\n']);
-        if cfg!(target_os = "linux")
-            && (line.starts_with("hgl-ai cap: waiting for memory for ")
-                || line.starts_with("hgl-ai cap: the host has room; waited ")
-                    && line.ends_with(", which --time does not count")
-                || serde_json::from_str::<Value>(line).is_ok_and(|v| v["cap"] == "waiting"))
-        {
+        if serde_json::from_str::<Value>(line).is_ok_and(|v| v["cap"] == "waiting") {
             continue;
         }
         soft_warning(line);

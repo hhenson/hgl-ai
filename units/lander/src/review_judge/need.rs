@@ -397,5 +397,77 @@ pub fn needs(
     if cut { Vec::new() } else { open }
 }
 
+/// One rule that a forecast leaves open, with its paths in policy preference order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRule {
+    pub rule: String,
+    pub certain: bool,
+    pub paths: Vec<Vec<ReviewNeed>>,
+}
+
+/// What a forecast leaves open: in policy order, each rule that unknown authors, labels or
+/// risk leaves open and then the first that matches, or none when none can apply. `labels`
+/// is `None` when issue labels are unknown. A forecast has no receipts and no place in a
+/// train, so `refused` is empty and `main` is the stage's own `main`.
+pub fn forecast(
+    policy: &Policy,
+    change: &Change,
+    labels: Option<&[String]>,
+    limits: &Limits,
+) -> Result<Vec<OpenRule>, String> {
+    policy.validate(limits)?;
+    let change = Normal {
+        labels,
+        ..Normal::of(change, &[])
+    };
+    let mut open = Vec::new();
+    for rule in &policy.rule {
+        let certain = match when(&rule.when, &change, limits) {
+            When3::False(_) => continue,
+            When3::Unknown { .. } => false,
+            When3::True => true,
+        };
+        let paths = rule
+            .path
+            .iter()
+            .map(|path| {
+                path.stage
+                    .iter()
+                    .enumerate()
+                    .map(|(i, stage)| {
+                        let mut need = accepts(&At {
+                            policy,
+                            path,
+                            index: i,
+                            change: &change,
+                            receipts: &[],
+                            taken: Some(&[]),
+                        });
+                        need.main = stage.main.into();
+                        ReviewNeed {
+                            rule: rule.id.clone(),
+                            path: path.id.clone(),
+                            stage: stage.id.clone(),
+                            role: stage.role(i),
+                            last: i + 1 == path.stage.len(),
+                            accepts: need,
+                            refused: Vec::new(),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        open.push(OpenRule {
+            rule: rule.id.clone(),
+            certain,
+            paths,
+        });
+        if certain {
+            break;
+        }
+    }
+    Ok(open)
+}
+
 #[cfg(test)]
 mod tests;
