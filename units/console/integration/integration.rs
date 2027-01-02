@@ -294,7 +294,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
                 .push((doc["ended_at"].as_str().unwrap_or("").into(), name.clone()));
         }
         for rows in by_host.values_mut() {
-            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             for (_, name) in rows.iter().skip(5) {
                 others.remove(name);
             }
