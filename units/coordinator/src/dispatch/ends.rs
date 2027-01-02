@@ -46,7 +46,6 @@ impl Look {
     pub(super) fn all() -> Self {
         Self {
             all: true,
-            keys: [super::touch::Key::any_rule()].into(),
             ..Self::default()
         }
     }
@@ -54,7 +53,6 @@ impl Look {
     pub(super) fn waiting() -> Self {
         Self {
             waiting: true,
-            keys: [super::touch::Key::Hand].into(),
             ..Self::default()
         }
     }
@@ -62,7 +60,6 @@ impl Look {
     pub(super) fn repo(repo: &str) -> Self {
         Self {
             repos: [repo.to_owned()].into(),
-            keys: [super::touch::Key::Main(repo.into())].into(),
             ..Self::default()
         }
     }
@@ -110,18 +107,11 @@ impl Look {
         let places =
             |key: &Value| holds(key) || of(key, "tasks_in_hand") || of(key, "fleet.open_prs");
         match m.body["keys"].as_array() {
-            Some(keys) if !keys.is_empty() && keys.iter().all(places) => {
-                let changed = keys
-                    .iter()
-                    .filter_map(|key| key.as_str().map(str::to_owned))
-                    .collect::<Vec<_>>();
-                Self {
-                    holds: keys.iter().any(holds),
-                    rules: true,
-                    keys: super::touch::rule_keys(&changed),
-                    ..Self::waiting()
-                }
-            }
+            Some(keys) if !keys.is_empty() && keys.iter().all(places) => Self {
+                holds: keys.iter().any(holds),
+                rules: true,
+                ..Self::waiting()
+            },
             _ => Self::all(),
         }
     }

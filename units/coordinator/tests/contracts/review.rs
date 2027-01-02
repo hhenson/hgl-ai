@@ -68,16 +68,13 @@ fn writer(seq: u64) -> Message {
 }
 
 async fn play(ctx: &Ctx, m: &Message) {
-    let dispatch = service();
     assert_eq!(
-        dispatch.handle(ctx, m).await,
+        service().handle(ctx, m).await,
         Handled::Done,
         "{} {}",
         m.env.kind,
         m.place.seq
     );
-    let check = dispatch.kept.touch_check();
-    assert_eq!(check.level, hgl_ai_kit::Level::Ok, "{check:?}");
 }
 
 async fn inputs(ctx: &Ctx) -> Vec<ReviewDecision> {

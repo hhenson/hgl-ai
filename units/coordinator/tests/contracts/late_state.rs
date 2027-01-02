@@ -533,17 +533,46 @@ async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
     assert!(ready.findings().is_empty());
 }
 
+struct CheckedRunning {
+    running: hgl_ai_kit::Running,
+    kept: Kept,
+}
+
+impl std::ops::Deref for CheckedRunning {
+    type Target = hgl_ai_kit::Running;
+    fn deref(&self) -> &Self::Target {
+        &self.running
+    }
+}
+
+impl std::ops::DerefMut for CheckedRunning {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.running
+    }
+}
+
+impl CheckedRunning {
+    async fn stop(self) -> Result<(), hgl_ai_kit::HubError> {
+        let out = self.running.stop().await;
+        assert_touch_clean(&self.kept);
+        out
+    }
+}
+
 /// Serve overrides through the kit. Deliver the wakes separately.
-async fn overrides(ctx: &Ctx) -> hgl_ai_kit::Running {
+async fn overrides(ctx: &Ctx) -> CheckedRunning {
     let now = ctx.hub.clock().now();
-    Service::new("coordinator", "v1", ctx.hub.clone())
+    let d = dispatch();
+    let kept = d.kept.clone();
+    let running = Service::new("coordinator", "v1", ctx.hub.clone())
         .boot(now, None)
         .started(now)
         .ways(&["step"])
         .override_versions(&[2])
-        .start(dispatch())
+        .start(d)
         .await
-        .unwrap()
+        .unwrap();
+    CheckedRunning { running, kept }
 }
 
 async fn ask_first(p: &Player, ctx: &Ctx) -> Reply {

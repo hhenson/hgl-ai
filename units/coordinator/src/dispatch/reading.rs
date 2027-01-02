@@ -1293,4 +1293,80 @@ mod tests {
         assert_eq!(next.rules.tasks_in_hand, Some(4));
         assert!(!Arc::ptr_eq(&first.rules, &next.rules));
     }
+
+    /// Caching a synthetic or non-whole archived row via `row()` must not prevent
+    /// `Rows::put` from indexing its keys in `waiters` once `saved()` makes it open.
+    #[tokio::test]
+    async fn unindexed_row_lookup_is_indexed_in_waiters_once_saved() {
+        use super::super::touch::Key;
+
+        let (_hub, _, [_, own], reading) = read().await;
+        // Seed the pool with task 7 so `kept.at` is `Some(_)`, without making `kept.whole` true.
+        let (j, rev) = Journal::load(&own, &reading, &task(7), None, 1)
+            .await
+            .unwrap();
+        j.save(&own, rev).await.unwrap();
+
+        // 1. Missing task: `row()` caches a synthetic `Row::new` (`ended == false`) without
+        // inserting it into `open` or `waiters`.
+        let missing = task(11);
+        assert!(!reading.row(&own, &missing).await.unwrap().work.ended);
+        assert!(
+            !reading
+                .selected(&BTreeSet::from([Key::Fold(missing.clone())]))
+                .contains(&missing)
+        );
+        assert!(
+            !reading
+                .selected(&BTreeSet::from([Key::any_rule()]))
+                .contains(&missing)
+        );
+
+        let (mut j, rev) = Journal::load(&own, &reading, &missing, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(rev, Some(Revision(1)));
+        j.row.wants_room = true;
+        let rev = j.save(&own, rev).await.unwrap();
+        for key in [Key::any_rule(), Key::Fold(missing.clone()), Key::Hand] {
+            assert!(
+                reading
+                    .selected(&BTreeSet::from([key.clone()]))
+                    .contains(&missing),
+                "synthetic task missing from waiters for {key:?}"
+            );
+        }
+
+        // 2. Non-whole archive lookup: archive task 12 after `kept` has `whole == false`,
+        // look it up via `row()`, then save it into the pool.
+        let archived_task = task(12);
+        let mut archived_row = Row::new(&archived_task);
+        archived_row.wants_room = true;
+        own.doc_create(
+            &Row::key(&archived_task),
+            json!({"revision": 1, "row": archived_row}),
+        )
+        .await
+        .unwrap();
+        // Reset `kept` to a non-whole state at the current pool revision by saving task 11 anew.
+        let fresh = Reading::default();
+        fresh.saved(None, rev, Box::new(Row::new(&missing)));
+        assert!(fresh.row(&own, &archived_task).await.unwrap().wants_room);
+        assert!(
+            !fresh
+                .selected(&BTreeSet::from([Key::Hand]))
+                .contains(&archived_task)
+        );
+        let mut saved_row = Row::new(&archived_task);
+        saved_row.wants_room = true;
+        fresh.saved(Some(rev), Revision(rev.0 + 1), Box::new(saved_row));
+        for key in [Key::any_rule(), Key::Fold(archived_task.clone()), Key::Hand] {
+            assert!(
+                fresh
+                    .selected(&BTreeSet::from([key.clone()]))
+                    .contains(&archived_task),
+                "non-whole archived task missing from waiters for {key:?}"
+            );
+        }
+    }
 }
