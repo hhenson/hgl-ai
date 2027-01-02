@@ -251,6 +251,8 @@ fn listed(names: &[String]) -> String {
 
 /// The adaptors bound stdin independently of a runtime's own limit.
 const MAX_PROMPT: u64 = 16 << 20;
+/// Kimi print mode's prompt-argument limit (`units/seat-kimi/src/kimi/command.rs`).
+const KIMI_DEFAULT_PROMPT: u64 = 100 << 10;
 /// Measured headroom below Agy's ~192 KB user-input truncation (observed at 192,088 bytes
 /// on agy 1.6.7).
 pub(crate) const AGY_DEFAULT_PROMPT: u64 = 160 << 10;
@@ -266,6 +268,7 @@ impl PromptLimit {
         Self {
             bytes: match runtime {
                 "agy" => AGY_DEFAULT_PROMPT,
+                "kimi" => KIMI_DEFAULT_PROMPT,
                 _ => MAX_PROMPT,
             },
             chars: (runtime == "codex").then_some(1 << 20),
@@ -328,6 +331,7 @@ pub(crate) fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<PromptLimi
     let defaults = PromptLimit::default_for(runtime);
     let max_bytes = match runtime {
         "agy" => AGY_DEFAULT_PROMPT,
+        "kimi" => KIMI_DEFAULT_PROMPT,
         _ => MAX_PROMPT,
     };
     let setting = |key: &str, default, max, measure| {
@@ -1805,6 +1809,25 @@ pub(crate) mod tests {
         };
         assert!(check_prompt(&prompt, limit).is_err());
         assert!(prompt.ends_with('�'));
+    }
+
+    #[test]
+    fn kimi_defaults_to_the_adaptors_limit_and_respects_max_prompt_setting() {
+        let host = crate::limits::HostFile::new();
+        let default = prompt_limit(&host.env, "kimi").unwrap();
+        assert_eq!(default.bytes, 100 * 1024);
+        assert_eq!(default.chars, None);
+        assert!(!default.accepts(PromptSize::of(&"x".repeat(110 * 1024))));
+
+        std::fs::write(&host.file, "[seat-kimi]\nmax_prompt = 102400\n").unwrap();
+        assert_eq!(prompt_limit(&host.env, "kimi").unwrap(), default);
+
+        std::fs::write(&host.file, "[seat-kimi]\nmax_prompt = 102401\n").unwrap();
+        let err = prompt_limit(&host.env, "kimi").unwrap_err().to_string();
+        assert!(
+            err.contains("[seat-kimi] max_prompt") && err.contains("102400"),
+            "{err}"
+        );
     }
 
     #[test]

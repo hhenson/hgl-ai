@@ -227,6 +227,7 @@ tree)
         if [ -f copy-answer ]; then cat copy-answer; exit 1; fi
         exec copy/program "$@"
     elif [ "$2" = list ]; then
+        echo "$*" >>tree-lists
         cat list-answer
     elif [ -f make-answer ]; then
         # A refusal that tree's examples do not have.

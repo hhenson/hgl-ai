@@ -37,10 +37,26 @@ fn ran(f: &Fixture) {
     let cap = f.cap.runs();
     let args = cap[0]["args"].as_array().unwrap();
     let readable = args.windows(2).filter(|w| w[0] == "--readable");
-    let readable: Vec<_> = readable.map(|w| w[1].as_str().unwrap()).collect();
-    assert_eq!(readable.len(), 2, "{args:?}");
-    assert_eq!(Path::new(readable[1]), f.root.join("programs/it's one"));
-    assert!(!Path::new(readable[0]).exists(), "it goes with the turn");
+    let readable: Vec<_> = readable
+        .map(|w| Path::new(w[1].as_str().unwrap()))
+        .collect();
+    let program = f.root.join("programs/it's one");
+    assert!(readable.contains(&program.as_path()), "{args:?}");
+    let client = readable
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("roles-client-"))
+        })
+        .expect("the turn's client copy");
+    assert!(!client.exists(), "the client copy goes with the turn");
+    let entries: Vec<_> = readable
+        .iter()
+        .filter(|path| **path != program && **path != *client && !path.exists())
+        .collect();
+    assert_eq!(entries.len(), 1, "{args:?}");
+    assert!(!entries[0].exists(), "the entry folder goes with the turn");
 }
 
 #[test]

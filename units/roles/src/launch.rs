@@ -101,11 +101,11 @@ pub async fn request(
     answered(cmd, program, words, stop).await
 }
 
-/// `hgl-ai tree list --json`: the row of each tree of this host.
+/// `hgl-ai tree list --no-size --json`: the row of each tree of this host.
 pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
     let words = ["tree", "list"];
     let mut cmd = command(env, "hgl-ai")?;
-    cmd.args(words).arg("--json");
+    cmd.args(words).args(["--no-size", "--json"]);
     answered(cmd, "hgl-ai", &words, stop).await
 }
 

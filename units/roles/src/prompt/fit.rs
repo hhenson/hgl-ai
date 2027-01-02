@@ -291,12 +291,17 @@ impl Draft {
             }
         }
 
-        // Step 2: still over limit; keep all spillable notes spilled if doing so saves space,
-        // then drop oldest comments, reviews, and resolved findings (never open findings).
+        // Step 2: still over limit; keep all spillable notes spilled if doing so saves space
+        // in every dimension the runtime bounds, then drop oldest comments, reviews, and
+        // resolved findings (never open findings). Otherwise retry with the notes inline.
         let (spilled, notice) = if !spillable.is_empty() {
             let all_notice = spill_notice(spillable.len(), &file_path, limit);
             let notice_size = PromptSize::of(&all_notice);
-            if spilled_sum.bytes > notice_size.bytes || spilled_sum.chars > notice_size.chars {
+            if spilled_sum.bytes > notice_size.bytes
+                && limit
+                    .chars
+                    .is_none_or(|_| spilled_sum.chars > notice_size.chars)
+            {
                 (spillable.clone(), Some(all_notice))
             } else {
                 (Vec::new(), None)
@@ -965,6 +970,63 @@ mod tests {
         assert_eq!(fitted.prompt.len(), mandatory_len);
         assert_eq!(fitted.prompt, render_full(&job_without_comment, &limits));
         assert!(!fitted.given.contains_key("1"));
+    }
+
+    #[test]
+    fn fitting_retries_with_history_inline_when_spilling_only_saves_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = example("history-new-session");
+        v["binding"]["runtime"] = json!("codex");
+        let job = Job::parse(&v).unwrap();
+        let draft = || Draft {
+            before_texts: "required\n".into(),
+            texts: vec![TextSection {
+                kind: Kind::Comment,
+                which: "Comments on the task".into(),
+                all: 1,
+                shown: vec![json!({"id":1,"author":"a","body":"x".repeat(1000)})],
+                left_out: vec![],
+                comment_limit: "unbounded".into(),
+                prompt_limit: None,
+                notice: OmissionNotice::Full,
+            }],
+            between: String::new(),
+            history: vec![HistoryNote {
+                raw: format!("note-old-{}", "é".repeat(200)),
+                is_sendback: false,
+            }],
+            tail: String::new(),
+            has_current_sendback: true,
+            review: false,
+        };
+        let without_comment = |mut draft: Draft, notice| {
+            let removed = draft.texts[0].shown.pop().unwrap();
+            draft.texts[0].left_out.push((removed, 0));
+            draft.texts[0].notice = notice;
+            draft
+        };
+        let inline =
+            without_comment(draft(), OmissionNotice::Compact).render(None, &BTreeSet::new());
+        let inline_size = PromptSize::of(&inline);
+        let full_size = PromptSize::of(&draft().render_unbounded());
+        let limit = PromptLimit {
+            bytes: full_size.bytes,
+            chars: Some(inline_size.chars),
+        };
+        let file = history_file_path(dir.path(), &job.seat, &job.turn_id);
+        let notice = spill_notice(1, &file, limit);
+        let entry = history_entry_size(&draft().history[0].raw);
+        assert!(entry.bytes > PromptSize::of(&notice).bytes);
+        let spilled = without_comment(draft(), OmissionNotice::None)
+            .render(Some(&notice), &BTreeSet::from([0]));
+        assert!(limit.accepts(inline_size));
+        assert!(!limit.accepts(PromptSize::of(&spilled)));
+
+        let fitted = draft().fit(dir.path(), &job, None, limit).unwrap();
+        assert!(fitted.prompt.contains("note-old-"));
+        assert!(fitted.prompt.contains("1 comment omitted (prompt limit)"));
+        assert!(limit.accepts(PromptSize::of(&fitted.prompt)));
+        assert!(existing_history_dir(dir.path(), &job.seat).is_none());
     }
 
     #[test]
