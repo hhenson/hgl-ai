@@ -164,6 +164,10 @@ pub struct WorkRecord {
     /// The build that the author last asked for before its work was done (hgl-ai#7356).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::run_build::Asked>,
+    /// The results of earlier commits that the author asked for with `run-build --at`, for the
+    /// text of each later Ready (hgl-ai#8521).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<crate::run_build::Shown>,
     /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,

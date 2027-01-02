@@ -31,6 +31,7 @@ use hgl_ai_kit::{
 };
 use serde_json::Value;
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
@@ -100,7 +101,7 @@ pub(super) struct Before {
     event: bool,
 }
 
-pub struct Gate<'a> {
+pub struct Gate<'a, M = Arc<Message>> {
     pub write_v5: bool,
     /// Whether a landing without flow rules may use a scoped mark.
     pub write_scoped: bool,
@@ -108,7 +109,7 @@ pub struct Gate<'a> {
     pub write_v9: &'a BTreeSet<String>,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
-    pub events: &'a [Message],
+    pub events: &'a [M],
     /// Every other EVT place through the last one read.
     pub passed: &'a Passed,
     pub settings: &'a Path,
@@ -467,7 +468,7 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
     Ok(move |sender: &str, seq| rows.iter().any(|(id, to)| id == sender && seq <= *to))
 }
 
-impl Gate<'_> {
+impl<M: Borrow<Message>> Gate<'_, M> {
     /// Whether a train of so many members writes the scoped mark of this gate. A
     /// repository train of one has a switch of its own, as v9 came after the others.
     /// `full`: whether the bound rules leave it the full gate, which v9 states.
