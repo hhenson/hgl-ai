@@ -19,7 +19,6 @@ impl Row {
             deferred: None,
             wants_room: false,
             awaits: None,
-            renewal: None,
             short: None,
             parked: None,
             repo_full: false,
@@ -333,5 +332,16 @@ impl Row {
     /// First sent, unanswered routing order and the seat that owes it.
     pub(crate) fn unanswered_order(&self) -> Option<(&'static str, String, Seat)> {
         self.routing_unanswered_order()
+    }
+
+    /// First sent review/sendback park order waiting on room or allowance.
+    pub(crate) fn parked_order(&self) -> Option<(&'static str, String)> {
+        self.routing_parked()
+    }
+
+    /// Pull request number of a refused land step waiting for `main` to move, if any.
+    pub(crate) fn main_wait(&self) -> Option<u64> {
+        let visit = self.review.visit()?;
+        self.routing.land_waits_for_main_move(&visit)
     }
 }

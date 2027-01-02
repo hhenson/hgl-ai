@@ -1158,6 +1158,15 @@ impl routing::Routing {
         self.step(Some(now)).is_some_and(Land::ended_by_lander)
     }
 
+    /// Pull request number when this visit's refused land step waits for `main` to move.
+    pub(super) fn land_waits_for_main_move(&self, now: &Visit) -> Option<u64> {
+        let land = self.step(Some(now))?;
+        match &land.state {
+            Standing::Refused(r) if waits(r) && r.main.is_some() => Some(land.pr()),
+            _ => None,
+        }
+    }
+
     /// The land step of this visit.
     fn step(&self, now: Option<&Visit>) -> Option<&Land> {
         self.land

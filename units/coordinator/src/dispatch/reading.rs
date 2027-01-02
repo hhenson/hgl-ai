@@ -392,6 +392,8 @@ struct Current {
     /// Documents to ask for at once, as in force when the message came. It is
     /// here since a reading lies on the stack of each step that holds one.
     document_reads: usize,
+    /// Seconds before a retry wait record wakes its task for another look.
+    wait_look_seconds: usize,
     /// Counts the loads of a journal and the beginnings of a reading.
     step: u64,
     /// The step at which the reading in hand began, once it is used.
@@ -406,8 +408,10 @@ struct Current {
 
 impl Default for Current {
     fn default() -> Self {
+        let tuning = crate::Tuning::default();
         Self {
-            document_reads: crate::Tuning::default().document_reads,
+            document_reads: tuning.document_reads,
+            wait_look_seconds: tuning.wait_look_seconds,
             step: 0,
             began: None,
             pool: None,
@@ -454,6 +458,7 @@ impl Reading {
             kept: kept.clone(),
             state: Arc::new(Mutex::new(Current {
                 document_reads: tuning.document_reads,
+                wait_look_seconds: tuning.wait_look_seconds,
                 ..Current::default()
             })),
         }
@@ -462,6 +467,11 @@ impl Reading {
     /// Documents to ask for at once.
     pub(super) fn document_reads(&self) -> usize {
         lock(&self.state).document_reads
+    }
+
+    /// Seconds before a retry wait record wakes its task for another look.
+    pub(crate) fn wait_look_seconds(&self) -> usize {
+        lock(&self.state).wait_look_seconds
     }
 
     /// The reading in hand, which begins with its first use.
