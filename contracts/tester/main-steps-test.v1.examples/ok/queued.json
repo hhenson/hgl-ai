@@ -1,0 +1,21 @@
+{
+  "repo": "demo",
+  "head": "1111111111111111111111111111111111111111",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "named": {
+    "part": "test",
+    "steps": [
+      "unit"
+    ]
+  },
+  "id": "20270101-151000-bb0001",
+  "build": "20270101-150000-aa0001",
+  "builder": "build-a",
+  "host": "test-a",
+  "ask": "ask-main-steps-tests",
+  "tree": "2222222222222222222222222222222222222222",
+  "status": "queued",
+  "steps": []
+}

@@ -1,0 +1,56 @@
+{
+  "env": {
+    "id": "demo-main-steps-tests-04",
+    "kind": "evt.tester.main-steps",
+    "v": 1,
+    "time": "20270101T151500Z",
+    "sender": "tester.test-a",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "test",
+      "steps": [
+        "unit"
+      ]
+    },
+    "id": "20270101-151000-bb0004",
+    "build": "20270101-150000-aa0008",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-steps-tests-04",
+    "tree": "2222222222222222222222222222222222222222",
+    "status": "fail",
+    "recipe_rev": 3,
+    "reason": "unit ended before its tests",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "fail"
+      }
+    ],
+    "tests": {
+      "passed": 0,
+      "failed": 0,
+      "skipped": 0,
+      "unreported_steps": 1,
+      "failures": [
+        {
+          "step": "unit",
+          "name": "unit",
+          "message": "the test program did not start",
+          "start": 1,
+          "end": 2
+        }
+      ]
+    }
+  }
+}

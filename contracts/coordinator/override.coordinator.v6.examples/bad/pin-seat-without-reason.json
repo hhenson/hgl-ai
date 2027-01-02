@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "ov-20261231-102-v6",
+    "kind": "req.coordinator.override",
+    "v": 6,
+    "time": "20261231T093000Z",
+    "sender": "operator",
+    "until": "20261231T093500Z",
+    "reply": "_INBOX.operator.ov-20261231-102-v6"
+  },
+  "body": {
+    "way": "pin-seat",
+    "item": {
+      "id": "architect"
+    },
+    "value": {
+      "account": "codex-b",
+      "model": "model-b"
+    }
+  }
+}

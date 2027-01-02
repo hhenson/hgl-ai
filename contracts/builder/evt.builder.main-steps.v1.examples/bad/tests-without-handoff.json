@@ -1,0 +1,48 @@
+{
+  "env": {
+    "id": "main-steps-built-tests",
+    "kind": "evt.builder.main-steps",
+    "v": 1,
+    "time": "20270101T150900Z",
+    "sender": "builder.build-a",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "test",
+      "steps": [
+        "unit"
+      ]
+    },
+    "id": "20270101-150000-aa0001",
+    "host": "build-a",
+    "ask": "ask-main-steps-tests",
+    "main_head": "4444444444444444444444444444444444444444",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass"
+      },
+      {
+        "name": "clippy",
+        "status": "pass"
+      },
+      {
+        "name": "compile",
+        "status": "pass"
+      }
+    ],
+    "checkout_sha": "1111111111111111111111111111111111111111",
+    "tree": "2222222222222222222222222222222222222222",
+    "recipe_rev": 4
+  }
+}

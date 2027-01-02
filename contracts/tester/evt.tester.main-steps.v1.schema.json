@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. evt.tester.main-steps (hgl-ai#8327): the end of a run of named test steps on main, whatever it is (contracts/README.md, \"Named steps on main\"). It is no evt.tester.verdict: it neither starts nor ends a streak of main's failures, and it is proof for no landing, gate, Ready or release. `id` is the run id that the build reserved.",
+  "$ref": "main-steps-test.v1.schema.json",
+  "oneOf": [
+    {
+      "description": "Every step of the plan passed; none is skipped.",
+      "$ref": "evt.tester.verdict.v3.schema.json#/oneOf/0",
+      "properties": {
+        "steps": {
+          "items": {
+            "properties": {
+              "status": {
+                "const": "pass"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$ref": "evt.tester.verdict.v3.schema.json#/oneOf/1"
+    },
+    {
+      "properties": {
+        "status": {
+          "enum": [
+            "not-run",
+            "stopped"
+          ]
+        },
+        "steps": {
+          "$ref": "../builder/evt.builder.built.v5.schema.json#/oneOf/1/properties/steps"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  ]
+}

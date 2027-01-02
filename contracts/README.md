@@ -1001,7 +1001,7 @@ object with one key, its kind. One of each:
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
 - The operator can give a wait too, by `wait` of
-  [`override.coordinator.v5`](coordinator/override.coordinator.v5.schema.json), with the
+  [`override.coordinator.v6`](coordinator/override.coordinator.v6.schema.json), with the
   same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
   whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
   both with hgl-ai#8002.
@@ -1495,6 +1495,8 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
 | `tests` | `demo-main-linux-tests-01` |
 | `build` | `demo-main-macos-build-01` |
 | `test-in-failing-step` | `demo-main-linux-tests-02` |
+| `named-steps` ("The escalation") | `demo-main-steps-tests-01` |
+| `named-steps-no-earlier-pass` | `main-steps-built-clippy` |
 
 **What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 
@@ -1522,6 +1524,8 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
   not rest on this: once the step passed, its next failure is told.
 - Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
   an older main than the newest one counted for the same unit and pair.
+- A run of named steps ("Named steps on main") is no full run. It neither starts nor ends a
+  streak and moves no last known pass.
 - One decision has every streak that starts with one outcome. A later main that fails in
   the same steps and tests has no decision. One with other failures has a decision for those.
 
@@ -1567,8 +1571,8 @@ tree, no round end, and a new session. The note gives the controller no new righ
 - It may read, and use the commands that its role already has, such as `rules set`.
 - It sends no note. `coordinator again` is refused, since there is no escalation and no
   worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
-  failure is a result. Only the operator, or the builder after a landing, starts a run of
-  main.
+  failure is a result. Only the operator, or the builder after a landing, starts a full run
+  of main.
 - It ends with a finding: what it did, or what it could not do and who can. That is the
   summary of the turn. Nothing waits for it, and it ends no streak.
 
@@ -1581,6 +1585,149 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## Named steps on main
+
+When one failure shows in several tasks, the coordinator asks whether it is on main too
+(hgl-ai#7241). Nothing lands because of the answer.
+
+| Contract | What it says |
+| --- | --- |
+| `req.builder.main-steps.v1` | The coordinator's request: named steps of one recipe, for one unit and platform pair, at a commit of main |
+| `doc.builder.main-steps.v1`, `evt.builder.main-steps.v1` | The build's record and its end; `main-steps-build.v1` has the fields of both |
+| `doc.tester.main-steps.v1`, `evt.tester.main-steps.v1` | The same of the run, where the steps are tests; `main-steps-test.v1` has the fields of both |
+| `override.coordinator.v6` | The operator's ruling, by the way `main-fault`: it is main, or it is not |
+| `note.main-failure.v1` | The escalation |
+
+**Authority.** The request has a name of its own, so the hub lets the coordinator alone send
+it, and the coordinator gets no right to `req.builder.run`. A full run stays the operator's
+(`req.builder.run.v4`) or the builder's own after a landing ("Automatic main runs after a
+landing"). This request starts neither, and needs no opt-in of the repository.
+
+**Admission.** As for v4 ("Full runs of a fixed main"): the authenticated sender, here
+`coordinator`; `head` as the tip or an ancestor of the primary's `refs/heads/main`, with the
+tip seen in `main_head`; the requested pair as one of the unit's, resolved as there; and
+`main-envelope.v1`, whose `about` agrees with the body. The request is no batch and has no
+`matrix`. The builder also refuses:
+
+- no step, more than 16, one twice, or a step that the recipe at `head` does not have or
+  leaves out on this pair;
+- `checks-change`, which judges a change against its base. Main alone is no change. The other
+  built-in checks can be named with `part` `build`.
+
+What only shows after acceptance ends as `not-run` with the cause `invalid-request`.
+
+**Replay.** As for v4. The build ID is claimed in one write with the request and the admission.
+The same envelope ID, build ID, sender and body get the recorded acceptance, and unfinished
+work goes on under the same record. Another request under either ID is refused. Only a pass with
+`part` `test` reserves a run ID: in its record, before the event goes out. Recovery uses it again.
+
+**What runs.** The named steps and what they need, from the recipes at `head`:
+
+- `build`: the named steps and, through `needs`, each step that they rest on.
+- `test`: the steps of a compile-only build, then the named test steps and the test steps that
+  they rest on, each once.
+
+A named step runs whatever its `on` and `paths` say, since it may have failed in a Ready or a
+gate. `platforms`, `arch` and what the recipe leaves out still hold. A step that reads a base
+gets none. The record and the events have a row for each of these steps and for no other.
+
+**The checkout.** Every host checks out exactly `head`, also when main has moved, and
+`checkout_sha` equals `head` wherever it is present. The builder reserves no run and hands nothing
+over from another checkout: it ends as `not-run`, without `checkout_sha`. The tester refuses a
+handoff with another `checkout_sha`, and the coordinator takes no answer from such an outcome.
+
+**Order.** It starts only while no gate, group compile or Ready work waits that the host could
+take, at the builder and at the tester. It may be paused or stopped for such work, and holds up
+no landing.
+
+**The handoff.** Only a pass with `part` `test` has one. The tester takes it as v4's: it checks
+the sender and matches the event to `doc.builder.main-steps.<build>`. It fetches the pack by
+build ID, which `req.builder.artifact` serves for these builds too, as the two `log` requests
+serve their logs. `again` and `cancel` of both units refuse these IDs. There is no
+`evt.tester.run`.
+
+**Progress.** The build and the run state theirs as any other, in `evt.builder.progress.v1` and
+`evt.tester.progress.v1`, under their own ID and with no task. Every `evt.builder.main-steps`
+ends the build's, and every `evt.tester.main-steps` the run's, whatever its status. A reader
+that keeps such progress clears it on these.
+
+**The answer.** It is about the named steps alone. The same key as in "What counts" is used.
+
+| On main | Where |
+| --- | --- |
+| A build step fails | Its row says `fail` |
+| A test step fails in itself | Its row says `fail`, and `tests.failures` names no test of it. An entry with the step's own name names none |
+| A step passes | Its row says `pass` |
+| A test fails | The row of its step says `fail`, and `tests.failures` has the test under that step |
+| A test passes | The outcome proves it, by the rules of "What counts" |
+| Not known | Anything else, such as a build that failed before the named test steps, a step that was only needed and failed, or, for a test step's own failure, a `fail` in which a test is named |
+
+`tests.failures` has the step, the name and the message of each failed test, as a Ready's has.
+
+**No answer.** A refusal, `not-run`, `stopped`, "not known" or no end in the coordinator's own
+time leaves it with today's send-backs. It does not ask again for that failure at that commit.
+An end that comes later changes nothing. A request that waits on the hub past `env.until` is
+refused as late.
+
+**How it differs from a full run.** The outcome of a full run, whoever started it, has a row for
+every step of the recipe, and a pass says that main passed on the pair. This one says nothing of
+the steps that it does not name. So its events and records have names of their own, and no
+reader of `evt.builder.built`, `evt.tester.verdict`, `doc.builder.build` or `doc.tester.run`
+meets it. It neither starts nor ends a streak of "The controller's note of a failure", and it is
+no "tested up to" commit. It is proof for no landing, gate, Ready or release, and no other work
+reuses its result.
+
+### The operator's ruling on a fault of main
+
+`override.coordinator.v6` has the way `main-fault`. Its `item` is the failure's key: the
+repository, the unit, the platform pair, `part`, the step and, where one is named, the test.
+Without `test` it is the step's own failure, in which no test is named, and it covers no named
+test. `value.ruling` is `main` or `not-main`. A reason is required, and the override's record
+keeps it. The latest ruling on a key holds, and it outranks each answer from main up to then.
+
+- `main`: the coordinator holds the send-backs for that failure, as after a failure on main, and
+  asks for no run first. It ends with a later ruling, or when the failure is known to have passed
+  on a newer main than the newest landed one at the ruling. It sends no escalation, since a
+  person knows already.
+- `not-main`: the tasks held for that failure go back as today. For one window of hgl-ai#7241
+  (the setting, 2 hours by default) from the ruling the coordinator neither asks nor holds for
+  it, whatever an open request answers.
+
+A task with another failure beside it goes back for that one, whatever the ruling.
+
+### The escalation
+
+`note.main-failure.v1` carries it, with its decision, as for a full run. The failure is main's,
+so the note has the repository and the tested head, and no task. `note.escalate.v1` needs one
+task and would open the topic of that one alone.
+
+- One outcome that makes the coordinator hold tasks has one decision and one note. Their ids
+  come from the `env.id` of that `evt.builder.main-steps` or `evt.tester.main-steps`, as in the
+  table of "The controller's note of a failure".
+- The first line ends in `named steps`. Then come the steps and tests that failed, each with
+  its last known pass, the held tasks with their runs, and the landings. The tasks are text:
+  nobody reads them from there, and the coordinator keeps its own list. What is cut for length
+  is counted, here too.
+- The landings are those after the oldest last known pass among the entries, up to the tested
+  head, and their line names that pass. An entry with none does not count for this. Where no
+  entry has one, the line is `Landings not listed: no earlier pass known.`, as in the example
+  `named-steps-no-earlier-pass`.
+- Its order and replay, the controller's turn and the readers that have to come first are those
+  of that section. It has no streak to save. A full run that fails in the same way is told on
+  its own account.
+
+**Rollout.** The builder and the tester take the request and the handoff first. Then the
+coordinator asks (hgl-ai#7241).
+
+The ruling needs only the coordinator, by a change-over of its override ("When a version goes").
+v6 has every way of v2 to v5, so the version follows from no way:
+
+1. The coordinator takes v6, each way of it that it serves, beside what it takes today. `wait`
+   and `unwait` (hgl-ai#8002) come in v6 alone: nothing reads or writes v5.
+2. Its command writes v6 for every way.
+3. v2 to v4 go from its code.
+4. A later contracts change deletes v2 to v5.
 
 ## The hub's store as a whole
 
