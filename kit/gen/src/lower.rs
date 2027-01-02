@@ -1461,57 +1461,16 @@ fn is_non_raw_keyword(s: &str) -> bool {
     matches!(s, "self" | "Self" | "super" | "crate" | "_")
 }
 
+const RAW_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+    "virtual", "where", "while", "yield",
+];
+
 fn is_raw_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "gen"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "static"
-            | "struct"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-            | "abstract"
-            | "become"
-            | "box"
-            | "do"
-            | "final"
-            | "macro"
-            | "override"
-            | "priv"
-            | "try"
-            | "typeof"
-            | "unsized"
-            | "virtual"
-            | "yield"
-    )
+    RAW_KEYWORDS.binary_search(&s).is_ok()
 }
 
 #[cfg(test)]
@@ -1534,6 +1493,7 @@ mod tests {
 
     #[test]
     fn converts_identifiers_and_keywords() {
+        assert!(RAW_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(to_pascal_case("evt.tester.verdict"), "EvtTesterVerdict");
         assert_eq!(to_pascal_case("group of two units"), "GroupOfTwoUnits");
         let mut used = BTreeSet::new();

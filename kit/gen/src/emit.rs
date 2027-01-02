@@ -272,39 +272,26 @@ fn emit_multi_version_enum(out: &mut String, stem: &str, versions: &[&ContractIr
         let _ = writeln!(out, "                _ => unreachable!(),");
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
-    } else if is_doc {
-        let _ = writeln!(
-            out,
-            "        pub fn read(doc: &hgl_ai_kit::Doc) -> Result<Self, hgl_ai_kit::Refused> {{"
-        );
-        let _ = writeln!(out, "            let mut faults = Vec::new();");
-        for c in versions.iter().rev() {
-            let m = mod_name(&c.id);
-            let _ = writeln!(out, "            match doc.read::<{m}::Body>() {{");
-            let _ = writeln!(
-                out,
-                "                Ok(v) => return Ok(Self::V{}(v)),",
-                c.version
-            );
-            let _ = writeln!(out, "                Err(e) => faults.extend(e.faults),");
-            let _ = writeln!(out, "            }}");
-        }
-        let _ = writeln!(
-            out,
-            "            Err(hgl_ai_kit::Refused {{ id: {stem:?}, faults }})"
-        );
-        let _ = writeln!(out, "        }}");
     } else {
+        let (param, call_prefix, call_suffix) = if is_doc {
+            ("doc: &hgl_ai_kit::Doc", "doc.read::<", ">()")
+        } else {
+            (
+                "value: &serde_json::Value",
+                "hgl_ai_kit::contract::read::<",
+                ">(value)",
+            )
+        };
         let _ = writeln!(
             out,
-            "        pub fn read(value: &serde_json::Value) -> Result<Self, hgl_ai_kit::Refused> {{"
+            "        pub fn read({param}) -> Result<Self, hgl_ai_kit::Refused> {{"
         );
         let _ = writeln!(out, "            let mut faults = Vec::new();");
         for c in versions.iter().rev() {
             let m = mod_name(&c.id);
             let _ = writeln!(
                 out,
-                "            match hgl_ai_kit::contract::read::<{m}::Body>(value) {{"
+                "            match {call_prefix}{m}::Body{call_suffix} {{"
             );
             let _ = writeln!(
                 out,
