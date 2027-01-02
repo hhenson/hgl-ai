@@ -180,9 +180,12 @@ impl Worker {
                 .as_ref()
                 .and_then(|src| lane.dir_at(src, &head, &unit).ok().flatten())
                 .unwrap_or_else(|| crate::unit::dir(&unit));
-            let mut paths = vec![format!("{}/tests.toml", crate::unit::plan(&repo, &unit))];
+            let mut paths = Vec::new();
             if !crate::unit::is_area(&unit) {
-                paths.insert(0, crate::unit::path_in(&dir, "tests.toml"));
+                paths.push(crate::unit::path_in(&dir, "tests.toml"));
+            }
+            if crate::unit::is_area(&unit) || lane.cfg.is_judge(&repo) {
+                paths.push(format!("{}/tests.toml", crate::unit::plan(&repo, &unit)));
             }
             let tests = source
                 .as_ref()
@@ -334,7 +337,9 @@ impl Worker {
                     paths.push(crate::unit::path_in(&dir, "recipe.toml"));
                 }
             }
-            paths.push(format!("{}/recipe.toml", crate::unit::plan(repo, unit)));
+            if crate::unit::is_area(unit) || self.lane.cfg.is_judge(repo) {
+                paths.push(format!("{}/recipe.toml", crate::unit::plan(repo, unit)));
+            }
             // The object store is a hint. Only checkout can reject the
             // candidate. Keep errors from activated snapshots and hub reads.
             let candidate = tokio::task::spawn_blocking(move || {

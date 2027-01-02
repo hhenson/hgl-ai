@@ -134,10 +134,11 @@ impl Worker {
         // It decides which steps a named one brings along. The author's own host does not come
         // first by it: each look below names a platform.
         let sender = request["env"]["sender"].as_str();
+        let role = request["env"]["role"].as_str();
         let (rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
-        let checks = repo == crate::unit::HOME;
+        let checks = self.lane.cfg.is_judge(repo);
         let tests = match b["purpose"] == "iterate" {
             true => Some(self.tests(h, repo).await?),
             false => None,
@@ -168,7 +169,15 @@ impl Worker {
             narrowed["arch"] = cpu.into();
             let target = Target::Pair(host, resolved, &installed);
             let plan = self
-                .select_plan(h, &narrowed, sender, target, None, b["issue"].as_u64())
+                .select_plan(
+                    h,
+                    &narrowed,
+                    sender,
+                    role,
+                    target,
+                    None,
+                    b["issue"].as_u64(),
+                )
                 .await;
             let plan = match plan {
                 Ok(plan) => plan,

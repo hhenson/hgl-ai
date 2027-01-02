@@ -95,7 +95,8 @@ impl Rig {
         let hub: Arc<dyn Hub> = player.connect("builder");
         let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
             "tree":tree,"checks":support.join("checks"),
-            "toolchain":"example"}))
+            "toolchain":"example",
+            "judge_repository": (repo == "hgl-ai").then_some("hgl-ai")}))
         .unwrap();
         let worker = Worker::new(Lane::new(cfg).await.unwrap());
         worker.start(hub.clone()).await.unwrap();

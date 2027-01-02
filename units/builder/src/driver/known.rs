@@ -1,8 +1,11 @@
 //! A finding of a built-in check that main has too, in a file that the change does not
 //! touch, is a fault of main or of the program, and not of the change (hgl-ai#4453).
-use super::{read_log, step::StepContext};
+use super::{
+    read_log,
+    step::{Completion, StepContext},
+};
 use crate::{
-    build::{StepStatus, StepSummary},
+    build::StepStatus,
     exec::{Cancel, StepSpec},
     lane::Landed,
     recipe::Step,
@@ -55,30 +58,33 @@ pub struct Main {
     pub met: Mutex<Vec<Fault>>,
 }
 
-/// Whether `script` only runs a check with the program of the build, and that on the whole
-/// repository: one plain command, to which the comparison can add its options. The paths of
-/// its findings are then those of the change. Main has no change that `change` could judge.
-pub(super) fn guard(script: &str, cwd: &str) -> bool {
+/// The words of `script` from its check on, where it only runs a check with the program of
+/// the build: one plain command, whose exit is then the program's.
+fn check(script: &str) -> Option<Vec<&str>> {
     let blank = [' ', '\t'];
     let plain = |c: char| c.is_ascii_alphanumeric() || " \t._/=-".contains(c);
-    let Some(args) = script
+    let args = script
         .trim()
         .strip_prefix("\"$")
         .and_then(|rest| rest.strip_prefix(CHECKS_ENV))
         .and_then(|rest| rest.strip_prefix('"'))
-        .filter(|args| args.starts_with(blank) && args.chars().all(plain))
-    else {
-        return false;
-    };
+        .filter(|args| args.starts_with(blank) && args.chars().all(plain))?;
     let mut words = args.split(blank).filter(|word| !word.is_empty()).peekable();
     // The program takes its group as a first word too.
     words.next_if_eq(&"checks");
-    if words
-        .next()
-        .is_none_or(|check| check == "change" || check.starts_with('-'))
-    {
-        return false;
-    }
+    words
+        .next_if(|check| !check.starts_with('-'))
+        .map(|check| std::iter::once(check).chain(words).collect())
+}
+
+/// Whether `script` only runs a check, and that on the whole repository, so that the
+/// comparison can add its options. The paths of its findings are then those of the change.
+/// Main has no change that `change` could judge.
+pub(super) fn guard(script: &str, cwd: &str) -> bool {
+    let mut words = match check(script) {
+        Some(words) if words[0] != "change" => words.into_iter().skip(1),
+        _ => return false,
+    };
     // Without `--root` the program takes the top of the checkout, wherever it runs.
     while let Some(word) = words.next() {
         // A request gives the tree itself, so no root can name that of main.
@@ -251,14 +257,21 @@ impl StepContext<'_> {
     }
 
     /// Why the findings of this step are no verdict on the change: the program that judged
-    /// can be older than the rules of main.
-    pub(super) fn outdated(&self, step: &Step, done: &StepSummary) -> Option<String> {
+    /// can be older than the rules of main. A step of the recipe that only runs the program
+    /// is as good as a built-in check (hgl-ai#8601).
+    pub(super) fn outdated(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        done: &Completion,
+    ) -> Option<String> {
         let main = self.opts.main.as_ref()?;
         let newest = main.outdated.as_ref()?;
-        let found = crate::lane::reserved_check(step)
-            && done.status == StepStatus::Fail
-            && done.exit == Some(FOUND)
-            && done.limit.is_none();
+        let result = &done.summary;
+        let found = (crate::lane::reserved_check(step) || check(&spec.script).is_some())
+            && result.status == StepStatus::Fail
+            && result.exit == Some(FOUND)
+            && (result.limit.is_none() || done.limit_of_retry);
         found.then(|| no_verdict(&main.judge, newest))
     }
 

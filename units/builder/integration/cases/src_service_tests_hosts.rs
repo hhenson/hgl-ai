@@ -372,8 +372,10 @@ mod execution {
         );
         let head = git(repo, &["rev-parse", "HEAD"]);
         let (memory, _) = fleet();
-        let x86 = Site::new(&memory, LINUX).await;
-        let arm = Site::new(&memory, MAC).await;
+        let mut x86 = Site::new(&memory, LINUX).await;
+        let mut arm = Site::new(&memory, MAC).await;
+        x86.set_judge(Some("hgl-ai")).await;
+        arm.set_judge(Some("hgl-ai")).await;
         x86.checkout_for(repo, "hgl-ai", true);
         async fn worker(site: &Site, repo: &Path, compiler: bool) -> Worker {
             let mut cfg = site.worker.lane.cfg.clone();
@@ -457,8 +459,10 @@ mod execution {
             git(repo, &["commit", "-am", "only a reserved step"]);
             let head = git(repo, &["rev-parse", "HEAD"]);
             let (memory, _) = fleet();
-            let linux = Site::new(&memory, LINUX).await;
+            let mut linux = Site::new(&memory, LINUX).await;
             let mut mac = Site::new(&memory, MAC).await;
+            linux.set_judge(Some("hgl-ai")).await;
+            mac.set_judge(Some("hgl-ai")).await;
             // Only the first consumer has the unactivated recipe.
             let mut cfg = mac.worker.lane.cfg.clone();
             cfg.placement_sources
@@ -530,6 +534,7 @@ mod execution {
             let mut linux = Site::new(&memory, LINUX).await;
             let mut mac = Site::new(&memory, MAC).await;
             for site in [&mut linux, &mut mac] {
+                site.set_judge(Some("hgl-ai")).await;
                 let mut cfg = site.worker.lane.cfg.clone();
                 cfg.placement_sources
                     .insert("hgl-ai".into(), repo.to_str().unwrap().into());

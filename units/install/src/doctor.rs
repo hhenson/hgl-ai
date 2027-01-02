@@ -846,13 +846,18 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut checks = mac::held(host);
     let mut s = match host.checked() {
         // A first stage that was cut off has left no settings.
-        Err(e) if !checks.is_empty() => {
+        Err(e) => {
+            checks.extend(mac::refused_queues(host, None));
+            if checks.is_empty() {
+                return Err(e);
+            }
             let name = "install settings";
             checks.push(Check::fail(name, format!("{e:#}"), "stage the host"));
             return Ok((checks, false));
         }
-        s => s?,
+        Ok(s) => s,
     };
+    checks.extend(mac::refused_queues(host, Some(&s)));
     let connection = if host.role == Role::Hub {
         let connection = connected(host, &s).await;
         if let Ok(connection) = &connection {

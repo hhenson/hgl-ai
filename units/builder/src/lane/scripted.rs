@@ -2,7 +2,8 @@
 //! Keep the lane's real preparation, admission, driver, collection and packing paths.
 use super::*;
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, StepRun, StepSpec,
+    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, RawOut, StepRun,
+    StepSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -100,6 +101,7 @@ pub(crate) struct Script {
     pub remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
+    pub merge_repos: Mutex<Vec<String>>,
     pub kept: AtomicBool,
     pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
@@ -614,13 +616,13 @@ impl Script {
                     ""
                 }
             }
-            ["cat-file", "blob", path] if *path == head_tests => {
-                file = fs::read_to_string(Path::new(src).join(&tests))
+            ["cat-file", "blob", path] if [head_tests.as_str(), &head_pack].contains(path) => {
+                file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
             ["show", path]
-                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path)
+                if [head_tests.as_str(), "HEAD:tests.toml"].contains(path)
                     || path.ends_with(&format!(":{tests}")) =>
             {
                 let rel = path.split_once(':').map_or(*path, |(_, rel)| rel);
@@ -648,6 +650,12 @@ impl Script {
                     &unit_tree
                 }
             }
+            ["--literal-pathspecs", "ls-tree", _, "--", u, l]
+                if u.starts_with("units/") && l.starts_with("libs/") =>
+            {
+                ""
+            }
+            ["--literal-pathspecs", "ls-tree", _, "--", path] if path.starts_with("units/") => "",
             // A path in a directory that is named too: Git lists what the directory holds, and
             // not the directory.
             ["ls-tree", "HEAD", "--", "kit", path] if path.starts_with("kit/") => {
@@ -775,6 +783,38 @@ impl Executor for Script {
     fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
         self.answer(src, args)
+    }
+    fn merge_trees(
+        &self,
+        src: &str,
+        repo: &str,
+        merges: &[(&str, &str)],
+    ) -> Result<Out, HostError> {
+        self.merge_repos.lock().unwrap().push(repo.to_owned());
+        self.git_input(
+            src,
+            crate::exec::MERGES,
+            Lines::Each(&crate::exec::merge_lines(merges)),
+        )
+    }
+    fn git_bytes(&self, src: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        let dir = self.unit_dir();
+        let head_tests = format!("HEAD:{}", crate::unit::path_in(&dir, "tests.toml"));
+        let head_pack = format!("HEAD:{}", crate::unit::path_in(&dir, "pack.sh"));
+        if let ["cat-file", "blob", path] = args
+            && [head_tests.as_str(), head_pack.as_str()].contains(path)
+        {
+            let stdout = fs::read(Path::new(src).join(path.trim_start_matches("HEAD:")))
+                .map_err(|error| HostError::Failed(error.to_string()))?;
+            return Ok(RawOut {
+                ok: true,
+                code: Some(0),
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        Err(HostError::Failed(format!("unexpected raw git {args:?}")))
     }
     fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));

@@ -13,20 +13,21 @@ pub(super) struct Recovery {
 
 impl Recovery {
     pub fn read(file: Option<PathBuf>) -> Self {
-        let seconds = |key, default, max| {
-            let mut setting = Every::new(file.clone(), key, default, max);
+        // Each key is a literal at its reader, where the settings inventory finds it.
+        let seconds = |mut setting: Every| {
             if let Some(why) = setting.reread() {
                 tracing::warn!(%why, "hub recovery");
             }
             Duration::from_secs(setting.secs)
         };
         // Stay well within the layout's one-day duplicate window.
-        let limit = seconds("hub_away", 60, 3600);
-        let cap = seconds("hub_retry_max", 8, 60).min(limit / 2);
-        let first = seconds("hub_retry", 1, 60).min(cap);
+        let limit = seconds(Every::new(file.clone(), "hub_away", 60, 3600));
+        let cap = seconds(Every::new(file.clone(), "hub_retry_max", 8, 60)).min(limit / 2);
+        let first = seconds(Every::new(file.clone(), "hub_retry", 1, 60)).min(cap);
         // Applied only with strict creation. A legacy durable keeps its wait.
-        let serial_wait = seconds("serial_ack_wait", ACK_WAIT.as_secs(), ACK_WAIT.as_secs());
-        let progress = seconds("serial_progress", 5, 100).min(serial_wait / 3);
+        let most = ACK_WAIT.as_secs();
+        let serial_wait = seconds(Every::new(file.clone(), "serial_ack_wait", most, most));
+        let progress = seconds(Every::new(file, "serial_progress", 5, 100)).min(serial_wait / 3);
         Self {
             first,
             cap,
@@ -309,6 +310,46 @@ serial_progress = "8s"
             [r.first, r.cap, r.limit, r.serial_wait, r.progress].map(|d| d.as_secs()),
             [2, 6, 12, 9, 3]
         );
+    }
+
+    #[test]
+    fn recovery_settings_are_inventoried_as_literal_every_readers() {
+        let keys = [
+            "hub_away",
+            "hub_retry",
+            "hub_retry_max",
+            "serial_ack_wait",
+            "serial_progress",
+        ];
+        let rows: BTreeSet<&str> = include_str!("../../../settings.tsv")
+            .lines()
+            .filter_map(|line| {
+                let cols: Vec<_> = line.split('\t').collect();
+                (cols.len() == 7 && cols[0] == "kit" && cols[6] == "kit/hub/nats/recovery:Every")
+                    .then_some(cols[1])
+            })
+            .collect();
+        let source = include_str!("recovery.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let literal_keys: BTreeSet<&str> = source
+            .split("Every::new(")
+            .skip(1)
+            .filter_map(|call| {
+                call.split(',')
+                    .nth(1)
+                    .map(str::trim)
+                    .and_then(|arg| arg.strip_prefix('"')?.strip_suffix('"'))
+            })
+            .collect();
+        for key in keys {
+            assert!(rows.contains(key), "{key} missing from kit/settings.tsv");
+            assert!(
+                literal_keys.contains(key),
+                "{key} is not passed as a literal to Every::new in recovery.rs"
+            );
+        }
     }
 
     fn unanswered() -> HubError {

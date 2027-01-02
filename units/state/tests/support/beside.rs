@@ -1003,6 +1003,148 @@ async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
     old.await.unwrap().unwrap();
 }
 
+async fn health_checks(hub: &dyn hgl_ai_kit::Hub) -> Vec<Value> {
+    let until = hub.clock().now() + Duration::minutes(1);
+    let ask = hgl_ai_kit::Draft::new("req.state.health", json!({}));
+    let hgl_ai_kit::Answer::Reply(reply) = hub.request(ask, until).await.unwrap() else {
+        panic!("no health report")
+    };
+    reply.body["value"]["checks"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn writer_health_reports_failed_handoff_until_a_later_handoff_is_accepted() {
+    let limit = Duration::seconds(10);
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let operator = bus.connect("operator");
+    let (first, stop) = mpsc::unbounded();
+    let old_fold = of("old");
+    let old = tokio::spawn(serve(c.hub.clone(), old_fold.clone(), limit, stop));
+    let seq = deliver(&bus, &c, 250).await;
+    let original = writer(&c).await;
+
+    // Before the first handoff, writer health has no handoff check.
+    assert!(
+        health_checks(&operator)
+            .await
+            .iter()
+            .all(|check| check["name"] != "handoff")
+    );
+
+    let reading = bus.gate(&format!("get:doc.state.event.{seq:020}"));
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let new_fold = of("new");
+    let (second, second_stops) = mpsc::unbounded();
+    let new = tokio::spawn(serve(
+        counted.clone(),
+        new_fold.clone(),
+        limit,
+        second_stops,
+    ));
+    reading.reached().await;
+
+    // Still none while the standby reads before any handoff has failed.
+    counted.take_requests(false);
+    assert!(
+        health_checks(&operator)
+            .await
+            .iter()
+            .all(|check| check["name"] != "handoff")
+    );
+    counted.take_requests(true);
+
+    // First handoff times out with the same standby still blocked.
+    let (mut tickets, asked) = ask_to_stop(&c, &first).await;
+    // Two lease renewals cross the 10s deadline and ensure `own` finished the
+    // failed handoff arm and returned to waiting for the next stop.
+    renewals(&c, &clock, 2).await;
+    assert_eq!(writer(&c).await, original);
+
+    counted.take_requests(false);
+    let checks = health_checks(&operator).await;
+    counted.take_requests(true);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff")
+        .expect("writer reports failed handoff");
+    assert_eq!(check["level"], "warn");
+    assert_eq!(check["detail"], "standby did not catch up in time");
+    assert!(!check["detail"].as_str().unwrap().starts_with("standby: "));
+    assert!(
+        new_fold
+            .checks(&c)
+            .await
+            .iter()
+            .all(|check| check.name != "handoff")
+    );
+
+    // The warning stays while a retry is in flight.
+    first.unbounded_send(()).unwrap();
+    let retry = tickets.try_next().await.unwrap().unwrap();
+    assert_ne!(retry.value["request"], asked.value["request"]);
+    counted.take_requests(false);
+    let checks = health_checks(&operator).await;
+    counted.take_requests(true);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff")
+        .expect("warning persists across retry");
+    assert_eq!(check["level"], "warn");
+    assert_eq!(check["detail"], "standby did not catch up in time");
+
+    // A later failure replaces the detail with the latest reason.
+    overwrite(
+        &c,
+        "handoff",
+        json!({"owner": retry.value["owner"], "next": retry.value["next"]}),
+    )
+    .await;
+    let _replaced = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let third = tickets.try_next().await.unwrap().unwrap();
+    assert!(third.value["request"].is_string());
+    counted.take_requests(false);
+    let checks = health_checks(&operator).await;
+    counted.take_requests(true);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "handoff")
+        .expect("warning updates to latest reason");
+    assert_eq!(check["level"], "warn");
+    assert_eq!(check["detail"], "standby changed");
+
+    // Acceptance of a later handoff clears the warning on the writer.
+    reading.open();
+    let ready = tickets.try_next().await.unwrap().unwrap();
+    assert_eq!(ready.value["ready"], third.value["request"]);
+    let accepted = tickets.try_next().await.unwrap().unwrap();
+    assert_eq!(accepted.value["accepted"], true);
+    old.await.unwrap().unwrap();
+    assert!(
+        old_fold
+            .checks(&c)
+            .await
+            .iter()
+            .all(|check| check.name != "handoff")
+    );
+
+    deliver(&bus, &c, 251).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    assert!(
+        health_checks(&operator)
+            .await
+            .iter()
+            .all(|check| check["name"] != "handoff")
+    );
+    second.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn takeover_publishes_an_unrelated_change_after_a_late_link() {
     let (_, c) = context();

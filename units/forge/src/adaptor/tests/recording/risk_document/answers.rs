@@ -164,6 +164,54 @@ async fn a_request_given_again_while_it_is_open_asks_for_no_other_read() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn answer_once_passes_through_both_hubs_except_for_a_held_request() {
+    use futures::StreamExt;
+
+    let rig = rig().await;
+    let faults = Arc::new(FailReads::new(rig.ingress.hub.clone()));
+    let ingress = service_on(faults, &rig.world);
+    risk::load(&ingress).await.unwrap();
+    let wrapped = later::LaterHub::new(ingress.clone());
+    let asking = sent(&rig, "lander", "ask-1");
+    let mut requests = wrapped.requests(ROLE).await.unwrap();
+    let delivery = requests.next().await.unwrap().unwrap();
+    let msg = delivery.message.as_ref().unwrap().clone();
+    assert_eq!(
+        risk::answer(&ingress, ingress.hub.as_ref(), &msg)
+            .await
+            .state,
+        ReplyState::Accepted
+    );
+    let body = hgl_ai_kit::Reply::value(json!("forwarded")).body("ask-1");
+    wrapped.answer_once(&msg, body.clone()).await.unwrap();
+    assert!(rig.bus.replies().is_empty());
+
+    drop(delivery);
+    drop(requests);
+    wrapped.answer_once(&msg, body.clone()).await.unwrap();
+    assert_eq!(asking.await.unwrap().body, body);
+}
+
+#[tokio::test(start_paused = true)]
+async fn doc_keys_from_passes_through_both_hubs_without_a_whole_listing() {
+    let rig = rig().await;
+    let faults = Arc::new(FailReads::new(rig.ingress.hub.clone()));
+    let ingress = service_on(faults.clone(), &rig.world);
+    let wrapped = later::LaterHub::new(ingress.clone());
+    for suffix in ["a", "b", "c"] {
+        let key = format!("doc.forge.paged.{suffix}");
+        ingress.hub.doc_create(&key, json!({})).await.unwrap();
+    }
+
+    let part = wrapped
+        .doc_keys_from("doc.forge.paged.", Some("doc.forge.paged.b"))
+        .await
+        .unwrap();
+    assert_eq!(part.names, ["doc.forge.paged.b", "doc.forge.paged.c"]);
+    assert!(faults.listings.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_is_removed_once_its_time_has_passed() {
     let rig = rig().await;
     let hub = rig.bus.connect(ROLE);

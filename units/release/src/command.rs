@@ -46,7 +46,9 @@ pub enum Cmd {
     Prepare {
         repo: String,
         version: Option<String>,
-        /// How long the service has to answer. The first run of a repository copies it.
+        /// How long the service has to answer. External reads run beside the messages and settle
+        /// on the kit's retry interval (30s by default), so `--wait` should allow at least one
+        /// retry interval; the default is 15m.
         wait: Duration,
     },
     Sync {

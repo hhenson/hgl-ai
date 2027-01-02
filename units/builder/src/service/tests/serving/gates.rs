@@ -295,11 +295,50 @@ parser = "cargo"
         if readable {
             assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
             assert_eq!(
-                row["reason"], "recipe: unreviewed compile-only pack script for demo",
+                row["reason"], "recipe: unreviewed compile script pack.sh of demo",
                 "{row}"
             );
         } else {
             assert!(row["not_run_cause"].is_null(), "{row}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_runs_the_text_of_a_reviewed_packer() {
+    let steps = "[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
+    let reviewed = include_str!("../../../../pack.sh");
+    // The list pins each byte, also the last line end, and rejects non-UTF-8 blobs.
+    for (bytes, expected_err) in [
+        (reviewed.as_bytes(), None),
+        (
+            reviewed.trim_end().as_bytes(),
+            Some("recipe: unreviewed compile script pack.sh of demo"),
+        ),
+        (
+            &[0xff, b'\n'][..],
+            Some("recipe: compile script pack.sh of demo is not UTF-8"),
+        ),
+    ] {
+        let site = compile_site("demo", steps, "compile").await;
+        fs::write(site.root.path().join("task/src/units/demo/pack.sh"), bytes).unwrap();
+        let produce = site.script.run.lock().unwrap().clone().unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        site.run(move |ws, step, log, cancel| {
+            if step.name == "compile" {
+                seen.lock().unwrap().push(step.script.clone());
+            }
+            produce(ws, step, log, cancel)
+        });
+        let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+        if let Some(reason) = expected_err {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+            assert_eq!(row["reason"], reason, "{row}");
+            assert!(ran.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(row["proof"], "compiled", "{row}");
+            assert_eq!(*ran.lock().unwrap(), [reviewed.trim_end()]);
         }
     }
 }
@@ -438,8 +477,12 @@ async fn a_quick_recipe_step_alone_has_the_checks_program() {
     .await;
     assert_eq!(row["proof"], "compiled", "{row}");
     assert_eq!(row["planned"], json!(["layers", "compile"]));
-    let checks = site.worker.lane.cfg.checks.display().to_string();
-    assert_eq!(*seen.lock().unwrap(), [Some(checks)]);
+    let seen = seen.lock().unwrap();
+    let [Some(checks)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    // The build's own copy of the installed one.
+    assert!(checks.ends_with("/checks/hgl-ai-checks"), "{checks}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -513,7 +556,7 @@ run = "build-macos"
             assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
             assert!(
                 row["reason"].as_str().is_some_and(|reason| reason
-                    .contains("unknown compile producer clippy: recipe step lacks compile")),
+                    .contains("unknown compile step clippy: recipe step lacks compile")),
                 "{row}"
             );
             continue;
@@ -1347,6 +1390,146 @@ async fn a_hanging_health_ends_with_the_gate_that_looks_for_a_ready_result() {
     stops_as_a_writer(&site, &site.script.health, look).await;
 }
 
+/// hgl-ai#8601: digest, health and execution come from one snapshot of the installed checks
+/// program. Neither an update and rollback around health nor a missing source that reappears
+/// during health can mix executables or hand a missing copy to a build.
+#[tokio::test(start_paused = true)]
+async fn an_update_of_the_installed_checks_does_not_reach_a_prepared_build() {
+    use crate::driver::known::CHECKS_ENV;
+    use crate::lane::scripted::HEAD;
+    use crate::unit::HOME;
+    let site = kit().await;
+    let lane = &site.worker.lane;
+    let installed = lane.cfg.checks.clone();
+    let gate = gate(&site, FIRST, "demo");
+    let prepare = || lane.prepare(&gate, &[], &Cancel::default());
+    let outdated = json!({"version": "1 (111111111111)"}).to_string();
+    let current = json!({"version": format!("1 ({HEAD:.12})")}).to_string();
+
+    // An update after preparation does not reach the prepared copy.
+    fs::write(&installed, &outdated).unwrap();
+    let job = prepare().unwrap();
+    fs::write(&installed, &current).unwrap();
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), outdated);
+    assert_eq!(
+        job.opts.main.as_ref().unwrap().outdated.as_deref(),
+        Some(HEAD)
+    );
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    // Update to current during health and rollback to outdated: both selection and reuse keep
+    // the snapshot's digest and outdated version, never treating outdated as current.
+    fs::write(&installed, &outdated).unwrap();
+    let swap = {
+        let installed = installed.clone();
+        let current = current.clone();
+        move || fs::write(installed, current).unwrap()
+    };
+    *site.script.health.lock().unwrap() = Some(Box::new(swap));
+    let job = prepare().unwrap();
+    fs::write(&installed, &outdated).unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.outdated.as_deref(), Some(HEAD), "{}", main.judge);
+    assert!(main.judge.contains("1 (111111111111)"), "{}", main.judge);
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), outdated);
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    // Ready reuse inspects a snapshot too, so a swap during health still matches the snapshot.
+    let swap = {
+        let installed = installed.clone();
+        let current = current.clone();
+        move || fs::write(installed, current).unwrap()
+    };
+    *site.script.health.lock().unwrap() = Some(Box::new(swap));
+    let seen = lane.installed_checks(HOME).unwrap().unwrap();
+    fs::write(&installed, &outdated).unwrap();
+    assert_eq!(seen, lane.installed_checks(HOME).unwrap().unwrap());
+
+    // The next build after an update sees the current program.
+    fs::write(&installed, &current).unwrap();
+    let job = prepare().unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.outdated, None, "{}", main.judge);
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), current);
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    // A missing source that would reappear during health fails preparation with a host error,
+    // never leaving a nonexistent copy for checks change (WrongTarget).
+    fs::remove_file(&installed).unwrap();
+    let recover = {
+        let installed = installed.clone();
+        let current = current.clone();
+        move || fs::write(installed, current).unwrap()
+    };
+    *site.script.health.lock().unwrap() = Some(Box::new(recover));
+    let why = prepare().err().expect("missing installed checks");
+    assert!(!why.is::<crate::lane::WrongTarget>(), "{why:#}");
+    assert!(why.to_string().contains("cannot copy"), "{why:#}");
+    assert!(lane.installed_checks(HOME).is_err());
+    assert!(
+        site.worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .is_err()
+    );
+
+    // With a current landed artifact present and the installed file absent, both Ready and
+    // gate prepare with the landed artifact (bypassing reuse instead of failing on copy).
+    let landed = crate::lane::Landed {
+        version: HEAD.into(),
+        build: SECOND.into(),
+    };
+    let packed = lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(SECOND)
+        .join("pack/bin/hgl-ai-checks");
+    fs::create_dir_all(packed.parent().unwrap()).unwrap();
+    fs::write(&packed, &current).unwrap();
+    let mut artifact = record(SECOND, "pass");
+    artifact["repo"] = HOME.into();
+    artifact["unit"] = "checks".into();
+    artifact["purpose"] = "artifact".into();
+    artifact["host"] = lane.cfg.host.clone().into();
+    artifact["platform"] = lane.exec.platform().as_str().into();
+    artifact["arch"] = lane.arch.clone().into();
+    artifact["version"] = HEAD.into();
+    site.h.doc_create(&key(SECOND), artifact).await.unwrap();
+    assert!(
+        site.worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    site.script
+        .kit
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut ready = gate.clone();
+    ready["purpose"] = "ready".into();
+    ready["asked"]["request"]["body"]["purpose"] = "ready".into();
+    for (req, expect_ready_key) in [(&ready, false), (&gate, false)] {
+        let job = lane
+            .prepare(req, std::slice::from_ref(&landed), &Cancel::default())
+            .unwrap();
+        let main = job.opts.main.as_ref().unwrap();
+        assert_eq!(main.program.as_ref(), Some(&landed));
+        assert_eq!(main.outdated, None);
+        assert_eq!(job.ready_key.is_some(), expect_ready_key);
+        let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), current);
+        assert!(lane.free(&job.tree_key, FIRST).unwrap());
+    }
+
+    fs::write(&installed, &current).unwrap();
+    let job = prepare().unwrap();
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+}
+
 /// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40. Each member
 /// changes attributes, by which the next one is merged.
 #[tokio::test(start_paused = true)]
@@ -1450,7 +1633,7 @@ async fn a_library_on_main_builds_and_packs_from_libs() {
 async fn a_first_library_uses_its_reviewed_plan_with_lib_toml() {
     let steps = "[[step]]\nname='compile'\nrun='true'\n";
     let site = Site::with_lib("recipe", steps, |_| {}).await;
-    let lib_toml = "name='recipe'\njob='reads recipes'\nplatforms=['linux-x86_64']\nusers=[]\n";
+    let lib_toml = "name='recipe'\njob='reads recipes'\nplatforms=['linux-x86_64','linux-arm64','macos-arm64']\nusers=[]\n";
     let recipe_toml = format!("repo='hgl-ai'\nunit='recipe'\n{steps}");
     let tests_toml =
         "repo='hgl-ai'\nunit='recipe'\n[[step]]\nname='unit'\nrun='tests/hgl_ai_recipe'\n";

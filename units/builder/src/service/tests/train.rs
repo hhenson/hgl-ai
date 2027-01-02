@@ -22,9 +22,11 @@ async fn check_pair(
         recipe: format!("repo='{repo}'\nunit='alpha'\n[[step]]\nname='lint'\nrun='true'\n"),
         ..Default::default()
     });
+    let checks = dir.join("checks");
+    fs::write(&checks, "checks").unwrap();
     let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
-        "host":"build-a","root":dir.join("service"),"tree":"unused","checks":"unused",
-        "toolchain":"fixture"
+        "host":"build-a","root":dir.join("service"),"tree":"unused","checks":checks,
+        "toolchain":"fixture","judge_repository":HOME
     }))
     .unwrap();
     cfg.script = Some(script.clone());

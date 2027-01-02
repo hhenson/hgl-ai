@@ -59,6 +59,7 @@ impl Worker {
         };
         crate::build::check_build_id(&id)?;
         let mut r = self.initial(h, &id, asked);
+        date(h, m, &mut r);
         if let Some(old) = old {
             repeats(&mut r, m, old);
             if !old["asked_order"].is_null() {
@@ -96,7 +97,7 @@ impl Worker {
         if !self.place_ready(h, m, &r["asked"]["request"]).await? {
             return Ok(None);
         }
-        self.stamp(h, &mut r).await?;
+        self.stamp_asked(h, m, &mut r).await?;
         if let Some(old) = old {
             if !self.placed_anew(h, old).await? {
                 return Ok(None);
@@ -232,6 +233,7 @@ impl Worker {
             }
             let reason = authors::no_place("any host", waited);
             authors::answer(hub, &mut d.value, &reason);
+            authors::takes_note(hub, &mut d.value, &self.lane.cfg.host);
             hub.doc_update(name, d.value, d.revision).await?;
             self.try_publish_ended(hub, &id).await?;
             return Ok(true);
@@ -269,11 +271,7 @@ impl Worker {
             return Ok(false);
         }
         let mut next = self.initial(hub, &id, asked);
-        for k in absent::KEPT {
-            if !d.value[k].is_null() {
-                next[k] = d.value[k].clone();
-            }
-        }
+        absent::keep(&d.value, &mut next);
         let why = reason_key(&next);
         next[why] = choice["reason"].clone();
         // The revision decides, also against a stop or if another choice came meanwhile.
@@ -340,8 +338,8 @@ impl Worker {
         }
     }
 
-    /// Whether this builder is the one to see to the accepted build `r`.
-    async fn acts_for(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+    /// Whether this builder is the one to see to the build `r`, accepted or ended.
+    pub(super) async fn acts_for(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let here = &self.lane.cfg.host;
         let by = field(r, "host")?;
         Ok(by == here

@@ -40,6 +40,7 @@ impl Lane {
     pub(super) fn train_targets(
         &self,
         ws: &Workspace,
+        repo: &str,
         (base, tip, pr): (&str, &str, Option<u64>),
         judge: &Judge,
         told: Told<'_>,
@@ -57,7 +58,7 @@ impl Lane {
             .zip(&starts)
             .map(|(m, start)| [&m.head, start]);
         let changes = self.changes(src, &merges.chain(own).collect::<Vec<_>>())?;
-        self.prove_merges(src, &members)?;
+        self.prove_merges(src, repo, &members)?;
         let units = self.targets(ws, judge, &changes)?;
         let (units, before) = units.split_at(members.len());
         ensure!(
@@ -131,14 +132,14 @@ impl Lane {
     }
 
     /// Each member is the clean merge of its two parents, by the attributes of the first one.
-    fn prove_merges(&self, src: &str, members: &[Member]) -> Result<()> {
+    fn prove_merges(&self, src: &str, repo: &str, members: &[Member]) -> Result<()> {
         let merges: Vec<_> = members
             .iter()
             .map(|m| (m.parent.as_str(), m.head.as_str()))
             .collect();
         let merged = self
             .exec
-            .merge_trees(src, crate::unit::HOME, &merges)
+            .merge_trees(src, repo, &merges)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         ensure!(
             merged.ok && merged.stdout.lines().eq(members.iter().map(|m| &m.tree)),

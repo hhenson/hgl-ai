@@ -10,6 +10,7 @@ const RUN = "doc.tester.run.";
 const DEPLOYED = "doc.deploy.host.";
 const HOST = "doc.state.host.";
 const ACCOUNT = "doc.usage.account.";
+const USAGE_HOST = "doc.usage.host.";
 const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
@@ -1367,7 +1368,8 @@ export function runs(docs, status) {
       since: r.started_at,
     };
   };
-  return [...under(docs, BUILD).map(row("Build")), ...under(docs, RUN).map(row("Tests"))]
+  const current = ([, r]) => ["queued", "paused", "running"].includes(r.status);
+  return [...under(docs, BUILD).filter(current).map(row("Build")), ...under(docs, RUN).filter(current).map(row("Tests"))]
     .sort((a, b) => b.live - a.live || (a.place ?? Infinity) - (b.place ?? Infinity) || text(a.since, b.since) || text(a.id, b.id));
 }
 
@@ -1721,14 +1723,39 @@ function store(load, silent) {
 export function machines(docs, now) {
   const hosts = new Map(under(docs, LOAD).map(([, load]) => [load.host, load]));
   const resources = new Map();
+  const activity = new Map();
+  const usage = new Set();
+  const host = (name) => {
+    if (!hosts.has(name)) hosts.set(name, { host: name, history: [] });
+    return name;
+  };
   for (const unit of ["builder", "tester"]) {
     for (const [, row] of under(docs, `doc.${unit}.resources.`)) {
-      const { host, used, waiting } = row;
+      const { host: name, used, waiting } = row;
       const { slots, step_jobs: jobs } = row.in_force?.figures ?? {};
-      if (!hosts.has(host)) hosts.set(host, { host, history: [] });
-      if (!resources.has(host)) resources.set(host, []);
-      resources.get(host).push({ unit, slots, used, waiting, jobs });
+      host(name);
+      if (!resources.has(name)) resources.set(name, []);
+      resources.get(name).push({ unit, slots, used, waiting, jobs });
     }
+  }
+  for (const [prefix, kind] of [[BUILD, "Build"], [RUN, "Tests"]]) {
+    for (const [id, row] of under(docs, prefix)) {
+      const name = host(row.host);
+      if (!activity.has(name)) activity.set(name, []);
+      const current = ["queued", "paused", "running"].includes(row.status);
+      activity.get(name).push({
+        id, kind, current,
+        status: STATUS[row.status] ?? row.status,
+        of: row.unit && row.unit !== "repository" && row.unit !== row.repo ? `${row.repo}, ${row.unit}` : row.repo,
+        why: PURPOSES[row.purpose] ?? row.purpose ?? row.kind ?? "",
+        started: row.started_at,
+        ended: row.ended_at,
+      });
+    }
+  }
+  for (const [, row] of under(docs, USAGE_HOST)) {
+    host(row.host);
+    usage.add(row.host);
   }
   return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
@@ -1740,6 +1767,9 @@ export function machines(docs, now) {
     return {
       host: load.host,
       resources: resources.get(load.host) ?? [],
+      activity: (activity.get(load.host) ?? []).sort((a, b) => Number(b.current) - Number(a.current)
+        || (a.current ? text(a.started, b.started) : text(b.ended, a.ended)) || text(a.id, b.id)),
+      usage: usage.has(load.host),
       at: load.at,
       silent,
       cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },

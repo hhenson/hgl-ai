@@ -73,7 +73,17 @@ impl Lander {
     }
 
     /// The status, with a minimum tier only where it still stands.
-    pub(super) async fn status_now(
+    #[inline(never)]
+    pub(super) fn status_now<'f>(
+        &'f self,
+        ask: &'f LandAsk,
+        judged: &'f mut Judged,
+        place: (usize, usize),
+    ) -> futures::future::BoxFuture<'f, Result<Report>> {
+        Box::pin(self.build_status(ask, judged, place))
+    }
+
+    async fn build_status(
         &self,
         ask: &LandAsk,
         judged: &mut Judged,
