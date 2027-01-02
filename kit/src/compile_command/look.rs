@@ -314,7 +314,22 @@ impl Seen {
                 }
                 continue;
             }
-            let text = format!("{} {}", &option[1..], rest.join(" "));
+            let mut words = Vec::new();
+            if !option[1..].is_empty() {
+                words.push(&option[1..]);
+            }
+            words.extend(rest.iter().map(String::as_str));
+            // Outer shell::read already stripped quotes from arguments, so joining
+            // multi-word operands that hold whitespace or shell operators loses grouping.
+            let special = |c: char| c.is_whitespace() || "\"&|<>".contains(c);
+            if words.len() > 1 && words.iter().any(|word| word.chars().any(special)) {
+                return Err(Unreadable);
+            }
+            let text = words.join(" ");
+            // `cmd /C` strips an outer quote pair when the text begins with `"`.
+            if text.trim_start().starts_with('"') {
+                return Err(Unreadable);
+            }
             // It has escapes, variables and comments of its own. Only a text that it reads
             // as a shell does is followed.
             let plain = |c: char| c.is_alphanumeric() || " \t-_./\\:\"=&|+<>".contains(c);
@@ -963,14 +978,16 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
     } else {
         Sight::Visible
     };
-    let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     if is_program(program, "cmake") {
-        return cmake_tests(&arguments).unwrap_or(expanded);
+        return cmake_tests(arguments).unwrap_or(expanded);
     }
+    let raw = arguments;
+    let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
     let target = rows("target").any(|row| {
         row.split_once(' ').is_some_and(|(name, tests)| {
+            let tests: Vec<_> = tests.split(' ').collect();
             is_program(program, name)
-                && (targets(name, &arguments).any(|word| tests.split(' ').any(|test| word == test))
+                && (targets(name, raw).any(|word| is_target_word(word, &tests, false))
                     || expanded && arguments.iter().any(|word| is_expanded(word)))
         })
     });
@@ -1019,45 +1036,50 @@ fn cmake_tests(arguments: &[String]) -> Option<bool> {
     if is_expanded(mode) || arguments.iter().any(|word| is_several(word)) {
         return None;
     }
-    if mode != "--build" {
+    if unescaped(mode) != "--build" {
         // A workflow can have a step that runs tests, and its preset is in a file.
-        let builds = |word: &String| word.starts_with("--build") || word.starts_with("--workflow");
+        let builds = |word: &String| {
+            let word = unescaped(word);
+            word.starts_with("--build") || word.starts_with("--workflow")
+        };
         return (!arguments.iter().any(builds)).then_some(false);
     }
     // `--preset` can stand for the directory. It names targets in a file.
     let [directory, rest @ ..] = rest else {
         return None;
     };
-    if directory.starts_with('-') {
+    if unescaped(directory).starts_with('-') {
         return None;
     }
     let (mut tests, mut words) = (false, rest);
-    while let [word, rest @ ..] = words {
+    while let [raw, rest @ ..] = words {
         words = rest;
-        let (name, value) = match word.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (&word[..], None),
+        let word = unescaped(raw);
+        let (name, value) = match raw.split_once('=') {
+            Some((name, value)) => (unescaped(name), Some(value)),
+            None => (word.clone(), None),
         };
         if word == "--" {
             // The rest is for the build program.
-            while let [word, rest @ ..] = words {
-                words = match after_count("cmake-native", word, rest) {
+            while let [raw, rest @ ..] = words {
+                let word = unescaped(raw);
+                words = match after_count("cmake-native", &word, rest) {
                     Some(rest) => rest,
-                    None if is_cmake_test(word)? => {
+                    None if is_cmake_test(raw)? => {
                         tests = true;
                         rest
                     }
                     None => return None,
                 };
             }
-        } else if in_set("cmake-targets", name) {
+        } else if in_set("cmake-targets", &name) {
             if let Some(value) = value {
                 tests |= is_cmake_test(value)?;
                 continue;
             }
             let count = rest
                 .iter()
-                .take_while(|word| !word.starts_with('-'))
+                .take_while(|word| !unescaped(word).starts_with('-'))
                 .count();
             if count == 0 {
                 return None;
@@ -1066,12 +1088,12 @@ fn cmake_tests(arguments: &[String]) -> Option<bool> {
                 tests |= is_cmake_test(target)?;
             }
             words = &rest[count..];
-        } else if in_set("cmake-values", name) {
+        } else if in_set("cmake-values", &name) {
             if value.is_none() {
                 words = rest.get(1..)?;
             }
-        } else if !in_set("cmake-flags", word) {
-            words = after_count("cmake-jobs", word, rest)?;
+        } else if !in_set("cmake-flags", &word) {
+            words = after_count("cmake-jobs", &word, rest)?;
         }
     }
     Some(tests)
@@ -1083,7 +1105,7 @@ fn after_count<'a>(sort: &str, word: &str, rest: &'a [String]) -> Option<&'a [St
     let is_count = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     if in_set(sort, word) {
         return Some(match rest {
-            [count, rest @ ..] if is_count(count) => rest,
+            [count, rest @ ..] if is_count(&unescaped(count)) => rest,
             _ => rest,
         });
     }
@@ -1096,16 +1118,49 @@ fn after_count<'a>(sort: &str, word: &str, rest: &'a [String]) -> Option<&'a [St
 }
 
 /// Whether one of these targets, parted by `;`, runs tests. It can be that of a directory,
-/// as in `sub/test`, and Makefiles have `test/fast` too. `None` where the shell expands it.
+/// as in `sub/test` or `sub\test`, normalized as Ninja does, Makefile's `test/fast`, or
+/// Ninja's `CMakeFiles/test.util`. `None` where the shell expands it.
 fn is_cmake_test(targets: &str) -> Option<bool> {
-    let is_test = |target: &str| {
-        let target = target.strip_suffix("/fast").unwrap_or(target);
-        let name = target.rsplit('/').next().unwrap_or(target);
-        options_of("target", "cmake")
-            .iter()
-            .any(|test| name.eq_ignore_ascii_case(test))
+    let tests = options_of("target", "cmake");
+    (!is_expanded(targets)).then(|| {
+        targets
+            .split(';')
+            .any(|target| is_target_word(target, &tests, true))
+    })
+}
+
+/// Whether a single target path names one of `tests` after normalizing slashes, dots, `..`,
+/// Makefile's `/fast` and Ninja's `.util`. Checks both Windows path separators (`\`) and
+/// POSIX `sh` backslash escapes.
+fn is_target_word(target: &str, tests: &[&str], ignore_case: bool) -> bool {
+    let matches = |path: &str| {
+        let norm = crate::command_path::resolve("", path);
+        let has_fast = norm.to_ascii_lowercase().ends_with("/fast");
+        let trimmed = if has_fast {
+            &norm[..norm.len() - "/fast".len()]
+        } else {
+            &norm[..]
+        };
+        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        let has_util = base
+            .len()
+            .checked_sub(".util".len())
+            .and_then(|at| base.get(at..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(".util"));
+        let name = if has_util {
+            &base[..base.len() - ".util".len()]
+        } else {
+            base
+        };
+        tests.iter().any(|test| {
+            if ignore_case {
+                name.eq_ignore_ascii_case(test)
+            } else {
+                name == *test
+            }
+        })
     };
-    (!is_expanded(targets)).then(|| targets.split(';').any(is_test))
+    matches(&target.replace('\\', "/")) || target.contains('\\') && matches(&unescaped(target))
 }
 
 /// The option as the `go` rows have it: `--run` and `-test.run` are `-run`.
@@ -1146,7 +1201,8 @@ fn targets<'a>(program: &str, arguments: &'a [String]) -> impl Iterator<Item = &
     let (mut value, mut options) = (false, true);
     arguments.iter().filter(move |word| {
         let target = !value;
-        options &= value || *word != "--";
+        let word = unescaped(word);
+        options &= value || word != "--";
         value = options && !value && values.contains(&&word[..]);
         target
     })
