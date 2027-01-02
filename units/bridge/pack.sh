@@ -19,9 +19,10 @@ build() {
 }
 build build --release --bins
 cat "$work/built" > "$work/messages"
-# Without debug data: with it the tests can be larger than the 256 MiB that the builder
-# keeps, and it leaves a larger file out (hgl-ai#3891).
-CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false build test --no-run
+# Without debug data or symbols: with them the tests can exceed the builder's
+# 256 MiB allowance, and it leaves a larger file out (hgl-ai#3891). Panic locations stay.
+CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false CARGO_PROFILE_TEST_STRIP=symbols \
+    build test --no-run
 # Cargo also builds the service in that profile. The builder packs each program that is
 # named here, so that one is left out.
 jq -c 'select(.reason != "compiler-artifact" or .executable == null or .profile.test)' \
