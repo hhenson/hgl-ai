@@ -4198,6 +4198,11 @@
           "description": "By repository. No blank labels. An empty list is allowed only when the effective write_version_five is true. It cannot prove no-hold.",
           "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "\\S", "minLength": 1, "maxLength": 100}}
         },
+        "wait_labels": {
+          "type": "object",
+          "description": "By repository. Labels that keep a new gate from starting where no-hold is required, while a gate already under way still lands. Default empty. An empty list is allowed. No blank labels. A label also in hold_labels stays a hold.",
+          "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "\\S", "minLength": 1, "maxLength": 100}}
+        },
         "write_version_five": {
           "type": "object",
           "description": "Overrides the file setting write_v5 by repository only where the receiver already authorizes it.",
@@ -4536,6 +4541,7 @@
             "inspect_every_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "inspect_once_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "ready_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "takeover_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "How long a healthy process may stand by until the old one hands over. Default 10800."},
             "ask_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "command_health_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "reboot_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
@@ -4874,7 +4880,10 @@
         "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."},
         "index_move": {"type": "boolean", "description": "Added (hgl-ai#8072): whether state moves old events out of its index into the archive's parts. Turned off, it moves no more after the part in hand. Default false."},
         "index_events": {"type": "integer", "minimum": 1000, "maximum": 4294967295, "description": "Added (hgl-ai#8072): the newest events that stay in the index. Older ones may move. Default 50000."},
-        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."}
+        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."},
+        "picture_bytes": {"type": "integer", "minimum": 1048576, "maximum": 1099511627776, "description": "Maximum bytes of one saved picture as stored, its points included. Above it the oldest points are left out; the picture itself is saved whatever its size. Default 1073741824."},
+        "save_events": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Events between two picture saves. Default 1000."},
+        "save_minutes": {"type": "integer", "minimum": 0, "maximum": 1440, "description": "Minimum minutes between two picture saves of one process; 0 removes the limit. Default 10."}
       }
     },
     "tree": {

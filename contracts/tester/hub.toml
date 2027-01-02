@@ -16,8 +16,7 @@ access = "w"
 # work host's bridge, for the roles of its seats.
 [[request]]
 name = "req.tester.run"
-senders = ["bridge", "deploy", "operator"]
-note = "deploy for a rehearsal"
+senders = ["bridge", "operator"]
 
 [[request]]
 name = "req.tester.again"
