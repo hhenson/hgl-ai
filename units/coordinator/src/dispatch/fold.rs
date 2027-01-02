@@ -1204,8 +1204,9 @@ impl Handling<'_> {
         let row = &mut *journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {
             let scope = shared.then(|| crate::review::scope(&task));
+            let rules = self.reading.rules(hub).await?;
             row.review
-                .refresh(&task, trigger, scope, &rules(hub).await?, &self.landing);
+                .refresh(&task, trigger, scope, &rules.rules, &self.landing);
         }
         let mut revision = journal.save(hub, revision).await?;
         // Before anything below can end this delivery.
@@ -1220,7 +1221,7 @@ impl Handling<'_> {
             .as_ref()
             .is_some_and(|step| step.trigger == trigger)
         {
-            Self::publish_review(hub, &journal.row).await?;
+            self.publish_review(hub, &journal.row).await?;
         }
         if journal.row.work.ended {
             if journal.row.reopens() {

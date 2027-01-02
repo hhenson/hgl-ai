@@ -12,6 +12,7 @@
   "body": {
     "rules": 42,
     "repo": "demo",
+    "authors": null,
     "labels": null,
     "class": "complex",
     "risk": null

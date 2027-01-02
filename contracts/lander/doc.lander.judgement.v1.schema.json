@@ -23,8 +23,8 @@
       "properties": {
         "through": {"type": "integer", "minimum": 0},
         "rules": {
-          "description": "The retained doc.rules revision used for review policy and flow rows.",
-          "type": "integer",
+          "description": "The retained doc.rules revision used for review policy and flow rows, or null when the rules could not be read. A null revision still writes a waits judgement rather than leaving the older document in place.",
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "settings": {
@@ -154,7 +154,26 @@
                   "type": "object",
                   "required": ["why"],
                   "properties": {
-                    "why": {"$ref": "review-need.v1.schema.json#/properties/refused/items/properties/cause"}
+                    "why": {
+                      "description": "Why the head cannot be judged: the closed list closed, moved or draft, or unknown with the fact and reason. This is not a refused receipt's Cause.",
+                      "type": ["object", "string"],
+                      "properties": {
+                        "unknown": {
+                          "type": "object",
+                          "required": ["fact", "why"],
+                          "properties": {
+                            "fact": {"type": "string", "minLength": 1},
+                            "why": {"type": "string", "minLength": 1}
+                          }
+                        }
+                      },
+                      "oneOf": [
+                        {"const": "closed"},
+                        {"const": "moved"},
+                        {"const": "draft"},
+                        {"type": "object", "required": ["unknown"]}
+                      ]
+                    }
                   }
                 },
                 "owner": {

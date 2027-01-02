@@ -12,6 +12,7 @@
   "body": {
     "rules": 42,
     "repo": "demo",
+    "authors": ["gpt"],
     "labels": ["complexity:standard"],
     "risk": "ordinary"
   }

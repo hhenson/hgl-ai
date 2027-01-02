@@ -14,7 +14,7 @@
   "wrote": null,
   "gone": true,
   "lines": [
-    {"name": "pull request", "status": "fails", "needed": {"join": true, "land": true}, "record": "the pull request is closed", "needs": [{"head": {"why": {"verdict": "closed"}}}]},
+    {"name": "pull request", "status": "fails", "needed": {"join": true, "land": true}, "record": "the pull request is closed", "needs": [{"head": {"why": "closed"}}]},
     {"name": "receipt", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
     {"name": "sign-off", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
     {"name": "findings", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},

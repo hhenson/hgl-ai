@@ -27,7 +27,7 @@
     "carry": ["same-patch", "delta"],
     "after": [{"stage": "first", "seq": 41}],
     "after_finding": {"known": 39},
-    "early": [40, 42]
+    "early": [31, 40, 42]
   },
   "refused": [
     {"seq": 30, "seat": "worker.review-demo-12", "cause": {"verdict": "findings"}},
@@ -35,12 +35,7 @@
     {"seq": 32, "seat": "worker.review-demo-12", "cause": {"writer": "gpt"}},
     {"seq": 33, "seat": "worker.review-demo-12", "cause": {"proof": {"proven": {"kind": "stamp", "note": "no review registry configured"}}}},
     {"seq": 34, "seat": "worker.review-demo-12", "cause": {"who": {"key": "model", "value": {"known": "gpt-6.2-sol"}}}},
-    {"seq": 35, "seat": "worker.review-demo-12", "cause": {"main": {"published": {"not_disjoint": null}}}},
-    {"seq": 36, "seat": "worker.review-demo-12", "cause": {"carry": "delta"}},
-    {"seq": 37, "seat": "worker.review-demo-12", "cause": {"family": {"family": "gpt", "by": "authors"}}},
-    {"seq": 38, "seat": "worker.review-demo-12", "cause": {"seat": {"seat": "worker.review-demo-12", "by": "stage:first"}}},
-    {"seq": 39, "seat": "worker.review-demo-12", "cause": {"unknown": {"fact": "authors", "why": "ledger unread"}}},
-    {"seq": 40, "seat": "worker.review-demo-12", "cause": {"order": {"seq": 40, "after": {"stage": "first", "seq": 41}}}},
-    {"seq": 39, "seat": "worker.review-demo-12", "cause": {"finding": {"seq": 39, "finding": 39}}}
+    {"seq": 35, "seat": "worker.review-demo-12", "cause": {"main": {"published": {"not_disjoint": "main changed a reviewed file"}}}},
+    {"seq": 38, "seat": "worker.review-demo-12", "cause": {"seat": {"seat": "worker.review-demo-12", "by": "contributors"}}}
   ]
 }

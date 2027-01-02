@@ -22,15 +22,13 @@
                 "wrote": {"known": ["gpt"]},
                 "family_not": [{"by": "authors", "names": {"known": ["gpt"]}}],
                 "seat_not": [],
-                "main": "stacked",
+                "main": "current",
                 "carry": [],
                 "after": [],
                 "after_finding": {"known": null},
                 "early": []
               },
-              "refused": [
-                {"seq": 7, "seat": "worker.review-demo-12", "cause": {"who": {"key": "family", "value": {"known": "claude"}}}}
-              ]
+              "refused": []
             }
           ]
         ]

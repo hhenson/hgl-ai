@@ -12,6 +12,7 @@
   "body": {
     "rules": 42,
     "repo": "demo",
+    "authors": ["gpt"],
     "labels": "unknown",
     "class": "standard",
     "risk": null

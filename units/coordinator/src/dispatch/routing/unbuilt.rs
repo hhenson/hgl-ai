@@ -325,7 +325,7 @@ impl Handling<'_> {
         };
         let to = row.task.worker("impl").seat();
         let note = unbuilt.note(&row.task);
-        let Some(seq) = published(hub, &note, Some(&to)).await? else {
+        let Some(seq) = self.kept.on_record_to(hub, &note, Some(&to)).await? else {
             return Ok(false);
         };
         let sent = hub
@@ -333,8 +333,8 @@ impl Handling<'_> {
             .await?
             .context("the note of the refused build is unavailable")?;
         let decision = unbuilt.decision(&row.task, &sent);
-        if published(hub, &decision, None).await?.is_none() {
-            hub.publish(decision).await?;
+        if self.kept.on_record(hub, &decision).await?.is_none() {
+            self.kept.publish(hub, decision).await?;
         }
         row.last_note = note.id;
         row.unbuilt = None;
