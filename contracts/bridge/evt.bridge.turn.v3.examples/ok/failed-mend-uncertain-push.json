@@ -1,0 +1,54 @@
+{
+  "env": {
+    "id": "evt-8866-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 3,
+    "time": "20261219T132600Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 16
+    }
+  },
+  "body": {
+    "id": "20261219T132500Z-host-a-impl-demo-16-1-4",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 16
+    },
+    "role": "implementor",
+    "family": null,
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 16,
+      "review": false
+    },
+    "started_at": "20261219T132500Z",
+    "phase": "failed",
+    "ended_at": "20261219T132600Z",
+    "outcome": "failed",
+    "ending": {
+      "kind": "crashed",
+      "why": "Ready mend refused: push of work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b to claimed branch v3/q16-task is uncertain; the bridge keeps the debt privately and states no forge_has or owed_host."
+    },
+    "notes": [],
+    "mend": "refused-8866-7c1e",
+    "task": {
+      "repo": "demo",
+      "issue": 16
+    },
+    "binding": 1,
+    "start_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+    "can_write": false,
+    "end_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+    "error": "Ready mend refused: push of work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b to claimed branch v3/q16-task is uncertain; the bridge keeps the debt privately and states no forge_has or owed_host.",
+    "ready_refused": {
+      "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+      "reason": "Ready mend refused: push of work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b to claimed branch v3/q16-task is uncertain; the bridge keeps the debt privately and states no forge_has or owed_host."
+    }
+  }
+}

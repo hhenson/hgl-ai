@@ -54,10 +54,11 @@ No ask, label or result adds to it or takes from it.
   on main or in the merge: a change drops none, and one that it adds counts at once. If
   one is lacking, line 1 `fails` with the row and the platform, and the ask waits. A row
   with `left_out` is refused, as before.
-- **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`, and
-  the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
-  no build is asked for and the ask waits. A change that adds or removes a unit or one of
-  these files beside the kit ends the ask, with the unit's name.
+- **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`.
+  Every unit in the tree needs a row.
+  A row for an absent unit or library is allowed and adds no target.
+  If a unit has no row or one of these files is missing, line 1 `fails` with the unit's name, no build is asked for and the ask waits.
+  A change that adds or removes a unit or one of these files beside the kit ends the ask, with the unit's name.
 - **The release unit**, changed itself or as a unit of the kit's gate, has an ordinary gate
   while no `[[release.platform]]` row of `units/release/release.toml` in the staged merge
   names units. With one, line 1 is `missing` with `no packed inputs for the release unit`

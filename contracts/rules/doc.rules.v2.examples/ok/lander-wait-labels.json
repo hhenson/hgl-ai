@@ -1,0 +1,13 @@
+{
+  "lander": {
+    "figures": {
+      "train_reads": 4,
+      "not_ready_seconds": 900,
+      "repository_rounds": 4
+    },
+    "wait_labels": {
+      "demo": ["later"],
+      "tools": []
+    }
+  }
+}

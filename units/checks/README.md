@@ -283,8 +283,9 @@ and ambiguous imports there or in the unit's own `service-readers.tsv`.
 Give the reader and its table prefix separated by a tab. Use `-` for the
 root. Repeat a registration for each prefix. `module:@` covers constant
 keys and `get` or `remove` on `table`. Name another variable explicitly,
-as in `roles/limits:@tree`. An unresolved record or a manual registration
-that matches no key in its module fails the gate.
+as in `roles/limits:@tree`. An unresolved record, a manual registration
+that matches no key in its module, or an `Every::new` or `Count::new` key that
+is no literal and resolves to no constant outside a `module:@` module fails the gate.
 
 Append inline modules with `/` and function scopes with `#`. For example,
 `builder/waits#Live#reread:Table` names the local record in `Live::reread`.
