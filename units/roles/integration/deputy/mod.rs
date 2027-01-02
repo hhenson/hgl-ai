@@ -992,3 +992,18 @@ fn the_turn_of_another_role_proposes_no_act() {
     let result: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
     assert_eq!(result["code"], "not-the-deputy", "{result}");
 }
+
+/// hgl-ai#8585: after a first turn that is `blocked` and published nothing, the bridge would
+/// run the note once more.
+#[test]
+fn an_unknown_kind_ends_clean_and_is_named_in_the_result() {
+    let f = Fixture::deputy();
+    let mut req = request();
+    req["notes"][0]["note"]["env"]["kind"] = json!("note.new-thing");
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("note.new-thing"), "{r}");
+    assert!(r.get("failure").is_none(), "{r}");
+    assert_eq!(r["messages"], json!([]));
+    assert!(f.run.runs().is_empty() && f.tree.runs().is_empty());
+}
