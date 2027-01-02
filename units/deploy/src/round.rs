@@ -326,7 +326,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     };
     report_body(&mut host, BUILD_COMMIT, started_at(), boot);
     host.platform = cfg.platform.clone();
-    let (plan, _) = Plan::load_agent(h.as_ref()).await?;
+    let (plan, _) = Plan::load_agent(h.as_ref(), &options.host).await?;
     // Before the first call of a helper. The save below stores them.
     let live = Live::default();
     take_limits(h.as_ref(), &mut host, options, &live).await;
@@ -378,7 +378,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             next=flights.next()=>{next.context("flight watch ended")??;}
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
-        let (p, _) = Plan::load_agent(h.as_ref()).await?;
+        let (p, _) = Plan::load_agent(h.as_ref(), &options.host).await?;
         if store.host.own_is_idle() && marker.there() {
             marker.tidy();
         }
@@ -505,7 +505,7 @@ impl Deployer<'_, '_> {
     }
     /// The set now no longer has this flight under way on this host.
     async fn ended_meanwhile(&self) -> Result<bool> {
-        let (live, _) = Plan::load_agent(self.proof.hub).await?;
+        let (live, _) = Plan::load_agent(self.proof.hub, &self.flight.op().host).await?;
         let live = live.order_of(&self.flight.op().host);
         Ok(!live.is_some_and(|(f, ended)| !ended && f.id() == self.flight.id()))
     }
@@ -565,7 +565,7 @@ impl Deployer<'_, '_> {
     async fn verify(&self) -> Result<(Value, Option<String>)> {
         let f = self.flight;
         let op = f.op();
-        let (mut p, _) = Plan::load_agent(self.proof.hub).await?;
+        let (mut p, _) = Plan::load_agent(self.proof.hub, &op.host).await?;
         ensure!(
             p.flight
                 .as_ref()
@@ -815,7 +815,7 @@ impl Deployer<'_, '_> {
             }
             return self.cancel(&local::check_refused(&e), passing(&e)).await;
         }
-        self.record.switch_seq = Plan::load_agent(self.proof.hub).await?.0.seq;
+        self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;
         // The ticket and intent can both outlive an earlier proof.
         match self.verify().await {
@@ -1240,7 +1240,7 @@ impl Deployer<'_, '_> {
         let mut rollback = Ok(());
         if !already_restored {
             if self.record.state != State::RollingBack {
-                self.record.switch_seq = Plan::load_agent(self.proof.hub).await?.0.seq;
+                self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
                 // One of an earlier roll-back can be in the future, if the clock was set back.
                 self.record.works_us = None;
                 // It stays failed where the roll-back breaks, too.
@@ -1499,7 +1499,7 @@ impl Deployer<'_, '_> {
         }
         let every = Duration::from_secs(limits.health_every_seconds);
         let answer = wait_for_evidence(budget, every, || async {
-            let (p, _) = Plan::load_agent(h).await.ok()?;
+            let (p, _) = Plan::load(h).await.ok()?;
             let up = self.started(&p, image).or(up);
             let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
             let answer = ask(h, limits.ask_wait(), request.host(&op.host)).await;

@@ -363,17 +363,16 @@ impl Plan {
         p.finish_legacy();
         Ok((p, revision))
     }
-    pub(crate) async fn load_agent(h: &dyn Hub) -> Result<(Self, Revision)> {
+    pub(crate) async fn load_agent(h: &dyn Hub, host: &str) -> Result<(Self, Revision)> {
         let (mut p, revision) = Self::load(h).await?;
-        if let Some(flight) = flight::current(h).await? {
+        if let Some((_, flight, _)) = flight::of_host(h, host).await?.into_iter().next() {
             p.flight = Some(flight);
         }
         Ok((p, revision))
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
-        flight::before_set_save(h, self.flight.as_ref()).await?;
         let revision = put(h, SET, serde_json::to_value(self)?, rev).await?;
-        flight::after_set_save(h, self.flight.as_ref()).await?;
+        flight::after_set_save(h).await?;
         Ok(revision)
     }
 
