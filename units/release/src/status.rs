@@ -84,6 +84,13 @@ const ASKS: &str = "The command asks the owner to approve the release without it
 
 /// The stop of a run whose document cannot be read.
 pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
+    if run::is_tagged_on_forge(repo, value) {
+        let reason = format!(
+            "The run cannot be read: {why:#}. The release is already tagged on the forge, so it \
+             cannot be abandoned: repair the document so the service can finish publication."
+        );
+        return Stall::new("run", reason, None);
+    }
     let reason = format!(
         "The run cannot be read: {why:#}. The command ends it, and the next `prepare` begins \
          anew. A number that it says was abandoned and that cannot be read is not kept."
@@ -180,6 +187,16 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     }
     if run.state != State::Preparing {
         if let Err(why) = waits {
+            if run.done("forge-tag") {
+                let what = format!(
+                    "What the run waits for is not known: {why:#}. The release is already tagged \
+                     on the forge, so it cannot be abandoned: repair the waits document so the \
+                     service can finish publication."
+                );
+                let stall = Stall::new("waits", what, None);
+                out.push(stall.alert(Some(Alert::Unread("waits"))));
+                return out;
+            }
             let ends = match run.step("tag").is_some() {
                 true => {
                     let version = run.version.as_deref().unwrap_or("VERSION");

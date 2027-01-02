@@ -12,7 +12,7 @@ use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Preparer, Started, outcome::FORGE_TAG};
+use super::{Preparer, Started};
 use crate::{
     list::Entry,
     redact::line,
@@ -187,7 +187,7 @@ fn mended(repo: &str, doc: &Doc, id: &str, now: &str) -> Value {
     let raw = &doc.value;
     let mut kept = Vec::new();
     // Another repository's says nothing of this one.
-    let other = raw["repo"].as_str().is_some_and(|of| of != repo);
+    let other = run::is_foreign(repo, raw);
     // Keep related fields together and read the question before its answer.
     if !other {
         let mut with = out.clone();
@@ -380,6 +380,10 @@ impl Preparer {
         version: &str,
     ) -> Result<Option<String>> {
         let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
+        // A misplaced document naming another repository says nothing about `repo`.
+        if run::is_foreign(repo, &doc.value) {
+            return Ok(None);
+        }
         // Readable runs were reconciled from `evt.release.published` before `acted_on`.
         if doc.run.is_err()
             && let Some(id) = run::id_of(&doc.value)
@@ -391,42 +395,32 @@ impl Preparer {
             )));
         }
         let tag = r.how.tag_of(version);
-        if let Some(state) = forge_tag_step(&doc.value) {
-            if state == "done" {
-                return Ok(Some(format!(
-                    "the release {version} of {repo} is already published: the forge has the tag \
-                     {tag}"
-                )));
-            }
-            // `forge-tag` has begun: a push may have landed before a stop.
-            self.forge
-                .look(repo)
-                .await
-                .context("the forge cannot be read")?;
-            let at = self
-                .forge
-                .own_tag(repo, &tag)
-                .await
-                .context("the tag on the forge cannot be read")?;
-            let cut = doc.value["commit"].as_str();
-            if let Some(at) = at
-                && cut.is_none_or(|cut| cut == at)
-            {
-                return Ok(Some(format!(
-                    "the release {version} of {repo} is already published: the forge has the tag \
-                     {tag} at {at}"
-                )));
-            }
+        if run::is_tagged_on_forge(repo, &doc.value) {
+            return Ok(Some(format!(
+                "the release {version} of {repo} is already published: the forge has the tag {tag}"
+            )));
+        }
+        let check_forge = run::forge_tag_step(repo, &doc.value).is_some()
+            || doc
+                .run
+                .as_ref()
+                .is_ok_and(|run| run.state == State::Publishing)
+            || (doc.run.is_err() && run::may_have_tag(&doc.value));
+        if !check_forge {
             return Ok(None);
         }
-        // Before `forge-tag`, check only what the local copy already knows without a network fetch:
-        // a tag on the forge at the cut is evidence of publication, while one at another commit
-        // preserves `abandon`.
-        if let Ok(run) = &doc.run
-            && run.state == State::Publishing
-            && let Some(cut) = run.commit.as_deref()
-            && let Ok(Some(at)) = self.forge.own_tag(repo, &tag).await
-            && at == cut
+        self.forge
+            .look(repo)
+            .await
+            .context("the forge cannot be read")?;
+        let at = self
+            .forge
+            .own_tag(repo, &tag)
+            .await
+            .context("the tag on the forge cannot be read")?;
+        let cut = doc.value["commit"].as_str();
+        if let Some(at) = at
+            && cut.is_none_or(|cut| cut == at)
         {
             return Ok(Some(format!(
                 "the release {version} of {repo} is already published: the forge has the tag \
@@ -435,13 +429,6 @@ impl Preparer {
         }
         Ok(None)
     }
-}
-
-/// The state of the `forge-tag` step in a run document, if it has begun.
-fn forge_tag_step(value: &Value) -> Option<&str> {
-    let steps = value["steps"].as_array()?;
-    let step = steps.iter().find(|s| s["name"] == FORGE_TAG)?;
-    Some(step["state"].as_str().unwrap_or_default())
 }
 
 /// Apply an already-validated action to the run document.
@@ -484,6 +471,12 @@ fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
         }
         // Another can have come in its place, and nothing would show it.
         None if run::id_of(&doc.value).is_none() => {
+            if run::is_tagged_on_forge(repo, &doc.value) {
+                return Err(format!(
+                    "the run of {repo} cannot be read and is already tagged on the forge: repair \
+                     the document to finish publication"
+                ));
+            }
             return Err(format!(
                 "the run of {repo} has no id that can be read, so the request has to name it as \
                  {own}. `{}` does",
@@ -513,6 +506,10 @@ fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
         _ => {}
     }
     match (asked.act, &doc.run) {
+        (Act::Again, Err(e)) if run::is_tagged_on_forge(repo, &doc.value) => Err(format!(
+            "the run of {repo} cannot be read: {e:#}. The release is already tagged on the forge, \
+             so it cannot be abandoned: repair the document to finish publication"
+        )),
         (Act::Again, Err(e)) => Err(format!(
             "the run of {repo} cannot be read: {e:#}. `{}` ends it",
             run::way_past(repo, &doc.value)
@@ -520,7 +517,7 @@ fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
         (Act::Again, Ok(run)) if run.stop.is_none() => Err(format!(
             "the run of {repo} has not stopped: `hgl-ai release status` says what it waits for"
         )),
-        (Act::Withdraw, _) if forge_tag_step(&doc.value) == Some("done") => Err(format!(
+        (Act::Withdraw, _) if run::is_tagged_on_forge(repo, &doc.value) => Err(format!(
             "the release of {repo} is already published on the forge"
         )),
         (Act::Withdraw, _) if run::may_have_tag(&doc.value) => Err(format!(

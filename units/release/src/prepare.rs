@@ -123,8 +123,8 @@ pub struct Preparer {
     /// and the operator's way past it.
     unknown: Mutex<BTreeMap<String, (String, String)>>,
     /// The repositories with a run that waits for the settings to name them, each with what
-    /// `health` says of it and the command that ends the run.
-    idle: Mutex<BTreeMap<String, (String, String)>>,
+    /// `health` says of it and the command that ends the run, if one can.
+    idle: Mutex<BTreeMap<String, (String, Option<String>)>>,
     /// The repositories whose last look the hub held up: since when, and why.
     held_up: Mutex<BTreeMap<String, (Time, String)>>,
     /// The repositories that `serves` does not name whose old rows are to be looked for.
@@ -227,7 +227,12 @@ impl Preparer {
         checks.extend(idle.iter().map(|(repo, (what, ends))| {
             let also = late(repo).map(|late| format!("{}{late}", status::ALSO));
             let what = format!("{what}{}", also.unwrap_or_default());
-            Check::warn(format!("{IDLE}{repo}"), what, ends.clone())
+            Check {
+                name: format!("{IDLE}{repo}"),
+                level: Level::Warn,
+                detail: what,
+                fix: ends.clone(),
+            }
         }));
         let other = held_up.keys().filter(|repo| !idle.contains_key(*repo));
         checks.extend(other.filter_map(|repo| {
@@ -304,6 +309,13 @@ impl Preparer {
         let mut abandoned = Vec::new();
         if let Some(doc) = &earlier {
             match &doc.run {
+                Err(e) if run::is_tagged_on_forge(repo, &doc.value) => {
+                    return no(format!(
+                        "the run of {repo} cannot be read: {e:#}. The release is already tagged \
+                         on the forge, so it cannot be abandoned: repair the document to finish \
+                         publication"
+                    ));
+                }
                 Err(e) => {
                     let way = run::way_past(repo, &doc.value);
                     return no(format!(
@@ -311,6 +323,14 @@ impl Preparer {
                     ));
                 }
                 Ok(run) if run.id == id => return Ok(Started::Yes),
+                Ok(run) if !run.state.over() && run::is_tagged_on_forge(repo, &doc.value) => {
+                    let state = run.state.word();
+                    return no(format!(
+                        "{repo} has a run that is not over: {state}. The release is already \
+                         tagged on the forge, so it cannot be abandoned; let the service finish \
+                         publication"
+                    ));
+                }
                 Ok(run) if !run.state.over() => {
                     let state = run.state.word();
                     let way = run::way_past(repo, &doc.value);
@@ -656,7 +676,7 @@ impl Preparer {
         };
     }
 
-    fn set_idle(&self, repo: &str, what: Option<(String, String)>) {
+    fn set_idle(&self, repo: &str, what: Option<(String, Option<String>)>) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         match what {
             Some(what) => idle.insert(repo.to_owned(), what),
@@ -674,14 +694,22 @@ impl Preparer {
             return Ok(());
         };
         let unnamed = status::unnamed(repo);
-        let ends = run::way_past(repo, &doc.value);
+        let tagged = run::is_tagged_on_forge(repo, &doc.value);
+        let ends = (!tagged).then(|| run::way_past(repo, &doc.value));
         match doc.run {
             Err(e) => {
                 let why = line(&format!("{e:#}"));
-                let what = format!(
-                    "the run of {repo} cannot be read: {why}. {unnamed} either. The command ends \
-                     the run"
-                );
+                let what = match tagged {
+                    true => format!(
+                        "the run of {repo} cannot be read: {why}. {unnamed} either. The release \
+                         is already tagged on the forge, so it cannot be abandoned: repair the \
+                         document and name {repo} in `serves` to finish publication"
+                    ),
+                    false => format!(
+                        "the run of {repo} cannot be read: {why}. {unnamed} either. The command \
+                         ends the run"
+                    ),
+                };
                 self.set_idle(repo, Some((what, ends)));
                 self.tell_unread(repo, &doc.value, &e).await?;
             }
@@ -693,9 +721,16 @@ impl Preparer {
                 };
                 self.reconcile_published(&mut held).await?;
                 let run = held.run;
-                let what = format!(
-                    "the run of {repo} waits: {unnamed}. Name it there, or the command ends the run"
-                );
+                let what = match tagged {
+                    true => format!(
+                        "the run of {repo} waits: {unnamed}. The release is already tagged on the \
+                         forge, so it cannot be abandoned: name it there to finish publication"
+                    ),
+                    false => format!(
+                        "the run of {repo} waits: {unnamed}. Name it there, or the command ends \
+                         the run"
+                    ),
+                };
                 let open = !run.state.over();
                 self.set_idle(repo, open.then_some((what, ends)));
                 let of = Of {
@@ -1254,7 +1289,11 @@ impl Preparer {
                         obj.remove("approval");
                     }
                 }
-                run::way_past(&repo, &held.value)
+                if run::is_tagged_on_forge(&repo, &held.value) {
+                    format!("hgl-ai release again {repo}")
+                } else {
+                    run::way_past(&repo, &held.value)
+                }
             }
             false if error.is::<Late>() => format!("hgl-ai release again {repo}"),
             false if now >= until => {

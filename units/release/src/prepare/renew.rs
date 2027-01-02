@@ -40,8 +40,17 @@ impl Preparer {
             Ok(_) => run::of(hub, repo).await?.and_then(|doc| {
                 // What it waits for still names the old issue.
                 let over = doc.run.as_ref().is_ok_and(|run| run.state.over());
-                let way = run::way_past(repo, &doc.value);
-                (!over).then(|| format!("{repo} has a run that is not over: `{way}` ends it first"))
+                (!over).then(|| {
+                    if run::is_tagged_on_forge(repo, &doc.value) {
+                        format!(
+                            "{repo} has a run that is already tagged on the forge: finish \
+                             publication first"
+                        )
+                    } else {
+                        let way = run::way_past(repo, &doc.value);
+                        format!("{repo} has a run that is not over: `{way}` ends it first")
+                    }
+                })
             }),
         };
         reviews::renew(hub, asked, held_up).await

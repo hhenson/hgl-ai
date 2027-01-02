@@ -10,14 +10,15 @@ use std::{
 
 use chrono::Duration;
 use futures::FutureExt as _;
-use hgl_ai_kit::{Hub, adaptor::stamp::sha256_hex, hub::new_id};
+use hgl_ai_kit::{Hub, adaptor::stamp::sha256_hex, command::WithValue, hub::new_id};
 use hgl_ai_release::{
     List, formula,
     list::SHA256,
     prepare::{Act, Asked, Started},
     published::{self, Aim},
     run,
-    sources::Publisher as _,
+    sources::{Forge as _, Publisher as _},
+    status,
     tap::{Changed, Checked, Pull},
 };
 use serde_json::{Value, json};
@@ -242,6 +243,35 @@ impl Case {
             (m.env.id, m.body)
         });
         events.collect()
+    }
+
+    /// How many times `evt.release.published` was published to the hub, including retries under
+    /// the same event id.
+    fn publish_attempts(&self) -> usize {
+        self.bench
+            .bus
+            .sent_calls()
+            .into_iter()
+            .filter(|(subject, _)| subject == "evt.release.published")
+            .count()
+    }
+
+    /// Advance through `evt.release.published`, fail the final run write so the run stays
+    /// `publishing` with the event stored on the hub.
+    async fn stop_after_published_event() -> Self {
+        let case = Self::new().await;
+        let run_key = run::key(COMPILER).unwrap();
+        let event = case.bench.bus.gate("publish:evt.release.published");
+        let cut_final_write = async {
+            event.reached().await;
+            case.bench.bus.cut(&run_key, 0);
+            event.open();
+        };
+        tokio::join!(case.look(), cut_final_write);
+        assert_eq!(case.events().len(), 1);
+        assert_eq!(case.publish_attempts(), 1);
+        assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
+        case
     }
 
     /// The run has stopped at this step for this reason, and nothing went further.
@@ -1035,18 +1065,7 @@ async fn a_published_event_is_reconciled_after_a_stop_before_the_run_is_saved() 
 
     // 1. Hub fails on the final run write after `evt.release.published` is stored, then `abandon`
     //    arrives before the next look.
-    let case = Case::new().await;
-    // Let the run advance to just before saving `state = published`.
-    let event = case.bench.bus.gate("publish:evt.release.published");
-    let cut_final_write = async {
-        event.reached().await;
-        case.bench.bus.cut(&run_key, 0);
-        event.open();
-    };
-    tokio::join!(case.look(), cut_final_write);
-    assert_eq!(case.events().len(), 1);
-    assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
-
+    let case = Case::stop_after_published_event().await;
     // Even with the forge down, `abandon` reconciles from the stored event ID and refuses.
     case.bench.world.down(Some("no route"));
     let unit = case.bench.preparer();
@@ -1056,6 +1075,7 @@ async fn a_published_event_is_reconciled_after_a_stop_before_the_run_is_saved() 
     assert!(why.contains("the last one is published"), "{why}");
     assert_eq!(case.bench.run(COMPILER).await["state"], "published");
     assert_eq!(case.events().len(), 1);
+    assert_eq!(case.publish_attempts(), 1);
     // Retrying the same request id returns the recorded refusal.
     let Started::No(again) = unit.act(&abandon_compiler("end-1")).await.unwrap() else {
         panic!("retried abandon succeeded")
@@ -1063,37 +1083,21 @@ async fn a_published_event_is_reconciled_after_a_stop_before_the_run_is_saved() 
     assert_eq!(again, why);
 
     // 2. On restart, a look reconciles the run from the stored event without needing GitHub or a
-    //    publisher, and publishes no duplicate event.
-    let case = Case::new().await;
-    let event = case.bench.bus.gate("publish:evt.release.published");
-    let cut_final_write = async {
-        event.reached().await;
-        case.bench.bus.cut(&run_key, 0);
-        event.open();
-    };
-    tokio::join!(case.look(), cut_final_write);
-    assert_eq!(case.events().len(), 1);
-    assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
-    // Remove GitHub's tag and use a preparer with no publisher.
+    //    publisher, and publishes no second attempt.
+    let case = Case::stop_after_published_event().await;
     case.page(|out| out.tag_goes = Some(0));
     case.bench.preparer().advance_all().await;
     assert_eq!(case.bench.run(COMPILER).await["state"], "published");
     assert_eq!(case.events().len(), 1);
+    assert_eq!(case.publish_attempts(), 1);
 
     // 3. Even when `serves` no longer names the repository, restart reconciles it and clears idle.
-    let case = Case::new().await;
-    let event = case.bench.bus.gate("publish:evt.release.published");
-    let cut_final_write = async {
-        event.reached().await;
-        case.bench.bus.cut(&run_key, 0);
-        event.open();
-    };
-    tokio::join!(case.look(), cut_final_write);
-    assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
+    let case = Case::stop_after_published_event().await;
     std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
     let unit = case.bench.preparer();
     unit.advance_all().await;
     assert_eq!(case.bench.run(COMPILER).await["state"], "published");
+    assert_eq!(case.publish_attempts(), 1);
     assert!(
         !unit
             .checks()
@@ -1104,15 +1108,7 @@ async fn a_published_event_is_reconciled_after_a_stop_before_the_run_is_saved() 
     );
 
     // 4. Unreadable run document whose saved `evt.release.published` is on the hub refuses `abandon`.
-    let case = Case::new().await;
-    let event = case.bench.bus.gate("publish:evt.release.published");
-    let cut_final_write = async {
-        event.reached().await;
-        case.bench.bus.cut(&run_key, 0);
-        event.open();
-    };
-    tokio::join!(case.look(), cut_final_write);
-    assert_eq!(case.events().len(), 1);
+    let case = Case::stop_after_published_event().await;
     let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
     case.bench
         .unit()
@@ -1133,17 +1129,10 @@ async fn a_published_event_is_reconciled_after_a_stop_before_the_run_is_saved() 
         panic!("abandon succeeded on unreadable run with delivered event")
     };
     assert!(why.contains("already published"), "{why}");
+    assert_eq!(case.publish_attempts(), 1);
 
     // 5. `prepare` reconciles the already-published run instead of refusing it as still open.
-    let case = Case::new().await;
-    let event = case.bench.bus.gate("publish:evt.release.published");
-    let cut_final_write = async {
-        event.reached().await;
-        case.bench.bus.cut(&run_key, 0);
-        event.open();
-    };
-    tokio::join!(case.look(), cut_final_write);
-    assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
+    let case = Case::stop_after_published_event().await;
     let started = case
         .bench
         .preparer()
@@ -1151,6 +1140,7 @@ async fn a_published_event_is_reconciled_after_a_stop_before_the_run_is_saved() 
         .await
         .unwrap();
     assert_eq!(case.bench.run(COMPILER).await["state"], "published");
+    assert_eq!(case.publish_attempts(), 1);
     assert!(
         matches!(started, Started::No(ref why) if why.contains("nothing is new")),
         "{started:?}"
@@ -1357,9 +1347,28 @@ async fn abandon_is_preserved_for_a_tag_at_another_commit_or_no_forge_tag() {
     assert_eq!(went, Started::Yes);
     assert_eq!(case.bench.run(COMPILER).await["state"], "abandoned");
 
-    // 4. Before `forge-tag`, the forge already has the tag at the cut: `abandon` is refused.
+    // 4. Before `forge-tag`, the forge already has the tag at the cut on a stale/empty copy:
+    //    `abandon` refreshes the forge (propagating errors when unreachable) and refuses.
     let case = Case::new().await;
+    // Fetch once while the forge has no tag, then add the tag on the forge afterwards.
+    case.bench.world.look(COMPILER).await.unwrap();
     case.bench.world.forge_tag_at(COMPILER, V, &case.cut);
+    assert_eq!(case.bench.world.own_tag(COMPILER, V).await.unwrap(), None);
+    // While the forge is unreachable, `abandon` fails transiently without abandoning.
+    case.bench.world.down(Some("no route"));
+    let err = case
+        .bench
+        .preparer()
+        .act(&abandon_compiler("end-4"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the forge cannot be read"),
+        "{err:#}"
+    );
+    assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
+    // Once reachable, `abandon` refreshes the stale copy, sees the tag at the cut, and refuses.
+    case.bench.world.down(None);
     let Started::No(why) = case
         .bench
         .preparer()
@@ -1371,6 +1380,18 @@ async fn abandon_is_preserved_for_a_tag_at_another_commit_or_no_forge_tag() {
     };
     assert!(why.contains("already published"), "{why}");
     assert_eq!(case.bench.run(COMPILER).await["state"], "publishing");
+    // Also after a restart with an empty copy (`bare`).
+    case.bench.world.bare(COMPILER);
+    let Started::No(why) = case
+        .bench
+        .preparer()
+        .act(&abandon_compiler("end-4b"))
+        .await
+        .unwrap()
+    else {
+        panic!("abandon succeeded on bare copy while forge holds tag at cut")
+    };
+    assert!(why.contains("already published"), "{why}");
 
     // 5. Unreadable `waits` before `forge-tag` still allows `abandon` (as `status` prescribes).
     let case = Case::new().await;
@@ -1388,6 +1409,209 @@ async fn abandon_is_preserved_for_a_tag_at_another_commit_or_no_forge_tag() {
         .unwrap();
     assert_eq!(went, Started::Yes);
     assert_eq!(case.bench.run(COMPILER).await["state"], "abandoned");
+}
+
+/// A misplaced run document naming another repository fails validation, and a `forge-tag: done`
+/// inside that foreign document must not block recovery of this repository via `abandon` or
+/// `withdraw`.
+#[tokio::test]
+async fn a_foreign_run_document_with_forge_tag_done_still_recovers() {
+    let run_key = run::key(COMPILER).unwrap();
+
+    // 1. Misplaced `publishing` document naming another repo with `forge-tag: done` recovers via `abandon`.
+    let case = Case::new().await;
+    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
+    case.bench
+        .unit()
+        .doc_update(
+            &run_key,
+            json!({
+                "repo": "other-repo",
+                "id": "ask-foreign",
+                "state": "publishing",
+                "version": V,
+                "commit": case.cut,
+                "started_at": "20261224T050000Z",
+                "steps": [
+                    { "name": "tag", "state": "done", "at": "20261224T060000Z" },
+                    { "name": "forge-tag", "state": "done", "at": "20261224T060100Z" },
+                ],
+            }),
+            old.revision,
+        )
+        .await
+        .unwrap();
+    let went = case
+        .bench
+        .preparer()
+        .act(&abandon_compiler("recover-1"))
+        .await
+        .unwrap();
+    assert_eq!(went, Started::Yes);
+    let run = case.bench.run(COMPILER).await;
+    assert_eq!(
+        (&run["repo"], &run["state"]),
+        (&json!(COMPILER), &json!("abandoned"))
+    );
+
+    // 2. Misplaced `preparing` document naming another repo with `forge-tag: done` recovers via `withdraw`.
+    let case = Case::new().await;
+    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
+    case.bench
+        .unit()
+        .doc_update(
+            &run_key,
+            json!({
+                "repo": "other-repo",
+                "id": "ask-foreign-2",
+                "state": "preparing",
+                "started_at": "20261224T050000Z",
+                "steps": [
+                    { "name": "forge-tag", "state": "done", "at": "20261224T060100Z" },
+                ],
+            }),
+            old.revision,
+        )
+        .await
+        .unwrap();
+    let withdraw = Asked {
+        id: "recover-2",
+        repo: COMPILER,
+        run: None,
+        version: None,
+        reason: Some("misplaced"),
+        act: Act::Withdraw,
+    };
+    let went = case.bench.preparer().act(&withdraw).await.unwrap();
+    assert_eq!(went, Started::Yes);
+    let run = case.bench.run(COMPILER).await;
+    assert_eq!(
+        (&run["repo"], &run["state"]),
+        (&json!(COMPILER), &json!("withdrawn"))
+    );
+}
+
+/// Once `forge-tag` is `done` and the published event is still undelivered, `health`, `status`,
+/// and `prepare` never promise that `abandon` ends the run: they omit the unusable command and
+/// direct the operator to finish publication or repair an unreadable document.
+#[tokio::test]
+async fn advice_after_forge_tag_done_never_promises_abandon() {
+    let run_key = run::key(COMPILER).unwrap();
+
+    // 1. Undelivered event after `forge-tag: done`, repository removed from `serves`.
+    let case = Case::new().await;
+    case.bench.bus.cut("evt.release.published", 0);
+    case.look().await;
+    assert_eq!(
+        step(&case.bench.run(COMPILER).await, "forge-tag")["state"],
+        "done"
+    );
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    let unit = case.bench.preparer();
+    unit.advance_all().await;
+    let checks = unit.checks();
+    let check = checks
+        .iter()
+        .find(|c| c.name == format!("run-{COMPILER}"))
+        .unwrap();
+    assert_eq!(check.fix, None, "{check:?}");
+    assert!(
+        check.detail.contains("cannot be abandoned"),
+        "{}",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("finish publication"),
+        "{}",
+        check.detail
+    );
+
+    // 2. `prepare` (`start_one`) when `forge-tag: done` does not promise `abandon`.
+    std::fs::write(
+        case.bench.file(),
+        format!("[release.prepare]\nserves = [{COMPILER:?}]\n"),
+    )
+    .unwrap();
+    let Started::No(why) = unit.start(COMPILER, "ask-2", None).await.unwrap() else {
+        panic!("prepare succeeded while forge-tag run is open")
+    };
+    assert!(!why.contains("release abandon"), "{why}");
+    assert!(why.contains("finish publication"), "{why}");
+
+    // 3. Unreadable `waits` with `forge-tag: done` omits `abandon` in `status::stalls`.
+    let operator = case.bench.bus.connect("operator");
+    let doc = run::of(&case.bench.unit(), COMPILER)
+        .await
+        .unwrap()
+        .unwrap();
+    let stalls = status::stalls(
+        &doc.run.unwrap(),
+        &Err(anyhow::anyhow!("cannot be read")),
+        &case.bench.list,
+    );
+    let waits_stop = stalls.iter().find(|s| s.step == "waits").unwrap();
+    assert_eq!(waits_stop.command, None, "{waits_stop:?}");
+    assert!(
+        waits_stop.reason.contains("repair the waits document"),
+        "{waits_stop:?}"
+    );
+
+    // 4. Unreadable run document with `forge-tag: done` omits `abandon` in `status`, `health`,
+    //    and `prepare`.
+    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
+    case.bench
+        .unit()
+        .doc_update(
+            &run_key,
+            json!({
+                "repo": COMPILER,
+                "id": "ask-1",
+                "state": "publishing",
+                "version": 7,
+                "steps": [{ "name": "forge-tag", "state": "done", "at": "20261224T060100Z" }],
+            }),
+            old.revision,
+        )
+        .await
+        .unwrap();
+    let Started::No(why) = unit.start(COMPILER, "ask-3", None).await.unwrap() else {
+        panic!("prepare succeeded on unreadable forge-tag run")
+    };
+    assert!(!why.contains("release abandon"), "{why}");
+    assert!(why.contains("repair the document"), "{why}");
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    unit.advance_all().await;
+    let checks = unit.checks();
+    let check = checks
+        .iter()
+        .find(|c| c.name == format!("run-{COMPILER}"))
+        .unwrap();
+    assert_eq!(check.fix, None, "{check:?}");
+    assert!(
+        check.detail.contains("repair the document"),
+        "{}",
+        check.detail
+    );
+    let shown = status::status(&operator, &case.bench.list, &Ok(checks))
+        .await
+        .unwrap_err();
+    let shown = shown.downcast_ref::<WithValue>().unwrap();
+    let rows = shown.value["releases"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["repo"] == COMPILER).unwrap();
+    let run_stop = row["stops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "run")
+        .unwrap();
+    assert!(run_stop.get("command").is_none(), "{run_stop}");
+    assert!(
+        run_stop["reason"]
+            .as_str()
+            .unwrap()
+            .contains("repair the document"),
+        "{run_stop}"
+    );
 }
 
 // --- The plugin --------------------------------------------------------------------------

@@ -125,8 +125,9 @@ tag was there already the files and the tap once more: each up to its own limit 
   before another run begins. That stays, as the kit's own claim of each request does.
 - **A release that is out is never abandoned** (hgl-ai#7955): before acting, and on restart, the
   unit checks the hub by the saved `evt.release.published` event id and records the run as
-  `published` if it was delivered. `abandon` is also refused once `forge-tag` is done, or has
-  begun and the forge holds the tag at the cut. A tag at another commit still allows `abandon`.
+  `published` if it was delivered. `abandon` is also refused once `forge-tag` is done, or on a
+  publishing run when refreshing the forge finds the tag at the cut (a tag at another commit still
+  allows `abandon`).
 - **A run that cannot be read** starts nothing and goes nowhere. The operator is told, also
   where `serves` does not name the repository, and `withdraw` ends it, or `abandon` where its
   tag may be there. Each part that the contract takes is kept, and each abandoned number that
