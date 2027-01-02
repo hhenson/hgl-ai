@@ -15,7 +15,7 @@ tmp=
 
 finish() {
     rc=$?
-    if [ -n "$tmp" ]; then rm -f "$tmp" 2>/dev/null || :; fi
+    if [ -n "$tmp" ]; then rm -rf "$tmp" 2>/dev/null || :; fi
     if [ "$rc" != 0 ]; then echo "failed $step" >&3; fi
     exit "$rc"
 }
@@ -460,18 +460,59 @@ install_job() {
     fi
 }
 
+check_shares() {
+    step='cap shares directory'
+    shares_present=no
+    if [ -e "$shares" ] || [ -L "$shares" ]; then
+        [ -d "$shares" ] && [ ! -L "$shares" ] &&
+            [ "$(stat -f %u "$shares")" = 0 ] &&
+            [ "$(stat -f %g "$shares")" = "$shares_gid" ] &&
+            [ "$(stat -f %Lp "$shares")" = "$shares_mode" ] || exit 1
+        no_acl "$shares"
+        shares_present=yes
+    elif [ "$mode" = verify ]; then
+        exit 1
+    fi
+}
+
+install_shares() {
+    if [ "$shares_present" = yes ]; then
+        echo 'unchanged cap shares'
+    elif [ "$mode" = apply ]; then
+        step='cap shares directory'
+        tmp=$(mktemp -d "$parent/.v3-shares.XXXXXXXX")
+        chown "0:$shares_gid" "$tmp"
+        chmod "$shares_mode" "$tmp"
+        mv "$tmp" "$shares"
+        tmp=
+        check_shares
+        [ "$shares_present" = yes ] || exit 1
+        echo 'changed cap shares'
+    else
+        echo 'pending cap shares'
+    fi
+}
+
 # Only jobs already registered here may have a previous activation request.
+shares=$parent/cap-shares
+if [ "$seat_gid" = "$build_gid" ]; then
+    shares_gid=$seat_gid shares_mode=1770
+else
+    shares_gid=0 shares_mode=1777
+fi
 registered=
 for job in $jobs; do
     job_state
     if [ "$active" = yes ]; then registered="$registered $job"; fi
 done
+check_shares
 check_git_path seat "$seat_uid" "$build_uid"
 check_git_path build "$build_uid" "$seat_uid"
 directories seat "$seat_uid" "$seat_home" check
 directories build "$build_uid" "$build_home" check
 directories seat "$seat_uid" "$seat_home" "$mode"
 directories build "$build_uid" "$build_home" "$mode"
+install_shares
 for job in $jobs; do
     job_state
     install_job

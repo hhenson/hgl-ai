@@ -111,6 +111,11 @@ const UNREADY: usize = 2;
 /// How many failed turns of a worker with the same reason are reported.
 const SAME_REASON: usize = 2;
 
+/// Whether this turn is a wrong-branch Ready mend (`evt.bridge.turn.v3` `mend`).
+pub(in crate::dispatch) fn is_mend(m: &Message) -> bool {
+    m.env.v == 3 && m.body["mend"].is_string()
+}
+
 /// Whether this turn was not prepared, so that nothing of it ran. The bridge
 /// states it as `ended`, with no `idle`.
 pub(in crate::dispatch) fn prep_failed(b: &Value) -> bool {
