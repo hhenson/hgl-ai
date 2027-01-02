@@ -23,6 +23,8 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 #[path = "support/inputs.rs"]
 mod inputs;
+#[path = "support/hub.rs"]
+mod test_hub;
 use inputs::CONTRACTS;
 
 #[path = "support/digest.rs"]

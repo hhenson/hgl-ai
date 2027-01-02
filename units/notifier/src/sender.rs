@@ -38,6 +38,9 @@ struct Entry {
     why: String,
     /// The `wake` note whose answer it waits for, up to `next_at`.
     held: Option<String>,
+    /// Deferred while backing `doc.state.*` evidence is unreadable or invalid; skipped by
+    /// `due`/`next` until a later `watch` tick reconciles readable state.
+    deferred: bool,
     /// The channel that took it, until the document says so.
     took: Option<Took>,
 }
@@ -79,6 +82,18 @@ impl Queue {
     /// Take an unsent item in, once, and wake the sender. It waits for the deputy where its
     /// first attempt is still to come at the end of `hold`.
     pub fn add(&self, item: &Item, now: Time, hold: Option<&Hold>) {
+        self.add_with_deferred(item, now, hold, false);
+    }
+
+    /// Take an unsent item in, optionally marking it deferred until readable state clears
+    /// uncertainty on a later `watch` tick.
+    pub(crate) fn add_with_deferred(
+        &self,
+        item: &Item,
+        now: Time,
+        hold: Option<&Hold>,
+        deferred: bool,
+    ) {
         let hold = hold.filter(|h| item.untried(h.until));
         let seq = item
             .source
@@ -94,9 +109,26 @@ impl Queue {
             title: item.notification().headline().to_owned(),
             why: String::new(),
             held: hold.map(|h| h.note.clone()),
+            deferred,
             took: None,
         });
-        self.wake.notify_one();
+        if !deferred {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Mark or clear uncertain-state deferral on a queued item, waking the sender when
+    /// cleared so a due retry can proceed immediately.
+    pub(crate) fn set_deferred(&self, name: &str, deferred: bool) {
+        let mut entries = self.entries();
+        if let Some(e) = entries.get_mut(name)
+            && e.deferred != deferred
+        {
+            e.deferred = deferred;
+            if !deferred {
+                self.wake.notify_one();
+            }
+        }
     }
 
     pub fn remove(&self, name: &str) {
@@ -174,13 +206,17 @@ impl Queue {
     fn due(&self, now: Time) -> Option<(String, Entry)> {
         self.entries()
             .iter()
-            .filter(|(_, e)| e.next_at <= now)
+            .filter(|(_, e)| !e.deferred && e.next_at <= now)
             .min_by_key(|(_, e)| (e.tried, e.seq))
             .map(|(name, e)| (name.clone(), e.clone()))
     }
 
     fn next(&self) -> Option<Time> {
-        self.entries().values().map(|e| e.next_at).min()
+        self.entries()
+            .values()
+            .filter(|e| !e.deferred)
+            .map(|e| e.next_at)
+            .min()
     }
 
     fn change(&self, name: &str, f: impl FnOnce(&mut Entry)) {
@@ -192,7 +228,11 @@ impl Queue {
     /// Try them now, as new ones: the channels have changed. What waits for the deputy
     /// waits for no channel.
     fn hurry(&self, now: Time) {
-        for e in self.entries().values_mut().filter(|e| !e.waits(now)) {
+        for e in self
+            .entries()
+            .values_mut()
+            .filter(|e| !e.waits(now) && !e.deferred)
+        {
             (e.next_at, e.tried) = (now, 0);
         }
     }
@@ -424,6 +464,39 @@ impl Sender {
                                 Err(e) => return Err(e),
                             }
                         }
+                    }
+                }
+                if let Some(s) = item.stall.as_ref() {
+                    let (rules_doc, _, _) = self.live.read_rules(self.hub.as_ref()).await;
+                    let rules = rules_doc.ok().flatten();
+                    let rules = rules.as_deref().unwrap_or(&serde_json::Value::Null);
+                    match stall::check_target(
+                        self.hub.as_ref(),
+                        &s.target,
+                        &s.named_ids,
+                        s.state_backed,
+                        rules,
+                    )
+                    .await?
+                    {
+                        stall::StateCheck::Resolved => {
+                            item.state = ItemState::Dropped;
+                            item.next_at = None;
+                            let value = to_value(&item).expect("an item is JSON");
+                            match self.hub.doc_update(name, value, doc.revision).await {
+                                Ok(_) => {
+                                    self.queue.remove(name);
+                                    return Ok(());
+                                }
+                                Err(HubError::Conflict { .. }) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        stall::StateCheck::Uncertain => {
+                            self.queue.set_deferred(name, true);
+                            return Ok(());
+                        }
+                        stall::StateCheck::Active { .. } | stall::StateCheck::Unknown => {}
                     }
                 }
                 if self.queue.epoch() != epoch {

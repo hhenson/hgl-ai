@@ -887,212 +887,24 @@ async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
         .await;
 }
 
-/// Hub wrapper that returns persistent `HubError::Invalid` on scripted document keys,
+/// Fault hooks returning persistent `HubError::Invalid` on scripted document keys,
 /// reproducing a corrupt JSON document in KV (`kit/src/hub/nats.rs:3305`).
-struct InvalidDocHub {
-    inner: MemoryClient,
-    invalid: Arc<Mutex<std::collections::BTreeSet<String>>>,
-}
+struct InvalidDocHooks(Arc<Mutex<std::collections::BTreeSet<String>>>);
 
-#[async_trait]
-impl Hub for InvalidDocHub {
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-
-    fn host(&self) -> Option<&str> {
-        self.inner.host()
-    }
-
-    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
-        self.inner.clock()
-    }
-
-    async fn publish(&self, event: Draft) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.publish(event).await
-    }
-
-    async fn send_note(
-        &self,
-        seat: &str,
-        note: Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.send_note(seat, note).await
-    }
-
-    async fn send_note_to(
-        &self,
-        seat: &hgl_ai_kit::Seat,
-        note: Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.send_note_to(seat, note).await
-    }
-
-    async fn request(
-        &self,
-        request: Draft,
-        until: hgl_ai_kit::Time,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
-        self.inner.request(request, until).await
-    }
-
-    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-        self.inner.requests(unit).await
-    }
-
-    async fn pass(
-        &self,
-        request: &hgl_ai_kit::Message,
-        host: &str,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.pass(request, host).await
-    }
-
-    async fn answer(
-        &self,
-        request: &hgl_ai_kit::Message,
-        body: Value,
-    ) -> hgl_ai_kit::hub::Result<()> {
-        self.inner.answer(request, body).await
-    }
-
-    async fn consume(
-        &self,
-        durable: &str,
-        filters: &[String],
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-        self.inner.consume(durable, filters).await
-    }
-
-    async fn note_inbox(
-        &self,
-        durable: &str,
-        seat: &hgl_ai_kit::Seat,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::NoteInbox> {
-        self.inner.note_inbox(durable, seat).await
-    }
-
-    async fn control_inbox(
-        &self,
-        durable: &str,
-        name: &str,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::NoteInbox> {
-        self.inner.control_inbox(durable, name).await
-    }
-
-    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
-        self.inner.fetch(id).await
-    }
-
-    async fn read_at(
-        &self,
-        place: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
-        self.inner.read_at(place).await
-    }
-
-    async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
-        self.inner.events_tail().await
-    }
-
-    async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
-        self.inner.stream_state(of).await
-    }
-
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &hgl_ai_kit::Place,
-        through: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
-        self.inner.event_next(filters, after, through).await
-    }
-
-    async fn event_batch(
-        &self,
-        filters: &[String],
-        after: &hgl_ai_kit::Place,
-        through: &hgl_ai_kit::Place,
-        limit: std::num::NonZeroUsize,
-    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::EventStep>> {
-        self.inner.event_batch(filters, after, through, limit).await
-    }
-
-    async fn settled(
-        &self,
-        identity: &str,
-        durable: &str,
-        place: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<bool> {
-        self.inner.settled(identity, durable, place).await
-    }
-
-    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-        if self.invalid.lock().unwrap().contains(name) {
+impl test_hub::Hooks for InvalidDocHooks {
+    fn before_doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<()> {
+        if self.0.lock().unwrap().contains(name) {
             return Err(hgl_ai_kit::HubError::Invalid(format!(
                 "{name} at 1 is not JSON: unexpected EOF"
             )));
         }
-        self.inner.doc_get(name).await
-    }
-
-    async fn doc_get_at(
-        &self,
-        name: &str,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-        self.inner.doc_get_at(name, revision).await
-    }
-
-    async fn doc_create(
-        &self,
-        name: &str,
-        value: Value,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.inner.doc_create(name, value).await
-    }
-
-    async fn doc_update(
-        &self,
-        name: &str,
-        value: Value,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.inner.doc_update(name, value, revision).await
-    }
-
-    async fn doc_delete(
-        &self,
-        name: &str,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<()> {
-        self.inner.doc_delete(name, revision).await
-    }
-
-    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
-        self.inner.doc_watch(name).await
-    }
-
-    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
-        self.inner.doc_watch_all(prefix).await
-    }
-
-    async fn doc_hold(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Held> {
-        self.inner.doc_hold(prefix).await
-    }
-
-    async fn doc_hold_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::HeldKeys> {
-        self.inner.doc_hold_keys(prefix).await
-    }
-
-    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
-        self.inner.doc_keys(prefix).await
+        Ok(())
     }
 }
 
 /// A failed or schema-invalid `doc.state.task.*` read scopes uncertainty to affected PRs
-/// (preserving their active alarms and queued reminders and deferring pushes) without
-/// aborting the `watch` tick or blocking other active targets and queued reminders.
+/// (preserving active alarms and deferring active pushes, overdue restart retries, and
+/// retries becoming due between ticks) without aborting ticks or blocking healthy targets.
 #[tokio::test]
 async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_reminders_proceed() {
     let mut fleet = Fleet::new(&[]).await;
@@ -1101,10 +913,10 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
         "doc.state.task.hgl-ai.99".to_owned(),
     ])));
     let hub = |fleet: &Fleet| -> Arc<dyn Hub> {
-        Arc::new(InvalidDocHub {
-            inner: fleet.notifier(),
-            invalid: invalid.clone(),
-        })
+        Arc::new(test_hub::FaultHub::wrap(
+            Arc::new(fleet.notifier()),
+            InvalidDocHooks(invalid.clone()),
+        ))
     };
 
     // Unlinked PR #2410 with a matching task #42 plus an unreadable unrelated task #99 in
@@ -1192,13 +1004,16 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
         )
     );
 
-    // Seed two queued unsent reminders (one for uncertain #2410, one for a resolved PR #2412)
-    // and verify both `restore` and `reconcile_reminders` preserve #2410 while dropping #2412.
+    // Overdue retries on restart during the fault: seed already-due reminders for uncertain
+    // #2410 and healthy #2411, plus a future reminder for linked #2412. On restart, #2411
+    // sends immediately while #2410 stays deferred without sending.
     up.stop().await;
     let now_stamp = utc_stamp(fleet.clock.now());
     let future_retry = utc_stamp(fleet.clock.now() + Duration::seconds(3600));
     let key_2410 = stall::key(&landing_unlinked["body"]);
+    let key_2411 = stall::key(&landing_linked["body"]);
     let rem_2410 = stall::reminder_id("tick-queued-2410", &key_2410);
+    let rem_2411_due = stall::reminder_id("tick-queued-2411", &key_2411);
     let rem_resolved = stall::reminder_id("tick-queued-2412", "ready_stalled:hgl-ai#2412");
     let mut pr_2412 = pr_doc(
         "hgl-ai",
@@ -1212,42 +1027,39 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
         .set_state_doc("doc.state.pr.hgl-ai.2412", pr_2412)
         .await;
     let raw = fleet.notifier();
-    raw.doc_create(
-        &format!("doc.notifier.item.{rem_2410}"),
-        unsent_pr_ready_reminder(
-            &rem_2410,
-            &key_2410,
-            2410,
-            head,
-            place_unlinked.seq,
-            &now_stamp,
-            &future_retry,
-        ),
-    )
-    .await
-    .unwrap();
-    raw.doc_create(
-        &format!("doc.notifier.item.{rem_resolved}"),
-        unsent_pr_ready_reminder(
+    for (id, key, pr, next_at) in [
+        (&rem_2410, key_2410.as_str(), 2410, now_stamp.as_str()),
+        (&rem_2411_due, key_2411.as_str(), 2411, now_stamp.as_str()),
+        (
             &rem_resolved,
             "ready_stalled:hgl-ai#2412",
             2412,
-            head,
-            place_unlinked.seq,
-            &now_stamp,
-            &future_retry,
+            future_retry.as_str(),
         ),
-    )
-    .await
-    .unwrap();
+    ] {
+        raw.doc_create(
+            &format!("doc.notifier.item.{id}"),
+            unsent_pr_ready_reminder(id, key, pr, head, place_unlinked.seq, &now_stamp, next_at),
+        )
+        .await
+        .unwrap();
+    }
 
-    // Restart while `hgl-ai.99` is still corrupt: `restore` succeeds and preserves #2410.
+    // Restart while `hgl-ai.99` is still corrupt: healthy overdue #2411 delivers at once,
+    // while uncertain overdue #2410 stays deferred and unsent.
     let mut up = fleet.start_with(hub(&fleet)).await;
+    let sent_2411 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent_2411.title,
+        "stall still open: hgl-ai#2411 waiting on landing since 20261218T203000Z"
+    );
+    fleet.settled(&rem_2411_due, "sent", "").await;
+    assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
     assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "unsent");
 
     // Resolve #2412 and tick while `hgl-ai.99` is still corrupt: `reconcile_reminders`
-    // drops #2412 while preserving #2410's queued reminder and active alarm.
+    // drops #2412 while keeping overdue #2410 deferred and unsent.
     let mut pr_2412_done = pr_doc("hgl-ai", 2412, head, None);
     pr_2412_done["task"] = json!({ "repo": "hgl-ai", "issue": 44 });
     assert!(schema::accepts("doc.state.pr.v1", &pr_2412_done));
@@ -1261,22 +1073,27 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
     assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "dropped");
     assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
 
-    // Once `hgl-ai.99` becomes readable again, #2410's deferred reminder pushes on the next tick.
+    // Once `hgl-ai.99` is readable again, tick 3 un-defers `rem_2410` and pushes #2410's
+    // due active reminder cleanly.
     invalid.lock().unwrap().remove("doc.state.task.hgl-ai.99");
     fleet.after(300);
     fleet.stall_tick("tick-uncertain-3", "watch", 3, 300).await;
-    let recovered = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        recovered.title,
-        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
+    for _ in 0..2 {
+        let recovered = fleet.attempts.recv().await.unwrap();
+        assert_eq!(
+            recovered.title,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+        );
+    }
     assert_eq!(handled(&mut up, "tick-uncertain-3").await, Handled::Done);
-    let rem_2410_due =
-        stall::reminder_id("tick-uncertain-3", &stall::key(&landing_unlinked["body"]));
+    fleet.settled(&rem_2410, "sent", "").await;
+    let rem_2410_due = stall::reminder_id("tick-uncertain-3", &key_2410);
     fleet.settled(&rem_2410_due, "sent", "").await;
 
-    // Link #2410 to healthy task #42 and break linked task #43 (first with `HubError::Invalid`,
-    // then schema-invalid `{}`): #2410 proceeds while #2411's push is deferred and its alarm preserved.
+    // Retries becoming due BETWEEN ticks during a fault: link #2410 to healthy #42, enqueue
+    // two retries due in 60s while both #42 and #43 are healthy, then corrupt #43 BEFORE
+    // advancing 60s with no tick in between. Healthy #2410 sends; uncertain #2411 defers.
+    up.stop().await;
     let mut pr_2410_linked = pr_doc(
         "hgl-ai",
         2410,
@@ -1288,17 +1105,44 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
     fleet
         .set_state_doc("doc.state.pr.hgl-ai.2410", pr_2410_linked)
         .await;
+    let mid_now = utc_stamp(fleet.clock.now());
+    let mid_due = utc_stamp(fleet.clock.now() + Duration::seconds(60));
+    let rem_mid_2411 = stall::reminder_id("tick-mid-2411", &key_2411);
+    let rem_mid_2410 = stall::reminder_id("tick-mid-2410", &key_2410);
+    for (id, key, pr) in [
+        (&rem_mid_2411, key_2411.as_str(), 2411),
+        (&rem_mid_2410, key_2410.as_str(), 2410),
+    ] {
+        raw.doc_create(
+            &format!("doc.notifier.item.{id}"),
+            unsent_pr_ready_reminder(id, key, pr, head, place_unlinked.seq, &mid_now, &mid_due),
+        )
+        .await
+        .unwrap();
+    }
+    let mut up = fleet.start_with(hub(&fleet)).await;
     invalid
         .lock()
         .unwrap()
         .insert("doc.state.task.hgl-ai.43".to_owned());
-    fleet.after(7200);
-    // Advance past `rem_2410`'s future_retry too; drain its retry delivery first.
-    let _ = fleet.attempts.recv().await.unwrap();
-    fleet.settled(&rem_2410, "sent", "").await;
+    fleet.after(60);
+    let sent_mid_2410 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent_mid_2410.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    fleet.settled(&rem_mid_2410, "sent", "").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_mid_2411).await.unwrap()["state"], "unsent");
 
+    // Schema-invalid `{}` on linked #43 also defers #2411's due active push and queued
+    // retry while healthy #2410 proceeds on tick 4.
+    invalid.lock().unwrap().remove("doc.state.task.hgl-ai.43");
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.43", json!({}))
+        .await;
+    fleet.after(7200);
     fleet.stall_tick("tick-uncertain-4", "watch", 4, 300).await;
-    // #2410 (linked to healthy #42, 2h since tick 3) pushes while #2411 (corrupt #43) defers.
     let pushed_2410 = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         pushed_2410.title,
@@ -1306,6 +1150,7 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
     );
     assert_eq!(handled(&mut up, "tick-uncertain-4").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_mid_2411).await.unwrap()["state"], "unsent");
     assert_eq!(
         fleet.check("stalls").await,
         (
@@ -1314,19 +1159,25 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
         )
     );
 
-    invalid.lock().unwrap().remove("doc.state.task.hgl-ai.43");
+    // Once #43 is readable again with its gate wait cleared, `rem_mid_2411` is dropped
+    // cleanly without ever pushing a stale alert during the fault.
+    let mut task_43_cleared = task_doc(43, false);
+    task_43_cleared["pr"] = json!({ "number": 2411, "head": head });
+    task_43_cleared["open_waits"] = json!([]);
+    assert!(schema::accepts("doc.state.task.v1", &task_43_cleared));
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.43", json!({}))
+        .set_state_doc("doc.state.task.hgl-ai.43", task_43_cleared)
         .await;
     fleet.after(300);
     fleet.stall_tick("tick-uncertain-5", "watch", 5, 300).await;
     assert_eq!(handled(&mut up, "tick-uncertain-5").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_mid_2411).await.unwrap()["state"], "dropped");
     assert_eq!(
         fleet.check("stalls").await,
         (
             Level::Ok,
-            "2 active stalls tracked for re-notification".into()
+            "1 active stall tracked for re-notification".into()
         )
     );
 }

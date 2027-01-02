@@ -3139,179 +3139,40 @@ mod tests {
         assert!(matches!(res, DigestSend::Send));
     }
 
-    struct LostReplyHub {
+    use crate::test_hub;
+
+    struct LostReplyHooks {
         reads: std::sync::Mutex<Vec<u64>>,
         interrupt_reads: bool,
         history: std::sync::Mutex<Vec<String>>,
-        inner: std::sync::Arc<dyn Hub>,
         drop_create: std::sync::Mutex<Option<String>>,
         drop_update: std::sync::Mutex<Option<String>>,
     }
 
-    impl LostReplyHub {
+    impl LostReplyHooks {
         fn interrupt(&self, seq: u64) -> bool {
             let mut reads = self.reads.lock().unwrap();
             reads.push(seq);
             self.interrupt_reads && reads.len() == 2
         }
-
-        fn new(
-            inner: std::sync::Arc<dyn Hub>,
-            drop_create: Option<&str>,
-            drop_update: Option<&str>,
-        ) -> Self {
-            Self {
-                inner,
-                reads: Default::default(),
-                interrupt_reads: false,
-                history: Default::default(),
-                drop_create: std::sync::Mutex::new(drop_create.map(str::to_owned)),
-                drop_update: std::sync::Mutex::new(drop_update.map(str::to_owned)),
-            }
-        }
     }
 
-    #[async_trait::async_trait]
-    impl Hub for LostReplyHub {
-        fn identity(&self) -> &str {
-            self.inner.identity()
-        }
-
-        fn host(&self) -> Option<&str> {
-            self.inner.host()
-        }
-
-        fn clock(&self) -> std::sync::Arc<dyn hgl_ai_kit::Clock> {
-            self.inner.clock()
-        }
-
-        async fn publish(&self, event: hgl_ai_kit::Draft) -> hub::Result<hgl_ai_kit::SendReceipt> {
-            self.inner.publish(event).await
-        }
-
-        async fn send_note(
-            &self,
-            seat: &str,
-            note: hgl_ai_kit::Draft,
-        ) -> hub::Result<hgl_ai_kit::SendReceipt> {
-            self.inner.send_note(seat, note).await
-        }
-
-        async fn send_note_to(
-            &self,
-            seat: &hgl_ai_kit::Seat,
-            note: hgl_ai_kit::Draft,
-        ) -> hub::Result<hgl_ai_kit::SendReceipt> {
-            self.inner.send_note_to(seat, note).await
-        }
-
-        async fn request(
-            &self,
-            request: hgl_ai_kit::Draft,
-            until: Time,
-        ) -> hub::Result<hgl_ai_kit::Answer> {
-            self.inner.request(request, until).await
-        }
-
-        async fn requests(&self, unit: &str) -> hub::Result<hgl_ai_kit::Deliveries> {
-            self.inner.requests(unit).await
-        }
-
-        async fn pass(
-            &self,
-            request: &Message,
-            host: &str,
-        ) -> hub::Result<hgl_ai_kit::SendReceipt> {
-            self.inner.pass(request, host).await
-        }
-
-        async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
-            self.inner.answer(request, body).await
-        }
-
-        async fn consume(
-            &self,
-            durable: &str,
-            filters: &[String],
-        ) -> hub::Result<hgl_ai_kit::Deliveries> {
-            self.inner.consume(durable, filters).await
-        }
-
-        async fn note_inbox(
-            &self,
-            durable: &str,
-            seat: &hgl_ai_kit::Seat,
-        ) -> hub::Result<hgl_ai_kit::NoteInbox> {
-            self.inner.note_inbox(durable, seat).await
-        }
-
-        async fn control_inbox(
-            &self,
-            durable: &str,
-            name: &str,
-        ) -> hub::Result<hgl_ai_kit::NoteInbox> {
-            self.inner.control_inbox(durable, name).await
-        }
-
-        async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
-            self.inner.fetch(id).await
-        }
-
-        async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
-            self.inner.read_at(place).await
-        }
-
-        async fn events_tail(&self) -> hub::Result<Place> {
-            self.inner.events_tail().await
-        }
-
-        async fn stream_state(&self, of: &str) -> hub::Result<hgl_ai_kit::StreamState> {
-            self.inner.stream_state(of).await
-        }
-
-        async fn event_next(
-            &self,
-            filters: &[String],
-            after: &Place,
-            through: &Place,
-        ) -> hub::Result<EventStep> {
-            self.inner.event_next(filters, after, through).await
-        }
-
-        async fn event_batch(
-            &self,
-            filters: &[String],
-            after: &Place,
-            through: &Place,
-            limit: std::num::NonZeroUsize,
-        ) -> hub::Result<Vec<EventStep>> {
+    impl test_hub::Hooks for LostReplyHooks {
+        fn before_event_batch(&self, after: &Place) -> hub::Result<()> {
             if self.interrupt(after.seq) {
                 return Err(HubError::Invalid("interrupted read".into()));
             }
-            self.inner.event_batch(filters, after, through, limit).await
+            Ok(())
         }
 
-        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
-            self.inner.settled(identity, durable, place).await
-        }
-
-        async fn doc_get(&self, name: &str) -> hub::Result<Option<hgl_ai_kit::Doc>> {
+        fn before_doc_get(&self, name: &str) -> hub::Result<()> {
             if name.starts_with("doc.builder.build.") || name.starts_with("doc.tester.run.") {
                 self.history.lock().unwrap().push(name.into());
             }
-            self.inner.doc_get(name).await
+            Ok(())
         }
 
-        async fn doc_get_at(
-            &self,
-            name: &str,
-            revision: Revision,
-        ) -> hub::Result<Option<hgl_ai_kit::Doc>> {
-            self.inner.doc_get_at(name, revision).await
-        }
-
-        async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
-            let rev = self.inner.doc_create(name, value).await?;
+        fn after_doc_create(&self, name: &str) -> hub::Result<()> {
             let mut drop_it = self.drop_create.lock().unwrap();
             if drop_it.as_deref() == Some(name) {
                 *drop_it = None;
@@ -3320,16 +3181,10 @@ mod tests {
                     reason: "lost create reply".into(),
                 });
             }
-            Ok(rev)
+            Ok(())
         }
 
-        async fn doc_update(
-            &self,
-            name: &str,
-            value: Value,
-            revision: Revision,
-        ) -> hub::Result<Revision> {
-            let rev = self.inner.doc_update(name, value, revision).await?;
+        fn after_doc_update(&self, name: &str) -> hub::Result<()> {
             let mut drop_it = self.drop_update.lock().unwrap();
             if drop_it.as_deref() == Some(name) {
                 *drop_it = None;
@@ -3338,35 +3193,38 @@ mod tests {
                     reason: "lost update reply".into(),
                 });
             }
-            Ok(rev)
+            Ok(())
         }
 
-        async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
-            self.inner.doc_delete(name, revision).await
-        }
-
-        async fn doc_watch(&self, name: &str) -> hub::Result<hgl_ai_kit::Revisions> {
-            self.inner.doc_watch(name).await
-        }
-
-        async fn doc_watch_all(&self, prefix: &str) -> hub::Result<hgl_ai_kit::Revisions> {
-            self.inner.doc_watch_all(prefix).await
-        }
-
-        async fn doc_hold(&self, prefix: &str) -> hub::Result<hgl_ai_kit::Held> {
-            self.inner.doc_hold(prefix).await
-        }
-
-        async fn doc_hold_keys(&self, prefix: &str) -> hub::Result<hgl_ai_kit::HeldKeys> {
+        fn on_doc_hold_keys(&self, prefix: &str) {
             self.history.lock().unwrap().push(prefix.into());
-            self.inner.doc_hold_keys(prefix).await
         }
 
-        async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+        fn on_doc_keys(&self, prefix: &str) {
             if matches!(prefix, "doc.builder.build." | "doc.tester.run.") {
                 self.history.lock().unwrap().push(prefix.into());
             }
-            self.inner.doc_keys(prefix).await
+        }
+    }
+
+    type LostReplyHub = test_hub::FaultHub<LostReplyHooks>;
+
+    impl LostReplyHub {
+        fn new(
+            inner: std::sync::Arc<dyn Hub>,
+            drop_create: Option<&str>,
+            drop_update: Option<&str>,
+        ) -> Self {
+            test_hub::FaultHub::wrap(
+                inner,
+                LostReplyHooks {
+                    reads: Default::default(),
+                    interrupt_reads: false,
+                    history: Default::default(),
+                    drop_create: std::sync::Mutex::new(drop_create.map(str::to_owned)),
+                    drop_update: std::sync::Mutex::new(drop_update.map(str::to_owned)),
+                },
+            )
         }
     }
 
