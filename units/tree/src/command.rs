@@ -2276,8 +2276,17 @@ mod tests {
         err.downcast_ref::<WithValue>().unwrap().value.clone()
     }
 
-    #[test]
-    fn free_in_use_names_the_holder_without_redaction() {
+    struct SecretTreeHost {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        host: PathBuf,
+        work: PathBuf,
+        repo: String,
+        key: String,
+        dir: PathBuf,
+    }
+
+    fn secret_tree_host() -> SecretTreeHost {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let host = host_file(&root);
@@ -2286,17 +2295,64 @@ mod tests {
         let key = format!("host-a={repo}=12");
         let dir = work.join(format!(".tasks/{repo}#12/{repo}#12"));
         std::fs::create_dir_all(&dir).unwrap();
+        SecretTreeHost {
+            _temp: temp,
+            root,
+            host,
+            work,
+            repo,
+            key,
+            dir,
+        }
+    }
 
-        let holder = json!({
+    fn worker_turn(role: &str, repo: &str, turn: &str) -> Value {
+        json!({
             "kind": "turn",
-            "seat": {
-                "kind": "worker",
-                "role": "impl",
-                "repo": repo,
-                "issue": 12
-            },
-            "turn": format!("20261219T090000Z-host-a-impl-{repo}-12-1-1")
-        });
+            "seat": {"kind": "worker", "role": role, "repo": repo, "issue": 12},
+            "turn": turn,
+        })
+    }
+
+    fn hold_place_lock(root: &Path, work: &Path, key: &str) -> std::fs::File {
+        let remote = Remote {
+            clone_url: format!("{}/{{repo}}.git", root.display()),
+            branch_prefix: String::new(),
+        };
+        let layout = Layout::new(work.to_path_buf()).unwrap();
+        let trees = Trees::with(layout, "host-a", &remote, Git::default());
+        let place = Place::parse(&trees, key).unwrap();
+        let lock_path = lock::FileLock::try_turn(work, &place.root)
+            .unwrap()
+            .unwrap()
+            .path()
+            .to_owned();
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        lock_file
+    }
+
+    #[test]
+    fn free_in_use_names_the_holder_without_redaction() {
+        let SecretTreeHost {
+            _temp,
+            root,
+            host,
+            work,
+            repo,
+            key,
+            dir,
+        } = secret_tree_host();
+
+        let holder = worker_turn(
+            "impl",
+            &repo,
+            &format!("20261219T090000Z-host-a-impl-{repo}-12-1-1"),
+        );
         std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
 
         let caller = json!({"kind": "build", "build": "20261219-085000-4c2a19"});
@@ -2370,24 +2426,7 @@ mod tests {
         }
 
         // When the place lock itself is held, tree does not state a holder.
-        let remote = Remote {
-            clone_url: format!("{}/{{repo}}.git", root.display()),
-            branch_prefix: String::new(),
-        };
-        let layout = Layout::new(work.clone()).unwrap();
-        let trees = Trees::with(layout, "host-a", &remote, Git::default());
-        let place = Place::parse(&trees, "host-a=demo=12").unwrap();
-        let lock_path = lock::FileLock::try_turn(&work, &place.root)
-            .unwrap()
-            .unwrap()
-            .path()
-            .to_owned();
-        let lock_file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        lock_file.try_lock().unwrap();
+        let lock_file = hold_place_lock(&root, &work, "host-a=demo=12");
         let locked = run_err(
             &host,
             &["tree", "free"],
@@ -4381,37 +4420,28 @@ mod tests {
 
     #[test]
     fn set_branch_in_use_names_the_holder_without_redaction() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let host = host_file(&root);
-        let work = root.join("work");
-        let repo = format!("AKIA{}", "0".repeat(16));
-        let key = format!("host-a={repo}=12");
-        let dir = work.join(format!(".tasks/{repo}#12/{repo}#12"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let SecretTreeHost {
+            _temp,
+            root,
+            host,
+            work,
+            repo,
+            key,
+            dir,
+        } = secret_tree_host();
 
-        let holder = json!({
-            "kind": "turn",
-            "seat": {
-                "kind": "worker",
-                "role": "review",
-                "repo": repo,
-                "issue": 12
-            },
-            "turn": format!("20270102T101400Z-host-a-review-{repo}-12-1-1")
-        });
+        let holder = worker_turn(
+            "review",
+            &repo,
+            &format!("20270102T101400Z-host-a-review-{repo}-12-1-1"),
+        );
         std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
 
-        let other_turn = json!({
-            "kind": "turn",
-            "seat": {
-                "kind": "worker",
-                "role": "impl",
-                "repo": repo,
-                "issue": 12
-            },
-            "turn": format!("20270102T101500Z-host-a-impl-{repo}-12-1-2")
-        });
+        let other_turn = worker_turn(
+            "impl",
+            &repo,
+            &format!("20270102T101500Z-host-a-impl-{repo}-12-1-2"),
+        );
 
         // Direct CLI form and request form (with omitted or different user) all return `in-use` + `holder`.
         for (args, req) in [
@@ -4437,24 +4467,7 @@ mod tests {
         }
 
         // When the place lock itself is held, tree does not state a holder.
-        let remote = Remote {
-            clone_url: format!("{}/{{repo}}.git", root.display()),
-            branch_prefix: String::new(),
-        };
-        let layout = Layout::new(work.clone()).unwrap();
-        let trees = Trees::with(layout, "host-a", &remote, Git::default());
-        let place = Place::parse(&trees, &key).unwrap();
-        let lock_path = lock::FileLock::try_turn(&work, &place.root)
-            .unwrap()
-            .unwrap()
-            .path()
-            .to_owned();
-        let lock_file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        lock_file.try_lock().unwrap();
+        let lock_file = hold_place_lock(&root, &work, &key);
         let locked = run_err(
             &host,
             &["tree", "set-branch"],
