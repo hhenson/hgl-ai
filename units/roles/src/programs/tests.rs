@@ -196,6 +196,42 @@ fn kimi_and_agy_configured_homes_precede_programs_and_block_collisions() {
 }
 
 #[test]
+fn default_home_cargo_precedes_programs_and_blocks_collisions() {
+    let runtimes: &[&str] = if cfg!(target_os = "linux") {
+        &["kimi", "agy", "codex", "claude"]
+    } else {
+        &["kimi", "agy"]
+    };
+    for &runtime in runtimes {
+        let p = Place::new();
+        let cargo_bin = p.root.join("login/.cargo/bin");
+        make_executable(&cargo_bin.join("taken"));
+        let mut request = example("review-with-effort");
+        request["binding"]["runtime"] = json!(runtime);
+        request["programs"] = json!([p.row("taken"), p.row("democ")]);
+        let job = Job::parse(&request).unwrap();
+        assert!(job.runnable.set(p.prepared(&job)).is_ok());
+
+        let s = told(&job);
+        assert!(
+            s.contains("`taken` (Runs taken.): left out"),
+            "{runtime}: {s}"
+        );
+        assert!(
+            s.contains("`democ` (Runs democ.): built from main"),
+            "{runtime}: {s}"
+        );
+        let (readable, path) = p.sandbox(&job);
+        assert_eq!(
+            path.unwrap(),
+            [p.root.join("bin"), cargo_bin, readable[0].clone()],
+            "{runtime}"
+        );
+        assert!(!readable[0].join("taken").exists(), "{runtime}");
+    }
+}
+
+#[test]
 fn seat_home_uses_resolved_account_home_when_matching_env_home() {
     let p = Place::new();
     let real = p.root.join("real-account");
