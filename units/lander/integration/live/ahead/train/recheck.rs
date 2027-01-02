@@ -68,12 +68,23 @@ async fn indexed(run: &Run) -> Result<u64> {
     Ok(doc.value["through"].as_u64().unwrap())
 }
 
-/// The label `later` only delays a start from here on.
-fn lists_later(run: &Run) -> Result<()> {
+/// Set `wait_labels` in the live settings file.
+fn set_wait_labels(run: &Run, labels: &[&str]) -> Result<()> {
     let file = run.fleet.dir.path().join("host.toml");
     let text = std::fs::read_to_string(&file)?;
-    let list = "[lander]\nwait_labels=['later']\n";
-    Ok(std::fs::write(file, text.replacen("[lander]\n", list, 1))?)
+    let line = format!("wait_labels={labels:?}\n");
+    let next = if let Some(at) = text.find("wait_labels=") {
+        let end = text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
+        format!("{}{line}{}", &text[..at], &text[end..])
+    } else {
+        text.replacen("[lander]\n", &format!("[lander]\n{line}"), 1)
+    };
+    Ok(std::fs::write(file, next)?)
+}
+
+/// The label `later` only delays a start from here on.
+fn lists_later(run: &Run) -> Result<()> {
+    set_wait_labels(run, &["later"])
 }
 
 async fn changes(run: &Run, change: Change, pr: u64) -> Result<()> {
@@ -259,6 +270,71 @@ async fn no_group_is_saved_once_the_listed_labels_changed_after_the_last_read() 
     let members = saved["train_gate"]["members"].as_array().unwrap();
     let prs: Vec<_> = members.iter().map(|m| &m["staged"]["pr"]).collect();
     assert_eq!(prs, [34, 36, 37]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#8630: a member judged again after an earlier one left uses the live label lists.
+#[tokio::test]
+async fn readmit_uses_the_live_label_lists_after_an_earlier_member_leaves() -> Result<()> {
+    let (run, _) = trial(3).await?;
+    forge_list(&run, true)?;
+    one_by_one(&run)?;
+    lists_later(&run)?;
+    {
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
+        let last = "get:doc.forge.risk.demo.36";
+        let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
+        changes(&run, Change::Closed, 34).await?;
+        changes(&run, Change::Wait, 35).await?;
+        set_wait_labels(&run, &[])?;
+        looking.open();
+        round.await?;
+    }
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let members = saved["train_gate"]["members"].as_array().unwrap();
+    let prs: Vec<_> = members.iter().map(|m| &m["staged"]["pr"]).collect();
+    assert_eq!(prs, [35, 36]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#8630: a label unlisted during the first recheck and listed again before the next still
+/// excludes a member that was readmitted in between.
+#[tokio::test]
+async fn a_relisted_wait_label_across_recheck_passes_excludes_a_readmitted_member() -> Result<()> {
+    let (run, _) = trial(3).await?;
+    forge_list(&run, true)?;
+    one_by_one(&run)?;
+    lists_later(&run)?;
+    {
+        let mut round = Box::pin(run.lander.exercise_round("demo"));
+        let last = "get:doc.forge.risk.demo.36";
+        let looking = held_at(&run.hub, round.as_mut(), last, |_| true).await;
+        changes(&run, Change::Closed, 34).await?;
+        changes(&run, Change::Wait, 35).await?;
+        set_wait_labels(&run, &[])?;
+        looking.open();
+        // Wait for pass 1's reread of #36, then hold pass 1's readmit of #36 (after #35 was
+        // readmitted under the empty list, before pass 2's reread).
+        let pass1_reread = held_at(&run.hub, round.as_mut(), last, |_| true).await;
+        pass1_reread.open();
+        let pass1_readmit = held_at(&run.hub, round.as_mut(), last, |_| true).await;
+        lists_later(&run)?;
+        pass1_readmit.open();
+        round.await?;
+    }
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    let members = saved["train_gate"]["members"].as_array().unwrap();
+    let prs: Vec<_> = members.iter().map(|m| &m["staged"]["pr"]).collect();
+    assert_eq!(prs, [36]);
+    let status = told(&run.hub, 35).pop().unwrap();
+    let said = row(&status, 9).1;
+    assert!(
+        said.starts_with("left out of the train that formed just now: ")
+            && said.contains("no new gate under the label later"),
+        "{said}"
+    );
     run.running.stop().await?;
     Ok(())
 }

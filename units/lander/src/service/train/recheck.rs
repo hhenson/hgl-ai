@@ -28,6 +28,13 @@ impl Listed {
         }
     }
 
+    fn apply(&self, s: &Settings) -> Settings {
+        let mut s = s.clone();
+        s.hold_labels.clone_from(&self.hold);
+        s.wait_labels.clone_from(&self.wait);
+        s
+    }
+
     fn held(&self, labels: &[String], untested: bool) -> Option<Why> {
         let held = require_unheld(labels, &self.hold);
         // The group is not saved, so its gate has not started either.
@@ -139,6 +146,7 @@ impl Lander {
             group.ready.truncate(first);
             group.plans.truncate(first);
             lane.train.as_mut().expect("preview").cut(first);
+            let current = group.listed.apply(s);
             let mut out = Vec::new();
             for (mut member, found) in members.into_iter().zip(found.into_iter().skip(first)) {
                 let ask = member.ask;
@@ -149,7 +157,9 @@ impl Lander {
                 let failure = failures.remove(&ask.request);
                 let stays = !found.left
                     && !self.carries(lane, &mut group, ask, &out).await?
-                    && self.readmit(lane, s, &mut group, member, failure).await?;
+                    && self
+                        .readmit(lane, &current, &mut group, member, failure)
+                        .await?;
                 if !stays {
                     out.push(ask);
                     // A conflict with the prefix says nothing about it on published main.
@@ -212,7 +222,7 @@ impl Lander {
         let untested = gate_free(group.candidates);
         // One list for all members. The caller compares it once more before it saves the group.
         let listed = Listed::of(&self.settings.for_repo(&lane.repo));
-        let relisted = listed != Listed::of(s);
+        let relisted = listed != *group.listed;
         group.listed.clone_from(&listed);
         let mut all = Vec::new();
         for i in 0..group.candidates.len() {
@@ -247,7 +257,16 @@ impl Lander {
                 if found.view.is_some() || !same || relisted {
                     let view = found.view.as_ref().unwrap_or(looked);
                     match current_labels(ask, &s.full(&ask.repo), view, doc.as_ref()) {
-                        Ok(labels) => why = listed.held(&labels, untested).filter(|_| heeds),
+                        Ok(labels) => {
+                            why = listed.held(&labels, untested).filter(|_| heeds);
+                            if why.is_none() {
+                                let waits = require_no_wait(&labels, &listed.wait)
+                                    .err()
+                                    .filter(|_| heeds)
+                                    .map(|e| e.to_string());
+                                group.judged(ask)?.standing.waits = waits;
+                            }
+                        }
                         // Nothing shows that it is not held, as in the look.
                         Err(e) => {
                             let told = told_labels(&view.events, &ask.repo, ask.pr);
