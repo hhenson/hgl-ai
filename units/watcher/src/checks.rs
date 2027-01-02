@@ -58,22 +58,21 @@ fn task_from_parts(parts: &Value) -> Option<Value> {
     }
 }
 
-/// Since when the pull request waits for its review. State names each wait of a task in
-/// `open_waits`, and an empty list means that none is open. A document without the list has
-/// only the summary `waits`, which names one wait, so the pull request's own counts too.
-fn review_since(pr: &Value, task: &Value) -> Option<DateTime<Utc>> {
-    let on_review = |wait: &&Value| wait["on"] == "review";
-    let wait = match task["open_waits"].as_array() {
-        Some(open) => open.iter().find(on_review),
-        None => [&task["waits"], &pr["waits"]].into_iter().find(on_review),
-    };
-    wait?["since"].as_str().and_then(parse_stamp)
+/// The open wait on `on`. State names each wait of a task in `open_waits`, and an empty list
+/// means that none is open. A document without the list has only the summary `waits`, which
+/// names one wait, so the pull request's own counts too.
+fn open_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
+    let is_on = |wait: &&Value| wait["on"] == on;
+    match task["open_waits"].as_array() {
+        Some(open) => open.iter().find(is_on),
+        None => [&task["waits"], &pr["waits"]].into_iter().find(is_on),
+    }
 }
 
 fn landing_wait_reason(pr: &Value, task: &Value) -> Option<&'static str> {
     let waits = task["open_waits"].as_array().map_or(&[][..], Vec::as_slice);
     let wait = |on: &str| waits.iter().any(|wait| wait["on"] == on);
-    if pr["waits"]["on"] == "gate" || wait("gate") {
+    if pr["waits"]["on"] == "gate" || open_wait(pr, task, "gate").is_some() {
         Some("the landing gate")
     } else if wait("queue") || pr["waits"]["queue"]["place"].is_number() {
         Some("the landing queue")
@@ -161,19 +160,17 @@ pub fn check_ready_stalled<'a>(
         } else {
             limits.ready_stalled.map(|limit| ("ready_stalled", limit))
         };
-        let task_gate = task["open_waits"]
-            .as_array()
-            .and_then(|waits| waits.iter().find(|wait| wait["on"] == "gate"));
-        let review = review_since(pr, task).and_then(|since| {
-            if task["open_waits"].is_null() {
-                return Some((since, since));
-            }
+        let gate = open_wait(pr, task, "gate");
+        let review_since = open_wait(pr, task, "review")
+            .and_then(|wait| wait["since"].as_str())
+            .and_then(parse_stamp);
+        let review = review_since.and_then(|since| {
             let key = format!(
                 "{REVIEW_GATE_PREFIX}{repo}#{number}:{head}:{}",
                 utc_stamp(since)
             );
             review_gate_keys.insert(key.clone());
-            if task_gate.is_some() {
+            if gate.is_some() {
                 first_seen.insert(key, "gate".to_owned());
                 return None;
             }
@@ -209,8 +206,8 @@ pub fn check_ready_stalled<'a>(
                 summary,
             ));
         }
-        let landing_wait = task_gate
-            .or_else(|| matches!(waits_on, Some("landing" | "gate")).then_some(&pr["waits"]));
+        let landing_wait =
+            gate.or_else(|| matches!(waits_on, Some("landing" | "gate")).then_some(&pr["waits"]));
         if let Some((name, limit)) = landing_limit
             && let Some(since) = landing_wait
                 .and_then(|wait| wait["since"].as_str())

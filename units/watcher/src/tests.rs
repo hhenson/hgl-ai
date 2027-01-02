@@ -1267,6 +1267,49 @@ fn review_stall_reads_the_summary_of_a_task_without_open_waits() {
     assert!(check(&pr, &task, "20261220T113000Z").is_empty());
 }
 
+#[test]
+fn review_stall_waits_for_the_gate_of_a_task_without_open_waits() {
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let review = json!({ "on": "review", "since": "20261220T110000Z" });
+    let gate = json!({ "on": "gate", "since": "20261220T120000Z" });
+    let rules = Rules::from_value(&json!({
+        "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m" },
+        "lander": { "review_wait": { "demo": 30 } }
+    }))
+    .unwrap();
+    // Either document may name the gate while the other names the review.
+    for (pr_waits, task_waits) in [(&gate, &review), (&review, &gate)] {
+        let mut first_seen = FirstSeen::new();
+        let mut check = |pr_waits: &Value, task_waits: &Value, at| {
+            check_ready_stalled(
+                &[json!({ "repo": "demo", "number": 5, "head": head, "waits": pr_waits })],
+                &[json!({
+                    "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+                    "waits": task_waits
+                })],
+                &rules,
+                &rules.limits(),
+                t(at),
+                &mut first_seen,
+            )
+        };
+        assert!(check(pr_waits, task_waits, "20261220T120100Z").is_empty());
+        let stalls = check(pr_waits, task_waits, "20261220T123000Z");
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].body["on"], "landing");
+        assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+        assert!(stalls[0].summary.contains("the landing gate"));
+
+        // The review gets a fresh budget once the gate clears.
+        assert!(check(&Value::Null, &review, "20261220T123100Z").is_empty());
+        assert!(check(&Value::Null, &review, "20261220T124559Z").is_empty());
+        let stalls = check(&Value::Null, &review, "20261220T124600Z");
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+        assert_eq!(stalls[0].body["limit"]["name"], "ready_stalled");
+    }
+}
+
 #[tokio::test]
 async fn landing_wait_is_reported_at_the_live_limit() {
     let clock = ScriptedClock::new(t("20261220T120000Z"));
