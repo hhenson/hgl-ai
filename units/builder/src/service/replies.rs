@@ -103,7 +103,10 @@ impl Replies {
         mut reply: Reply,
     ) -> hub::Result<()> {
         let id = &request.env.id;
-        if request.env.kind != "req.builder.artifact" {
+        if !matches!(
+            request.env.kind.as_str(),
+            "req.builder.artifact" | "req.builder.program"
+        ) {
             return hub.answer(request, reply.body(id)).await;
         }
         let sender = &request.env.sender;

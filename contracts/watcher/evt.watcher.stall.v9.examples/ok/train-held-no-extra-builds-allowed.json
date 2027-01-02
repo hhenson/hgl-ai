@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "stall-train-held-other-1",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20270101T090100Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "train_held",
+    "repo": "other-repo",
+    "members": [
+      12
+    ],
+    "since": "20270101T090000Z",
+    "spent": 0,
+    "next": 0,
+    "figure": 0,
+    "command": "hgl-ai land override drop other-repo#12 7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b --at 1 --ask-id land-other-12-1 --reason TEXT",
+    "limit": {
+      "name": "red_builds"
+    }
+  }
+}

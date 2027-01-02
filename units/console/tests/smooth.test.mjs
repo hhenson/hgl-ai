@@ -644,7 +644,7 @@ test("an active task shows its usual step duration and marks late tasks", option
   assert.doesNotMatch(await textOf("demo.3"), /usually|late/);
   assert.equal(await isOverdue("demo.6"), false);
 
-  // In whole(), demo.3 and demo.6 are both `builder` in `CODING`, started 30 min and 60 min ago.
+  // In whole(), demo.3 and demo.6 both have the label `unit:builder` and are in `CODING`, started 30 min and 60 min ago.
   page.say(update({
     "doc.state.usual.demo": {
       rows: [

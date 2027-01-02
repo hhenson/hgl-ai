@@ -281,6 +281,11 @@ pub struct Standing {
     pub(crate) risk_complete: bool,
     /// The risk document that the labels are of.
     pub(crate) risk_at: Option<hgl_ai_kit::hub::Revision>,
+    /// The label that keeps a gate from starting, where its own has begun or passed, or where
+    /// it needs none.
+    pub(crate) waits: Option<String>,
+    /// The forge has not read its labels again since the last news.
+    pub(crate) unread: bool,
     pub(crate) flow: Option<crate::flow::Flow>,
     pub(crate) minimum: Option<Minimum>,
     join_failed: bool,

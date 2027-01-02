@@ -6,11 +6,14 @@
 //!
 //! [`REAL`] is kept by a thread of its own, for where paused time stands still: beside a task
 //! that can always run, or a `spawn_blocking` that does not return. It also serves a test on
-//! real time. Nothing helps where the test's own thread is blocked, as no future runs then.
+//! real time. The panic alone does not end such a test: the runtime waits for its blocking tasks
+//! as it is dropped. So where the test's thread is not over [`GRACE`] later, also because it is
+//! blocked itself, the test program exits, and its other tests with it.
 //!
 //! Paused time takes no account of a thread of the test's own or of another process. A wait for
 //! one of these can fail too early, so it is no wait for this module.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io::Write;
 use std::panic::Location;
@@ -26,8 +29,19 @@ use crate::hub::{Doc, Revisions};
 /// How far Tokio's time may go in one wait: more than a wait of a test needs.
 pub const PAUSED: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long one wait may take on real time: a hang then costs less than a minute.
+/// How long one wait may take on real time: with [`GRACE`], a hang costs less than a minute.
 pub const REAL: Duration = Duration::from_secs(50);
+
+/// How long the test's thread may take to end after [`REAL`], before the test program exits.
+pub const GRACE: Duration = Duration::from_secs(5);
+
+/// The exit code of a test program that the harness ends with a failure.
+const FAILED: i32 = 101;
+
+thread_local! {
+    /// Of a wait that came to its limit on real time: dropped as the test's thread ends.
+    static HELD: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+}
 
 /// What `wait` gives. At a limit of this module it panics with `what`, the test and the
 /// caller's line.
@@ -35,9 +49,10 @@ pub const REAL: Duration = Duration::from_secs(50);
 pub fn ends<F: Future>(what: &str, wait: F) -> impl Future<Output = F::Output> {
     let at = Location::caller();
     async move {
-        match guarded(wait, real(REAL)).await {
+        let place = place(what, at);
+        match guarded(wait, real(REAL, GRACE, exit(&place))).await {
             Ok(given) => given,
-            Err(limit) => limit.fail(&place(what, at)),
+            Err(limit) => limit.fail(&place),
         }
     }
 }
@@ -51,7 +66,10 @@ pub fn until(
     is: impl Fn(&Value) -> bool,
 ) -> impl Future<Output = Value> {
     let at = Location::caller();
-    async move { until_or(rows, &place(what, at), is, real(REAL)).await }
+    async move {
+        let place = place(what, at);
+        until_or(rows, &place, is, real(REAL, GRACE, exit(&place))).await
+    }
 }
 
 async fn until_or(
@@ -100,8 +118,8 @@ impl Limit {
             Self::Real => format!("the limit on real time, {REAL:?}, ended {place}"),
         };
         if matches!(self, Self::Real) {
-            // The runtime waits for its blocking tasks as it is dropped. Where one never returns
-            // the harness does not get to show the panic, so this goes past its capture.
+            // Where the program has to exit, the harness does not get to show the panic, so this
+            // goes past its capture.
             drop(writeln!(std::io::stderr(), "{why}"));
         }
         panic!("{why}")
@@ -119,16 +137,40 @@ async fn guarded<F: Future>(wait: F, alarm: impl Future<Output = ()>) -> Result<
 }
 
 /// Over after `limit` on real time, which a thread waits for. The thread ends with this future.
-async fn real(limit: Duration) {
-    let (_held, dropped) = mpsc::channel::<()>();
+/// Once over, it calls `end` unless the thread that awaits this is over within `grace`. It starts
+/// with the call, so it also counts where the first poll of the wait blocks.
+fn real(
+    limit: Duration,
+    grace: Duration,
+    end: impl FnOnce() + Send + 'static,
+) -> impl Future<Output = ()> {
+    let (held, dropped) = mpsc::channel::<()>();
     let (over, alarm) = oneshot::channel();
     std::thread::spawn(move || {
+        let late = Err(mpsc::RecvTimeoutError::Timeout);
         // test-sleeps: exception: hang guard where paused time stands still (hgl-ai#8576)
-        if dropped.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
-            let _ = over.send(());
+        if dropped.recv_timeout(limit) != late {
+            return;
+        }
+        let _ = over.send(());
+        // test-sleeps: exception: hang guard around the end of the test's thread (hgl-ai#8576)
+        if dropped.recv_timeout(grace) == late {
+            end();
         }
     });
-    alarm.await.expect("the thread tells before it ends");
+    async move {
+        alarm.await.expect("the thread tells before it ends");
+        HELD.set(Some(held));
+    }
+}
+
+/// Ends the test program, for a test that its panic does not end.
+fn exit(place: &str) -> impl FnOnce() + Send + 'static {
+    let why = format!("the test did not end, so its program exits: {place}");
+    move || {
+        drop(writeln!(std::io::stderr(), "{why}"));
+        std::process::exit(FAILED);
+    }
 }
 
 /// The test harness names the thread of a test after it.
@@ -155,6 +197,12 @@ mod tests {
     const NAME: &str = "doc.demo.row";
     const LAST: &str = "last record, doc.demo.row: 1";
 
+    /// Ends a fixture whose event does not come, so that its test fails. No test waits for it.
+    const HANG: Duration = Duration::from_secs(30);
+
+    /// How often the busy task runs at most. After it, paused time moves and the test fails.
+    const TURNS: u32 = 1_000_000;
+
     async fn watched(first: Value) -> (MemoryClient, Revisions) {
         let hub = MemoryHub::scripted().0.connect("demo");
         hub.doc_create(NAME, first).await.unwrap();
@@ -167,6 +215,13 @@ mod tests {
             Ok(_) => panic!("the wait ended"),
             Err(said) => *said.downcast::<String>().unwrap(),
         }
+    }
+
+    /// Until the sender is dropped.
+    fn held_by(sender: &mpsc::Receiver<()>) {
+        // test-sleeps: exception: hang guard around the wait for an event (hgl-ai#8576)
+        let end = sender.recv_timeout(HANG);
+        assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[tokio::test(start_paused = true)]
@@ -187,12 +242,17 @@ mod tests {
         let (_hub, mut rows) = watched(json!(1)).await;
         let (over, alarm) = oneshot::channel();
         let mut over = Some(over);
+        let mut turns = 0;
         let busy = tokio::spawn(poll_fn(move |cx| {
             if let Some(over) = over.take() {
                 over.send(()).unwrap();
             }
+            turns += 1;
+            if turns == TURNS {
+                return Poll::Ready(());
+            }
             cx.waker().wake_by_ref();
-            Poll::<()>::Pending
+            Poll::Pending
         }));
         let alarm = alarm.map(Result::unwrap);
         let said = failure(until_or(&mut rows, "the wait", |r| *r == 2, alarm)).await;
@@ -209,7 +269,7 @@ mod tests {
         let (release, released) = mpsc::channel::<()>();
         let blocking = tokio::task::spawn_blocking(move || {
             over.send(()).unwrap();
-            released.recv().unwrap_err();
+            held_by(&released);
         });
         let alarm = alarm.map(Result::unwrap);
         let said = failure(until_or(&mut rows, "the wait", |r| *r == 2, alarm)).await;
@@ -221,7 +281,65 @@ mod tests {
 
     #[tokio::test]
     async fn the_limit_on_real_time_comes_from_a_thread() {
-        real(Duration::ZERO).await;
+        real(Duration::ZERO, HANG, || ()).await;
+    }
+
+    /// A test on a thread of its own whose wait comes to its limit on real time. `block` runs
+    /// as a blocking task, and `teardown` is dropped as the runtime's teardown begins.
+    fn over_its_limit(
+        grace: Duration,
+        block: impl FnOnce() + Send + 'static,
+        end: impl FnOnce() + Send + 'static,
+        teardown: mpsc::Sender<()>,
+    ) -> std::thread::Result<()> {
+        let test = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::task::spawn_blocking(block);
+                tokio::spawn(async move {
+                    let _teardown = teardown;
+                    pending::<()>().await;
+                });
+                let alarm = real(Duration::ZERO, grace, end);
+                // No limit on paused time: it may move here once the blocking task is over.
+                alarm.await;
+                Limit::Real.fail("the wait");
+            });
+        });
+        test.join()
+    }
+
+    /// The panic is out and the runtime is being dropped, which waits for the blocking task.
+    #[test]
+    fn a_test_whose_runtime_cannot_end_is_ended_from_outside() {
+        let (release, released) = mpsc::channel::<()>();
+        let (teardown, torn) = mpsc::channel::<()>();
+        let (ended, end) = mpsc::channel();
+        let over = over_its_limit(
+            Duration::ZERO,
+            move || held_by(&released),
+            move || {
+                held_by(&torn);
+                ended.send(()).unwrap();
+                drop(release);
+            },
+            teardown,
+        );
+        assert!(over.is_err());
+        end.try_recv().expect("the thread ended the test");
+    }
+
+    #[test]
+    fn a_test_that_its_panic_ends_is_not_ended_from_outside() {
+        let (teardown, _torn) = mpsc::channel::<()>();
+        let (ended, end) = mpsc::channel::<()>();
+        let over = over_its_limit(HANG, || (), move || ended.send(()).unwrap(), teardown);
+        assert!(over.is_err());
+        end.recv().expect_err("the thread let go of it");
     }
 
     #[tokio::test(start_paused = true)]
