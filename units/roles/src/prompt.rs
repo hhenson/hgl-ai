@@ -731,6 +731,15 @@ pub fn main_failure(j: &Job, limits: &Limits, relay: bool) -> String {
     controller(j, limits, why, skill, commands)
 }
 
+/// The controller's turn for the place of another seat (hgl-ai#8585).
+pub fn place(j: &Job, limits: &Limits, relay: bool) -> String {
+    let why = "The coordinator moved a standing seat to another account, or the seat waits for room or has it again, as the note below says. The note names no task. It";
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let commands = commands.map(|all| crate::main_failure::commands(&all));
+    let skill = include_str!("../skills/place.md");
+    controller(j, limits, why, skill, commands)
+}
+
 /// A controller's turn for a note of the coordinator. `why` ends with the subject of "is
 /// information". `commands`: those that reach the hub, where the run has the relay.
 fn controller(
