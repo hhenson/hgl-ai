@@ -275,15 +275,10 @@ async fn a_statement_that_was_cut_is_taken_up_when_it_comes_again() {
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
     bound_astra(&p).await;
-    let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        r["models"] = json!("cut")
-    })
-    .await;
+    p.hub.cut(POOL, 0);
     let idle = now(40, "idle");
     let done = service().handle(&ctx, &idle).await;
     assert!(matches!(done, Handled::Stuck(_)), "{done:?}");
-    revise(&p, "rules", "doc.rules.rules", |r| *r = rules.value).await;
     assert!(routes(&ctx, &idle).await);
     assert!(!routes(&ctx, &idle).await);
     assert!(answering.findings().is_empty());

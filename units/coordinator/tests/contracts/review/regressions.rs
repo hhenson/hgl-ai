@@ -807,7 +807,12 @@ async fn a_path_listed_while_the_service_runs_raises_the_tier_of_a_ready_change(
             }
         });
         if !raise_first {
-            assert!(matches!(held, Handled::Stuck(_)));
+            assert_eq!(held, Handled::Done);
+            assert_eq!(
+                crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap().on,
+                "fault"
+            );
+            p.clock.advance(chrono::Duration::seconds(300));
         }
         // Either can have lost a write to the other, and then comes again.
         for m in [&older, &newer] {
