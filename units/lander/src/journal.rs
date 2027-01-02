@@ -2165,11 +2165,11 @@ impl Journal {
             return Ok(true);
         }
         let key = queue::told_key(&self.repo, pr)?;
-        let saved = match self.hub.doc_get(&key).await {
-            Ok(Some(doc)) => parse_told(&doc.value),
-            Ok(None) | Err(HubError::Invalid(_)) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let saved = self
+            .hub
+            .doc_get(&key)
+            .await?
+            .and_then(|doc| parse_told(&doc.value));
         if let Some((old_rev, old_serial)) = saved {
             if (old_rev, old_serial) == target {
                 self.told.lock().expect("told").insert(pr, target);

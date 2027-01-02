@@ -920,4 +920,53 @@ mod tests {
     async fn publish_with_retries_unpublished_status_and_does_not_repeat_published() -> Result<()> {
         check_status_retry_after_cut(false).await
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn told_read_error_propagates_without_repeating_published_status() -> Result<()> {
+        const TOLD: &str = "doc.lander.told.demo.40";
+        struct FailToldGet(Trace);
+        forward_hub! {
+            doc_get FailToldGet,
+            async fn doc_get(&self, name: &str) -> HubResult<Option<hgl_ai_kit::Doc>> {
+                if name == TOLD {
+                    return Err(HubError::Invalid("told read failed".into()));
+                }
+                self.0.doc_get(name).await
+            }
+        }
+
+        let file = host_settings()?;
+        let ask = demo_ask();
+        let report = make_report(&ask, 10, Some("waiting for review"))?;
+        let (memory, _) = MemoryHub::scripted();
+        let log = Arc::new(std::sync::Mutex::new(Vec::<Order>::new()));
+
+        let lander = open_lander(&memory, log.clone(), file.path()).await?;
+        let s = lander.settings.current();
+        let mut lane = Lane::new("demo".into());
+        let r = lander.repo("demo");
+        drop(lander.free_slot(&r, "demo", &s.figures).await?);
+        assert!(lander.tell(&mut lane, &r, &s, &ask, report.clone()).await?);
+        lander.give_back().await;
+
+        let hub: Arc<dyn Hub> = Arc::new(FailToldGet(Trace(memory.connect("lander"), log.clone())));
+        let fresh = Lander::open(hub, Box::new(Hosts), Live::open(file.path())?).await?;
+        let s = fresh.settings.current();
+        let mut lane = Lane::new("demo".into());
+        let r = fresh.repo("demo");
+        let err = fresh
+            .tell(&mut lane, &r, &s, &ask, report)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<HubError>(),
+            Some(HubError::Invalid(_))
+        ));
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            [Order::Doc(1, 10), Order::Event("not_ready".into())]
+        );
+        fresh.give_back().await;
+        Ok(())
+    }
 }
