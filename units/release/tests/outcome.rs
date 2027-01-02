@@ -312,14 +312,20 @@ impl Case {
         assert_eq!(self.bench.run(COMPILER).await["state"], "publishing");
     }
 
-    /// Assert that removing `COMPILER` from `serves` yields a `run-{COMPILER}` health check with
-    /// no `abandon` fix, and that `prepare` also refuses without promising `abandon`.
-    async fn assert_published_advice(
-        &self,
-        health_substr: &str,
-        prepare_id: &str,
-        prepare_substr: &str,
-    ) -> Vec<hgl_ai_kit::way::Check> {
+    /// Overwrite `COMPILER`'s run document with `doc`.
+    async fn replace_run(&self, doc: Value) {
+        let run_key = run::key(COMPILER).unwrap();
+        let old = self.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
+        self.bench
+            .unit()
+            .doc_update(&run_key, doc, old.revision)
+            .await
+            .unwrap();
+    }
+
+    /// Remove `COMPILER` from `serves`, collect its `run-{COMPILER}` health check, restore
+    /// `serves`, and return `(all_checks, run_check, prepare_refusal)`.
+    async fn unserved_health_and_prepare(&self, prepare_id: &str) -> (Vec<Check>, Check, String) {
         std::fs::write(self.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
         let unit = self.bench.preparer();
         unit.advance_all().await;
@@ -327,17 +333,48 @@ impl Case {
         let check = checks
             .iter()
             .find(|c| c.name == format!("run-{COMPILER}"))
-            .unwrap();
-        assert_eq!(check.fix, None, "{check:?}");
-        assert!(check.detail.contains(health_substr), "{}", check.detail);
+            .unwrap()
+            .clone();
         std::fs::write(
             self.bench.file(),
             format!("[release.prepare]\nserves = [{COMPILER:?}]\n"),
         )
         .unwrap();
         let Started::No(why) = unit.start(COMPILER, prepare_id, None).await.unwrap() else {
-            panic!("prepare succeeded on already-published run")
+            panic!("prepare succeeded on open run")
         };
+        (checks, check, why)
+    }
+
+    /// Run `status::status` with `checks` on an unreadable `COMPILER` run and return its `run` stop.
+    async fn unread_run_stop(&self, checks: Vec<Check>) -> Value {
+        let operator = self.bench.bus.connect("operator");
+        let shown = status::status(&operator, &self.bench.list, &Ok(checks))
+            .await
+            .unwrap_err();
+        let shown = shown.downcast_ref::<WithValue>().unwrap();
+        let rows = shown.value["releases"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["repo"] == COMPILER).unwrap();
+        row["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step"] == "run")
+            .unwrap()
+            .clone()
+    }
+
+    /// Assert that removing `COMPILER` from `serves` yields a `run-{COMPILER}` health check with
+    /// no `abandon` fix, and that `prepare` also refuses without promising `abandon`.
+    async fn assert_published_advice(
+        &self,
+        health_substr: &str,
+        prepare_id: &str,
+        prepare_substr: &str,
+    ) -> Vec<Check> {
+        let (checks, check, why) = self.unserved_health_and_prepare(prepare_id).await;
+        assert_eq!(check.fix, None, "{check:?}");
+        assert!(check.detail.contains(health_substr), "{}", check.detail);
         assert!(!why.contains("release abandon"), "{why}");
         assert!(why.contains(prepare_substr), "{why}");
         checks
@@ -346,30 +383,12 @@ impl Case {
     /// Replace `COMPILER`'s run document with an unreadable `doc` and verify that `health`,
     /// `prepare`, and `status` all omit `abandon` and direct the operator to repair the document.
     async fn assert_unread_published_advice(&self, doc: Value, prepare_id: &str, use_checks: bool) {
-        let run_key = run::key(COMPILER).unwrap();
-        let old = self.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
-        self.bench
-            .unit()
-            .doc_update(&run_key, doc, old.revision)
-            .await
-            .unwrap();
+        self.replace_run(doc).await;
         let checks = self
             .assert_published_advice("repair the document", prepare_id, "repair the document")
             .await;
         let passed = if use_checks { checks } else { Vec::new() };
-        let operator = self.bench.bus.connect("operator");
-        let shown = status::status(&operator, &self.bench.list, &Ok(passed))
-            .await
-            .unwrap_err();
-        let shown = shown.downcast_ref::<WithValue>().unwrap();
-        let rows = shown.value["releases"].as_array().unwrap();
-        let row = rows.iter().find(|r| r["repo"] == COMPILER).unwrap();
-        let run_stop = row["stops"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["step"] == "run")
-            .unwrap();
+        let run_stop = self.unread_run_stop(passed).await;
         assert!(run_stop.get("command").is_none(), "{run_stop}");
         assert!(
             run_stop["reason"]
@@ -1616,79 +1635,49 @@ async fn advice_after_forge_tag_done_never_promises_abandon() {
     )
     .await;
     let unit = case.bench.preparer();
-    let again = Asked {
-        id: "again-unread",
-        repo: COMPILER,
-        run: None,
-        version: None,
-        reason: None,
-        act: Act::Again,
-    };
-    let Started::No(why) = unit.act(&again).await.unwrap() else {
-        panic!("again succeeded on unreadable run with delivered event")
-    };
-    assert!(!why.contains("release abandon"), "{why}");
-    assert!(why.contains("repair the document"), "{why}");
-    let withdraw = Asked {
-        id: "withdraw-unread",
-        repo: COMPILER,
-        run: None,
-        version: None,
-        reason: None,
-        act: Act::Withdraw,
-    };
-    let Started::No(why) = unit.act(&withdraw).await.unwrap() else {
-        panic!("withdraw succeeded on unreadable run with delivered event")
-    };
-    assert!(!why.contains("release abandon"), "{why}");
-    assert!(why.contains("already published"), "{why}");
+    for (id, act, expected) in [
+        ("again-unread", Act::Again, "repair the document"),
+        ("withdraw-unread", Act::Withdraw, "already published"),
+    ] {
+        let asked = Asked {
+            id,
+            repo: COMPILER,
+            run: None,
+            version: None,
+            reason: None,
+            act,
+        };
+        let Started::No(why) = unit.act(&asked).await.unwrap() else {
+            panic!("{id} succeeded on unreadable run with delivered event")
+        };
+        assert!(!why.contains("release abandon"), "{id}: {why}");
+        assert!(why.contains(expected), "{id}: {why}");
+    }
 
     // 5. Missing `version` after a push with `forge-tag: open` yields `Unknown` advice: `health`
     //    omits `abandon`, `prepare`/`base`/`renew` are conditional, and `abandon` with the
     //    supplied version still checks the forge and refuses.
     let case = Case::new().await;
     case.bench.world.forge_tag_at(COMPILER, V, &case.cut);
-    let run_key = run::key(COMPILER).unwrap();
-    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
-    case.bench
-        .unit()
-        .doc_update(
-            &run_key,
-            json!({
-                "repo": COMPILER,
-                "id": "ask-1",
-                "state": "publishing",
-                "commit": case.cut,
-                "steps": [{ "name": "forge-tag", "state": "open", "at": "20261224T060100Z" }],
-            }),
-            old.revision,
-        )
-        .await
-        .unwrap();
-    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
-    let unit = case.bench.preparer();
-    unit.advance_all().await;
-    let check = unit
-        .checks()
-        .into_iter()
-        .find(|c| c.name == format!("run-{COMPILER}"))
-        .unwrap();
+    case.replace_run(json!({
+        "repo": COMPILER,
+        "id": "ask-1",
+        "state": "publishing",
+        "commit": case.cut,
+        "steps": [{ "name": "forge-tag", "state": "open", "at": "20261224T060100Z" }],
+    }))
+    .await;
+    let (_, check, why) = case.unserved_health_and_prepare("ask-5").await;
     assert_eq!(check.fix, None, "{check:?}");
     assert!(
         check.detail.contains("could not be checked"),
         "{}",
         check.detail
     );
-    std::fs::write(
-        case.bench.file(),
-        format!("[release.prepare]\nserves = [{COMPILER:?}]\n"),
-    )
-    .unwrap();
-    let Started::No(why) = unit.start(COMPILER, "ask-5", None).await.unwrap() else {
-        panic!("prepare succeeded on unreadable open forge-tag run")
-    };
     assert!(why.contains("could not be checked"), "{why}");
-    let Started::No(why) = unit
+    let Started::No(why) = case
+        .bench
+        .preparer()
         .act(&abandon_compiler("end-missing-ver"))
         .await
         .unwrap()
@@ -1723,16 +1712,8 @@ async fn advice_after_forge_tag_done_never_promises_abandon() {
     // 7. A cached health warning from a previous published run does NOT hide the recovery command
     //    of a different, unrelated unreadable run in `status`.
     let case = Case::new().await;
-    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
-    case.bench
-        .unit()
-        .doc_update(
-            &run_key,
-            json!({ "id": "ask-other", "state": "publishing", "version": "2026.12.12" }),
-            old.revision,
-        )
-        .await
-        .unwrap();
+    case.replace_run(json!({ "id": "ask-other", "state": "publishing", "version": "2026.12.12" }))
+        .await;
     let stale_check = Check {
         name: format!("run-{COMPILER}"),
         level: Level::Warn,
@@ -1743,19 +1724,7 @@ async fn advice_after_forge_tag_done_never_promises_abandon() {
         ),
         fix: None,
     };
-    let operator = case.bench.bus.connect("operator");
-    let shown = status::status(&operator, &case.bench.list, &Ok(vec![stale_check]))
-        .await
-        .unwrap_err();
-    let shown = shown.downcast_ref::<WithValue>().unwrap();
-    let rows = shown.value["releases"].as_array().unwrap();
-    let row = rows.iter().find(|r| r["repo"] == COMPILER).unwrap();
-    let run_stop = row["stops"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["step"] == "run")
-        .unwrap();
+    let run_stop = case.unread_run_stop(vec![stale_check]).await;
     assert_eq!(
         run_stop["command"],
         format!("hgl-ai release abandon {COMPILER} 2026.12.12")
