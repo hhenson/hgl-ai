@@ -7,7 +7,9 @@
 use super::*;
 use kit::{
     Answer, Clock, Deliveries, HubError, Place,
-    hub::{Acker, EventStep, NoteInbox, Result, Revisions, Seat, SendReceipt, StreamState},
+    hub::{
+        Acker, EventStep, KeyPart, NoteInbox, Result, Revisions, Seat, SendReceipt, StreamState,
+    },
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
@@ -556,6 +558,13 @@ impl Hub for Link {
         })
         .await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        let body = &body;
+        self.wait(&request.env.kind, |_| {
+            self.hub.answer_once(request, body.clone())
+        })
+        .await
+    }
 
     /// The service reads its requests here. They end with the seat loop, in
     /// its error, so that the service and the process do.
@@ -631,6 +640,10 @@ impl Hub for Link {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.wait(prefix, |_| self.hub.doc_keys(prefix)).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.wait(prefix, |_| self.hub.doc_keys_from(prefix, from))
+            .await
+    }
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         self.wait(prefix, |_| self.hub.doc_list(prefix, reads))
             .await
@@ -690,5 +703,185 @@ mod tests {
         assert!(futures::poll!(&mut renewal).is_pending());
         send.send(()).unwrap();
         renewal.await.unwrap();
+    }
+
+    struct Stub {
+        inner: Arc<dyn Hub>,
+        fail_answer_once: Mutex<usize>,
+        fail_doc_keys_from: Mutex<usize>,
+        answer_once_calls: AtomicUsize,
+        doc_keys_from_calls: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl Stub {
+        fn new(inner: Arc<dyn Hub>, fail_answer_once: usize, fail_doc_keys_from: usize) -> Self {
+            Self {
+                inner,
+                fail_answer_once: Mutex::new(fail_answer_once),
+                fail_doc_keys_from: Mutex::new(fail_doc_keys_from),
+                answer_once_calls: AtomicUsize::new(0),
+                doc_keys_from_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_failure(left: &Mutex<usize>, what: &str) -> Result<()> {
+            let mut left = left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(HubError::Unreachable {
+                    url: "memory".into(),
+                    reason: format!("{what}: away"),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for Stub {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.inner.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.inner.clock()
+        }
+        async fn publish(&self, _: Draft) -> Result<SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> Result<SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note_to(&self, _: &Seat, _: Draft) -> Result<SendReceipt> {
+            unimplemented!()
+        }
+        async fn request(&self, _: Draft, _: Time) -> Result<Answer> {
+            unimplemented!()
+        }
+        async fn requests(&self, unit: &str) -> Result<Deliveries> {
+            self.inner.requests(unit).await
+        }
+        async fn pass(&self, _: &Message, _: &str) -> Result<SendReceipt> {
+            unimplemented!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> Result<()> {
+            panic!("answer must not be called")
+        }
+        async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+            self.answer_once_calls.fetch_add(1, Ordering::Relaxed);
+            Self::take_failure(&self.fail_answer_once, &request.env.kind)?;
+            self.inner.answer_once(request, body).await
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> Result<Deliveries> {
+            unimplemented!()
+        }
+        async fn fetch(&self, _: &str) -> Result<Option<Message>> {
+            unimplemented!()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &Place) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn doc_get(&self, _: &str) -> Result<Option<Doc>> {
+            unimplemented!()
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> Result<Option<Doc>> {
+            unimplemented!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_watch(&self, _: &str) -> Result<Revisions> {
+            unimplemented!()
+        }
+        async fn doc_keys(&self, _: &str) -> Result<Vec<String>> {
+            panic!("unpaged doc_keys must not be called")
+        }
+        async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+            self.doc_keys_from_calls
+                .lock()
+                .unwrap()
+                .push((prefix.into(), from.map(str::to_owned)));
+            Self::take_failure(&self.fail_doc_keys_from, prefix)?;
+            Ok(KeyPart {
+                names: vec![from.unwrap_or(prefix).into()],
+                next: Some(format!("{prefix}next")),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_once_waits_out_an_outage_and_keeps_the_first_reply() {
+        let (memory, clock) = kit::hub::memory::MemoryHub::scripted();
+        let inner = Arc::new(memory.connect("bridge"));
+        let mut requests = inner.requests("bridge").await.unwrap();
+        let (mut env, body) = Draft::new("req.bridge.run", json!({}))
+            .id("req-once")
+            .stamp("operator", &clock);
+        let subject = "_INBOX.operator.req-once".to_string();
+        env.until = Some(clock.now() + chrono::Duration::minutes(1));
+        env.reply = Some(subject.clone());
+        let injected = Message {
+            env,
+            body,
+            place: Place::new("REQ", 0),
+        };
+        memory.inject(&injected.env.kind, injected.encode());
+        let delivery = requests.next().await.unwrap().unwrap();
+        let request = delivery.message.as_ref().unwrap();
+
+        let stub = Arc::new(Stub::new(inner, 1, 0));
+        let link = Link::new(stub.clone(), Default::default());
+        link.serves();
+
+        let first = Reply::value(json!("first")).body(&request.env.id);
+        let call = link.answer_once(request, first.clone());
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        assert_eq!(stub.answer_once_calls.load(Ordering::Relaxed), 1);
+
+        clock.advance(tuning::Shown::default().tuning().hub_retry());
+        call.await.unwrap();
+        assert_eq!(stub.answer_once_calls.load(Ordering::Relaxed), 2);
+
+        let second = Reply::value(json!("second")).body(&request.env.id);
+        link.answer_once(request, second).await.unwrap();
+        assert_eq!(memory.take_reply(&subject).unwrap().body, first);
+        delivery.ack().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn doc_keys_from_forwards_paging_and_waits_out_an_outage() {
+        let (memory, clock) = kit::hub::memory::MemoryHub::scripted();
+        let inner = Arc::new(memory.connect("bridge.one"));
+        let stub = Arc::new(Stub::new(inner, 0, 1));
+        let link = Link::new(stub.clone(), Default::default());
+        link.serves();
+
+        let call = link.doc_keys_from("doc.demo.", Some("doc.demo.b"));
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        assert_eq!(stub.doc_keys_from_calls.lock().unwrap().len(), 1);
+
+        clock.advance(tuning::Shown::default().tuning().hub_retry());
+        let part = call.await.unwrap();
+        assert_eq!(
+            part,
+            KeyPart {
+                names: vec!["doc.demo.b".into()],
+                next: Some("doc.demo.next".into()),
+            }
+        );
+        assert_eq!(
+            *stub.doc_keys_from_calls.lock().unwrap(),
+            vec![
+                ("doc.demo.".into(), Some("doc.demo.b".into())),
+                ("doc.demo.".into(), Some("doc.demo.b".into())),
+            ]
+        );
     }
 }
