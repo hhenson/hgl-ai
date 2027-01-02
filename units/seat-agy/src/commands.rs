@@ -69,6 +69,7 @@ impl SeatAgy {
 }
 
 impl Vendor for SeatAgy {
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     const RUNTIME: &'static str = RUNTIME;
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const PROVEN: &[(&str, &str, &str)] = PROVEN;
@@ -96,6 +97,7 @@ impl Vendor for SeatAgy {
         runtime(run::check(cfg, &args)).map_err(|e| format!("the runtime: {e}"))?
     }
 
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     fn prompt(
         &self,
         cfg: &Self::Config,
@@ -123,6 +125,7 @@ impl Vendor for SeatAgy {
         }
     }
 
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     fn sign_in(
         &self,
         cfg: &Self::Config,
