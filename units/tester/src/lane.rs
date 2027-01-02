@@ -2847,20 +2847,33 @@ mod piece_tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn a_reused_file_is_private_and_a_changed_offer_restarts_at_zero() {
-        use std::os::unix::fs::MetadataExt;
+    async fn local_pair() -> (
+        MemoryClient,
+        MemoryClient,
+        hgl_ai_kit::Deliveries,
+        tempfile::TempDir,
+        PathBuf,
+        Lane,
+    ) {
         let (memory, _) = MemoryHub::scripted();
         memory
             .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
         memory.unit("tester", "tester", true);
         let h = memory.connect("tester.test-a");
         let builder = memory.connect("builder.test-a");
-        let mut asks = builder.requests("builder").await.unwrap();
+        let asks = builder.requests("builder").await.unwrap();
         let root = tempfile::tempdir().unwrap();
         let trusted = root.path().canonicalize().unwrap().join("build");
         let cfg = json!({"host":"test-a","root":root.path().join("tester"),"builder_root":trusted});
         let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        (h, builder, asks, root, trusted, lane)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_file_is_private_and_a_changed_offer_restarts_at_zero() {
+        use std::os::unix::fs::MetadataExt;
+        let (h, builder, mut asks, root, trusted, lane) = local_pair().await;
         let build = json!({"id":"20261219-120000-abcdef","host":"test-b",
             "reused":{"from":BUILD,"host":"test-a","how":"pass"},
             "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
@@ -3587,27 +3600,76 @@ mod piece_tests {
         assert!(lane.check_compiled_event(&msg).is_err());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn uncut_record_reads_steps_directly_without_fetching_inventory() {
-        let Scripted {
-            builder,
-            h,
-            lane,
-            mut build,
-            mut asks,
-            dir,
-            ..
-        } = Scripted::new().await;
-        let recipe_text = "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='tests/unit'\n";
-        let program_path = if cfg!(windows) {
+    const SUITE_RECIPE: &str = "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='tests/unit'\n";
+
+    fn suite_program_path() -> &'static str {
+        if cfg!(windows) {
             "artifacts/pack/tests/suite.exe"
         } else {
             "artifacts/pack/tests/suite"
+        }
+    }
+
+    async fn check_ready_and_recipe(h: &dyn Hub, lane: &Lane, build: &Value) {
+        let ready = json!({"kind": "release", "purpose": "ready"});
+        assert!(lane.needs_ready_recipe(h, &ready, build).await.unwrap());
+        let (read_text, _, _) = lane.read_tests(h, build, false, false).await.unwrap();
+        assert_eq!(read_text, SUITE_RECIPE.as_bytes());
+    }
+
+    async fn fetch_checked(
+        h: &dyn Hub,
+        lane: &Lane,
+        build: &Value,
+        dest: &Path,
+        names: &[&str],
+    ) -> Result<()> {
+        let mut inputs = BTreeMap::new();
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let cancel = Cancel::default();
+        let run = json!({"repo": "demo", "unit": "kit", "kind": "custom"});
+        let owned: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        let pieces = Pieces {
+            check: Some(Box::new(move |path, listed| {
+                check_named(&run, listed, &owned, path)
+            })),
+            ..Pieces::of(h, lane, build)
         };
-        build["repo"] = "demo".into();
-        build["unit"] = "kit".into();
+        fetch(pieces, dest, &mut inputs, &cancel, &send).await?;
+        Ok(())
+    }
+
+    async fn answer_range(
+        builder: &MemoryClient,
+        d: hgl_ai_kit::Delivery,
+        total: usize,
+        data: &[u8],
+    ) {
+        let m = d.message.as_ref().unwrap();
+        let value = json!({
+            "size": total,
+            "mode": 0o644,
+            "data": STANDARD.encode(data),
+        });
+        builder
+            .answer(m, Reply::value(value).body(&m.env.id))
+            .await
+            .unwrap();
+        d.ack().await.unwrap();
+    }
+
+    async fn answer_bytes(builder: &MemoryClient, d: hgl_ai_kit::Delivery, data: &[u8]) {
+        answer_range(builder, d, data.len(), data).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncut_record_reads_steps_directly_without_fetching_inventory() {
+        let mut s = Scripted::new().await;
+        let program_path = suite_program_path();
+        s.build["repo"] = "demo".into();
+        s.build["unit"] = "kit".into();
         // A cut first_attempt alone does not mean the passed step's own list is cut.
-        build["steps"] = json!([
+        s.build["steps"] = json!([
             {
                 "name": "pack",
                 "status": "pass",
@@ -3628,47 +3690,23 @@ mod piece_tests {
             }
         ]);
         let files: BTreeMap<&str, &[u8]> = BTreeMap::from([
-            (TESTS, recipe_text.as_bytes()),
+            (TESTS, SUITE_RECIPE.as_bytes()),
             (program_path, b"suite-bin".as_slice()),
         ]);
         let serve = async {
-            while let Some(d) = asks.next().await {
+            while let Some(d) = s.asks.next().await {
                 let d = d.unwrap();
-                let m = d.message.as_ref().unwrap();
-                let step = m.body["step"].as_str().unwrap();
+                let step = d.message.as_ref().unwrap().body["step"].as_str().unwrap();
                 assert_ne!(step, INVENTORY, "uncut build must not fetch {INVENTORY}");
-                let bytes = files[step];
-                let value = json!({
-                    "size": bytes.len(),
-                    "mode": 0o644,
-                    "data": STANDARD.encode(bytes),
-                });
-                builder
-                    .answer(m, Reply::value(value).body(&m.env.id))
-                    .await
-                    .unwrap();
-                d.ack().await.unwrap();
+                let data = files[step];
+                answer_bytes(&s.builder, d, data).await;
             }
         };
         let test = async {
-            let ready = json!({"kind": "release", "purpose": "ready"});
-            assert!(lane.needs_ready_recipe(&h, &ready, &build).await.unwrap());
-            let (read_text, _, _) = lane.read_tests(&h, &build, false, false).await.unwrap();
-            assert_eq!(read_text, recipe_text.as_bytes());
+            check_ready_and_recipe(&s.h, &s.lane, &s.build).await;
 
-            let dest = dir.path().join("work");
-            let mut inputs = BTreeMap::new();
-            let (send, _) = tokio::sync::watch::channel(Value::Null);
-            let cancel = Cancel::default();
-            let run = json!({"repo": "demo", "unit": "kit", "kind": "custom"});
-            let names = vec!["unit".to_owned(), "suite".to_owned()];
-            let pieces = Pieces {
-                check: Some(Box::new(move |path, listed| {
-                    check_named(&run, listed, &names, path)
-                })),
-                ..Pieces::of(&h, &lane, &build)
-            };
-            fetch(pieces, &dest, &mut inputs, &cancel, &send)
+            let dest = s.dir.path().join("work");
+            fetch_checked(&s.h, &s.lane, &s.build, &dest, &["unit", "suite"])
                 .await
                 .unwrap();
             assert!(dest.join(TESTS).is_file());
@@ -3683,26 +3721,13 @@ mod piece_tests {
 
     #[tokio::test(start_paused = true)]
     async fn cut_record_resolves_inventory_filters_excluded_and_finds_recipe_and_programs() {
-        let Scripted {
-            builder,
-            h,
-            lane,
-            mut build,
-            mut asks,
-            dir,
-            ..
-        } = Scripted::new().await;
-        let recipe_text = "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='tests/unit'\n";
+        let mut s = Scripted::new().await;
         let empty_recipe = "repo='demo'\nunit='kit'\nstep=[]\n";
-        let program_path = if cfg!(windows) {
-            "artifacts/pack/tests/suite.exe"
-        } else {
-            "artifacts/pack/tests/suite"
-        };
-        build["repo"] = "demo".into();
-        build["unit"] = "kit".into();
+        let program_path = suite_program_path();
+        s.build["repo"] = "demo".into();
+        s.build["unit"] = "kit".into();
         // Neither tests.toml nor tests/suite appears before the cut.
-        build["steps"] = json!([
+        s.build["steps"] = json!([
             {
                 "name": "pack",
                 "status": "pass",
@@ -3718,63 +3743,36 @@ mod piece_tests {
              {program_path}\n\
              artifacts/pack/sub@first/kept\n"
         );
-        let serve_recipe = Arc::new(Mutex::new(recipe_text.to_owned()));
+        let serve_recipe = Arc::new(Mutex::new(SUITE_RECIPE.to_owned()));
         let seen_steps = Arc::new(Mutex::new(Vec::<String>::new()));
-        let serve = {
-            let serve_recipe = serve_recipe.clone();
-            let seen_steps = seen_steps.clone();
-            async move {
-                while let Some(d) = asks.next().await {
-                    let d = d.unwrap();
-                    let m = d.message.as_ref().unwrap();
-                    let step = m.body["step"].as_str().unwrap().to_owned();
-                    seen_steps.lock().unwrap().push(step.clone());
-                    let data: Vec<u8> = match step.as_str() {
-                        INVENTORY => inventory_text.as_bytes().to_vec(),
-                        TESTS => serve_recipe.lock().unwrap().as_bytes().to_vec(),
-                        "artifacts/pack/early" => b"early".to_vec(),
-                        "artifacts/pack/sub@first/kept" => b"kept".to_vec(),
-                        p if p == program_path => b"suite".to_vec(),
-                        other => panic!("unexpected artifact request: {other}"),
-                    };
-                    let value = json!({
-                        "size": data.len(),
-                        "mode": 0o644,
-                        "data": STANDARD.encode(&data),
-                    });
-                    builder
-                        .answer(m, Reply::value(value).body(&m.env.id))
-                        .await
-                        .unwrap();
-                    d.ack().await.unwrap();
-                }
+        let serve = async {
+            while let Some(d) = s.asks.next().await {
+                let d = d.unwrap();
+                let step = d.message.as_ref().unwrap().body["step"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                seen_steps.lock().unwrap().push(step.clone());
+                let data: Vec<u8> = match step.as_str() {
+                    INVENTORY => inventory_text.as_bytes().to_vec(),
+                    TESTS => serve_recipe.lock().unwrap().as_bytes().to_vec(),
+                    "artifacts/pack/early" => b"early".to_vec(),
+                    "artifacts/pack/sub@first/kept" => b"kept".to_vec(),
+                    p if p == program_path => b"suite".to_vec(),
+                    other => panic!("unexpected artifact request: {other}"),
+                };
+                answer_bytes(&s.builder, d, &data).await;
             }
         };
         let test = async {
-            // needs_ready_recipe discovers tests.toml beyond the cut.
-            let ready = json!({"kind": "release", "purpose": "ready"});
-            assert!(lane.needs_ready_recipe(&h, &ready, &build).await.unwrap());
-
-            // read_tests resolves offers_recipe via @artifacts.txt and reads tests.toml.
-            let (read_text, _, _) = lane.read_tests(&h, &build, false, false).await.unwrap();
-            assert_eq!(read_text, recipe_text.as_bytes());
+            // needs_ready_recipe and read_tests discover tests.toml beyond the cut.
+            check_ready_and_recipe(&s.h, &s.lane, &s.build).await;
 
             // fetch resolves @artifacts.txt, checks named programs beyond the cut before the
             // rest, and excludes @first/ and @resource/.
-            let dest = dir.path().join("work");
-            let mut inputs = BTreeMap::new();
-            let (send, _) = tokio::sync::watch::channel(Value::Null);
-            let cancel = Cancel::default();
-            let run = json!({"repo": "demo", "unit": "kit", "kind": "custom"});
-            let names = vec!["unit".to_owned(), "suite".to_owned()];
+            let dest = s.dir.path().join("work");
             let before_fetch = seen_steps.lock().unwrap().len();
-            let pieces = Pieces {
-                check: Some(Box::new(move |path, listed| {
-                    check_named(&run, listed, &names, path)
-                })),
-                ..Pieces::of(&h, &lane, &build)
-            };
-            fetch(pieces, &dest, &mut inputs, &cancel, &send)
+            fetch_checked(&s.h, &s.lane, &s.build, &dest, &["unit", "suite"])
                 .await
                 .unwrap();
             let fetched_order = seen_steps.lock().unwrap()[before_fetch..].to_vec();
@@ -3788,17 +3786,19 @@ mod piece_tests {
             assert!(!dest.join("artifacts/@resource/lib/plain.tar").exists());
 
             // program_pack also resolves the cut inventory and skips excluded entries.
-            let prog_dest = dir.path().join("programs");
+            let prog_dest = s.dir.path().join("programs");
+            let (send, _) = tokio::sync::watch::channel(Value::Null);
             let mut prog_inputs = BTreeMap::new();
-            lane.program_pack(
-                Pieces::of(&h, &lane, &build),
-                &prog_dest,
-                &mut prog_inputs,
-                &cancel,
-                &send,
-            )
-            .await
-            .unwrap();
+            s.lane
+                .program_pack(
+                    Pieces::of(&s.h, &s.lane, &s.build),
+                    &prog_dest,
+                    &mut prog_inputs,
+                    &Cancel::default(),
+                    &send,
+                )
+                .await
+                .unwrap();
             assert!(prog_dest.join(program_path).is_file());
             assert!(!prog_dest.join("artifacts/pack@first/partial.tar").exists());
             assert!(!prog_dest.join("artifacts/@resource/lib/plain.tar").exists());
@@ -3812,7 +3812,7 @@ mod piece_tests {
                 "kind": "main",
                 "asked": {"event": {"body": {"handoff": {"test_plan": []}}}}
             });
-            let empty = lane.main_recipe(&h, &main_run, &build).await.unwrap();
+            let empty = s.lane.main_recipe(&s.h, &main_run, &s.build).await.unwrap();
             match empty {
                 ReleaseRecipe::Empty(steps, rev) => {
                     assert!(steps.is_empty());
@@ -3833,15 +3833,8 @@ mod piece_tests {
 
     #[tokio::test(start_paused = true)]
     async fn large_cut_inventory_reads_across_byte_ranges() {
-        let Scripted {
-            builder,
-            h,
-            lane,
-            mut build,
-            mut asks,
-            ..
-        } = Scripted::new().await;
-        build["steps"] = json!([{
+        let mut s = Scripted::new().await;
+        s.build["steps"] = json!([{
             "name": "pack",
             "status": "pass",
             "artifacts": ["artifacts/pack/0000"],
@@ -3858,34 +3851,20 @@ mod piece_tests {
         lines.push_str(&format!("{TESTS}\n"));
         let raw = lines.as_bytes().to_vec();
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let serve = {
-            let raw = raw.clone();
-            let requests = requests.clone();
-            async move {
-                while let Some(d) = asks.next().await {
-                    let d = d.unwrap();
-                    let m = d.message.as_ref().unwrap();
-                    assert_eq!(m.body["step"], INVENTORY);
-                    requests.lock().unwrap().push(m.body.clone());
-                    let range = m.body["bytes"].as_str().unwrap();
-                    let (start, end) = range.split_once('-').unwrap();
-                    let start: usize = start.parse().unwrap();
-                    let end: usize = end.parse::<usize>().unwrap().min(raw.len());
-                    let slice = &raw[start..end];
-                    let value = json!({
-                        "size": raw.len(),
-                        "mode": 0o644,
-                        "data": STANDARD.encode(slice),
-                    });
-                    builder
-                        .answer(m, Reply::value(value).body(&m.env.id))
-                        .await
-                        .unwrap();
-                    d.ack().await.unwrap();
-                }
+        let serve = async {
+            while let Some(d) = s.asks.next().await {
+                let d = d.unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], INVENTORY);
+                requests.lock().unwrap().push(m.body.clone());
+                let range = m.body["bytes"].as_str().unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start: usize = start.parse().unwrap();
+                let end: usize = end.parse::<usize>().unwrap().min(raw.len());
+                answer_range(&s.builder, d, raw.len(), &raw[start..end]).await;
             }
         };
-        let mut pieces = Pieces::of(&h, &lane, &build);
+        let mut pieces = Pieces::of(&s.h, &s.lane, &s.build);
         let items = tokio::select! {
             items = pieces.inventory(None) => items.unwrap(),
             () = serve => panic!("builder stream closed"),
@@ -3902,17 +3881,7 @@ mod piece_tests {
     #[tokio::test(start_paused = true)]
     async fn cut_inventory_uses_verified_local_read_with_byte_range_fallback() {
         use std::os::unix::fs::MetadataExt;
-        let (memory, _) = MemoryHub::scripted();
-        memory
-            .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
-        memory.unit("tester", "tester", true);
-        let h = memory.connect("tester.test-a");
-        let builder = memory.connect("builder.test-a");
-        let mut asks = builder.requests("builder").await.unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let trusted = root.path().canonicalize().unwrap().join("build");
-        let cfg = json!({"host":"test-a","root":root.path().join("tester"),"builder_root":trusted});
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let (h, builder, mut asks, _root, trusted, lane) = local_pair().await;
         let build = json!({
             "id": "20261219-120000-abcdef",
             "host": "test-a",
@@ -4045,16 +4014,7 @@ mod piece_tests {
                 let id = m.body["id"].as_str().unwrap().to_owned();
                 inv_requests.lock().unwrap().push(id.clone());
                 let text = inv_by_id.lock().unwrap()[&id].clone();
-                let value = json!({
-                    "size": text.len(),
-                    "mode": 0o644,
-                    "data": STANDARD.encode(text.as_bytes()),
-                });
-                builder
-                    .answer(m, Reply::value(value).body(&m.env.id))
-                    .await
-                    .unwrap();
-                d.ack().await.unwrap();
+                answer_bytes(&builder, d, text.as_bytes()).await;
             }
         };
 
