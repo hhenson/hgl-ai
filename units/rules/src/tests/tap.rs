@@ -100,6 +100,7 @@ async fn each_row_of_setters_needs_the_tap() {
             "turn_programs",
             example!("turn-programs.json", "turn_programs"),
         ),
+        ("hosts", "hosts", example!("hosts.json", "hosts")),
         (
             "fleet.bridge_hosts",
             "fleet",
@@ -221,6 +222,40 @@ async fn roles_figures_need_the_operator_or_the_owners_tap() {
         denied.env.id.push_str("-controller");
         refused(&ctx, &denied, why).await;
     }
+}
+
+/// hgl-ai#8599: without the section two keys have other defaults, so absent is not empty.
+#[tokio::test]
+async fn places_closures_and_order_are_the_owners() {
+    let (_, ctx) = fixture();
+    let absent = ok(&ctx, &set("first", "tasks_in_hand", json!(1))).await;
+    let closed = json!({"places":{"default":{"build":0}}});
+    let why = "only the owner and the operator may set hosts";
+    for m in [
+        set("close", "hosts", closed.clone()),
+        set("empty", "hosts", json!({})),
+        set("one", "hosts.closed.host-a", json!(["demo"])),
+    ] {
+        needs_tap(&ctx, &untapped(m.clone())).await;
+        let mut denied = controller(m);
+        denied.env.id.push_str("-controller");
+        refused(&ctx, &denied, why).await;
+    }
+    let empty = ok(&ctx, &tapped(set("owner-empty", "hosts", json!({})))).await;
+    let back = revert("to-absent", &absent["revision"]);
+    needs_tap(&ctx, &untapped(back.clone())).await;
+    let mut denied = controller(back);
+    denied.env.id.push_str("-controller");
+    refused(&ctx, &denied, why).await;
+    ok(&ctx, &set("operator", "hosts", closed)).await;
+    let back = controller(revert("to-empty", &empty["revision"]));
+    refused(&ctx, &back, why).await;
+    ok(&ctx, &set("drop", "hosts", Value::Null)).await;
+    let back = controller(revert("from-absent", &empty["revision"]));
+    refused(&ctx, &back, why).await;
+    // Other keys stay open.
+    ok(&ctx, &controller(set("cap", "tasks_in_hand", json!(2)))).await;
+    assert!(current(&ctx).await.get("hosts").is_none());
 }
 
 #[tokio::test]

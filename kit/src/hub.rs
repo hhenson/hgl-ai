@@ -227,6 +227,9 @@ pub struct Envelope {
     /// has a copy of its own at the hub, which stores one pass once. Never sent.
     #[serde(skip)]
     pub(crate) moves: u32,
+    /// Of a passed copy: when the hub took the original. Set by the service, never sent.
+    #[serde(skip)]
+    original: OriginalTime,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -243,6 +246,17 @@ pub struct Envelope {
     pub reply: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Reader metadata, as the time in a [`Place`]: an envelope with it is the same as the one
+/// without, which the hub holds.
+#[derive(Debug, Clone, Copy, Default)]
+struct OriginalTime(Option<Time>);
+
+impl PartialEq for OriginalTime {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What a message is about: a repository, an issue or pull request, a head; for a
@@ -765,6 +779,25 @@ impl Message {
         self.place.accepted_at
     }
 
+    /// When the hub took the request as its asker sent it. Of a copy that the kit passed
+    /// to this host that is the time of the original, and [`Self::accepted_at`] the later
+    /// one of the copy; of any other record the two are the same. `None` for a copy whose
+    /// original's time was not kept: of a request that only reads, or passed by an earlier
+    /// kit or on a choice that an earlier kit wrote.
+    pub fn original_accepted_at(&self) -> Option<Time> {
+        match self.env.original.0 {
+            None if !self.env.passed => self.accepted_at(),
+            original => original,
+        }
+    }
+
+    /// Attach the time of the original to a copy, as the service does
+    /// ([`Self::original_accepted_at`]).
+    pub fn with_original_accepted_at(mut self, time: Time) -> Self {
+        self.env.original = OriginalTime(Some(time));
+        self
+    }
+
     /// Derive the subject and envelope from the same destination on both hubs.
     fn address_note(&mut self, target: NoteTarget<'_>) -> Result<String> {
         if !self.env.kind.starts_with("note.") || !is_kind(&self.env.kind) {
@@ -1087,6 +1120,7 @@ impl Draft {
             passed: false,
             origin: None,
             moves: 0,
+            original: OriginalTime::default(),
             until: None,
             reply: None,
             extra: Map::new(),
@@ -2484,6 +2518,11 @@ mod tests {
         assert_eq!(m.env.about.as_ref().unwrap().extra["later"], 1);
         let again = Message::decode(&m.encode(), Place::new(EVENTS, 4)).unwrap();
         assert_eq!(again, m);
+        // The hub knows its own record by it, and nothing of the time is sent.
+        let timed = m.clone().with_original_accepted_at(Time::UNIX_EPOCH);
+        assert_eq!(timed.original_accepted_at(), Some(Time::UNIX_EPOCH));
+        assert_eq!(timed, m);
+        assert_eq!(timed.encode(), m.encode());
         assert!(m.to_json()["env"]["time"] == "20261218T000000Z");
         assert!(Message::decode(b"{\"env\":{}}", Place::new(EVENTS, 1)).is_err());
         let mut three = m.to_json();
