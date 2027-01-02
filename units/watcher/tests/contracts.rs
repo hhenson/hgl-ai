@@ -61,21 +61,30 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&CONTRACTS[path]).unwrap()
 }
 
+fn service_rules() -> Value {
+    let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    for key in [
+        "not_run_wait",
+        "forge_aside",
+        "restart_hold",
+        "reboot_pending",
+        "schedule_missed",
+        "unbound_work",
+        "bound_after_task",
+        "handover",
+        "round_end_owed",
+    ] {
+        rules["stall_limits"][key] = json!("5m");
+    }
+    rules
+}
+
 /// The kit player checks consumed events and validates every published stall.
 #[tokio::test]
 async fn the_service() {
     let dir = staged();
     let unit = dir.path().join("unit.toml");
-    let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
-    rules["stall_limits"]["not_run_wait"] = json!("5m");
-    rules["stall_limits"]["forge_aside"] = json!("5m");
-    rules["stall_limits"]["restart_hold"] = json!("5m");
-    rules["stall_limits"]["reboot_pending"] = json!("5m");
-    rules["stall_limits"]["schedule_missed"] = json!("5m");
-    rules["stall_limits"]["unbound_work"] = json!("5m");
-    rules["stall_limits"]["bound_after_task"] = json!("5m");
-    rules["stall_limits"]["handover"] = json!("5m");
-    rules["stall_limits"]["round_end_owed"] = json!("5m");
+    let rules = service_rules();
     let hb = example("scheduler/doc.scheduler.heartbeat.v1.examples/ok/live.json");
     let host = example("state/doc.state.host.v1.examples/ok/draining.json");
     let pr = example("state/doc.state.pr.v1.examples/ok/gate-not-run.json");
@@ -231,18 +240,8 @@ async fn old_stall_events_are_byte_equal_plus_key_and_cleared_ends_them() {
     let now: chrono::DateTime<chrono::Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
     let clock = ScriptedClock::new(now);
     let mem = MemoryHub::new(Arc::new(clock.clone()));
-    let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
-    rules["stall_limits"]["not_run_wait"] = json!("5m");
-    rules["stall_limits"]["forge_aside"] = json!("5m");
-    rules["stall_limits"]["restart_hold"] = json!("5m");
-    rules["stall_limits"]["reboot_pending"] = json!("5m");
-    rules["stall_limits"]["schedule_missed"] = json!("5m");
-    rules["stall_limits"]["unbound_work"] = json!("5m");
-    rules["stall_limits"]["bound_after_task"] = json!("5m");
-    rules["stall_limits"]["handover"] = json!("5m");
-    rules["stall_limits"]["round_end_owed"] = json!("5m");
     mem.connect("rules")
-        .doc_create("doc.rules.rules", rules)
+        .doc_create("doc.rules.rules", service_rules())
         .await
         .unwrap();
     let sched = mem.connect("scheduler");

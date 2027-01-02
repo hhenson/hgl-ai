@@ -3124,22 +3124,14 @@ async fn cleared_event_survives_publish_failure_and_precedes_recurrence() {
     let mem = MemoryHub::new(Arc::new(clock.clone()));
     let hub = mem.connect("watcher");
     let stall = gate_stalls(&["20261220-110000-aaaaaa"], clock.now()).remove(0);
+    let one = std::slice::from_ref(&stall);
 
     // Round 1: stall opens and is published.
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(
-        publish_stalls(
-            &hub,
-            &mut l,
-            rev,
-            std::slice::from_ref(&stall),
-            clock.now(),
-            false
-        )
+    let sent = publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
         .await
-        .unwrap(),
-        1
-    );
+        .unwrap();
+    assert_eq!(sent, 1);
     let stall_id = l.active[&stall.key].event_id.clone();
 
     // Round 2: condition clears, but publishing `evt.watcher.cleared` fails.
@@ -3159,19 +3151,10 @@ async fn cleared_event_survives_publish_failure_and_precedes_recurrence() {
     // Round 3: condition recurs before the owed clear went out. The owed clear goes out
     // first under its original id and `at`, then the new stall is published.
     clock.advance(TimeDelta::minutes(5));
-    assert_eq!(
-        publish_stalls(
-            &hub,
-            &mut l,
-            rev,
-            std::slice::from_ref(&stall),
-            clock.now(),
-            false
-        )
+    let sent = publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
         .await
-        .unwrap(),
-        2
-    );
+        .unwrap();
+    assert_eq!(sent, 2);
     let (saved, _) = ledger::load(&hub).await.unwrap();
     assert!(saved.outbox.is_empty());
     let new_stall_id = saved.active[&stall.key].event_id.clone();
@@ -3230,59 +3213,42 @@ async fn cleared_tracks_last_stall_and_respects_scope_and_legacy_faults() {
     .await
     .unwrap();
 
-    // Out-of-scope round leaves `legacy:key` active and emits no cleared event.
-    let low = disk_stall(300, clock.now());
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(
-        ledger::publish_scoped(
+    // Out-of-scope rounds (low, then escalation to critical) leave `legacy:key` active
+    // and emit no cleared event.
+    let mut crit_id = String::new();
+    for free in [300, 50] {
+        let stall = disk_stall(free, clock.now());
+        let (mut l, rev) = ledger::load(&hub).await.unwrap();
+        let sent = ledger::publish_scoped(
             &hub,
             &mut l,
             rev,
-            std::slice::from_ref(&low),
+            std::slice::from_ref(&stall),
             clock.now(),
             false,
             |key| key.starts_with("disk:"),
         )
         .await
-        .unwrap(),
-        1
-    );
-    assert!(l.active.contains_key("legacy:key"));
-    assert!(published_cleared(&mem).is_empty());
-
-    // Escalate disk low -> critical: re-reports stall, no cleared event.
-    clock.advance(TimeDelta::minutes(1));
-    let crit = disk_stall(50, clock.now());
-    let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(
-        ledger::publish_scoped(
-            &hub,
-            &mut l,
-            rev,
-            std::slice::from_ref(&crit),
-            clock.now(),
-            false,
-            |key| key.starts_with("disk:"),
-        )
-        .await
-        .unwrap(),
-        1
-    );
-    let crit_id = l.active[&crit.key].event_id.clone();
-    assert!(published_cleared(&mem).is_empty());
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert!(l.active.contains_key("legacy:key"));
+        assert!(published_cleared(&mem).is_empty());
+        crit_id = l.active[&stall.key].event_id.clone();
+        clock.advance(TimeDelta::minutes(1));
+    }
 
     // Full-scope clear removes both `disk:host-a` (naming `crit_id`) and `legacy:key`.
-    clock.advance(TimeDelta::minutes(1));
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
-    assert_eq!(
-        publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
-            .await
-            .unwrap(),
-        2
-    );
+    let sent = publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+        .await
+        .unwrap();
+    assert_eq!(sent, 2);
     let cleared = published_cleared(&mem);
     assert_eq!(cleared.len(), 2);
-    let disk_clear = cleared.iter().find(|m| m.body["key"] == crit.key).unwrap();
+    let disk_clear = cleared
+        .iter()
+        .find(|m| m.body["key"] == "disk:host-a")
+        .unwrap();
     assert_eq!(disk_clear.body["event"], crit_id);
     assert_eq!(disk_clear.env.about, None);
     let legacy_clear = cleared
