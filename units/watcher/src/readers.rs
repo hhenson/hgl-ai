@@ -278,7 +278,7 @@ mod tests {
                 assert!(events.is_empty());
             } else {
                 assert_eq!(events.len(), 2);
-                assert!(events.iter().all(|m| m.env.v == 9));
+                assert!(events.iter().all(|m| m.env.v == 10));
                 assert!(
                     events
                         .iter()

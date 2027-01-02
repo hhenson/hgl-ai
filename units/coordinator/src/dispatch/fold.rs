@@ -427,7 +427,9 @@ impl Handling<'_> {
             boxed(|| self.main_result(hub, m)).await?;
             return Ok(Handled::Done);
         }
-        if m.env.kind == "evt.rules.changed" {
+        if let Fact::Rules(changed) = &fact
+            && touch::affects_seat(changed)
+        {
             boxed(|| self.main_failures(hub)).await?;
         }
         let mut touched = touch::touched(m, &fact);
@@ -456,7 +458,13 @@ impl Handling<'_> {
             // Whatever a wait has missed is found here.
             boxed(|| self.wake_waiting(hub, None, m.place.seq)).await?;
         }
-        boxed(|| self.triage(hub, m)).await?;
+        let run_triage = match &fact {
+            Fact::Rules(changed) => touch::affects_triage(changed),
+            _ => true,
+        };
+        if run_triage {
+            boxed(|| self.triage(hub, m)).await?;
+        }
         boxed(|| self.refill(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             boxed(|| self.step_again(hub, task, m.place.seq)).await?;
@@ -485,6 +493,24 @@ impl Handling<'_> {
         }
         if let Fact::HelperAsked(ask) = &fact {
             boxed(|| self.helper_asked(hub, m.place.seq, ask)).await?;
+            return Ok(Handled::Done);
+        }
+        if let Fact::Rules(changed) = &fact {
+            let mut keys = touch::rule_keys(changed);
+            if keys.is_empty() {
+                return Ok(Handled::Done);
+            }
+            let owed = self.has_owed().await;
+            if owed {
+                keys.extend(self.owed().await.keys().iter().cloned());
+            }
+            let selected = boxed(|| self.route_waiters(hub, m.place.seq, &keys, None)).await?;
+            if owed || self.room_needed(hub, &selected).await? {
+                boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
+            }
+            if owed {
+                self.looked().await;
+            }
             return Ok(Handled::Done);
         }
         // A review that waits for the login alone is not listed, so the sign-in
@@ -526,11 +552,10 @@ impl Handling<'_> {
             Err(why) => return Ok(Handled::Refused(why.into())),
         };
         touch::located(&mut touched, m, &fact, task.as_ref());
-        let rules = matches!(fact, Fact::Rules);
         if !names_main {
             boxed(|| self.release_group(hub, m, &fact)).await?;
         }
-        if rules || names_main {
+        if names_main {
             let status = status::Status::of(&fact);
             if let Some(write) = &mut main {
                 write.save(hub).await?;
@@ -622,8 +647,6 @@ impl Handling<'_> {
             }
             let look = match repo.filter(|_| closing.is_none()) {
                 Some(repo) => Look::repo(repo),
-                // This look serves what ended before it too.
-                None if rules => Look::of_rules(m).and(self.owed().await),
                 None => Look::all(),
             }
             .touched(touched);
@@ -635,12 +658,9 @@ impl Handling<'_> {
             if let Some(task) = task.as_ref().filter(|_| landed) {
                 boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
             }
-            // An end makes room, and so can other rules.
-            if rules || began {
-                boxed(|| self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
-            }
-            if rules {
-                self.looked().await;
+            // An end makes room.
+            if began {
+                boxed(|| self.offer_room(hub, m.place.seq, false, None)).await?;
             }
             return Ok(result);
         }
@@ -1189,7 +1209,7 @@ impl Handling<'_> {
             }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
-            Fact::Rules
+            Fact::Rules(_)
             | Fact::Limited(_)
             | Fact::Allowance
             | Fact::Reading(_)

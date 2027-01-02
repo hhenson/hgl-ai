@@ -188,7 +188,7 @@ impl Handling<'_> {
         // Other releases must wake every waiter, even on redelivery after
         // a cut between saving the evidence and routing the last task.
         if m.env.kind != "evt.lander.landed" {
-            self.route_waiters(hub, (repo, pr), &events, m.place.seq)
+            self.route_group_waiters(hub, (repo, pr), &events, m.place.seq)
                 .await?;
         }
         Ok(())
@@ -204,13 +204,13 @@ impl Handling<'_> {
     ) -> Result<()> {
         let key = Releases::key(repo, pr)?;
         if let Some((events, _)) = crate::evidence::recover::<Releases>(hub, &key).await? {
-            self.route_waiters(hub, (repo, pr), &events, trigger)
+            self.route_group_waiters(hub, (repo, pr), &events, trigger)
                 .await?;
         }
         Ok(())
     }
 
-    async fn route_waiters(
+    async fn route_group_waiters(
         &self,
         hub: &dyn Hub,
         (repo, pr): (&str, u64),

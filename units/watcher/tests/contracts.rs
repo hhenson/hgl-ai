@@ -4,13 +4,20 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use hgl_ai_kit::testing::{
-    contract,
-    hub_process::OwnedDir,
-    player::{Fixtures, Player, UnitToml},
-    schema::Schemas,
+use chrono::TimeDelta;
+use hgl_ai_kit::{
+    Clock, Draft, Handled, Hub,
+    clock::{ScriptedClock, utc_stamp},
+    hub::memory::MemoryHub,
+    testing::{
+        contract,
+        hub_process::OwnedDir,
+        player::{Fixtures, Player, UnitToml},
+        schema::Schemas,
+    },
 };
 use hgl_ai_watcher::{command, schema, service, way};
 use serde_json::{Value, json};
@@ -54,21 +61,30 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&CONTRACTS[path]).unwrap()
 }
 
+fn service_rules() -> Value {
+    let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    for key in [
+        "not_run_wait",
+        "forge_aside",
+        "restart_hold",
+        "reboot_pending",
+        "schedule_missed",
+        "unbound_work",
+        "bound_after_task",
+        "handover",
+        "round_end_owed",
+    ] {
+        rules["stall_limits"][key] = json!("5m");
+    }
+    rules
+}
+
 /// The kit player checks consumed events and validates every published stall.
 #[tokio::test]
 async fn the_service() {
     let dir = staged();
     let unit = dir.path().join("unit.toml");
-    let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
-    rules["stall_limits"]["not_run_wait"] = json!("5m");
-    rules["stall_limits"]["forge_aside"] = json!("5m");
-    rules["stall_limits"]["restart_hold"] = json!("5m");
-    rules["stall_limits"]["reboot_pending"] = json!("5m");
-    rules["stall_limits"]["schedule_missed"] = json!("5m");
-    rules["stall_limits"]["unbound_work"] = json!("5m");
-    rules["stall_limits"]["bound_after_task"] = json!("5m");
-    rules["stall_limits"]["handover"] = json!("5m");
-    rules["stall_limits"]["round_end_owed"] = json!("5m");
+    let rules = service_rules();
     let hb = example("scheduler/doc.scheduler.heartbeat.v1.examples/ok/live.json");
     let host = example("state/doc.state.host.v1.examples/ok/draining.json");
     let pr = example("state/doc.state.pr.v1.examples/ok/gate-not-run.json");
@@ -157,17 +173,10 @@ async fn a_check_reads_the_host_examples_of_v1_and_v2_under_one_key() {
     assert_eq!(overlaps, BAD_V2_GOOD_V1.map(str::to_owned).into());
 }
 
-/// The examples of each provided stall version pass or fail the embedded schema checker as
-/// marked. Each `ok` one of an older version passes v9 too, which the watcher writes for
-/// every kind.
+/// The examples of each provided contract pass or fail the embedded schema checker as marked.
 #[test]
-fn the_stall_examples_match_the_embedded_schema() {
-    for id in [
-        "evt.watcher.stall.v2",
-        "evt.watcher.stall.v4",
-        "evt.watcher.stall.v6",
-        "evt.watcher.stall.v9",
-    ] {
+fn the_provided_examples_match_the_embedded_schema() {
+    for id in ["evt.watcher.stall.v10", "evt.watcher.cleared.v1"] {
         let (mut ok, mut bad) = (0, 0);
         for (name, text) in CONTRACTS.iter() {
             let Some(rest) = name.strip_prefix(&format!("watcher/{id}.examples/")) else {
@@ -177,7 +186,6 @@ fn the_stall_examples_match_the_embedded_schema() {
             let body = &value["body"];
             if rest.starts_with("ok/") {
                 assert!(schema::accepts(id, body), "{name}");
-                assert!(schema::accepts("evt.watcher.stall.v9", body), "{name}");
                 ok += 1;
             } else if rest.starts_with("bad/") {
                 assert!(!schema::accepts(id, body), "{name}");
@@ -186,6 +194,205 @@ fn the_stall_examples_match_the_embedded_schema() {
         }
         assert!(ok > 0 && bad > 0, "{id}");
     }
+}
+
+/// Every v9 stall example is byte-equal to a valid v10 event once `key` is added, and the
+/// live watcher publishes v10 stalls (v9 fields byte-equal plus `key`) followed by matching
+/// `evt.watcher.cleared.v1` events when an incident ends.
+#[tokio::test]
+async fn old_stall_events_are_byte_equal_plus_key_and_cleared_ends_them() {
+    // 1. Every v9 ok example becomes a valid v10 body by adding `key` alone; stripping `key`
+    //    recovers the exact original bytes.
+    let mut checked_v9 = 0;
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v9.examples/ok/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        let old_body = &value["body"];
+        assert!(schema::accepts("evt.watcher.stall.v9", old_body), "{name}");
+        assert!(
+            !schema::accepts("evt.watcher.stall.v10", old_body),
+            "{name}"
+        );
+        let mut with_key = old_body.clone();
+        with_key
+            .as_object_mut()
+            .unwrap()
+            .insert("key".into(), json!(format!("example:{rest}")));
+        assert!(
+            schema::accepts("evt.watcher.stall.v10", &with_key),
+            "{name}"
+        );
+        let mut stripped = with_key;
+        stripped.as_object_mut().unwrap().remove("key");
+        assert_eq!(
+            serde_json::to_vec(&stripped).unwrap(),
+            serde_json::to_vec(old_body).unwrap(),
+            "{name}"
+        );
+        checked_v9 += 1;
+    }
+    assert!(checked_v9 > 0);
+
+    // 2. Live watcher service: publishes v10 stalls (each v9-valid once `key` is removed)
+    //    and publishes matching `evt.watcher.cleared.v1` when an incident ends.
+    let now: chrono::DateTime<chrono::Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+    let clock = ScriptedClock::new(now);
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    mem.connect("rules")
+        .doc_create("doc.rules.rules", service_rules())
+        .await
+        .unwrap();
+    let sched = mem.connect("scheduler");
+    let hb_rev = sched
+        .doc_create(
+            "doc.scheduler.heartbeat",
+            example("scheduler/doc.scheduler.heartbeat.v1.examples/ok/live.json"),
+        )
+        .await
+        .unwrap();
+    let state = mem.connect("state");
+    state
+        .doc_create(
+            "doc.state.host.build-1",
+            example("state/doc.state.host.v1.examples/ok/draining.json"),
+        )
+        .await
+        .unwrap();
+    let pr_rev = state
+        .doc_create(
+            "doc.state.pr.demo.2420",
+            example("state/doc.state.pr.v1.examples/ok/gate-not-run.json"),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.seat.impl-1",
+            example("state/doc.state.seat.v2.examples/ok/waits-build-not-run.json"),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.seat.worker.impl.demo.2448",
+            example("state/doc.state.seat.v2.examples/ok/v3-worker-cleared.json"),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.task.demo.2399",
+            example("state/doc.state.task.v1.examples/ok/ready.json"),
+        )
+        .await
+        .unwrap();
+    state
+        .doc_create(
+            "doc.state.unit.forge",
+            example("state/doc.state.unit.v1.examples/ok/one-aside.json"),
+        )
+        .await
+        .unwrap();
+
+    let mut running = service::start(Arc::new(mem.connect("watcher")))
+        .await
+        .unwrap();
+    let send_tick = |seq: u64, id: &str| {
+        let now = clock.now();
+        let body = json!({
+            "schedule": "watch",
+            "seq": seq,
+            "due": utc_stamp(now),
+            "not_after": utc_stamp(now + TimeDelta::minutes(5)),
+        });
+        Draft::new("evt.scheduler.tick", body).id(id)
+    };
+    sched.publish(send_tick(1, "tick-1")).await.unwrap();
+    let seen = running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "tick-1"))
+        .await;
+    assert!(
+        seen.handled
+            .iter()
+            .any(|(_, id, h)| id == "tick-1" && *h == Handled::Done)
+    );
+
+    let stalls: Vec<_> = mem
+        .stored()
+        .into_iter()
+        .filter(|m| m.subject == "evt.watcher.stall")
+        .map(|m| m.decode().unwrap())
+        .collect();
+    assert!(!stalls.is_empty());
+    for msg in &stalls {
+        assert_eq!(msg.env.v, 10);
+        assert!(
+            schema::accepts("evt.watcher.stall.v10", &msg.body),
+            "{}",
+            msg.body
+        );
+        assert!(msg.body["key"].as_str().is_some_and(|k| !k.is_empty()));
+        let mut without_key = msg.body.clone();
+        without_key.as_object_mut().unwrap().remove("key");
+        assert!(
+            schema::accepts("evt.watcher.stall.v9", &without_key),
+            "removing key should leave a valid v9 body: {}",
+            msg.body
+        );
+    }
+
+    // Clear the gate not-run PR (which has `about`) and refresh the heartbeat.
+    let gate_stall = stalls
+        .iter()
+        .find(|m| m.body["kind"] == "not_run_wait" && m.body["target"] == "gate")
+        .expect("gate stall published");
+    state
+        .doc_delete("doc.state.pr.demo.2420", pr_rev)
+        .await
+        .unwrap();
+    clock.advance(TimeDelta::minutes(1));
+    let mut fresh_hb = example("scheduler/doc.scheduler.heartbeat.v1.examples/ok/live.json");
+    fresh_hb["at"] = json!(utc_stamp(clock.now()));
+    sched
+        .doc_update("doc.scheduler.heartbeat", fresh_hb, hb_rev)
+        .await
+        .unwrap();
+
+    sched.publish(send_tick(2, "tick-2")).await.unwrap();
+    let seen = running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "tick-2"))
+        .await;
+    assert!(
+        seen.handled
+            .iter()
+            .any(|(_, id, h)| id == "tick-2" && *h == Handled::Done)
+    );
+    running.stop().await.unwrap();
+
+    let cleared: Vec<_> = mem
+        .stored()
+        .into_iter()
+        .filter(|m| m.subject == "evt.watcher.cleared")
+        .map(|m| m.decode().unwrap())
+        .collect();
+    assert!(!cleared.is_empty());
+    for msg in &cleared {
+        assert_eq!(msg.env.v, 1);
+        assert!(
+            schema::accepts("evt.watcher.cleared.v1", &msg.body),
+            "{}",
+            msg.body
+        );
+    }
+    let gate_cleared = cleared
+        .iter()
+        .find(|m| m.body["key"] == gate_stall.body["key"])
+        .expect("cleared event for gate stall");
+    assert_eq!(gate_cleared.body["event"], gate_stall.env.id);
+    assert_eq!(gate_cleared.body["at"], utc_stamp(clock.now()));
+    assert_eq!(gate_cleared.env.about, gate_stall.env.about);
 }
 
 #[test]
