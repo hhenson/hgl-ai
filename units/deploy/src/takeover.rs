@@ -6,29 +6,17 @@ use super::*;
 /// other unit the field counts where it is there.
 pub(crate) const UNITS: &[&str] = &["state"];
 
-/// How the detail of an OK check begins while a process without the field waits for the
-/// writer's lease.
+/// How the detail of an OK check begins that tells a person how far a standby is. It proves
+/// nothing.
 const STANDBY: &str = "standby: ";
-
-/// What a healthy answer says of the takeover.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Word {
-    /// `standby` is true: it has not taken over, whatever became of the old process.
-    Waits,
-    /// It has no such field, and a check says that it stands by.
-    WaitsByText,
-    /// `standby` is false.
-    Took,
-    /// Nothing.
-    Nothing,
-}
 
 /// A healthy answer of the process to verify.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Answer {
     /// Empty where the answer does not say.
     pub process: String,
-    pub word: Word,
+    /// The field of `health.v1`. Only false proves that the process took over.
+    pub standby: Option<bool>,
     /// The same for a person.
     pub says: String,
 }
@@ -39,35 +27,17 @@ impl Answer {
             .filter(|check| check["level"] == "ok")
             .map(|check| string(&check["detail"]))
             .find(|detail| detail.starts_with(STANDBY));
-        let (word, plain) = match (health["standby"].as_bool(), text) {
-            (Some(true), _) => (Word::Waits, "stands by"),
-            (Some(false), _) => (Word::Took, "has taken over"),
-            (None, Some(_)) => (Word::WaitsByText, ""),
-            (None, None) => (Word::Nothing, "does not say whether it has taken over"),
+        let standby = health["standby"].as_bool();
+        let says = match standby {
+            Some(true) => text.unwrap_or("stands by"),
+            Some(false) => "has taken over",
+            None => "does not say whether it has taken over",
         };
-        let text = text.filter(|_| word != Word::Took);
         Self {
             process: string(&health["id"]).into(),
-            word,
-            says: hgl_ai_kit::redact::single_line(text.unwrap_or(plain), 110),
+            standby,
+            says: hgl_ai_kit::redact::single_line(says, 110),
         }
-    }
-
-    /// It has the field.
-    pub(crate) fn tells(&self) -> bool {
-        matches!(self.word, Word::Waits | Word::Took)
-    }
-
-    /// It says that it stands by.
-    pub(crate) fn waits(&self) -> bool {
-        matches!(self.word, Word::Waits | Word::WaitsByText)
-    }
-
-    /// The process holds what it needs. One that was put back (`before`) can be of a version
-    /// from before the field, which then can never say it: there it is enough that its text
-    /// no longer says that it stands by.
-    pub(crate) fn took_over(&self, before: bool) -> bool {
-        self.word == Word::Took || (before && self.word == Word::Nothing)
     }
 }
 
@@ -117,14 +87,15 @@ impl Takeover {
         }
     }
 
-    /// Take the next look: a healthy process that is not known to serve, or none. `failed` is what
-    /// the old process says of its last handoff. An error is why the wait is over without a
-    /// takeover.
+    /// Take the next look: a healthy process that is not known to serve, or none. `failed` is
+    /// what the old process says of its last handoff. An error is why the wait is over without
+    /// a takeover. The times are that of the answer and that of now, which is later where the
+    /// old process was asked too.
     pub(crate) fn look(
         &mut self,
         standby: Option<&Answer>,
         failed: Option<String>,
-        now_us: i64,
+        [seen_us, now_us]: [i64; 2],
         limits: &limits::Limits,
     ) -> Result<(), String> {
         let mut says = "no healthy answer";
@@ -133,7 +104,7 @@ impl Takeover {
                 self.fails("the new process started again".into());
                 self.process.clone_from(&standby.process);
             }
-            self.answered_us = now_us;
+            self.answered_us = seen_us;
             self.says.clone_from(&standby.says);
             says = &standby.says;
         }
@@ -182,7 +153,7 @@ mod tests {
     const SECOND: i64 = 1_000_000;
 
     fn standby(process: &str) -> Answer {
-        let health = json!({"id":process,"checks":[
+        let health = json!({"id":process,"standby":true,"checks":[
             {"name":"settings","level":"ok"},
             {"name":"picture","level":"ok","detail":"standby: reading"},
         ]});
@@ -190,56 +161,43 @@ mod tests {
     }
 
     #[test]
-    fn only_a_process_that_waits_for_a_handoff_stands_by() {
-        let waits = standby("new");
-        assert_eq!(
-            (waits.word, waits.says.as_str()),
-            (Word::WaitsByText, "standby: reading")
-        );
+    fn the_text_of_a_check_is_no_word_on_the_takeover() {
         for check in [
             // A bridge, a builder or a forge adaptor: its old process only ends its work.
             json!({"name":"standby","level":"ok","detail":"no work until the other bridge ends"}),
             json!({"name":"picture","level":"ok","detail":"history read"}),
-            json!({"name":"picture","level":"warn","detail":"standby: reading"}),
+            json!({"name":"picture","level":"ok","detail":"standby: reading"}),
             json!({"name":"picture","level":"ok"}),
         ] {
             let health = json!({"id":"new","checks":[check]});
-            assert_eq!(Answer::of(&health).word, Word::Nothing, "{health}");
+            assert_eq!(Answer::of(&health).standby, None, "{health}");
         }
     }
 
-    /// hgl-ai#8676: no text is read where the field is there.
     #[test]
-    fn the_field_decides_before_the_text_of_a_check() {
+    fn a_standby_is_shown_with_how_far_it_is() {
         let reading = json!({"name":"picture","level":"ok","detail":"standby: reading"});
-        for (field, checks, word, says) in [
-            (true, json!([]), Word::Waits, "stands by"),
-            (true, json!([reading]), Word::Waits, "standby: reading"),
-            (false, json!([reading]), Word::Took, "has taken over"),
+        for (field, checks, says) in [
+            (true, json!([]), "stands by"),
+            (true, json!([reading]), "standby: reading"),
+            (false, json!([reading]), "has taken over"),
         ] {
             let answer = Answer::of(&json!({"id":"new","standby":field,"checks":checks}));
-            assert_eq!((answer.word, answer.says.as_str()), (word, says));
+            assert_eq!((answer.standby, answer.says.as_str()), (Some(field), says));
         }
     }
 
+    /// hgl-ai#8557: the limit counts at the end of the look, and the health from its answer.
     #[test]
-    fn only_a_version_from_before_the_field_may_leave_it_out() {
-        let of = |word| Answer {
-            word,
-            ..standby("new")
-        };
-        for (word, new, before) in [
-            (Word::Took, true, true),
-            (Word::Nothing, false, true),
-            (Word::WaitsByText, false, false),
-            (Word::Waits, false, false),
-        ] {
-            let answer = of(word);
-            assert_eq!(
-                (answer.took_over(false), answer.took_over(true)),
-                (new, before)
-            );
-        }
+    fn a_look_that_outlasts_the_limit_ends_the_wait() {
+        let limits = limits::Limits::default();
+        let most = limits.takeover_seconds as i64 * SECOND;
+        let mut wait = Takeover::new(&standby("new"), 0);
+        wait.look(Some(&standby("new")), None, [most - 2, most - 1], &limits)
+            .unwrap();
+        assert_eq!(wait.answered_us, most - 2);
+        wait.look(Some(&standby("new")), None, [most - 1, most], &limits)
+            .unwrap_err();
     }
 
     #[test]
@@ -247,10 +205,10 @@ mod tests {
         let limits = limits::Limits::default();
         let most = limits.takeover_seconds as i64 * SECOND;
         let mut wait = Takeover::new(&standby("new"), 0);
-        wait.look(Some(&standby("new")), None, most - 1, &limits)
+        wait.look(Some(&standby("new")), None, [most - 1; 2], &limits)
             .unwrap();
         assert_eq!(wait.shown, "waits to take over: standby: reading");
-        let why = wait.look(Some(&standby("new")), None, most, &limits);
+        let why = wait.look(Some(&standby("new")), None, [most; 2], &limits);
         let why = why.unwrap_err();
         assert!(
             why.contains("(takeover_seconds): standby: reading"),
@@ -263,7 +221,7 @@ mod tests {
         let limits = limits::Limits::default();
         let mut wait = Takeover::new(&standby("new"), 0);
         for at in [1, 2] {
-            wait.look(Some(&standby("again")), None, at * SECOND, &limits)
+            wait.look(Some(&standby("again")), None, [at * SECOND; 2], &limits)
                 .unwrap();
             assert!(
                 wait.shown
@@ -277,15 +235,15 @@ mod tests {
         let limits = limits::Limits::default();
         let most = limits.health_seconds as i64 * SECOND;
         let mut wait = Takeover::new(&standby("new"), 0);
-        wait.look(Some(&standby("new")), None, 10 * SECOND, &limits)
+        wait.look(Some(&standby("new")), None, [10 * SECOND; 2], &limits)
             .unwrap();
         // It counts from the last healthy answer.
-        wait.look(None, None, most, &limits).unwrap();
+        wait.look(None, None, [most; 2], &limits).unwrap();
         assert!(wait.shown.contains("no healthy answer"), "{}", wait.shown);
-        wait.look(None, None, 10 * SECOND + most, &limits)
+        wait.look(None, None, [10 * SECOND + most; 2], &limits)
             .unwrap_err();
         // The clock was set back.
-        wait.look(None, None, 0, &limits).unwrap();
+        wait.look(None, None, [0; 2], &limits).unwrap();
     }
 
     /// The reader stays healthy, and only the old process knows that its wait was over.
@@ -299,9 +257,10 @@ mod tests {
         assert_eq!(failed.as_deref(), Some(why));
         let (limits, new) = (limits::Limits::default(), standby("new"));
         let mut wait = Takeover::new(&new, 0);
-        wait.look(Some(&new), failed, SECOND, &limits).unwrap();
+        wait.look(Some(&new), failed, [SECOND; 2], &limits).unwrap();
         // It stays shown while the next try runs.
-        wait.look(Some(&new), None, 2 * SECOND, &limits).unwrap();
+        wait.look(Some(&new), None, [2 * SECOND; 2], &limits)
+            .unwrap();
         let shown = format!("waits to take over: standby: reading, last handoff failed: {why}");
         assert_eq!(wait.shown, shown);
     }
@@ -310,12 +269,14 @@ mod tests {
     fn the_longest_reason_fits_a_pin_and_keeps_why_the_handoff_failed() {
         let long = format!("standby: {}", "\u{e9}".repeat(300));
         let check = json!({"name":"picture","level":"ok","detail":long});
-        let long = Answer::of(&json!({"id":"new","checks":[check]}));
+        let long = Answer::of(&json!({"id":"new","standby":true,"checks":[check]}));
         let limits = limits::Limits::default();
         let mut wait = Takeover::new(&long, 0);
         let most = limits.takeover_seconds as i64 * SECOND;
         let failed = Some("the new process started again".into());
-        let why = wait.look(Some(&long), failed, most, &limits).unwrap_err();
+        let why = wait
+            .look(Some(&long), failed, [most; 2], &limits)
+            .unwrap_err();
         for who in ["the new version", "the version put back"] {
             let reason = reason(who, &why);
             assert!(reason.len() <= 200, "{} {reason}", reason.len());

@@ -12,6 +12,8 @@ struct Answer {
     standby: Option<bool>,
     /// Another process of the new version starts just before this answer.
     starts: Option<&'static str>,
+    /// How many seconds it takes.
+    takes: i64,
 }
 const fn says(id: &'static str, ok: bool) -> Answer {
     Answer {
@@ -20,13 +22,14 @@ const fn says(id: &'static str, ok: bool) -> Answer {
         detail: None,
         standby: None,
         starts: None,
+        takes: 0,
     }
 }
 /// As state answers beside the one that it replaces.
 const fn stands_by(id: &'static str) -> Answer {
     Answer {
         detail: Some("standby: reading"),
-        ..says(id, true)
+        ..field(id, true)
     }
 }
 /// As one answers that has the field.
@@ -77,6 +80,9 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
             let a = &answers[asked.min(answers.len() - 1)];
             if let Some(id) = a.starts {
                 up(f, id, MAIN).await;
+            }
+            if let Some((_, clock)) = f.memory.as_ref().filter(|_| a.takes > 0) {
+                clock.advance(chrono::Duration::seconds(a.takes));
             }
             let name = if a.ok { "healthy" } else { "a-failed-check" };
             let mut health = example(&format!("common/health.v1.examples/ok/{name}"));
@@ -1013,9 +1019,9 @@ async fn a_replacement_ends_the_wait_only_with_an_answer_of_its_own_wait() {
 }
 
 /// hgl-ai#8676: the old process serves on after a roll-back too, so an answer without an ID
-/// can be its own. A version from before the field is done once it no longer stands by.
+/// can be its own. And one that leaves the field out proves nothing here either.
 #[tokio::test(start_paused = true)]
-async fn a_version_put_back_is_known_by_its_id_and_may_be_from_before_the_field() {
+async fn a_version_put_back_proves_its_takeover_by_its_id_and_the_field() {
     let (f, running) = memory().await;
     let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[says("new", false)]).await;
@@ -1028,7 +1034,10 @@ async fn a_version_put_back_is_known_by_its_id_and_may_be_from_before_the_field(
     apply(&f, &p, &local, &[nameless, stands_by("restored")]).await;
     assert_eq!(state(&f).await, "restoring");
     let p = later(&f, 10).await;
-    let answers = [says("restored", true)];
+    apply(&f, &p, &local, &[says("restored", true)]).await;
+    assert_eq!(state(&f).await, "restoring");
+    let p = later(&f, 10).await;
+    let answers = [field("restored", false)];
     tokio::join!(
         apply(&f, &p, &local, &answers),
         f.answer("rules", PIN, json!({"changed":1}))
@@ -1052,26 +1061,54 @@ async fn a_broken_unit_is_repaired_only_by_a_process_that_took_over() {
         ends::asked(&f, &mut running, "e1", flight).await;
         let p = f.tick().await;
         if takes_over {
-            apply(&f, &p, &local, &[stands_by("restored")]).await;
-            f.tick().await;
-            let refused = ends::outcome(&f, &mut running, "e1", flight).await;
-            let why = refused["refusal"].as_str().unwrap();
-            assert!(
-                why.contains("has not taken over: standby: reading"),
-                "{why}"
-            );
-            ends::asked(&f, &mut running, "e2", flight).await;
+            // The same process says that it stands by, and then nothing of it.
+            let mut p = p;
+            for (answer, event, next, why) in [
+                (stands_by("restored"), "e1", "e2", "standby: reading"),
+                (says("restored", true), "e2", "e3", "does not say"),
+            ] {
+                apply(&f, &p, &local, &[answer]).await;
+                f.tick().await;
+                let refused = ends::outcome(&f, &mut running, event, flight).await;
+                let refusal = refused["refusal"].as_str().unwrap();
+                let why = format!("has not taken over: {why}");
+                assert!(refusal.contains(&why), "{refusal}");
+                ends::asked(&f, &mut running, next, flight).await;
+                p = f.tick().await;
+            }
         }
         let p = f.tick().await;
         let answers = [match takes_over {
             true => field("restored", false),
-            false => stands_by("restored"),
+            false => Answer {
+                standby: None,
+                ..stands_by("restored")
+            },
         }];
         tokio::join!(
             apply(&f, &p, &local, &answers),
             f.answer("rules", PIN, json!({"changed":1}))
         );
         assert_eq!(state(&f).await, "idle");
+        running.stop().await.unwrap();
+    }
+}
+
+/// hgl-ai#8557: the old process answers only after the limit. Nobody is signalled then.
+#[tokio::test(start_paused = true)]
+async fn a_question_to_the_old_process_that_outlasts_the_limit_ends_the_wait() {
+    for (takes, expected, again) in [(4, "verifying", 1), (5, "restoring", 0)] {
+        let (f, running) = memory().await;
+        let (p, local) = taking_over(&f).await;
+        apply(&f, &p, &local, &[stands_by("new")]).await;
+        let p = later(&f, 10_795).await;
+        let old = Answer {
+            takes,
+            ..says("old", true)
+        };
+        apply(&f, &p, &local, &[stands_by("new"), old]).await;
+        assert_eq!(state(&f).await, expected);
+        assert_eq!(drains(&local), [1, again]);
         running.stop().await.unwrap();
     }
 }

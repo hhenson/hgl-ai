@@ -16,9 +16,9 @@ Only the process itself proves the takeover: `false`, in an answer from after th
 - The end of the old process is no proof: after a crash its lease has still to expire.
 
 This holds for state, and for any unit that answers with the field.
-Of state, an answer without the field proves nothing.
-So a roll to a version of state from before the field (hgl-ai#8690, hgl-ai#8691) is taken back after `takeover_seconds`.
-A version put back may be from before it, and could then never prove it. Of that one it is enough that no check of level `ok` has a detail that begins with `standby: `, which state has until it holds the lease.
+Of state, an answer without the field proves nothing, in a roll, a roll-back and a repair.
+So a version of state from before the field (hgl-ai#8690, hgl-ai#8691) never ends its roll or its roll-back: install one with the field before this deploy.
+The text of a check is only shown.
 
 A bridge, a builder or a forge adaptor only waits for the end of the old one's work, and a scheduler for a lease that another host can hold for good.
 They leave the field out, and their roll is over after the drain.

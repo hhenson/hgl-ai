@@ -1035,7 +1035,7 @@ impl Deployer<'_, '_> {
         let healthy = self.healthy(&installed).await;
         if let Some(answer) = self.answer.take()
             && self.takes_over(Some(&answer))
-            && !answer.took_over(installed == base)
+            && answer.standby != Some(false)
         {
             return Ok(Err(format!(
                 "{stamp} is installed, but has not taken over: {}",
@@ -1339,7 +1339,7 @@ impl Deployer<'_, '_> {
     fn takes_over(&self, answer: Option<&Answer>) -> bool {
         self.local.takes_over(&self.flight.op().unit)
             || self.record.takeover.is_some()
-            || answer.is_some_and(Answer::tells)
+            || answer.is_some_and(|answer| answer.standby.is_some())
     }
 
     /// Ask for its health, and have the old process hand over if it stands by.
@@ -1358,7 +1358,7 @@ impl Deployer<'_, '_> {
             // From here on only this process can prove it, and only after the switch. That of
             // a roll is still to come. That of a roll-back is over.
             let wait = Takeover::new(first, self.now());
-            let took = first.took_over(false);
+            let took = first.standby == Some(false);
             if verifying {
                 self.drain().await?;
             }
@@ -1372,15 +1372,16 @@ impl Deployer<'_, '_> {
                 answer = self.answer.take();
             }
         }
-        let (now, limits) = (self.now(), self.store.host.limits.values);
+        let (seen, limits) = (self.now(), self.store.host.limits.values);
         let late = self.takeover_left().is_some_and(|left| left.is_zero());
         let mut failed = self.failed_handoff.lock().unwrap().take();
-        let before = self.put_back(image);
         let Some(wait) = &self.record.takeover else {
             return Ok(Look::Waits);
         };
         let proved = answer.as_ref().is_some_and(|answer| {
-            !answer.process.is_empty() && answer.process == wait.process && answer.took_over(before)
+            !answer.process.is_empty()
+                && answer.process == wait.process
+                && answer.standby == Some(false)
         });
         if healthy == Some(true) && proved && !late {
             if let Some(why) = failed {
@@ -1388,13 +1389,15 @@ impl Deployer<'_, '_> {
             }
             return Ok(Look::Serves);
         }
-        let stands_by = answer.as_ref().filter(|answer| answer.waits());
+        let stands_by = answer
+            .as_ref()
+            .filter(|answer| answer.standby == Some(true));
         if let Some(answer) = stands_by.filter(|_| failed.is_none() && !late) {
             failed = self.hear_old(&answer.process).await;
         }
-        let asks = stands_by.is_some();
+        let (asks, now) = (stands_by.is_some(), self.now());
         let wait = self.record.takeover.as_mut().expect("it waits");
-        if let Err(why) = wait.look(answer.as_ref(), failed, now, &limits) {
+        if let Err(why) = wait.look(answer.as_ref(), failed, [seen, now], &limits) {
             return Ok(Look::Failed(Some(why)));
         }
         // One that is asked already does nothing more. One whose handoff failed serves on
