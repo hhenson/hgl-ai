@@ -182,9 +182,15 @@ impl Order {
     pub fn said(&self, a: &Asked, waiting: &[Asked], running: &[Asked], now: Time) -> fleet::Said {
         let mut said =
             fleet::rank::said(a, waiting, running, &self.hosts, self.rank_time(Some(now)));
+        let aged = matches!(
+            fleet::rank::rank(a, running, &self.hosts, self.rank_time(Some(now))),
+            fleet::Rank::Aged(_)
+        );
         if self.aged_zero {
-            said.rule = "waited 0 min or more, oldest first".into();
-            said.first_at = (a.asked_at != Time::MAX_UTC).then_some(a.asked_at);
+            if aged {
+                said.rule = "waited 0 min or more, oldest first".into();
+            }
+            said.first_at = None;
         }
         said
     }
@@ -286,8 +292,13 @@ mod tests {
         };
         let asked = asked("old", &rank, "demo", false);
         let said = zero.said(&asked, std::slice::from_ref(&asked), &[], at());
-        assert_eq!(said.first_at, rank.asked);
+        assert_eq!(said.first_at, None);
         assert_eq!(said.rule, "waited 0 min or more, oldest first");
+
+        let timeless = super::asked("timeless", &of("ready"), "demo", false);
+        let said = zero.said(&timeless, std::slice::from_ref(&timeless), &[], at());
+        assert_eq!(said.first_at, None);
+        assert_eq!(said.rule, "ready");
 
         for bad in [
             json!({"queue_wait_minutes": 1}),
