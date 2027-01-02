@@ -112,7 +112,7 @@ sequenceDiagram
     B->>B: note.SEAT arrives, hold and usage checked (doc.rules, doc.usage.account)
     B->>Ro: runs roles turn (turn request)
     Ro->>T: runs tree make (the task's tree, kept from the turn before)
-    opt assign, send-back without conflict.base (after #7324 unless about.head is superseded), or matched ready failure
+    opt assign, send-back without conflict.base (unless the branch has left its about.head), or matched ready failure
         Ro->>F: clean merge of origin's main (if [roles] merge_main)
     end
     Ro->>Se: runs the seat adaptor (run request, under cap)
@@ -210,9 +210,9 @@ sequenceDiagram
 - **The role brings `main` into the task's branch** (the architect, 2026-12-23,
   hgl-ai#3082). At the start of a turn that takes an assignment, a send-back without
   `conflict.base`, or a matched failure of a `ready` build or test, the role merges the tip
-  of origin's `main` when it has moved. Once hgl-ai#7324 lands, this excludes a send-back
-  whose `about.head` names a head the branch has left. A Ready build can be running at the
-  present head. A landing conflict carries its own `conflict.base`.
+  of origin's `main` when it has moved. This excludes a send-back whose
+  `about.head` names a head the branch has left (hgl-ai#7324). A Ready build can be
+  running at the present head. A landing conflict carries its own `conflict.base`.
   The prompt names the commit and the files both sides changed. For a `ready` build the
   role merges origin’s `main` again at the round end before pushing, so the build, Ready
   and review share a head. Other turns leave `main` alone, including the pass turn and
@@ -555,7 +555,10 @@ sequenceDiagram
 - A merge by the owner's own hand goes round the lander, by the owner's right on the
   forge. The lander records it as `evt.lander.landed`, marked as the owner's, so what
   follows a landing follows it too.
-- The [declared wait contract](../../contracts/README.md#what-a-blocked-task-waits-for) landed in #7239. Persistence in `doc.coordinator.waiting` and waking on landing await #7240.
+- In a repository that v3 serves, a blocked implementor, or a blocked reviewer with a
+  standing request, can name [what it waits for](../../contracts/README.md#what-a-blocked-task-waits-for).
+  The coordinator keeps that in `doc.coordinator.waiting.<repo>.<n>`, and starts the
+  worker again once every entry is over ([waits](../../units/coordinator/docs/waits.md)).
 - A landing clears the task's workers. Each gets its `landed` note, and the turn that the
   note starts runs no model: what the worker's handoff record holds for a context layer
   is sent on (workflow 13), the task's place on that host is removed, the session is
@@ -624,8 +627,10 @@ sequenceDiagram
   a landing touches one unit. One by an override can touch more: each is proven so, and
   they are rolled one at a time.
 - Deploy rolls what runs: services and commands, but for **install**, **integration**,
-  **console** and **release**, which a person renews. A change to **contracts** or the **kit**
-  has nothing to roll. It reaches a host inside the next unit built with it, so by a landing of that unit.
+  **console** and **release**, which a person renews. A change to **contracts**, the **kit**
+  or a library has nothing to roll. Its gate builds and tests the units that use it, also
+  through another library, and rolls none of them. It reaches a host inside the next unit built with it, so by a landing
+  of that unit, which is built with the kit and the libraries of its own commit (V4).
   [What a landing cannot roll out](#what-a-landing-cannot-roll-out) lists each such step.
 - A version that stops providing a contract is rolled only when no installed version of
   another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
@@ -669,7 +674,7 @@ The last column says what is missing, and decides nothing.
 | **A newer `install`** | The operator stages the reviewed build in the service login of each host. Root runs a reviewed copy for the steps that are root's. | It gives the rights on the hub, and its own list says which ones deploy may have given. A landed line could widen that list. | The list kept by root, apart from the program, so that a new version cannot widen it. |
 | **The `integration` unit** | Nobody yet: the tree has its contracts and no unit. The [install card](3-contracts.md#install) plans `install integration FILE`, as root. Until then `ci/v3-nightly.sh` runs the tier. | Its login has more rights than the tester's sandbox. | A helper of root's for that login, which takes only a proven order of deploy. |
 | **`console` and `release`** | Root, with `install console FILE` and `install release FILE`. | Each has a login of its own, with keys that no agent may reach. A helper that the hub's login may use would end that. | An agent of deploy in that login, which takes deploy's signed order and nothing else from the hub's login. |
-| **A fix in the kit or the contracts** | An author, with a landing of each unit that needs it. For an urgent fix the operator orders them. | A landing of the kit or the contracts names no unit, so nothing is rolled. A unit's version is the commit that last changed the unit. | A version that counts the kit and the contracts too, and a landing that names each unit built with them. |
+| **A fix in the kit, a library or the contracts** | An author, with a landing of each unit that needs it. For an urgent fix the operator orders them. | A landing of the kit, a library or the contracts names no unit, so nothing is rolled. A unit's version is the commit that last changed the unit. | A version that counts the kit, the libraries and the contracts too, and a landing that names each unit built with them. |
 | **A right beyond the unit's own** | A person, with `install apply`. The unit waits, and the others roll. | One landed line could else give an agent the operator's ways or the owner's word. | Nothing should, for those. A harmless request can join install's own list, by a newer `install`. |
 | **One more unit on a host** | Root makes its place: `install pairs FILE` on Linux, the script of `install mac-pairs` on a Mac. Then the operator stages the agent with the unit in its list and restarts it, on Linux after `install pair UNIT`. A new identity needs `install apply` first. Install refuses `slack` and `seat-kimi`: they are not in its list of units that deploy can roll. | The place, its helper and the sudo rule are root's, so that a new program cannot write what it is put back to. | One step of root's that makes the places of all units of the host's platform, and an agent that takes up a unit once its place is there. |
 | **What stands around a program:** its settings, its service definition, the host's own copy of `unit.toml`, deploy's helpers of root | The operator, with `install stage` and `install pair UNIT`. Root, for the helpers and for the definitions on a Mac. | A roll replaces the program alone. Deploy itself needs no staged `unit.toml` or `release.toml`: it takes both from the version's build record. The host's copy is another one: the front finds a unit's commands by it, and a roll leaves it as it was staged. | The host's copy renewed from the build record, and service definitions carried in the artifact. The settings and the helpers stay a person's. |
@@ -971,8 +976,8 @@ sequenceDiagram
   has the tests and the log of the one that was meant. The debugger may change code
   there. That host's builder compiles only what the debugger changed, and the tester
   runs the tests. The round end pushes to a probe branch of the task.
-- Apart from the implementor's checks in workflow 2, only a debugger runs a built
-  program in its turn, under the platform's debugger and **cap**.
+- Apart from the implementor's checks in workflow 2, only a debugger runs a program
+  built from a change in its turn, under the platform's debugger and **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and
   carries the change it proposes. The implementor decides and makes the fix, as `design/`
   has it.
@@ -1278,7 +1283,7 @@ sequenceDiagram
   the designer's layer. The designer reads a change to the architect's or to the core,
   as it reads a change to a contract (the owner, 2026-12-25, hgl-ai#2451). What the lander
   needs for it is a landing setting, as for every change: `signoff_paths` for the first
-  and `read_paths` for the second (to come: hgl-ai#5142 to #5145).
+  and `read_paths` for the second (hgl-ai#5142 to #5145).
 - **A worker distils through the architect.** A worker's handoff record has a part for
   what it would add to a layer: a pitfall, a convention that it had to find out. When
   the worker is cleared, its role sends those lines to the architect seat as a `distil`
@@ -1291,14 +1296,14 @@ sequenceDiagram
   bridge has that session forgotten when the turn ends. So a note that comes after the
   task has closed, or from a task that the architect never worked on, opens nothing
   again and leaves nothing to clear.
-- **The workers' lines come once a day** (hgl-ai#2451, question 8; to come:
-  hgl-ai#5110 and #5111, until then each note has a turn at once). The bridge keeps the
-  `distil` notes until the next tick of the schedule `distil`, and one turn takes all that
-  wait, 50 at most. The rest go into the turn after it. So a line that several workers sent
-  is seen as such, which is the best sign that it belongs in a layer. The turn opens one
-  task at most for a layer, and where one is open it comments there. A layer that cannot
-  be used is named with the reason, and the others go on. A turn that dies before it
-  opened a task runs once more.
+- **The workers' lines come once a day** (hgl-ai#2451, question 8; hgl-ai#5110, #5111).
+  Without the schedule each note has a turn at once. The bridge keeps the `distil` notes
+  until the next tick of the schedule `distil`, and one turn takes all that wait, 50 at
+  most. The rest go into the turn after it. So a line that several workers sent is seen
+  as such, which is the best sign that it belongs in a layer. The turn opens one task at
+  most for a layer, and where one is open it comments there. A layer that cannot be used
+  is named with the reason, and the others go on. A turn that dies before it opened a
+  task runs once more.
 - **The designer's layer is its own.** The designer is a control role of its own, so the
   rule of one layer for a role gives it one, and the architect another.
 - **A layer has a cap and a keeper,** stated at the head of its file. `checks layers`
@@ -1511,5 +1516,7 @@ sequenceDiagram
 A feature never adds a new crossing by itself. It is planned as: the contract that changes,
 the unit that provides it, the units that read it. Each is one change, gated alone, landed
 by workflow 5 and deployed by workflow 6. The contract lands first. The provider and the
-readers are then worked side by side. The [declared wait contract](../../contracts/README.md#what-a-blocked-task-waits-for) landed in #7239. Persistence in `doc.coordinator.waiting` and waking on landing await #7240.
+readers are then worked side by side. An implementor that is blocked on others of these
+changes can name them as [what it waits for](../../contracts/README.md#what-a-blocked-task-waits-for),
+and is started again when all of them have landed.
 See [the build and change unit](5-build-and-change.md).

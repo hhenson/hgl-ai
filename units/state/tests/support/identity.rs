@@ -310,19 +310,22 @@ async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
             assert_eq!(findings[0]["author"], "alex");
             assert_eq!(findings[0]["thread"], "502");
             assert!(states[last][key]["reviews"][0].get("findings").is_none());
-            // The edit is in the history of the task that the review is of.
-            if !named && !delayed {
-                // Before the last event, which is the deletion.
-                let place = if edit_first { last - 1 } else { last };
+            // All of them are in the history of the task that the review is of.
+            for (n, event) in events.iter().enumerate() {
+                let id = event["env"]["id"].as_str().unwrap();
+                if !id.starts_with("comment-") && !id.starts_with("review-") {
+                    continue;
+                }
                 let count = |issue: u64| {
                     let timeline = states[last].get(&format!("doc.state.timeline.demo.{issue}"));
                     let rows = timeline.and_then(|doc| doc["rows"].as_array());
                     rows.into_iter()
                         .flatten()
-                        .filter(|row| row["place"] == place)
+                        .filter(|row| row["place"] == n + 1)
                         .count()
                 };
-                assert_eq!([count(17), count(12), count(18)], [1, 0, 0], "{edit_first}");
+                let case = format!("{id} {pushed} {delayed} {edit_first} {named}");
+                assert_eq!([count(17), count(12), count(18)], [1, 0, 0], "{case}");
             }
             for state in &states[last - 1..] {
                 let pr = &state["doc.state.pr.demo.18"];

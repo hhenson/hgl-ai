@@ -228,7 +228,8 @@ end.
 `src/accounts.rs` publishes `evt.bridge.account` for each login of the
 effective login map — `[bridge.logins]` in `host.toml` overlaid with
 `<data_dir>/logins/<account>.toml` (`src/logins.rs`, hgl-ai#5684) — from its
-adaptor's `describe` and `usage --account NAME`. Each per-login file holds a
+adaptor's `describe` and `usage --account NAME`. Each per-login file, which the kit's
+`login_file` decodes for the bridge and install alike, holds a
 `[login]` table (`runtime`, `user`, `login_dir`) or `removed = true` (which
 removes a login that `host.toml` still names), so logins can be added, renewed
 or removed without touching `host.toml` or any other login (`install login`
@@ -449,7 +450,8 @@ It names `host`, the `roles` program and `data_dir` for the local seat lock
 and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
 No host file can set `played`, which answers a test's readings of a login in place
-of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
+of that program, `played_tree`, which answers for `hgl-ai tree`, `played_command`, which answers
+for each other command that the bridge starts, `played_user`, the user that it runs as, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
 `seat_alive_s` (600),
@@ -834,6 +836,17 @@ Before publishing Ready, a worker saves the current EVT tail in
 If the place is still open, the bridge handling `--over` takes it with
 `evt.bridge.fence` before replacing the binding. The fence says nothing
 about the turn's start or end. A Ready that won the place stays published.
+After each reservation the bridge reads again the run and the build that the
+Ready names in `tested`. Where one is of another head, was replaced or
+fenced, or has no valid record, the Ready is refused with the reason. So it
+is where the run is no clean release pass of a Ready build that passed, or
+another attempt at it has a result of its own. To find a fenced retry it uses
+the index of the runs that the replies use. At the end of each try one
+catch-up of the index, with a list where it needs one, shows that no retry is
+missing and that nothing read has changed. Otherwise the bridge reads again.
+It reads at most five times in all for one reservation, then refuses the
+Ready. A replacement after the last read and before the append stays possible,
+so the coordinator checks the run too.
 A worker that loses the place checks ownership again before retrying and
 reports a send failure after eight unsuccessful attempts.
 

@@ -176,6 +176,7 @@ the repository's running gate count.
 
 `build status ID` names in `way_out` the command that gets past the build's state.
 
+- `override end --authors HOST` or `--authors REPO#N` ends the queued builds that authors asked for ([Shares](docs/shares.md#no-place-for-an-authors-build)).
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
 - The builds of a builder that is away move to a peer after `waits.absent_for`, where one
@@ -241,8 +242,8 @@ first back after the second, and reads each `up` and health. It runs on
 Linux only, as `usage` has no macOS build. It needs
 `nats-server` and the checkout, so it is a target of its own (`integration_stamp`)
 that `tests.toml` does not name. The same target builds the kit and the
-contracts of this tree by their plans and runs each suite from its pack, with
-the checkout gone.
+contracts of this tree by their plans, with the Rust that the tree pins, and
+runs each suite from its pack, with the checkout gone.
 `serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll and
 three for a second one, and stops it by real signals (#4090, #4955). It runs on Linux and
 macOS under a cap double, so it shows nothing of a Seatbelt profile.
@@ -260,6 +261,7 @@ One subject, one page. A change edits the page of its subject.
 - [Landed programs as inputs (proposal)](docs/landed-inputs.md)
 - [Test programs and packs](docs/packs.md)
 - [Placement: where a build runs](docs/placement.md)
+- [Programs of landed main](docs/programs.md)
 - [Ready builds and the comparison base](docs/ready.md)
 - [Target of a change, rules of main, reviewed plans, pins](docs/recipes.md)
 - [What a pending record states](docs/record.md)

@@ -126,6 +126,70 @@ if hgl-ai note send --kind ready --headline Sooner. --body done >no-ready 2>&1; 
     assert!(build["body"].get("worktree_trigger").is_none());
 }
 
+/// hgl-ai#8521
+#[test]
+fn an_author_runs_its_tests_at_an_earlier_commit_and_the_ready_says_the_result() {
+    let f = Fixture::new();
+    let main = f.head();
+    f.author("true");
+    let r = f.turn(&assign());
+    f.pushed(&r);
+    let tests = f.head();
+
+    // The repair goes onto the tests in the turn that asks.
+    f.author_text(&format!(
+        r#"
+if hgl-ai roles run-build --at {main} --tests unit >no-tests 2>&1; then exit 1; fi
+if hgl-ai roles run-build --at {tests} >no-names 2>&1; then exit 1; fi
+if hgl-ai roles run-build --at 0123456789 --tests unit >no-commit 2>&1; then exit 1; fi
+hgl-ai roles run-build --at {} --tests unit --json >ack
+"#,
+        &tests[..10]
+    ));
+    let mut req = assign();
+    req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_ne!(f.head(), tests);
+    let [build] = builds(&r)[..] else {
+        panic!("{r}");
+    };
+    let body = &build["body"];
+    assert_eq!(body["head"], tests);
+    assert_eq!(build["about"]["head"], tests);
+    assert_eq!(body["purpose"], "iterate");
+    assert_eq!(body["tree"], "host-a=demo=12=test");
+    assert_eq!(read(f.root.join("ack"))["at"], tests);
+    let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+    // The commit where the branch left main has no such tests.
+    assert!(said("no-tests").contains("no tests.toml"));
+    assert!(said("no-names").contains("name them with --tests"));
+    assert!(said("no-commit").contains("no one commit"));
+
+    let mut req = f.failed_tests(&body["id"]);
+    req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
+    req["handoff"]["record"]["role"]["turn"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    let item = &mut req["notes"][0];
+    item["matched"]["head"] = json!(tests);
+    item["note"]["env"]["about"]["head"] = json!(tests);
+    item["note"]["body"]["head"] = json!(tests);
+    fs::remove_file(f.root.join("edits")).unwrap();
+    f.author_text("hgl-ai note send --kind ready --headline Sooner. --body done >ready-ack");
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let result = format!("at an earlier commit of the branch, and not at its head ({tests})");
+    assert!(said("prompt").contains(&result));
+    let [build] = builds(&r)[..] else {
+        panic!("{r}");
+    };
+    assert_eq!(build["body"]["purpose"], "ready");
+    assert_eq!(build["body"]["head"], f.head());
+    let kept = read(f.root.join("work/demo-12/work.json"));
+    let text = kept["ready"][1].as_str().unwrap();
+    assert!(text.starts_with("done") && text.contains(&result), "{text}");
+}
+
 /// hgl-ai#7867
 #[test]
 fn an_author_names_a_build_step_that_only_main_runs() {

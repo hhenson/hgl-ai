@@ -17,6 +17,10 @@ pub(super) struct Intent {
     // What a park waits for, if that ends with no person's help.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) waits: Option<For>,
+    // Whether a rule about places, holds or the pause can move a park that has no wait.
+    // None in one that an earlier version saved: it is not known there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rule_frees: Option<bool>,
     // The worker this step binds or reuses: a reviewer, or the implementor
     // that takes over a pin update.
     pub(super) reviewer: Option<(Worker, Binding)>,

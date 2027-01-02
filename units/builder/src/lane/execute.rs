@@ -1,6 +1,44 @@
 use super::*;
 
+/// What the steps of a job left. What is done with it is the caller's.
+pub(super) struct Ran {
+    pub driven: driver::Driven,
+    /// What later builds could take, once the caller publishes it.
+    pub candidates: driver::Candidates,
+    /// The resources that were made before the steps.
+    pub staged: Option<crate::exec::resource::Staged>,
+}
+
 impl Lane {
+    /// Run the steps of a prepared job, with the resources that they need.
+    pub(super) fn run_steps(
+        &self,
+        job: &Prepared,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(&Summary),
+    ) -> Ran {
+        let mut resources = crate::exec::resource::Build {
+            lane: self,
+            job,
+            staged: None,
+        };
+        let (driven, candidates) = driver::drive_for_pack(
+            self.exec.as_ref(),
+            &job.ws,
+            &job.recipe,
+            &job.meta,
+            &job.opts,
+            Some(&mut resources),
+            cancel,
+            progress,
+        );
+        Ran {
+            driven,
+            candidates,
+            staged: resources.staged,
+        }
+    }
+
     /// Begin the trial of a Rust seed. It changes the times of the sources, so it comes before
     /// [`Lane::share_gate`] lets another build read them.
     pub(crate) fn seed_rust(&self, job: &mut Prepared, cancel: &Cancel) -> Result<()> {
@@ -54,21 +92,11 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
-        let mut resources = crate::exec::resource::Build {
-            lane: self,
-            job,
-            staged: None,
-        };
-        let (driven, candidates) = driver::drive_for_pack(
-            self.exec.as_ref(),
-            &job.ws,
-            &job.recipe,
-            &job.meta,
-            &job.opts,
-            Some(&mut resources),
-            cancel,
-            &mut |s| progress(&counted(s), false, false),
-        );
+        let Ran {
+            driven,
+            candidates,
+            staged,
+        } = self.run_steps(job, cancel, &mut |s| progress(&counted(s), false, false));
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
@@ -126,8 +154,7 @@ impl Lane {
                 ));
             }
             progress(&start, true, false);
-            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, resources.staged)
-            {
+            if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel, staged) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
                 let (step, build) = if host {

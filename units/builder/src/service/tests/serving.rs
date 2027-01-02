@@ -2,6 +2,7 @@
 mod gates;
 mod merged;
 mod newer;
+mod programs;
 mod recovery;
 mod rolls;
 use super::{
@@ -1242,7 +1243,12 @@ async fn an_end_still_stops_a_step_that_runs() {
         (_, signal) = async { tokio::join!(site.memory.until(started), up) } => signal.unwrap(),
         row = site.ended(FIRST) => panic!("ended before step start and progress: {row}"),
     }
-    let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
+    let row = site
+        .worker
+        .end(site.h.as_ref(), FIRST, None)
+        .await
+        .unwrap()
+        .value;
     assert_eq!(row["status"], "not-run", "{row}");
     assert_eq!(row["not_run_cause"], "ended", "{row}");
     site.worker.drained().await;
@@ -1506,6 +1512,35 @@ async fn a_successor_sees_a_parked_filesystem_writer_after_the_worker_is_gone() 
     slots.writer_done(FIRST).await;
 }
 
+/// `work` of the build FIRST calls `hook` beside its supervisor, and the hook hangs. The end
+/// of the build reaches it, and it counts as the build's writer until it has returned.
+async fn stops_as_a_writer<T>(
+    site: &Site,
+    hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    work: impl Future<Output = T>,
+) {
+    let (entered, started) = oneshot::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let supervisor = std::thread::current().id();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        assert_ne!(supervisor, std::thread::current().id());
+        let _ = entered.send(crate::exec::build_stop());
+        let _ = wait.recv();
+    }));
+    let stop = crate::exec::BuildStop::default();
+    let signals = tokio::select! {
+        _ = crate::exec::BUILD_STOP.scope(stop.clone(), work) => panic!("returned early"),
+        signals = started => signals.unwrap(),
+    };
+    stop.stop.cancel();
+    stop.kill.cancel();
+    assert!(signals.stop.is_cancelled() && signals.kill.is_cancelled());
+    let slots = &site.worker.slots;
+    assert!(slots.releasing(FIRST).await.is_none());
+    drop(go);
+    slots.writer_done(FIRST).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn release_git_runs_as_a_writer_after_the_hub_reads() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
@@ -1516,25 +1551,8 @@ async fn release_git_runs_as_a_writer_after_the_hub_reads() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    let (entered, started) = oneshot::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let supervisor = std::thread::current().id();
-    *site.script.release.lock().unwrap() = Some(Box::new(move || {
-        assert_ne!(supervisor, std::thread::current().id());
-        let _ = entered.send(crate::exec::build_stop());
-        let _ = wait.recv();
-    }));
-    let stop = crate::exec::BuildStop::default();
     let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
-    let signals = tokio::select! {
-        result = crate::exec::BUILD_STOP.scope(stop.clone(), resolve) => panic!("release returned early: {:?}", result.err()),
-        signals = started => signals.unwrap(),
-    };
-    stop.stop.cancel();
-    assert!(signals.stop.is_cancelled());
-    assert!(worker.slots.releasing(FIRST).await.is_none());
-    drop(go);
-    worker.slots.writer_done(FIRST).await;
+    stops_as_a_writer(&site, &site.script.release, resolve).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1762,7 +1780,7 @@ async fn a_stuck_queue_report_holds_up_neither_the_deadline_nor_an_end() {
         site.submit(SECOND).await;
         report.reached().await;
         let row = if end {
-            let ended = site.worker.end(site.h.as_ref(), SECOND).await;
+            let ended = site.worker.end(site.h.as_ref(), SECOND, None).await;
             ended.unwrap().value
         } else {
             site.clock.advance(chrono::Duration::minutes(15));
@@ -2004,7 +2022,7 @@ async fn cancellation_wins_over_expiry_while_tree_is_blocked() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     site.list_build();
     let make = site.hold_make().await;
-    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST));
+    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST, None));
     assert!(end.as_mut().now_or_never().is_none());
     site.clock.advance(chrono::Duration::minutes(15));
     let ended = end.await.unwrap().value;
@@ -2032,7 +2050,11 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
     assert_eq!(
-        site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value["status"],
+        site.worker
+            .end(site.h.as_ref(), FIRST, None)
+            .await
+            .unwrap()
+            .value["status"],
         "not-run"
     );
 }

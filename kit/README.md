@@ -26,10 +26,11 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files; the cost of each handled message. |
 | `standby` | The post of a unit on a host: `post(dir, name)` takes `<name>.lock` in `dir`, or waits as a standby for the process that has it. `FileLock`, an exclusive file lock on each platform. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
+| `compile_command` | The compile command list of group gates, its SHA-256 (`classifier`), the classifier and the plan. Give `select` the steps that the gate would run: it returns the producers and what they need, in recipe order. Check a returned `script` against the exact bytes in the checkout before it runs. |
 | `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -407,6 +408,17 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
   is no file of the host.
 - The examples are not in it: `examples` is an error there. Tests read the tree's or a pack's.
 
+## Shared service timing
+
+The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
+`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`
+and `pull_for`. Durations in rules are whole seconds. A service starts with
+its local settings and applies the latest rules once it can read them. A unit
+whose identity may not read the rules keeps its local timing.
+Removing a rule restores the host file value or its default. An invalid update
+keeps the last usable overrides and reports a `kit_rules` health warning.
+An interval already in use runs to its original deadline.
+
 ## The sign that a service runs
 
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
@@ -471,6 +483,37 @@ bucket_gb = 10         # the default; from 1 to 100000
 - The limits are read again at each health, so a change needs no restart. A bad value keeps
   the last good one, and the row warns of it.
 
+## What a handled message cost
+
+`Status::worked` has each run of `Unit::handle`: the place, the id and the kind of the message,
+and its `Cost`, the milliseconds, the hub calls and the writes among them. It keeps the last
+`Service::history` runs (1024), of this process alone. The health of each service has the row
+`handled`, which names the five slowest of them, the slowest first. It never warns.
+
+`hgl-ai GROUP handled [--unit UNIT] [--host HOST] [--json]` shows the operator every run kept,
+the newest first. It asks `req.<unit>.health` with the body `{"handled": true}`, for which the
+row has them all. The service answers between two messages; the command waits 60 s.
+
+- `GROUP` is a command group with the unit's own name, such as `coordinator`, or one that the
+  program declares with `Command::groups`. Anywhere else the word `handled` is the unit's.
+- Without `--unit` it asks the program's own unit, and with it any other service, whose program
+  then need not have the command: `hgl-ai coordinator handled --unit lander` asks the lander.
+  On a Mac, where no coordinator is installed, `bridge` has it. The forge's program on macOS
+  and the builder's on Windows do not: they refuse the words before the kit sees them. Ask those
+  services as `hgl-ai coordinator handled --unit builder --host HOST`.
+- `--host` names the instance of a unit that runs on each host.
+- The hub is that of `[hub]` in the operator's host file.
+
+What the figures mean:
+
+- A message that is tried again has one run for each try, and a run that is cut off counts too.
+- The calls are those that the handler makes through `ctx.hub`. One that reads many documents
+  is one call. Not counted: what a `Held` or a stream reads later, calls through another hub
+  that the unit keeps, and the kit's own calls before and after the handler.
+- The time is that of the handler alone, on a clock that no change of the host's time moves.
+  It leaves out the kit's renewal of a retry, during which the handler stands still. A retry
+  that was taken too late to run the handler is no run.
+
 ## Windows services
 
 For an own-process service call `service::scm::dispatch` from main before starting
@@ -483,7 +526,13 @@ produce one signal. Call `scm::progress` on actual startup or drain milestones.
 At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 `scm_stop_hint` (default `60s`). Set each to cover the longest expected gap
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
-These estimates do not change the worker’s deadlines.
+These local bootstrap estimates are read before the hub connection. They do not change
+the worker’s deadlines.
+
+A launcher with a separate Windows job owner can call
+`windows::job::resolve_drain_interval` and pass its `seconds()` as a decimal
+argument. The owner parses a `DrainInterval` and calls `Job::finish_with_interval`.
+A standalone owner can call `Job::finish` to resolve timing in its own process.
 
 Finish cleanup before returning. Success after a stop reports a clean exit.
 Use `scm::dispatch_with_exit` to return `Exit::Retired` at startup when the pair's
@@ -527,26 +576,96 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## Missing NATS answers
+
+Each NATS connection reads these host settings when it opens. Defaults follow.
+
+```toml
+[kit]
+hub_retry = "1s"
+hub_retry_max = "8s"
+hub_away = "60s"
+serial_ack_wait = "300s"
+serial_progress = "5s"
+```
+
+An unanswered operation logs its subject or action, elapsed time and next pause.
+The pause doubles up to the maximum. Each pause setting accepts 1–60 s and
+the maximum is capped at half the outage limit (1–3600 s). Once the limit
+is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
+cannot reset its budget. Permission, validation and revision errors return
+immediately. Initial connection failure still goes to the caller.
+The budget includes the first call. A batch starts a fresh budget only when it
+advances past the previous scan position. Replaying earlier batches successfully
+preserves the remaining budget and retry pause for the missing batch.
+The first pull reserves time for a pause and another idle expiry. A retry
+shortens the server wait to at most half the time left. A request deadline covers publishing and
+waiting for a reply. An immediate deadline still sends once without retry.
+
+- Events and notes reuse the encoded message and ID. Requests reuse kind
+  and ID, passes also keep the move number. Each reply or replacement
+  retains its own ID across attempts. The layout remembers IDs for a day.
+  Tail conditions and first-reply conditions stay on the publish.
+- Document creates compare against zero or the original deletion marker.
+  Updates and purges compare against the supplied live revision. Losing
+  confirmation of a committed write can therefore yield a conflict.
+  A reconnect during lookup stops the write before publication. After
+  publication the outcome may be unknown. A restored bucket can reuse a
+  revision, so read the document again before deciding what to do.
+- Consumer creation repeats the same name and settings. A broken batch
+  resumes on a fresh reader from verified state.
+- ACK and TERM settle the same delivery. Progress renews its wait. A NAK
+  may already have returned it. On missing confirmation the kit probes
+  the hub within the remaining budget. If reachable, the caller continues
+  with a logged uncertain return. A retry probes only. Cancellation and
+  drop cannot repeat the NAK. If it never arrived, the hub's expiry
+  governs redelivery and the requested delay may be lost.
+
+Serial event and note readers send progress while holding a delivery, even
+during retry. An issued pull runs through receipt and starts renewal even
+if the caller is busy with another handler. The interval (1–100 s) is capped at a third of the wait (1–300 s).
+A crash stops progress. JetStream can then redeliver after one wait from the
+last extension. This requires a running executor and a connection able to
+carry extensions while work continues.
+
+**Rollout** Default to 300 s even on replacement. An old handle can pull
+by name without reopening. Only after all legacy readers and their pulls
+have drained and cannot restart, set `serial_ack_wait` to e.g. `"15s"` on
+all readers. A short wait requires strict creation or an identical bind. If a legacy reader created or updated the durable, the
+fallback uses 300 s. No opener shortens an existing wait. For an existing
+serial durable, stop all holders and prevent legacy restarts, drain pulls
+and outstanding deliveries, then have the hub administrator update the
+wait in place to match the new setting before restarting. Keep the cursor.
+A filter change or rollback can restore 300 s. Request readers
+and seat and control inboxes remain uncapped with their existing 300 s wait.
+
 ## A hub that is slow to answer
 
-`NatsHub::connect_waiting` gives the hub a longer time for the write or the read of one
-document than `connect`: 5 s for a write and 10 s for a read. It is for a unit that loses much
-work if it stops there, and the unit keeps the figure as its own setting. A hub that went away
-is then noticed later too. The kit sends no write again: after `HubError::Unreachable` it may be
-there, so read the document before you write at its revision.
+`NatsHub::connect_waiting` lets a unit set its own timeout for reading or
+writing one document. It replaces the usual 5 s write and 10 s read timeouts.
+A longer wait can save work when the hub stalls, but delays detection of an
+outage. The caller controls retries for single-document reads and writes,
+including reads by revision. Each request for a document gets the configured
+wait even if it exceeds `hub_away`. Event publishes keep their usual
+acknowledgement timeout and retry with the same message ID.
+After `HubError::Unreachable` a write may have succeeded, so read the
+document before writing at its revision.
 
 ## Opening a reader
 
 Each creation attempt reads `[kit] create_for` from the host file. The default is
 `"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
-After a timeout the kit retries up to three times with the same name and configuration.
-The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
+The opening deadline is still `hub_away`. To leave room for a retry, each
+attempt reserves six seconds or half that budget, whichever is smaller.
+Within the deadline a timed-out creation request gets up to three retries
+with the same name and configuration. The pauses grow from 0.5–1 second
+to 1–2 and 2–4 seconds, capped at a quarter of `hub_away`.
 
 ## What a reader gives back as it stops
 
 A reader of requests, events or notes that stops does not end its last pull. It hears it
 to its end and gives back what came, so that the next process of the unit has it at once
-and not after `ACK_WAIT` (300 s). A service says that it has stopped once that is done, so
+without waiting for redelivery. A service says that it has stopped once that is done, so
 a stop takes up to `pull_for` longer.
 
 ```toml
@@ -756,7 +875,8 @@ lock, a call gives `Busy`.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
-refused and found, whatever the unit does with the refusal. It writes the `ok` examples
+refused and found, whatever the unit does with the refusal. The kit's own watch of the
+timing rules is refused there too, but is no finding. It writes the `ok` examples
 of each document that a unit reads, under their file names, and answers each request that
 it sends to another unit `accepted`. A request to a unit that its `consumes` names no
 request of has no taker there: it fails as it is sent, and is a finding; so is one that

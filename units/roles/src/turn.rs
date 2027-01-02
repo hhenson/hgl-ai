@@ -47,6 +47,13 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
     }
 }
 
+/// Put the turn's ID alone into the claim lock of a reader, before tree is asked. By it the
+/// bridge knows that the task's locks say nothing of this turn (units/bridge, `claims.rs`).
+fn name_turn(claim: &File, turn: &str) -> std::io::Result<()> {
+    claim.set_len(0)?;
+    std::os::unix::fs::FileExt::write_all_at(claim, turn.as_bytes(), 0)
+}
+
 pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
     let dir = state_path(env)?;
     std::fs::create_dir_all(&dir)?;
@@ -778,11 +785,14 @@ impl Checkout {
         head: &str,
         wanted: &crate::run_build::Wanted,
     ) -> Result<Option<Value>> {
-        let kept = work::read_work(&self.dir)?.build;
+        let rec = work::read_work(&self.dir)?;
+        let (commit, at) =
+            crate::run_build::commit_of(&self.trees, wanted, head, rec.main.as_deref())?;
         let id = note_send::new_build_id();
         let target =
-            |choice: &Choice, named: Named| choice.trial_at(&self.trees, head, j.repo(), named);
-        let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
+            |choice: &Choice, named: Named| choice.trial_at(&self.trees, &commit, j.repo(), named);
+        let of = (commit.as_str(), at);
+        let made = crate::run_build::request(j, rec.build.as_ref(), wanted, of, id, target)?;
         let Some((message, asked)) = made else {
             return Ok(None);
         };
@@ -919,7 +929,7 @@ fn sole_order(j: &Job) -> Result<String> {
 }
 
 /// Keep the author's words for the Readys at `head`. Gives the formatter's diagnostics there
-/// and the text with them.
+/// and the text with them and with the results of `run-build --at`.
 fn keep_words(
     rec: &mut WorkRecord,
     j: &Job,
@@ -932,6 +942,7 @@ fn keep_words(
         text.push_str("\n\nTurn-end formatter diagnostics\n");
         text.push_str(errors);
     }
+    text.push_str(&crate::run_build::shown(&rec.shown, head));
     rec.ready = Some((head.to_owned(), text.clone()));
     rec.ready_order = j.order();
     rec.headline = Some((head.to_owned(), said.headline));
@@ -1307,6 +1318,25 @@ fn refuse_ready(j: &Job, result: &mut Value, head: &str, why: &str) {
 
 #[cfg(test)]
 #[test]
+fn a_reader_s_claim_lock_has_the_id_of_its_last_turn_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::from([("XDG_STATE_HOME".into(), dir.path().as_os_str().into())]);
+    let key = "host-a=demo=12=read-review";
+    for turn in ["20261219T100000Z-a-longer-turn", "20261219T110000Z-turn"] {
+        let claim = claim_lock(&env, key).unwrap();
+        assert_eq!(claim_lock(&env, key).unwrap_err().to_string(), "in-use");
+        // The author's turn, and another reader's.
+        for other in ["host-a=demo=12", "host-a=demo=12=read-review-final"] {
+            claim_lock(&env, other).unwrap();
+        }
+        name_turn(&claim, turn).unwrap();
+        let file = state_dir(&env).unwrap().join(format!("{key}.lock"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), turn);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn a_refused_ready_has_its_reason_redacted_on_one_line_and_bounded() {
     let job = Job::parse(&crate::job::example("assign")).unwrap();
     let head = "a".repeat(40);
@@ -1388,13 +1418,17 @@ async fn execute(
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
-    let key = j.key();
-    let _claim = claim_lock(env, &key)?;
+    let (key, locks) = (j.key(), j.locks());
+    let claim = claim_lock(env, &locks)?;
     // A role can be killed while its run goes on. End that run before tree
     // refreshes the checkout or a round end commits what it is still writing. Only then may
     // `make` ask for the claim of the dead writer: tree does not look for its processes.
-    let runs = RunLock::new(env, &key)?;
+    let runs = RunLock::new(env, &locks)?;
     let idle = runs.settle().await?;
+    let reads = j.review.is_some();
+    if reads {
+        name_turn(&claim, &j.turn_id)?;
+    }
     let make = j.make();
     let stop = control.stop.clone();
     let made = control
@@ -1408,8 +1442,14 @@ async fn execute(
         .await;
     let result = match made {
         // An ended make can have taken the tree: free it below.
-        _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
-        Err(e) if e.is::<launch::Interrupted>() => Err(e),
+        _ if control.ended().is_some() => {
+            drop(idle);
+            Err(anyhow::anyhow!("ended before the run"))
+        }
+        Err(e) if e.is::<launch::Interrupted>() => {
+            drop(idle);
+            Err(e)
+        }
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
@@ -1434,22 +1474,32 @@ async fn execute(
     // Even a rejected task file or a busy local lock owes this user a free.
     // Never trust a returned key to select a different tree for release.
     let free = json!({"key":key,"user":make["user"]});
-    let released = control
-        .step(launch::request(
-            env,
-            "hgl-ai",
-            &["tree", "free"],
-            &free,
-            &stop,
-        ))
-        .await
-        .and_then(|v| {
-            ensure!(
-                v["key"] == key && v["freed"] == true,
-                "tree user was not held"
-            );
-            Ok(())
-        });
+    // The next user of the tree looks at other locks than a reader's. So a reader keeps the
+    // tree while its run may go on, also where the turn failed for that already.
+    let over = if reads {
+        runs.settle().await.map(drop)
+    } else {
+        Ok(())
+    };
+    let released = match over {
+        Ok(()) => control
+            .step(launch::request(
+                env,
+                "hgl-ai",
+                &["tree", "free"],
+                &free,
+                &stop,
+            ))
+            .await
+            .and_then(|v| {
+                ensure!(
+                    v["key"] == key && v["freed"] == true,
+                    "tree user was not held"
+                );
+                Ok(())
+            }),
+        Err(e) => Err(anyhow::anyhow!("the run of this turn may go on: {e:#}")),
+    };
     let ended = control.ended();
     if let (Err(prep), Some((why, ending))) = (&result, &ended) {
         tracing::warn!(%prep, ?released, "ended before the run");
@@ -1505,7 +1555,7 @@ async fn run_held(
     let mut ck = Checkout::lock_primary(made, j)?;
     ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
-        return review_turn(env, j, review, &ck, idle, out, control).await;
+        return review_turn(env, j, review, &ck, (runs, idle), out, control).await;
     }
     if let Some(head) = j.resume_head() {
         let actual = ck
@@ -1692,6 +1742,7 @@ async fn run_held(
     }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
+        crate::run_build::show(j, rec.build.as_ref(), &mut rec.shown);
         crate::run_build::hear(j, &mut rec.build);
         // A later Ready build of that head failed, so the pass is no longer its result.
         let failed = |pass: &mut Pass| j.items().iter().any(|i| failed_ready(i, &pass.head));
@@ -2279,7 +2330,7 @@ async fn review_turn(
     j: &Job,
     review: &crate::review::Review,
     ck: &Checkout,
-    idle: Idle,
+    (runs, idle): (&RunLock, Idle),
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
@@ -2343,6 +2394,8 @@ async fn review_turn(
     {
         run.failed(e);
     }
+    // What is left of the run can still write, so the checkout is looked at after its end.
+    let over = runs.settle().await;
     ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
     base.state(env, j, &mut result, &run);
@@ -2354,6 +2407,9 @@ async fn review_turn(
     } else if run.quota {
         result["outcome"] = json!("quota");
         result["why"] = json!("allowance spent");
+    } else if let Err(e) = &over {
+        let why = format!("the run of this turn may go on: {e:#}");
+        fail(j, &mut result, &why, None);
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
     } else if messages.iter().all(ask::is_words) {
