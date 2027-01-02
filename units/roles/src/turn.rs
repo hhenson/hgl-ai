@@ -1349,7 +1349,7 @@ fn a_reader_s_claim_lock_has_the_id_of_its_last_turn_alone() {
         assert_eq!(again.to_string(), "in-use");
         // The author's turn, and another reader's.
         for other in ["host-a=demo=12", "host-a=demo=12=read-review-final"] {
-            claim_lock(&env, other).unwrap();
+            let _ = claim_lock(&env, other).unwrap();
         }
         name_turn(claim.file(), turn).unwrap();
         let file = state_dir(&env).unwrap().join(format!("{key}.lock"));
