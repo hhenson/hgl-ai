@@ -98,8 +98,13 @@ and `free` with that key frees the tree that its user has. In `list` it is under
 on the row of the task's tree, which `--seat` looks at too, and no size counts it.
 `override release KEY --at ID` finds its claim by the ID and names the tree as `reader`. The
 same command again tells of that release, and of the last one where others followed, also
-where a writer has the task's tree. While another turn of the reader's seat has its tree it is `in-use`. A `free`
-by another turn of the reader's seat is `in-use`, with the reader as `holder`.
+where a writer has the task's tree.
+
+One turn of a reader's seat reads at a time. While another one has the seat's own tree or
+the task's, `make` is `in-use`, also where the other of the two is free. A turn that asks
+again gets the tree that it has, whoever reads in the other one. A `free` by another
+turn of the reader's seat is `in-use`, with the same turn as `holder` that `make` names, also
+where a reviewer of another task has the tree of that role.
 
 It is kept for the next rounds of its reader until the task's place is removed, and that
 removal takes it, once no turn has it. There is one for each reviewer and topic of the

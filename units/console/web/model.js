@@ -106,9 +106,12 @@ export function step(name, reason) {
 
 const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
 
-/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+/**
+ * Whether the wait is a reported block. `state.origin` tells, where it is stated: a report and a
+ * decision can have the same label and text. A row from before that field has only the marker.
+ */
 const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
-  && t.state.detail === "blocked";
+  && (t.state.origin ? t.state.origin === "report" : t.state.detail === "blocked");
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -338,7 +341,8 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
-    detail: blocked ? "" : detail(state),
+    // The bare marker says no more than the step does.
+    detail: blocked && state.detail === "blocked" ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
@@ -1260,7 +1264,8 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
   }));
 }
 
-const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run" };
+const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run", incomplete: "is not complete", unknown: "does not say what it should hold", passed: "passed" };
+const MAIN_MARKS = { failed: "bad", running: "work", passed: "good" };
 
 /** The values of each key, of `rows` of a key and a value. */
 const byKey = (rows) => {
@@ -1309,12 +1314,15 @@ export function mainTests(rows) {
       brief: list(ranOn(ran, 3)),
       unordered: Boolean(unordered),
     })),
-    newest: newest ? {
-      mark: newest.state === "failed" ? "bad" : newest.state === "running" ? "work" : "warn",
-      head: newest.head,
-      says: `${newest.head ? newest.head.slice(0, 12) : "A run of several commits"} ${MAINS[newest.state] ?? newest.state}`,
-      of: ranOn(newest.of),
-    } : null,
+    // More than one where they are of the same second.
+    newest: (newest ?? []).map(({ head, state, of, missing }) => ({
+      mark: MAIN_MARKS[state] ?? "warn",
+      head,
+      says: `${head ? head.slice(0, 12) : "A run of several commits"} ${MAINS[state] ?? state}`,
+      of: ranOn(of),
+      missing: ranOn(missing),
+      lacks: missing.length ? `no record of ${list(ranOn(missing, 3))}` : "",
+    })),
   }));
 }
 

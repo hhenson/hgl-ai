@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 8] = [
+const UNITS: [&str; 9] = [
     "common",
     "deploy",
     "watcher",
@@ -28,6 +28,7 @@ const UNITS: [&str; 8] = [
     "state",
     "bridge",
     "usage",
+    "tester",
 ];
 
 fn staged() -> OwnedDir {
@@ -156,26 +157,33 @@ async fn a_check_reads_the_host_examples_of_v1_and_v2_under_one_key() {
     assert_eq!(overlaps, BAD_V2_GOOD_V1.map(str::to_owned).into());
 }
 
-/// Every `evt.watcher.stall.v2` example passes or fails the embedded schema checker as marked.
+/// The examples of each provided stall version pass or fail the embedded schema checker as
+/// marked. Each `ok` one of v2 and v4 passes v6 too, which the watcher writes for every kind.
 #[test]
 fn the_stall_examples_match_the_embedded_schema() {
-    let id = "evt.watcher.stall.v2";
-    let (mut ok, mut bad) = (0, 0);
-    for (name, text) in CONTRACTS.iter() {
-        let Some(rest) = name.strip_prefix("watcher/evt.watcher.stall.v2.examples/") else {
-            continue;
-        };
-        let value: Value = serde_json::from_str(text).unwrap();
-        let body = &value["body"];
-        if rest.starts_with("ok/") {
-            assert!(schema::accepts(id, body), "{name}");
-            ok += 1;
-        } else {
-            assert!(!schema::accepts(id, body), "{name}");
-            bad += 1;
+    for id in [
+        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v4",
+        "evt.watcher.stall.v6",
+    ] {
+        let (mut ok, mut bad) = (0, 0);
+        for (name, text) in CONTRACTS.iter() {
+            let Some(rest) = name.strip_prefix(&format!("watcher/{id}.examples/")) else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(text).unwrap();
+            let body = &value["body"];
+            if rest.starts_with("ok/") {
+                assert!(schema::accepts(id, body), "{name}");
+                assert!(schema::accepts("evt.watcher.stall.v6", body), "{name}");
+                ok += 1;
+            } else if rest.starts_with("bad/") {
+                assert!(!schema::accepts(id, body), "{name}");
+                bad += 1;
+            }
         }
+        assert!(ok > 0 && bad > 0, "{id}");
     }
-    assert!(ok > 0 && bad > 0);
 }
 
 #[test]

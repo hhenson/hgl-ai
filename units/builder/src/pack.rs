@@ -139,7 +139,7 @@ pub(crate) fn cargo_executable(message: &Value) -> Option<&str> {
 
 const STAGING: &str = ".pack-";
 
-fn lock_stage(path: &Path) -> io::Result<Option<crate::lock::FileLock>> {
+pub(crate) fn lock_stage(path: &Path) -> io::Result<Option<crate::lock::FileLock>> {
     let mut file = match fs::File::open(path) {
         Ok(file) => Some(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -335,6 +335,7 @@ pub(crate) fn pack(
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    below: &[],
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
@@ -398,11 +399,19 @@ pub(crate) fn pack(
         fs::write(tmp.path().join("pack/tests.toml"), &plan.tests)?;
         names.insert("artifacts/pack/tests.toml".into());
     }
+    if let Some(text) = &job.main_tests {
+        fs::create_dir_all(tmp.path().join("pack"))?;
+        fs::write(tmp.path().join("pack/tests.toml"), text)?;
+        names.insert("artifacts/pack/tests.toml".into());
+    }
     let mut inventory = BTreeMap::<String, Vec<String>>::new();
     let mut links = BTreeMap::new();
     for entry in list.lines() {
         let (info, path) = entry.split_once('\t').context("invalid Git entry")?;
         let rel = path.strip_prefix(&of("")).context("unexpected test path")?;
+        if job.main_tests.is_some() && rel == "tests.toml" {
+            continue;
+        }
         ensure!(
             rel.split('/')
                 .all(|p| !matches!(p, "." | ".." | "") && !p.contains(['*', '?', '\\'])),
@@ -444,6 +453,7 @@ pub(crate) fn pack(
                 &[],
                 ArtifactTarget {
                     dir: &dest,
+                    below: &[],
                     kept: &[],
                     spent: &mut Spent::each(),
                     seen: &mut BTreeSet::new(),
@@ -482,6 +492,7 @@ pub(crate) fn pack(
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    below: &[],
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),

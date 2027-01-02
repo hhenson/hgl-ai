@@ -1,11 +1,11 @@
 //! One fresh checkout per request. Git and each PowerShell step run under
 //! the same cancellation and job cleanup rules as prepared work.
-use super::{BuilderRoot, Checkout, Directory, Inspect, Outcome, execute};
+use super::{BuilderRoot, Checkout, Directory, End, HubRun, Inspect, Limits, Outcome, execute};
 use crate::{
     Need, Recipe, Step,
     build::{BuildStatus, Platform},
     pieces::stream,
-    recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard},
+    recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, DEFAULT_TIME, wildcard},
     revision::check_head,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -91,24 +91,29 @@ impl Build<'_> {
         checkout: &mut Checkout,
         remote: &OsStr,
         stop: &OwnedHandle,
-        expected: Option<(&str, &str)>,
+        expected: Option<HubRun<'_>>,
         width: &mut super::hub::LiveStepWidth,
     ) -> Result<Outcome> {
         let mut fetch = self.worker("__fetch-revision")?;
         fetch.arg(remote).arg(self.head);
-        if let Some((_, unit)) = expected {
-            fetch.arg(unit).arg(self.output.path().join("unit-version"));
+        if let Some(run) = expected {
+            fetch
+                .arg(run.unit)
+                .arg(self.output.path().join("unit-version"));
         }
-        let result = execute(
-            &mut fetch,
-            crate::recipe::DEFAULT_MEMCAP_GB << 30,
-            checkout,
-            stop,
-            || Ok(()),
-        )?;
+        let drain = expected.map(|run| run.drain);
+        let limits = Limits {
+            bytes: crate::recipe::DEFAULT_MEMCAP_GB << 30,
+            time: crate::config::parse_duration(DEFAULT_TIME).expect("valid"),
+        };
+        let (end, result) = execute(&mut fetch, limits, checkout, stop, drain, || Ok(()))?;
         if result.status == BuildStatus::Stopped {
             return Ok(result);
         }
+        ensure!(
+            end != End::Deadline,
+            "the fetch reached its {DEFAULT_TIME} time limit"
+        );
         ensure!(
             result.status == BuildStatus::Pass,
             "revision unavailable or checkout did not match"
@@ -134,9 +139,9 @@ impl Build<'_> {
         let rev = crate::digest(text.as_bytes());
         self.recipe = json!({"repo":recipe.repo, "unit":recipe.unit,
             "rev":rev});
-        if let Some((repo, unit)) = expected {
+        if let Some(run) = expected {
             ensure!(
-                recipe.repo == repo && recipe.unit.as_deref() == Some(unit),
+                recipe.repo == run.repo && recipe.unit.as_deref() == Some(run.unit),
                 "recipe belongs to another unit"
             );
             let mut version = String::new();
@@ -171,9 +176,18 @@ impl Build<'_> {
                     "CARGO_BUILD_BUILD_DIR",
                     self.output.path().join("intermediates"),
                 );
-            let mut result = execute(&mut worker, step.memcap_bytes(), checkout, stop, || Ok(()))?;
+            let limits = Limits::of(step);
+            let (end, mut result) = execute(&mut worker, limits, checkout, stop, drain, || Ok(()))?;
             if result.status == BuildStatus::Stopped {
                 return Ok(result);
+            }
+            let reason = (end == End::Deadline).then(|| {
+                let time = step.time.as_deref().unwrap_or(DEFAULT_TIME);
+                format!("reached its {time} time limit")
+            });
+            if let Some(reason) = &reason {
+                // The killed step can leave a line without its end.
+                writeln!(self.log, "\nstep {} {reason}", step.name)?;
             }
             // No descendant can still write the outputs we collect.
             let first = self.files.len();
@@ -187,6 +201,9 @@ impl Build<'_> {
                 }
             }
             self.record_step(&step.name, begin, first, &result)?;
+            if let Some(reason) = reason {
+                self.steps.last_mut().expect("recorded")["reason"] = reason.into();
+            }
             if result.status != BuildStatus::Pass {
                 return Ok(result);
             }
@@ -387,20 +404,14 @@ pub(super) fn build(
     head: &str,
     stop: &OwnedHandle,
     admit: impl FnOnce(&[u8]) -> Result<()>,
-    expected: Option<(&str, &str, usize)>,
+    expected: Option<HubRun<'_>>,
 ) -> Result<usize> {
-    let mut width = expected.map_or_else(super::hub::LiveStepWidth::new, |(_, _, jobs)| {
-        super::hub::LiveStepWidth::seeded(jobs)
+    let mut width = expected.map_or_else(super::hub::LiveStepWidth::new, |run| {
+        super::hub::LiveStepWidth::seeded(run.step_jobs)
     });
     width.reread();
     publish(root, id, head, admit, |build, checkout| {
-        build.run(
-            checkout,
-            remote,
-            stop,
-            expected.map(|(repo, unit, _)| (repo, unit)),
-            &mut width,
-        )
+        build.run(checkout, remote, stop, expected, &mut width)
     })?;
     Ok(width.jobs())
 }

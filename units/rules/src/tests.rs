@@ -17,8 +17,10 @@ crate::integration_items! {
 mod repos;
 mod review;
 mod show_diff;
+mod stall_limits;
 mod standing;
 mod tap;
+mod turn_programs;
 mod waiver;
 mod ways;
 
@@ -598,6 +600,88 @@ async fn a_stored_bad_builder_host_can_be_removed_and_blocks_no_other_edit() {
     );
     refuse(&ctx, &set("again", bad, json!(60))).await;
     let good = json!({"step_backfill_seconds":{"build-1":60}});
+    ok(&ctx, &set("section", "builder", good.clone())).await;
+    assert_eq!(current(&ctx).await["builder"], good);
+}
+
+/// hgl-ai#8511: the figures come from the schema, so that the next one is covered too.
+#[tokio::test]
+async fn a_figure_by_host_and_repository_takes_no_repository_that_cannot_exist() {
+    let (_, ctx) = fixture();
+    let mut seen = Vec::new();
+    for section in ["builder", "roles"] {
+        for (figure, shape) in validate::map(&schema::sections()[section]["properties"]) {
+            let Some(of_name) = shape["additionalProperties"].get("additionalProperties") else {
+                continue;
+            };
+            let below = validate::below_host(shape);
+            assert!(
+                below.is_some(),
+                "{section}.{figure}: its description must say what is below the host"
+            );
+            if below != Some(validate::Below::Repository) {
+                continue;
+            }
+            let value = match of_name["type"].as_str() {
+                Some("boolean") => json!(true),
+                Some("integer") => json!(1),
+                Some("array") => json!([]),
+                kind => panic!("{section}.{figure}: give {kind:?} a value here"),
+            };
+            let good = json!({figure:{"host-1":{"demo.lib":value}}});
+            ok(&ctx, &set(&format!("good-{figure}"), section, good.clone())).await;
+            let bad = json!({figure:{"host-1":{"demo.lib":value,"bad/repo":value}}});
+            let edit = set(&format!("bad-{figure}"), section, bad);
+            let refused = Rules.request(&ctx, &edit).await;
+            assert_eq!(refused.state, State::Refused, "{section}.{figure}");
+            let why = format!("invalid repository name in {section}.{figure}");
+            assert!(format!("{refused:?}").contains(&why), "{refused:?}");
+            assert_eq!(current(&ctx).await[section], good);
+            seen.push(figure.as_str());
+        }
+    }
+    for figure in [
+        "test_slots",
+        "author_steps",
+        "author_step_slots",
+        "cargo_incremental",
+        "rust_seed_gib",
+        "author_cargo",
+    ] {
+        assert!(seen.contains(&figure), "{figure}");
+    }
+}
+
+/// Earlier versions stored such names.
+#[tokio::test]
+async fn a_stored_bad_repository_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored = json!({"builder":{"cargo_incremental":{"host-1":{"bad/repo":true}}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let host = "builder.cargo_incremental.host-1";
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let beside = json!({"bad/repo":true,"demo":true});
+    ok(&ctx, &set("beside", host, beside)).await;
+    refuse(&ctx, &set("change", host, json!({"bad/repo":false}))).await;
+    ok(&ctx, &set("remove", host, json!({"demo":true}))).await;
+    refuse(&ctx, &set("again", host, json!({"bad/repo":true}))).await;
+    assert_eq!(
+        current(&ctx).await["builder"],
+        json!({"cargo_incremental":{"host-1":{"demo":true}}})
+    );
+}
+
+/// By its contract the key of an edit cannot name such a repository, so a write of the
+/// section removes it.
+#[tokio::test]
+async fn a_stored_bad_test_slots_repository_goes_with_a_write_of_the_section() {
+    let (_, ctx) = fixture();
+    let stored = json!({"builder":{"test_slots":{"host-1":{"bad/repo":1,"demo":2}}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let pair = |repo: &str| format!("builder.test_slots.host-1.{repo}");
+    ok(&ctx, &set("beside", &pair("demo"), json!(3))).await;
+    refuse(&ctx, &set("pair", &pair("bad/repo"), Value::Null)).await;
+    let good = json!({"test_slots":{"host-1":{"demo":3}}});
     ok(&ctx, &set("section", "builder", good.clone())).await;
     assert_eq!(current(&ctx).await["builder"], good);
 }
@@ -2580,18 +2664,28 @@ async fn new_operating_edits_reject_typos_and_impossible_partial_limits() {
             "seat_claude.usage_timeout.host-b",
             json!(14400),
         ),
-        ("renewal", "seat_claude.renew_before.host-a", json!(600)),
     ] {
         refuse(&ctx, &set(id, key, value)).await;
     }
     assert_eq!(current(&ctx).await["rules"]["max_warnings"], 1);
-    ok(
-        &ctx,
-        &set(
-            "renewal-fits",
-            "seat_claude.renew_before.host-a",
-            json!(1000),
-        ),
-    )
-    .await;
+}
+
+/// The bridge reads a `claude` login by its host file's interval, so the live one is free.
+#[tokio::test]
+async fn a_live_usage_interval_is_not_held_to_the_claude_renewal_window() {
+    let (_, ctx) = fixture();
+    let renew = "seat_claude.renew_before.host-a";
+    let timeout = "seat_claude.usage_timeout.host-a";
+    let every = "bridge.usage_every_s.host-a";
+    ok(&ctx, &set("window", renew, json!(1800))).await;
+    ok(&ctx, &set("timeout", timeout, json!(120))).await;
+    ok(&ctx, &set("as-long", every, json!(1800))).await;
+    ok(&ctx, &set("longer", every, json!(7200))).await;
+    // The window and the time-out are still held to each other.
+    refuse(&ctx, &set("window-short", renew, json!(420))).await;
+    refuse(&ctx, &set("timeout-long", timeout, json!(1500))).await;
+    ok(&ctx, &set("window-least", renew, json!(421))).await;
+    let now = current(&ctx).await;
+    assert_eq!(now["bridge"]["usage_every_s"]["host-a"], 7200);
+    assert_eq!(now["seat_claude"]["renew_before"]["host-a"], 421);
 }

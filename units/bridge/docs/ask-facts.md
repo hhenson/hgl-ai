@@ -1,6 +1,6 @@
 # One fact for each ask
 
-A proposal (hgl-ai#8248); nothing of it is built yet.
+A proposal (hgl-ai#8248). Slice 1, the reason of a refusal, is built; nothing else is yet.
 What the bridge does today is in the README, "Replies to asks".
 
 ## What was found on `main` at c391934f1
@@ -68,7 +68,7 @@ One `fresh` can void the results of many asks, and the hub has no write across d
 
 ## Slices
 
-1. hgl-ai#8253, bridge: the reason of a refusal. It waits for nothing.
+1. hgl-ai#8253, bridge: the reason of a refusal. Built (`src/refusals.rs`).
 2. hgl-ai#8255, contracts: the two documents.
 3. hgl-ai#8259, builder, and hgl-ai#8260, tester: write them.
 4. hgl-ai#8261, bridge: reads them. An ask without a fact is proven as today, and health counts those.

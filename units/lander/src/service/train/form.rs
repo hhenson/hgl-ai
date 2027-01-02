@@ -1,4 +1,5 @@
 use super::*;
+use crate::standing::fails;
 
 /// The receiver's answer, the history and the judgement of one member.
 type Looked = (Result<Asked, String>, View, Judged);
@@ -7,14 +8,14 @@ impl Lander {
     /// A look with the reads that the members share. The future is made here, out of the
     /// deep stack of the forming.
     #[inline(never)]
-    fn previewed<'f>(
+    pub(in super::super) fn previewed<'f>(
         &'f self,
         lane: &'f mut Lane,
         s: &'f Settings,
         ask: &'f LandAsk,
         path_failure: Option<(String, anyhow::Error)>,
         survey: &'f crate::journal::Survey,
-    ) -> futures::future::LocalBoxFuture<'f, Result<Looked>> {
+    ) -> futures::future::BoxFuture<'f, Result<Looked>> {
         let work = self.look(lane, s, ask, path_failure, Some(survey));
         Box::pin(crate::git::preview(work))
     }
@@ -29,7 +30,7 @@ impl Lander {
         asks: &'f [(LandAsk, (usize, usize))],
         refused_visits: &'f BTreeSet<u64>,
         formation: Formation<'f>,
-    ) -> futures::future::LocalBoxFuture<'f, Result<()>> {
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
         Box::pin(self.formed(lane, r, s, asks, refused_visits, formation))
     }
 
@@ -104,6 +105,7 @@ impl Lander {
             .flat_map(|g| g.members.iter())
             .map(|m| &m.request)
             .collect::<BTreeSet<_>>();
+        lane.started = pinned.iter().map(|id| (*id).clone()).collect();
         // Preserve first admission through restarts. Queue order breaks
         // ties between changes first found ready in this look.
         let places: BTreeMap<_, _> = active
@@ -171,7 +173,7 @@ impl Lander {
                 !lane.main_wait.contains_key(&a.request) && !refused_visits.contains(&a.pr)
             })
             .map(|(a, _)| (a.pr, a.task(), risk::Issues::new()));
-        Box::pin(survey.select(self, s, &lane.repo, evidence)).await?;
+        Box::pin(survey.select(self, &lane.repo, evidence)).await?;
         let width = s.figures.train_reads as usize;
         for (index, &entry) in ordered.iter().enumerate() {
             let (ask, place) = entry;
@@ -229,6 +231,17 @@ impl Lander {
                 lane.train = prefix;
             }
             let (asked, mut view, mut judged) = looked?;
+            // A group that needs a gate goes without one that may start none, also where that
+            // one needs no tests itself. What depends on it stays out by the rule below.
+            let fresh = active.is_none() || pinned.contains(&ask.request);
+            if fresh
+                && !judged.standing.needs(5)
+                && !lane.started.contains(&ask.request)
+                && !judged.omits_gate(&candidates)
+                && let Some(why) = judged.standing.waits.take()
+            {
+                judged.standing.replace(7, fails(7, why));
+            }
             // An earlier descendant can already contain this head. Staging
             // then stopped before the flow was known. Judge on published
             // main for exclusions, never to append that merge to the prefix.
@@ -260,7 +273,8 @@ impl Lander {
             }
             if let Some((end, why)) = judged.standing.end() {
                 ensure!(!lane.unread, "incomplete train history");
-                self.tell(ask, &judged.status(ask, *place)?).await?;
+                let body = Box::pin(self.status_now(ask, &mut judged, *place)).await?;
+                self.tell(ask, &body).await?;
                 if finish(lane, ask, &mut view, &judged, end, &why, &mut reviews).await? {
                     queued.retain(|a| a.request != ask.request);
                     continue;
@@ -411,11 +425,21 @@ impl Lander {
                 if let Some(first) = candidates.first() {
                     ensure!(first.rows == judged.rows, "train gate settings changed");
                 }
+                // Such a one lands first, without a gate, and the tests of this one come after.
+                let untested = !judged.omits_gate(&candidates)
+                    && statuses
+                        .iter()
+                        .any(|(of, _, judged): &(&LandAsk, _, Judged)| {
+                            judged.standing.waits.is_some()
+                                && !lane.started.contains(&of.request)
+                                && candidates.iter().any(|c| c.ask.request == of.request)
+                        });
                 let saved = active.as_ref().map(|_| pinned.contains(&ask.request));
                 let limit = ((lane.batch.fits(saved, candidates.len())
                     && (saved.is_some() || cfg.is_none_or(|c| candidates.len() < c.length)))
                     || (saved.is_none() && !units && train.live.is_none()))
-                    && candidates.first().is_none_or(|c| !c.alone);
+                    && candidates.first().is_none_or(|c| !c.alone)
+                    && !untested;
                 if train.include(units, ready.len(), candidates.len(), limit)? {
                     let remote = lane.remotes.as_ref().context("no Git remotes")?;
                     let skip = judged.omits_gate(&candidates);
@@ -475,6 +499,7 @@ impl Lander {
                     if (full_flow || matches!(formation, Formation::Later))
                         && let Some(c) = cfg
                         && !candidates.is_empty()
+                        && judged.standing.waits.is_none()
                         && !judged.targets[0].platforms.is_empty()
                         && ready.len() == candidates.len() + successor.paths.len()
                         && (unchanged || successor.paths.len() < c.length.min(lane.batch.limit()))
@@ -560,14 +585,67 @@ impl Lander {
         let parked =
             solo.and_then(|edit| edit.select(train, &mut ready, &mut plans, &mut candidates));
         let later = matches!(formation, Formation::Later);
+        // Read once: what lets members stay below is what keeps or ends the search.
+        let current = match active.as_ref().and_then(|old| old.search.as_ref()) {
+            Some(search) => search.current(self.hub.as_ref()).await?,
+            None => true,
+        };
+        let gone: BTreeSet<_> = active
+            .iter()
+            .flat_map(|old| &old.members)
+            .filter(|m| {
+                refused_visits.contains(&m.staged.pr)
+                    || !asks.iter().any(|(ask, _)| ask.request == m.request)
+                    || lane.visits.as_ref().is_some_and(|v| {
+                        v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
+                    })
+            })
+            .map(|m| &m.request)
+            .collect();
+        // A search is for its members. One that is known to be out ends it at once, also where
+        // the ask stays, as under a hold. One that only waits can be back at the next look.
+        let left = |statuses: &[(&LandAsk, (usize, usize), Judged)], group: &[Candidate<'_>]| {
+            active.as_ref().is_some_and(|old| {
+                let kept_out = |m: &Admission| {
+                    statuses.iter().any(|(ask, _, judged)| {
+                        ask.request == m.request && judged.standing.is_kept_out()
+                    }) && !group.iter().any(|c| c.ask.request == m.request)
+                };
+                let mut members = old.members.iter();
+                old.search.is_some() && members.any(|m| gone.contains(&m.request) || kept_out(m))
+            })
+        };
+        // News of a label comes before the forge has read it. What has passed is not given up
+        // for that, and nothing lands on it: an unread member is out of this look.
+        let unread = active.as_ref().filter(|old| {
+            statuses.iter().any(|(ask, _, judged)| {
+                judged.standing.unread
+                    && judged.main.as_ref() == Some(&old.members[0].staged.main)
+                    && pinned.contains(&ask.request)
+            })
+        });
+        let rereads = !train.plan_only
+            && gone.is_empty()
+            && !left(&statuses, &candidates)
+            && unread.is_some_and(|old| {
+                let over =
+                    |(of, until): &(String, Time)| *of == old.tip().merge && self.now() >= *until;
+                !lane.rereads.as_ref().is_some_and(over)
+            });
         // The look can have taken minutes, so a group that is not saved yet is read again.
-        let unsaved = !later
+        // Nothing is saved while the gate of now stays for the forge.
+        let unsaved = !rereads
             && !train.plan_only
             && !candidates.is_empty()
-            && active
-                .as_ref()
-                .is_none_or(|g| g.members[..] != ready[..candidates.len()]);
+            && active.as_ref().is_none_or(|g| {
+                !current
+                    || g.members[..] != ready[..candidates.len()]
+                    || plans.last().is_none_or(|p| p.platforms != g.platforms)
+            });
+        let mut listed = recheck::Listed::of(s);
         if unsaved {
+            // No member counts as started that is judged again for it.
+            lane.started.clear();
             let grouped: Vec<_> = candidates.iter().map(|c| &c.ask.request).collect();
             let group = recheck::Group {
                 ready: &mut ready,
@@ -577,15 +655,17 @@ impl Lander {
                 reviews: &mut reviews,
                 order: &order,
                 queued: &queued,
+                listed: &mut listed,
             };
             if let Some(news) = self.recheck_group(lane, r, s, group).await? {
                 // These were planned on a tip that is gone.
                 following.clear();
-                if candidates.is_empty() {
+                // A gate that none of its members may go on with ends below.
+                if candidates.is_empty() && active.is_none() {
                     // The next look can say less: why each one left is told here.
-                    for (ask, place, judged) in &statuses {
+                    for (ask, place, judged) in &mut statuses {
                         if grouped.contains(&&ask.request) {
-                            let body = judged.status(ask, *place)?;
+                            let body = Box::pin(self.status_now(ask, judged, *place)).await?;
                             self.tell(ask, &body).await?;
                             lane.told.insert(ask.request.clone(), body);
                         }
@@ -593,7 +673,7 @@ impl Lander {
                     // Where the intake is behind that news, it wakes the lane once it has it.
                     // A look before that would find the same group.
                     lane.train.as_mut().expect("preview").again =
-                        self.history.lock().await.through() >= news;
+                        self.evidence.read().through() >= news;
                     return Ok(());
                 }
             }
@@ -628,23 +708,7 @@ impl Lander {
             }
         }
         let without_gate = if untested { gate.take() } else { None };
-        let gone = |m: &Admission| {
-            refused_visits.contains(&m.staged.pr)
-                || !asks.iter().any(|(ask, _)| ask.request == m.request)
-                || lane.visits.as_ref().is_some_and(|v| {
-                    v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
-                })
-        };
-        // A search is for its members. One that is known to be out ends it at once, also where
-        // the ask stays, as under a hold. One that only waits can be back at the next look.
-        let left = active.as_ref().is_some_and(|old| {
-            let kept_out = |m: &Admission| {
-                statuses.iter().any(|(ask, _, judged)| {
-                    ask.request == m.request && judged.standing.is_kept_out()
-                }) && !candidates.iter().any(|c| c.ask.request == m.request)
-            };
-            old.search.is_some() && old.members.iter().any(|m| gone(m) || kept_out(m))
-        });
+        let left = left(&statuses, &candidates);
         // Rejudge the entire group. Any changed visit, parent, plan or member discards the
         // search: at once if a member left, and else once the running work has finished.
         if let (Some(old), Some(next)) = (&active, &mut gate)
@@ -654,7 +718,7 @@ impl Lander {
             next.restart = old.restart.clone();
             next.sent = old.sent.clone();
             if let Some(search) = &old.search {
-                if search.current(self.hub.as_ref()).await? {
+                if current {
                     next.search = Some(search.clone());
                 } else {
                     next.restart();
@@ -665,11 +729,7 @@ impl Lander {
             // their jobs. Only an unchanged, saved gate keeps its ID, or
             // one that takes over the probe under way.
             let mut taken = false;
-            if left
-                && let Some(old) = &active
-                && let Some(search) = &old.search
-            {
-                let current = search.current(self.hub.as_ref()).await?;
+            if left && let Some(old) = &active {
                 taken = next.take_probe(old, &jobs, current)?;
             }
             if !taken {
@@ -684,7 +744,7 @@ impl Lander {
             if let Some(batch) = train.live {
                 self.check_train_enabled(&lane.repo, batch)?;
             }
-            let withdrawn = old.members.iter().any(gone);
+            let withdrawn = !gone.is_empty();
             if let Some(batch) = train.live
                 && let Some(next) = &gate
             {
@@ -714,7 +774,7 @@ impl Lander {
             }
             let reason = format!("ended: replaced by {replacement}");
             let stop = stops.then(|| (reason.as_str(), seconds(s.figures.ask_seconds)));
-            let h = self.hub.as_ref();
+            let h = &self.hub;
             let drains = if carried {
                 false
             } else if left && let Some(stop) = stop {
@@ -731,8 +791,20 @@ impl Lander {
                     .train_ended(h, &lane.repo, old, &jobs, &answers, stop);
                 Box::pin(ended).await?.is_none()
             };
-            if drains {
-                train.draining = Some(old.tip().merge.clone());
+            let tip = &old.tip().merge;
+            train.rereads.clear();
+            if rereads && !drains {
+                if lane.rereads.as_ref().is_none_or(|(of, _)| of != tip) {
+                    let until = self.now() + seconds(s.figures.risk_seconds);
+                    lane.rereads = Some((tip.clone(), until));
+                }
+                lane.train_recheck_at = lane.rereads.as_ref().map(|(_, until)| *until);
+                train.rereads = old.members.iter().map(|m| m.staged.pr).collect();
+            } else if drains || unread.is_none() {
+                lane.rereads = None;
+            }
+            if drains || rereads {
+                train.draining = Some(tip.clone());
                 plans.clear();
             } else {
                 train.draining = None;
@@ -741,6 +813,9 @@ impl Lander {
                     answers = self.mended(s, r, &lane.repo, old).await?;
                 }
             }
+        }
+        if active.is_none() || gate == active {
+            lane.rereads = None;
         }
         if let Some(gate) = &gate {
             train.active = gate.members.len();
@@ -760,11 +835,7 @@ impl Lander {
             // reviewed plan of a unit absent from the comparison base.
             if cfg.is_none() || gate.search.is_some() {
                 let remote = lane.remotes.as_ref().context("no Git remotes")?;
-                (_, train.planned) = tip
-                    .unit_plan(gate, async |files| {
-                        crate::git::preview(remote.ws.texts(files)).await
-                    })
-                    .await?;
+                (_, train.planned) = crate::git::preview(tip.unit_plan(gate, &remote.ws)).await?;
             }
             train.targets = gate.whole()?;
         }
@@ -853,6 +924,8 @@ impl Lander {
                 if current != (batch, lane.flow_destination)
                     || self.check_train_enabled(&lane.repo, batch).is_err()
                     || (active.is_none() && settings.recipe_limits(&lane.repo) != limits)
+                    // A label of a member can keep this gate from starting by now.
+                    || (replacing && gate.is_some() && recheck::Listed::of(&settings) != listed)
                 {
                     enabled = Err(anyhow::anyhow!("train admission changed"));
                 }
@@ -1009,7 +1082,7 @@ impl Lander {
             if remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() != Some(main) {
                 return Ok(());
             }
-            let made = self.history.lock().await.made();
+            let made = self.evidence.read().made();
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let record = failure.evidence(self.hub.as_ref()).await?;
@@ -1097,7 +1170,7 @@ impl Lander {
                 Progress::Passed(_)
                     if self
                         .cancellations
-                        .train_ended(self.hub.as_ref(), &lane.repo, &gate, &jobs, &answers, None)
+                        .train_ended(&self.hub, &lane.repo, &gate, &jobs, &answers, None)
                         .await?
                         .is_none() =>
                 {
@@ -1148,6 +1221,13 @@ impl Lander {
         }
         let train = lane.train.as_mut().expect("preview");
         train.see_passed_over(asks.iter().map(|(ask, _)| ask), &lane.passed_over);
+        // Here the group is settled and saved, so this look delays neither.
+        for (ask, _, judged) in &mut statuses {
+            if judged.minimum_elsewhere() {
+                self.keep_lease(&lane.repo, r, s).await?;
+                self.minimum_on_main(lane, s, ask, judged, &survey).await;
+            }
+        }
         let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);
@@ -1166,7 +1246,7 @@ impl Lander {
                     .standing
                     .replace(5, on(5, solo::reason(*waited, limits)));
             }
-            let body = judged.status(ask, place)?;
+            let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
             if lane.told.get(&ask.request) != Some(&body) {
                 if let Some(note) = train.notes.get(&ask.pr) {
                     tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");

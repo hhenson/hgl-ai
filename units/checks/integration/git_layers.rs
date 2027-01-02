@@ -357,6 +357,12 @@ fn rule_reports_and_counts_only_the_named_rules() {
         2,
         &["--rule needs"],
     );
+    repo.assert_both_forms(
+        COMMAND,
+        &["context/core.md", "--rule=layer-caps"],
+        2,
+        &["layers has no rule \"layer-caps\"; its rules are layer-head, "],
+    );
     let (stdout, _) = repo.assert_both_forms(
         COMMAND,
         &["context/core.md", "--rule", "--rule=layer-record", "--json"],

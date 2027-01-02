@@ -2,7 +2,7 @@
 //! evidence. The test peers supply scope, recipes and the current EVT position.
 use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
-    attempt::{Bound, Evidence, digest},
+    attempt::{Bound, Evidence, Mode, digest},
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
@@ -21,16 +21,17 @@ use crate::{
     review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, fails, on},
+    standing::{Broken, Minimum, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use hgl_ai_kit::{
     Hub, Message,
     hub::{Held, HeldDocs, Revision, StreamState},
 };
 use serde_json::Value;
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
@@ -100,13 +101,15 @@ pub(super) struct Before {
     event: bool,
 }
 
-pub struct Gate<'a> {
+pub struct Gate<'a, M = Arc<Message>> {
     pub write_v5: bool,
     /// Whether a landing without flow rules may use a scoped mark.
     pub write_scoped: bool,
+    /// Where a repository train of one may use `landing-attempt.v9` as well.
+    pub write_v9: &'a BTreeSet<String>,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
-    pub events: &'a [Message],
+    pub events: &'a [M],
     /// Every other EVT place through the last one read.
     pub passed: &'a Passed,
     pub settings: &'a Path,
@@ -119,7 +122,11 @@ pub struct Gate<'a> {
     pub risk_wait: chrono::Duration,
     /// The labels that keep a pull request from landing, as they are in force
     /// at each call.
-    pub hold_labels: &'a dyn Fn() -> Vec<String>,
+    pub hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
+    /// Those that only keep a gate from starting.
+    pub wait_labels: &'a [String],
+    /// Whether its gate has begun, or that of its group is saved.
+    pub started: bool,
     /// The review judge's figures.
     pub limits: Limits,
     /// The target that changed. What else is to be proved is worked out again
@@ -130,11 +137,11 @@ pub struct Gate<'a> {
     /// The installed `hgl-ai-checks`.
     pub checks: Option<&'a Path>,
     pub work: &'a Works,
-    pub revoked: &'a dyn Fn(&str, u64) -> bool,
+    pub revoked: &'a (dyn Fn(&str, u64) -> bool + Sync),
     /// Whether an event about the change was delivered after these.
-    pub news: &'a dyn Fn() -> bool,
+    pub news: &'a (dyn Fn() -> bool + Sync),
     /// Called once both checks of an attempt hold, before the push.
-    pub held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+    pub held: &'a (dyn Fn() -> BoxFuture<'a, Result<()>> + Sync),
 }
 
 #[derive(PartialEq, Eq)]
@@ -153,6 +160,8 @@ pub(super) struct Decision {
     settings: String,
     questions: Option<Arc<Questions>>,
     pub(super) flow: Flow,
+    /// [PolicyDoc::full_train] of the rules that it was judged by.
+    pub(super) full_train: bool,
     pub(super) snapshot: Option<u64>,
     pub(super) signoff: Option<u64>,
     risk: risk::At,
@@ -242,16 +251,28 @@ pub(crate) fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
         !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
         "no-hold requires nonempty hold_labels"
     );
-    let held = pr.iter().filter(|label| {
-        let label = label.trim();
-        holds.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
-    });
-    let held: Vec<_> = held.map(String::as_str).collect();
-    if held.is_empty() {
-        return Ok(());
+    match matching(pr, holds) {
+        Some(held) => Err(fails(7, format!("held by the pull request's label {held}"))),
+        None => Ok(()),
     }
-    let why = format!("held by the pull request's label {}", held.join(", "));
-    Err(fails(7, why))
+}
+
+/// A label that only delays a start. It says nothing of work that began or is tested.
+pub(crate) fn require_no_wait(pr: &[String], waits: &[String]) -> Result<()> {
+    match matching(pr, waits) {
+        Some(label) => Err(fails(7, format!("no new gate under the label {label}"))),
+        None => Ok(()),
+    }
+}
+
+/// The labels of the pull request that are on this list, in whatever case.
+fn matching(pr: &[String], list: &[String]) -> Option<String> {
+    let on = pr.iter().filter(|label| {
+        let label = label.trim();
+        list.iter().any(|l| l.trim().eq_ignore_ascii_case(label))
+    });
+    let on: Vec<_> = on.map(String::as_str).collect();
+    (!on.is_empty()).then(|| on.join(", "))
 }
 
 impl Decision {
@@ -447,7 +468,15 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
     Ok(move |sender: &str, seq| rows.iter().any(|(id, to)| id == sender && seq <= *to))
 }
 
-impl Gate<'_> {
+impl<M: Borrow<Message>> Gate<'_, M> {
+    /// Whether a train of so many members writes the scoped mark of this gate. A
+    /// repository train of one has a switch of its own, as v9 came after the others.
+    /// `full`: whether the bound rules leave it the full gate, which v9 states.
+    pub(super) fn takes_train(&self, repo: &str, mode: Mode, members: usize, full: bool) -> bool {
+        let one = mode == Mode::Repository && members == 1;
+        self.write_scoped && (!one || full && self.write_v9.contains(repo))
+    }
+
     /// Have the forge read the risk again for this one dispatch, no longer
     /// than the lease lasts. Every retry asks again. See [super::Proving].
     pub(super) async fn prove(
@@ -500,7 +529,7 @@ impl Gate<'_> {
         proof: &risk::Proof,
         train: Option<(&str, &super::TrainWork)>,
         owners: &Owners,
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
+        current_evt: impl Future<Output = Result<u64>>,
     ) -> Result<(Decision, Checked<'a>)> {
         let (standing, decision) = self
             .weigh(
@@ -552,7 +581,7 @@ impl Gate<'_> {
             None,
             survey,
             survey.map_or(&Owners::default(), |s| &s.owners),
-            async || through.context("no EVT history"),
+            std::future::ready(through.context("no EVT history")),
         )
         .await
         .0
@@ -574,7 +603,7 @@ impl Gate<'_> {
         proof: Option<&risk::Proof>,
         survey: Option<&Survey>,
         owners: &Owners,
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
+        current_evt: impl Future<Output = Result<u64>>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
         let mut st = Standing::default();
         if ask.pr != staged.pr || ask.head != staged.head {
@@ -629,6 +658,7 @@ impl Gate<'_> {
             None => risk::labels(hub, target, self.full_repo, &read, proof).await,
         };
         let risk = st.take(1, risk);
+        st.unread = risk.is_none();
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         st.risk_at = risk.as_ref().map(|(at, _)| at.revision);
         let holds = (self.hold_labels)();
@@ -742,6 +772,17 @@ impl Gate<'_> {
             ),
             _ => None,
         };
+        let mut minimum = None;
+        let tier = tier.map(|read| {
+            let (assessed, text, questions) = read?;
+            if let Err(e) = &assessed
+                && text == settings
+            {
+                let gap = e.downcast_ref::<crate::tier::Shortfall>();
+                minimum = gap.map(|gap| gap.minimum);
+            }
+            anyhow::Ok((assessed?, text, questions))
+        });
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -829,6 +870,17 @@ impl Gate<'_> {
                 }
             },
         };
+        if let Some((_, labels)) = &risk
+            && let Err(e) = require_no_wait(&labels.pr.current, self.wait_labels)
+        {
+            let tested = gate.as_ref().is_ok_and(|(_, passes, _)| !passes.is_empty());
+            // One that needs no tests starts no gate. The train sees to a group that does.
+            if tested || self.started || !st.needs(5) {
+                st.waits = st.heeds(7).then(|| e.to_string());
+            } else {
+                st.proof::<()>(7, Err(e));
+            }
+        }
         let gate = st.take(5, gate);
         if !st.needs(5) && train.is_none() {
             // Standing only. A v5 write always goes through dispatch_train.
@@ -861,7 +913,7 @@ impl Gate<'_> {
             None => None,
         };
         let current =
-            async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
+            async { crate::tier::require_current(self.events, self.passed, current_evt.await?) };
         st.take(1, current.await);
         if let Some((tier, tier_settings)) = &tier {
             if *tier_settings != settings {
@@ -917,10 +969,17 @@ impl Gate<'_> {
             );
             Ok(())
         };
-        st.take(6, merge.await);
+        let unmoved = st.take(6, merge.await).is_some();
         let same = std::fs::read_to_string(self.settings).is_ok_and(|s| s == settings);
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+        }
+        if let (Some(tier), Some((at, _)), true) = (minimum, &risk, unmoved && same) {
+            st.minimum = Some(Minimum {
+                tier,
+                main: staged.main.clone(),
+                risk: at.clone(),
+            });
         }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
@@ -942,6 +1001,7 @@ impl Gate<'_> {
             snapshot,
             signoff: bar.then_some(facts.signed).flatten(),
             flow: flow.clone(),
+            full_train: rules.is_ok_and(|doc| doc.full_train(target.repo)),
             review,
             above_predecessor,
             targets,
@@ -1190,7 +1250,8 @@ impl Gate<'_> {
         let (mut passes, mut bases) = (Vec::new(), Vec::new());
         let each = targets
             .iter()
-            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
+            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)))
+            .collect::<Vec<_>>();
         for (unit, platform) in each {
             let work = self.work.get(&(unit.clone(), platform.clone()));
             let work = work.context("missing gate platform")?;
@@ -1585,6 +1646,15 @@ mod tests {
     fn an_empty_list_cannot_prove_no_hold() {
         assert!(require_unheld(&[], &[]).is_err());
         assert!(require_unheld(&[], &[" ".into()]).is_err());
+    }
+
+    #[test]
+    fn a_wait_label_is_matched_in_whatever_case_and_an_empty_list_has_none() {
+        let on = ["bug".into(), "Later".into()];
+        let why = require_no_wait(&on, &["later".into()]).unwrap_err();
+        assert_eq!(why.to_string(), "no new gate under the label Later");
+        assert!(require_no_wait(&on, &["hold".into()]).is_ok());
+        assert!(require_no_wait(&on, &[]).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

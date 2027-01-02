@@ -108,8 +108,7 @@ impl Lander {
                 main,
             };
             let (mut view, made) = {
-                let mut history = self.history.lock().await;
-                history.configure(&s.figures);
+                let mut history = self.evidence.read();
                 let view = history
                     .view_past(target, Default::default(), None, None)
                     .await?;
@@ -195,13 +194,14 @@ impl Lander {
         unit: &'a str,
         rows: &'a Value,
         work: &'a Works,
-        hold_labels: &'a dyn Fn() -> Vec<String>,
-        news: &'a dyn Fn() -> bool,
-        held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+        hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
+        news: &'a (dyn Fn() -> bool + Sync),
+        held: &'a (dyn Fn() -> BoxFuture<'a, Result<()>> + Sync),
     ) -> Gate<'a> {
         Gate {
             write_v5: s.write_v5,
             write_scoped: s.write_scoped,
+            write_v9: &s.write_v9_repositories,
             asked,
             events: &view.events,
             passed: &view.passed,
@@ -211,6 +211,8 @@ impl Lander {
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels,
+            wait_labels: &s.wait_labels,
+            started: false,
             limits: s.figures.review(),
             unit,
             rows: Some(rows),
@@ -258,6 +260,7 @@ impl Lander {
         for platform in &planned.platforms {
             waits.push(match gate.state(self.hub.as_ref(), platform).await {
                 Ok(State::Pass(work)) => {
+                    j.begun = true;
                     if work.base.is_none()
                         && own.iter().any(|row| {
                             row.is_of(&gate.ask.request, gate.unit, platform)
@@ -284,7 +287,7 @@ impl Lander {
                         }
                         stop |= self
                             .cancellations
-                            .failed(self.hub.as_ref(), (&gate, sent), platform, &settings, true)
+                            .failed(&self.hub, (&gate, sent), platform, &settings, true)
                             .await?;
                     } else {
                         stop = true;
@@ -414,13 +417,7 @@ impl Lander {
                         Err(e) => {
                             if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
                                 self.cancellations
-                                    .failed(
-                                        self.hub.as_ref(),
-                                        (&gate, sent),
-                                        platform,
-                                        &settings,
-                                        false,
-                                    )
+                                    .failed(&self.hub, (&gate, sent), platform, &settings, false)
                                     .await?;
                             }
                             return Err(e);
@@ -458,13 +455,7 @@ impl Lander {
                         if failed && settings.gate.stop_on_failure {
                             j.unplanned();
                             self.cancellations
-                                .failed(
-                                    self.hub.as_ref(),
-                                    (&gate, sent),
-                                    platform,
-                                    &settings,
-                                    false,
-                                )
+                                .failed(&self.hub, (&gate, sent), platform, &settings, false)
                                 .await?;
                             return Err(e);
                         }

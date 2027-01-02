@@ -306,7 +306,12 @@ async fn a_missing_wildcard_page_cannot_delay_retained_decisions_until_a_view() 
         assert!(!saved.recovery_pending());
         let wanted = BTreeSet::from([subject(Some("demo"), Some(101))]);
         assert_eq!(
-            saved.find(&wanted).await?.into_values().collect::<Vec<_>>(),
+            saved
+                .find(&wanted)
+                .await?
+                .into_values()
+                .map(Arc::unwrap_or_clone)
+                .collect::<Vec<_>>(),
             decisions
         );
     }
@@ -346,13 +351,25 @@ async fn deferred_upgrade_replaces_lost_and_changed_pages_before_marking() -> Re
         hub.remove(&m.place);
     }
     let view = standby.view(target(1), Issues::new()).await?;
-    assert_eq!(view.events, decisions);
+    assert_eq!(
+        view.events
+            .iter()
+            .map(|m| (**m).clone())
+            .collect::<Vec<_>>(),
+        decisions
+    );
     assert_eq!(own.doc_keys(PAGES).await?.len(), 6);
     let mut reopened = History::saved(own, &figures).await?;
     assert!(!reopened.recovery_pending());
     assert_eq!(reopened.head.facts, 4);
     assert_eq!(
-        reopened.view(target(1), Issues::new()).await?.events,
+        reopened
+            .view(target(1), Issues::new())
+            .await?
+            .events
+            .iter()
+            .map(|m| (**m).clone())
+            .collect::<Vec<_>>(),
         decisions
     );
     Ok(())
@@ -477,7 +494,10 @@ async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
         assert!(failed.is_err_and(|e| e.is::<NotNow>()));
         assert_eq!(own.doc_get(HEAD).await?.unwrap().revision, revision);
         let view = upgraded.view_past(t, Issues::new(), None, None).await?;
-        assert_eq!(view.events, [first.clone(), decision.clone()]);
+        assert_eq!(
+            view.events.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            [&first, &decision]
+        );
     }
     assert!(upgraded.head.writer_decisions);
     assert!(!upgraded.take(&decision, &page(1)).await?);
@@ -487,7 +507,10 @@ async fn upgrade_with_decision(cut: Option<usize>) -> Result<()> {
         let view = h.view(t, Issues::new()).await?;
         assert_eq!(view.through, place.seq);
         assert!(view.passed.is_empty());
-        assert_eq!(view.events, [first.clone(), decision.clone()]);
+        assert_eq!(
+            view.events.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            [&first, &decision]
+        );
         assert!(crate::contract_read::decided(
             &view.events[1],
             t,
@@ -585,7 +608,8 @@ async fn the_events_of_a_named_issue_are_kept_in_view_in_any_repository() {
 async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() {
     let (hub, _) = MemoryHub::scripted();
     let lander = hub.connect("lander");
-    let history = Mutex::new(load(&hub).await);
+    let mut writer = load(&hub).await;
+    let history = writer.publish();
     let forge = hub.connect("forge");
     let tell = |kind: &str, issue| {
         Draft::new("evt.forge.pr", json!({"kind":kind})).about(About {
@@ -619,7 +643,7 @@ async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() 
     let mut bound = crate::attempt::Bound {
         stream: hub::EVENTS.into(),
         subject: "evt.forge.pr".into(),
-        created: history.lock().await.made(),
+        created: history.read().made(),
         after: sync.seq,
     };
     let facts = train_pulls(&lander, &history, "demo", 35, &bound)
@@ -642,7 +666,7 @@ async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() 
     );
     for place in [open, sync, read] {
         let fact = lander.read_at(&place).await.unwrap().unwrap();
-        history.lock().await.take(&fact, &page(BIG)).await.unwrap();
+        writer.take(&fact, &page(BIG)).await.unwrap();
     }
     assert!(
         train_pulls(&lander, &history, "demo", 35, &bound)
@@ -1118,7 +1142,8 @@ async fn a_lost_page_does_not_hide_that_evt_was_made_again() {
     let own = hub.connect("lander");
     let doc = own.doc_get(&first).await.unwrap().unwrap();
     own.doc_delete(&first, doc.revision).await.unwrap();
-    let history = Mutex::new(load(&hub).await);
+    let mut writer = load(&hub).await;
+    let history = writer.publish();
     let e = task_now(&own, &history, "demo", 1).await.unwrap_err();
     assert!(!e.is::<Remade>(), "{e:#}");
     assert!(format!("{e:#}").contains("lost evidence page"), "{e:#}");
@@ -1193,7 +1218,7 @@ async fn a_long_name_makes_no_large_document_of_the_index() {
     };
     let mut h = load(&hub).await;
     let v = h.view(t, Issues::new()).await.unwrap();
-    assert_eq!(v.events, [m]);
+    assert_eq!(v.events.iter().map(Arc::as_ref).collect::<Vec<_>>(), [&m]);
 }
 
 /// A fact can only be judged if the index leads to it.
@@ -2187,9 +2212,7 @@ async fn whole_through_stops_before_a_missing_range_and_is_none_after_a_remake()
     assert_eq!(h.whole_through(), Some((made, 0)));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
+async fn legacy_control(hub: &MemoryHub) -> Result<(History, Figures, Value)> {
     let figures = Figures {
         page_bytes: 1,
         evidence_head_pages: 1,
@@ -2204,25 +2227,50 @@ async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> 
         .place;
     let control = bridge.read_at(&place).await?.unwrap();
     assert!(h.take(&control, &figures).await?);
-    h.take(&event(&hub, "evt.forge.comment", 1).await, &figures)
+    h.take(&event(hub, "evt.forge.comment", 1).await, &figures)
         .await?;
     assert_eq!(h.head.indexed, 1);
     assert_eq!(seen(&mut h, 1).await.0, [2]);
     assert_eq!(h.read.len(), 0);
 
-    // Reopen with the former wildcard mapping, then with its migration saved.
+    // Restore the former wildcard mapping.
     let mut legacy = h.head.clone();
     legacy.archived = false;
     let archive = fact_key("archive", 1);
     let page = h.index.get(legacy.root.as_ref(), &archive).await?.unwrap();
-    let changes = Changes::from([
-        (archive.clone(), None),
-        (fact_key("*#*", 1), Some(page.clone())),
-    ]);
+    let changes = Changes::from([(archive, None), (fact_key("*#*", 1), Some(page.clone()))]);
     let (root, old) = h.index.update(legacy.root.as_ref(), changes).await?;
     legacy.root = root;
     h.save_head(legacy).await?;
     h.index.forget(old).await;
+    Ok((h, figures, page))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_reader_cannot_replace_the_migrated_root_at_the_same_evt_position() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let (mut history, _, _) = legacy_control(&hub).await?;
+    let published = history.publish();
+    let mut old = published.read();
+    history.archive_controls().await?;
+    let mut current = published.read();
+    assert_eq!(old.through(), current.through());
+    assert_ne!(old.head.root, current.head.root);
+
+    let key = subject(None, None);
+    let keys = BTreeSet::from([key.clone()]);
+    assert!(current.find(&keys).await?.is_empty());
+    assert!(old.find(&keys).await?.contains_key(&1));
+    let shared = current.shared.lock().unwrap();
+    assert_eq!(Some(&shared[&key].root), current.head.root.as_ref());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let (mut h, figures, page) = legacy_control(&hub).await?;
+    let archive = fact_key("archive", 1);
     let mut standby = History::saved(Arc::new(hub.connect("lander")), &figures).await?;
     assert!(load(&hub).await.head.archived);
     // One reader cached the retired node and loses the head write.
@@ -2236,8 +2284,9 @@ async fn a_control_turn_stays_archived_without_a_page_read_for_a_judgement() -> 
     let mut reopened = load(&hub).await;
     assert_eq!(
         reopened
+            .data
             .index
-            .get(reopened.head.root.as_ref(), &archive)
+            .get(reopened.data.head.root.as_ref(), &archive)
             .await?,
         Some(page)
     );
@@ -2405,6 +2454,147 @@ async fn control_migration_preserves_an_append_on_the_same_index() -> Result<()>
     Ok(())
 }
 
+/// An event about the change, another risk document or an unread place each end a minimum
+/// tier. News of other work does not.
+#[tokio::test(start_paused = true)]
+async fn a_minimum_tier_stands_only_on_what_was_judged() -> Result<()> {
+    use crate::{risk::At, standing::Minimum};
+    let (bus, _) = MemoryHub::scripted();
+    let (forge, lander) = (bus.connect("forge"), bus.connect("lander"));
+    let judged = event(&bus, "evt.forge.pr", 40).await.place.seq;
+    let mut h = load(&bus).await;
+    h.take(
+        &lander
+            .read_at(&Place::new(hub::EVENTS, judged))
+            .await?
+            .unwrap(),
+        &page(BIG),
+    )
+    .await?;
+    let view = h.view(target(40), Issues::new()).await?;
+    let mut risk = At::with_closing_issue();
+    risk.revision = forge.doc_create(&risk.key, json!({"n":1})).await?;
+    let minimum = Minimum {
+        tier: 3,
+        main: String::new(),
+        risk,
+    };
+    let stands = async |tail: u64| minimum.stands(&lander, &mut view.onward(), tail).await;
+    assert!(stands(judged).await?);
+    let other = event(&bus, "evt.forge.pr", 41).await.place.seq;
+    assert!(stands(other).await?);
+    let label = event(&bus, "evt.forge.pr", 40).await.place.seq;
+    assert!(!stands(label).await?);
+    assert!(stands(label + 1).await.is_err());
+    // The judgement keeps its own view, so a decision still sees the news.
+    assert_eq!(view.through, judged);
+    let (key, at) = (&minimum.risk.key, minimum.risk.revision);
+    forge.doc_update(key, json!({"n":2}), at).await?;
+    assert!(stands(other).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cold_page_pins_the_old_root_while_the_writer_and_other_readers_advance() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let mut writer = load(&hub).await;
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_index_cache: 0,
+        ..page(1)
+    };
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    writer.take(&first, &figures).await?;
+    let id = &writer.head.pages[0];
+    let cold = hub.gate(&format!("get:{PAGES}{id}"));
+    writer
+        .take(&event(&hub, "evt.forge.pr", 2).await, &figures)
+        .await?;
+    let published = writer.publish();
+    let mut old = published.read();
+    let root = serde_json::to_value(&old.head.root)?;
+    let name = format!("{}{}", index::NODES, root["id"].as_str().unwrap());
+    let mut another = old.clone();
+    let read = async move {
+        assert_eq!(old.of_pull("demo", 1).await?, [first]);
+        assert_eq!(old.through(), 2);
+        Ok::<_, anyhow::Error>(())
+    };
+    let advance = async {
+        cold.reached().await;
+        let mut same = published.read();
+        {
+            let mut pending = std::pin::pin!(same.of_pull("demo", 1));
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        assert_eq!(same.page_reads, 0);
+        for pr in [3, 4] {
+            writer
+                .take(&event(&hub, "evt.forge.pr", pr).await, &figures)
+                .await?;
+        }
+        let mut latest = published.read();
+        assert_eq!(latest.through(), 4);
+        assert_eq!(latest.of_pull("demo", 2).await?.len(), 1);
+        assert!(own.doc_get(&name).await?.is_some());
+        cold.open();
+        Ok(())
+    };
+    tokio::try_join!(read, advance)?;
+    writer.maintain(&figures).await?;
+    assert!(own.doc_get(&name).await?.is_some());
+    assert!(another.of_pull("demo", 3).await?.is_empty());
+    assert_eq!(another.of_pull("demo", 1).await?.len(), 1);
+    assert_eq!(another.page_reads, 0);
+    drop(another);
+    writer.maintain(&figures).await?;
+    assert!(own.doc_get(&name).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_page_is_shared_even_after_eviction_or_with_caching_disabled() -> Result<()> {
+    for capacity in [1, 0] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut writer = load(&hub).await;
+        let figures = Figures {
+            evidence_head_pages: 1,
+            evidence_page_cache: capacity,
+            ..page(1)
+        };
+        let first = event(&hub, "evt.forge.pr", 1).await;
+        writer.take(&first, &figures).await?;
+        let id = writer.head.pages[0].clone();
+        for pr in [2, 3] {
+            writer
+                .take(&event(&hub, "evt.forge.pr", pr).await, &figures)
+                .await?;
+        }
+        let published = writer.publish();
+        let cold = hub.gate(&format!("get:{PAGES}{id}"));
+        let mut a = published.read();
+        let mut b = published.read();
+        let mut again = published.read();
+        let mut read = std::pin::pin!(a.of_pull("demo", 1));
+        assert!(futures::poll!(&mut read).is_pending());
+        cold.reached().await;
+        assert_eq!(b.of_pull("demo", 2).await?.len(), 1);
+        assert_eq!(b.read.len(), capacity);
+        {
+            let mut shared = std::pin::pin!(again.of_pull("demo", 1));
+            assert!(futures::poll!(&mut shared).is_pending());
+            cold.open();
+            let (one, two) = tokio::try_join!(read, shared)?;
+            assert_eq!(one, two);
+            assert_eq!(one, [first]);
+        }
+        assert_eq!(again.page_reads, 0);
+        assert_eq!(b.read.len(), capacity);
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
@@ -2420,35 +2610,50 @@ async fn a_group_shares_archived_pages_but_sees_the_live_tail_and_new_index() ->
         history.take(&m, &figures).await?;
         expected.push(m);
     }
+    let published = history.publish();
+    let mut reader = published.read();
     let group = || (1..=40).map(|pr| (pr, 101, Issues::new()));
-    let selected = history
+    let selected = reader
         .select_changes(Selection::default(), "demo", group())
         .await;
-    assert_eq!(history.page_reads, 3);
+    assert_eq!(reader.page_reads, 3);
     for pr in 1..=40 {
         let t = Target {
             issue: 101,
             ..target(pr)
         };
-        let view = history
+        let view = reader
             .selected_view(t, Issues::new(), Some(&selected))
             .await?;
-        assert_eq!(view.events, expected);
+        assert_eq!(
+            view.events
+                .iter()
+                .map(|m| (**m).clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
-    assert_eq!(history.page_reads, 3);
-    let selected = history
+    assert_eq!(reader.page_reads, 3);
+    let selected = reader
         .select_changes(Selection::default(), "demo", group())
         .await;
-    assert_eq!(history.page_reads, 5);
+    assert_eq!(reader.page_reads, 5);
     for i in 5..=7 {
         let m = event(&hub, "evt.forge.pr", 1).await;
         history.take(&m, &figures).await?;
         expected.push(m);
-        assert_eq!(selected.root == history.head.root, i < 7);
-        let view = history
+        let mut latest = published.read();
+        assert_eq!(selected.root == latest.head.root, i < 7);
+        let view = latest
             .selected_view(target(1), Issues::new(), Some(&selected))
             .await?;
-        assert_eq!(view.events, expected);
+        assert_eq!(
+            view.events
+                .iter()
+                .map(|m| (**m).clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
     Ok(())
 }
@@ -2483,6 +2688,8 @@ async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reloa
     for _ in 0..3 {
         history.take(&unnumbered(&hub).await, &figures).await?;
     }
+    let published = history.publish();
+    let mut old = published.read();
     for pr in 1..=5 {
         assert_eq!(seen(&mut history, pr).await.0, [1, 2, 3]);
         assert_eq!(history.page_reads, 2);
@@ -2490,6 +2697,17 @@ async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reloa
     history.take(&unnumbered(&hub).await, &figures).await?;
     assert_eq!(seen(&mut history, 1).await.0, [1, 2, 3, 4]);
     assert_eq!(history.page_reads, 3);
+
+    // An older reader can reuse immutable facts, but must only see its
+    // own root and must not displace the newer snapshot's cache entry.
+    let view = old.selected_view(target(1), Issues::new(), None).await?;
+    assert_eq!(view.events.len(), 3);
+    assert_eq!(old.page_reads, 0);
+    let key = subject(Some("demo"), None);
+    assert_eq!(
+        Some(&history.shared.lock().unwrap()[&key].root),
+        history.head.root.as_ref()
+    );
 
     hub.remove(&Place::new(hub::EVENTS, 1));
     let made = history.made();
@@ -2499,9 +2717,10 @@ async fn what_every_change_needs_is_read_once_also_after_a_new_index_and_a_reloa
     history.refresh(&figures).await?;
     // Nothing is asked of EVT again, also not for the place that it no longer has.
     hub.cut("stream:EVT", 0);
-    let mut view = history.view(target(2), Issues::new()).await?;
+    let mut latest = published.read();
+    let mut view = latest.selected_view(target(2), Issues::new(), None).await?;
     view.restore_visit_times(&own, made).await?;
-    assert_eq!(history.page_reads, 0);
+    assert_eq!(latest.page_reads, 0);
     let timed = view.events.iter().map(|m| m.accepted_at().is_some());
     assert_eq!(timed.collect::<Vec<_>>(), [false, true, true, true]);
     Ok(())
@@ -2661,8 +2880,9 @@ fn the_oldest_shared_facts_past_the_limit_are_not_kept() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() -> Result<()> {
+/// Twelve unnumbered facts exceeding `SHARED_BYTES`: 4 indexed past the shared cache,
+/// 7 indexed in the shared cache, and 1 in `recent`.
+async fn large_unnumbered_history() -> Result<(MemoryHub, History)> {
     let (hub, _) = MemoryHub::scripted();
     let figures = Figures {
         evidence_head_pages: 1,
@@ -2671,13 +2891,19 @@ async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() 
     };
     let mut history = load(&hub).await;
     let text = "x".repeat(SHARED_BYTES / 8);
-    for n in 1..=12 {
+    for _ in 0..12 {
         let m = unnumbered_with(&hub, json!({"text": text})).await;
         history.take(&m, &figures).await?;
-        // EVT has lost every other one.
-        if n % 2 == 0 {
-            hub.remove(&m.place);
-        }
+    }
+    Ok((hub, history))
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() -> Result<()> {
+    let (hub, mut history) = large_unnumbered_history().await?;
+    // EVT has lost every other one.
+    for n in (2..=12).step_by(2) {
+        hub.remove(&Place::new(hub::EVENTS, n));
     }
     let (own, made) = (hub.connect("lander"), history.made());
     for pr in 1..=2 {
@@ -2688,12 +2914,166 @@ async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() 
         // The second view asks nothing.
         hub.cut("stream:EVT", 0);
     }
-    let shared = &history.shared[&subject(Some("demo"), None)];
+    let shared = &history.shared.lock().unwrap()[&subject(Some("demo"), None)];
     assert!(!shared.whole && shared.facts.len() == 7);
     // What stays for the others is of a fixed size, also where EVT has no event.
     fn fixed<T: Copy>(of: &BTreeMap<u64, T>) -> usize {
         of.len()
     }
     assert_eq!(fixed(&history.stored.known.lock().unwrap()), 12);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_views_share_unchanged_facts_across_recent_indexed_and_tail() -> Result<()> {
+    let (hub, mut history) = large_unnumbered_history().await?;
+    let published = history.publish();
+    let mut reader = published.read();
+    let group = (1..=10).map(|pr| (pr, pr + 100, Issues::new()));
+    let selected = reader
+        .select_changes(Selection::default(), "demo", group)
+        .await;
+    let mut views = Vec::new();
+    for pr in 1..=10 {
+        views.push(
+            reader
+                .selected_view(target(pr), Issues::new(), Some(&selected))
+                .await?,
+        );
+    }
+    assert_eq!(views[0].events.len(), 12);
+    for view in &views[1..] {
+        assert_eq!(view.events.len(), 12);
+        for (a, b) in views[0].events.iter().zip(&view.events) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+    }
+    // Recent facts are shared directly with the snapshot, and cached unnumbered facts
+    // are also shared across views created without a Selection.
+    let mut standalone = Vec::new();
+    for pr in 1..=3 {
+        standalone.push(
+            reader
+                .selected_view(target(pr), Issues::new(), None)
+                .await?,
+        );
+    }
+    let (shared, whole) = {
+        let entry = &reader.shared.lock().unwrap()[&subject(Some("demo"), None)];
+        (entry.facts.clone(), entry.whole)
+    };
+    assert!(!whole);
+    assert_eq!(reader.recent.len(), 1);
+    assert_eq!(shared.len(), 7);
+    for view in &standalone {
+        assert_eq!(view.events.len(), 12);
+        let (mut recent_hits, mut cached_hits, mut beyond_hits) = (0, 0, 0);
+        for m in &view.events {
+            if let Some((_, recent)) = reader.recent.get(&m.place.seq) {
+                assert!(Arc::ptr_eq(m, recent));
+                recent_hits += 1;
+            } else if let Some(cached) = shared.get(&m.place.seq) {
+                assert!(Arc::ptr_eq(m, cached));
+                cached_hits += 1;
+            } else {
+                beyond_hits += 1;
+            }
+        }
+        assert_eq!((recent_hits, cached_hits, beyond_hits), (1, 7, 4));
+    }
+    // Appending tail news shares both earlier facts and the new tail events.
+    let tail_event = Arc::new(unnumbered(&hub).await);
+    let tail = [tail_event.clone()];
+    let updated: Vec<_> = views
+        .iter()
+        .map(|v| v.with_news(&tail).expect("unnumbered tail is news"))
+        .collect();
+    for (before, after) in views.iter().zip(&updated) {
+        assert_eq!(after.events.len(), 13);
+        for (a, b) in before.events.iter().zip(&after.events) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        assert!(Arc::ptr_eq(&after.events[12], &tail_event));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_time_recovery_copies_only_facts_that_gain_a_time_and_stays_independent()
+-> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let figures = Figures {
+        evidence_head_pages: 1,
+        evidence_page_cache: 1,
+        ..page(1)
+    };
+    let mut history = load(&hub).await;
+    let builder = hub.connect("builder");
+    let forge = hub.connect("forge");
+    let about = || About {
+        repo: Some("demo".into()),
+        ..Default::default()
+    };
+
+    // 1. Modern fact that already has a storage time.
+    let place = builder
+        .publish(Draft::new("evt.builder.built", json!({"n": 1})).about(about()))
+        .await?
+        .place;
+    let timed = builder.read_at(&place).await?.unwrap();
+    assert!(timed.accepted_at().is_some());
+    history.take(&timed, &figures).await?;
+
+    // 2. Old non-visit fact without a storage time.
+    let place = forge
+        .publish(Draft::new("evt.forge.comment", json!({"n": 2})).about(about()))
+        .await?
+        .place;
+    let mut comment = forge.read_at(&place).await?.unwrap();
+    comment.place = Place::new(hub::EVENTS, place.seq);
+    history.take(&comment, &figures).await?;
+
+    // 3. Old visit fact without a storage time that EVT no longer retains.
+    let gone = unnumbered_with(&hub, json!({"n": 3})).await;
+    history.take(&gone, &figures).await?;
+    hub.remove(&gone.place);
+
+    // 4. Old visit fact without a storage time that EVT still retains.
+    let live = unnumbered_with(&hub, json!({"n": 4})).await;
+    history.take(&live, &figures).await?;
+
+    let (own, made) = (hub.connect("lander"), history.made());
+    let mut v1 = history.view(target(1), Issues::new()).await?;
+    let mut v2 = history.view(target(2), Issues::new()).await?;
+    assert_eq!(v1.events.len(), 4);
+    for i in 0..4 {
+        assert!(Arc::ptr_eq(&v1.events[i], &v2.events[i]));
+    }
+    let snapshot_live = v2.events[3].clone();
+    assert!(snapshot_live.accepted_at().is_none());
+
+    // Restoring v1 copies only fact 4, leaving facts 1..=3 shared and v2 untouched.
+    v1.restore_visit_times(&own, made).await?;
+    assert!(v1.events[0].accepted_at().is_some());
+    assert!(v1.events[1].accepted_at().is_none());
+    assert!(v1.events[2].accepted_at().is_none());
+    assert!(v1.events[3].accepted_at().is_some());
+    assert!(v2.events[3].accepted_at().is_none());
+    assert!(snapshot_live.accepted_at().is_none());
+    for i in 0..3 {
+        assert!(Arc::ptr_eq(&v1.events[i], &v2.events[i]));
+    }
+    assert!(!Arc::ptr_eq(&v1.events[3], &v2.events[3]));
+
+    // Restoring v2 uses the cached answer without hitting EVT, copies only fact 4,
+    // and keeps the snapshot's copy untouched.
+    hub.cut("stream:EVT", 0);
+    v2.restore_visit_times(&own, made).await?;
+    assert_eq!(v2.events[3].accepted_at(), v1.events[3].accepted_at());
+    assert!(snapshot_live.accepted_at().is_none());
+    for i in 0..3 {
+        assert!(Arc::ptr_eq(&v1.events[i], &v2.events[i]));
+    }
+    assert!(!Arc::ptr_eq(&v2.events[3], &snapshot_live));
     Ok(())
 }

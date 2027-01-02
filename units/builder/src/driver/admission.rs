@@ -1808,6 +1808,14 @@ impl Client {
             return refused(view.refuses(bytes), None);
         }
         let behind = |ahead| refused(AdmissionBlock::Backfill, Some(ahead));
+        if self.turn == Turn::Background
+            && let Some(w) = state
+                .queue
+                .iter()
+                .find(|w| w.turn != Turn::Background && w.ask.minimum <= total)
+        {
+            return behind(w.ask.minimum);
+        }
         // A later gate also precedes ordinary work. A measured small step
         // yields only to a gate that can run now.
         if !is_gate
@@ -1826,7 +1834,10 @@ impl Client {
         if !ask.small {
             for w in state.queue.iter().take_while(|w| w.key != key) {
                 let ahead = w.ask.minimum;
-                if state.is_gate(&w.run, w.turn) != is_gate || ahead > total {
+                if state.is_gate(&w.run, w.turn) != is_gate
+                    || (w.turn == Turn::Background) != (self.turn == Turn::Background)
+                    || ahead > total
+                {
                     continue;
                 }
                 if view.holds(ahead, free.bytes) && (!passed || may_pass(ahead)) {
@@ -3409,6 +3420,33 @@ mod tests {
             drop(grant);
             assert!(run(&ordinary).is_some());
         }
+    }
+
+    #[test]
+    fn a_waiting_main_yields_to_a_later_hand_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(Mutex::new(0));
+        let ([_, host], at) = sharing_pools(dir.path(), &free, (0, 0));
+        let main = host
+            .build()
+            .of(Turn::of("main"))
+            .for_run("main")
+            .client(|| {});
+        let ready = host
+            .build()
+            .of(Turn::of("ready"))
+            .for_run("ready")
+            .client(|| {});
+        let work = step("jobs=8\nmemory_per_job_mib=1024");
+        let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+        at(1);
+        assert!(ask(&main).is_none());
+        at(122);
+        assert!(ask(&ready).is_none());
+        *free.lock().unwrap() = 8 << 30;
+        assert!(ask(&main).is_none());
+        assert!(ask(&ready).is_some());
+        assert!(ask(&main).is_some());
     }
 
     #[test]

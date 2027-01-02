@@ -117,7 +117,9 @@ pub struct Lane {
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
-    admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) admission: Option<Arc<driver::admission::Host>>,
+    /// The last look at the step pool, as the host's row shows it. Null before the first.
+    memory: tokio::sync::watch::Sender<Value>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
@@ -944,6 +946,7 @@ impl Lane {
             disk_gib: Mutex::default(),
             cfg,
             admission,
+            memory: tokio::sync::watch::Sender::new(Value::Null),
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
@@ -1074,11 +1077,87 @@ impl Lane {
             tokio::task::spawn_blocking(move || pool.reread());
         }
     }
+    #[cfg(test)]
+    pub(crate) fn script_pool(&mut self) -> impl Fn(u64) + use<> {
+        self.admission
+            .as_mut()
+            .expect("a lane with a pool")
+            .script()
+    }
     /// The step pool takes steps from now on.
     pub(crate) fn open_pool(&self) {
         if let Some(pool) = &self.admission {
             pool.open();
         }
+    }
+    /// Look at the step pool, and log when its alarm begins and ends. Blocks.
+    pub(crate) fn look_at_memory(&self) {
+        let Some(pool) = &self.admission else {
+            return;
+        };
+        let now = match pool.memory() {
+            Ok(memory) => {
+                let now = memory.report(&self.cfg.host);
+                if !memory.holders.is_empty() {
+                    // Over time these say what share of the reservations is in use at once,
+                    // also where `count_percent` changes while steps run.
+                    tracing::info!(
+                        reserved = %now["reserved_bytes"],
+                        unscaled = %now["unscaled_bytes"],
+                        fixed = %now["fixed_bytes"],
+                        in_use = %now["in_use_bytes"],
+                        growth = %now["growth_bytes"],
+                        waiting = %now["waiting_steps"],
+                        count_percent = memory.rules.count_percent,
+                        "step memory"
+                    );
+                }
+                Some(now)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the memory of the step pool cannot be read");
+                None
+            }
+        };
+        let (now, turn) = driver::memory::follow(&self.memory.borrow(), now);
+        match turn {
+            Some(driver::memory::Turn::Begins) => {
+                tracing::warn!(fix = %now["fix"], "{}", now["alarm"])
+            }
+            Some(driver::memory::Turn::Ends) => {
+                tracing::info!("the alarm of the step memory is over")
+            }
+            None => {}
+        }
+        self.memory.send_replace(now);
+    }
+    pub(crate) fn memory(&self) -> tokio::sync::watch::Receiver<Value> {
+        self.memory.subscribe()
+    }
+    /// Whether a step waits too long for memory that is only reserved.
+    pub(crate) fn memory_check(&self) -> Option<hgl_ai_kit::Check> {
+        const NAME: &str = "step memory";
+        let now = self.memory.borrow().clone();
+        let size = |v: &Value| v.as_u64().map_or("-".into(), crate::cap::format_size);
+        now.is_object().then(|| match now["alarm"].as_str() {
+            Some(alarm) => {
+                hgl_ai_kit::Check::warn(NAME, alarm, now["fix"].as_str().unwrap_or_default())
+            }
+            None if now["unavailable"] == true => hgl_ai_kit::Check::warn(
+                NAME,
+                "the last look at the step pool failed",
+                "the tester's log says why",
+            ),
+            None => hgl_ai_kit::Check::ok(
+                NAME,
+                format!(
+                    "reserved {}, in use {}, waiting steps {}",
+                    size(&now["reserved_bytes"]),
+                    size(&now["in_use_bytes"]),
+                    now["waiting_steps"]
+                ),
+            ),
+        })
     }
     /// The step and failure figures in force by name, and the bytes of the pool, if there
     /// is one.
@@ -1573,7 +1652,7 @@ impl Lane {
         );
         Ok(Some(dir))
     }
-    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+    pub(crate) fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
         let id = field(r, "id")?;
         let generation = r["claims"].as_array().map_or(0, Vec::len);
         let mut suffix = PathBuf::from(id);

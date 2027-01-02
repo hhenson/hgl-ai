@@ -161,7 +161,11 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
         assert!(!root.join("artifacts").join(FIRST).exists());
         assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        let why = worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string();
+        let why = worker
+            .end(h.as_ref(), FIRST, None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(why.starts_with("already built"), "{why}");
     }
 }

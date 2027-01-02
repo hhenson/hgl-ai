@@ -185,7 +185,7 @@ pub fn build(c: Context<'_>) -> String {
     if j.resume().is_some() {
         new_comments(j, c.given, c.limits, &mut s);
     }
-    context_with(j, c.limits, c.elsewhere, &mut s);
+    context_with(j, c.limits, (c.elsewhere, c.build), &mut s);
     s
 }
 
@@ -278,7 +278,10 @@ fn skills(
         "Ask for debugging\n{}Ask the owner\n{}{hub}{record}Replies\n{}",
         include_str!("../skills/debug.md"),
         include_str!("../skills/ask.md"),
-        groups.named(include_str!("../skills/replies.md"))
+        groups.named(concat!(
+            include_str!("../skills/replies.md"),
+            include_str!("../skills/waits.md")
+        ))
     );
 }
 
@@ -429,6 +432,8 @@ pub fn review(
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
+    s.push_str("Send a blocked note in place of the receipt only where the review itself has to wait for something else. A fault in the change is a finding.\n");
+    s.push_str(include_str!("../skills/waits.md"));
     s.push_str(&crate::open::told(j, limits));
     if relay {
         let groups = j.installed();
@@ -707,25 +712,58 @@ pub fn debug(
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
+    let why = format!(
+        "The coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note",
+        j.repo(),
+        j.issue()
+    );
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let skill = include_str!("../skills/escalate.md");
+    controller(j, limits, &why, skill, commands)
+}
+
+/// The controller's turn for a failure of main (hgl-ai#8300).
+pub fn main_failure(j: &Job, limits: &Limits, relay: bool) -> String {
+    let why = "Steps or tests failed in a full run of main, as the note below says. The note names no task. It";
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let commands = commands.map(|all| crate::main_failure::commands(&all));
+    let skill = include_str!("../skills/main-failure.md");
+    controller(j, limits, why, skill, commands)
+}
+
+/// The controller's turn for the place of another seat (hgl-ai#8585).
+pub fn place(j: &Job, limits: &Limits, relay: bool) -> String {
+    let why = "The coordinator moved a standing seat to another account, or the seat waits for room or has it again, as the note below says. The note names no task. It";
+    let commands = relay.then(|| crate::relay::commands(&j.role, limits));
+    let commands = commands.map(|all| crate::main_failure::commands(&all));
+    let skill = include_str!("../skills/place.md");
+    controller(j, limits, why, skill, commands)
+}
+
+/// A controller's turn for a note of the coordinator. `why` ends with the subject of "is
+/// information". `commands`: those that reach the hub, where the run has the relay.
+fn controller(
+    j: &Job,
+    limits: &Limits,
+    why: &str,
+    skill: &str,
+    commands: Option<String>,
+) -> String {
     let b = &j.binding;
     let mut s = String::new();
     owner_ways::told(j, &mut s);
     let _ = write!(
         s,
-        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\nThe coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\n{why} is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{skill}",
         j.serves(),
         b.host,
         b.runtime,
         b.family,
-        b.model,
-        j.repo(),
-        j.issue(),
-        include_str!("../skills/escalate.md")
+        b.model
     );
-    if relay {
-        s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
-    } else {
-        s.push_str("No command reaches the hub from this turn.\n");
+    match commands {
+        Some(commands) => s.push_str(&installed(j, &commands)),
+        None => s.push_str("No command reaches the hub from this turn.\n"),
     }
     s.push_str(&crate::open::told(j, limits));
     s.push_str(ASK);
@@ -1379,11 +1417,17 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
 }
 
 fn context(j: &Job, limits: &Limits, s: &mut String) {
-    context_with(j, limits, &BTreeMap::new(), s);
+    context_with(j, limits, (&BTreeMap::new(), None), s);
 }
 
-/// `elsewhere` has a line for the results of Readys, by the note's place.
-fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: &mut String) {
+/// `elsewhere` has a line for the results of Readys, by the note's place, and `asked` is the
+/// author's own build.
+fn context_with(
+    j: &Job,
+    limits: &Limits,
+    (elsewhere, asked): (&BTreeMap<u64, String>, Option<&crate::run_build::Asked>),
+    s: &mut String,
+) {
     if let Some(mode) = &j.mode {
         let _ = writeln!(s, "State mode is {mode}.");
     }
@@ -1427,7 +1471,17 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
         );
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
-            let _ = writeln!(s, "{}", crate::note_send::work_result(item));
+            let earlier = asked.and_then(|asked| asked.result_at(item));
+            let result = earlier.unwrap_or_else(|| crate::note_send::work_result(item));
+            let _ = writeln!(s, "{result}");
+            if item.note["body"]["status"] == "not-run" {
+                let why = item.note["body"]["reason"].as_str().unwrap_or("not stated");
+                let _ = writeln!(
+                    s,
+                    "{}",
+                    crate::run_build::not_run(e["kind"] == "note.test", why)
+                );
+            }
             if let Some(line) = elsewhere.get(&item.seq) {
                 let _ = writeln!(s, "{line}");
             }

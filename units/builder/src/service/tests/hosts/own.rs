@@ -7,7 +7,7 @@ use super::ready_placement::{
     accept, answer, answer_by, enable, installs, look, offer, pairs, setup,
 };
 use super::*;
-use crate::service::{accepted::is_unplaced, ready::For};
+use crate::service::{accepted::is_unplaced, authors::no_place, ready::For};
 use crate::waits::Waits;
 
 const THIRD_HOST: &str = "host-c";
@@ -363,6 +363,212 @@ async fn an_accepted_build_and_its_retry_are_each_made_once() {
     assert_eq!(a.h.doc_keys(PREFIX).await.unwrap().len(), 2);
 }
 
+/// [`open`] of a seat that a note can go to.
+fn of_a_seat(id: &str, head: &str) -> Message {
+    let ask = open(id, head);
+    let mut m = ask.to_json();
+    m["env"].as_object_mut().unwrap().remove("seat");
+    let issue = m["env"]["about"]["issue"].clone();
+    m["env"]["seat_parts"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});
+    Message::decode(m.to_string().as_bytes(), ask.place).unwrap()
+}
+
+/// The coordinator asks again for [`FIRST`], which `ask` made.
+fn by_coordinator(ask: &Message) -> Message {
+    let mut again = ask.clone();
+    again.env.kind = "req.builder.again".into();
+    again.env.id = "again".into();
+    again.env.sender = "coordinator".into();
+    again.body = json!({"id":FIRST});
+    again
+}
+
+/// host-a, which accepts the builds of authors. `wait`: `waits.author_wait`.
+async fn with_deadline(memory: &MemoryHub, wait: std::time::Duration) -> Site {
+    let a = Site::new(memory, LINUX).await;
+    a.worker.lane.cfg.waits.set(Waits {
+        ready_placement: true,
+        author_wait: wait,
+        ..Waits::default()
+    });
+    a.worker.admit();
+    slots(memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
+    offer(memory, LINUX, json!(["demo"]), 0).await;
+    a
+}
+
+/// How many notes went to the author of the build `id`.
+fn notes(memory: &MemoryHub, id: &str) -> usize {
+    let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
+    stored
+        .filter(|m| m.env.kind == "note.build" && m.body["id"] == id)
+        .count()
+}
+
+async fn end(site: &Site, id: &str) -> Value {
+    let body = json!({"way":"end","item":{"id":id},"reason":"hand in"});
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    let ended = site.worker.way(site.h.clone(), &message(&body), &ov).await;
+    ended.unwrap().after.unwrap()
+}
+
+/// The author's build [`FIRST`] ended without a result. The coordinator has asked for it again,
+/// and [`THIRD`], with this `status`, is of the same ask. Gives the ask and the retry's ID.
+async fn retried_beside(a: &Site, status: &str) -> (Message, String) {
+    let h = a.h.as_ref();
+    let ask = of_a_seat(FIRST, &"a".repeat(40));
+    assert_eq!(accept(a, &ask).await.unwrap(), FIRST);
+    let mut row = get(h, FIRST).await.unwrap().value;
+    row["status"] = "not-run".into();
+    row["published"] = true.into();
+    owner::replace(h, &key(FIRST), row.clone()).await.unwrap();
+    let id = accept(a, &by_coordinator(&ask)).await.unwrap();
+    let retry = get(h, &id).await.unwrap().value;
+    assert_eq!(retry["automatic_retry"], true);
+    row["id"] = THIRD.into();
+    row["status"] = status.into();
+    row.as_object_mut().unwrap().remove("placing");
+    h.doc_create(&key(THIRD), row).await.unwrap();
+    (ask, id)
+}
+
+/// The coordinator's own retry owes no answer that another build of the ask gives.
+#[tokio::test(start_paused = true)]
+async fn an_overdue_retry_leaves_the_answer_to_another_build() {
+    let wait = std::time::Duration::from_secs(1200);
+    for (by_operator, other, owes) in [
+        (false, "pass", false),
+        (false, "not-run", true),
+        (true, "pass", false),
+        (true, "queued", false),
+        (true, "not-run", true),
+    ] {
+        let (memory, clock) = setup();
+        let a = with_deadline(&memory, wait).await;
+        let h = a.h.as_ref();
+        let (_, id) = retried_beside(&a, "queued").await;
+        clock.advance(chrono::Duration::seconds(1200));
+        assert!(!look(&a, &id).await.unwrap());
+        assert!(is_unplaced(&get(h, &id).await.unwrap().value));
+
+        let mut row = get(h, THIRD).await.unwrap().value;
+        row["status"] = other.into();
+        owner::replace(h, &key(THIRD), row).await.unwrap();
+        if by_operator {
+            end(&a, &id).await;
+        } else {
+            assert!(look(&a, &id).await.unwrap());
+        }
+        let ended = get(h, &id).await.unwrap().value;
+        assert_eq!(ended["status"], "not-run", "{ended}");
+        assert_eq!(ended["note_owed"] == true, owes, "{other}: {ended}");
+        assert_eq!(notes(&memory, &id), usize::from(owes), "{other}");
+    }
+}
+
+/// Without the setting the retry is placed, whatever became of the other build.
+#[tokio::test(start_paused = true)]
+async fn without_the_setting_a_retry_is_placed_beside_another_build() {
+    for other in ["queued", "pass"] {
+        let (memory, _) = setup();
+        let a = with_deadline(&memory, std::time::Duration::ZERO).await;
+        let _busy = busy(&a.worker).await;
+        let h = a.h.as_ref();
+        let (ask, id) = retried_beside(&a, other).await;
+        let mut choose = std::pin::pin!(look(&a, &id));
+        // A host that has compiled the change before is chosen without a question.
+        let placed = tokio::select! {
+            placed = &mut choose => placed,
+            _ = answer(&memory, LINUX) => choose.await,
+        };
+        assert!(placed.unwrap());
+        let row = get(h, &id).await.unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        assert!(!is_unplaced(&row), "{row}");
+        assert_eq!(row["asked"]["request"]["env"]["id"], json!(ask.env.id));
+        a.worker.quiesce();
+        a.worker.drained().await;
+    }
+}
+
+/// The newer ask comes after the look for one, and before the end is written.
+#[tokio::test(start_paused = true)]
+async fn an_end_owes_no_note_once_a_newer_ask_is_there() {
+    for by_operator in [true, false] {
+        let (memory, clock) = setup();
+        let a = with_deadline(&memory, std::time::Duration::from_secs(1200)).await;
+        let h = a.h.as_ref();
+        let old = of_a_seat(FIRST, &"a".repeat(40));
+        assert_eq!(accept(&a, &old).await.unwrap(), FIRST);
+        if !by_operator {
+            clock.advance(chrono::Duration::seconds(1200));
+            offer(&memory, LINUX, json!(["demo"]), 0).await;
+        }
+        let looked = memory.gate(&format!("get:{}", landing::landing(h, "demo", 12)));
+        let newer = async {
+            looked.reached().await;
+            accept(&a, &of_a_seat(NEW, &"b".repeat(40))).await.unwrap();
+            looked.open();
+        };
+        let ends = async {
+            if by_operator {
+                end(&a, FIRST).await;
+            } else {
+                assert!(!look(&a, FIRST).await.unwrap());
+            }
+        };
+        tokio::join!(ends, newer);
+        if !by_operator {
+            assert!(look(&a, FIRST).await.unwrap());
+        }
+        let row = get(h, FIRST).await.unwrap().value;
+        assert_eq!(row["superseded_by"], NEW, "{row}");
+        assert_eq!(row["reason"], superseded::reason(NEW), "{row}");
+        assert!(row["note_owed"].is_null(), "{row}");
+        assert_eq!(notes(&memory, FIRST), 0);
+    }
+}
+
+/// hgl-ai#8303: a build without a host ends with an answer as one in a queue does, and the
+/// coordinator gets no other one for it.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_build_without_a_host_ends_with_an_answer() {
+    let wait = std::time::Duration::from_secs(1200);
+    for (by_operator, set) in [(false, true), (true, true), (true, false)] {
+        let (memory, clock) = setup();
+        let a = with_deadline(&memory, if set { wait } else { Default::default() }).await;
+        let ask = of_a_seat(FIRST, &"a".repeat(40));
+        assert_eq!(accept(&a, &ask).await.unwrap(), FIRST);
+        let reason = if by_operator {
+            end(&a, FIRST).await;
+            match set {
+                true => "ended by the operator: hand in".to_owned(),
+                false => "ended before a builder took it".to_owned(),
+            }
+        } else {
+            clock.advance(chrono::Duration::seconds(1200));
+            assert!(look(&a, FIRST).await.unwrap());
+            no_place("any host", wait)
+        };
+        let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["reason"], reason, "{row}");
+        assert_eq!(row["not_run_cause"], "ended", "{row}");
+        assert_eq!(row["note_owed"] == true, set, "{row}");
+        assert_eq!(notes(&memory, FIRST), usize::from(set));
+
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let again = by_coordinator(&ask);
+        let made = a.worker.request(a.h.clone(), &again).await;
+        assert_eq!(made.is_err(), set, "{made:?}");
+        if let Err(refused) = made {
+            assert_eq!(refused.to_string(), reason);
+        }
+        let builds = a.h.doc_keys(PREFIX).await.unwrap().len();
+        assert_eq!(builds, if set { 1 } else { 2 });
+    }
+}
+
 /// The ask names no host, so it stays with none that is away, its author's neither.
 #[tokio::test(start_paused = true)]
 async fn a_placed_build_of_an_absent_host_gets_another_one() {
@@ -499,18 +705,23 @@ async fn a_copy_or_a_build_apart_makes_no_host_warm() {
 async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
     // The same head, or an older one. The new ask ends that build only where the order of the
     // two is known, which a record from before builders kept it does not tell.
-    for (same, ordered, seconds, warm) in [
+    let cases = [
         (true, true, 0, false),
         (true, true, 240, true),
         (false, true, 0, true),
         (false, false, 0, false),
         (false, false, 240, true),
-    ] {
+    ];
+    // With one TEST slot that build also has the only place, which a replaced one gives up.
+    for (places, (same, ordered, seconds, warm)) in
+        [1, 2].into_iter().flat_map(|n| cases.map(|case| (n, case)))
+    {
         let (memory, clock) = setup();
         let (sites, _busy) = fleet_of_three(&memory).await;
         queues(&memory, &clock, [8, 3, 0]).await;
         let old = open(FIRST, &"a".repeat(40));
         assert_eq!(build(&memory, &sites, &old).await.0, THIRD_HOST);
+        slots(&memory, &[&sites[2].worker], &[(THIRD_HOST, places)]).await;
         for site in &sites {
             site.worker.lane.cfg.waits.set(Waits {
                 ready_placement: true,
@@ -537,7 +748,7 @@ async fn a_build_that_has_the_checkout_of_the_task_counts_as_a_wait() {
         let mut next = open(NEW, &"b".repeat(40));
         next.env.id = "next".into();
         let (host, _, asked) = build(&memory, &sites, &next).await;
-        let case = format!("{same} {ordered} {seconds}");
+        let case = format!("{places} {same} {ordered} {seconds}");
         assert_eq!(asked.is_none(), warm, "{case}");
         assert_eq!(host, if warm { THIRD_HOST } else { MAC }, "{case}");
     }

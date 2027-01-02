@@ -3,7 +3,9 @@
 mod checkouts;
 pub(crate) use checkouts::warms_task;
 mod execute;
+mod fixed;
 mod prepare;
+pub use fixed::MainPlatforms;
 mod shell;
 #[allow(unused_imports)]
 use checkouts::*;
@@ -26,6 +28,7 @@ pub(crate) mod gates;
 pub(crate) mod named;
 pub(crate) mod pins;
 mod placement;
+pub(crate) mod programs;
 pub(crate) mod ready;
 mod releases;
 mod reviewed;
@@ -101,6 +104,9 @@ pub struct Settings {
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
+    /// setting: rights: repositories and platforms allowed for fixed main builds
+    #[serde(default)]
+    pub main_platforms: BTreeMap<String, MainPlatforms>,
     #[serde(default)]
     pub remote: Option<Remote>,
     #[serde(default)]
@@ -277,7 +283,7 @@ pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
 const NO_SIZE: &str = "--no-size";
 
 pub(crate) fn pooled(r: &Value) -> bool {
-    matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+    matches!(r["purpose"].as_str(), Some("artifact" | "release" | "main"))
 }
 
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
@@ -303,6 +309,8 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    pub main_plan: Option<Value>,
+    pub(crate) main_tests: Option<String>,
     pub(crate) landed_resources: bool,
     /// Expected evidence from the full planner before compile-only filtering.
     pub gate_plan: Option<Value>,

@@ -11,7 +11,7 @@ pub mod local;
 mod memory;
 #[cfg(target_os = "linux")]
 pub(crate) mod mounts;
-pub use local::ccache::CxxStore;
+pub use local::ccache::{CxxStore, RustSeed};
 pub mod record;
 pub(crate) mod resource;
 pub use crate::cap::remote_helper;
@@ -22,8 +22,7 @@ pub mod ssh;
 pub(crate) mod toolchain;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::build::Platform;
@@ -78,7 +77,9 @@ pub struct Cancel(Arc<CancelGate>, Option<Arc<CancelGate>>);
 
 #[derive(Default)]
 struct CancelGate {
-    requested: AtomicBool,
+    /// The first stop, and the build of a newer landing if that is why. One write has both, and
+    /// needs no lock: see [`Cancel::request_stop`].
+    stopped: OnceLock<Option<String>>,
     state: Mutex<CancelState>,
 }
 
@@ -129,7 +130,7 @@ impl Cancel {
     /// subsequent launches now. The hook registered by the current spawn
     /// is collected under the usual lock once that spawn returns.
     pub(crate) fn request_stop(&self) -> bool {
-        let already = self.0.requested.swap(true, Ordering::SeqCst);
+        let already = self.0.stopped.set(None).is_err();
         let cancel = self.clone();
         tokio::task::spawn_blocking(move || cancel.cancel());
         already
@@ -140,12 +141,29 @@ impl Cancel {
         run_hooks();
     }
 
+    /// [`Self::cancel`] for the build `by` of a newer landing. A stop that came before this
+    /// one keeps its own reason.
+    pub(crate) fn cancel_for(&self, by: &str) {
+        let run_hooks = self.begin_stop(Some(by.into()));
+        run_hooks();
+    }
+
+    /// The build that the first stop named, if that was [`Self::cancel_for`].
+    pub(crate) fn replaced_by(&self) -> Option<String> {
+        self.0.stopped.get().cloned().flatten()
+    }
+
     /// Close the launch gate before sending the verdict. Run hooks after
     /// releasing the coordinator lock since a hook may block.
     pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
+        self.begin_stop(None)
+    }
+
+    fn begin_stop(&self, by: Option<String>) -> impl FnOnce() + use<> {
         let hooks = {
             let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.0.requested.store(true, Ordering::SeqCst);
+            // An earlier stop stands.
+            let _ = self.0.stopped.set(by);
             std::mem::take(&mut s.hooks)
         };
         move || {
@@ -171,8 +189,8 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.1
             .as_ref()
-            .is_some_and(|build| build.requested.load(Ordering::SeqCst))
-            || self.0.requested.load(Ordering::SeqCst)
+            .is_some_and(|build| build.stopped.get().is_some())
+            || self.0.stopped.get().is_some()
     }
 
     /// The scheduler forwards build stops to the child, but an earlier hook
@@ -218,7 +236,7 @@ impl Cancel {
         let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = s.next;
         s.next += 1;
-        if self.0.requested.load(Ordering::SeqCst) {
+        if self.0.stopped.get().is_some() {
             drop(s);
             f();
         } else {
@@ -570,6 +588,9 @@ impl Spent {
 /// copies separately. Never unlink a recipe's files in the checkout.
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
+    /// A file below one of these directories, the first that has it, keeps its directories
+    /// from there. Any other is saved by its name alone, as all are where this is empty.
+    pub below: &'a [String],
     /// What this attempt has saved in `dir` already. It keeps its names.
     pub kept: &'a [PathBuf],
     /// What this attempt has used of its limits.
@@ -708,6 +729,22 @@ fn first(files: &[String]) -> Option<String> {
 }
 
 impl ArtifactTarget<'_> {
+    /// Where the files of the directory `from` are saved.
+    fn place(&self, from: &str) -> PathBuf {
+        let parts = |path: &str| -> Vec<String> {
+            let path = path.replace('\\', "/");
+            let named = path.split('/').filter(|part| !matches!(*part, "" | "."));
+            named.map(str::to_owned).collect()
+        };
+        let from = parts(from);
+        let roots = self.below.iter().filter(|root| !root.is_empty());
+        let rest = roots
+            .filter(|_| !from.iter().any(|part| part == ".."))
+            .find_map(|root| from.strip_prefix(&parts(root)[..]));
+        let mut place = self.dir.to_path_buf();
+        place.extend(rest.into_iter().flatten());
+        place
+    }
     /// How many bytes a file of `size` may take, or why it does not fit.
     fn room(&self, size: u64) -> Result<u64, String> {
         let show = crate::cap::format_size;
@@ -1001,6 +1038,22 @@ pub trait Executor: Send + Sync {
     ) -> Option<CxxStore> {
         None
     }
+    /// The trial of a seed for Rust output. Only a native builder lane has it. It changes the
+    /// times of the sources. An error: the build folder is not fit for a build.
+    fn rust_seed(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: Option<&str>,
+        _gib: u32,
+        _cancel: &Cancel,
+    ) -> Result<Option<RustSeed>, HostError> {
+        Ok(None)
+    }
+    /// The bytes that incremental compiling keeps for this build, where they can be seen.
+    fn incremental_bytes(&self, _ws: &Workspace) -> Option<u64> {
+        None
+    }
     /// Optional compiler cache. Foreground and remote executors default to off.
     fn stage_ccache(
         &self,
@@ -1070,6 +1123,12 @@ pub trait Executor: Send + Sync {
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
+    }
+    /// From now until the cleanup of `ws`, its dependencies and sources are downloaded into
+    /// its own output directory: it reads none that another build's fetch has stored.
+    /// Nothing to do for an executor that shares none.
+    fn keep_apart(&self, _ws: &Workspace) -> Result<(), HostError> {
+        Ok(())
     }
     /// Its `changed` returns when `unsettled` may have changed, where that is told.
     fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
@@ -1638,6 +1697,76 @@ const NOT_REGULAR: &str = "is not a regular file";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_file_keeps_its_directories_from_the_first_root_that_has_it() {
+        let below = ["/job/src/units/demo/.", "/job/build/id", "/job/src"].map(String::from);
+        let place = |below: &[String], from: &str| {
+            let target = ArtifactTarget {
+                dir: Path::new("/saved"),
+                below,
+                kept: &[],
+                spent: &mut Default::default(),
+                seen: &mut Default::default(),
+                limit: 0,
+                again: &mut Tries::new(Default::default()),
+            };
+            target.place(from).display().to_string()
+        };
+        for (from, to) in [
+            ("/job/src/units/demo/./out/bin", "/saved/out/bin"),
+            ("/job/src/units/demo", "/saved"),
+            ("/job/build/id/target/release", "/saved/target/release"),
+            ("/job/src/units/demonstration", "/saved/units/demonstration"),
+            ("/job/tmp/out", "/saved"),
+            ("/job/src/units/demo/../other", "/saved"),
+        ] {
+            assert_eq!(place(&below, from), to, "{from}");
+            assert_eq!(place(&[], from), "/saved");
+        }
+    }
+
+    /// A deadline does not wait for a launch under way, and a newer landing's stop does.
+    #[tokio::test]
+    async fn the_first_stop_decides_why_also_during_a_launch() {
+        let cancel = Cancel::default();
+        let (entered, launching) = std::sync::mpsc::channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let (stopped, hook) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let launcher = &cancel;
+            scope.spawn(move || {
+                let launched = launcher.launch(|| {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                    Ok::<_, ()>(((), move || stopped.send(()).unwrap()))
+                });
+                // Its hook stays until the stop has run it.
+                std::mem::forget(launched.unwrap().unwrap().1);
+            });
+            launching.recv().unwrap();
+            let newer = scope.spawn(|| cancel.cancel_for("newer"));
+            let already = cancel.request_stop();
+            // Before any assertion, so that a failure leaves no thread waiting.
+            go.send(()).unwrap();
+            newer.join().unwrap();
+            assert!(!already, "the deadline is the first");
+        });
+        hook.recv().unwrap();
+        assert_eq!(cancel.replaced_by(), None);
+
+        let cancel = Cancel::default();
+        cancel.cancel_for("newer");
+        assert!(cancel.request_stop(), "the landing was the first");
+        cancel.cancel();
+        cancel.cancel_for("newest");
+        assert_eq!(cancel.replaced_by().as_deref(), Some("newer"));
+
+        let cancel = Cancel::default();
+        cancel.cancel();
+        cancel.cancel_for("newer");
+        assert_eq!(cancel.replaced_by(), None);
+    }
 
     #[test]
     fn vars_and_wildcards() {

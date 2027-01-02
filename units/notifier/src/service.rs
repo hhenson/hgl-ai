@@ -73,7 +73,7 @@ pub(crate) fn is_override(kind: &str) -> bool {
 /// The contract and major version of an event that the unit reads.
 pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
     match kind {
-        STALL if matches!(version, 4 | 6) => Some((format!("{kind}.v{version}"), version)),
+        STALL if matches!(version, 4 | 6 | 9) => Some((format!("{kind}.v{version}"), version)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
         PLACE | QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED
         | ANSWER => Some((format!("{kind}.v1"), 1)),
@@ -574,7 +574,7 @@ impl Notify {
                             Ok(still) => still,
                             Err(e) => return Handled::Stuck(e.to_string()),
                         };
-                    if !still || !entry.seen_in_cycle {
+                    if !still || entry.is_quiet(at, &rules) {
                         resolved.insert(k.clone());
                     }
                 }
@@ -913,7 +913,7 @@ impl Unit for Notify {
         let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
         let (item, repeat, state_backed, stall_record) = if kind == STALL {
             let at = msg.accepted_at().unwrap_or_else(|| hub.clock().now());
-            match stall::decide(hub, msg, urgent, at).await {
+            match stall::decide(hub, msg, urgent, at, &rules).await {
                 Ok((stall::Decision::Duplicate, _)) => return Handled::Done,
                 Ok((stall::Decision::Suppress, key)) => (false, false, false, Some((at, key))),
                 Ok((
@@ -1042,6 +1042,13 @@ impl Unit for Notify {
                 Ok(()) => {}
                 Err(HubError::Invalid(why)) => tracing::error!("{why}"),
                 Err(e) => return Handled::Stuck(e.to_string()),
+            }
+            if pushed && msg.body["kind"] == stall::HUB_STORE {
+                self.queue.bump_epoch();
+                let (q, w) = (&self.queue, self.waker.as_ref());
+                if let Err(e) = digest::prune_pending(hub, self.from, &settings, q, w).await {
+                    tracing::warn!("pruning pending digest after hub_store: {e}");
+                }
             }
         }
         Handled::Done

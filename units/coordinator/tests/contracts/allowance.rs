@@ -166,7 +166,7 @@ async fn a_task_that_left_the_queue_while_it_waited_does_not_start() {
 async fn a_cut_at_the_reset_assigns_each_task_once() {
     let mut cuts = 0;
     for point in [
-        "doc.coordinator.pool",
+        POOL,
         WAITS,
         "evt.coordinator.decision",
         "req.bridge.bind",
@@ -409,7 +409,7 @@ async fn a_newer_observation_does_not_consume_an_interrupted_sign_in() {
     let answering = p.answer_requests(&unit).await;
 
     let signed_in = read_login(20, "host-a", "claude-a", true);
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(
         dispatch().handle(&ctx, &signed_in).await,
         Handled::Stuck(_)
@@ -585,7 +585,7 @@ async fn a_cut_at_the_sign_in_still_offers_the_room() {
     // at the note, and once the task has its worker.
     for (point, after) in [
         (WAITS, 0),
-        ("doc.coordinator.pool", 0),
+        (POOL, 0),
         ("evt.coordinator.decision", 0),
         (IMPL_INBOX, 0),
         (WAITS, 1),

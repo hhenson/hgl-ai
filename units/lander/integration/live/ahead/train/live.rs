@@ -627,7 +627,7 @@ async fn the_base_recovers_between_the_first_question_and_confirmation() -> Resu
 }
 
 #[tokio::test]
-async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> Result<()> {
+async fn retargeting_one_member_ends_the_gate_and_leaves_the_other_free() -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
     observe_pull(&run, 34).await?;
     enable(&run, 16, 4)?;
@@ -637,7 +637,8 @@ async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> R
     std::fs::write(hooks.join("retargeted-34"), "")?;
     base_edit(&run, 34).await?;
     idle(&run).await;
-    assert_eq!(gates(&run.hub).len(), 2);
+    // The stopped work of the old gate still runs, and holds nothing (#8493).
+    assert_eq!(gates(&run.hub).len(), 4);
     let status = told(&run.hub, 34);
     let reason = row(status.last().unwrap(), 5).1;
     assert!(reason.contains("receiver refused"), "{reason}");
@@ -645,6 +646,7 @@ async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> R
     pass_tip(&run, &old).await?;
     idle(&run).await;
     assert_eq!(gates(&run.hub).len(), 4);
+    assert!(landings(&run.hub).is_empty());
     let next = saved_tip(&run).await?;
     assert_eq!(next.pr, 35);
     assert_eq!(next.main, run.fleet.rig.staged.main);
@@ -785,6 +787,43 @@ async fn a_negative_reply_cannot_hide_an_owned_build_on_a_main_move() -> Result<
         .await?;
     assert!(!run.lander.exercise_train("demo").await?);
     assert_eq!(stated(&run.hub, GATE).len(), 4);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Two changes, the second with a task that needs tier 3. Its label says 2.
+pub(super) async fn second_below_its_tier() -> Result<Run> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 2, 1)?;
+    run.fleet.adaptor.on_result(|doc| {
+        if doc["pr"] == 35 {
+            doc["read"]["subjects"][1]["labels"]["names"] = json!(["risk:sensitive"]);
+        }
+    });
+    let head = run.fleet.on("refs/pull/35/head").await?;
+    run.fleet.adaptor.refresh(35, &head, None).await?;
+    Ok(run)
+}
+
+/// Only the second is told a minimum tier, on the published `main`. Gives its line 9.
+pub(super) async fn second_told_its_minimum(run: &Run) -> Result<String> {
+    let main = run.fleet.on(MAIN).await?;
+    let last = told(&run.hub, 35).pop().unwrap();
+    assert_eq!(last.body["main"], json!(main));
+    assert_eq!(last.body["minimum_tier"], 3, "{}", last.body);
+    let first = told(&run.hub, 34).pop().unwrap();
+    assert!(first.body.get("minimum_tier").is_none());
+    Ok(row(&last, 9).1.to_owned())
+}
+
+/// The second change is staged on the first. Its minimum tier is of the published `main`.
+#[tokio::test]
+async fn a_later_member_below_its_tier_is_told_the_minimum_on_published_main() -> Result<()> {
+    let run = second_below_its_tier().await?;
+    let both = |hub: &MemoryHub| [34, 35].iter().all(|pr| !told(hub, *pr).is_empty());
+    until(&run.lander, &run.hub, both).await;
+    let batch = second_told_its_minimum(&run).await?;
+    assert!(batch.starts_with("waiting to join the train on "));
     run.running.stop().await?;
     Ok(())
 }
@@ -1190,10 +1229,10 @@ async fn a_replaced_train_waits_for_a_record_that_names_no_owner() -> Result<()>
     Ok(())
 }
 
-/// No record says that the request came. It can still come until its time is over, and also
-/// while the lander shuts the door on it.
+/// No record says that the request came. It can still come until its time is over. Work that
+/// comes while the lander shuts the door on it has its stop, and holds nothing (#8493).
 #[tokio::test]
-async fn a_replaced_train_waits_for_its_own_work_that_is_taken_late() -> Result<()> {
+async fn a_replaced_train_waits_for_its_own_request_until_it_has_its_stop() -> Result<()> {
     let (run, first, key) = lost_reply().await?;
     let builder = run.fleet.hub("builder");
     let doc = builder.doc_get(&key).await?.unwrap();
@@ -1215,12 +1254,12 @@ async fn a_replaced_train_waits_for_its_own_work_that_is_taken_late() -> Result<
         door.open();
         assert!(!look.await?);
     }
-    assert_eq!(saved_gate(&run).await?, old);
-    assert!(!run.lander.exercise_train("demo").await?);
-    assert_eq!(saved_gate(&run).await?, old);
-    assert_eq!(gates(&run.hub).len(), 2);
-    ends(&run, &first).await?;
     run.until(|hub| gates(hub).len() == 4).await?;
+    let status = builder.doc_get(&key).await?.unwrap().value["status"].clone();
+    assert!(
+        matches!(status.as_str(), Some("queued" | "running")),
+        "{status}"
+    );
     assert_ne!(saved_gate(&run).await?, old);
     run.running.stop().await?;
     Ok(())
@@ -1365,16 +1404,8 @@ async fn withdrawn_gate(retarget: bool) -> Result<()> {
     idle(&run).await;
     let shown = health(&run.fleet).await?;
     assert!(shown.contains("the visit of #36 is not known"), "{shown}");
+    // The stopped work still runs, and keeps no place (#8493).
     let hub = run.fleet.hub("lander");
-    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
-    let builder = run.fleet.hub("builder");
-    for m in stated(&run.hub, GATE) {
-        let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
-        let mut job = builder.doc_get(&key).await?.unwrap();
-        job.value["status"] = json!("stopped");
-        builder.doc_update(&key, job.value, job.revision).await?;
-    }
-    idle(&run).await;
     assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
     assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
     assert_eq!(gates(&run.hub).len(), 2);

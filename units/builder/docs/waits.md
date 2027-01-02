@@ -24,6 +24,8 @@ The same rules watch supplies these figures. See `builder resources --json`.
 | `builder.probe_ms.<host>` | `remote.lan.probe_ms` (800 ms by default). Applies to new probe phases. Cached routes keep their existing lifetimes. |
 | `builder.source_cache_bytes.<host>` | Host file or 8 GiB. Applies at the next local source cache trim. Zero keeps only active trees. |
 | `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
+| `builder.cargo_incremental.<host>.<repo>` | `false`. Applies to the next build ([Trials for Rust](cache.md#trials-for-rust)). |
+| `builder.rust_seed_gib.<host>.<repo>` | 0, which is off. From 0 to 4096. Applies to the next build. |
 | `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
 
 Peer identities, LAN addresses, SSH and executable paths remain in local
@@ -59,6 +61,8 @@ checks and the compressed archive size ceiling.
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `claim_look` | `2m` | 1 s to 1 h | between two looks through the landed artifacts that another builder claimed for this one, so that a lost wake costs no more than this |
 | `claim_late` | `1h` | 1 min to 7 days | how long such a claim may wait for its build, counted from when it was made or moved to this builder, before the log and the `artifact claims` check of `health`, which the doctor asks of every host, warn of it |
+| `author_wait` | `0s` | 0 s to 7 days | how long an author's own build may wait for a place before it ends with that answer ([Shares](shares.md#no-place-for-an-authors-build)). 0: without end, and no end of such a build is an answer |
+| `author_late` | `30m` | 1 min to 7 days | how long the oldest of them may wait before the `author builds` check of `health` warns |
 | `left_look` | `10m` | 1 min to 1 day | between two looks for the places of finished tasks that no end removes any more ([Left places](task-end.md#left-places)), beside the look after each change |
 | `left_measure` | `6h` | 1 min to 30 days | how long the size of such a place counts while nothing uses it; one in use is measured at each look |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |

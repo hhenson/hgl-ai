@@ -363,6 +363,7 @@ fn scoped_marks_need_full_evidence_and_unambiguous_members() {
     for id in [
         "landing-attempt.v6",
         "landing-attempt.v7",
+        "landing-attempt.v8",
         "landing-attempt.v9",
     ] {
         for kind in ["ok", "bad", "reader-bad"] {

@@ -87,6 +87,9 @@ struct Intent {
     marker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing_edit: Option<closing::Edit>,
+    /// Of the parts with the author's words.
+    #[serde(default, skip_serializing_if = "said::Numbers::none")]
+    numbers: said::Numbers,
     // A missing flag (including an older claim) is uncertain. Only the
     // claimant can restore it, with proof that no PR was created.
     #[serde(default)]
@@ -288,7 +291,7 @@ impl Intent {
         let (block, marker) = generated.split_once("\n\n").unwrap_or_default();
         let block = closing.map_or_else(|| format!("{block}\n\n"), str::to_owned);
         let after = format!("\n\n{marker}");
-        match said.and_then(|said| said::part(said, &block, &after)) {
+        match said.and_then(|said| self.part(said::FIRST, said, &block, &after)) {
             Some(part) => format!("{block}{part}{after}"),
             None => format!("{block}{marker}"),
         }
@@ -1420,6 +1423,10 @@ async fn publish(
                 // The first one can still have made a pull request, so its tips stay.
                 intent.starts.push(intent.tips.len());
             }
+            if let Some(said) = work.said.as_deref() {
+                let body = intent.body(closing.as_deref(), Some(said));
+                intent.created(&body);
+            }
             let claim = match hub.doc_update(&key, json!(intent), available).await {
                 Ok(claim) => {
                     if let Some(reservation) = reservation {
@@ -1572,11 +1579,18 @@ async fn publish(
             "main, the branch and the pull request are not at one state yet",
         ));
     }
-    if let Some((edit, body)) = intent.edited(&pull, closing.as_deref(), work.said.as_deref())? {
-        let changed = edit.is_some();
-        if changed {
+    let change = intent.edited(&pull, closing.as_deref(), work.said.as_deref())?;
+    if let Some(closing::Change {
+        edit,
+        numbers,
+        body,
+    }) = change
+    {
+        let changed = edit.is_some() || numbers.is_some();
+        if edit.is_some() {
             intent.closing_edit = edit;
         }
+        let earlier = numbers.map(|numbers| std::mem::replace(&mut intent.numbers, numbers));
         if !intent.known_edit() || changed {
             revision = hub
                 .doc_update(&key, json!(intent), revision)
@@ -1588,14 +1602,28 @@ async fn publish(
         if let Some(held) = held.as_deref_mut() {
             held.writing().await?;
         }
-        let current = ready.current(&intent, number).await?;
-        if current["body"] != pull["body"]
-            || current["base"]["sha"] != base
-            || current["head"]["sha"] != head
-        {
-            return Err(retry(
+        let current = ready.current(&intent, number).await;
+        let unsent = match current {
+            Ok(current)
+                if current["body"] == pull["body"]
+                    && current["base"]["sha"] == base
+                    && current["head"]["sha"] == head =>
+            {
+                None
+            }
+            Ok(_) => Some(retry(
                 "the pull request changed before updating its description",
-            ));
+            )),
+            Err(stop) => Some(stop),
+        };
+        if let Some(stop) = unsent {
+            // Nothing was sent, so the part that is there stays the last one. If this is
+            // lost, the next attempt adds the words.
+            if let Some(earlier) = earlier {
+                intent.numbers = earlier;
+                let _ = hub.doc_update(&key, json!(intent), revision).await;
+            }
+            return Err(stop);
         }
         ready.write_body(number, &body).await?;
         if let Some(held) = held.as_deref_mut() {

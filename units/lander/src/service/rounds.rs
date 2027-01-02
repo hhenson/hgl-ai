@@ -5,30 +5,56 @@ tokio::task_local! {
     /// Set while the timer of [Lander::recheck_risk] waits. It runs beside the rounds, so a
     /// scripted clock must not take its wait for the end of one.
     pub static RISK_RETRY: ();
+    /// Set while a landing loop rests between two rounds, however long.
+    pub static ROUND_REST: ();
 }
 
 impl Lander {
-    /// It ends only with an error, as where EVT was made again: this run holds
-    /// places of the old one in many hands. The two are polled side by side: a
-    /// loop can be next in line for the history that the watch waits for.
-    pub async fn work(&self) -> Result<()> {
-        tokio::select! {
+    /// No worker may outlive the run whose EVT places it holds.
+    pub async fn work(self: &Arc<Self>) -> Result<()> {
+        let mut workers = tokio::task::JoinSet::new();
+        let figures = || self.settings.current().figures;
+        let result = tokio::select! {
             biased;
             ended = self.watch_evt() => ended,
             ended = self.merges() => ended,
-            ended = self.serve() => ended,
-        }
+            ended = self.cancellations.redeliver(&self.hub, figures) => ended,
+            ended = self.serve(&mut workers) => ended,
+        };
+        workers.shutdown().await;
+        result
     }
 
     /// Ends once EVT was made again. What a start could not save of the
     /// bridge's stream is tried again here, before there is a loss.
     pub(super) async fn watch_evt(&self) -> Result<()> {
+        // A writer waiting for I/O must not delay cancellation on a remake.
+        tokio::select! {
+            biased;
+            ended = self.check_evt() => ended,
+            ended = self.maintain_history() => ended,
+        }
+    }
+
+    async fn check_evt(&self) -> Result<()> {
         loop {
             if let Err(e) = self.same_evt().await
                 && e.is::<Remade>()
             {
                 return Err(e);
             }
+            let figures = self.settings.current().figures;
+            let again = self.now() + seconds(figures.recheck_seconds);
+            let clock = self.hub.clock();
+            tokio::select! {
+                () = self.remade.notified() => {}
+                () = clock.until(again) => {}
+            }
+        }
+    }
+
+    async fn maintain_history(&self) -> Result<()> {
+        loop {
             self.save_seats().await;
             let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let figures = self.settings.current().figures;
@@ -44,11 +70,7 @@ impl Lander {
                 }
             }
             let again = self.now() + seconds(figures.recheck_seconds);
-            let clock = self.hub.clock();
-            tokio::select! {
-                () = self.remade.notified() => {}
-                () = clock.until(again) => {}
-            }
+            self.hub.clock().until(again).await;
         }
     }
 
@@ -65,8 +87,8 @@ impl Lander {
     }
 
     /// One loop for each repository.
-    pub(super) async fn serve(&self) -> Result<()> {
-        let mut loops = FuturesUnordered::new();
+    async fn serve(self: &Arc<Self>, loops: &mut tokio::task::JoinSet<()>) -> Result<()> {
+        let rounds = Arc::new(Rounds::default());
         let mut known = BTreeSet::new();
         loop {
             let s = self.settings.current();
@@ -75,7 +97,9 @@ impl Lander {
                     self.note("", None);
                     for name in names {
                         if known.insert(name.clone()) {
-                            loops.push(Box::pin(self.keep(name)));
+                            let lander = self.clone();
+                            let rounds = rounds.clone();
+                            loops.spawn(async move { lander.keep(name, rounds).await });
                         }
                     }
                 }
@@ -84,16 +108,16 @@ impl Lander {
             let again = self.now() + seconds(s.figures.recheck_seconds);
             let clock = self.hub.clock();
             tokio::select! {
-                Some(()) = loops.next() => anyhow::bail!("a landing loop ended"),
+                Some(_) = loops.join_next() => anyhow::bail!("a landing loop ended"),
                 () = clock.until(again) => {}
             }
         }
     }
 
-    pub(super) async fn keep(&self, name: String) {
+    async fn keep(&self, name: String, rounds: Arc<Rounds>) {
         let repo = self.repo(&name);
         tokio::select! {
-            () = self.rounds(name) => {}
+            () = self.rounds(name, &rounds, &repo) => {}
             () = self.recheck_risk(&repo) => {}
         }
     }
@@ -149,67 +173,83 @@ impl Lander {
         }
     }
 
-    async fn rounds(&self, name: String) {
-        let mut news = self.repo(&name).news.subscribe();
+    async fn rounds(&self, name: String, rounds: &Rounds, repo: &Repo) {
+        let mut news = repo.news.subscribe();
         let mut lane = Lane::new(name);
         let mut warned = BTreeSet::<String>::new();
         loop {
+            let permit = rounds.enter(&self.settings).await;
             news.borrow_and_update();
             let result = Box::pin(self.round(&mut lane)).await;
-            let figures = self.settings.current().figures;
-            // Give each PR its own health entry and room for its reason.
-            let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
-            for key in &warned {
-                if !alarms.contains_key(key) {
-                    self.note(key, None);
-                }
-            }
-            warned.clear();
-            for (key, why) in alarms {
-                self.note(&key, Some(why));
-                warned.insert(key);
-            }
-            let retry = lane.retry_delay(&figures);
-            let held = result.as_ref().is_err_and(held_elsewhere);
-            let (wait, why) = match result {
-                Ok((true, _)) => continue,
-                // Refresh the lease well inside its time.
-                Ok((false, None)) => {
-                    let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
-                    (figures.recheck_seconds.min(most), None)
-                }
-                Ok((false, why)) => (retry, why),
-                Err(e) => (retry, Some(format!("{e:#}"))),
+            drop(permit);
+            let Some(next) = self
+                .after_round(&mut lane, &mut warned, &mut news, result)
+                .await
+            else {
+                continue;
             };
-            // A normal gate wait must not change the retry or lease refresh interval.
-            let why = match (lane.gate_wait.take(), why) {
-                (Some(wait), Some(other)) => Some(beside(&wait, &other)),
-                (wait, other) => wait.or(other),
-            };
-            self.note(&lane.repo, why);
-            let next = self.now() + seconds(wait);
-            let next = lane.train_recheck_at.map_or(next, |due| next.min(due));
-            if !self.pause(&lane.repo, &mut news, next, held).await {
-                return;
+            let clock = self.hub.clock();
+            let rest = clock.until(next);
+            #[cfg(feature = "integration")]
+            let rest = ROUND_REST.scope((), rest);
+            tokio::select! {
+                changed = news.changed() => if changed.is_err() { return; },
+                () = rest => {}
             }
         }
     }
 
-    /// Until the next look: at `next`, at news, or where another lander has the lease (`held`)
-    /// as soon as that one gives it back. `false`: no news can come any more.
-    pub(super) async fn pause(
+    /// Reconcile health before any lease wait or immediate retry.
+    /// Return the next deadline, or None to re-enter admission now.
+    pub(super) async fn after_round(
         &self,
-        repo: &str,
+        lane: &mut Lane,
+        warned: &mut BTreeSet<String>,
         news: &mut watch::Receiver<u64>,
-        next: Time,
-        held: bool,
-    ) -> bool {
-        let clock = self.hub.clock();
-        tokio::select! {
-            changed = news.changed() => changed.is_ok(),
-            () = clock.until(next) => true,
-            () = Journal::given_back(self.hub.as_ref(), repo), if held => true,
+        result: Result<(bool, Option<String>)>,
+    ) -> Option<Time> {
+        let figures = self.settings.current().figures;
+        // Give each PR its own health entry and room for its reason.
+        let alarms = lane.stale_evidence(self.now(), figures.not_ready_seconds);
+        for key in warned.iter() {
+            if !alarms.contains_key(key) {
+                self.note(key, None);
+            }
         }
+        warned.clear();
+        for (key, why) in alarms {
+            self.note(&key, Some(why));
+            warned.insert(key);
+        }
+        // A busy lease consumes neither a slot nor a round permit.
+        // Re-enter the queue with fresh settings after release or expiry.
+        let result = if result.as_ref().is_err_and(held_elsewhere) {
+            match self.wait_lease_or_news(&lane.repo, news).await {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            }
+        } else {
+            result
+        };
+        let retry = lane.retry_delay(&figures);
+        let (wait, why) = match result {
+            Ok((true, _)) => return None,
+            // Refresh the lease well inside its time.
+            Ok((false, None)) => {
+                let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
+                (figures.recheck_seconds.min(most), None)
+            }
+            Ok((false, why)) => (retry, why),
+            Err(e) => (retry, Some(format!("{e:#}"))),
+        };
+        // A normal gate wait must not change the retry or lease refresh interval.
+        let why = match (lane.gate_wait.take(), why) {
+            (Some(wait), Some(other)) => Some(beside(&wait, &other)),
+            (wait, other) => wait.or(other),
+        };
+        self.note(&lane.repo, why);
+        let next = self.now() + seconds(wait);
+        Some(lane.train_recheck_at.map_or(next, |due| next.min(due)))
     }
 
     /// Look at every ask once. `true`: look again now. An ask that waits for
@@ -282,7 +322,7 @@ impl Lander {
                     self.let_go(&lane.repo, &mut slot).await;
                 }
             }
-            let mut slot = match self.open_slot(&r, &lane.repo, &s.figures).await {
+            let mut slot = match self.free_slot(&r, &lane.repo, &s.figures).await {
                 Ok(slot) => slot,
                 Err(e) => {
                     return Err(
@@ -370,7 +410,6 @@ impl Lander {
                                 &lane.repo,
                                 remotes,
                                 &asks,
-                                &s.figures,
                                 own,
                                 &mut BTreeSet::new(),
                                 &BTreeSet::new(),
@@ -503,7 +542,6 @@ impl Lander {
                 &lane.repo,
                 remotes,
                 &asks,
-                &s.figures,
                 own,
                 &mut refused_visits,
                 &conflicts,
@@ -613,7 +651,6 @@ impl Lander {
                             &lane.repo,
                             remotes,
                             &asks,
-                            &s.figures,
                             own,
                             &mut refused_visits,
                             &conflicts,
@@ -1010,4 +1047,80 @@ impl Lander {
         }
         Ok(false)
     }
+}
+
+// Serialize admission in FIFO order, including immediate retries. The next
+// waiter wakes on either a release or a live change of the limit.
+#[derive(Default)]
+struct Rounds {
+    queue: Mutex<()>,
+    used: watch::Sender<u32>,
+}
+
+struct Permit<'a>(&'a Rounds);
+
+impl Rounds {
+    async fn enter(&self, settings: &Live) -> Permit<'_> {
+        let _turn = self.queue.lock().await;
+        let mut used = self.used.subscribe();
+        loop {
+            let max = settings.current().figures.repository_rounds;
+            // Only the front waiter can increment. Drops can only free places.
+            if *used.borrow_and_update() < max {
+                self.used.send_modify(|count| *count += 1);
+                return Permit(self);
+            }
+            tokio::select! {
+                changed = used.changed() => changed.expect("sender held"),
+                () = settings.more_rounds() => {}
+            }
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.used.send_modify(|count| *count -= 1);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn admission_reads_the_live_limit_even_between_discovery_passes() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let set = |limit| {
+        std::fs::write(
+            file.path(),
+            format!(
+                "[lander]\nlanding='landing.toml'\nfull_name='Acme/{{repo}}'\n\
+         hub={{url='nats://hub',credential='seed'}}\nforge={{url='https://forge/{{repo}}.git'}}\n\
+         mirror={{url='https://second/{{repo}}.git'}}\n[lander.figures]\nrepository_rounds={limit}\n"
+            ),
+        )
+    };
+    set(4)?;
+    let settings = Live::open(file.path())?;
+    let rounds = Rounds::default();
+    let first = rounds.enter(&settings).await;
+    let second = rounds.enter(&settings).await;
+    set(1)?;
+    let mut third = std::pin::pin!(rounds.enter(&settings));
+    let mut fourth = std::pin::pin!(rounds.enter(&settings));
+    assert!(futures::poll!(&mut third).is_pending());
+    assert!(futures::poll!(&mut fourth).is_pending());
+    drop(first);
+    assert!(futures::poll!(&mut third).is_pending());
+    set(2)?;
+    // Health can observe an increase while the first waiter is asleep.
+    assert!(settings.shown().0.contains("repository_rounds 2"));
+    let third = third.await;
+    assert!(futures::poll!(&mut fourth).is_pending());
+    // A rules refresh can be the first reader of a host edit too.
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    set(3)?;
+    settings.refresh_rules(&hub.connect("lander")).await?;
+    drop(fourth.await);
+    drop(second);
+    drop(third);
+    Ok(())
 }

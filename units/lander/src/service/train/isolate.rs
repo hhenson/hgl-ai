@@ -139,7 +139,7 @@ impl Lander {
         enabled()?;
         let settled = self
             .cancellations
-            .train_ended(h, repo, gate, &jobs, &replies, stop)
+            .train_ended(&self.hub, repo, gate, &jobs, &replies, stop)
             .await?;
         // The decision retires these requests, and nothing says later what they cost.
         let replies = self.mended(s, r, repo, gate).await?;
@@ -162,7 +162,7 @@ impl Lander {
                 "train visit changed during isolation"
             );
         }
-        let made = self.history.lock().await.made();
+        let made = self.evidence.read().made();
         let main = &gate.members[0].staged.main;
         ensure!(
             remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(main),

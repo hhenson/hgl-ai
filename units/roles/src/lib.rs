@@ -28,6 +28,7 @@ mod launch;
 mod limits;
 mod lines;
 mod links;
+mod main_failure;
 mod merge_again;
 mod merge_loss;
 mod note_checks;
@@ -35,6 +36,7 @@ mod note_send;
 mod open;
 mod owner_ways;
 mod pin;
+mod place;
 mod prepared;
 mod prompt;
 mod record;
@@ -50,11 +52,13 @@ mod scripted;
 #[path = "../tests/support/service.rs"]
 mod service;
 mod soft_limit;
+mod standing;
 mod target;
 mod test_writer;
 mod texts;
 mod triage;
 mod turn;
+mod unknown;
 mod way;
 pub mod work;
 pub use git::Git;
@@ -344,6 +348,9 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         }
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
+            if let Some(result) = unknown::result(request) {
+                return Ok(hgl_ai_kit::command::Done::new(result, ""));
+            }
             let (closing, j) = parse_turn(request)?;
             let env = host_env;
             // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
@@ -367,7 +374,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             }
             let j = j.expect("a model's turn");
             // Without a number the bridge asks for no `prepared`. It still serves the run.
-            let bridge = if j.has_lines() || j.deputy() {
+            let bridge = if j.has_lines() || j.deputy() || j.reported() {
                 prepared::Bridge::new(&env).ok()
             } else {
                 bridge
