@@ -2033,7 +2033,6 @@ fn a_larger_ceiling_is_clamped_before_the_step_starts() {
 fn serial_summary_reports_a_narrower_native_budget() {
     let mut build = Build::new(&[("sdk", &[])]);
     build.recipe.steps[0].jobs = Some(8);
-    build.opts.serial_processors = Some(8);
     build
         .recipe
         .env
@@ -2491,4 +2490,165 @@ fn changed_generator_output_invalidates_read_only_checks() {
     use StepStatus::{Fail, Pass, Skipped};
     assert_eq!(statuses(&result), [Pass, Fail, Skipped, Fail, Pass]);
     assert_eq!(result.steps[4].carried_from.as_deref(), Some("first"));
+}
+
+#[test]
+fn reuse_dir_expands_from_top_level_env_and_omits_when_unset() {
+    let recipe = Recipe::parse(
+        r#"
+repo = "demo"
+
+[env]
+CACHE = "${HGL_AI_REUSE_DIR}"
+
+[[step]]
+name = "inherited"
+run = "tests/check"
+
+[[step]]
+name = "overridden"
+run = "tests/check"
+env = { CACHE = "plain" }
+
+[[step]]
+name = "step-opt-in"
+run = "tests/check"
+env = { CACHE = "plain", OTHER = "$HGL_AI_REUSE_DIR" }
+"#,
+    )
+    .unwrap();
+    let get = |env: &[(String, String)], key: &str| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+
+    // Without a reuse store (e.g. non-Unix), unset HGL_AI_REUSE_DIR entries are omitted
+    // rather than passed literally.
+    let without = Build::from_recipe(recipe.clone());
+    let seen = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        seen.lock().unwrap().insert(
+            spec.name.clone(),
+            (
+                get(&spec.env, "HGL_AI_REUSE_DIR"),
+                get(&spec.env, "CACHE"),
+                get(&spec.env, "OTHER"),
+            ),
+        );
+        pass()
+    });
+    let summary = without.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::Pass);
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen["inherited"], (None, None, None));
+    assert_eq!(seen["overridden"], (None, Some("plain".into()), None));
+    assert_eq!(seen["step-opt-in"], (None, Some("plain".into()), None));
+
+    // With a reuse store on Unix, top-level [env] opts in steps that do not override it.
+    #[cfg(unix)]
+    {
+        let mut with_store = Build::from_recipe(recipe);
+        with_store.opts.reuse = Some(crate::lane::reuse::Store::new(
+            with_store.tmp.path(),
+            60,
+            "demo",
+            &serde_json::json!({"kind": "release", "purpose": "ready"}),
+            &serde_json::json!({"repo": "demo", "purpose": "ready"}),
+        ));
+        let seen = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            seen.lock().unwrap().insert(
+                spec.name.clone(),
+                (
+                    get(&spec.env, "HGL_AI_REUSE_DIR"),
+                    get(&spec.env, "CACHE"),
+                    get(&spec.env, "OTHER"),
+                    spec.reuse.is_some(),
+                ),
+            );
+            pass()
+        });
+        let summary = with_store
+            .run::<1>(&exec, &Cancel::default(), |_| {})
+            .summary;
+        assert_eq!(summary.status, BuildStatus::Pass);
+        let seen = seen.into_inner().unwrap();
+        let (dir, cache, other, has_view) = &seen["inherited"];
+        assert!(dir.as_deref().is_some_and(|p| p.ends_with("/reuse")));
+        assert_eq!(cache, dir);
+        assert_eq!(other, &None);
+        assert!(has_view);
+        assert_eq!(
+            seen["overridden"],
+            (None, Some("plain".into()), None, false)
+        );
+        let (dir, cache, other, has_view) = &seen["step-opt-in"];
+        assert!(dir.as_deref().is_some_and(|p| p.ends_with("/reuse")));
+        assert_eq!(cache.as_deref(), Some("plain"));
+        assert_eq!(other, dir);
+        assert!(has_view);
+    }
+}
+
+#[test]
+fn unpooled_drive_does_not_rerun_serial_job_resolution() {
+    struct LocalKind<F>(F);
+    impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for LocalKind<F> {
+        fn platform(&self) -> Platform {
+            Platform::current().unwrap_or(Platform::Linux)
+        }
+        fn kind(&self) -> &'static str {
+            "local"
+        }
+        fn sdk_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn sdk(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn has_tool(&self, _: &str) -> Result<bool, HostError> {
+            Ok(true)
+        }
+        fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+            (self.0)(step, log, cancel)
+        }
+        fn collect(
+            &self,
+            _: &Workspace,
+            _: &str,
+            _: &[String],
+            _: &[(String, String)],
+            _: crate::exec::ArtifactTarget<'_>,
+            _: &Cancel,
+        ) -> crate::exec::Collected {
+            Default::default()
+        }
+    }
+
+    let mut build = Build::new(&[("unresolved", &[]), ("resolved", &[]), ("large", &[])]);
+    build.recipe.steps[0].jobs = None;
+    build.recipe.steps[1].jobs = Some(4);
+    build.recipe.steps[2].jobs = Some(1024);
+    let env_jobs = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let exec = LocalKind(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        let cargo = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CARGO_BUILD_JOBS")
+            .map(|(_, v)| v.clone());
+        env_jobs.lock().unwrap().insert(spec.name.clone(), cargo);
+        pass()
+    });
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::Pass);
+    assert_eq!(summary.steps[0].jobs, None);
+    assert_eq!(summary.steps[1].jobs, Some(4));
+    assert_eq!(summary.steps[2].jobs, Some(1024));
+    let env_jobs = env_jobs.into_inner().unwrap();
+    assert_eq!(env_jobs["unresolved"], None);
+    assert_eq!(env_jobs["resolved"].as_deref(), Some("4"));
+    assert_eq!(env_jobs["large"].as_deref(), Some("1024"));
 }
