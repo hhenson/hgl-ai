@@ -42,6 +42,19 @@ impl Draft {
             r["owed_host"] = r["host"].clone();
         }
     }
+    /// Identify a wrong-branch Ready mend turn (`evt.bridge.turn.v3` `mend`).
+    pub fn mend(&mut self, refusal_id: &str) {
+        self.record["mend"] = json!(refusal_id);
+    }
+    /// Round end of a mend: always states `end_head`, states `forge_has: true` only when
+    /// pushed, and never states `forge_has: false` or `owed_host` (`evt.bridge.turn.v3`).
+    pub fn mend_end(&mut self, end: &Value) {
+        let r = &mut self.record;
+        r["end_head"] = end["head"].clone();
+        if end["pushed"] == true {
+            r["forge_has"] = json!(true);
+        }
+    }
     /// The turn wrote the branch from `start` on, with no model (hgl-ai#3100).
     pub fn wrote(&mut self, start: &str) {
         self.record["start_head"] = json!(start);

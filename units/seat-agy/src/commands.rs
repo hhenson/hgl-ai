@@ -1,18 +1,19 @@
-//! The nine seat commands and health. The kit writes every line and final result.
+//! The Agy half of the nine seat commands and health. The kit's adaptor frame owns
+//! dispatch, request validation and JSON output.
 
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read as _, Write};
+use std::io::{self, BufRead, Read as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::anyhow;
-use hgl_ai_kit::command::{self, Command, Ctx, Done, WithValue};
+use hgl_ai_kit::command::Ctx;
 use hgl_ai_kit::way::Check;
 use serde_json::{Value, json};
 
 use crate::agy::session::{self, Level};
 use crate::agy::{Config, RUNTIME, UNIT, login, run};
-use crate::cli::{MAX_CODE, Paste};
-use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::binding::{Binding, model_ok};
+use hgl_ai_kit::adaptor::frame::{LoginInput, NotInstalled, Refusal, Vendor, refuse, tags_ok};
+use hgl_ai_kit::adaptor::kept;
 use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc;
 
@@ -20,26 +21,13 @@ use hgl_ai_kit::adaptor::proc;
 /// for a pair of models: none until #2450 probes them.
 pub const PROVEN: &[(&str, &str, &str)] = &[];
 
-pub const VERBS: &[&str] = &[
-    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
-];
-
 #[derive(Default)]
-pub struct SeatAgy<'a> {
-    paste: Option<&'a Paste>,
+pub struct SeatAgy {
     #[cfg(feature = "integration")]
     stand_in: Option<crate::agy::Settings>,
 }
 
-impl<'a> SeatAgy<'a> {
-    pub(crate) fn with_paste(paste: &'a Paste) -> Self {
-        Self {
-            paste: Some(paste),
-            #[cfg(feature = "integration")]
-            stand_in: None,
-        }
-    }
-
+impl SeatAgy {
     /// Use a disposable native login for the kit’s contract player.
     #[cfg(feature = "integration")]
     pub fn stand_in(program: &Path, logins: &Path, account: &str) -> Self {
@@ -51,16 +39,12 @@ impl<'a> SeatAgy<'a> {
                 host: Some("test-host".into()),
                 ..Default::default()
             }),
-            ..Default::default()
         }
-    }
-
-    fn config(&self, ctx: &Ctx) -> anyhow::Result<Config> {
-        self.config_by(ctx, Config::load)
     }
 
     fn config_by(
         &self,
+        host_file: Option<&Path>,
         ctx: &Ctx,
         load: impl FnOnce(&Path, &Ctx) -> anyhow::Result<Config>,
     ) -> anyhow::Result<Config> {
@@ -76,313 +60,128 @@ impl<'a> SeatAgy<'a> {
             fixture.env.insert("HOME".into(), home.into());
             return Config::resolve(settings, &fixture);
         }
-        let host = match &ctx.host_file {
-            Some(p) => p.clone(),
+        let host = match host_file {
+            Some(p) => p.to_path_buf(),
             None => hgl_ai_kit::settings::host_file_from(|k| ctx.env.get(OsStr::new(k)).cloned())?,
         };
         load(&host, ctx)
     }
 }
 
-impl Command for SeatAgy<'_> {
-    fn unit(&self) -> &str {
-        UNIT
+impl Vendor for SeatAgy {
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
+    const RUNTIME: &'static str = RUNTIME;
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const PROVEN: &[(&str, &str, &str)] = PROVEN;
+    type Config = Config;
+    type Args = run::Args;
+    type Ready = run::Ready;
+
+    fn load(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.config_by(host_file, ctx, Config::load)
     }
 
-    fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+    fn look(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.config_by(host_file, ctx, Config::look)
     }
 
-    fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        checks(self.config_by(ctx, Config::look))
+    fn version(&self, cfg: &Self::Config) -> Result<String, NotInstalled> {
+        version_with(cfg, |confined| runtime(crate::agy::version(confined)))
     }
 
-    fn words(&self, id: &str) -> Vec<String> {
-        id.strip_prefix("cmd.seat.")
-            .and_then(|s| s.strip_suffix(".v1"))
-            .filter(|verb| VERBS.contains(verb))
-            .map(String::from)
-            .into_iter()
-            .collect()
+    fn parse_run(&self, args: &[String]) -> Result<Self::Args, String> {
+        run::Args::parse(args).map_err(|e| e.0)
     }
 
-    fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
-        self.run_with_io(ctx, &mut io::empty(), &mut io::sink())
+    fn check_run(&self, cfg: &Self::Config, args: Self::Args) -> Result<Self::Ready, String> {
+        runtime(run::check(cfg, &args)).map_err(|e| format!("the runtime: {e}"))?
     }
 
-    fn run_with_io(
+    fn prompt(
         &self,
-        ctx: &Ctx,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Done> {
-        let verb = ctx.args.first().map(String::as_str);
-        if verb == Some("run") {
-            return self.turn(ctx, stdin, out);
-        }
-        usage(ctx).map_err(|why| invalid(verb, why))?;
-        let req = ctx.request.as_ref().unwrap_or(&Value::Null);
-        let cfg = self.config(ctx)?;
-        let value = match verb {
-            Some("login") => self.sign_in(&cfg, req, stdin, out)?,
-            Some("describe") => describe(&cfg)?,
-            Some("usage") => match usage_account(&ctx.args[1..]) {
-                Some(account) => usage_of(&cfg, account)?,
-                None => return Err(refuse(None, USAGE_USAGE)),
-            },
-            Some("export") => export(&cfg, req)?,
-            Some("accepts") => accepts(req)?,
-            Some("import") => import(&cfg, req)?,
-            Some("where") => where_(&cfg, req)?,
-            Some("forget") => forget(&cfg, req)?,
-            _ => return Err(invalid(verb, "no command".into())),
-        };
-        Ok(done(value))
+        cfg: &Self::Config,
+        _ready: &Self::Ready,
+        input: &mut dyn BufRead,
+    ) -> Result<Vec<u8>, String> {
+        run::read_prompt(input, cfg.max_prompt)
     }
-}
 
-fn done(value: Value) -> Done {
-    let text = value.to_string();
-    Done::new(value, text)
-}
-
-/// Run and usage have no exit 2. A run always returns its final result.
-pub(crate) fn invalid(verb: Option<&str>, why: String) -> anyhow::Error {
-    match verb {
-        Some("run") => cannot_start(format!("{why}\n{}", run::USAGE)),
-        Some("usage") => refuse(None, why),
-        _ => command::Usage(format!("{why}\nusage: {UNIT} {}|health", VERBS.join("|"))).into(),
-    }
-}
-
-fn cannot_start(why: String) -> anyhow::Error {
-    let mut value = run::cannot_start(&why);
-    // run.v1 bounds error, while ended.why and stderr keep the full diagnostic.
-    value["error"] = crate::agy::run_error(&why).into();
-    WithValue::new(anyhow!(why), value).into()
-}
-
-impl SeatAgy<'_> {
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     fn turn(
         &self,
-        ctx: &Ctx,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Done> {
-        if ctx.request.is_some() {
-            return Err(invalid(Some("run"), "run takes no request".into()));
-        }
-        let args = run::Args::parse(&ctx.args[1..]).map_err(|e| invalid(Some("run"), e.0))?;
-        let cfg = self
-            .config(ctx)
-            .map_err(|e| cannot_start(format!("{e:#}")))?;
-        let ready = runtime(run::check(&cfg, &args))
-            .map_err(|e| cannot_start(format!("the runtime: {e}")))?
-            .map_err(cannot_start)?;
-        let prompt = run::read_prompt(stdin, cfg.max_prompt).map_err(cannot_start)?;
-
-        // Finish the run and reap its process tree even after a reader goes away.
-        let mut written = Ok(());
-        let (success, value) = runtime(run::run(&cfg, &ready, &prompt, |v| {
-            if written.is_ok() {
-                written = command::write_line(out, v);
+        cfg: &Self::Config,
+        ready: &Self::Ready,
+        prompt: &[u8],
+        line: &mut dyn FnMut(&Value),
+    ) -> (bool, Value) {
+        match runtime(run::run(cfg, ready, prompt, line)) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let why = format!("the runtime: {e}");
+                let mut value = run::cannot_start(&why);
+                value["error"] = crate::agy::run_error(&why).into();
+                (false, value)
             }
-        }))
-        .map_err(|e| cannot_start(format!("the runtime: {e}")))?;
-        written?;
-        if success {
-            Ok(done(value))
-        } else {
-            Err(WithValue::new(anyhow!("run failed"), value).into())
         }
     }
 
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     fn sign_in(
         &self,
-        cfg: &Config,
-        req: &Value,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Value> {
-        let account = str_of(req, "account");
-        let by = str_of(req, "by");
-        let written = std::cell::RefCell::new(Ok(()));
-        let shown = |v: &Value| *written.borrow_mut() = command::write_line(out, v);
+        cfg: &Self::Config,
+        account: &str,
+        by: &str,
+        input: &LoginInput,
+        line: &mut dyn FnMut(&Value),
+    ) -> Result<Value, Refusal> {
+        const MAX_CODE: u64 = 4096;
         let pasted = async {
-            if written.borrow().is_err() {
-                return None;
-            }
-            if let Some(paste) = self.paste {
-                paste.prepare().await;
-            }
+            input.prepare().await;
             let mut code = String::new();
-            let n = stdin.take(MAX_CODE + 1).read_line(&mut code).ok()?;
+            let n = io::BufReader::new(input)
+                .take(MAX_CODE + 1)
+                .read_line(&mut code)
+                .ok()?;
             (n > 0 && n <= MAX_CODE as usize).then_some(code)
         };
-        let signed = runtime(async {
+        runtime(async {
             let give_up = login::deadline(cfg);
-            login::login(cfg, account, by, give_up, shown, pasted).await
-        })?;
-        written.into_inner()?;
-        signed.map_err(|f| refuse(f.code, f.error))
+            login::login(cfg, account, by, give_up, line, pasted).await
+        })
+        .map_err(|e| Refusal {
+            code: None,
+            error: format!("the runtime: {e}"),
+        })?
     }
-}
 
-/// A refusal with its value: `{error, code?}`.
-fn refuse(code: Option<&str>, error: impl Into<String>) -> anyhow::Error {
-    let error = error.into();
-    let mut v = json!({ "error": error });
-    if let Some(c) = code {
-        v["code"] = c.into();
+    fn usage(&self, cfg: &Self::Config, account: &str) -> anyhow::Result<Value> {
+        usage_of(cfg, account)
     }
-    WithValue::new(anyhow!(error), v).into()
-}
 
-const USAGE_USAGE: &str = "usage: seat-agy usage --account NAME --json";
+    fn export(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        export(cfg, req)
+    }
 
-/// The account of `usage --account NAME` (or `--account=NAME`), and nothing else.
-pub fn usage_account(rest: &[String]) -> Option<&str> {
-    let account = match rest {
-        [flag, account] if flag == "--account" => account.as_str(),
-        [one] => one.strip_prefix("--account=")?,
-        _ => return None,
-    };
-    account_ok(account).then_some(account)
-}
+    fn import(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        import(cfg, req)
+    }
 
-/// Whether the arguments and the request are this command's; `Err` is a usage error.
-pub fn usage(ctx: &Ctx) -> Result<(), String> {
-    let verb = ctx.args.first().map(String::as_str).unwrap_or("");
-    let rest = &ctx.args[ctx.args.len().min(1)..];
-    let needs_request = matches!(
-        verb,
-        "login" | "export" | "accepts" | "import" | "where" | "forget"
-    );
-    match verb {
-        "describe" | "health" => {
-            if !rest.is_empty() || ctx.request.is_some() {
-                return Err(format!("{verb} takes --json alone"));
-            }
-            return Ok(());
-        }
-        "usage" => {
-            if ctx.request.is_some() {
-                return Err("usage takes --account NAME, not a request".into());
-            }
-            return match usage_account(rest) {
-                Some(_) => Ok(()),
-                None => Err(USAGE_USAGE.into()),
-            };
-        }
-        _ if needs_request => {}
-        _ => return Err(format!("not a command: {verb}")),
+    fn place(&self, cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+        where_(cfg, account, binding)
     }
-    if !rest.is_empty() {
-        return Err(format!(
-            "{verb} takes --request FILE --json: {}",
-            rest.join(" ")
-        ));
-    }
-    let req = ctx
-        .request
-        .as_ref()
-        .ok_or_else(|| format!("{verb} needs --request FILE"))?;
-    if !req.is_object() {
-        return Err("the request is not an object".into());
-    }
-    let text = |k: &str| req.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let account = || {
-        text("account")
-            .filter(|a| account_ok(a))
-            .map(|_| ())
-            .ok_or("the request names no account".to_string())
-    };
-    let binding = || {
-        let b = req.get("binding").ok_or("the request names no binding")?;
-        if b.get("seat").is_some_and(Value::is_object) && b.get("number").is_some_and(Value::is_u64)
-        {
-            Ok(())
-        } else {
-            Err("the request's binding is not a seat and a number".to_string())
-        }
-    };
-    let tags = || {
-        let t = req.get("tags").ok_or("the request has no tags")?;
-        let all = ["runtime", "runtime_version", "model", "account"]
-            .iter()
-            .all(|k| {
-                t.get(k)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            });
-        if all {
-            Ok(())
-        } else {
-            Err("the tags need runtime, runtime_version, model and account".to_string())
-        }
-    };
-    let need = |k: &str| {
-        text(k)
-            .map(|_| ())
-            .ok_or_else(|| format!("the request has no {k}"))
-    };
-    match verb {
-        "login" => login::request(req).map(|_| ()),
-        "export" => {
-            account()?;
-            binding()?;
-            need("session")?;
-            need("out")
-        }
-        "accepts" => {
-            account()?;
-            tags()?;
-            need("model")
-        }
-        "import" => {
-            account()?;
-            binding()?;
-            tags()?;
-            need("in")?;
-            // `model` may be left out (the tags' model); one that is there is a string.
-            if req.get("model").is_some_and(|m| !m.is_string()) {
-                return Err("the request's model is not a model's name".into());
-            }
-            match text("level") {
-                Some("full" | "replay") => Ok(()),
-                _ => Err("the request's level is not full or replay".into()),
-            }
-        }
-        _ => {
-            account()?;
-            binding()
-        }
-    }
-}
 
-/// The capability data, whole (item 14 of the #2416 ruling): a login directory that is
-/// available names its variable, and each proven level its pair of models.
-pub fn describe_value(version: Option<&str>, proven: &[(&str, &str, &str)]) -> Value {
-    let proven: Vec<Value> = proven
-        .iter()
-        .map(|(level, from, to)| json!({"level": level, "from": from, "to": to}))
-        .collect();
-    let mut v = json!({
-        "runtime": RUNTIME,
-        "login_dir":{"available":false},
-        "proven": proven,
-        "fork": false,
-    });
-    if let Some(version) = version {
-        v["version"] = version.into();
+    fn forget(
+        &self,
+        cfg: &Self::Config,
+        account: &str,
+        binding: &Binding,
+    ) -> anyhow::Result<Value> {
+        forget(cfg, account, binding)
     }
-    v
-}
 
-fn describe(cfg: &Config) -> anyhow::Result<Value> {
-    describe_with(cfg, |confined| {
-        runtime(async { crate::agy::version(confined).await })
-    })
+    fn checks(&self, cfg: anyhow::Result<Self::Config>) -> Vec<Check> {
+        checks(cfg)
+    }
 }
 
 fn describe_tempdir(cfg: &Config) -> io::Result<tempfile::TempDir> {
@@ -392,24 +191,24 @@ fn describe_tempdir(cfg: &Config) -> io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
-fn describe_with(
+fn version_with(
     cfg: &Config,
-    probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, crate::agy::NoVersion>>,
-) -> anyhow::Result<Value> {
+    probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, NotInstalled>>,
+) -> Result<String, NotInstalled> {
     // Run with a disposable empty HOME so Seatbelt does not fail on an ungranted
     // `[seat-agy] home` (#2847).
-    let empty =
-        describe_tempdir(cfg).map_err(|e| refuse(None, format!("version probe directory: {e}")))?;
+    let empty = describe_tempdir(cfg).map_err(|e| NotInstalled {
+        not_installed: false,
+        why: format!("version probe directory: {e}"),
+    })?;
     let mut confined = cfg.clone();
     confined.home = empty.path().to_path_buf();
     confined.env.retain(|(key, _)| key != "HOME");
     confined.env.push(("HOME".into(), empty.path().into()));
-    let version = probe(&confined)?;
-    let version = version.map_err(|e| {
-        // `not-installed` only where it is so; any other failure has no code.
-        refuse(e.not_installed.then_some("not-installed"), e.why)
-    })?;
-    Ok(describe_value(Some(&version), PROVEN))
+    probe(&confined).map_err(|e| NotInstalled {
+        not_installed: false,
+        why: format!("the runtime: {e}"),
+    })?
 }
 
 fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
@@ -420,13 +219,13 @@ fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
 }
 
 /// The login of `account`, checked; a missing one has `missing`'s code.
-fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Result<PathBuf> {
+fn login_of(cfg: &Config, account: &str, missing: Option<&'static str>) -> anyhow::Result<PathBuf> {
     cfg.checked(account)
         .map_err(|e| login_error(e, account, missing))
 }
 
 /// Export and forget act on an existing binding store even after logout.
-fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option<PathBuf>> {
+fn store_of(cfg: &Config, account: &str, missing: &'static str) -> anyhow::Result<Option<PathBuf>> {
     if cfg.account.as_deref() != Some(account) {
         return Err(refuse(
             Some(missing),
@@ -445,7 +244,7 @@ fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option
     }
 }
 
-fn login_error(e: LoginError, account: &str, missing: Option<&str>) -> anyhow::Error {
+fn login_error(e: LoginError, account: &str, missing: Option<&'static str>) -> anyhow::Error {
     match e {
         LoginError::Missing(_) => refuse(missing, format!("no login for the account {account}")),
         e => refuse(None, format!("the login of {account}: {e}")),
@@ -521,44 +320,6 @@ fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-/// The tags of a bundle as the contracts allow them; `Err` says what is wrong.
-fn tags_ok(t: &Value) -> Result<(), String> {
-    let runtime = t["runtime"].as_str().unwrap_or_default();
-    if !matches!(runtime, "claude" | "codex" | "agy" | "kimi") {
-        return Err(format!("the tags' runtime {runtime} is not one"));
-    }
-    if !model_ok(t["model"].as_str().unwrap_or_default()) {
-        return Err("the tags' model is not a model's name".into());
-    }
-    if !account_ok(t["account"].as_str().unwrap_or_default()) {
-        return Err("the tags' account is not an account's name".into());
-    }
-    Ok(())
-}
-
-/// `task-only` alone, until #2450's probes prove `full` or `replay` on the real CLI;
-/// the bridge never tries a level that is not named.
-fn accepts(req: &Value) -> anyhow::Result<Value> {
-    tags_ok(&req["tags"]).map_err(|e| refuse(Some("bad-tags"), e))?;
-    let model = str_of(req, "model");
-    if !model_ok(model) {
-        return Err(refuse(Some("bad-tags"), "the model is not a model's name"));
-    }
-    let mut levels: Vec<&str> = PROVEN
-        .iter()
-        .filter(|(level, from, to)| {
-            req["tags"]["runtime"] == RUNTIME
-                && req["tags"]["model"] == *from
-                && model == *to
-                && matches!(*level, "full" | "replay")
-        })
-        .map(|(level, _, _)| *level)
-        .collect();
-    levels.dedup();
-    levels.push("task-only");
-    Ok(json!({ "levels": levels }))
-}
-
 fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let tags = &req["tags"];
     tags_ok(tags).map_err(|e| refuse(Some("not-accepted"), e))?;
@@ -620,15 +381,14 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// The binding's directory, made ready: cap is given it before the run.
-fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    let b = binding_of(req)?;
-    let account = str_of(req, "account");
+/// The binding's directory, made ready: cap is given it before the run, along with the
+/// native login files outside `dir` that the run has to read.
+fn where_(cfg: &Config, account: &str, b: &Binding) -> anyhow::Result<Value> {
     expire(cfg, account);
     let login = login_of(cfg, account, Some("no-login"))?;
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     // A busy binding is refused before the CLI is asked for its version.
-    let claim = session::claim(&login, &b).map_err(unusable)?;
+    let claim = session::claim(&login, b).map_err(unusable)?;
     let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
     if token.is_none() {
         // A signed-out turn cannot start, so say it before cap does (#2806).
@@ -644,20 +404,25 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         ));
     }
     let dir = claim.make().and_then(session::ready).map_err(unusable)?;
-    session::link_login(&cfg.home, &dir, token)
+    let files = session::link_login(&cfg.home, &dir, token)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
-    session::settle(&login, &b, &dir);
-    session::carry_forgotten(&login, &b, &dir);
+    session::settle(&login, b, &dir);
+    session::carry_forgotten(&login, b, &dir);
     session::carry_settings(&dir, &cfg.logins.root);
-    Ok(json!({ "dir": dir.to_string_lossy() }))
+    let login_files: Vec<String> = files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    Ok(json!({
+        "dir": dir.to_string_lossy(),
+        "login_files": login_files,
+    }))
 }
 
-fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    let b = binding_of(req)?;
-    let account = str_of(req, "account");
+fn forget(cfg: &Config, account: &str, b: &Binding) -> anyhow::Result<Value> {
     let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
-            let forgotten = session::forget(&login, &b, chrono::Utc::now())
+            let forgotten = session::forget(&login, b, chrono::Utc::now())
                 .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
             expire(cfg, account);
             forgotten
@@ -703,7 +468,7 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         )
     }];
     if let Some(why) = &cfg.kept.unsure {
-        let file = cfg.logins.root.join(crate::agy::kept::FILE);
+        let file = cfg.logins.root.join(kept::FILE);
         out.push(Check::warn(
             "transcripts",
             format!("no transcript of an ended task is deleted: {why}"),
@@ -847,14 +612,34 @@ fn left_behind(cfg: &Config) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::adaptor::frame::{self, Frame};
+    use hgl_ai_kit::command::{Command as _, WithValue};
 
-    fn ctx(args: &[&str], request: Option<Value>) -> Ctx {
+    fn ctx(args: &[&str], request: Option<Value>, host_file: Option<PathBuf>, home: &Path) -> Ctx {
         Ctx {
             json: true,
             args: args.iter().map(|s| s.to_string()).collect(),
             request,
-            ..Ctx::default()
+            host_file,
+            env: [("HOME".into(), home.into())].into(),
         }
+    }
+
+    fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = frame::main::<SeatAgy>(
+            &args,
+            Box::new(io::Cursor::new(input.to_vec())),
+            &mut out,
+            &mut err,
+        );
+        let lines = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (code, lines, String::from_utf8(err).unwrap())
     }
 
     fn binding(seat: Value) -> Value {
@@ -863,6 +648,10 @@ mod tests {
 
     fn worker() -> Value {
         binding(json!({"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}))
+    }
+
+    fn worker_binding() -> Binding {
+        Binding::from_value(&worker()).unwrap()
     }
 
     fn cfg(root: &Path) -> Config {
@@ -888,79 +677,64 @@ mod tests {
     }
 
     #[test]
-    fn usage_errors_are_found_before_the_command_runs() {
-        assert!(usage(&ctx(&["describe"], None)).is_ok());
-        assert!(usage(&ctx(&["describe", "--bogus"], None)).is_err());
-        assert!(usage(&ctx(&["forget", "--bogus"], None)).is_err());
-        assert!(usage(&ctx(&["usage", "--account", "agy-a"], None)).is_ok());
-        assert!(usage(&ctx(&["usage", "--account=agy-a"], None)).is_ok());
-        assert!(usage(&ctx(&["usage", "--account=../a"], None)).is_err());
-        assert!(usage(&ctx(&["usage", "--account", "../a"], None)).is_err());
-        assert!(usage(&ctx(&["usage"], None)).is_err());
-        assert!(usage(&ctx(&["nope"], None)).is_err());
-        let req = json!({"account": "agy-a", "binding": worker()});
-        assert!(usage(&ctx(&["where"], Some(req.clone()))).is_ok());
-        assert!(usage(&ctx(&["where"], None)).is_err());
-        assert!(usage(&ctx(&["where"], Some(json!({"account": "agy-a"})))).is_err());
-        assert!(
-            usage(&ctx(&["export"], Some(req))).is_err(),
-            "no session or out"
-        );
-        let tags = json!({"runtime": "agy", "runtime_version": "2.1.0",
-                          "model": "gemini-4-neon", "account": "agy-a"});
-        let imp = json!({"account": "agy-b", "binding": worker(), "level": "task-only",
-                         "in": "b", "tags": tags});
-        assert!(
-            usage(&ctx(&["import"], Some(imp))).is_err(),
-            "task-only needs no import"
-        );
-        let imp = json!({"account": "agy-b", "binding": worker(), "level": "replay",
-                         "in": "b", "tags": tags, "model": 123});
-        assert!(
-            usage(&ctx(&["import"], Some(imp))).is_err(),
-            "a model that is no string"
-        );
-        // Review r26 4: the kit's Command alone, with too few arguments, refuses.
-        let e = SeatAgy::default().run(&ctx(&["usage"], None)).unwrap_err();
-        assert!(e.to_string().contains("usage"), "{e}");
-    }
+    fn frame_wires_seat_agy_for_run_login_usage_accepts_and_where() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-agy]\nhome = \"{}\"\nlogins = \"{}\"\nprogram = \"{}\"\n",
+                home.display(),
+                home.join("logins").display(),
+                home.join("no-agy").display()
+            ),
+        )
+        .unwrap();
+        let host_s = host.to_str().unwrap();
 
-    /// Item 14 of the #2416 ruling: an available isolation names its variable, and a
-    /// proven level its pair of models.
-    #[test]
-    fn describe_gives_the_capability_data_whole() {
-        let v = describe_value(
-            Some("2.1.0"),
-            &[("replay", "gemini-4-neon", "gemini-4-carbon")],
+        let (code, lines, _) = call(&["--host-file", host_s, "run", "--model", "m"], b"prompt");
+        assert_eq!((code, lines.len()), (1, 1));
+        assert_eq!(lines[0]["ended"]["kind"], "cannot-start");
+        assert!(
+            lines[0]["ended"]["why"]
+                .as_str()
+                .unwrap()
+                .contains("--account")
+        );
+
+        let req = home.join("login.json");
+        std::fs::write(&req, r#"{"account":"agy-a","by":"device"}"#).unwrap();
+        let (code, lines, _) = call(
+            &[
+                "login",
+                "--request",
+                req.to_str().unwrap(),
+                "--host-file",
+                host_s,
+            ],
+            b"",
         );
         assert_eq!(
-            v,
-            json!({
-                "runtime": "agy",
-                "version": "2.1.0",
-                "login_dir": {"available":false},
-                "proven": [{"level": "replay", "from": "gemini-4-neon", "to": "gemini-4-carbon"}],
-                "fork": false,
-            })
+            (code, lines[0]["code"].clone()),
+            (1, json!("not-available"))
         );
-        let none = describe_value(None, PROVEN);
-        assert_eq!(none["login_dir"], json!({"available": false}));
-        assert_eq!(none["proven"], json!([]));
-        for p in PROVEN {
-            assert!(!p.1.is_empty() && !p.2.is_empty());
-        }
-    }
 
-    #[test]
-    fn accepts_names_task_only_alone_until_a_level_is_proven() {
+        let (code, lines, _) = call(&["--host-file", host_s, "usage", "--account", "agy-a"], b"");
+        assert_eq!((code, lines[0]["code"].clone()), (1, json!("no-login")));
+
         let tags = json!({"runtime": "agy", "runtime_version": "2.1.0",
                           "model": "gemini-4-neon", "account": "agy-a"});
-        let req = json!({"tags": tags, "account": "agy-b", "model": "gemini-4-neon"});
-        assert_eq!(accepts(&req).unwrap(), json!({"levels": ["task-only"]}));
-        let bad = json!({"tags": {"runtime": "other", "runtime_version": "1",
-                                  "model": "m", "account": "a"},
-                         "account": "agy-b", "model": "m"});
-        assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
+        let accepts_req = json!({"tags": tags, "account": "agy-b", "model": "gemini-4-neon"});
+        let done = Frame::<SeatAgy>::default()
+            .run(&ctx(
+                &["accepts"],
+                Some(accepts_req),
+                Some(host.clone()),
+                &home,
+            ))
+            .unwrap();
+        assert_eq!(done.value, json!({"levels": ["task-only"]}));
     }
 
     /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
@@ -968,33 +742,59 @@ mod tests {
     #[test]
     fn where_and_forget_refuse_a_control_seat_with_a_topic() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = cfg(d.path());
+        let home = d.path().canonicalize().unwrap();
+        let cfg = cfg(&home);
         hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(crate::agy::auth::NATIVE)).unwrap();
+        let host = home.join("host.toml");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-agy]\naccount = \"agy-a\"\nhome = \"{}\"\nlogins = \"{}\"\nprogram = \"/nonexistent/agy\"\n",
+                home.display(),
+                home.join("logins").display()
+            ),
+        )
+        .unwrap();
         let control = json!({"account": "agy-a",
                              "binding": binding(json!({"kind": "control", "name": "triage",
                                                        "repo": "demo", "issue": 12}))});
-        for f in [where_, forget] {
-            let e = f(&cfg, &control).unwrap_err();
+        for verb in ["where", "forget"] {
+            let e = Frame::<SeatAgy>::default()
+                .run(&ctx(
+                    &[verb],
+                    Some(control.clone()),
+                    Some(host.clone()),
+                    &home,
+                ))
+                .unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
                 v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }
-        let ok = json!({"account": "agy-a", "binding": worker()});
+        let b = worker_binding();
         // #2806: signed out, there is nothing to prepare.
-        let e = where_(&cfg, &ok).unwrap_err();
+        let e = where_(&cfg, "agy-a", &b).unwrap_err();
         assert_eq!(code(&e), "no-login");
         assert_eq!(e.to_string(), "the login of agy-a is not signed in");
-        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
+        assert_eq!(
+            forget(&cfg, "agy-a", &b).unwrap(),
+            json!({"forgotten": false})
+        );
         let login = cfg.checked("agy-a").unwrap();
-        drop(session::prepare(&login, &binding_of(&ok).unwrap()).unwrap());
+        drop(session::prepare(&login, &b).unwrap());
         assert!(login.join("sessions/worker.impl.demo.12.2").is_dir());
-        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": true}));
-        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
-        let missing = json!({"account": "agy-b", "binding": worker()});
-        assert_eq!(code(&where_(&cfg, &missing).unwrap_err()), "no-login");
-        assert_eq!(code(&forget(&cfg, &missing).unwrap_err()), "no-login");
+        assert_eq!(
+            forget(&cfg, "agy-a", &b).unwrap(),
+            json!({"forgotten": true})
+        );
+        assert_eq!(
+            forget(&cfg, "agy-a", &b).unwrap(),
+            json!({"forgotten": false})
+        );
+        assert_eq!(code(&where_(&cfg, "agy-b", &b).unwrap_err()), "no-login");
+        assert_eq!(code(&forget(&cfg, "agy-b", &b).unwrap_err()), "no-login");
     }
 
     /// The missing program shows that the CLI is not asked for its version first.
@@ -1008,13 +808,13 @@ mod tests {
         let token = native.join(crate::agy::auth::UNIFIED);
         std::fs::write(&token, "fixture").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let req = json!({"account": "agy-a", "binding": worker()});
+        let b = worker_binding();
         let login = cfg.checked("agy-a").unwrap();
-        let held = session::prepare(&login, &binding_of(&req).unwrap()).unwrap();
-        let busy = where_(&cfg, &req).unwrap_err().to_string();
+        let held = session::prepare(&login, &b).unwrap();
+        let busy = where_(&cfg, "agy-a", &b).unwrap_err().to_string();
         assert!(busy.contains("in use by another command"), "{busy}");
         drop(held);
-        let e = where_(&cfg, &req).unwrap_err().to_string();
+        let e = where_(&cfg, "agy-a", &b).unwrap_err().to_string();
         assert!(e.contains("not installed"), "{e}");
     }
 
@@ -1231,7 +1031,7 @@ mod tests {
             ..Default::default()
         };
         let health = |name: &str| {
-            let mut all = SeatAgy::default().checks(&ctx).into_iter();
+            let mut all = Frame::<SeatAgy>::default().checks(&ctx).into_iter();
             all.find(|c| c.name == name)
         };
         let settings = health("settings").unwrap();
@@ -1270,7 +1070,7 @@ mod tests {
 
         // What would keep the next command from keeping the setting is still told.
         std::fs::remove_file(&root).unwrap();
-        hgl_ai_kit::adaptor::login::private_dir(&root.join(crate::agy::kept::FILE)).unwrap();
+        hgl_ai_kit::adaptor::login::private_dir(&root.join(kept::FILE)).unwrap();
         assert_eq!(health("transcripts").unwrap().level, CheckLevel::Warn);
         assert_eq!(root.read_dir().unwrap().count(), 1);
     }
@@ -1365,7 +1165,7 @@ mod tests {
         let mut cfg = cfg(&unreadable);
         cfg.env.push(("TMPDIR".into(), root.clone().into()));
         let mut seen_home = None;
-        let result = describe_with(&cfg, |confined| {
+        let result = version_with(&cfg, |confined| {
             assert_ne!(confined.home, cfg.home);
             assert!(confined.home.starts_with(&root));
             assert_eq!(std::fs::read_dir(&confined.home).unwrap().count(), 0);
@@ -1380,17 +1180,17 @@ mod tests {
             Ok(Ok("1.6.4".into()))
         });
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(result.unwrap(), describe_value(Some("1.6.4"), PROVEN));
+        assert_eq!(result.unwrap(), "1.6.4");
         assert!(!seen_home.unwrap().exists());
 
-        let missing = describe_with(&cfg, |_| {
-            Ok(Err(crate::agy::NoVersion {
+        let missing = version_with(&cfg, |_| {
+            Ok(Err(NotInstalled {
                 not_installed: true,
                 why: "the CLI is not installed".into(),
             }))
         })
         .unwrap_err();
-        assert_eq!(code(&missing), "not-installed");
+        assert!(missing.not_installed);
     }
 
     #[test]
@@ -1405,7 +1205,7 @@ mod tests {
             ..Default::default()
         };
         let settings = || {
-            SeatAgy::default()
+            Frame::<SeatAgy>::default()
                 .checks(&ctx)
                 .into_iter()
                 .find(|c| c.name == "settings")

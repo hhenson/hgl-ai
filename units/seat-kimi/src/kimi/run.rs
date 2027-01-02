@@ -9,18 +9,29 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, check_prompt, command};
-use super::kept::{self, Kept};
 use super::parser::{Parser, limit_line};
 use super::session::{self, Tag};
 use super::{Config, KIMI_CODE_HOME, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::Capture;
+use hgl_ai_kit::adaptor::kept::{self, Kept};
 use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The longest prompt read from stdin before [`check_prompt`] enforces Kimi's 100 KiB limit.
 pub const MAX_PROMPT: usize = super::command::MAX_PROMPT;
+
+pub fn read_prompt(stdin: &mut dyn std::io::BufRead) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut prompt = Vec::new();
+    stdin
+        .take(MAX_PROMPT as u64 + 1)
+        .read_to_end(&mut prompt)
+        .map_err(|e| format!("reading the prompt: {e}"))?;
+    check_prompt(&prompt).map_err(str::to_owned)?;
+    Ok(prompt)
+}
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -40,9 +51,6 @@ pub struct Args {
 /// exit 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usage(pub String);
-
-pub const USAGE: &str = "usage: seat-kimi run --account NAME --serves NAME --binding FILE \
---cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT";
 
 impl Args {
     pub fn parse(args: &[String]) -> Result<Self, Usage> {

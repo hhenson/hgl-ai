@@ -263,13 +263,10 @@ so the nightly leaves these tests out. Run them by hand, at least for each new C
 
 For #2484, #2485 and #2486, copy these files and change the vendor hooks.
 
-- `src/main.rs`, `src/lib.rs` and `src/cli.rs` connect the process to the kit.
-  `parse_process` supplies the environment and `run_parsed` handles I/O and exits.
-  The login reader waits off the runtime thread for one bounded line.
-- `src/commands.rs` maps contract IDs to words, checks requests and dispatches all
-  nine verbs. `run` and `login` use `command::write_line` before the final result.
-  `command::Usage` gives exit 2 with usage on stderr and empty stdout. The
-  contracts for `run` and `usage` require exit 1 for invalid arguments.
+- `src/main.rs` and `src/commands.rs` implement `kit::adaptor::frame::Vendor`
+  on the kit's shared adaptor frame. The kit owns argument parsing, request
+  validation, JSON output, login code reading, bounded child cleanup (`child`),
+  and persisted timeout fallbacks (`kept`).
 - Use the kit's `adaptor` for process handling, masking, the turn, capture,
   bindings, logins and stamps. `src/claude/mod.rs` supplies the login filter,
   secret names and unattended settings. Each CLI starts with the filtered
