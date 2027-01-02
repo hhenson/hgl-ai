@@ -14,25 +14,6 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "file.lander.landing.v1" => {
             include_str!("../../../contracts/lander/file.lander.landing.v1.schema.json")
         }
-        "doc.lander.queue.v1" => {
-            include_str!("../../../contracts/lander/doc.lander.queue.v1.schema.json")
-        }
-        "receiver-answer.v1" => {
-            include_str!("../../../contracts/forge/receiver-answer.v1.schema.json")
-        }
-        "evt.lander.landed.v1"
-        | "landing-attempt.v1"
-        | "landing-attempt.v2"
-        | "landing-attempt.v4"
-        | "landing-attempt.v5"
-        | "landing-attempt.v6"
-        | "landing-attempt.v7"
-        | "landing-attempt.v8"
-        | "landing-attempt.v9" => {
-            // The kit compares numbers by value and resolves schema references.
-            return hgl_ai_kit::testing::player::Contracts::built()
-                .is_ok_and(|mut schemas| schemas.check_value(id, value).is_empty());
-        }
         "alive.v1" => include_str!("../../../contracts/common/alive.v1.schema.json"),
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
         "cmd.seat.describe.v1" => {

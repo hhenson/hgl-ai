@@ -4,6 +4,95 @@
 use super::*;
 use hgl_ai_kit::hub::Revision;
 
+const KEPT_CHECK: &str = "kept records";
+
+/// Tracks builds refused by each kept command record on this host so that when one record
+/// refuses a second build, the builder alerts once with the record and the settle command
+/// (hgl-ai#8919).
+#[derive(Default)]
+pub(super) struct Refusals(Mutex<BTreeMap<String, RecordRefusal>>);
+
+struct RecordRefusal {
+    builds: BTreeSet<String>,
+    command: String,
+    record: Option<String>,
+    alerted: bool,
+}
+
+impl Refusals {
+    /// Note that `reason` refused build `build_id` on `host`. Returns `Some((nonce, command))`
+    /// once when a record refuses its second distinct build.
+    pub(super) fn note(
+        &self,
+        host: &str,
+        build_id: &str,
+        reason: &str,
+    ) -> Option<(String, String)> {
+        let (nonce, command, record) = crate::exec::launch::refused_record(reason)?;
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(nonce.clone()).or_insert_with(|| RecordRefusal {
+            builds: BTreeSet::new(),
+            command: command.clone(),
+            record: record.clone(),
+            alerted: false,
+        });
+        entry.builds.insert(build_id.to_owned());
+        entry.command = command;
+        if record.is_some() {
+            entry.record = record;
+        }
+        if entry.builds.len() >= 2 && !entry.alerted {
+            entry.alerted = true;
+            tracing::error!(
+                %host,
+                record = %nonce,
+                path = entry.record.as_deref().unwrap_or(""),
+                command = %entry.command,
+                builds = entry.builds.len(),
+                "host alert: a kept command record refused a second build"
+            );
+            return Some((nonce, entry.command.clone()));
+        }
+        None
+    }
+
+    pub(super) fn forget(&self, nonce: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(nonce);
+    }
+
+    pub(super) fn check(
+        &self,
+        host: &str,
+        is_kept: impl Fn(&str) -> bool,
+    ) -> Option<hgl_ai_kit::Check> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|nonce, _| is_kept(nonce));
+        let alerted: Vec<_> = map.iter().filter(|(_, r)| r.alerted).collect();
+        let (first_nonce, first) = alerted.first()?;
+        let named = match first.record.as_deref() {
+            Some(path) => format!("record {first_nonce} ({path})"),
+            None => format!("record {first_nonce}"),
+        };
+        let detail = if alerted.len() == 1 {
+            format!("host {host}: {named} refused {} builds", first.builds.len())
+        } else {
+            format!(
+                "host {host}: {} kept records refused repeated builds (first: {named}, {} builds)",
+                alerted.len(),
+                first.builds.len()
+            )
+        };
+        Some(hgl_ai_kit::Check::warn(
+            KEPT_CHECK,
+            detail,
+            first.command.clone(),
+        ))
+    }
+}
+
 /// Which request set aside the missing proof of the record `nonce`.
 fn settled_doc(nonce: &str) -> String {
     format!("doc.builder.settled.{nonce}")
@@ -37,6 +126,21 @@ pub(crate) async fn note_written(h: &dyn Hub, control: &Value, revision: u64) ->
 }
 
 impl Worker {
+    /// Note a build refusal caused by a kept command record; alerts once on the second build.
+    pub(super) fn note_record_refusal(
+        &self,
+        build_id: &str,
+        reason: &str,
+    ) -> Option<(String, String)> {
+        self.refusals.note(&self.lane.cfg.host, build_id, reason)
+    }
+
+    /// Health alert while a kept command record has refused at least two builds on this host.
+    pub(super) fn kept_records_check(&self) -> Option<hgl_ai_kit::Check> {
+        self.refusals
+            .check(&self.lane.cfg.host, |nonce| self.lane.exec.has_kept(nonce))
+    }
+
     /// `settle RECORD`: the record holds no checkout any more, and what it alone held is
     /// given back. The operator has made sure that the command is gone.
     pub(super) async fn set_aside(
@@ -67,6 +171,7 @@ impl Worker {
             tokio::task::spawn_blocking(move || lane.exec.set_aside(&id))
                 .await?
                 .map_err(|e| anyhow::anyhow!(e.into_reason()))?;
+            self.refusals.forget(nonce);
             self.reclaim_stages(None).await?;
             self.free_kept(h, None).await;
             // The end of a task may wait for its place.
