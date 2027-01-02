@@ -393,9 +393,10 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::forward::forward_hub;
     use super::*;
     use hgl_ai_kit::hub::{
-        Deliveries, Doc, EventStep, Result as HubResult, Revisions, Seat, SendReceipt, StreamState,
+        Result as HubResult, SendReceipt,
         memory::{MemoryClient, MemoryHub},
     };
 
@@ -552,17 +553,8 @@ mod tests {
     /// Observe the exact order of successful document writes and status event publishes.
     struct Trace(MemoryClient, Arc<std::sync::Mutex<Vec<Order>>>);
 
-    #[async_trait]
-    impl Hub for Trace {
-        fn identity(&self) -> &str {
-            self.0.identity()
-        }
-        fn host(&self) -> Option<&str> {
-            self.0.host()
-        }
-        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
-            self.0.clock()
-        }
+    forward_hub! {
+        writes Trace,
         async fn publish(&self, event: Draft) -> HubResult<SendReceipt> {
             let kind = event.kind.clone();
             let outcome = event.body["outcome"]
@@ -574,74 +566,6 @@ mod tests {
                 self.1.lock().unwrap().push(Order::Event(outcome));
             }
             Ok(receipt)
-        }
-        async fn send_note(&self, seat: &str, note: Draft) -> HubResult<SendReceipt> {
-            self.0.send_note(seat, note).await
-        }
-        async fn send_note_to(&self, seat: &Seat, note: Draft) -> HubResult<SendReceipt> {
-            self.0.send_note_to(seat, note).await
-        }
-        async fn request(&self, request: Draft, until: Time) -> HubResult<Answer> {
-            self.0.request(request, until).await
-        }
-        async fn requests(&self, unit: &str) -> HubResult<Deliveries> {
-            self.0.requests(unit).await
-        }
-        async fn pass(&self, request: &Message, host: &str) -> HubResult<SendReceipt> {
-            self.0.pass(request, host).await
-        }
-        async fn answer(&self, request: &Message, body: Value) -> HubResult<()> {
-            self.0.answer(request, body).await
-        }
-        async fn answer_once(&self, request: &Message, body: Value) -> HubResult<()> {
-            self.0.answer_once(request, body).await
-        }
-        async fn answer_first(&self, request: &Message, body: Value) -> HubResult<bool> {
-            self.0.answer_first(request, body).await
-        }
-        async fn consume(&self, durable: &str, filters: &[String]) -> HubResult<Deliveries> {
-            self.0.consume(durable, filters).await
-        }
-        async fn fetch(&self, id: &str) -> HubResult<Option<Message>> {
-            self.0.fetch(id).await
-        }
-        async fn read_at(&self, place: &Place) -> HubResult<Option<Message>> {
-            self.0.read_at(place).await
-        }
-        async fn events_tail(&self) -> HubResult<Place> {
-            self.0.events_tail().await
-        }
-        async fn stream_state(&self, of: &str) -> HubResult<StreamState> {
-            self.0.stream_state(of).await
-        }
-        async fn event_next(
-            &self,
-            filters: &[String],
-            after: &Place,
-            through: &Place,
-        ) -> HubResult<EventStep> {
-            self.0.event_next(filters, after, through).await
-        }
-        async fn event_batch(
-            &self,
-            filters: &[String],
-            after: &Place,
-            through: &Place,
-            limit: std::num::NonZeroUsize,
-        ) -> HubResult<Vec<EventStep>> {
-            self.0.event_batch(filters, after, through, limit).await
-        }
-        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> HubResult<bool> {
-            self.0.settled(identity, durable, place).await
-        }
-        async fn doc_get(&self, name: &str) -> HubResult<Option<Doc>> {
-            self.0.doc_get(name).await
-        }
-        async fn doc_get_at(&self, name: &str, revision: Revision) -> HubResult<Option<Doc>> {
-            self.0.doc_get_at(name, revision).await
-        }
-        async fn doc_hold(&self, prefix: &str) -> HubResult<hub::Held> {
-            self.0.doc_hold(prefix).await
         }
         async fn doc_create(&self, name: &str, value: Value) -> HubResult<Revision> {
             let serial = value["serial"].as_u64().unwrap_or_default();
@@ -660,18 +584,6 @@ mod tests {
                 self.1.lock().unwrap().push(Order::Doc(serial, through));
             }
             Ok(rev)
-        }
-        async fn doc_delete(&self, name: &str, at: Revision) -> HubResult<()> {
-            self.0.doc_delete(name, at).await
-        }
-        async fn doc_keys(&self, prefix: &str) -> HubResult<Vec<String>> {
-            self.0.doc_keys(prefix).await
-        }
-        async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> HubResult<hub::KeyPart> {
-            self.0.doc_keys_from(prefix, from).await
-        }
-        async fn doc_watch(&self, name: &str) -> HubResult<Revisions> {
-            self.0.doc_watch(name).await
         }
     }
 

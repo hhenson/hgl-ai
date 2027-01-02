@@ -552,9 +552,10 @@ impl Lander {
                 survey.read(self, lane, s, group).await?;
                 self.same_evt().await?;
             }
-            if let Some((main, why)) = lane.main_wait.get(&ask.request) {
+            if let Some((main, through, why)) = lane.main_wait.get(&ask.request) {
                 let mut judged = Judged {
                     batch: Some(lane.batch),
+                    through: *through,
                     main: Some(main.clone()),
                     ..Default::default()
                 };

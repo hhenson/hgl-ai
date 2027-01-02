@@ -219,8 +219,8 @@ struct Lane {
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
     review_ancestry: BTreeMap<(String, String), bool>,
-    /// Conflicts that cannot be decided on this look's view of main.
-    main_wait: BTreeMap<String, (String, String)>,
+    /// Conflicts that cannot be decided on this look's view of main: `(main, through, reason)`.
+    main_wait: BTreeMap<String, (String, u64, String)>,
     /// Why the last formation that tried an ask left it out of the gate.
     passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,

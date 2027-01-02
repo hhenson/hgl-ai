@@ -284,7 +284,6 @@ impl Lander {
             .judge(lane, s, ask, said, (&view, task), path_failure, survey)
             .await?;
         judged.batch = Some(lane.batch);
-        judged.through = view.newest();
         judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
     }
@@ -722,7 +721,10 @@ impl Lander {
             .stage_and_plan(lane, s, ask, asked, seen, path_failure, survey)
             .await?
         {
-            StageOutcome::Done(j) => return Ok(*j),
+            StageOutcome::Done(mut j) => {
+                j.through = seen.0.newest();
+                return Ok(*j);
+            }
             StageOutcome::Ready(prepared) => prepared,
         };
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
@@ -815,6 +817,7 @@ impl Lander {
         {
             j.standing.replace(5, e);
         }
+        j.through = view.newest();
         j.staged = Some(staged);
         Ok(j)
     }

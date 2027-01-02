@@ -1,8 +1,6 @@
 //! Count actual calls at the hub and command boundaries of a repository look.
 use super::*;
-use hgl_ai_kit::hub::{
-    Deliveries, Doc, EventStep, Result, Revisions, Seat, SendReceipt, StreamState,
-};
+use hgl_ai_kit::hub::{Doc, EventStep, Result, StreamState};
 use std::{
     cell::RefCell,
     os::unix::process::ExitStatusExt,
@@ -24,7 +22,8 @@ struct Count(
     Arc<tokio::sync::Semaphore>,
     Arc<Notify>,
 );
-super::forward::forward_hub! {
+use super::forward::forward_hub;
+forward_hub! {
     Count,
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         read(format!("fetch {:?}", id));

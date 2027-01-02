@@ -140,7 +140,7 @@ impl Lander {
                 if let Some(reason) = wait {
                     ensure!(!lane.unread, "incomplete train history");
                     lane.main_wait
-                        .insert(ask.request.clone(), (main.clone(), reason));
+                        .insert(ask.request.clone(), (main.clone(), view.newest(), reason));
                     conflicts.insert(ask.pr);
                     continue;
                 }

@@ -712,8 +712,7 @@ async fn a_failure_is_told_also_where_the_release_is_ready_with_it() -> Result<(
 
 #[cfg(unix)]
 mod counts;
-#[cfg(unix)]
-mod forward;
+pub(super) mod forward;
 
 #[tokio::test(start_paused = true)]
 async fn replacing_evt_joins_every_repository_even_during_a_round() -> Result<()> {
