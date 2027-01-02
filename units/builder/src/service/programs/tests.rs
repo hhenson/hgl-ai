@@ -272,6 +272,21 @@ fn what_is_due_follows_main_the_row_the_bytes_and_the_age() {
     failed["failed"] = json!({"main_sha":tip});
     assert_eq!(decide(&failed, true, false), Next::Rest);
     assert_eq!(decide(&failed, true, true), Next::Build);
+    // `kept` keeps its four-field comparison even when `max_age_hours` changes, while
+    // `failed.row` compares the effective age too.
+    let mut short = row.clone();
+    short.max_age_hours = 1;
+    assert_eq!(
+        next(("host-a", now), &short, &own, &tip, true, false),
+        Next::Renew
+    );
+    failed["failed"]["row"] = json!({"unit":"demo","step":"build","file":"out/democ",
+        "with":[],"max_age_hours":72});
+    assert_eq!(decide(&failed, true, false), Next::Rest);
+    assert_eq!(
+        next(("host-a", now), &short, &failed, &tip, true, false),
+        Next::Build
+    );
     for (host, until, due) in [
         (PEER, "20270103T000001Z", Next::Rest),
         (PEER, "20270103T000000Z", Next::Build),
@@ -835,13 +850,35 @@ async fn a_step_that_left_the_platform_during_the_wait_is_skipped() {
 #[tokio::test(start_paused = true)]
 async fn a_row_corrected_while_the_builder_was_down_is_built_at_the_failed_tip() {
     let mut site = Site::new().await;
+    let mut hourly = rule();
+    hourly["max_age_hours"] = 1.into();
+    site.set(json!({DEMO:[hourly]})).await;
     *site.main.fails.lock().unwrap() = Some("no step build for this platform");
     site.look().await;
-    check(&site.doc().await.unwrap());
+    let doc = site.doc().await.unwrap();
+    check(&doc);
+    assert_eq!(doc["failed"]["row"]["max_age_hours"], 1);
     // A start knows no former row, and is no reason to try the same one again.
     site.looks = Looks::default();
     site.look().await;
     assert_eq!(site.main.built().len(), 1);
+
+    // Changing only `max_age_hours` while down retries at the same tip on restart.
+    let mut explicit = rule();
+    explicit["max_age_hours"] = 72.into();
+    site.set(json!({DEMO:[explicit]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 2);
+    assert_eq!(
+        site.doc().await.unwrap()["failed"]["row"]["max_age_hours"],
+        72
+    );
+    // The default age is also 72, so omitting it is the same effective age.
+    site.set(json!({DEMO:[rule()]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 2);
 
     *site.main.fails.lock().unwrap() = None;
     let mut row = rule();

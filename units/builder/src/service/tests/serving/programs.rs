@@ -7,17 +7,9 @@ const RECIPE: &str = "[[step]]\nname='lint'\nrun='lint'\n\
     [[step]]\nname='build'\nrun='build'\nneeds=['step:generate']\n\
     artifacts=['out/bin/*','out/lib/*']\n";
 
-fn mode(file: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
-}
-
 async fn site() -> Site {
-    site_of(RECIPE).await
-}
-
-async fn site_of(recipe: &str) -> Site {
-    let site = Site::new(recipe).await;
+    use std::os::unix::fs::PermissionsExt;
+    let site = Site::new(RECIPE).await;
     let unit = site.root.path().join("task/src/units/demo");
     fs::write(unit.join("tests.toml"), "repo='hgl-ai'\nstep=[]\n").unwrap();
     for file in ["out/bin/democ", "out/bin/other", "out/lib/core"] {
@@ -25,7 +17,8 @@ async fn site_of(recipe: &str) -> Site {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "bytes").unwrap();
     }
-    mode(&unit.join("out/bin/democ"), 0o755);
+    let democ = unit.join("out/bin/democ");
+    fs::set_permissions(&democ, fs::Permissions::from_mode(0o755)).unwrap();
     site
 }
 
@@ -163,47 +156,4 @@ async fn a_look_finds_the_tip_and_which_commits_main_has() {
     assert_eq!(seen.tip, main);
     assert_eq!(seen.landed, [(HEAD.to_owned(), 1)].into());
     assert!(seen.elsewhere.is_empty());
-}
-
-/// The build of `row` at the tip of main.
-fn build(site: &Site) -> Result<crate::lane::programs::Built> {
-    *site.script.main.lock().unwrap() = Some(HEAD);
-    let ask = Ask {
-        id: FIRST.into(),
-        repo: "hgl-ai".into(),
-        main_sha: HEAD.into(),
-        row: row(),
-    };
-    site.worker.lane.build(&ask, &Cancel::default())
-}
-
-#[tokio::test(start_paused = true)]
-async fn two_artifacts_with_one_path_give_no_program() {
-    let recipe = RECIPE.replace("'out/lib/*'", "'out/lib/*','$HGL_AI_BUILD_DIR/out/bin/*'");
-    let site = site_of(&recipe).await;
-    site.run(|ws, _, _, _| {
-        let other = Path::new(&ws.build).join("out/bin/democ");
-        fs::create_dir_all(other.parent().unwrap()).unwrap();
-        fs::write(&other, "another program").unwrap();
-        mode(&other, 0o755);
-        Script::pass()
-    });
-    let error = build(&site).err().expect("one of the two was taken");
-    assert_eq!(
-        error.to_string(),
-        "step build failed: artifact left out: democ has the path of another artifact, out/bin/democ"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_file_that_cannot_be_run_is_no_program() {
-    let site = site().await;
-    build(&site).unwrap();
-    let file = site.root.path().join("task/src/units/demo/out/bin/democ");
-    mode(&file, 0o644);
-    let error = build(&site).err().expect("it was taken");
-    assert_eq!(
-        error.to_string(),
-        "out/bin/democ of step build is not executable"
-    );
 }

@@ -13,7 +13,7 @@ A landing only says when to look. The commit comes from the fetched main and fro
 
 - A section that fails the reader checks (at most 8 rows, each name once, the name as the last part of `file`) changes nothing of that repository. The log says why.
 - A failed tip is tried again at the row's periodic look or after a change of the row, and at no start or landing.
-  `failed.row` has the `unit`, `step`, `file` and `with` that failed, so a row that was changed while no builder ran is tried at the start. Only builders read it.
+  `failed.row` has the `unit`, `step`, `file`, `with` and `max_age_hours` that failed, so a row that was changed while no builder ran is tried at the start. Only builders read it.
 - The rules are read again before a program without a row is removed: another builder can have made it for a row that was added meanwhile.
 - A builder for another platform than Linux or macOS does nothing here. A step that main's recipe has for other platforms alone is skipped, also where main came to that while the build waited.
 

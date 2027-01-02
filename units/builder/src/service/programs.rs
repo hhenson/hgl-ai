@@ -154,13 +154,18 @@ fn hours(row: &Row) -> chrono::Duration {
     chrono::Duration::hours(row.max_age_hours.into())
 }
 
-/// Whether `built`, which is `kept` or the row of `failed`, is what the row says now.
+/// Whether `built` (`kept`) has the four build fields of `row`.
 fn of_row(built: &Value, row: &Row) -> bool {
     let with = built["with"].as_array().cloned().unwrap_or_default();
     built["unit"] == row.unit
         && built["step"] == row.step
         && built["file"] == row.file
         && with == row.with
+}
+
+/// Whether `saved` (`failed.row`) still matches `row`, including its effective age.
+fn of_failed_row(saved: &Value, row: &Row) -> bool {
+    of_row(saved, row) && saved["max_age_hours"] == row.max_age_hours
 }
 
 #[derive(Debug, PartialEq)]
@@ -198,7 +203,7 @@ fn next(
     }
     let failed = &doc["failed"];
     // One without its row is of an older builder.
-    let corrected = failed["row"].is_object() && !of_row(&failed["row"], row);
+    let corrected = failed["row"].is_object() && !of_failed_row(&failed["row"], row);
     if failed["main_sha"] == tip && !again && !corrected {
         return Next::Rest;
     }
@@ -796,7 +801,8 @@ impl Worker {
                     let reason = Some(reason).filter(|r| !r.trim().is_empty());
                     d.value["failed"] = json!({"main_sha":trying["main_sha"],
                         "host":trying["host"],"at":utc_stamp(h.clock().now()),
-                        "row":{"unit":row.unit,"step":row.step,"file":row.file,"with":row.with},
+                        "row":{"unit":row.unit,"step":row.step,"file":row.file,
+                            "with":row.with,"max_age_hours":row.max_age_hours},
                         "reason":reason.as_deref().unwrap_or("the build failed")});
                 }
                 looks.fetch_or(!same, SeqCst);

@@ -758,14 +758,42 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
     }
 }
 
+struct ArtifactFixture {
+    root: tempfile::TempDir,
+    job: std::path::PathBuf,
+    ex: Local,
+    ws: crate::exec::Workspace,
+}
+
+impl ArtifactFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().canonicalize().unwrap().join("work");
+        let ex = Local::new(
+            root.path().join("builder"),
+            Default::default(),
+            Git::default(),
+        );
+        let ws = crate::exec::Workspace {
+            src: job.join("src").display().to_string(),
+            build: job.join("build").display().to_string(),
+            tmp: job.join("tmp").display().to_string(),
+            job: Some(job.display().to_string()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        Self { root, job, ex, ws }
+    }
+}
+
 /// hgl-ai#3897: a file that is not kept is named, with its size and the limit.
 #[test]
 fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
-    use crate::exec::{Cancel, Workspace};
+    use crate::exec::Cancel;
     use std::{fs, os::unix::ffi::OsStrExt as _};
-    let root = tempfile::tempdir().unwrap();
-    let job = root.path().canonicalize().unwrap().join("work");
-    let src = job.join("src");
+    let f = ArtifactFixture::new();
+    let src = f.job.join("src");
     fs::create_dir_all(src.join("out/dir.tar")).unwrap();
     for (name, size) in [("a.tar", 3 << 20), ("b.tar", 1 << 20), ("c.tar", 2 << 20)] {
         let file = fs::File::create(src.join("out").join(name)).unwrap();
@@ -776,27 +804,13 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
         .join("out")
         .join(std::ffi::OsStr::from_bytes(b"\xff.tar"));
     let odd = fs::write(odd, b"").is_ok();
-    let ex = Local::new(
-        root.path().join("builder"),
-        Default::default(),
-        Git::default(),
-    );
-    let ws = Workspace {
-        src: src.display().to_string(),
-        build: job.join("build").display().to_string(),
-        tmp: job.join("tmp").display().to_string(),
-        job: Some(job.display().to_string()),
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
     let collect = |dest: &str, limit: u64, files: usize| {
         let mut spent = crate::exec::Spent {
             files,
             ..Default::default()
         };
         let target = crate::exec::ArtifactTarget {
-            dir: &root.path().join(dest),
+            dir: &f.root.path().join(dest),
             below: &[],
             kept: &[],
             spent: &mut spent,
@@ -805,7 +819,8 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
             again: &mut Never,
         };
         let patterns = ["out/*.tar".to_owned()];
-        let mut got = ex.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
+        let mut got =
+            f.ex.collect(&f.ws, ".", &patterns, &[], target, &Cancel::default());
         got.left_out.retain(|left| !left.contains("UTF-8"));
         got
     };
@@ -838,7 +853,7 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
     if odd {
         let patterns = ["out/*.tar".to_owned()];
         let target = crate::exec::ArtifactTarget {
-            dir: &root.path().join("odd"),
+            dir: &f.root.path().join("odd"),
             below: &[],
             kept: &[],
             spent: &mut Default::default(),
@@ -846,7 +861,8 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
             limit: u64::MAX,
             again: &mut Never,
         };
-        let got = ex.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
+        let got =
+            f.ex.collect(&f.ws, ".", &patterns, &[], target, &Cancel::default());
         assert!(got.left_out.iter().any(|left| left.contains("not UTF-8")));
     }
 }
@@ -854,30 +870,14 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
 /// hgl-ai#8610: of two files with one path below their roots, neither pass takes the second.
 #[test]
 fn a_file_with_the_path_of_another_one_is_left_out_over_both_passes() {
-    use crate::exec::{ArtifactTarget, Cancel, Spent, Workspace};
+    use crate::exec::{ArtifactTarget, Cancel, Spent};
     use std::{collections::BTreeSet, fs, path::PathBuf};
-    let root = tempfile::tempdir().unwrap();
-    let job = root.path().canonicalize().unwrap().join("work");
-    let dir = |name: &str| job.join(name).display().to_string();
+    let f = ArtifactFixture::new();
     for part in ["src", "build"] {
-        fs::create_dir_all(job.join(part).join("bin")).unwrap();
-        fs::write(job.join(part).join("bin/tool"), part).unwrap();
+        fs::create_dir_all(f.job.join(part).join("bin")).unwrap();
+        fs::write(f.job.join(part).join("bin/tool"), part).unwrap();
     }
-    let ws = Workspace {
-        src: dir("src"),
-        build: dir("build"),
-        tmp: dir("tmp"),
-        job: Some(job.display().to_string()),
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
-    let ex = Local::new(
-        root.path().join("builder"),
-        Default::default(),
-        Git::default(),
-    );
-    let dest = root.path().join("collected");
+    let dest = f.root.path().join("collected");
     let collect = |below: &[String], spent: &mut Spent, patterns: &[&str], kept: &[PathBuf]| {
         let target = ArtifactTarget {
             dir: &dest,
@@ -889,10 +889,10 @@ fn a_file_with_the_path_of_another_one_is_left_out_over_both_passes() {
             again: &mut Never,
         };
         let patterns: Vec<_> = patterns.iter().map(|p| (*p).to_owned()).collect();
-        let env = [("BUILD".to_owned(), ws.build.clone())];
-        ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default())
+        let env = [("BUILD".to_owned(), f.ws.build.clone())];
+        f.ex.collect(&f.ws, ".", &patterns, &env, target, &Cancel::default())
     };
-    let below = [ws.src.clone(), ws.build.clone()];
+    let below = [f.ws.src.clone(), f.ws.build.clone()];
     let left = ["tool has the path of another artifact, bin/tool"];
     let saved = dest.join("bin/tool");
     let mut spent = Spent::default();
@@ -918,4 +918,57 @@ fn a_file_with_the_path_of_another_one_is_left_out_over_both_passes() {
     let got = collect(&[], &mut spent, &["bin/*", "$BUILD/bin/*"], &[]);
     assert_eq!((got.files.len(), got.left_out.len()), (2, 0));
     assert_eq!(fs::read(dest.join("tool")).unwrap(), b"build");
+}
+
+/// hgl-ai#8610: two artifacts with one relative path fail the step when paths are kept.
+#[test]
+fn two_artifacts_with_one_path_fail_the_step() {
+    use crate::build::{StepStatus, StepSummary};
+    use crate::driver::Options;
+    use crate::exec::Cancel;
+    use std::{collections::BTreeSet, fs};
+    let f = ArtifactFixture::new();
+    for (rel, body) in [
+        ("src/units/demo/out/bin/democ", "first"),
+        ("build/out/bin/democ", "second"),
+    ] {
+        let file = f.job.join(rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, body).unwrap();
+    }
+    let step = crate::Recipe::parse(
+        "repo='hgl-ai'\n\
+         [[step]]\nname='build'\nrun='build'\ncwd='units/demo'\n\
+         artifacts=['out/bin/*','$HGL_AI_BUILD_DIR/out/bin/*']\n",
+    )
+    .unwrap()
+    .steps
+    .remove(0);
+    let opts = Options {
+        artifact_paths: true,
+        log_dir: f.root.path().join("logs"),
+        ..Default::default()
+    };
+    let env = [("HGL_AI_BUILD_DIR".to_owned(), f.ws.build.clone())];
+    let mut st = StepSummary::new("build", StepStatus::Pass);
+    let (_, left_out) = crate::driver::collect_artifacts(
+        &f.ex,
+        &f.ws,
+        (&step, &env),
+        &opts,
+        &Cancel::default(),
+        &mut BTreeSet::new(),
+        &mut st,
+    );
+    assert!(left_out);
+    assert_eq!(st.status, StepStatus::Fail);
+    assert_eq!(
+        st.reason.as_deref(),
+        Some("artifact left out: democ has the path of another artifact, out/bin/democ")
+    );
+    assert_eq!(st.artifacts, ["artifacts/build/out/bin/democ"]);
+    assert_eq!(
+        fs::read(f.root.path().join("logs/artifacts/build/out/bin/democ")).unwrap(),
+        b"first"
+    );
 }

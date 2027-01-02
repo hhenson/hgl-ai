@@ -730,77 +730,15 @@ impl StepContext<'_> {
             _ => None,
         };
         // Artifacts, then the parse (which may read XML reports among them).
-        let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut left_out = false;
-        if !step.artifacts.is_empty() {
-            let dest = log_dir.join("artifacts").join(&step.name);
-            let below = match self.opts.artifact_paths {
-                true => vec![
-                    format!("{}/{}", ws.src, step.cwd),
-                    ws.build.clone(),
-                    ws.src.clone(),
-                ],
-                false => Vec::new(),
-            };
-            let mut spent = crate::exec::Spent::default();
-            let mut all = crate::exec::Collected::default();
-            let limit = self.opts.artifact_limit.get();
-            let mut tries = crate::exec::Tries::new(self.opts.waits.clone());
-            let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
-                let target = crate::exec::ArtifactTarget {
-                    dir: &dest,
-                    below: &below,
-                    kept,
-                    spent: &mut spent,
-                    seen,
-                    limit,
-                    again: &mut tries,
-                };
-                let got = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
-                all.also(got.left_out, got.lost);
-                let named = got.files.into_iter().map(|p| {
-                    let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
-                    (rel, p)
-                });
-                named.collect::<Vec<_>>()
-            };
-            // What this attempt wrote. Only that can hold its test results.
-            let earlier = versions.clone();
-            let mut kept = Vec::new();
-            for (rel, p) in collect(versions, &[]) {
-                if rel.ends_with(".xml") {
-                    reports.push((rel.clone(), read_log(&p)));
-                }
-                st.artifacts.push(rel);
-                kept.push(p);
-            }
-            // What the first attempt wrote and a retry left as it was is still
-            // the step's artifact, for the pack. A new file of its name goes first.
-            if !earlier.is_empty() {
-                let mut written = versions.difference(&earlier).cloned().collect();
-                let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
-                st.artifacts.extend(left);
-            }
-            // The next unit to need the file could not tell why it is not there. A step
-            // that has failed says so too, beside its own reason.
-            let (why, fault) = (all.why(), all.fault());
-            if (why.is_some() || fault.is_some())
-                && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
-            {
-                if st.status == StepStatus::Pass {
-                    left_out = why.is_some();
-                    // A fault of the host alone is no verdict on the change.
-                    st.status = if left_out {
-                        StepStatus::Fail
-                    } else {
-                        StepStatus::NotRun
-                    };
-                }
-                let own = st.reason.take();
-                let all = [own, why, fault.map(|fault| fault.0)];
-                st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
-            }
-        }
+        let (reports, left_out) = collect_artifacts(
+            exec,
+            ws,
+            (step, &spec.env),
+            self.opts,
+            cancel,
+            versions,
+            &mut st,
+        );
         let bytes = read_log(&log);
         if step.parser == crate::ParserKind::Cargo && st.status == StepStatus::Pass {
             st.cargo_pack_empty = std::fs::metadata(&log)
@@ -868,4 +806,89 @@ impl StepContext<'_> {
             left_out,
         }
     }
+}
+
+pub(crate) fn collect_artifacts(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    (step, env): (&Step, &[(String, String)]),
+    opts: &Options,
+    cancel: &Cancel,
+    versions: &mut BTreeSet<(PathBuf, String)>,
+    st: &mut StepSummary,
+) -> (Vec<(String, Vec<u8>)>, bool) {
+    let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut left_out = false;
+    if step.artifacts.is_empty() {
+        return (reports, left_out);
+    }
+    let log_dir = &opts.log_dir;
+    let dest = log_dir.join("artifacts").join(&step.name);
+    let below = match opts.artifact_paths {
+        true => vec![
+            format!("{}/{}", ws.src, step.cwd),
+            ws.build.clone(),
+            ws.src.clone(),
+        ],
+        false => Vec::new(),
+    };
+    let mut spent = crate::exec::Spent::default();
+    let mut all = crate::exec::Collected::default();
+    let limit = opts.artifact_limit.get();
+    let mut tries = crate::exec::Tries::new(opts.waits.clone());
+    let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
+        let target = crate::exec::ArtifactTarget {
+            dir: &dest,
+            below: &below,
+            kept,
+            spent: &mut spent,
+            seen,
+            limit,
+            again: &mut tries,
+        };
+        let got = exec.collect(ws, &step.cwd, &step.artifacts, env, target, cancel);
+        all.also(got.left_out, got.lost);
+        let named = got.files.into_iter().map(|p| {
+            let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
+            (rel, p)
+        });
+        named.collect::<Vec<_>>()
+    };
+    // What this attempt wrote. Only that can hold its test results.
+    let earlier = versions.clone();
+    let mut kept = Vec::new();
+    for (rel, p) in collect(versions, &[]) {
+        if rel.ends_with(".xml") {
+            reports.push((rel.clone(), read_log(&p)));
+        }
+        st.artifacts.push(rel);
+        kept.push(p);
+    }
+    // What the first attempt wrote and a retry left as it was is still
+    // the step's artifact, for the pack. A new file of its name goes first.
+    if !earlier.is_empty() {
+        let mut written = versions.difference(&earlier).cloned().collect();
+        let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
+        st.artifacts.extend(left);
+    }
+    // The next unit to need the file could not tell why it is not there. A step
+    // that has failed says so too, beside its own reason.
+    let (why, fault) = (all.why(), all.fault());
+    if (why.is_some() || fault.is_some())
+        && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+    {
+        if st.status == StepStatus::Pass {
+            left_out = why.is_some();
+            // A fault of the host alone is no verdict on the change.
+            st.status = if left_out {
+                StepStatus::Fail
+            } else {
+                StepStatus::NotRun
+            };
+        }
+        let own = st.reason.take();
+        let all = [own, why, fault.map(|fault| fault.0)];
+        st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
+    }
+    (reports, left_out)
 }
