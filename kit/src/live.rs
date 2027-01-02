@@ -111,9 +111,9 @@ impl<T: Settings> Live<T> {
         };
         let mut effective = serde_json::to_value(local)
             .map_err(|_| "the host settings do not serialize to JSON".to_owned())?;
-        let object = effective
-            .as_object_mut()
-            .ok_or_else(|| "the host settings are not an object".to_owned())?;
+        if !effective.is_object() {
+            return Err("the host settings are not an object".to_owned());
+        }
         let rules = hub
             .doc_get(RULES)
             .await
@@ -124,12 +124,10 @@ impl<T: Settings> Live<T> {
                 .as_object()
                 .ok_or_else(|| "deployment rules are not an object".to_owned())?;
             if let Some(overrides) = root.get(T::UNIT) {
-                let overrides = overrides
-                    .as_object()
-                    .ok_or_else(|| format!("rules {} must be an object", T::UNIT))?;
-                for (key, value) in overrides {
-                    object.insert(key.clone(), value.clone());
+                if !overrides.is_object() {
+                    return Err(format!("rules {} must be an object", T::UNIT));
                 }
+                overlay(&mut effective, overrides.clone());
             }
         }
         let value: T = crate::contract::read(&effective).map_err(|e| e.to_string())?;
@@ -162,6 +160,22 @@ impl<T: Settings> Live<T> {
     }
 }
 
+fn overlay(base: &mut serde_json::Value, overrides: serde_json::Value) {
+    match (base, overrides) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(overrides)) => {
+            for (key, overrides) in overrides {
+                match base.get_mut(&key) {
+                    Some(base) => overlay(base, overrides),
+                    None => {
+                        base.insert(key, overrides);
+                    }
+                }
+            }
+        }
+        (base, overrides) => *base = overrides,
+    }
+}
+
 fn host_refusal(error: ConfigError) -> String {
     match error {
         ConfigError::Read { source, .. } => {
@@ -183,6 +197,8 @@ fn host_refusal(error: ConfigError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use serde::{Deserialize, Serialize};
     use serde_json::json;
 
@@ -192,12 +208,41 @@ mod tests {
     use crate::way::Level;
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    enum Mode {
+        Fast,
+        Slow,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct Nested {
+        left: String,
+        right: String,
+    }
+
+    impl Default for Nested {
+        fn default() -> Self {
+            Self {
+                left: "default-left".into(),
+                right: "default-right".into(),
+            }
+        }
+    }
+
+    // Settings schemas belong to the later unit changes. `up.v1` provides a real schema;
+    // its open additional properties let this sample exercise nested settings and maps.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(default, deny_unknown_fields)]
     struct Sample {
         running_version: String,
         boot: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         pid: Option<u64>,
+        mode: Mode,
+        least: u64,
+        most: u64,
+        nested: Nested,
+        map: BTreeMap<String, Nested>,
     }
 
     impl Default for Sample {
@@ -206,6 +251,11 @@ mod tests {
                 running_version: "one".into(),
                 boot: "20270101T000000Z".into(),
                 pid: None,
+                mode: Mode::Fast,
+                least: 1,
+                most: 10,
+                nested: Nested::default(),
+                map: BTreeMap::new(),
             }
         }
     }
@@ -222,6 +272,9 @@ mod tests {
         fn check(&self) -> Result<(), String> {
             if self.pid.is_some_and(|pid| pid > 10) {
                 return Err("pid must be at most its limit".into());
+            }
+            if self.least > self.most {
+                return Err("least must not exceed most".into());
             }
             Ok(())
         }
@@ -295,6 +348,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_rules_keep_file_siblings_and_map_entries() {
+        let root = OwnedDir::new("kit-live-nested").unwrap();
+        let path = root.path().join("host.toml");
+        write(
+            &path,
+            "[sample]\nrunning_version = 'file'\nboot = '20270102T000000Z'\n\
+             [sample.nested]\nleft = 'file-left'\nright = 'file-right'\n\
+             [sample.map.repo]\nleft = 'repo-left'\nright = 'repo-right'\n",
+        );
+        let (memory, _) = MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        rules
+            .doc_create(
+                RULES,
+                json!({"sample": {
+                    "nested": {"left": "rules-left"},
+                    "map": {
+                        "repo": {"right": "rules-right"},
+                        "added": {"left": "added-left", "right": "added-right"}
+                    }
+                }}),
+            )
+            .await
+            .unwrap();
+        let live = Live::<Sample>::new(Arc::new(memory.connect("sample")), Some(path));
+
+        let effective = live.refresh().await;
+        assert_eq!(effective.nested.left, "rules-left");
+        assert_eq!(effective.nested.right, "file-right");
+        assert_eq!(effective.map.len(), 2);
+        assert_eq!(effective.map["repo"].left, "repo-left");
+        assert_eq!(effective.map["repo"].right, "rules-right");
+        assert_eq!(effective.map["added"].left, "added-left");
+    }
+
+    #[tokio::test]
+    async fn empty_and_partial_file_tables_keep_defaults() {
+        let root = OwnedDir::new("kit-live-defaults").unwrap();
+        let path = root.path().join("host.toml");
+        write(&path, "");
+        let (memory, _) = MemoryHub::scripted();
+        let live = Live::<Sample>::new(Arc::new(memory.connect("sample")), Some(path.clone()));
+        assert_eq!(live.refresh().await, Sample::default());
+
+        write(&path, "[sample]\nrunning_version = 'partial'\n");
+        let expected = Sample {
+            running_version: "partial".into(),
+            ..Sample::default()
+        };
+        assert_eq!(live.refresh().await, expected);
+        assert_eq!(live.check().level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn cross_field_checks_see_file_and_rules_together() {
+        let root = OwnedDir::new("kit-live-cross-field").unwrap();
+        let path = root.path().join("host.toml");
+        write(
+            &path,
+            "[sample]\nrunning_version = 'file'\nboot = '20270102T000000Z'\nleast = 2\nmost = 8\n",
+        );
+        let (memory, _) = MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        let mut revision = rules.doc_create(RULES, json!({})).await.unwrap();
+        let live = Live::<Sample>::new(Arc::new(memory.connect("sample")), Some(path));
+        let good = live.refresh().await;
+        assert_eq!((good.least, good.most), (2, 8));
+
+        revision = rules
+            .doc_update(RULES, json!({"sample": {"most": 1}}), revision)
+            .await
+            .unwrap();
+        assert_eq!(live.refresh().await, good);
+        assert!(live.check().detail.contains("least must not exceed most"));
+
+        revision = rules
+            .doc_update(RULES, json!({"sample": {"least": 1, "most": 1}}), revision)
+            .await
+            .unwrap();
+        let coordinated = live.refresh().await;
+        assert_eq!((coordinated.least, coordinated.most), (1, 1));
+
+        revision = rules
+            .doc_update(RULES, json!({"sample": {"least": 9}}), revision)
+            .await
+            .unwrap();
+        assert_eq!(live.refresh().await, coordinated);
+        rules
+            .doc_update(RULES, json!({"sample": {"least": 9, "most": 9}}), revision)
+            .await
+            .unwrap();
+        let changed = live.refresh().await;
+        assert_eq!((changed.least, changed.most), (9, 9));
+        assert_eq!(live.check().level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn a_rules_read_error_keeps_the_last_good_value() {
+        let (memory, _) = MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        rules.doc_create(RULES, json!({})).await.unwrap();
+        let live = Live::<Sample>::new(Arc::new(memory.connect("sample")), None);
+        let good = live.refresh().await;
+        memory.reads("sample", &[]);
+
+        assert_eq!(live.refresh().await, good);
+        let check = live.check();
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("cannot read deployment rules"));
+    }
+
+    #[tokio::test]
     async fn a_refused_set_keeps_the_last_good_one_and_health_says_why() {
         let root = OwnedDir::new("kit-live-refusal").unwrap();
         let path = root.path().join("host.toml");
@@ -330,6 +495,10 @@ mod tests {
             assert!(!check.detail.contains("host.toml"), "{check:?}");
         }
 
+        revision = rules.doc_update(RULES, json!([]), revision).await.unwrap();
+        assert_eq!(live.refresh().await, good);
+        assert!(live.check().detail.contains("rules are not an object"));
+
         rules.doc_update(RULES, json!({}), revision).await.unwrap();
         assert_eq!(live.refresh().await, good);
         assert_eq!(live.check().level, Level::Ok);
@@ -349,6 +518,10 @@ mod tests {
             "[sample]\nrunning_version = 12\nboot = '20270102T000000Z'\n",
             "[sample]\nunknown = 'SECRETMARK'\n",
             "sample = 'SECRETMARK'\n",
+            "[sample]\nrunning_version = 'one'\nrunning_version = 'SECRETMARK'\n",
+            "[sample]\nbroken line SECRETMARK\n",
+            "[sample]\npid = 12SECRETMARK\n",
+            "[sample]\nmode = 'SECRETMARK'\n",
         ] {
             write(&path, text);
             assert_eq!(live.refresh().await, good);
@@ -356,11 +529,16 @@ mod tests {
             assert!(!detail.contains("SECRETMARK"), "{detail}");
             assert!(!detail.contains("host.toml"), "{detail}");
             assert!(!detail.contains(root.path().to_str().unwrap()), "{detail}");
+            assert!(!detail.contains('\n'), "{detail}");
         }
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(live.refresh().await, good);
         assert!(live.check().detail.contains("cannot be read"));
+        host(&path, "restored", Some(3));
+        let restored = live.refresh().await;
+        assert_eq!(restored.running_version, "restored");
+        assert_eq!(live.check().level, Level::Ok);
     }
 
     #[tokio::test]
