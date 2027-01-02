@@ -11,13 +11,14 @@ tokio::task_local! {
 }
 
 pub(crate) const RULES: &str = "doc.rules.rules";
-const LIMITS: [(&str, u64, u64); 6] = [
+const LIMITS: [(&str, u64, u64); 7] = [
     ("alive_every", 1, 600),
     ("silent_after", 2, 100),
     ("ready_every", 1, 60),
     ("stop_for", 1, 3600),
     ("job_look_again", 1, 60),
     ("pull_for", 1, 30),
+    ("return_after_s", 1, 300),
 ];
 
 /// Shared by a service and the durable readers of its hub connection.
@@ -217,12 +218,13 @@ mod tests {
                 "ready_every": {"test-host": 2},
                 "stop_for": {"test-host": 30},
                 "job_look_again": {"test-host": 3},
-                "pull_for": {"test-host": 5}
+                "pull_for": {"test-host": 5},
+                "return_after_s": {"test-host": 30}
             }
         });
         let rev = rules.doc_create(RULES, overrides.clone()).await.unwrap();
         updates.changed().await.unwrap();
-        let expected = [10, 4, 2, 30, 3, 5];
+        let expected = [10, 4, 2, 30, 3, 5, 30];
         assert_eq!(LIMITS.map(|(key, ..)| timing.value(key).unwrap()), expected);
         assert_eq!(running.stop_seconds(), 30);
         std::fs::write(&file, "[kit]\nstop_for = \"0s\"\n").unwrap();
@@ -256,7 +258,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(running.stop_seconds(), 20);
-        assert_eq!(LIMITS.map(|(key, ..)| timing.value(key)), [None; 6]);
+        assert_eq!(LIMITS.map(|(key, ..)| timing.value(key)), [None; 7]);
 
         rules.doc_delete(RULES, recreated).await.unwrap();
         updates
@@ -310,6 +312,57 @@ mod tests {
             &clock,
         )
         .await;
+    }
+
+    /// Without the rule it takes the host file's wait, and again once the rule is gone.
+    #[tokio::test]
+    async fn a_standby_gives_requests_back_after_the_wait_of_the_rules() {
+        use crate::hub::memory::Ev;
+        use crate::{Draft, Message, Place};
+        use std::time::Duration;
+
+        let (memory, clock) = MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        let worker: Arc<dyn Hub> = Arc::new(memory.connect("worker"));
+        let mut updates = worker.kit_timing().state.subscribe();
+        let dir = OwnedDir::new("kit-timing-standby").unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[kit]\nreturn_after_s = 7\n").unwrap();
+        let open = watch::Sender::new(false);
+        let running = Service::new("worker", "test", worker)
+            .boot(clock.now(), Some("test-host"))
+            .host_file(&file)
+            .standby(open.subscribe())
+            .start(Worker)
+            .await
+            .unwrap();
+        let returned = async |id: &str| {
+            let kind = "req.worker.work";
+            let draft = Draft::new(kind, json!({})).id(id);
+            let (mut env, body) = draft.stamp("operator", &clock);
+            env.until = Some(clock.now() + chrono::Duration::minutes(1));
+            env.reply = Some(format!("_INBOX.operator.{id}"));
+            let place = Place::new("REQ", 0);
+            let place = memory.inject(kind, Message { env, body, place }.encode());
+            memory.until(|hub| !hub.events(&place).is_empty()).await;
+            memory.events(&place)
+        };
+        let after = |secs| [Ev::Nak(Duration::from_secs(secs))];
+        assert_eq!(returned("before").await, after(7));
+
+        // `stop_for` makes this an update also where the wait is not read.
+        let value = json!({"kit": {
+            "return_after_s": {"test-host": 30, "other-host": 40},
+            "stop_for": {"test-host": 20}
+        }});
+        let rev = rules.doc_create(RULES, value).await.unwrap();
+        updates.changed().await.unwrap();
+        assert_eq!(returned("ruled").await, after(30));
+
+        rules.doc_delete(RULES, rev).await.unwrap();
+        updates.changed().await.unwrap();
+        assert_eq!(returned("removed").await, after(7));
+        running.stop().await.unwrap();
     }
 
     /// The kit's own read is no read of the unit, and the unit's own is still found.

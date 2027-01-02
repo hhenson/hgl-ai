@@ -2,6 +2,8 @@
 //! so either can be given any of them: until it is opened, this one answers health alone
 //! and gives the others back. It opens no consumer of events, which would take them from
 //! the other. From the standbys of the bridge, the builder and the tester.
+//!
+//! setting Count return_after_s: 2 | file | rules: fallback for kit.return_after_s
 
 use std::future::Future;
 use std::ops::RangeInclusive;
@@ -15,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::hub::nats::ACK_WAIT;
 use crate::hub::{Deliveries, Result};
-use crate::settings::Count;
+use crate::settings::{Count, Timing};
 use crate::way::Check;
 
 /// Seconds until the hub gives a returned request again, where the host file does not say.
@@ -29,13 +31,13 @@ pub(super) struct Standby {
     open: watch::Receiver<bool>,
     /// It was seen open, and stays so for requests, health and events alike.
     opened: Arc<AtomicBool>,
-    /// `[kit] return_after_s` of the host file.
+    /// `[kit] return_after_s` of the host file, or the rule over it.
     after: Arc<Mutex<Count>>,
 }
 
 impl Standby {
-    pub(super) fn new(open: watch::Receiver<bool>, file: Option<PathBuf>) -> Self {
-        let after = Count::new(file, "return_after_s", DEFAULT, SECONDS);
+    pub(super) fn new(open: watch::Receiver<bool>, file: Option<PathBuf>, timing: Timing) -> Self {
+        let after = Count::new(file, "return_after_s", DEFAULT, SECONDS).with_timing(timing);
         let this = Self {
             open,
             opened: Arc::default(),
@@ -314,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn the_events_open_where_another_part_saw_it_open() {
         let open = watch::Sender::new(false);
-        let standby = Standby::new(open.subscribe(), None);
+        let standby = Standby::new(open.subscribe(), None, Timing::default());
         let none = async { Ok(stream::empty().boxed()) };
         let mut events = standby.messages(none);
         assert!(futures::poll!(events.next()).is_pending());
@@ -426,7 +428,7 @@ mod tests {
         let bench = Bench::new();
         let open = watch::Sender::new(false);
         let file = bench.dir.path().join("host.toml");
-        let standby = Standby::new(open.subscribe(), Some(file));
+        let standby = Standby::new(open.subscribe(), Some(file), Timing::default());
         for bad in ["0", "301", "\"7s\""] {
             bench.write(&format!("[kit]\nreturn_after_s = {bad}\n"));
             assert_eq!(standby.after().0, Duration::from_secs(7), "{bad}");

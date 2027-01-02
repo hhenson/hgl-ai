@@ -418,7 +418,8 @@ impl Service {
         };
         let timing = self.hub.kit_timing();
         let standby = self.standby.take();
-        let standby = standby.map(|open| standby::Standby::new(open, self.host_file.clone()));
+        let standby =
+            standby.map(|open| standby::Standby::new(open, self.host_file.clone(), timing.clone()));
         let standby = standby.filter(|s| !s.is_open());
         let former = Former::default();
         let (requests, messages) = settings::SERVICE_TIMING

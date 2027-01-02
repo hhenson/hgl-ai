@@ -411,10 +411,10 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
 ## Shared service timing
 
 The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
-`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`
-and `pull_for`. Durations in rules are whole seconds. A service starts with
-its local settings and applies the latest rules once it can read them. A unit
-whose identity may not read the rules keeps its local timing.
+`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`,
+`pull_for` and `return_after_s`. Durations in rules are whole seconds. A service
+starts with its local settings and applies the latest rules once it can read
+them. A unit whose identity may not read the rules keeps its local timing.
 Removing a rule restores the host file value or its default. An invalid update
 keeps the last usable overrides and reports a `kit_rules` health warning.
 An interval already in use runs to its original deadline.
@@ -696,7 +696,8 @@ return_after_s = 2   # when the hub gives a returned request again: the default;
 ```
 
 - The table is read again at each return, so a change needs no restart. A bad value keeps the
-  last good one, and health has the warning `return_after_s`.
+  last good one, and health has the warning `return_after_s`. A rule for the host goes first
+  ("Shared service timing").
 - The running service of a standby opens the events' consumer, once `open` is true. Where that
   fails, the service ends with the error: `Running::join` and the stops return it. Where
   `open` was true as it started, `start` opens the consumer and returns the error.
