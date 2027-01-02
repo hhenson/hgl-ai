@@ -164,7 +164,7 @@ pub(super) fn denied(answer: libc::c_int, op: &std::ffi::CStr) -> io::Result<boo
 
 /// Whether the kernel denies this process `op` on `path`.
 #[cfg(target_os = "macos")]
-fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> {
+pub(crate) fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let path = CString::new(path.as_os_str().as_bytes())?;
@@ -174,7 +174,7 @@ fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn denies_service(service: &std::ffi::CStr) -> io::Result<bool> {
+pub(crate) fn denies_service(service: &std::ffi::CStr) -> io::Result<bool> {
     let op = c"mach-lookup";
     // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
     let answer =

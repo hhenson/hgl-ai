@@ -3,7 +3,7 @@ use hgl_ai_kit::key_token;
 use proof::{Artifact, Closed, Places, Roll};
 use prune::Fences;
 
-const PREFIX: &str = "doc.deploy.unit.";
+const PREFIX: &str = "doc.deploy.plan.";
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,7 +59,7 @@ mod tests {
         };
         let revision = plan.save(&hub, "unit/a", Revision(0)).await.unwrap();
         assert!(
-            hub.doc_get("doc.deploy.unit.unit_2fa")
+            hub.doc_get("doc.deploy.plan.unit_2fa")
                 .await
                 .unwrap()
                 .is_some()

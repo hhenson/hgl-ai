@@ -13,8 +13,9 @@ seat-kimi export|accepts|import|where|forget --request FILE --json
 seat-kimi health   --json
 ```
 
-The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604). The command
-frame follows `units/seat-claude/` after #2605, adapted for Kimi's single native login
+The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604), including
+the command frame (`frame`), bounded CLI calls (`child`) and persisted settings (`kept`).
+This unit implements `hgl_ai_kit::adaptor::frame::Vendor` for Kimi's single native login
 (as in `seat-agy`) and device sign-in (as in `seat-codex`).
 
 The facts about the CLI here are those of Kimi Code 2.8.1, by its published source
@@ -57,10 +58,11 @@ Optional settings in `[seat-kimi]`:
 
 ## Bindings, sessions and transcripts
 
-`where` prepares and returns `<logins>/<account>/sessions/<binding>`, using the kit's
-lowercase binding key (with `~<mask>` hex suffix for mixed-case repositories, #2765,
-#2769). Locks live under `sessions/.locks/<binding>` and forgotten marks under
-`sessions/.forgotten/<binding>`.
+`where` prepares and returns `<logins>/<account>/sessions/<binding>` with
+`login_files: []` (private copies of `config.toml` and the credential live inside `dir`),
+using the kit's lowercase binding key (with `~<mask>` hex suffix for mixed-case
+repositories, #2765, #2769). Locks live under `sessions/.locks/<binding>` and forgotten
+marks under `sessions/.forgotten/<binding>`.
 
 Each binding runs Kimi with `HOME = <binding>` and `KIMI_CODE_HOME = <binding>/.kimi-code`.
 
@@ -171,27 +173,12 @@ The v2 role tests are covered here at the adaptor boundary:
   diagnostic redaction cases. Selecting the next binding and sending the notice
   belong to the role.
 
-The frame is copied from `seat-claude`. What differs, and why:
-
-| `src/cli.rs` | Why |
-| --- | --- |
-| `Paste`, `MAX_CODE` and the thread that reads a code: gone; `login` reads its request like the rest | a device code asks nothing back |
-| `main` calls `dispatch`, which takes the parser; the tests' `call` gives one with a home of its own | the native login is in the home, which no test may read |
-| The names of the unit, the program and the account; `by` is `pasted` where a refusal is tested | the vendor; `device` is the way that works here |
-
-| `src/commands.rs` | Why |
-| --- | --- |
-| `SeatKimi`, `stand_in`, `config_by`: no reader of a code, the account as a setting, the fixture's home | one native login for an OS user, in the home |
-| `turn`: `check_prompt` in place of the one bound; `cannot_start` by `run_error` | the prompt is an argument: 100 KiB and no NUL |
-| `sign_in`: no code is read | a device code |
-| `describe_value`, `describe`: `login_dir` is never available; the version is asked with an empty home | decision 15; #2847 |
-| `login_of`, `store_of`, `login_error`: new | the login and its bindings are in two places; sessions outlive the login |
-| `usage_of`: `expire` first, `settle`, the vendor's address, the account noted | no CLI runs here; an idle login is renewed |
-| `settle`, `expire`, `in_words` | the held lock goes to the caller; the shared settings of `kept.rs`; the injected clock |
-| `export`, `import`, `read_bundle` | `store_of`; the time of a replay; the unit has no `read_regular` |
-| `where_`, `forget` | the binding is held while its copy is placed or saved |
-| `checks`, `unsafe_root`, `left_behind` | one native login, its regions and the bindings, in place of a directory for each login, its renewal and its staging |
-| The tests | the same cases on Kimi's login and session; those of pasted codes, the keychain and login directories are gone |
+The shared command frame, bounded child helpers and kept-settings persistence live in
+`hgl_ai_kit::adaptor::{frame, child, kept}`. What remains in `src/commands.rs` is the
+Kimi `Vendor` implementation: disposable empty `HOME` for `--version` (#2847), the
+100 KiB / no-NUL prompt check, device-only sign-in, native-login + binding-store split
+(`login_of`, `store_of`, `renewal::settle`), `where` returning `login_files: []`, replay
+import/export, and Kimi's health checks.
 
 `build.rs` embeds the contracts' examples and not the kit's process suite, which seat-claude
 runs. `integration/` has the same two parts, with Kimi's stand-in and fixtures.

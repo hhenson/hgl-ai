@@ -415,7 +415,7 @@ pub struct Sources<'a> {
     pub agy: &'a Path,
     pub dir: &'a Path,
     pub timeout: Duration,
-    pub cleanup: super::child::Cleanup,
+    pub cleanup: hgl_ai_kit::adaptor::child::Cleanup,
 }
 
 /// Resolve the active layout before asking for models or usage.
@@ -504,8 +504,8 @@ async fn cli_output(
     src: &Sources<'_>,
     args: &[&str],
     timeout: Duration,
-) -> Result<super::child::Output, Skipped> {
-    use super::child::{Failure, output};
+) -> Result<hgl_ai_kit::adaptor::child::Output, Skipped> {
+    use hgl_ai_kit::adaptor::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
     let mut cmd = unattended::command(src.agy, src.env, super::UNATTENDED)
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;

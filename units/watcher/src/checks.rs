@@ -396,14 +396,10 @@ pub fn check_not_run_wait(
             &main[..8],
             platforms.join(", ")
         );
+        let key = format!("not-run-wait:gate:{repo}#{number}:{head}:{main}");
         stalls.push(Stall {
-            key: format!("not-run-wait:gate:{repo}#{number}:{head}:{main}"),
             gate_ids: ids,
-            repeat_every: None,
-            level_tag: None,
-            about,
-            body,
-            summary,
+            ..Stall::simple(key, about, body, summary)
         });
     }
     stalls
@@ -741,13 +737,13 @@ pub fn check_unread_inbox(
             });
             reported_seats.insert(name.to_owned());
             stalls.push(Stall {
-                key: format!("unread-inbox:{name}"),
-                gate_ids: Vec::new(),
                 repeat_every: limits.controller_inbox_alert_every,
-                level_tag: None,
-                about: None,
-                body,
-                summary: format!("seat {name} inbox unread since {stamp}"),
+                ..Stall::simple(
+                    format!("unread-inbox:{name}"),
+                    None,
+                    body,
+                    format!("seat {name} inbox unread since {stamp}"),
+                )
             });
             continue;
         }
@@ -791,13 +787,13 @@ pub fn check_unread_inbox(
                 });
                 reported_seats.insert(name.to_owned());
                 stalls.push(Stall {
-                    key: format!("unread-inbox:{name}"),
-                    gate_ids: Vec::new(),
                     repeat_every: limits.controller_inbox_alert_every,
-                    level_tag: None,
-                    about: None,
-                    body,
-                    summary: format!("seat {name} has {count} unread note(s) since {stamp}"),
+                    ..Stall::simple(
+                        format!("unread-inbox:{name}"),
+                        None,
+                        body,
+                        format!("seat {name} has {count} unread note(s) since {stamp}"),
+                    )
                 });
             }
         }

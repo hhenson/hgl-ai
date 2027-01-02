@@ -2,10 +2,11 @@
 //! The vendor file layout and handover levels await #2450 on the real CLI.
 mod transaction;
 
-use super::{auth, kept};
+use super::auth;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use hgl_ai_kit::adaptor::{
     binding::{Binding, model_ok},
+    kept,
     login::{self, private_dir},
     stamp::sha256_hex,
 };
@@ -559,7 +560,8 @@ pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'s
 /// Agy uses HOME for both login and sessions (#2453). Only fixed files
 /// under the original home can supply the login. Never follow a changed link.
 /// Unlink a regular file the CLI wrote in the binding; refuse anything else.
-pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()> {
+/// Returns the native regular login files outside `dir` that the run has to read.
+pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<Vec<PathBuf>> {
     let native = home.join(auth::NATIVE);
     if !auth::safe_login(&native) {
         return Err(io::Error::other("unsafe native login"));
@@ -568,7 +570,11 @@ pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()
 }
 
 /// `link_login` on the pinned login directory `target`.
-fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::Result<()> {
+fn relink(
+    native: &Path,
+    target: Option<&OwnedFd>,
+    token: Option<&str>,
+) -> io::Result<Vec<PathBuf>> {
     use rustix::fs::{AtFlags, symlinkat, unlinkat};
     let alias = token == Some(auth::LEGACY) && auth::migration_alias(native);
     let session = token == Some(auth::UNIFIED);
@@ -583,6 +589,7 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
             "the login's session file is gone, try again",
         ));
     }
+    let mut files = Vec::new();
     for name in auth::AGY_TOKEN_FILES.into_iter().chain([auth::SIDECAR]) {
         let src = native.join(name);
         let wanted = Some(name) == token
@@ -595,8 +602,11 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
         } else {
             &src
         };
-        if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
-            return Err(io::Error::other("unsafe login file"));
+        if wanted && link.is_absolute() {
+            if !src.symlink_metadata()?.is_file() {
+                return Err(io::Error::other("unsafe login file"));
+            }
+            files.push(src.clone());
         }
         match binding_link(target, native, name)? {
             Entry::Absent => {}
@@ -609,7 +619,7 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
             symlinkat(link, at, name)?;
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 fn open_session_file(file: &Path) -> io::Result<fs::File> {
@@ -2919,5 +2929,57 @@ mod tests {
             fs::remove_file(&swapped).unwrap();
             fs::rename(&aside, &swapped).unwrap();
         }
+    }
+
+    #[test]
+    fn link_login_returns_only_regular_native_login_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("home");
+        let native = home.join(auth::NATIVE);
+        private_dir(&native).unwrap();
+        let put = |name: &str| {
+            let p = native.join(name);
+            fs::write(&p, "fixture").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+        let unified = put(auth::UNIFIED);
+        let sidecar = put(auth::SIDECAR);
+        let dir = root.path().canonicalize().unwrap().join("binding");
+        private_dir(&dir.join(auth::NATIVE)).unwrap();
+
+        // Unified layout names both the unified token and its sidecar, also when already linked.
+        let expected = vec![unified.clone(), sidecar.clone()];
+        assert_eq!(
+            link_login(&home, &dir, Some(auth::UNIFIED)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            link_login(&home, &dir, Some(auth::UNIFIED)).unwrap(),
+            expected
+        );
+
+        // Migration alias: legacy link is binding-local; only the regular unified file is named.
+        symlink(auth::UNIFIED, native.join(auth::LEGACY)).unwrap();
+        assert_eq!(
+            link_login(&home, &dir, Some(auth::LEGACY)).unwrap(),
+            vec![unified.clone()]
+        );
+        assert_eq!(
+            link_login(&home, &dir, Some(auth::LEGACY)).unwrap(),
+            vec![unified]
+        );
+        fs::remove_file(native.join(auth::LEGACY)).unwrap();
+
+        // Plain legacy layout names only the legacy token.
+        let legacy = put(auth::LEGACY);
+        assert_eq!(
+            link_login(&home, &dir, Some(auth::LEGACY)).unwrap(),
+            vec![legacy]
+        );
+
+        // Clearing links names no files.
+        assert!(link_login(&home, &dir, None).unwrap().is_empty());
     }
 }

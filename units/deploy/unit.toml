@@ -3,7 +3,7 @@ job = "Rolls one proven unit at a time and restores its previous build on failur
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 commands = ["deploy", "restart"]
 provides = [
-  "doc.deploy.set.v1", "doc.deploy.host.v1", "evt.deploy.rolled.v1",
+  "doc.deploy.set.v1", "doc.deploy.host.v1", "doc.deploy.unit.v1", "evt.deploy.rolled.v1",
   "evt.deploy.rolled_back.v1", "req.deploy.roll.v1", "override.deploy.v1"
 ]
 consumes = [
