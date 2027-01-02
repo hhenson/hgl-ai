@@ -26,6 +26,15 @@
         "body": {"$ref": "evt.builder.compiled.v1.schema.json"}
       },
       "required": ["env", "body"]
+    },
+    "publish_bound": {
+      "description": "EVT stream creation time and last sequence observed immediately before persisting this record and attempting first publication. Allows recovery to prove original publication across an expired prefix while (after, seq] stays intact. If present on the receipt's EVT stream, readers require receipt seq strictly greater than after.",
+      "type": "object",
+      "properties": {
+        "created": {"$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"},
+        "after": {"$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/after"}
+      },
+      "required": ["created", "after"]
     }
   },
   "required": ["request", "event"]

@@ -1992,9 +1992,15 @@ tip, last PR and its task as for a train build. Use the ordinary build
 acceptance reply with the id. Save the request before sending. Keep one
 id per job across placement and redelivery, refuse conflicting reuse.
 Publish `evt.builder.progress.v1` under the job id during compilation.
-Persist `doc.builder.compile.v1` by id before publishing its exact
-`evt.builder.compiled.v1`. Recover publication with the same event id.
-State clears progress for that job on every compiled outcome.
+Before publishing `evt.builder.compiled.v1`, read EVT stream state and
+persist create-only `doc.builder.compile.v1` by job id with a fresh,
+unique `event.env.id` and `publish_bound` (`created`, `after`). After
+publishing the exact stored event, write create-only
+`doc.builder.compile-receipt.v1` at
+`doc.builder.compile-receipt.<event_id>` for every outcome (`pass`,
+`fail` and `not-run`). Recover publication and receipt creation as under
+First-publication receipt below. State clears progress for that job on
+every compiled outcome.
 Report the actual executed rows. A failed command ends in `fail`.
 After acceptance, `not-run` requires a reason and a `not_run_cause`.
 
@@ -2007,6 +2013,66 @@ Only `invalid-request` stops and alarms. For either other cause the
 lander may ask again with a fresh id. Only a complete pass carries proof.
 No tester starts or issues a verdict for this event. Neither a kept gate
 nor a named program request can use this record.
+
+### First-publication receipt
+
+`doc.builder.compile-receipt.v1` (key `doc.builder.compile-receipt.<event_id>`)
+durably ties each `evt.builder.compiled.v1` event and job to its original
+EVT sequence across EVT retention gaps (#8726). Together with create-only
+`doc.builder.compile.<job_id>`, it enforces a one-to-one mapping between
+`job_id` and `event_id`.
+
+- **Writer:** only the executing builder (`builder.<host>`, matching
+  `doc.builder.compile.<job_id>` `event.body.host` and `event.env.sender`).
+  Write create-only (`doc_create`), once; never update or delete.
+- **Readers:** the Forge receiver verifies the receipt directly from
+  `KV_doc_builder` under the bound `KV_doc_builder` stream identity; the
+  builder checks it before recovery; the lander may read it before citing
+  a compile pass (skipping replays and replacing `unproved` jobs with a
+  fresh job id). No change to `hub.toml` is needed: builder already writes
+  `doc.builder.>` and reads `EVT`, receiver already reads `KV_doc_builder`
+  and `EVT` by sequence, and lander gains read access via `unit.toml`.
+- **Normal write:** after publishing the exact stored event and obtaining
+  EVT place `seq`, verify `EVT` stream `created == publish_bound.created`,
+  `seq > publish_bound.after`, intact coverage of `(publish_bound.after, seq]`
+  (no expiry past `after + 1` and no interior deletions), and exact stored
+  event match if `duplicate` is true. If EVT was recreated between persist
+  and publish, certify `seq` on the new stream only when `duplicate` is
+  false, the stored event matches at `seq`, and `[1, seq]` is intact with
+  no earlier copy of `event_id` or `job_id`. Then create the receipt with
+  `status: "proved"`, `job_id`, `event_id`, `host`, `compile_rev`,
+  `evt_created` and `seq`. On `Conflict`, accept only an identical existing
+  receipt for that job and event.
+- **Lost-receipt recovery:** when `doc.builder.compile.<job_id>` exists
+  without a receipt (for example, crash after publication and before
+  receipt creation), check `doc.builder.compile-receipt.<event_id>` first;
+  if present, verify matching `(job_id, event_id, host, compile_rev)` and
+  stop without overwriting or republishing. Otherwise take `floor` from
+  `publish_bound` (`after` on `created`), or `0` on the current EVT stream
+  for a legacy record without `publish_bound`. Retry on transient hub
+  errors without writing a receipt. Inspect EVT stream state and coverage
+  for `(floor, tail]`:
+  1. If `EVT` matches the target stream (`created` matches when
+     `publish_bound` is present) and `first_seq <= floor + 1`, scan
+     `evt.builder.compiled` from `floor + 1` through `tail` in ascending
+     order while checking for interior deletions. If `env.id == event_id`
+     or `body.job.id == job_id` is found at earliest sequence `S` with
+     `(floor, S]` intact, verify the event at `S` matches the stored
+     event (refuse and alarm on conflict) and create the `proved` receipt
+     at `S` without republishing. If the scan reaches `tail` with no
+     match and `(floor, tail]` intact, publish the stored event with the
+     same `env.id`, inspect `(tail, S]` for any earlier copy, verify
+     intact coverage from `floor` through the earliest match `S_orig`
+     (`S_orig > floor`, or intact `[1, S_orig]` with `duplicate == false`
+     if EVT was recreated) and exact stored event match at `S_orig`, and
+     create the `proved` receipt at `S_orig`.
+  2. Otherwise—if EVT was recreated away from `publish_bound.created`,
+     `first_seq > floor + 1`, or an interior deletion precedes any
+     verified match—original publication is permanently unprovable.
+     Create the receipt with `status: "unproved"` and a concise `reason`;
+     never certify a later or replayed position as `proved`. Only after
+     the `unproved` receipt is durable may recovery republish the saved
+     event with the same `env.id` if needed to clear state progress.
 
 ### Receiver and recovery
 
@@ -2030,8 +2096,40 @@ Replace only the full gate proof as follows.
   Bind `evt.builder.compiled` in addition to the v7 subjects and each
   exact `$KV.doc_builder.compile.<id>` revision. Read distinct original
   EVT places through the bound. Verify subject, version, proved builder
-  identity for the host, envelope, matching stored event and lander
-  request, and unique job ids. Refuse later conflicting work.
+  identity for the host, envelope, immutable create-only
+  `doc.builder.compile.<id>` matching the stored event and lander request,
+  and unique job and event ids.
+- Verify each cited place `C` against `doc.builder.compile-receipt.<event_id>`
+  in `KV_doc_builder` under the bound `KV_doc_builder` stream identity,
+  rechecking under the Forge landing locks. Require a create-only PUT
+  with no later revision or deletion, valid `doc.builder.compile-receipt.v1`,
+  `status: "proved"`, matching `job_id`, `event_id`, `host`,
+  `compile_rev` equal to the bound `$KV.doc_builder.compile.<id>` revision,
+  `evt_created` equal to the bound `EVT` stream `created`, and `seq == C`.
+  If `doc.builder.compile.<id>` carries `publish_bound` on the same EVT
+  stream, require `seq > publish_bound.after`. Refuse missing, modified,
+  deleted, `unproved`, mismatched or conflicting receipts, and refuse if
+  any retained event in `[first_seq, C)` shares `event_id` or `job_id`.
+- An expired prefix (`first_seq <= C`) or interior deletion strictly
+  before `C` does not refuse a fresh job whose receipt proves `seq == C`.
+  Require continuous intact EVT coverage (no expiry past `C`, no interior
+  deletions, no stream recreation) across `[C, bound.after]` and through
+  the locked tail `T` in Last check: refuse any gap that may conceal
+  superseding work. Within `(C, bound.after]`, allow an exact identical
+  replay of a cited pass (`env.fixed()` and `body` equal) and refuse any
+  conflicting reuse of `event_id` or `job_id`. Refuse any other
+  conflicting or superseding `evt.builder.compiled` in `(C, bound.after]`
+  unless an immutable `proved` receipt and matching immutable
+  `doc.builder.compile.<job_id>` prove it is an exact identical replay of
+  an event originally published on the same `evt_created` strictly before
+  `C`. A replay can never become the original: for an expired pass at 5
+  (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`), a
+  failure at 7 and an identical replay at 9
+  (`landing-attempt.v8.examples/reader-bad/replay-after-failure.json`),
+  citing 9 is refused because the receipt fixes the original at 5 (and if
+  the receipt was lost before 5 expired, `ok/unproved-coverage-lost.json`
+  or an absent receipt also refuses 9). Citing 5 is refused because 5 is
+  unretained and 7 supersedes it.
 - Match all routing and job fields including base, tip, Git tree, pair
   (write `aarch64` as `arm64` in the mark), recipe revision and purpose.
   Require pass with exactly the expected ordered passing rows. Reject
@@ -2040,7 +2138,10 @@ Replace only the full gate proof as follows.
   the exact final inputs. Never interpret an older mark as compile.
 
 Deploy hub rights, the same kit command list to all three participants,
-builder support, the state reader for `evt.builder.compiled`, the receiver
-and all mark and recovery readers before enabling writers and rules.
-Refuse unsupported versions and missing evidence. Never fall back to a
-weaker gate.
+the Forge receiver reader for `doc.builder.compile-receipt.v1`, builder
+support writing `publish_bound` and `doc.builder.compile-receipt.v1`
+(including lost-receipt recovery), the state reader for
+`evt.builder.compiled`, and all mark and recovery readers in separate
+changes before enabling `landing-attempt.v8` writers and `compile` rules
+on affected hubs. Refuse unsupported versions, unproved positions and
+missing evidence. Never fall back to a weaker gate.
