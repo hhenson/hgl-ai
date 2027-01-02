@@ -77,20 +77,42 @@ pub fn tests_file(repo: &str, unit: &str, staged: &Staged) -> String {
 }
 
 pub fn tests_file_at(repo: &str, unit: &str, main: &str, merge: &str) -> String {
+    tests_file_in(repo, unit, false, main, merge)
+}
+
+pub(crate) fn tests_file_in(
+    repo: &str,
+    unit: &str,
+    is_lib: bool,
+    main: &str,
+    merge: &str,
+) -> String {
     match unit {
         REPOSITORY => format!("{merge}:tests.toml"),
         KIT | CONTRACTS => format!("{main}:units/builder/plans/{repo}/{unit}/tests.toml"),
+        unit if is_lib => format!("{merge}:libs/{unit}/tests.toml"),
         unit => format!("{merge}:units/{unit}/tests.toml"),
     }
 }
 
+/// Where a target's own build recipe lives on `main`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnDir {
+    Unit,
+    Lib,
+    Reviewed,
+}
+
 /// The directory of a target's build recipe on `main`, which is the root for
-/// [REPOSITORY]. `own`: `main` has the unit. Another has a reviewed plan, as an area has.
-pub(crate) fn recipe_dir(repo: &str, unit: &str, own: bool) -> String {
+/// [REPOSITORY].
+pub(crate) fn recipe_dir_in(repo: &str, unit: &str, own: OwnDir) -> String {
     match unit {
         REPOSITORY => String::new(),
-        unit if own => format!("units/{unit}/"),
-        unit => format!("units/builder/plans/{repo}/{unit}/"),
+        unit => match own {
+            OwnDir::Unit => format!("units/{unit}/"),
+            OwnDir::Lib => format!("libs/{unit}/"),
+            OwnDir::Reviewed => format!("units/builder/plans/{repo}/{unit}/"),
+        },
     }
 }
 
@@ -131,6 +153,27 @@ pub fn scope(unit: &str, rows: &Value) -> Vec<String> {
     }
 }
 
+/// The paths that a change of `chosen` can have (`tier::check_scope`), including
+/// `libs/<name>/` for a library and any provider `libs/<provider>/lib.toml` whose
+/// `users` list the change updates.
+pub(crate) fn scope_of(chosen: &Chosen, rows: &Value) -> Vec<String> {
+    if !is_unit(&chosen.primary) {
+        return scope(&chosen.primary, rows);
+    }
+    let own = if chosen.is_library {
+        format!("libs/{}/", chosen.primary)
+    } else {
+        format!("units/{}/", chosen.primary)
+    };
+    let providers = chosen
+        .lib_users
+        .iter()
+        .map(|lib| format!("libs/{lib}/lib.toml"));
+    let mut all: Vec<_> = [own].into_iter().chain(providers).collect();
+    all.sort();
+    all
+}
+
 fn kit_dependency(path: &str) -> bool {
     matches!(path, "kit/Cargo.toml" | "kit/Cargo.lock")
 }
@@ -139,6 +182,22 @@ fn unit_lock(path: &str) -> bool {
     path.strip_prefix("units/")
         .and_then(|rest| rest.strip_suffix("/Cargo.lock"))
         .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
+}
+
+/// If `path` is `libs/<name>/lib.toml` for a single-segment `<name>`, return `<name>`.
+pub(crate) fn lib_manifest(path: &str) -> Option<&str> {
+    path.strip_prefix("libs/")
+        .and_then(|rest| rest.strip_suffix("/lib.toml"))
+        .filter(|lib| !lib.is_empty() && !lib.contains('/'))
+}
+
+/// The primary target chosen for a change, whether it lives under `libs/`, and any
+/// provider libraries whose `libs/<name>/lib.toml` alone was touched beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Chosen {
+    pub primary: String,
+    pub is_library: bool,
+    pub lib_users: BTreeSet<String>,
 }
 
 /// The kit's dependencies, with the locks of the units that have them
@@ -167,7 +226,20 @@ pub fn units(paths: &BTreeSet<String>) -> BTreeSet<String> {
 /// One change, one target (V6). The owner's rows choose it, never the change.
 /// What else it has to prove is `required::targets`.
 /// A fault of the settings leaves the ask waiting: they are read at each look.
+#[cfg(test)]
 pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<String> {
+    choose(repo, rows, paths).map(|c| c.primary)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Owner<'a> {
+    Unit(&'a str),
+    Lib(&'a str),
+    Area(&'a str),
+    Repository,
+}
+
+pub(crate) fn choose(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Chosen> {
     if rows.as_object().is_none_or(|rows| rows.is_empty()) {
         let why = format!(
             "the landing settings have no unit for this repository: set \
@@ -186,16 +258,29 @@ pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Str
         })
     };
     let refresh = refresh(paths);
-    let mut units = BTreeSet::new();
+    let mut owners = BTreeSet::new();
+    let mut lib_manifests = BTreeSet::new();
     for path in paths {
-        let unit = match path.split_once('/') {
+        let owner = match path.split_once('/') {
             _ if whole => None,
             Some(("units", rest)) => match rest.split_once('/') {
                 Some((unit, _)) if !is_unit(unit) => {
                     return Err(blocked(format!("units/{unit}/ has a reserved name")));
                 }
-                Some(_) if refresh => Some(KIT),
-                unit => unit.map(|(unit, _)| unit),
+                Some(_) if refresh => Some(Owner::Area(KIT)),
+                Some((unit, _)) => Some(Owner::Unit(unit)),
+                None => None,
+            },
+            Some(("libs", rest)) => match rest.split_once('/') {
+                Some((lib, _)) if !is_unit(lib) => {
+                    return Err(blocked(format!("libs/{lib}/ has a reserved name")));
+                }
+                Some((lib, "lib.toml")) => {
+                    lib_manifests.insert(lib);
+                    continue;
+                }
+                Some((lib, _)) => Some(Owner::Lib(lib)),
+                None => None,
             },
             Some((area, _)) if is_area(area) => {
                 // The owner opens it, once its builds and tests are served.
@@ -205,22 +290,67 @@ pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Str
                     );
                     return Err(blocked(why));
                 }
-                Some(area)
+                Some(Owner::Area(area))
             }
             _ => None,
         };
-        units.insert(match unit {
-            Some(unit) => unit,
-            None if covered(path) => REPOSITORY,
+        owners.insert(match owner {
+            Some(owner) => owner,
+            None if covered(path) => Owner::Repository,
             None => return Err(blocked(format!("no gate covers {path}"))),
         });
     }
-    let mut units = units.into_iter();
-    let unit = units.next().context("the change touches no path")?;
-    if units.next().is_some() {
+    // A library that also touched non-`lib.toml` files is already in `owners`.
+    let mut lib_only: BTreeSet<&str> = lib_manifests
+        .into_iter()
+        .filter(|lib| !owners.contains(&Owner::Lib(lib)))
+        .collect();
+    if owners.is_empty() {
+        let mut libs = lib_only.into_iter();
+        let lib = libs.next().context("the change touches no path")?;
+        if libs.next().is_some() {
+            return Err(blocked("the change crosses units"));
+        }
+        return Ok(Chosen {
+            primary: lib.into(),
+            is_library: true,
+            lib_users: BTreeSet::new(),
+        });
+    }
+    let mut owners = owners.into_iter();
+    let first = owners.next().expect("non-empty owners");
+    if owners.next().is_some() {
         return Err(blocked("the change crosses units"));
     }
-    Ok(unit.into())
+    let (primary, is_library) = match first {
+        Owner::Unit(unit) => {
+            if lib_only.contains(unit) {
+                return Err(blocked("the change crosses units"));
+            }
+            (unit, false)
+        }
+        Owner::Lib(lib) => {
+            lib_only.remove(lib);
+            (lib, true)
+        }
+        Owner::Area(area) => {
+            if !lib_only.is_empty() {
+                return Err(blocked("the change crosses units"));
+            }
+            (area, false)
+        }
+        Owner::Repository => {
+            if !lib_only.is_empty() {
+                return Err(blocked("the change crosses units"));
+            }
+            (REPOSITORY, false)
+        }
+    };
+    Ok(Chosen {
+        primary: primary.into(),
+        is_library,
+        lib_users: lib_only.into_iter().map(String::from).collect(),
+    })
 }
 
 /// As the tester names the recipe it ran (units/tester/src/lane.rs `digest`).

@@ -113,6 +113,8 @@ impl TrainGate {
             ensure!(
                 if changed.unit == plan::KIT {
                     !other.is_empty() && other.iter().all(|u| plan::is_unit(&u.unit))
+                } else if plan::is_unit(&changed.unit) {
+                    other.iter().all(|u| plan::is_unit(&u.unit))
                 } else {
                     other.is_empty()
                 },
@@ -328,6 +330,12 @@ impl Record {
             .chain([Some(&self.unit)])
     }
 
+    fn member_units_with_kind(&self) -> impl Iterator<Item = (Option<&GateUnit>, bool)> {
+        self.prefix()
+            .map(|p| (p.unit.as_ref(), p.library))
+            .chain([(Some(&self.unit), self.library)])
+    }
+
     pub(super) fn matches_units(&self, gate: &TrainGate) -> bool {
         if !gate.unit_train() {
             return gate.platforms == self.unit.platforms;
@@ -341,13 +349,13 @@ impl Record {
     pub(super) async fn verify_units(&self, remote: &Remotes, saved: &SavedTrain) -> Result<()> {
         let train = &saved.attempt;
         if train.land.gate.is_some() || saved.stack || !train.needs_gate() {
-            for ((base, m), unit) in train.steps().zip(self.member_units()) {
+            for ((base, m), (unit, library)) in train.steps().zip(self.member_units_with_kind()) {
                 let files =
                     crate::evidence::carry::files(&remote.ws, base, &m.merge, false).await?;
                 if saved.stack {
                     let names = plan::units(&files);
                     ensure!(
-                        names.len() == 1 && names.contains(&self.unit.unit),
+                        !library && names.len() == 1 && names.contains(&self.unit.unit),
                         "wrong stack unit for #{}",
                         m.pr
                     );
@@ -358,13 +366,15 @@ impl Record {
                     landed::check_deployment(
                         m.pr,
                         &names,
-                        unit.filter(|u| plan::is_unit(&u.unit)),
+                        unit.filter(|u| !library && plan::is_unit(&u.unit)),
                     )?;
                     continue;
                 }
                 let actual = landed::changed(train, &files)?.context("missing gate")?;
                 ensure!(
-                    actual.iter().eq(unit.filter(|u| plan::is_unit(&u.unit))),
+                    actual
+                        .iter()
+                        .eq(unit.filter(|u| !library && plan::is_unit(&u.unit))),
                     "wrong saved deployment for #{}",
                     m.pr
                 );
