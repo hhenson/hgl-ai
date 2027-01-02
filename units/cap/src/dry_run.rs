@@ -114,7 +114,6 @@ pub fn method_from_probe(probe: &MethodProbe) -> (Method, String) {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn admission_from_inputs(
     mem_bytes: u64,
     host_file: Option<&Path>,
@@ -226,14 +225,89 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
     admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
+    use crate::host::{self, MacOsDecision};
+
+    if std::env::var_os(crate::POOLED_ENV).is_some() {
+        return AdmissionPlan {
+            mode: "exempt",
+            counted_bytes: None,
+            total_bytes: None,
+            needed_available_bytes: None,
+            detail: Some("HGL_AI_STEP_POOLED is set; no host share needed".into()),
+        };
+    }
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let share = std::env::var(crate::SHARE_ENV).ok();
+    let dir = match host::macos_decision(
+        false,
+        host::shares_dir(file.as_deref()),
+        host::confined(),
+        host::confined_in,
+        host::sandbox_admission(),
+        share.as_deref(),
+    ) {
+        MacOsDecision::Pooled => {
+            return AdmissionPlan {
+                mode: "exempt",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some("HGL_AI_STEP_POOLED is set; no host share needed".into()),
+            };
+        }
+        MacOsDecision::Unset => {
+            return AdmissionPlan {
+                mode: "none",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some("cap.shares_dir is not set".into()),
+            };
+        }
+        MacOsDecision::InsideSandbox => {
+            return AdmissionPlan {
+                mode: "inside-sandbox",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some("inside an admitted outer cap's sandbox".into()),
+            };
+        }
+        MacOsDecision::SandboxRefused(why) => {
+            return AdmissionPlan {
+                mode: "sandbox-refused",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some(why),
+            };
+        }
+        MacOsDecision::Invalid(why) => {
+            return AdmissionPlan {
+                mode: "share",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some(format!("invalid cap.shares_dir: {why}")),
+            };
+        }
+        MacOsDecision::Active(dir) => dir,
+    };
+    let nested = host::preview_nested_in(&dir, share.as_deref(), None);
+    let ram = host::host_ram().ok();
+    admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn inspect_admission(_mem_bytes: u64) -> AdmissionPlan {
     AdmissionPlan {
         mode: "none",
         counted_bytes: None,
         total_bytes: None,
         needed_available_bytes: None,
-        detail: Some("host-wide admission is Linux-only".into()),
+        detail: Some("host-wide admission is not available on this platform".into()),
     }
 }
 
@@ -930,7 +1004,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn admission_preview_uses_admission_settings_reader_and_accurate_loose_wording() {
         use crate::host::PreviewNested;

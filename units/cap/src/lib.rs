@@ -3,7 +3,6 @@ mod cpu;
 mod draining;
 pub mod dry_run;
 pub mod health;
-#[cfg(target_os = "linux")]
 pub mod host;
 mod lines;
 pub use lines::SoftLimits;
@@ -2604,13 +2603,11 @@ fn take_signals(flags: &AtomicU32) -> Vec<libc::c_int> {
 }
 
 /// Whether a signal to stop came and was not yet forwarded.
-#[cfg(target_os = "linux")]
 fn signalled() -> bool {
     RECEIVED.load(Ordering::SeqCst) != 0
 }
 
 /// Holds the handlers of [`catch_signals`].
-#[cfg(target_os = "linux")]
 #[must_use]
 pub struct Signals {
     _forwarding: Forwarding,
@@ -2619,7 +2616,6 @@ pub struct Signals {
 /// Catch INT, TERM and HUP before the command starts: one that comes meanwhile ends the
 /// wait for the host, or is forwarded to the command by [`run_command`]. A caller may start
 /// cap with TERM ignored, so the default action would not do.
-#[cfg(target_os = "linux")]
 pub fn catch_signals() -> Signals {
     Signals {
         _forwarding: Forwarding::install(),

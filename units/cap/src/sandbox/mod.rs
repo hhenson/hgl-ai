@@ -812,6 +812,11 @@ impl Launch {
         Ok(Some(launch))
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn set_admission(&mut self, state: crate::host::SandboxAdmission) {
+        self.launch.mark_admission(state);
+    }
+
     pub fn command(&self, program: &Path) -> io::Result<Command> {
         #[cfg(target_os = "linux")]
         {
