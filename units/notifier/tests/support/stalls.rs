@@ -3199,9 +3199,34 @@ async fn wait_overdue_v10_uses_event_key_and_formats_causes() {
     let (ledger, _) = stall::load(&fleet.notifier()).await.unwrap();
     assert!(ledger.active.contains_key("disk:custom:host-a"));
 
-    // Additional wait_overdue reader checks: mismatched item key, empty owed_by, bad timestamps.
+    // Whitespace/control-only `way` is omitted rather than emitting a trailing `To go on: `.
+    let mut blank_way = v10_example("wait-overdue-late", "wo-blank-way");
+    blank_way["body"]["key"] = json!("wait:coordinator:task.demo.99");
+    blank_way["body"]["item"] = json!({ "task": { "repo": "demo", "issue": 99 } });
+    blank_way["body"]["way"] = json!(" \t\r\n\u{7}");
+    fleet.inject_stall(&blank_way);
+    assert_eq!(handled(&mut up, "wo-blank-way").await, Handled::Done);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert!(!sent.title.contains("To go on:"), "{}", sent.title);
+
+    // Unknown open-list item kind is accepted and formatted as "other".
+    let mut open_item = v10_example("wait-overdue-unnamed", "wo-open-item");
+    open_item["body"]["key"] = json!("wait:coordinator:custom.1");
+    open_item["body"]["item"] = json!({ "custom": { "id": "1" } });
+    fleet.inject_stall(&open_item);
+    assert_eq!(handled(&mut up, "wo-open-item").await, Handled::Done);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "stall: other (coordinator) has no wait record since 20270102T113000Z"
+    );
+
+    // Additional wait_overdue reader checks: mismatched item key, invalid key_token on a known
+    // item kind, empty owed_by, bad timestamps.
     let mut bad_item_key = v10_example("wait-overdue-late", "wo-bad-item-key");
     bad_item_key["body"]["key"] = json!("wait:coordinator:task.demo.99");
+    let mut bad_token = v10_example("wait-overdue-message-operator", "wo-bad-token");
+    bad_token["body"]["item"] = json!({ "message": { "id": "_".repeat(120) } });
     let mut bad_owed = v10_example("wait-overdue-late", "wo-bad-owed");
     bad_owed["body"]["owed_by"] = json!({});
     let mut bad_since = v10_example("wait-overdue-unnamed", "wo-bad-since");
@@ -3210,6 +3235,7 @@ async fn wait_overdue_v10_uses_event_key_and_formats_causes() {
     bad_until["body"]["until"] = json!("20271399T000000Z");
     for (id, event) in [
         ("wo-bad-item-key", bad_item_key),
+        ("wo-bad-token", bad_token),
         ("wo-bad-owed", bad_owed),
         ("wo-bad-since", bad_since),
         ("wo-bad-until", bad_until),
@@ -3218,6 +3244,116 @@ async fn wait_overdue_v10_uses_event_key_and_formats_causes() {
         let outcome = handled(&mut up, id).await;
         assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
     }
+}
+
+/// Under v10 keys, `disk` (`disk:<host>`) shares one key across `low` and `critical`, and
+/// `ready_stalled` (`ready-stalled:<repo>#<pr>:<head>:<on>`) shares one key across distinct
+/// `since` waits. Escalating disk level or reopening `ready_stalled` with a new `since` inside
+/// backoff must push immediately, update `StateTarget`, and stay active across `watch` ticks.
+#[tokio::test]
+async fn v10_disk_escalation_and_ready_stalled_reopen_push_and_stay_active() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet
+        .set_state_doc("doc.state.host.host-a", host_doc("host-a", 31, 20))
+        .await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "landing", "since": "20261218T203000Z" })),
+            ),
+        )
+        .await;
+    let mut up = fleet.start().await;
+
+    // Initial v10 `disk` (`low`, key `disk:host-a`) and `ready_stalled` push immediately.
+    let disk_low = v10_example("disk", "v10-disk-low");
+    fleet.inject_stall(&disk_low);
+    assert_eq!(handled(&mut up, "v10-disk-low").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: host-a disk low (31 GB free, min 20 GB)"
+    );
+
+    let ready_1 = v10_example("ready-stalled-landing", "v10-ready-1");
+    fleet.inject_stall(&ready_1);
+    assert_eq!(handled(&mut up, "v10-ready-1").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+
+    // Within backoff (5 min later), host-a escalates to `critical` under the same `disk:host-a`
+    // key, and the PR re-opens landing with a newer `since` under the same `ready-stalled:...` key.
+    fleet.after(300);
+    fleet
+        .set_state_doc("doc.state.host.host-a", host_doc("host-a", 12, 20))
+        .await;
+    let mut disk_crit = disk_low.clone();
+    disk_crit["env"]["id"] = json!("v10-disk-crit");
+    disk_crit["body"]["level"] = json!("critical");
+    disk_crit["body"]["free_gb"] = json!(12);
+    fleet.inject_stall(&disk_crit);
+    assert_eq!(handled(&mut up, "v10-disk-crit").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: host-a disk critical (12 GB free, min 20 GB)"
+    );
+
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "landing", "since": "20261218T210000Z" })),
+            ),
+        )
+        .await;
+    let mut ready_2 = ready_1.clone();
+    ready_2["env"]["id"] = json!("v10-ready-2");
+    ready_2["body"]["since"] = json!("20261218T210000Z");
+    fleet.inject_stall(&ready_2);
+    assert_eq!(handled(&mut up, "v10-ready-2").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T210000Z"
+    );
+
+    // Next watch tick still inside backoff verifies live state and keeps BOTH stalls active
+    // rather than resolving them against stale `low` / old `since` targets.
+    fleet.after(300);
+    fleet.stall_tick("v10-tick-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "v10-tick-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    let (ledger, _) = stall::load(&fleet.notifier()).await.unwrap();
+    assert!(ledger.active.contains_key("disk:host-a"));
+    assert!(ledger.active.contains_key(
+        "ready-stalled:hgl-ai#2410:1f0d3c4b5a69788796a5b4c3d2e1f00112233445:landing"
+    ));
+
+    // Once backoff elapses, the watch tick reminds for the escalated `critical` disk and newer
+    // `ready_stalled` wait.
+    fleet.after(3600);
+    fleet.stall_tick("v10-tick-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "v10-tick-2").await, Handled::Done);
+    let mut reminders = vec![
+        fleet.attempts.recv().await.unwrap().title,
+        fleet.attempts.recv().await.unwrap().title,
+    ];
+    reminders.sort();
+    assert_eq!(
+        reminders,
+        [
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T210000Z",
+            "stall still open: host-a disk critical (12 GB free, min 20 GB)",
+        ]
+    );
 }
 
 fn v9_example(name: &str, id: &str) -> Value {

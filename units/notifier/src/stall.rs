@@ -584,7 +584,7 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
             else {
                 return Err("key does not match unit");
             };
-            if let Some(expected) = wait_item_key(item)
+            if let Some(expected) = wait_item_key(item)?
                 && rest != expected
             {
                 return Err("key does not match item");
@@ -771,6 +771,20 @@ fn has_new_gate_id(b: &Value, named_ids: &[String]) -> bool {
     !ids.is_empty() && ids.iter().any(|id| !named_ids.contains(id))
 }
 
+fn target_changed(b: &Value, target: &StateTarget) -> bool {
+    match (text(b, "kind"), target) {
+        ("disk", StateTarget::HostDisk { level, .. }) => {
+            let next = text(b, "level");
+            !next.is_empty() && next != level
+        }
+        ("ready_stalled", StateTarget::PrReady { since, .. }) => {
+            let next = text(b, "since");
+            !since.is_empty() && !next.is_empty() && next != since
+        }
+        _ => false,
+    }
+}
+
 /// Decide whether an incoming `evt.watcher.stall` should push an item to the owner.
 pub(crate) async fn decide(
     hub: &dyn Hub,
@@ -797,10 +811,15 @@ pub(crate) async fn decide(
             repeat: false,
             state_backed: false,
         },
-        Some(entry) if has_new_gate_id(&msg.body, &entry.named_ids) => Decision::Push {
-            repeat: false,
-            state_backed: entry.state_backed,
-        },
+        Some(entry)
+            if has_new_gate_id(&msg.body, &entry.named_ids)
+                || target_changed(&msg.body, &entry.target) =>
+        {
+            Decision::Push {
+                repeat: false,
+                state_backed: entry.state_backed,
+            }
+        }
         Some(entry) if entry.is_due(at, rules) => Decision::Push {
             repeat: true,
             state_backed: entry.state_backed,
@@ -2243,9 +2262,9 @@ pub(crate) fn suffix_for(b: &Value) -> Option<String> {
             let command = hgl_ai_kit::redact::redact(text(b, "command"));
             Some(format!("To go on: {command}"))
         }
-        WAIT_OVERDUE => b["way"].as_str().map(|way| {
+        WAIT_OVERDUE => b["way"].as_str().and_then(|way| {
             let way = shown(way, usize::MAX);
-            format!("To go on: {way}")
+            (!way.is_empty()).then(|| format!("To go on: {way}"))
         }),
         _ => None,
     }
@@ -2566,22 +2585,25 @@ fn detail(on: &str, b: &Value) -> String {
     }
 }
 
-fn wait_item_key(item: &serde_json::Map<String, Value>) -> Option<String> {
-    let (kind, v) = item.iter().next()?;
+fn wait_item_key(item: &serde_json::Map<String, Value>) -> Result<Option<String>, &'static str> {
+    let Some((kind, v)) = item.iter().next() else {
+        return Err("item must have one key");
+    };
+    let tok = |s: &str| key_token(s).map_err(|_| "item key token is invalid");
     match kind.as_str() {
-        "task" => Some(format!(
-            "task.{}.{}",
-            key_token(text(v, "repo")).ok()?,
-            v["issue"].as_u64()?
-        )),
-        "pull" => Some(format!(
-            "pull.{}.{}",
-            key_token(text(v, "repo")).ok()?,
-            v["pr"].as_u64()?
-        )),
-        "message" => Some(format!("message.{}", key_token(text(v, "id")).ok()?)),
-        "pass" => Some(format!("pass.{}", key_token(text(v, "repo")).ok()?)),
-        _ => None,
+        "task" => {
+            let repo = tok(text(v, "repo"))?;
+            let issue = v["issue"].as_u64().ok_or("item task issue is invalid")?;
+            Ok(Some(format!("task.{repo}.{issue}")))
+        }
+        "pull" => {
+            let repo = tok(text(v, "repo"))?;
+            let pr = v["pr"].as_u64().ok_or("item pull pr is invalid")?;
+            Ok(Some(format!("pull.{repo}.{pr}")))
+        }
+        "message" => Ok(Some(format!("message.{}", tok(text(v, "id"))?))),
+        "pass" => Ok(Some(format!("pass.{}", tok(text(v, "repo"))?))),
+        _ => Ok(None),
     }
 }
 
@@ -2917,11 +2939,11 @@ mod tests {
         assert_eq!(key(&with_key), "wait:coordinator:task.demo.12");
         let v10_disk = json!({
             "kind": "disk",
-            "key": "disk:host-a:critical",
+            "key": "disk:host-a",
             "host": "host-a",
             "level": "critical"
         });
-        assert_eq!(key(&v10_disk), "disk:host-a:critical");
+        assert_eq!(key(&v10_disk), "disk:host-a");
     }
 
     #[test]
