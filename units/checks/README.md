@@ -168,7 +168,7 @@ to gains a reference that leads to the changed schema.
 Below an existing `oneOf` it passes where nothing that applied to the same object could name
 the field before the change.
 
-`one-area.tsv` lists paths that may change together across areas.
+`one-area.tsv` lists paths that may change together across areas. The table is empty.
 Each tab-separated row requires a change to its first entry and permits only paths
 in that row. A trailing slash names a directory and all its contents.
 A change to `kit/Cargo.toml` or

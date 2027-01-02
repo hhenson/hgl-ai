@@ -1,3 +1,2 @@
 # Paths that may change together across areas, separated by tabs. The change must
 # touch the first entry and stay within the row. A trailing slash names a directory.
-units/install/	units/checks/one-area.tsv	units/checks/service-readers.tsv	units/checks/settings.tsv	units/checks/README.md	units/README.md
