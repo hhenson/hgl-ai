@@ -441,6 +441,19 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A list that changed names nothing twice, which the schema cannot hold. A stored repeat
+/// blocks no other change.
+fn no_repeat(list: &str, names: &Value, old: &Value) -> Result<()> {
+    if names == old {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    for name in rows(names).map(text) {
+        ensure!(seen.insert(name), "{list} names {name} twice");
+    }
+    Ok(())
+}
+
 /// The words on `repos` and `triage.repos` that the schema cannot hold (hgl-ai#4579). As
 /// with [`changed_rows`], a stored document that breaks one blocks no other change: a
 /// list is checked when it changes, and a pair when either of its lists does.
@@ -449,15 +462,8 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
     let moved = *repos != old["repos"];
     let triage = &doc["triage"]["repos"];
     let triage_moved = *triage != old["triage"]["repos"];
-    for (list, names, changed) in [
-        ("repos", repos, moved),
-        ("triage.repos", triage, triage_moved),
-    ] {
-        let mut seen = BTreeSet::new();
-        for name in rows(names).map(text).filter(|_| changed) {
-            ensure!(seen.insert(name), "{list} names {name} twice");
-        }
-    }
+    no_repeat("repos", repos, &old["repos"])?;
+    no_repeat("triage.repos", triage, &old["triage"]["repos"])?;
     let queue = &doc["queue_priority"];
     // Without `repos` no order is configured, and any name may have priority.
     let queue_checked = repos.is_array() && (moved || *queue != old["queue_priority"]);
@@ -473,6 +479,30 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The order of the hub store's two shares, which the schema cannot hold (hgl-ai#8418). A
+/// row that is absent has the watcher's default. As with [`changed_rows`], a stored pair in
+/// another order blocks no other change: the pair is checked when either row changes.
+fn hub_store_shares(doc: &Value, old: &Value) -> Result<()> {
+    const FIRST: &str = "hub_store_percent";
+    const CRITICAL: &str = "hub_store_critical_percent";
+    let (limits, stored) = (&doc["stall_limits"], &old["stall_limits"]);
+    if limits[FIRST] == stored[FIRST] && limits[CRITICAL] == stored[CRITICAL] {
+        return Ok(());
+    }
+    let share = |row: &str, default: u64| match limits[row].as_u64() {
+        Some(set) => (set, ""),
+        None => (default, ", the default"),
+    };
+    let (first, first_is) = share(FIRST, 70);
+    let (critical, critical_is) = share(CRITICAL, 90);
+    ensure!(
+        critical > first,
+        "stall_limits.{CRITICAL} ({critical}{critical_is}) must be above \
+         stall_limits.{FIRST} ({first}{first_is})"
+    );
     Ok(())
 }
 
@@ -657,6 +687,12 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
+    no_repeat(
+        "hosts.order",
+        &doc["hosts"]["order"],
+        &old["hosts"]["order"],
+    )?;
+    hub_store_shares(doc, old)?;
     no_new_fault("deputy", deputy_faults, doc, old)?;
     standing::check(doc, old)?;
     turn_programs::check(doc, old)?;

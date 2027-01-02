@@ -19,6 +19,7 @@ mod ahead;
 pub mod attempt;
 pub mod builds;
 mod closing;
+mod compile_plan;
 mod contract_read;
 pub mod count;
 pub mod evidence;

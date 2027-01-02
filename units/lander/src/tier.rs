@@ -505,16 +505,24 @@ impl Remotes {
 }
 
 /// The last place read. Include redeliveries even though only originals count.
-pub(crate) fn covered(events: &[Message], passed: &Passed) -> Option<u64> {
+pub(crate) fn covered<M: std::borrow::Borrow<Message>>(
+    events: &[M],
+    passed: &Passed,
+) -> Option<u64> {
     events
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|m| m.place.stream == hub::EVENTS)
         .map(|m| m.place.seq)
         .chain(passed.iter().map(|r| *r.end()))
         .max()
 }
 
-pub(crate) fn require_current(events: &[Message], passed: &Passed, position: u64) -> Result<()> {
+pub(crate) fn require_current<M: std::borrow::Borrow<Message>>(
+    events: &[M],
+    passed: &Passed,
+    position: u64,
+) -> Result<()> {
     ensure!(
         covered(events, passed) == Some(position),
         "landing evidence is not current"
