@@ -915,6 +915,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         }
         if matches!(host.role, Role::Build | Role::Seat) {
             checks.extend(mac::rows(&system, host, &s));
+            checks.push(mac::shares_row(host));
         }
         if host.role == Role::Seat {
             checks.extend(mac::seat_rows(&system, host, &s));

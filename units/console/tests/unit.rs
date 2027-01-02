@@ -1329,3 +1329,36 @@ async fn a_swept_prefix_key_is_dropped_and_the_source_becomes_ready() {
 async fn a_swept_last_prefix_key_clears_the_cache_and_marks_the_source_ready() {
     run_swept_prefix_race(false).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_wait_records_are_followed_masked_and_validated() {
+    const WAIT_OK: &str = "doc.coordinator.wait.task.demo.12";
+    const WAIT_BAD: &str = "doc.coordinator.wait.task.demo.13";
+    let page = Page::new();
+    let coordinator = page.hub.connect("coordinator");
+    let mut valid = example("common/wait.v1.examples/ok/task-owed-by-a-seat.json");
+    let secret = ["gh", "p_", "abcdefghijklmnop"].concat();
+    valid["says"] = json!(format!("Waiting with {secret}"));
+    let rev = coordinator.doc_create(WAIT_OK, valid).await.unwrap();
+    let invalid = example("common/wait.v1.examples/reader-bad/owed-by-two.json");
+    coordinator.doc_create(WAIT_BAD, invalid).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        assert!(!whole.to_string().contains(&secret));
+        assert_eq!(whole["docs"][WAIT_OK]["says"], "Waiting with [redacted]");
+        assert_eq!(whole["docs"][WAIT_OK]["on"], "review");
+        assert!(whole["docs"].get(WAIT_BAD).is_none());
+        let refused = whole["status"]["refused"].as_array().unwrap();
+        assert!(refused.iter().any(|v| v == WAIT_BAD), "{refused:?}");
+
+        coordinator.doc_delete(WAIT_OK, rev).await.unwrap();
+        let delta = reader
+            .until(|u| u["docs"].get(WAIT_OK) == Some(&Value::Null))
+            .await;
+        assert_eq!(delta["docs"][WAIT_OK], Value::Null);
+    })
+    .await;
+}

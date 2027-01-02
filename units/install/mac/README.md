@@ -93,7 +93,10 @@ separately. Never replace a running program with this procedure.
   They use the offline toolchain and `CARGO_HOME=$HOME/cargo`.
 
 Programs run without arguments. Use private `work/`, `logs/`, `cache/`,
-`credentials/` and seat `logins/` under HOME. Use `HGL_V3_ENDPOINT` for
+`credentials/` and seat `logins/` under HOME. Bootstrap also prepares
+`<parent>/cap-shares` (root-owned, mode 1770 for a shared role primary GID or
+1777 when they differ) for `cap` host-wide admission when `[cap] shares_dir` is
+configured. Use `HGL_V3_ENDPOINT` for
 the single Linux client endpoint (#2675 comment 96071). Supply fresh 0600
 kit credentials privately. Keep admin, operator and signing keys off the Mac.
 

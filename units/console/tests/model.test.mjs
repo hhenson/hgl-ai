@@ -2282,3 +2282,92 @@ test("triage handles missing, empty and malformed usage documents cleanly", () =
     "doc.usage.seat.control.triage": { days: [{ day: "", turns: 1 }, { day: "2026-12-24", turns: 0 }, null] },
   }), { keys: ["triage"], seats: [], days: [], total: null });
 });
+
+test("each open task takes its wait fields from doc.coordinator.wait.task.<key>, or reports none", () => {
+  const at = "20261223T100000Z";
+  const wait = (issue, more) => ({
+    [`doc.coordinator.wait.task.demo.${issue}`]: {
+      item: { task: { repo: "demo", issue } },
+      on: "landing",
+      says: "Waits for the lander to take the land ask",
+      owed_by: { unit: { name: "lander" } },
+      since: "20261223T095000Z",
+      until: "20261223T122000Z",
+      then: "retry",
+      tries: 1,
+      ...more,
+    },
+  });
+  const all = {
+    ...docs(
+      task(1, { name: "LANDING", since: at }, { round: 2 }),
+      task(2, { name: "BUILDING", since: at }),
+      task(3, { name: "REVIEWING", since: at }),
+      task(4, { name: "WAITING", for: "review", since: at }),
+      task(5, { name: "WAITING", for: "review", since: at }),
+      task(6, { name: "WAITING", for: "owner", since: at }),
+      task(7, { name: "WAITING", for: "hold", since: at }),
+      task(8, { name: "CODING", since: at }),
+      task(9, { name: "CODING", since: at }),
+      task(10, { name: "QUEUED", since: at }, { queue: { priority: false, created_at: "2026-12-20T00:00:00Z" } }),
+      task(11, { name: "QUEUED", since: at }),
+      task(12, { name: "DONE", since: at }, { landed: { place: 9 } }),
+    ),
+    ...wait(1, {}),
+    ...wait(2, { owed_by: { unit: { name: "builder", host: "host-b" } }, until: "20261223T113000Z", then: "alarm" }),
+    ...wait(3, { owed_by: { seat: { kind: "worker", role: "review", repo: "demo", issue: 3 } } }),
+    ...wait(4, { owed_by: { seat: { kind: "control", name: "architect" } } }),
+    ...wait(5, { owed_by: { seat: { kind: "topic", name: "designer", repo: "demo", issue: 5 } } }),
+    ...wait(6, { owed_by: { owner: {} } }),
+    ...wait(7, { owed_by: { operator: {} }, way: "hgl-ai land override skip evt-1 --reason TEXT" }),
+    ...wait(8, { owed_by: { forge: { name: "demo" } } }),
+  };
+
+  const view = model.tasks(all, STATUS, NOW);
+  const byName = Object.fromEntries([...view.active, ...view.queue, ...view.landed].map((r) => [r.name, r]));
+
+  // Task 1: unit debtor without host, not late, existing row.says (rounds) preserved.
+  assert.equal(byName["demo#1"].says, ", round\u00a02");
+  assert.deepEqual(byName["demo#1"].wait, {
+    says: "Waits for the lander to take the land ask",
+    owes: "lander",
+    since: "20261223T095000Z",
+    until: "20261223T122000Z",
+    then: "retry",
+    way: null,
+    late: false,
+    missing: false,
+  });
+
+  // Task 2: unit debtor with host, past until -> late.
+  assert.equal(byName["demo#2"].wait.owes, "builder on host-b");
+  assert.equal(byName["demo#2"].wait.then, "alarm");
+  assert.equal(byName["demo#2"].wait.late, true);
+
+  // Seat, owner, operator (with way) and unknown debtor kinds.
+  assert.equal(byName["demo#3"].wait.owes, "review-demo#3");
+  assert.equal(byName["demo#4"].wait.owes, "architect");
+  assert.equal(byName["demo#5"].wait.owes, "designer, topic demo#5");
+  assert.equal(byName["demo#6"].wait.owes, "owner");
+  assert.equal(byName["demo#7"].wait.owes, "operator");
+  assert.equal(byName["demo#7"].wait.way, "hgl-ai land override skip evt-1 --reason TEXT");
+  assert.equal(byName["demo#8"].wait.owes, "other");
+
+  // Open tasks (active or queued) without a wait record say so explicitly.
+  for (const name of ["demo#9", "demo#10"]) {
+    assert.deepEqual(byName[name].wait, {
+      says: "Nothing says what this task waits for",
+      owes: "",
+      since: null,
+      until: null,
+      then: null,
+      way: null,
+      late: false,
+      missing: true,
+    });
+  }
+
+  // Unready and ended tasks have no wait line.
+  assert.equal(model.task(all, "demo.11", STATUS, [], NOW).wait, null);
+  assert.equal(byName["demo#12"].wait, null);
+});
