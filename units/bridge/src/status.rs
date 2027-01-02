@@ -2958,6 +2958,9 @@ mod tests {
         );
     }
 
+    type StateHook =
+        Box<dyn FnMut(&str) -> futures::future::BoxFuture<'static, kit::hub::Result<()>> + Send>;
+
     /// The hub of `inner`, which counts what is asked of it, cannot read `unread`, and is
     /// away when the documents under `away` are listed.
     struct Counted {
@@ -2969,6 +2972,8 @@ mod tests {
         gets: Mutex<BTreeMap<String, usize>>,
         /// The reads of documents under way, and the most there were.
         now: Mutex<(usize, usize)>,
+        /// Optional hook run before `stream_state`.
+        on_state: Mutex<Option<StateHook>>,
     }
 
     impl Counted {
@@ -2988,7 +2993,12 @@ mod tests {
                 lists: Default::default(),
                 gets: Default::default(),
                 now: Default::default(),
+                on_state: Default::default(),
             }))
+        }
+
+        fn on_stream_state(&self, hook: StateHook) {
+            *self.on_state.lock().unwrap() = Some(hook);
         }
 
         /// The most reads of documents that were under way at once.
@@ -3024,6 +3034,10 @@ mod tests {
             self.inner.events_tail().await
         }
         async fn stream_state(&self, of: &str) -> kit::hub::Result<kit::hub::StreamState> {
+            let fut = self.on_state.lock().unwrap().as_mut().map(|hook| hook(of));
+            if let Some(fut) = fut {
+                fut.await?;
+            }
             self.inner.stream_state(of).await
         }
         async fn event_next(
@@ -3401,58 +3415,6 @@ mod tests {
     /// retry of another ask; status must drop the old index and see the running retry.
     #[tokio::test(start_paused = true)]
     async fn a_rebuilt_bucket_does_not_hide_a_running_retry_from_status() {
-        struct Rebuilt {
-            inner: Arc<dyn Hub>,
-            hub: kit::hub::memory::MemoryHub,
-            builder: Arc<dyn Hub>,
-            trigger: String,
-            replacement: Vec<(String, Value)>,
-            done: std::sync::atomic::AtomicBool,
-        }
-        #[async_trait::async_trait]
-        impl Reads for Rebuilt {
-            fn identity(&self) -> &str {
-                self.inner.identity()
-            }
-            fn host(&self) -> Option<&str> {
-                self.inner.host()
-            }
-            fn clock(&self) -> Arc<dyn Clock> {
-                self.inner.clock()
-            }
-            async fn fetch(&self, id: &str) -> kit::hub::Result<Option<Message>> {
-                self.inner.fetch(id).await
-            }
-            async fn events_tail(&self) -> kit::hub::Result<kit::Place> {
-                self.inner.events_tail().await
-            }
-            async fn stream_state(&self, of: &str) -> kit::hub::Result<kit::hub::StreamState> {
-                self.inner.stream_state(of).await
-            }
-            async fn event_next(
-                &self,
-                filters: &[String],
-                after: &kit::Place,
-                through: &kit::Place,
-            ) -> kit::hub::Result<kit::EventStep> {
-                self.inner.event_next(filters, after, through).await
-            }
-            async fn doc_keys(&self, prefix: &str) -> kit::hub::Result<Vec<String>> {
-                self.inner.doc_keys(prefix).await
-            }
-            async fn doc_get(&self, name: &str) -> kit::hub::Result<Option<Doc>> {
-                if name == self.trigger
-                    && !self.done.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    self.hub.remake_stream("KV_doc_builder");
-                    for (key, value) in &self.replacement {
-                        self.builder.doc_create(key, value.clone()).await?;
-                    }
-                }
-                self.inner.doc_get(name).await
-            }
-        }
-
         let rig = Rig::new().await;
         rig.alive("one").await;
         let reused = "20261217-000000-000099";
@@ -3503,24 +3465,132 @@ mod tests {
         )
         .await;
 
-        let hub = Arc::new(Scripted(Rebuilt {
-            inner: rig.p.connect("operator"),
-            hub: rig.p.hub.clone(),
-            builder: rig.p.connect(&rig.p.identity("builder")),
-            trigger: format!("{BUILDS}{first_b}"),
-            replacement: vec![
-                (format!("{BUILDS}{first_b}"), rec_b),
-                (format!("{BUILDS}{reused}"), retry_b),
-            ],
-            done: Default::default(),
-        }));
-        let done = rig.look_at(hub).await;
+        let hub = Counted::new(rig.p.connect("operator"), Vec::new());
+        let first_b_key = format!("{BUILDS}{first_b}");
+        let reused_key = format!("{BUILDS}{reused}");
+        // Gate 0 fires during A's initial listing; gate 1 fires when B reads first_b for
+        // its origin, after A has indexed and read the reused key under ask a-1.
+        let gates = [(); 2].map(|()| rig.p.hub.gate(&format!("get:{first_b_key}")));
+        let look = rig.look_at(hub.clone());
+        tokio::pin!(look);
+        let mut gates = gates.into_iter();
+        let first_gate = gates.next().unwrap();
+        tokio::select! {
+            _ = &mut look => panic!("missed first_b read during A's listing"),
+            () = first_gate.reached() => {}
+        }
+        first_gate.open();
+        let second_gate = gates.next().unwrap();
+        tokio::select! {
+            _ = &mut look => panic!("missed first_b read for B's origin"),
+            () = second_gate.reached() => {}
+        }
+        assert_eq!(
+            hub.0.gets_of(&reused_key),
+            2,
+            "reused key must be indexed and read under a-1 before rebuild"
+        );
+        rig.p.hub.remake_stream("KV_doc_builder");
+        rig.recorded(rec_b).await;
+        rig.recorded(retry_b).await;
+        second_gate.open();
+
+        let done = look.await;
+        assert!(hub.0.lists_of(BUILDS) >= 2);
+        assert!(
+            hub.0.gets_of(&reused_key) >= 3,
+            "reused key must be re-read after rebuild"
+        );
         assert_eq!(note(&done, "assign-42")["waits"], "wait");
         assert_eq!(note(&done, "other-42")["waits"], "wait");
         let text = text_of(&done, "other-42");
         assert!(
             !text.contains("which note assign-42 ends"),
             "running retry hidden by stale key map: {text}"
+        );
+        assert!(text.contains("If no reply comes"), "{text}");
+    }
+
+    /// An ordinary write forces `settled` to relist; a bucket restore between `settled`'s
+    /// first mark and `listed`'s mark can place a running attempt under the same key and ask.
+    /// `settled` must compare the relisted generation with the read generation and retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_bucket_restored_between_settled_and_relist_retries_same_key() {
+        let rig = Rig::new().await;
+        rig.alive("one").await;
+        let first_b = "20261217-000000-000042";
+        let stray = "20261217-000000-000098";
+        let seat_b = worker("impl", 42);
+        let (row_b, _, mut stopped_b) = scripted::build(&seat_b, "a-2", first_b);
+        stopped_b["status"] = json!("stopped");
+        let mut running_b = stopped_b.clone();
+        running_b["status"] = json!("running");
+        let (_, _, stray_rec) = scripted::build(&worker("impl", 99), "a-stray", stray);
+        rig.recorded(stopped_b).await;
+        rig.bound("impl", 42, "one", json!({ "asks": [row_b] }))
+            .await;
+        rig.sent(
+            "coordinator",
+            seat_b.clone(),
+            "assign-42",
+            task(42),
+            Draft::new("note.assign", json!({"text":"work"})),
+        )
+        .await;
+        rig.sent(
+            "coordinator",
+            seat_b,
+            "other-42",
+            task(42),
+            Draft::new("note.wakeup", json!({"text":"ping"})),
+        )
+        .await;
+
+        let hub = Counted::new(rig.p.connect("operator"), Vec::new());
+        let mem = rig.p.hub.clone();
+        let builder = rig.p.connect(&rig.p.identity("builder"));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let first_b_key = format!("{BUILDS}{first_b}");
+        let stray_key = format!("{BUILDS}{stray}");
+        hub.0.on_stream_state(Box::new(move |of| {
+            let n = if of == format!("{BUILDS}>") {
+                calls_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+            } else {
+                0
+            };
+            let mem = mem.clone();
+            let builder = builder.clone();
+            let first_b_key = first_b_key.clone();
+            let stray_key = stray_key.clone();
+            let stray_rec = stray_rec.clone();
+            let running_b = running_b.clone();
+            Box::pin(async move {
+                match n {
+                    // Before settled's first mark: ordinary write in the same bucket generation.
+                    2 => {
+                        builder.doc_create(&stray_key, stray_rec).await?;
+                    }
+                    // Before listed's mark during relist: restore bucket with running attempt
+                    // under the exact same key and ask.
+                    3 => {
+                        mem.remake_stream("KV_doc_builder");
+                        builder.doc_create(&first_b_key, running_b).await?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        }));
+
+        let done = rig.look_at(hub.clone()).await;
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+        assert_eq!(note(&done, "assign-42")["waits"], "wait");
+        assert_eq!(note(&done, "other-42")["waits"], "wait");
+        let text = text_of(&done, "other-42");
+        assert!(
+            !text.contains("which note assign-42 ends"),
+            "stale stopped record reused across restore: {text}"
         );
         assert!(text.contains("If no reply comes"), "{text}");
     }

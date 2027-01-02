@@ -82,11 +82,21 @@ struct State {
     users: Option<String>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Progress {
+    sizes_wait: Option<Time>,
+    quick_wait: Option<Time>,
+    quick_done: bool,
+}
+
 /// For health.
 #[derive(Clone)]
 struct Shown {
     state: Arc<Mutex<State>>,
     changed: watch::Sender<u64>,
+    #[cfg(test)]
+    progress: watch::Sender<Progress>,
 }
 
 impl Default for Shown {
@@ -95,11 +105,30 @@ impl Default for Shown {
         Self {
             state: Default::default(),
             changed,
+            #[cfg(test)]
+            progress: watch::channel(Progress::default()).0,
         }
     }
 }
 
 impl Shown {
+    #[cfg(test)]
+    fn sizes_wait(&self, until: Option<Time>) {
+        self.progress.send_modify(|p| p.sizes_wait = until);
+    }
+
+    #[cfg(test)]
+    fn quick_wait(&self, until: Option<Time>) {
+        self.progress.send_modify(|p| p.quick_wait = until);
+    }
+
+    #[cfg(test)]
+    fn quick_done(&self) {
+        self.progress.send_modify(|p| {
+            p.quick_wait = None;
+            p.quick_done = true;
+        });
+    }
     fn wrong(&self, why: impl Into<String>) {
         self.set(None, Some(why.into()));
     }
@@ -215,6 +244,11 @@ impl Room {
     fn changes(&self) -> watch::Receiver<u64> {
         self.shown.changed.subscribe()
     }
+
+    #[cfg(test)]
+    fn progress(&self) -> watch::Receiver<Progress> {
+        self.shown.progress.subscribe()
+    }
 }
 
 /// One event, which keeps its id until the hub has it.
@@ -245,13 +279,20 @@ impl Reporter {
     async fn hand_on_later(&self, tuning: &watch::Receiver<tuning::Effective>) {
         let clock = self.bus.hub.clock();
         while self.waits() {
-            clock.until(clock.now() + tuning::beat()).await;
+            let until = clock.now() + tuning::beat();
+            #[cfg(test)]
+            self.shown.quick_wait(Some(until));
+            clock.until(until).await;
+            #[cfg(test)]
+            self.shown.quick_wait(None);
             // The listing with the sizes can have told it meanwhile, as where tree is from
             // before the option.
             if self.waits() {
                 self.hand_on(tuning).await;
             }
         }
+        #[cfg(test)]
+        self.shown.quick_done();
     }
 
     async fn hand_on(&self, tuning: &watch::Receiver<tuning::Effective>) {
@@ -319,14 +360,19 @@ impl Reporter {
                 } else {
                     every
                 };
+                let until = ended + wait;
+                #[cfg(test)]
+                self.shown.sizes_wait(Some(until));
                 tokio::select! {
                     biased;
-                    () = clock.until(ended + wait) => break,
+                    () = clock.until(until) => break,
                     changed = tuning.changed() => if changed.is_err() {
                         return;
                     },
                 }
             }
+            #[cfg(test)]
+            self.shown.sizes_wait(None);
         }
     }
 

@@ -414,6 +414,16 @@ impl Kin {
     /// it. Within one [`snapshot`] the names are listed once too, and again only after a
     /// write ([`Self::settled`]).
     async fn listed(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
+        Ok(self.listed_marked(bus, of, kin).await?.0)
+    }
+
+    /// [`Self::listed`], together with the bucket creation time of the index it read from.
+    async fn listed_marked(
+        &self,
+        bus: &Bus,
+        of: &str,
+        kin: &str,
+    ) -> Result<(Vec<String>, Option<Time>)> {
         let kept = {
             let known = self.known.lock().unwrap();
             let index = known.of.get(of).filter(|_| known.once.is_some());
@@ -455,35 +465,49 @@ impl Kin {
             read?;
         }
         let known = self.known.lock().unwrap();
-        Ok(known.of.get(of).map(|i| i.of(kin)).unwrap_or_default())
+        let index = known.of.get(of);
+        let names = index.map(|i| i.of(kin)).unwrap_or_default();
+        let bucket = index.and_then(|i| i.mark.map(|(created, _)| created));
+        Ok((names, bucket))
     }
 
-    /// Within a [`snapshot`], after a look read the records `names` of `kin`: whether these
-    /// are all. Another attempt can come with no write to those that are known, so where
-    /// the bucket has had any write since the list, the names are listed again. Where the
-    /// bucket was made again, a reused key can hold another ask's record, so the old index
-    /// is dropped.
-    async fn settled(&self, bus: &Bus, of: &str, kin: &str, names: &[String]) -> Result<bool> {
+    /// Within a [`snapshot`], after a look read the records `names` of `kin` under bucket
+    /// generation `bucket`: whether these are all. Another attempt can come with no write
+    /// to those that are known, so where the bucket has had any write since the list, the
+    /// names are listed again. Where the bucket was made again, a reused key can hold
+    /// another ask's or attempt's record, so the old index is dropped and the caller retries
+    /// whenever the relisted generation differs from `bucket`.
+    async fn settled(
+        &self,
+        bus: &Bus,
+        of: &str,
+        kin: &str,
+        names: &[String],
+        bucket: Option<Time>,
+    ) -> Result<bool> {
         let now = mark_of(bus, of).await?;
-        let (same, rebuilt) = self.change(of, |index| {
-            let same = now.is_some() && index.mark == now;
-            let rebuilt = now.is_none()
-                || index.mark.map(|(created, _)| created) != now.map(|(created, _)| created);
+        let same = self.change(of, |index| {
+            let same = now.is_some()
+                && bucket.is_some()
+                && index.mark == now
+                && index.mark.map(|(created, _)| created) == bucket;
             if !same {
                 index.listed = None;
+                let same_bucket = now.is_some()
+                    && index.mark.map(|(created, _)| created) == now.map(|(created, _)| created);
+                if !same_bucket {
+                    index.names.clear();
+                    index.kin.clear();
+                    index.mark = None;
+                }
             }
-            if rebuilt {
-                index.names.clear();
-                index.kin.clear();
-                index.mark = None;
-            }
-            (same, rebuilt)
+            same
         });
         if same {
             return Ok(true);
         }
-        let next = self.listed(bus, of, kin).await?;
-        Ok(!rebuilt && next == names)
+        let (next, after) = self.listed_marked(bus, of, kin).await?;
+        Ok(bucket.is_some() && after == bucket && next == names)
     }
 
     /// How many records are read at once.
@@ -1602,9 +1626,9 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
         return read_kin(bus, of, key, names).await;
     }
     for _ in 0..READINGS {
-        let names = index.listed(bus, of, &key).await?;
+        let (names, bucket) = index.listed_marked(bus, of, &key).await?;
         let found = read_kin(bus, of, key.clone(), names.clone()).await?;
-        if !once || index.settled(bus, of, &key, &names).await? {
+        if !once || index.settled(bus, of, &key, &names, bucket).await? {
             return Ok(found);
         }
     }
