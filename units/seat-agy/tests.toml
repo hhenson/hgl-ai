@@ -3,6 +3,5 @@ unit = "seat-agy"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_seat_agy"
 time = "10m"

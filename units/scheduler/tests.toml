@@ -4,7 +4,6 @@ unit = "scheduler"
 # Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_scheduler"
 parser = "cargo"
 time = "10m"

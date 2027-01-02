@@ -1,10 +1,10 @@
 #!/bin/sh
 # account.sh KIND LOGIN check | add [SET] | reading | rules [--reading] | set | back | away | put | hold | release | table SET
-# macbridge.sh in the Mac build home: build SET | pack SET
+# account.sh --macbridge in the Mac build home: build SET | pack SET
 # Mac seat home: put set NAME | put cred | put forge | put agy | put codex
 #                check [SET] | add SET [agy|codex] | away KIND | doctor | stop | start
 # Hub home: check [KIND] | rules KIND | set KIND | back KIND | away KIND | hold | release
-# See MACBRIDGE.md for the order. Sign-ins and rule changes select one login.
+# Sign-ins and rule changes select one login.
 set -eu
 umask 077
 export LC_ALL=C

@@ -3,6 +3,5 @@ unit = "seat-codex"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_seat_codex"
 time = "10m"
