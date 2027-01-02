@@ -1,6 +1,6 @@
-//! cmd.cap.run.v2 records. One warning per threshold, even if the next
+//! cmd.cap.run.v2 and cmd.cap.run.v3 records. One warning per threshold, even if the next
 //! sample is below it and a later sample crosses it again.
-use super::{CapOutcome, CapSpec, PREFIX};
+use super::{CapOutcome, CapSpec, PREFIX, host::WaitNotice};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::mpsc;
@@ -172,11 +172,46 @@ fn warning(limit: &str, soft: String) -> Value {
         "text": format!("{PREFIX}: the {soft} soft {limit} limit was passed")})
 }
 
+/// `cmd.cap.run.v3` waiting line emitted on stderr while waiting for admission.
+pub fn waiting_line(notice: &WaitNotice) -> Value {
+    let mut line = json!({
+        "cap": "waiting",
+        "why": notice.why.as_str(),
+        "ask": notice.ask,
+        "counted": notice.counted,
+        "total": notice.total,
+        "available": notice.available,
+        "ahead": notice.ahead,
+        "waited_ms": notice.waited_ms,
+    });
+    if !notice.text.is_empty() {
+        line["text"] = json!(format!("{PREFIX}: {}", notice.text));
+    }
+    line
+}
+
+/// `cmd.cap.run.v3` result line when the admission rule refuses the cap (status 125).
+pub fn not_admitted_line(mem_bytes: u64, waited_ms: u64, why: &str) -> Value {
+    json!({
+        "cap": "result",
+        "status": 125,
+        "admitted": false,
+        "waited_ms": waited_ms,
+        "memory_limit": false,
+        "time_limit": false,
+        "stopped": false,
+        "mem_bytes": mem_bytes,
+        "text": format!("{PREFIX}: {}; the command did not run", why.escape_debug()),
+    })
+}
+
 impl CapOutcome {
     /// `refused` says which socket calls of the run a limit of cap's own refused.
-    pub(super) fn result_line(&self, spec: &CapSpec, refused: Option<String>) -> Value {
+    pub fn result_line(&self, spec: &CapSpec, waited_ms: u64, refused: Option<String>) -> Value {
         let mut line = json!(self);
         line["cap"] = json!("result");
+        line["admitted"] = json!(true);
+        line["waited_ms"] = json!(waited_ms);
         line["mem_bytes"] = json!(spec.mem_bytes);
         let text = self
             .report(spec)
@@ -351,5 +386,83 @@ mod tests {
             assert_eq!(time.unwrap()["hard_at_ms"], 70_000);
             assert!(memory.unwrap().get("hard_at_ms").is_none());
         }
+    }
+
+    #[test]
+    fn v3_waiting_not_admitted_and_result_lines_parse_through_kit_client() {
+        use crate::host::WaitWhy;
+        use hgl_ai_kit::cap::{self, Line, Why};
+
+        for (why, expected_why) in [
+            (WaitWhy::Total, Why::Total),
+            (WaitWhy::Available, Why::Available),
+            (WaitWhy::Line, Why::Line),
+            (WaitWhy::Check, Why::Check),
+        ] {
+            let notice = WaitNotice {
+                why,
+                ask: 4 << 30,
+                counted: 8 << 30,
+                total: 16 << 30,
+                available: 10 << 30,
+                ahead: 2,
+                waited_ms: 60_000,
+                text: "waiting for memory for 1m: reason".into(),
+            };
+            let line = waiting_line(&notice);
+            let Some(Line::Waiting(parsed)) = cap::read_line(&line.to_string()) else {
+                panic!("kit rejected waiting line: {line}");
+            };
+            assert_eq!(parsed.why, expected_why);
+            assert_eq!(parsed.ask, 4 << 30);
+            assert_eq!(parsed.counted, 8 << 30);
+            assert_eq!(parsed.total, 16 << 30);
+            assert_eq!(parsed.available, 10 << 30);
+            assert_eq!(parsed.ahead, 2);
+            assert_eq!(parsed.waited_ms, 60_000);
+            assert_eq!(
+                parsed.text.as_deref(),
+                Some("hgl-ai cap: waiting for memory for 1m: reason")
+            );
+        }
+
+        let refused = not_admitted_line(16 << 30, 1200, "a cap of 16G never fits this host");
+        let Some(Line::Result(parsed)) = cap::read_line(&refused.to_string()) else {
+            panic!("kit rejected not_admitted line: {refused}");
+        };
+        assert_eq!(parsed.status, 125);
+        assert!(!parsed.admitted);
+        assert_eq!(parsed.command_status, None);
+        assert_eq!(parsed.waited_ms, 1200);
+        assert_eq!(parsed.mem_bytes, Some(16 << 30));
+
+        let spec = CapSpec::new(8 << 30);
+        let outcome = CapOutcome {
+            status: 0,
+            command_status: 0,
+            command_signal: None,
+            method: crate::Method::Scope,
+            memory_limit: false,
+            time_limit: false,
+            stopped: false,
+            killed: false,
+            oom_kills: 0,
+            local_oom: false,
+            scope_kills_reported: true,
+            peak_bytes: Some(4 << 30),
+            held_peak_bytes: Some(2 << 30),
+            started: true,
+            forwarded: false,
+        };
+        let result = outcome.result_line(&spec, 500, None);
+        let Some(Line::Result(parsed)) = cap::read_line(&result.to_string()) else {
+            panic!("kit rejected result line: {result}");
+        };
+        assert!(parsed.admitted);
+        assert_eq!(parsed.waited_ms, 500);
+        assert_eq!(parsed.command_status, Some(0));
+        assert_eq!(parsed.peak_bytes, Some(4 << 30));
+        assert_eq!(parsed.held_peak_bytes, Some(2 << 30));
+        assert_eq!(parsed.mem_bytes, Some(8 << 30));
     }
 }

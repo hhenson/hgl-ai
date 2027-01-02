@@ -99,6 +99,7 @@ fn summarize_unit_doc(
     doc: &UnitConclusion,
     kept_hosts: Map<String, HostConclusion>,
     host_scoped: bool,
+    force_resummarize: bool,
 ) -> UnitConclusion {
     if kept_hosts.is_empty() {
         return UnitConclusion {
@@ -106,7 +107,7 @@ fn summarize_unit_doc(
             ..doc.clone()
         };
     }
-    if !host_scoped && kept_hosts.len() == doc.hosts.len() {
+    if !host_scoped && !force_resummarize && kept_hosts.len() == doc.hosts.len() {
         return doc.clone();
     }
     let unit_fallback_way = |hosts: &Map<String, HostConclusion>| {
@@ -119,16 +120,22 @@ fn summarize_unit_doc(
     };
     if host_scoped {
         let hc = kept_hosts.values().next().expect("non-empty kept_hosts");
+        let wanted = hc.wanted.clone().or_else(|| doc.wanted.clone());
+        let state = if hc.state == RollState::Rolled && wanted.is_none() {
+            RollState::Waiting
+        } else {
+            hc.state
+        };
         let way = hc.way.clone().or_else(|| {
-            is_stalled_state(hc.state)
+            is_stalled_state(state)
                 .then(|| unit_fallback_way(&kept_hosts))
                 .flatten()
         });
         return UnitConclusion {
             unit: doc.unit.clone(),
             at: doc.at.clone(),
-            wanted: hc.wanted.clone().or_else(|| doc.wanted.clone()),
-            state: hc.state,
+            wanted,
+            state,
             reason: hc.reason.clone(),
             way,
             order: hc.order.clone(),
@@ -136,8 +143,11 @@ fn summarize_unit_doc(
         };
     }
     // Preserve unit-level aggregate block/stall (e.g. unreadable peer host while readable
-    // hosts are rolled) when no host carried the stalled/blocked state.
-    if is_stalled_state(doc.state) && !doc.hosts.values().any(|hc| is_stalled_state(hc.state)) {
+    // hosts are rolled) when neither the original nor kept hosts carry a stalled/blocked state.
+    if is_stalled_state(doc.state)
+        && !doc.hosts.values().any(|hc| is_stalled_state(hc.state))
+        && !kept_hosts.values().any(|hc| is_stalled_state(hc.state))
+    {
         return UnitConclusion {
             hosts: kept_hosts,
             ..doc.clone()
@@ -264,11 +274,12 @@ fn collect_missing_hosts(set: &Value) -> Set<String> {
 struct IdMeta {
     unit: Map<String, String>,
     platform: Map<String, String>,
+    build: Map<String, String>,
 }
 
 fn copy_id_meta(meta: &mut IdMeta, src: &str, dst: &str) -> bool {
     let mut changed = false;
-    for map in [&mut meta.unit, &mut meta.platform] {
+    for map in [&mut meta.unit, &mut meta.platform, &mut meta.build] {
         if !map.contains_key(dst)
             && let Some(val) = map.get(src).cloned()
         {
@@ -279,17 +290,29 @@ fn copy_id_meta(meta: &mut IdMeta, src: &str, dst: &str) -> bool {
     changed
 }
 
-/// Map build and run IDs in `set` to their owning unit and platform for display and scoping.
+/// Map build and run IDs in `set` to their owning unit, platform, and build for display and scoping.
 fn collect_id_meta(set: &Value) -> IdMeta {
     let mut meta = IdMeta::default();
     if let Some(units) = set["units"].as_object() {
         for (unit, entry) in units {
-            for field in ["builds", "runs"] {
-                if let Some(ids) = entry[field].as_object() {
-                    for (plat, id) in ids {
-                        if let Some(id) = id.as_str() {
-                            meta.unit.insert(id.to_owned(), unit.clone());
-                            meta.platform.insert(id.to_owned(), plat.clone());
+            let mut builds = Map::new();
+            if let Some(ids) = entry["builds"].as_object() {
+                for (plat, id) in ids {
+                    if let Some(id) = id.as_str() {
+                        builds.insert(plat.clone(), id.to_owned());
+                        meta.unit.insert(id.to_owned(), unit.clone());
+                        meta.platform.insert(id.to_owned(), plat.clone());
+                        meta.build.insert(id.to_owned(), id.to_owned());
+                    }
+                }
+            }
+            if let Some(ids) = entry["runs"].as_object() {
+                for (plat, id) in ids {
+                    if let Some(id) = id.as_str() {
+                        meta.unit.insert(id.to_owned(), unit.clone());
+                        meta.platform.insert(id.to_owned(), plat.clone());
+                        if let Some(b) = builds.get(plat) {
+                            meta.build.insert(id.to_owned(), b.clone());
                         }
                     }
                 }
@@ -305,6 +328,7 @@ fn collect_id_meta(set: &Value) -> IdMeta {
                 if let Some(plat) = art["platform"].as_str().filter(|s| !s.is_empty()) {
                     meta.platform.insert(id.clone(), plat.to_owned());
                 }
+                meta.build.insert(id.clone(), id.clone());
             }
         }
     }
@@ -313,8 +337,9 @@ fn collect_id_meta(set: &Value) -> IdMeta {
     {
         meta.unit.entry(f.build.clone()).or_insert(f.unit);
         if !f.platform.is_empty() {
-            meta.platform.entry(f.build).or_insert(f.platform);
+            meta.platform.entry(f.build.clone()).or_insert(f.platform);
         }
+        meta.build.entry(f.build.clone()).or_insert(f.build);
     }
     if let Some(asks) = set["asks"].as_object() {
         for roll in asks.values() {
@@ -330,6 +355,9 @@ fn collect_id_meta(set: &Value) -> IdMeta {
                         meta.platform
                             .entry(id.to_owned())
                             .or_insert_with(|| plat.clone());
+                        meta.build
+                            .entry(id.to_owned())
+                            .or_insert_with(|| id.to_owned());
                     }
                 }
             }
@@ -337,6 +365,9 @@ fn collect_id_meta(set: &Value) -> IdMeta {
                 meta.unit
                     .entry(id.to_owned())
                     .or_insert_with(|| unit.to_owned());
+                meta.build
+                    .entry(id.to_owned())
+                    .or_insert_with(|| id.to_owned());
             }
         }
     }
@@ -448,23 +479,85 @@ fn is_other_host_signed_release(set: &Value, host: &str, unit: &str) -> bool {
     signed_release_hosts(set, unit).is_some_and(|hs| !hs.contains(host))
 }
 
-fn is_other_host_signed_id(set: &Value, host: &str, id: &str) -> bool {
+/// True when `id` (a build id or one of its release-test run ids) belongs to signed ask(s)
+/// targeting other hosts and is not also used by `host` via its active flight, a forced
+/// override, an ordinary release entry, or an unadmitted ordinary build for `host`'s platform.
+fn is_exclusively_other_host_signed_id(
+    set: &Value,
+    id_meta: &IdMeta,
+    host: &str,
+    platform: &str,
+    unit: &str,
+    id: &str,
+) -> bool {
+    let build_id = id_meta.build.get(id).map(String::as_str).unwrap_or(id);
     let mut any_signed = false;
     let mut for_host = false;
     if let Some(asks) = set["asks"].as_object() {
         for roll in asks.values() {
             let order = &roll["signed"]["order"];
             if let Some(sh) = order["host"].as_str()
-                && order["build"].as_str() == Some(id)
+                && order["build"].as_str() == Some(build_id)
             {
                 any_signed = true;
                 if sh == host {
                     for_host = true;
                 }
             }
+            if roll["unit"].as_str() == Some(unit)
+                && roll["signed"].is_null()
+                && !platform.is_empty()
+                && roll["builds"][platform].as_str() == Some(build_id)
+            {
+                for_host = true;
+            }
         }
     }
-    any_signed && !for_host
+    if !any_signed || for_host {
+        return false;
+    }
+    if let Some(f) = flight_info(&set["flight"])
+        && f.host == host
+        && f.build == build_id
+    {
+        return false;
+    }
+    if !platform.is_empty()
+        && !is_other_host_signed_release(set, host, unit)
+        && set["units"][unit]["builds"][platform].as_str() == Some(build_id)
+    {
+        return false;
+    }
+    if !platform.is_empty()
+        && (set["units"][unit]["builds"][platform].is_null()
+            || is_other_host_signed_release(set, host, unit))
+        && let Some(art) = set["builds"].get(build_id)
+        && art["unit"].as_str() == Some(unit)
+        && art["platform"].as_str() == Some(platform)
+        && art["without"].as_array().is_none_or(Vec::is_empty)
+        && art["version"].as_str().is_some_and(|v| {
+            set["wanted"][unit].as_str() == Some(v) || has_unsigned_ask_for(set, unit, v)
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn signed_stall_hosts(set: &Value, unit: &str) -> Option<Set<String>> {
+    let ver = set["stalled_orders"][unit].as_str()?;
+    let mut hosts = Set::new();
+    if let Some(asks) = set["asks"].as_object() {
+        for roll in asks.values() {
+            if roll["unit"].as_str() == Some(unit)
+                && roll["version"].as_str() == Some(ver)
+                && let Some(h) = roll["signed"]["order"]["host"].as_str()
+            {
+                hosts.insert(h.to_owned());
+            }
+        }
+    }
+    (!hosts.is_empty()).then_some(hosts)
 }
 
 fn has_signed_stall_for(set: &Value, unit: &str, ver: &str) -> bool {
@@ -929,6 +1022,9 @@ fn is_flight_stalled(
     let Some(host_val) = hosts_val.get(host_key(&f.host)) else {
         return filter_host.is_none_or(|w| w == f.host);
     };
+    if host_doc_unreadable(host_val) {
+        return true;
+    }
     if host_val["blocked"].as_str().is_some_and(|s| !s.is_empty()) {
         return true;
     }
@@ -936,6 +1032,100 @@ fn is_flight_stalled(
         return true;
     };
     unit_rec_state_stalled(rec)
+}
+
+fn is_order_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn clean_one_line(s: &str, max: usize) -> Option<String> {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(max).collect())
+}
+
+fn stale_flight_conclusion(
+    hc: &HostConclusion,
+    f: &FlightInfo,
+    flight_stalled: bool,
+    set: &Value,
+    hosts_val: &Value,
+) -> HostConclusion {
+    let host_val = hosts_val.get(host_key(&f.host));
+    let rec = host_val.and_then(|h| h["units"].get(&f.unit));
+    let installed = rec
+        .and_then(|r| r["installed"].as_str())
+        .filter(|s| is_head(s))
+        .map(str::to_owned)
+        .or_else(|| hc.installed.clone());
+    let wanted = set["flight"]["signed"]["order"]["version"]
+        .as_str()
+        .filter(|s| is_head(s))
+        .map(str::to_owned)
+        .or_else(|| hc.wanted.clone());
+    let order = is_order_id(&f.id).then(|| f.id.clone());
+    if flight_stalled {
+        let raw_reason = set["blocked"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.starts_with("unreadable host reports for ")
+                    && (s.contains(&f.host)
+                        || s.contains(&f.unit)
+                        || (!f.id.is_empty() && s.contains(&f.id)))
+            })
+            .or_else(|| {
+                host_val
+                    .and_then(|h| h["blocked"].as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                rec.and_then(|r| r["reason"].as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .and_then(|s| clean_one_line(s, 400))
+            .or_else(|| {
+                host_val
+                    .is_some_and(host_doc_unreadable)
+                    .then(|| format!("unreadable host report for {}", f.host))
+            })
+            .unwrap_or_else(|| "roll blocked".into());
+        HostConclusion {
+            installed,
+            wanted,
+            state: RollState::Blocked,
+            reason: Some(raw_reason),
+            way: None,
+            order,
+        }
+    } else if order.is_some() {
+        HostConclusion {
+            installed,
+            wanted,
+            state: RollState::Rolling,
+            reason: None,
+            way: None,
+            order,
+        }
+    } else {
+        HostConclusion {
+            installed,
+            wanted,
+            state: RollState::Waiting,
+            reason: Some("order in flight".into()),
+            way: None,
+            order: None,
+        }
+    }
 }
 
 fn unit_waiting(
@@ -963,10 +1153,17 @@ fn unit_stalled(
     rec: &Value,
     unit_docs: &Map<String, UnitConclusion>,
     unreadable_units: &Set<String>,
-    flight_stalled_here: bool,
+    flight: Option<&FlightInfo>,
+    flight_stalled: bool,
 ) -> bool {
-    if unit_rec_state_stalled(rec) || unreadable_units.contains(unit) || flight_stalled_here {
+    if unit_rec_state_stalled(rec) || unreadable_units.contains(unit) {
         return true;
+    }
+    if let Some(f) = flight
+        && f.host == host
+        && f.unit == unit
+    {
+        return flight_stalled;
     }
     unit_docs
         .get(unit)
@@ -1131,24 +1328,36 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                 return false;
             };
             let mut filtered_hosts = Map::new();
+            let mut stale_flight_replaced = false;
             for (h, hc) in &doc.hosts {
+                let effective = match flight.as_ref().filter(|f| f.host == *h && f.unit == *unit) {
+                    Some(f) if !f.id.is_empty() && hc.order.as_deref() != Some(f.id.as_str()) => {
+                        stale_flight_replaced = true;
+                        stale_flight_conclusion(hc, f, flight_stalled, &raw_set, &raw_hosts)
+                    }
+                    _ => hc.clone(),
+                };
                 if !host_ok(h) {
                     continue;
                 }
                 let keep_host = if filter.stalled {
-                    is_stalled_state(hc.state) || (flight_stalled && has_flight(h, unit))
+                    is_stalled_state(effective.state)
                 } else if filter.waiting {
-                    is_waiting_state(hc.state)
+                    is_waiting_state(effective.state)
                 } else {
                     true
                 };
                 if keep_host {
-                    filtered_hosts.insert(h.clone(), hc.clone());
+                    filtered_hosts.insert(h.clone(), effective);
                 }
             }
-            // In fleet or `--unit` views, keep the unit aggregate independently of host
-            // pruning (e.g. a unit blocked by an unreadable peer whose readable hosts rolled).
+            // In fleet or `--unit` views, keep a unit aggregate independently of host
+            // pruning when it was unhosted or blocked/stalled without a stalled host entry
+            // (e.g. unreadable peer host while readable hosts rolled).
+            let aggregate_only =
+                doc.hosts.is_empty() || !doc.hosts.values().any(|hc| is_stalled_state(hc.state));
             let aggregate_keep = filter.host.is_none()
+                && aggregate_only
                 && if filter.stalled {
                     is_stalled_state(doc.state)
                 } else if filter.waiting {
@@ -1158,7 +1367,12 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                 };
             let keep = !filtered_hosts.is_empty() || aggregate_keep;
             if keep {
-                let summarized = summarize_unit_doc(doc, filtered_hosts, filter.host.is_some());
+                let summarized = summarize_unit_doc(
+                    doc,
+                    filtered_hosts,
+                    filter.host.is_some(),
+                    stale_flight_replaced,
+                );
                 if let Ok(v) = serde_json::to_value(&summarized) {
                     *val = v;
                 }
@@ -1184,8 +1398,15 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                         return false;
                     }
                     if filter.stalled {
-                        let stalled_here = flight_stalled && has_flight(host, unit);
-                        unit_stalled(host, unit, rec, &unit_docs, &unreadable_units, stalled_here)
+                        unit_stalled(
+                            host,
+                            unit,
+                            rec,
+                            &unit_docs,
+                            &unreadable_units,
+                            flight.as_ref(),
+                            flight_stalled,
+                        )
                     } else if filter.waiting {
                         unit_waiting(host, unit, rec, &unit_docs, &unreadable_units)
                     } else {
@@ -1529,12 +1750,18 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                 {
                     return false;
                 }
-                if let Some(build) = entry["build"].as_str().filter(|s| !s.is_empty())
-                    && !host_plat.is_empty()
-                    && let Some(bp) = id_meta.platform.get(build)
-                    && bp != host_plat
-                {
-                    return false;
+                if let Some(build) = entry["build"].as_str().filter(|s| !s.is_empty()) {
+                    if is_exclusively_other_host_signed_id(
+                        &raw_set, &id_meta, want_host, host_plat, unit, build,
+                    ) {
+                        return false;
+                    }
+                    if !host_plat.is_empty()
+                        && let Some(bp) = id_meta.platform.get(build)
+                        && bp != host_plat
+                    {
+                        return false;
+                    }
                 }
                 true
             });
@@ -1548,17 +1775,31 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
         });
     }
     if filter.host.is_some() || filter.stalled {
-        let stall_kept = |unit: &str| match kept_unit_docs.get(unit) {
-            Some(doc) => {
-                let host_match = |hc: &HostConclusion| {
-                    is_stalled_state(hc.state) || (!filter.stalled && hc.reason.is_some())
-                };
-                doc.hosts.values().any(host_match)
-                    || (doc.hosts.is_empty()
-                        && (is_stalled_state(doc.state)
-                            || (!filter.stalled && doc.reason.is_some())))
+        let stall_kept = |unit: &str| {
+            if let Some(want_host) = filter.host.as_deref()
+                && let Some(signed_hosts) = signed_stall_hosts(&raw_set, unit)
+                && !signed_hosts.contains(want_host)
+            {
+                return false;
             }
-            None => !unit_docs.contains_key(unit),
+            let raw_why = raw_set["stalled"][unit].as_str().filter(|s| !s.is_empty());
+            match kept_unit_docs.get(unit) {
+                Some(doc) => {
+                    let host_match = |hc: &HostConclusion| {
+                        is_stalled_state(hc.state)
+                            || (!filter.stalled
+                                && hc.reason.is_some()
+                                && (raw_why.is_none() || hc.reason.as_deref() == raw_why))
+                    };
+                    doc.hosts.values().any(host_match)
+                        || (doc.hosts.is_empty()
+                            && (is_stalled_state(doc.state)
+                                || (!filter.stalled
+                                    && doc.reason.is_some()
+                                    && (raw_why.is_none() || doc.reason.as_deref() == raw_why))))
+                }
+                None => !unit_docs.contains_key(unit),
+            }
         };
         if let Some(stalled) = set.get_mut("stalled").and_then(Value::as_object_mut) {
             stalled.retain(|unit, _| stall_kept(unit));
@@ -1598,7 +1839,9 @@ pub fn apply_filter(value: &mut Value, filter: &StatusFilter) {
                 {
                     return false;
                 }
-                if is_other_host_signed_id(&raw_set, want_host, id) {
+                if is_exclusively_other_host_signed_id(
+                    &raw_set, &id_meta, want_host, host_plat, unit, id,
+                ) {
                     return false;
                 }
                 if !host_plat.is_empty()
@@ -2185,9 +2428,16 @@ fn render_with_context(value: &Value, raw: Option<&RawContext>) -> String {
     let mut ambiguous_signed = collect_ambiguous_signed(set);
     if let Some(raw) = raw {
         for (k, hosts) in &raw.ambiguous_signed {
-            if set["stalled_orders"][&k.0].as_str() == Some(k.1.as_str())
-                || unit_docs.contains_key(&k.0)
-            {
+            let has_kept_ask = set["asks"].as_object().is_some_and(|asks| {
+                asks.values().any(|roll| {
+                    roll["unit"].as_str() == Some(k.0.as_str())
+                        && roll["version"].as_str() == Some(k.1.as_str())
+                        && roll["signed"]["order"]["host"].is_string()
+                })
+            });
+            let has_kept_stall = set["stalled_orders"][&k.0].as_str() == Some(k.1.as_str())
+                && set["stalled"][&k.0].as_str().is_some_and(|s| !s.is_empty());
+            if has_kept_ask || has_kept_stall {
                 ambiguous_signed
                     .entry(k.clone())
                     .or_default()
@@ -2377,6 +2627,26 @@ mod tests {
         let mut rec = unit_rec(installed, prior, state, work);
         rec["build"] = json!(build);
         rec
+    }
+
+    fn host_doc_json(platform: &str, units: Value) -> Value {
+        json!({"running_version": "0.1.0", "updated_at": AT, "active": {}, "blocked": null, "platform": platform, "units": units, "restarts": {}})
+    }
+
+    fn build_art_json(
+        unit: &str,
+        version: &str,
+        platform: &str,
+        evidence: &str,
+        seq: u64,
+    ) -> Value {
+        json!({"unit": unit, "version": version, "platform": platform, "without": [], "passed": true, "evidence": evidence, "seq": seq})
+    }
+
+    async fn edit_doc(client: &MemoryClient, key: &str, f: impl FnOnce(&mut Value)) {
+        let mut doc = get_doc(client, key).await;
+        f(&mut doc.value);
+        update_doc(client, key, doc.value, doc.revision).await;
     }
 
     fn signed_order_json(
@@ -3534,6 +3804,17 @@ mod tests {
         });
         put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
 
+        let host_c = json!({
+            "running_version": "0.1.0",
+            "updated_at": AT,
+            "active": {},
+            "blocked": null,
+            "platform": "linux-x86_64",
+            "units": {"signedunit": unit_rec_build(V_A, V_0, B_OLD, "idle", None)},
+            "restarts": {}
+        });
+        put_doc(&deploy, "doc.deploy.host.host-c", host_c).await;
+
         for doc in [
             // builder: blocked on host-a (ended order + pin way), healthy rolling on host-b.
             uc(
@@ -3712,24 +3993,8 @@ mod tests {
                 "signedunit": V_A
             },
             "builds": {
-                B_DEPLOY: {
-                    "unit": "deploy",
-                    "version": V_2,
-                    "platform": "linux-x86_64",
-                    "without": [],
-                    "passed": true,
-                    "evidence": "doc.builder.build.dep",
-                    "seq": 1
-                },
-                B_BLD_2: {
-                    "unit": "signedunit",
-                    "version": V_B,
-                    "platform": "linux-x86_64",
-                    "without": [],
-                    "passed": true,
-                    "evidence": "doc.builder.build.sb",
-                    "seq": 2
-                }
+                B_DEPLOY: build_art_json("deploy", V_2, "linux-x86_64", "doc.builder.build.dep", 1),
+                B_BLD_2: build_art_json("signedunit", V_B, "linux-x86_64", "doc.builder.build.sb", 2)
             },
             "waiting": {B_BLD_2: B_NEW},
             "asks": {
@@ -3825,6 +4090,16 @@ mod tests {
         });
         put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
 
+        put_doc(
+            &deploy,
+            "doc.deploy.host.host-c",
+            host_doc_json(
+                "linux-x86_64",
+                json!({"signedunit": unit_rec_build(V_A, V_0, B_OLD, "idle", None)}),
+            ),
+        )
+        .await;
+
         for doc in [
             uc_stalled(
                 "builder",
@@ -3872,6 +4147,17 @@ mod tests {
                 [
                     ("host-a", hc_stalled(V_A, V_B, "signed wait")),
                     ("host-b", hc_stalled(V_A, V_B, "signed wait")),
+                    (
+                        "host-c",
+                        hc(
+                            Some(V_A),
+                            Some(V_B),
+                            RollState::Waiting,
+                            Some("waiting for its turn"),
+                            None,
+                            None,
+                        ),
+                    ),
                 ],
             ),
             uc_stalled(
@@ -3936,6 +4222,28 @@ mod tests {
         assert!(keys(&b_only["set"]["cancelled"]).is_empty());
         assert!(keys(&b_only["set"]["waiting"]).is_empty());
         assert!(!render(&b_only).contains(cancel_msg));
+
+        // 6. `--host host-c` (Waiting with its own reason) drops the host-a/host-b ambiguous signed stall.
+        let c_done = query_done(
+            &client,
+            &StatusFilter::parse(&["--host", "host-c"]).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(c_done.value["set"]["stalled"]["signedunit"].is_null());
+        assert!(c_done.value["set"]["stalled_orders"]["signedunit"].is_null());
+        assert!(
+            !c_done
+                .text
+                .contains("ambiguous (host-a, host-b): signed wait"),
+            "{}",
+            c_done.text
+        );
+        assert!(
+            c_done.text.contains("waiting for its turn"),
+            "{}",
+            c_done.text
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3960,15 +4268,10 @@ mod tests {
         });
         put_doc(&deploy, SET, set).await;
         for name in ["host-a", "host-b"] {
-            let host = json!({
-                "running_version": "0.1.0",
-                "updated_at": AT,
-                "active": {},
-                "blocked": null,
-                "platform": "linux-x86_64",
-                "units": {"builder": unit_rec_build(V_A, V_0, B_BLD_1, "idle", None)},
-                "restarts": {}
-            });
+            let host = host_doc_json(
+                "linux-x86_64",
+                json!({"builder": unit_rec_build(V_A, V_0, B_BLD_1, "idle", None)}),
+            );
             put_doc(&deploy, &host_key(name), host).await;
         }
         put_unit_doc(
@@ -3997,18 +4300,17 @@ mod tests {
 
         // Part 2: stale Rolled conclusion (order: None) from prior round must not mask a newly
         // saved broken flight `f-new` and its `blocked` alert under `--stalled`.
-        let set_doc = get_doc(&deploy, SET).await;
-        let mut broken_set = set_doc.value;
-        broken_set["flight"] = flight_json("f-new", "host-b", "builder", V_2, V_A, B_DEPLOY);
-        broken_set["blocked"] = json!("builder broken on host-b: helper died");
-        update_doc(&deploy, SET, broken_set, set_doc.revision).await;
-
-        let hb_doc = get_doc(&deploy, "doc.deploy.host.host-b").await;
-        let mut hb_val = hb_doc.value;
-        let mut brk = unit_rec_build(V_A, V_0, B_BLD_1, "broken", Some(V_2));
-        brk["reason"] = json!("helper died");
-        hb_val["units"]["builder"] = brk;
-        update_doc(&deploy, "doc.deploy.host.host-b", hb_val, hb_doc.revision).await;
+        edit_doc(&deploy, SET, |v| {
+            v["flight"] = flight_json("f-new", "host-b", "builder", V_2, V_A, B_DEPLOY);
+            v["blocked"] = json!("builder broken on host-b: helper died");
+        })
+        .await;
+        edit_doc(&deploy, "doc.deploy.host.host-b", |v| {
+            let mut brk = unit_rec_build(V_A, V_0, B_BLD_1, "broken", Some(V_2));
+            brk["reason"] = json!("helper died");
+            v["units"]["builder"] = brk;
+        })
+        .await;
 
         let b_s = status(&client, &["--host", "host-b", "--stalled"]).await;
         assert_eq!(b_s["set"]["flight"]["signed"]["order"]["id"], "f-new");
@@ -4016,10 +4318,133 @@ mod tests {
             b_s["set"]["blocked"],
             "builder broken on host-b: helper died"
         );
+        assert_eq!(b_s["units"]["builder"]["state"], "blocked");
+        assert_eq!(b_s["units"]["builder"]["order"], "f-new");
         assert_eq!(
             keys(&b_s["hosts"]["doc.deploy.host.host-b"]["units"]),
             vec!["builder"]
         );
+
+        // Part 3: prior Stalled conclusion (order: None) before a new healthy installing flight
+        // `f-ok` must NOT keep the flight, host, or unit in `--stalled`.
+        edit_doc(&deploy, SET, |v| {
+            v["flight"] = flight_json("f-ok", "host-b", "builder", V_2, V_A, B_DEPLOY);
+            v["blocked"] = Value::Null;
+        })
+        .await;
+        edit_doc(&deploy, "doc.deploy.host.host-b", |v| {
+            v["units"]["builder"] = unit_rec_build(V_A, V_0, B_BLD_1, "installing", Some(V_2));
+        })
+        .await;
+        let stalled_doc = uc_stalled(
+            "builder",
+            V_A,
+            "old stall",
+            [("host-b", hc_stalled(V_A, V_A, "old stall"))],
+        );
+        edit_doc(&deploy, "doc.deploy.unit.builder", |v| {
+            *v = serde_json::to_value(&stalled_doc).unwrap();
+        })
+        .await;
+        let ok_s = status(&client, &["--host", "host-b", "--stalled"]).await;
+        assert!(ok_s["set"]["flight"].is_null());
+        assert!(keys(&ok_s["hosts"]).is_empty());
+        assert!(keys(&ok_s["units"]).is_empty());
+        assert_eq!(render(&ok_s), NONE_TEXT);
+
+        // Part 4: stale conclusion + unreadable host doc on active flight stays stalled.
+        edit_doc(&deploy, SET, |v| {
+            v["blocked"] = json!("unreadable host reports for host-b");
+        })
+        .await;
+        edit_doc(&deploy, "doc.deploy.host.host-b", |v| {
+            *v = json!({"corrupt": true});
+        })
+        .await;
+        let unrd_s = status(&client, &["--host", "host-b", "--stalled"]).await;
+        assert_eq!(unrd_s["set"]["flight"]["signed"]["order"]["id"], "f-ok");
+        assert_eq!(unrd_s["units"]["builder"]["state"], "blocked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_build_signed_run_cancel_and_host_scoped_rolled_without_wanted() {
+        let (hub, _) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        let set = json!({
+            "units": {
+                "shared": {"version": V_1, "builds": {"linux-x86_64": B_NEW}, "runs": {}},
+                "builder": {"version": V_A, "builds": {"linux-x86_64": B_BLD_1}, "runs": {}}
+            },
+            "wanted": {"shared": V_1, "builder": V_A},
+            "builds": {
+                B_BLD_2: build_art_json("builder", V_B, "linux-x86_64", "doc.builder.build.sb", 1)
+            },
+            "runs": {B_BLD_2: "r-signed"},
+            "waiting": {B_NEW: B_DEPLOY, "r-signed": "r-retry"},
+            "cancelled": {
+                "builder": {"build": B_BLD_2, "order": 1, "reason": "other host signed cancel"}
+            },
+            "asks": {
+                "s-shared": signed_ask_json("o-sh", "host-gone", "shared", V_1, V_0, B_NEW, None),
+                "s-other": signed_ask_json("o-ot", "host-gone", "builder", V_B, V_A, B_BLD_2, None)
+            },
+            "flight": null,
+            "ended": {},
+            "ends": {}
+        });
+        put_doc(&deploy, SET, set).await;
+        put_doc(
+            &deploy,
+            "doc.deploy.host.host-a",
+            host_doc_json(
+                "linux-x86_64",
+                json!({
+                    "shared": unit_rec_build(V_0, V_0, B_OLD, "idle", None),
+                    "builder": unit_rec_build(V_0, V_0, B_OLD, "idle", None)
+                }),
+            ),
+        )
+        .await;
+        for (name, ver) in [("shared", V_1), ("builder", V_A)] {
+            put_unit_doc(
+                &deploy,
+                &uc(
+                    name,
+                    Some(ver),
+                    RollState::Waiting,
+                    None,
+                    None,
+                    None,
+                    [("host-a", hc_waiting(V_0, ver))],
+                ),
+            )
+            .await;
+        }
+
+        let client = hub.connect("operator");
+        let a = status(&client, &["--host", "host-a"]).await;
+        // Own ordinary release build B_NEW stays in waiting despite host-gone's signed ask;
+        // host-gone's signed release-test run and same-platform signed cancellation are dropped.
+        assert_eq!(keys(&a["set"]["waiting"]), vec![B_NEW]);
+        assert!(keys(&a["set"]["cancelled"]).is_empty());
+
+        // Host-scoped summary of a Rolled host without `wanted` stays schema-valid (Waiting).
+        let no_wanted = uc(
+            "orphan",
+            None,
+            RollState::Waiting,
+            None,
+            None,
+            None,
+            [(
+                "host-a",
+                hc(Some(V_A), None, RollState::Rolled, None, None, None),
+            )],
+        );
+        let summarized = summarize_unit_doc(&no_wanted, no_wanted.hosts.clone(), true, false);
+        assert_eq!(summarized.state, RollState::Waiting);
+        let encoded = serde_json::to_value(&summarized).unwrap();
+        assert!(hgl_ai_kit::contract::read::<UnitConclusion>(&encoded).is_ok());
     }
 
     #[tokio::test(start_paused = true)]
