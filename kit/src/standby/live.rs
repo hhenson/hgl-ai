@@ -1,3 +1,4 @@
+// new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
 //! Which process of this host runs which build (hgl-ai#4955, before that hgl-ai#1122).
 //!
 //! A builder that has stopped finishes its builds while the next one runs new ones, and both
