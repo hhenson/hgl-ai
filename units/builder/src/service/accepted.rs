@@ -232,6 +232,7 @@ impl Worker {
             }
             let reason = authors::no_place("any host", waited);
             authors::answer(hub, &mut d.value, &reason);
+            self.takes_note(hub, &mut d.value);
             hub.doc_update(name, d.value, d.revision).await?;
             self.try_publish_ended(hub, &id).await?;
             return Ok(true);

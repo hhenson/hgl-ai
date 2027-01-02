@@ -108,11 +108,11 @@ pub struct Waits {
     pub claim_late: Duration,
     /// How long an author's own build may wait for a place before it ends with that answer.
     /// 0: for good, and the coordinator asks again for one that the operator ended.
-    /// setting: 0s | file | move: service policy, by host #7614
+    /// setting: 0s | file | rules: fallback for builder.waits.*.author_wait
     #[serde(with = "text")]
     pub author_wait: Duration,
     /// How long the oldest of them may wait before `health` warns.
-    /// setting: 1800s | file | move: service policy, by host #7614
+    /// setting: 1800s | file | rules: fallback for builder.waits.*.author_late
     #[serde(with = "text")]
     pub author_late: Duration,
     /// Between two looks for the places of finished tasks that nothing removes any more,

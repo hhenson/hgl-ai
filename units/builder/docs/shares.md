@@ -99,7 +99,9 @@ One that is overdue ends so even if a place is free by then or comes free in tha
 
 Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
-A builder that ends the build of a retired one sends that note itself, and the record still names the retired host.
+The bridge takes the note only from the host that the record names.
+So a builder that ends the build of another one, or tells of an end that the other left untold, first puts its own host in the record.
+The former host is then in `away` and `moved`.
 Of several attempts at one ask the last one's note counts.
 `admitted` tells which that is: how far the hub's events were, and where no event came between two, the place of the request (`req`).
 The author or the operator can ask anew.

@@ -265,6 +265,10 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
         if latest.value["published"] == true {
             return Ok(());
         }
+        if r["note_owed"] == true && latest.value["host"] != r["host"] {
+            // Another builder has taken the record, and its note is the one that counts.
+            return Ok(());
+        }
         latest.value["published"] = true.into();
         if sent_progress {
             latest
@@ -380,10 +384,11 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
     if r["note_owed"] == true
         && let Some(seat) = &seat
     {
-        // v2 is the word that no result comes. v1 has one.
+        // v2 is the word that no result comes. v1 has one. The hub drops a second note of
+        // the same ID, and that of a builder that has taken the record since has to go out.
         let note = Draft::new("note.build", body)
             .v(2)
-            .id(format!("build-{id}"))
+            .id(format!("build-{id}-{}", field(r, "host")?))
             .about(about);
         h.send_note_to(seat, note).await?;
         return Ok(());

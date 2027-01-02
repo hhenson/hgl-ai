@@ -155,6 +155,47 @@ impl Worker {
     pub(super) fn end_for(&self, h: &dyn Hub, r: &mut Value, reason: &str) {
         if self.answers(r) {
             answer(h, r, &by_operator(reason));
+            self.takes_note(h, r);
+        }
+    }
+
+    /// Have the owed note of `r` told from here: its readers take it only from the host that
+    /// the record names. The former host stays in `away` and `moved`, so that its builder
+    /// frees what it has of the build. `false`: this host has the record already.
+    pub(super) fn takes_note(&self, h: &dyn Hub, r: &mut Value) -> bool {
+        let here = &self.lane.cfg.host;
+        if r["note_owed"] != true || r["host"] == *here {
+            return false;
+        }
+        let from = r["host"].clone();
+        absent::moves(h, r, &from, false);
+        if r["away"].is_null() {
+            r["away"] = from;
+        }
+        r["host"] = here.clone().into();
+        // Both are of the former builder alone.
+        for k in ["taking_tree", "owner"] {
+            r.as_object_mut().unwrap().remove(k);
+        }
+        true
+    }
+
+    /// The record of the ended build `id`, once this builder has it if it owes a note that is
+    /// not out. Of two builders that tell, the last one to write has the record.
+    pub(super) async fn take_note(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        loop {
+            let mut d = get(h, id).await?;
+            if d.value["published"] == true || !self.takes_note(h, &mut d.value) {
+                return Ok(d);
+            }
+            match h.doc_update(&d.name, d.value.clone(), d.revision).await {
+                Ok(revision) => {
+                    d.revision = revision;
+                    return Ok(d);
+                }
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
