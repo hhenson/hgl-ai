@@ -1718,6 +1718,7 @@ fn context_draft(
         let mut body = item.note["body"].clone();
         if e["kind"] == "note.build" {
             failed_cases(&mut body, &mut tail);
+            few_artifacts(&mut body);
         }
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test"))
             && let Some(logs) = body
@@ -1768,6 +1769,23 @@ fn context_draft(
         tail,
         has_current_sendback,
         review,
+    }
+}
+
+/// A package of `contracts/` names several thousand files in its step, 600 KB of text. The turn
+/// gets the first names and how many there are.
+fn few_artifacts(body: &mut Value) {
+    const SHOWN: usize = 10;
+    let steps = body.get_mut("steps").and_then(Value::as_array_mut);
+    for step in steps.into_iter().flatten() {
+        let Some(files) = step.get_mut("artifacts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let all = files.len();
+        if all > SHOWN {
+            files.truncate(SHOWN);
+            step["artifacts_total"] = json!(all);
+        }
     }
 }
 
@@ -2024,6 +2042,26 @@ mod tests {
         let body = &mut turn["notes"][0]["note"]["body"];
         body.as_object_mut().unwrap().remove("tests");
         assert!(!told(&turn, &Limits::default()).contains("Failed test "));
+    }
+
+    #[test]
+    fn a_build_of_many_files_names_the_first_and_counts_them() {
+        use crate::job::contract;
+
+        let mut turn = example("assign");
+        let mut note = contract("roles/note.build.v1.examples/ok/fail-with-excerpts.json");
+        note["env"]["sender"] = json!("builder.lab1");
+        let files = |n| (0..n).map(|i| format!("artifacts/pack/f{i}.json"));
+        note["body"]["steps"] = json!([
+            {"name":"compile","status":"pass"},
+            {"name":"pack","status":"pass","artifacts":files(6746).collect::<Vec<_>>()},
+            {"name":"few","status":"pass","artifacts":files(10).collect::<Vec<_>>()}]);
+        turn["notes"][0]["note"] = note;
+        let s = told(&turn, &Limits::default());
+        assert!(s.contains(r#""artifacts_total":6746"#), "{s}");
+        assert_eq!(s.matches("artifacts_total").count(), 1, "{s}");
+        assert_eq!(s.matches("artifacts/pack/f9.json").count(), 2, "{s}");
+        assert!(!s.contains("artifacts/pack/f10.json"), "{s}");
     }
 
     #[test]
