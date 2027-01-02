@@ -1,0 +1,37 @@
+{
+  "env": {
+    "id": "stall-hub-store-file-high",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270101T163900Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "not_a_kind",
+    "store": "file",
+    "level": "high",
+    "used_bytes": 48318382080,
+    "limit_bytes": 68719476736,
+    "since": "20270101T163900Z",
+    "growth_bytes_per_hour": 2147483648,
+    "hours_left": 9,
+    "largest": [
+      {
+        "stream": "KV_doc_state",
+        "bytes": 21474836480
+      },
+      {
+        "stream": "EVT",
+        "bytes": 15032385536
+      },
+      {
+        "stream": "KV_doc_forge",
+        "bytes": 9663676416
+      }
+    ],
+    "limit": {
+      "name": "hub_store_percent"
+    },
+    "key": "hub-store:file:high"
+  }
+}

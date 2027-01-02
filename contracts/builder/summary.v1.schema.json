@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, and `reserved_bytes`, `peak_at_us` and `left_for` of a step, and `resources`.",
+  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, `admission`, `reserved_bytes`, `peak_at_us` and `left_for` of a step, `resources`, and `artifacts_total` of a step and failed attempt (hgl-ai#8918).",
   "type": "object",
   "properties": {
     "v": {"description": "v2 `BUILD_VERSION`.", "const": 1},
@@ -106,7 +106,16 @@
               "log_bytes": {"type": "integer", "minimum": 0},
               "errors": {"type": "integer", "minimum": 0},
               "warnings": {"type": "integer", "minimum": 0},
-              "artifacts": {"type": "array", "items": {"type": "string"}}
+              "artifacts": {
+                "description": "The failed attempt's artifacts. In a builder's summary these are the first ones, at most as many as the builder's setting; without `artifacts_total` the list is whole. The builder's `artifacts/@artifacts.txt` holds every path, including any left out here. These paths are under `artifacts/<step>@first/`; the builder keeps and serves them too, and a reader that fetches the pack leaves them out. A tester's list is whole and has no cut, count or inventory file.",
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "artifacts_total": {
+                "description": "Added (hgl-ai#8918): in a builder's summary, the full number of artifacts the failed attempt kept. Present only when `artifacts` is cut, and then greater than its length. Absent means the list is whole.",
+                "type": "integer",
+                "minimum": 1
+              }
             },
             "required": ["wall_ms", "log_bytes", "errors", "warnings", "artifacts"]
           },
@@ -183,9 +192,14 @@
           "errors": {"type": "integer", "minimum": 0},
           "warnings": {"type": "integer", "minimum": 0},
           "artifacts": {
-            "description": "The artifacts the step kept, each relative to the run's log directory: `artifacts/<step>/<path>`. This is how an artifact is laid out. It is fetched by `req.builder.artifact` with that path, which also gives the file's mode, or read by that path on the builder's own host.",
+            "description": "The artifacts the step kept, each relative to the run's log directory: `artifacts/<step>/<path>`. In a builder's summary these are the first ones, at most as many as the builder's setting; without `artifacts_total` the list is whole, as before. The builder's complete inventory is `artifacts/@artifacts.txt` in the build's artifact directory: UTF-8, one artifact path per line, covering every step and failed attempt, including paths left out here. The builder refuses to keep an artifact whose name has a line break. Fetch the inventory or an artifact by `req.builder.artifact` with that path, which also gives the file's mode, or read it by that path on the builder's own host. A path under `artifacts/<step>@first/` is a failed attempt's; the builder keeps and serves it too, and a reader that fetches the pack leaves it out. A tester's list is whole and has no cut, count or inventory file.",
             "type": "array",
             "items": {"type": "string"}
+          },
+          "artifacts_total": {
+            "description": "Added (hgl-ai#8918): in a builder's summary, the full number of artifacts the step kept. Present only when `artifacts` is cut, and then greater than its length. Absent means the list is whole. Only where this field is present does a reader that needs a path outside the short list read `artifacts/@artifacts.txt` first.",
+            "type": "integer",
+            "minimum": 1
           }
         },
         "required": ["name", "status"]
