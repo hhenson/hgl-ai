@@ -313,10 +313,106 @@ fn service_row(
     Ok(columns.join("\t"))
 }
 
+struct SchemaDefaults<'a> {
+    head: &'a dyn Source,
+    out: &'a mut Report,
+    refs: BTreeSet<String>,
+    values: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl SchemaDefaults<'_> {
+    fn walk(
+        &mut self,
+        path: &str,
+        schema: &serde_json::Value,
+        root: &serde_json::Value,
+        prefix: &str,
+        inherited: bool,
+    ) -> Result<()> {
+        let own = schema.get("default");
+        if !prefix.is_empty()
+            && !inherited
+            && let Some(default) = own
+        {
+            self.values
+                .entry(prefix.to_owned())
+                .or_default()
+                .insert(schema_default(default));
+        }
+        let inherited = inherited || own.is_some();
+        if let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) {
+            if let Some(local) = reference.strip_prefix('#') {
+                let key = format!("{path}{reference}");
+                if self.refs.insert(key.clone()) {
+                    if let Some(target) = root.pointer(local) {
+                        self.walk(path, target, root, prefix, inherited)?;
+                    }
+                    self.refs.remove(&key);
+                }
+            } else {
+                let (file, fragment) = reference.split_once('#').unwrap_or((reference, ""));
+                let target_path = crate::schema::target_path(path, file);
+                let key = format!("{target_path}#{fragment}");
+                if self.refs.insert(key.clone()) {
+                    if let Some(text) = self.head.read(&target_path)? {
+                        match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(target) => {
+                                let selected = if fragment.is_empty() {
+                                    Some(&target)
+                                } else {
+                                    target.pointer(fragment)
+                                };
+                                if let Some(selected) = selected {
+                                    self.walk(&target_path, selected, &target, prefix, inherited)?;
+                                }
+                            }
+                            Err(error) => self.out.push(
+                                Finding::new(
+                                    RULE,
+                                    &target_path,
+                                    format!("cannot read settings schema: {error}"),
+                                )
+                                .advisory(),
+                            ),
+                        }
+                    }
+                    self.refs.remove(&key);
+                }
+            }
+        }
+        if let Some(properties) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (name, child) in properties {
+                let child_path = records::join(prefix, name);
+                self.walk(path, child, root, &child_path, false)?;
+            }
+        }
+        for child in schema
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            self.walk(path, child, root, prefix, inherited)?;
+        }
+        for child in [schema.get("items"), schema.get("additionalProperties")]
+            .into_iter()
+            .flatten()
+            .filter(|child| child.is_object())
+        {
+            let child_path = records::join(prefix, "\u{2a}");
+            self.walk(path, child, root, &child_path, false)?;
+        }
+        Ok(())
+    }
+}
+
 fn schema_default(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text)
-            if !text.is_empty() && !text.contains(['\t', '\r', '\n']) =>
+            if !text.trim().is_empty() && !text.contains(['\t', '\r', '\n']) =>
         {
             text.clone()
         }
@@ -324,59 +420,6 @@ fn schema_default(value: &serde_json::Value) -> String {
         serde_json::Value::Array(items) if items.is_empty() => "empty".into(),
         serde_json::Value::Object(entries) if entries.is_empty() => "empty".into(),
         other => serde_json::to_string(other).expect("JSON serializes"),
-    }
-}
-
-fn schema_defaults(
-    schema: &serde_json::Value,
-    root: &serde_json::Value,
-    prefix: &str,
-    local_refs: &mut BTreeSet<String>,
-    defaults: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    if let Some(reference) = schema
-        .get("$ref")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|reference| reference.strip_prefix('#'))
-        && local_refs.insert(reference.to_owned())
-    {
-        if let Some(target) = root.pointer(reference) {
-            schema_defaults(target, root, prefix, local_refs, defaults);
-        }
-        local_refs.remove(reference);
-    }
-    if !prefix.is_empty()
-        && let Some(default) = schema.get("default")
-    {
-        defaults
-            .entry(prefix.to_owned())
-            .or_default()
-            .insert(schema_default(default));
-    }
-    if let Some(properties) = schema
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-    {
-        for (name, child) in properties {
-            let path = records::join(prefix, name);
-            schema_defaults(child, root, &path, local_refs, defaults);
-        }
-    }
-    for child in schema
-        .get("oneOf")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        schema_defaults(child, root, prefix, local_refs, defaults);
-    }
-    for child in [schema.get("items"), schema.get("additionalProperties")]
-        .into_iter()
-        .flatten()
-        .filter(|child| child.is_object())
-    {
-        let path = records::join(prefix, "*");
-        schema_defaults(child, root, &path, local_refs, defaults);
     }
 }
 
@@ -411,9 +454,14 @@ fn schema_inventory(
             }
         };
         units.insert(unit.to_owned());
-        let mut defaults = BTreeMap::new();
-        schema_defaults(&schema, &schema, "", &mut BTreeSet::new(), &mut defaults);
-        for (name, values) in defaults {
+        let mut defaults = SchemaDefaults {
+            head,
+            out,
+            refs: BTreeSet::new(),
+            values: BTreeMap::new(),
+        };
+        defaults.walk(path, &schema, &schema, "", false)?;
+        for (name, values) in defaults.values {
             let default = if values.len() == 1 {
                 values.first().expect("one default").clone()
             } else {
@@ -586,6 +634,46 @@ mod tests {
         assert_eq!(rows, [legacy]);
         assert_eq!(out.findings().len(), 1);
         assert!(out.findings()[0].advisory);
+    }
+
+    #[test]
+    fn schema_file_refs_and_direct_defaults_are_reported_once() {
+        let schema = serde_json::json!({
+            "properties": {
+                "aliased": {"$ref": "shared.v1.schema.json"},
+                "overridden": {"$ref": "shared.v1.schema.json", "default": 7},
+                "blank": {"default": "   "}
+            }
+        });
+        let shared = serde_json::json!({
+            "default": 1,
+            "properties": {"poll": {"default": 100}}
+        });
+        let head = Mem::new([
+            (
+                "contracts/demo/settings.demo.v1.schema.json",
+                schema.to_string(),
+            ),
+            ("contracts/demo/shared.v1.schema.json", shared.to_string()),
+        ]);
+        let mut out = Report::new("units");
+        let rows = generate(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert!(out.findings().is_empty(), "{:?}", out.findings());
+        let row = |name: &str, default: &str| {
+            format!(
+                "demo\t{name}\t{default}\trules\tyes\trules: declared by settings schema\tsettings.demo.v1"
+            )
+        };
+        assert_eq!(
+            rows,
+            [
+                row("aliased", "1"),
+                row("aliased.poll", "100"),
+                row("blank", "\"   \""),
+                row("overridden", "7"),
+                row("overridden.poll", "100"),
+            ]
+        );
     }
 
     #[test]

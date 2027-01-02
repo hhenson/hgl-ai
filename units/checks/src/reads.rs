@@ -23,10 +23,33 @@ fn record_value(expr: &Expr) -> bool {
 }
 
 fn json_accessor(name: &syn::Ident) -> bool {
-    let name = name.to_string();
-    matches!(name.as_str(), "get" | "get_mut" | "pointer" | "pointer_mut")
-        || name.starts_with("as_")
-        || name.starts_with("is_")
+    matches!(
+        name.to_string().as_str(),
+        "get"
+            | "get_mut"
+            | "pointer"
+            | "pointer_mut"
+            | "as_object"
+            | "as_object_mut"
+            | "as_array"
+            | "as_array_mut"
+            | "as_str"
+            | "as_i64"
+            | "as_u64"
+            | "as_f64"
+            | "as_bool"
+            | "as_null"
+            | "as_number"
+            | "is_object"
+            | "is_array"
+            | "is_string"
+            | "is_number"
+            | "is_i64"
+            | "is_u64"
+            | "is_f64"
+            | "is_boolean"
+            | "is_null"
+    )
 }
 
 fn read_value(expr: &Expr) -> bool {
@@ -35,7 +58,12 @@ fn read_value(expr: &Expr) -> bool {
     }
     match expr {
         Expr::Index(index) => read_value(&index.expr),
-        Expr::MethodCall(call) if json_accessor(&call.method) => read_value(&call.receiver),
+        Expr::MethodCall(call)
+            if json_accessor(&call.method)
+                || matches!(call.method.to_string().as_str(), "clone" | "take") =>
+        {
+            read_value(&call.receiver)
+        }
         Expr::Paren(paren) => read_value(&paren.expr),
         Expr::Group(group) => read_value(&group.expr),
         _ => false,
@@ -57,7 +85,7 @@ impl<'ast> Visit<'ast> for Reads {
 
     fn visit_expr_call(&mut self, expr: &'ast syn::ExprCall) {
         let from_value = matches!(&*expr.func, Expr::Path(path) if path.path.segments.last().is_some_and(|part| part.ident == "from_value"));
-        if from_value && expr.args.first().is_some_and(record_value) {
+        if from_value && expr.args.first().is_some_and(read_value) {
             self.count += 1;
         }
         syn::visit::visit_expr_call(self, expr);
@@ -65,6 +93,7 @@ impl<'ast> Visit<'ast> for Reads {
 }
 
 pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<()> {
+    let mut files = std::collections::BTreeMap::new();
     for path in paths {
         let source = path.strip_suffix(".rs");
         let Some((unit, _)) = source
@@ -76,10 +105,11 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
         if unit.contains('/') {
             continue;
         }
-        let Some(text) = head.read(path)? else {
-            continue;
-        };
-        let production = crate::rust_source::mask_rust_tests(&text);
+        if let Some(text) = head.read(path)? {
+            files.insert(path.clone(), text);
+        }
+    }
+    for (path, production) in crate::test_code::production_code(&files) {
         let Ok(file) = syn::parse_file(&production) else {
             continue;
         };
@@ -148,6 +178,22 @@ mod tests {
     }
 
     #[test]
+    fn counts_owned_and_parenthesized_from_value_arguments() {
+        assert_eq!(
+            count(
+                r#"
+                fn read(message: Message, doc: Doc) {
+                    let a: Row = serde_json::from_value(doc.value.clone()).unwrap();
+                    let b: Row = serde_json::from_value(message.body.take()).unwrap();
+                    let c: Row = serde_json::from_value((doc.value)).unwrap();
+                }
+                "#
+            ),
+            3
+        );
+    }
+
+    #[test]
     fn ignores_tests_comments_other_files_and_unrelated_values() {
         assert_eq!(
             count(
@@ -157,6 +203,13 @@ mod tests {
                 #[cfg(test)]
                 mod tests { fn read(doc: Doc) { let _ = doc.value["test"]; } }
                 fn unrelated(row: Row) { let _ = row.state["ordinary"]; }
+                fn not_json(reply: Reply, request: Request, plan: Plan) {
+                    reply.body.is_empty();
+                    request.body.is_some();
+                    plan.body.as_ref();
+                    plan.body.as_deref();
+                    plan.body.as_bytes();
+                }
                 "#
             ),
             0
@@ -171,5 +224,38 @@ mod tests {
         let mut out = Report::new("units");
         check(&head, &head.paths().unwrap(), &mut out).unwrap();
         assert!(out.findings().is_empty());
+    }
+
+    #[test]
+    fn ignores_out_of_line_test_modules_and_standalone_test_functions() {
+        let head = Mem::new([
+            (
+                "units/demo/src/lib.rs",
+                r#"
+                #[cfg(test)] mod tests;
+                #[cfg(test)] mod whole;
+                mod production;
+                #[test]
+                fn standalone() { let _ = doc.value["test"]; }
+                "#,
+            ),
+            (
+                "units/demo/src/tests.rs",
+                "fn t(doc: Doc) { doc.value[\"test\"]; }",
+            ),
+            (
+                "units/demo/src/whole.rs",
+                "#![cfg(test)]\nfn t(doc: Doc) { doc.value[\"test\"]; }",
+            ),
+            (
+                "units/demo/src/production.rs",
+                "fn read(doc: Doc) { doc.value[\"production\"]; }",
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 1, "{:?}", out.findings());
+        assert_eq!(out.findings()[0].file, "units/demo/src/production.rs");
+        assert!(out.findings()[0].message.starts_with('1'));
     }
 }

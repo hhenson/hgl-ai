@@ -462,7 +462,7 @@ async fn words(hub: &dyn Hub, ask: &Ask, tuning: &Tuning) -> Result<String> {
 /// The next step of such a review, by the rules in force.
 struct Plan {
     step: inputs::Step,
-    rules: Rules,
+    rules: std::sync::Arc<Rules>,
     revision: Revision,
     change: Candidate,
     /// The request, and whether it needs a bind.
@@ -666,9 +666,8 @@ impl Handling<'_> {
             return wait(format!("{repo}#{issue} has an author at work"));
         }
         let tuning = self.tuning.get();
-        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
-        let rules = rules_of(&rules_doc)?;
-        let by = match wrote(hub, ask, &rules, tuning.history_reads).await? {
+        let rules_at = self.reading.rules(hub).await?;
+        let by = match wrote(hub, ask, &rules_at.rules, tuning.history_reads).await? {
             Ok(by) => by,
             Err(said) => return Ok(said),
         };
@@ -689,7 +688,7 @@ impl Handling<'_> {
             retired: None,
             notes: Vec::new(),
         }));
-        let plan = Box::pin(self.plan_under(hub, j, rules_doc, rules)).await?;
+        let plan = Box::pin(self.plan_under(hub, j, rules_at)).await?;
         let pick = match plan.pick {
             Ok(pick) => pick,
             Err(why) => {
@@ -737,23 +736,21 @@ impl Handling<'_> {
     /// Pick the reviewer that the rules ask for first, of no family that wrote
     /// the change.
     async fn plan_landed(&self, hub: &dyn Hub, j: &mut Journal) -> Result<Plan> {
-        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
-        let rules = serde_json::from_value(rules_doc.value.clone())?;
-        self.plan_under(hub, j, rules_doc, rules).await
+        let rules_at = self.reading.rules(hub).await?;
+        self.plan_under(hub, j, rules_at).await
     }
 
     async fn plan_under(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
-        rules_doc: Doc,
-        rules: Rules,
+        rules_at: std::sync::Arc<RulesAt>,
     ) -> Result<Plan> {
         let tuning = self.tuning.get();
         let task = j.row.task.clone();
         let landed = j.row.routing.landed.clone().context("no landed change")?;
-        let revision = rules_doc.revision;
-        let policy = inputs::PolicyAt::new(&rules_doc);
+        let (rules_doc, rules, revision) = (&rules_at.doc, &rules_at.rules, rules_at.revision);
+        let policy = inputs::PolicyAt::new(rules_doc);
         let mut snapshot = j.snapshot(hub).await?;
         j.row.restore_review_proofs(&mut snapshot);
         let mut work = j.row.work.clone();
@@ -766,7 +763,7 @@ impl Handling<'_> {
                 hub,
                 &task,
                 &mut snapshot,
-                &rules,
+                rules,
                 Some((&self.landing, tuning)),
                 Some(&policy),
             )
@@ -777,9 +774,17 @@ impl Handling<'_> {
         let now = hub.clock().now();
         let doc = policy.get(hub).await?;
         let step = inputs::Step::pick(&snapshot);
-        inputs::check(hub, &task, revision, Some(&rules_doc.value), &step).await?;
+        inputs::check(
+            hub,
+            &self.reading,
+            &task,
+            revision,
+            Some(&rules_doc.value),
+            &step,
+        )
+        .await?;
         let pool = Pool {
-            rules: &rules,
+            rules,
             snapshot: &snapshot,
             usage: &usage,
             signed_out: &signed_out,
@@ -874,7 +879,7 @@ impl Handling<'_> {
         });
         Ok(Plan {
             step,
-            rules,
+            rules: rules_at.rules.clone(),
             revision,
             change,
             pick,
@@ -935,9 +940,9 @@ impl Handling<'_> {
         let mut order = j.row.routing.review.clone().context("no review order")?;
         // A decision that is out stands. One that is not goes out only under
         // the rules that it was picked by.
-        let rules = match hub.fetch(&order.id).await? {
-            Some(_) => hub.doc_get(RULES).await?.context("missing rules")?.revision,
-            None => order.revision,
+        let rules = match self.kept.has_record(hub, &order.id).await? {
+            true => hub.doc_get(RULES).await?.context("missing rules")?.revision,
+            false => order.revision,
         };
         let done = Box::pin(self.deliver(hub, j, &order, rev, (rules, step), retry)).await?;
         let refused = match done {
@@ -993,7 +998,7 @@ impl Handling<'_> {
             self.retire_unsent(hub, j, rev).await?;
             return Ok(None);
         }
-        if hub.fetch(&order.id).await?.is_some() {
+        if self.kept.has_record(hub, &order.id).await? {
             return Ok(Some(inputs::Step::Pick(BTreeSet::new())));
         }
         let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
@@ -1032,7 +1037,7 @@ impl Handling<'_> {
             *rev = j.save(hub, Some(*rev)).await?;
         }
         self.supplant(hub, j, &order).await?;
-        let out = hub.fetch(&order.id).await?.is_some();
+        let out = self.kept.has_record(hub, &order.id).await?;
         let routing = &mut j.row.routing;
         if let Some(landed) = &mut routing.landed {
             landed.retired = None;
@@ -1132,7 +1137,7 @@ impl Handling<'_> {
                             // A published decision includes the rules revision.
                             if let Some(old) = &mut j.row.routing.review
                                 && old.revision != plan.revision
-                                && hub.fetch(&old.id).await?.is_none()
+                                && !self.kept.has_record(hub, &old.id).await?
                             {
                                 old.revision = plan.revision;
                             }

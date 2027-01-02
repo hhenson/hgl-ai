@@ -33,7 +33,7 @@ pub(super) struct Inputs {
 
 /// The same for each review of one look.
 struct Shared {
-    rules: Rules,
+    rules: Arc<Rules>,
     landing: LandingSettings,
     tuning: Tuning,
     questions: Arc<Questions>,
@@ -109,7 +109,7 @@ impl Handling<'_> {
         if out.is_empty() {
             return Ok((still, others));
         }
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?.rules.clone();
         let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
