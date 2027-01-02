@@ -23,6 +23,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `replaced` | Judge whether a build or a test run, or its reused source, was replaced or fenced (`ready_run`, `ready_rebuild`), with no hub read. Missing-record policy stays with the caller. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
+| `wait` | One `wait.v1` record for each open item: put, clear and list, the limits and the pure overdue rule. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
@@ -41,7 +42,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
 | `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end and assert coverage of open items. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
