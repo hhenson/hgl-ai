@@ -55,7 +55,7 @@
         "null"
       ],
       "pattern": "^[a-z][a-z0-9-]{0,22}$",
-      "description": "The family of the model that the turn runs; null for a role that runs no model (a round end alone, the pin updater's, a `landed` turn). Stamped by the bridge, never by the model: a review's independence is checked against every turn that wrote the change."
+      "description": "The family of the model that the turn runs; null for a role or turn that runs no model (a round end alone, the pin updater's, a `landed` turn, a `ready` override, and a wrong-branch Ready `mend`). A mend also omits runtime and model. Stamped by the bridge, never by the model: a review's independence is checked against every turn that wrote the change."
     },
     "model": {
       "type": "string",
@@ -398,7 +398,7 @@
     "mend": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "Added (hgl-ai#8865): the envelope id of the evt.forge.refused whose expected_branch started this no-model wrong-branch Ready mend through cmd.roles.turn.v5. Present only where notes is empty and override is absent. It is the turn's durable cause across restart: the bridge does not start another mend for that refusal. With ready_refused on a failed outcome, the coordinator tells the controller once and starts no further turn; a clean mend instead emits a new Ready and no hand-back."
+      "description": "Added (hgl-ai#8865): the envelope id of the evt.forge.refused whose expected_branch started this no-model wrong-branch Ready mend through cmd.roles.turn.v5. Present only where notes is empty and override is absent. `can_write` is true: the mend may push and switch the task's branch even though it commits nothing and runs no model. It is the turn's durable cause across restart: the bridge does not start another mend for that refusal. For every mend that does not end clean, whatever its outcome (failed, prep-failed, busy, restart or another), the coordinator tells the controller once and starts no AI turn. Neither bridge nor coordinator retries a busy mend automatically; any later repair is the controller's or operator's decision. A clean mend instead emits a new Ready and no hand-back."
     },
     "ending": {
       "type": "object",
@@ -567,7 +567,7 @@
     "end_head": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "Added (#2445), at its end: the head that its round end left (`round-end-done`: the head committed for the owing turn). An end whose round end is owed carries the head that was committed for it, where one was; where its work was left uncommitted it has none, and the head of its link is in the `round-end-done` that states the round end done (lander card)."
+      "description": "Added (#2445), at its end: the head that its round end left (`round-end-done`: the head committed for the owing turn). An end whose round end is owed carries the head that was committed for it, where one was; where its work was left uncommitted it has none, and the head of its link is in the `round-end-done` that states the round end done (lander card). A mend is the exception: it commits nothing, but always states the checkout's HEAD as end_head, even when uncommitted changes, an uncertain push or another failure leaves the work unpushed. That known HEAD lets the existing reader checks compare ready_refused.head without a new exception."
     },
     "forge_has": {
       "type": "boolean",
@@ -598,7 +598,7 @@
     },
     "ready_refused": {
       "type": "object",
-      "description": "Added (hgl-ai#6597), only on `phase` `failed` with `outcome` `failed` of an implementor's turn: the turn asked for a Ready build, it brought an order again to send the Ready that an earlier turn of the same order asked for and that did not go out (such a turn runs no model and cannot write), or it is a wrong-branch Ready mend (`mend` names its refusal). In the first two cases the work is pushed, and roles then refused the Ready at the turn's end (its check of the pushed head, or the choice of the build), or could not make the request. A mend also states this field when its work does not contain the claimed branch, the checkout is dirty, set-branch is refused, or its push is uncertain; no Ready is sent then, and `end_head` and `forge_has` say how far the push got. No new build was asked for, so none is to be waited for. Stated by roles, never by the model, and handed on by the bridge unchanged. `ending` is `crashed` as before, with the same reason: this field alone tells such an end from a crash of the run. Reader check, which the schema does not make: on any other phase, outcome or role it is refused. `head` is the turn's `end_head`; with no `end_head`, it is `start_head` for a failed mend or where the turn could not write (`can_write` false). Not stated: a run that failed itself, an ordinary commit or push that was refused or is owed outside a mend, a build request that was sent and then refused (`idle.refused`), a turn that took in a release pass. Where it is absent, nothing is known (an older roles or bridge).",
+      "description": "Added (hgl-ai#6597), only on `phase` `failed` with `outcome` `failed` of an implementor's turn: the turn asked for a Ready build, it brought an order again to send the Ready that an earlier turn of the same order asked for and that did not go out (such a turn runs no model and cannot write), or it is a wrong-branch Ready mend (`mend` names its refusal). In the first two cases the work is pushed, and roles then refused the Ready at the turn's end (its check of the pushed head, or the choice of the build), or could not make the request. A mend also states this field when its work does not contain the claimed branch, the checkout is dirty, set-branch is refused, or its push is uncertain; no Ready is sent then. Its `end_head` is always the checkout's HEAD, even where the work is unpushed, and `forge_has` says whether the push completed. No new build was asked for, so none is to be waited for. Stated by roles, never by the model, and handed on by the bridge unchanged. `ending` is `crashed` as before, with the same reason: this field alone tells such an end from a crash of the run. Reader check, which the schema does not make: on any other phase, outcome or role it is refused. `head` is the turn's `end_head`; only where the turn could not write (`can_write` false) and states no `end_head` is it `start_head`. A failed mend has can_write true and always has end_head, so the coordinator and the forge receiver keep their existing check. Not stated: a run that failed itself, an ordinary commit or push that was refused or is owed outside a mend, a build request that was sent and then refused (`idle.refused`), a turn that took in a release pass. Where it is absent, nothing is known (an older roles or bridge).",
       "properties": {
         "head": {
           "type": "string",
