@@ -129,6 +129,10 @@ That sign offers the service no shared builds.
 `build artifact` of a Windows build name it. They fail at once if that builder has given
 no sign of life, or if another builder's newer sign shows that its own no longer holds.
 
+At the start of each build the service passes its `[kit] job_look_again` in force,
+a live override included, to the process that owns the build. That value holds for
+all jobs of the build. The local modes and `build-one` read the host file for each job.
+
 The service answers health, step log and artifact requests. It resumes
 pending build records after restart and reuses completed publications.
 A build whose result is over 4 MiB ends as `not-run` with the reason that its

@@ -578,3 +578,109 @@ run.windows = "exit 1"
         "{early}"
     );
 }
+
+struct Idle;
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Unit for Idle {}
+
+/// Return once the running service has rules with this `alive_every` in force. Its sign of
+/// life tells so, and all timing rules of a document come into force together.
+async fn rules_in_force(
+    signs: &mut hgl_ai_kit::Revisions,
+    clock: &hgl_ai_kit::ScriptedClock,
+    alive_every: u64,
+) {
+    use futures::StreamExt;
+    loop {
+        clock.advance(chrono::Duration::minutes(10));
+        let sign = signs.next().await.unwrap().unwrap();
+        if sign.value["every_s"] == alive_every {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_hub_owner_gets_the_drain_interval_that_the_service_has_in_force() {
+    use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
+    use hgl_ai_kit::{Clock, Hub, hub::memory::MemoryHub};
+    use std::sync::Arc;
+    const RULES: &str = "doc.rules.rules";
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let unit = source.join("units/sample");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("source"), "v1").unwrap();
+    crate::revision::git(&source, &["add", "units"]);
+    // The step's parent is its worker, and that one's parent is the owner.
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "owner"
+run.windows = '''
+$ErrorActionPreference = 'Stop'
+$found = Get-CimInstance Win32_Process -Filter "ProcessId = $PID"
+foreach ($up in 1, 2) {
+    $found = Get-CimInstance Win32_Process -Filter "ProcessId = $($found.ParentProcessId)"
+}
+if ($found.CommandLine -notlike '*__fetch-owner*') { exit 9 }
+Write-Output ('drain ' + $found.CommandLine.Trim().Split(' ')[-1])
+'''
+"#,
+    );
+    let (memory, clock) = MemoryHub::scripted();
+    let rules = memory.connect("rules");
+    let worker = Arc::new(memory.connect("builder"));
+    let host_file = dir.path().join("host.toml");
+    fs::write(&host_file, "[kit]\njob_look_again = \"1s\"\n").unwrap();
+    let running = hgl_ai_kit::Service::new("builder", "test", worker.clone())
+        .boot(clock.now(), Some("test-a"))
+        .host_file(&host_file)
+        .start(Idle)
+        .await
+        .unwrap();
+    let mut signs = worker.doc_watch("doc.builder.alive.test-a").await.unwrap();
+    let root = dir.path().join("builder");
+    let backend = Native::new(
+        env!("CARGO_BIN_EXE_hgl-ai-builder").into(),
+        Arc::new(BuilderRoot::open(&root).unwrap()),
+        source.as_os_str(),
+    )
+    .unwrap();
+    let mut revision = None;
+    for (id, alive_every, seconds) in [(FIRST, 20, 5), (SECOND, 40, 7)] {
+        let value = json!({"kit": {
+            "alive_every": {"test-a": alive_every},
+            "job_look_again": {"test-a": seconds},
+        }});
+        revision = Some(match revision {
+            None => rules.doc_create(RULES, value).await.unwrap(),
+            Some(last) => rules.doc_update(RULES, value, last).await.unwrap(),
+        });
+        rules_in_force(&mut signs, &clock, alive_every).await;
+        let result = backend.build(id, &head, "demo", "sample").unwrap();
+        assert_eq!(result["status"], "pass", "{result}");
+        let log = fs::read_to_string(root.join("results").join(id).join("build.log")).unwrap();
+        let want = format!("drain {seconds}");
+        assert!(log.lines().any(|line| line.trim() == want), "{log}");
+    }
+    running.stop().await.unwrap();
+
+    // The owner has the bounds of the setting too.
+    let refused = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
+        .arg("__fetch-owner")
+        .arg(&root)
+        .arg(&source)
+        .args([THIRD, &head, "demo", "sample", "1", "61"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let told = String::from_utf8_lossy(&refused.stderr);
+    assert!(told.contains("job drain interval"), "{told}");
+    assert!(!root.join("live").join(THIRD).exists());
+}
