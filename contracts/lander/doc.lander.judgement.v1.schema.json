@@ -28,8 +28,8 @@
           "minimum": 1
         },
         "settings": {
-          "description": "The complete landing-settings text used for tier, bar, disjointness and platform selection, as landing_tier_snapshot returns it.",
-          "type": "string",
+          "description": "The complete landing-settings text used for tier, bar, disjointness and platform selection, as landing_tier_snapshot returns it, or null when the settings could not be read. The judgement is then still written, and its answer is never lands.",
+          "type": ["string", "null"],
           "minLength": 1
         },
         "main": {

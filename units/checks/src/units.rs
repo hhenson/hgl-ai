@@ -10,7 +10,7 @@
 //! of the unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`,
-//! `lock-source`, `lock-lag`, `script`, `service-setting`, `unit-read`, and against a base
+//! `lock-source`, `lock-lag`, `script`, `service-setting`, `unit-read`, `untyped-read`, and against a base
 //! `version-limit` and `reader-behind` (`crate::versions`). v2 has no code for the first three,
 //! `release-list`, `lock-lag` and `unit-read`: they are new and small. `recipe` and `tests`
 //! are `crate::recipe`, copied from v2's `Recipe`; `lock-source` is `crate::locks`, moved
@@ -5960,6 +5960,7 @@ pub fn check(input: &Input) -> Result<Report> {
     crate::versions::check(input, &mut out)?;
     crate::tiers::check(head, &paths, &mut out)?;
     crate::settings::check(head, &paths, &mut out)?;
+    crate::reads::check(head, &paths, &mut out)?;
     crate::release_workflow::check(head, &paths, &mut out)?;
     out.extend(crate::scripts::check(head, &paths)?);
     let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
