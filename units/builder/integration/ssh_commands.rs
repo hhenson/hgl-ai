@@ -1373,6 +1373,37 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
     assert_eq!((spent.files, spent.bytes), (3, 149));
 }
 
+/// hgl-ai#8610: of two files with one path below their roots, the second is left out.
+#[test]
+fn a_remote_file_with_the_path_of_another_one_is_left_out() {
+    let remote = Remote::new();
+    let ssh = remote.unowned();
+    let ws = remote.workspace();
+    for root in [&ws.src, &ws.build] {
+        let bin = Path::new(root).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("tool"), root).unwrap();
+    }
+    let dir = remote.root.join("collected");
+    let target = ArtifactTarget {
+        dir: &dir,
+        below: &[ws.src.clone(), ws.build.clone()],
+        kept: &[],
+        spent: &mut Default::default(),
+        seen: &mut Default::default(),
+        limit: 4096,
+        again: &mut Repair(None),
+    };
+    let patterns = ["bin/*".to_owned(), format!("{}/bin/*", ws.build)];
+    let got = ssh.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
+    assert_eq!(got.files, [dir.join("bin/tool")]);
+    assert_eq!(
+        got.left_out,
+        ["tool has the path of another artifact, bin/tool"]
+    );
+    assert_eq!(fs::read(&got.files[0]).unwrap(), ws.src.as_bytes());
+}
+
 /// The background retry and the next build's preparation can free one build at a time. The
 /// second must not clean a checkout that the next build already has.
 #[tokio::test(flavor = "multi_thread")]

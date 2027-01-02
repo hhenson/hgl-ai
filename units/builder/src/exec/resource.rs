@@ -24,6 +24,11 @@ pub(crate) fn tar(root: &Path, dir: &str, dest: &Path, limit: u64) -> Result<()>
     archive::pack(root, dir, dest, limit)
 }
 
+#[cfg(test)]
+pub(crate) fn untar(tar: &Path, dest: &Path) -> Result<()> {
+    archive::unpack(tar, dest)
+}
+
 /// The SHA-256 of the file `path`.
 pub(crate) fn sha256(path: &Path) -> Result<String> {
     store::digest(path)

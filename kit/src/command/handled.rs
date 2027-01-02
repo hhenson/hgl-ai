@@ -110,18 +110,20 @@ mod tests {
     use crate::hub::memory::MemoryHub;
     use crate::{Handled, Message, Service, Unit};
 
-    /// The lander's program, whose group is `land`.
-    struct Land;
+    /// A program with the groups that it declares.
+    struct Demo(&'static [&'static str]);
 
-    impl Command for Land {
+    const GROUPS: Demo = Demo(&["show"]);
+
+    impl Command for Demo {
         fn unit(&self) -> &str {
-            "lander"
+            "demo"
         }
         fn version(&self) -> &str {
             "v1"
         }
         fn groups(&self) -> &[&str] {
-            &["land"]
+            self.0
         }
         fn run(&self, ctx: &Ctx) -> Result<Done> {
             bail!("the unit has {:?}", ctx.args)
@@ -132,17 +134,17 @@ mod tests {
     fn the_words_name_the_service_and_its_host() {
         let of = |words: &[&str]| {
             let args: Vec<_> = words.iter().map(|w| (*w).to_owned()).collect();
-            asked(&Land, &parse(&args, &mut std::io::empty()).unwrap())
+            asked(&GROUPS, &parse(&args, &mut std::io::empty()).unwrap())
         };
         let is = |unit: &str, host: Option<&str>| {
             let (unit, host) = (unit.to_owned(), host.map(str::to_owned));
             Some(Asked { unit, host })
         };
-        for group in ["lander", "land"] {
+        for group in ["demo", "show"] {
             let of = |rest: &[&str]| of(&[&[group, "handled"], rest].concat());
-            assert_eq!(of(&["--json"]).unwrap(), is("lander", None));
+            assert_eq!(of(&["--json"]).unwrap(), is("demo", None));
             let host = ["--host", "host-a"];
-            assert_eq!(of(&host).unwrap(), is("lander", Some("host-a")));
+            assert_eq!(of(&host).unwrap(), is("demo", Some("host-a")));
             let other = ["--host", "host-a", "--unit", "seat-b"];
             assert_eq!(of(&other).unwrap(), is("seat-b", Some("host-a")));
             for bad in [
@@ -162,31 +164,35 @@ mod tests {
     /// that the kit took the words. An operand that is spelled `handled` stays the unit's.
     #[test]
     fn only_a_group_of_the_program_gives_the_kit_the_word() {
-        let call = |args: &[&str]| {
+        let call = |demo: &Demo, args: &[&str]| {
             let args: Vec<_> = args.iter().map(|a| (*a).to_owned()).collect();
             let mut ctx = parse(&args, &mut std::io::empty()).unwrap();
             ctx.env.insert("HGL_AI_RELAY".into(), "hub:4222".into());
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let stdin = &mut std::io::empty();
-            let code = run_parsed(&Land, &args, Ok(ctx), stdin, &mut out, &mut err);
+            let code = run_parsed(demo, &args, Ok(ctx), stdin, &mut out, &mut err);
             assert_eq!(code, EXIT_FAIL);
             String::from_utf8(err).unwrap()
         };
         for args in [
-            &["land", "handled"][..],
-            &["lander", "handled", "--unit", "builder", "--host", "host-w"],
+            &["show", "handled"][..],
+            &["demo", "handled", "--unit", "builder", "--host", "host-w"],
         ] {
-            let err = call(args);
+            let err = call(&GROUPS, args);
             assert!(err.contains("HGL_AI_RELAY"), "{args:?}: {err}");
         }
         for args in [
             &["handled"][..],
             &["recipe", "handled"],
             &["recipe", "handled", "--unit", "kit"],
-            &["land", "recipe", "handled"],
+            &["show", "recipe", "handled"],
         ] {
-            assert_eq!(call(args), format!("lander: the unit has {args:?}\n"));
+            let passed = format!("demo: the unit has {args:?}\n");
+            assert_eq!(call(&GROUPS, args), passed);
         }
+        // An installed group that the program does not declare.
+        let undeclared = call(&Demo(&[]), &["show", "handled"]);
+        assert_eq!(undeclared, "demo: the unit has [\"show\", \"handled\"]\n");
     }
 
     struct Worker;

@@ -605,6 +605,118 @@ mod tests {
         assert_eq!(now, Some((page(&format!("{copy}\n\n{two}")), true)));
     }
 
+    #[test]
+    fn a_fence_that_is_indented_as_code_ends_no_example() {
+        let two = part(2, "Two.");
+        for (open, inner) in [
+            ("~~~md", "    ~~~"),
+            ("```md", "    ```"),
+            ("~~~md", "\t~~~"),
+            ("~~~md", "  \t~~~"),
+            ("   ~~~md", "    ~~~"),
+            ("~~~md", "~~~\u{00a0}"),
+            ("~~~md", "\u{00a0}~~~"),
+            ("```md", "```\u{00a0}"),
+            // None of these is a list item around the fence.
+            ("- - -\n\n  ~~~md", "    ~~~"),
+            ("* * *\n\n  ~~~md", "    ~~~"),
+            ("Text.\n2. More.\n\n   ~~~md", "     ~~~"),
+            ("Text.\n*\n\n  ~~~md", "    ~~~"),
+            ("-\n\n  ~~~md", "    ~~~"),
+            ("- <!--\nText.\n-->\n  ~~~md", "    ~~~"),
+            ("<!--\n- One:\n-->\n  ~~~md", "    ~~~"),
+            ("- One:\n\nText.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n\n  >\nOutside.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n\n  <div>\nOutside.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n\n  <div>\n  inner\nOutside.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n\n  <pre>\n  inner\nOutside.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n\n  <span>\nOutside.\n\n  ~~~md", "    ~~~"),
+            (
+                "- One:\n\n  <span title=\">\">\nOutside.\n\n  ~~~md",
+                "    ~~~",
+            ),
+            ("- One:\n\n  [a]: /url\nOutside.\n\n  ~~~md", "    ~~~"),
+            ("- One:\n\n  [a]: </my uri>\nOutside.\n\n  ~~~md", "    ~~~"),
+            (
+                "- One:\n\n  [a]: </my uri> \"title\"\nOutside.\n\n  ~~~md",
+                "    ~~~",
+            ),
+            ("- One:\n\n  > <!--\nOutside.\n-->\n\n  ~~~md", "    ~~~"),
+            ("- One:\n  ===\nOutside.\n\n  ~~~md", "    ~~~"),
+            ("<div>\n# Heading\n2. Two:\n\n   ~~~md", "     ~~~"),
+            ("- One:\n# Heading\n\n  ~~~md", "    ~~~"),
+            ("- One:\n> Quote\n\n  ~~~md", "    ~~~"),
+            ("- One:\n<!-- note -->\n\n  ~~~md", "    ~~~"),
+            ("    - One:\n\n  ~~~md", "    ~~~"),
+        ] {
+            let mark = if open.contains('~') { "~~~" } else { "```" };
+            let example = format!("{open}\n{inner}\n{MARKER}\n{mark}");
+            for ends in ["\n", "\r\n"] {
+                let body = page(&example).replace('\n', ends);
+                let (now, _) = write(&mut wrote(1, &page("")), &body, "Two.").unwrap();
+                let expected = page(&format!("{example}\n\n{two}"));
+                assert_eq!(now.replace("\r\n", "\n"), expected);
+                // Without the real marker nothing is changed, the closing lines neither.
+                let body = format!("Closes #12\n\n{example}").replace('\n', ends);
+                assert_eq!(intent().placed(&body, "Two."), None, "{body}");
+                let edited = intent().edited(&json!({"body":body}), Some("Part of #12\n\n"), None);
+                assert!(edited.is_err(), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fence_in_a_list_ends_only_within_reach_of_its_item() {
+        for (open, inner, end) in [
+            ("- One:\n\n  ~~~md", "      ~~~", "  ~~~"),
+            ("- One:\n\n  ~~~md", "\t  ~~~", "     ~~~"),
+            ("- - -\n- One:\n\n  ~~~md", "      ~~~", "     ~~~"),
+            ("- * * *\n\n  ~~~md", "      ~~~", "     ~~~"),
+            ("1. One:\n2. Two:\n\n   ~~~md", "       ~~~", "      ~~~"),
+            ("- One:\n  2. Two:\n\n   ~~~md", "      ~~~", "     ~~~"),
+        ] {
+            let mut scan = Scan::default();
+            for line in open.lines() {
+                scan.plain(line);
+            }
+            for (line, fenced) in [(inner, true), ("   Text.", true), (end, false)] {
+                assert!(!scan.plain(line), "{open}\n{line}");
+                assert_eq!(scan.fenced(), fenced, "{open}\n{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fence_ends_its_example_as_far_in_as_its_list_allows() {
+        for example in [
+            "~~~md\n   ~~~",
+            "   ~~~md\n~~~",
+            "- One:\n  ~~~md\n  a\n    ~~~",
+            "- One:\n\n  ~~~md\n     ~~~",
+            "- One:\nText.\n\n  ~~~md\n     ~~~",
+            "- One:\n\n  [a]: </broken\nText.\n\n  ~~~md\n     ~~~",
+            "- One:\n\n  <span title=\"a\">hi</span>\nText.\n\n  ~~~md\n     ~~~",
+            "- One:\n  Text <!--\nmore\n-->\n\n  ~~~md\n     ~~~",
+            "10. One:\n\n    ~~~md\n    ~~~",
+            "1. One:\n   - Two:\n\n     ~~~md\n       ~~~",
+            "- 1. One:\n\n     ~~~md\n        ~~~",
+            "-\tOne:\n\n\t~~~md\n\t~~~",
+            "- One <!-- note -->\n  ~~~md\n     ~~~",
+            "- One:\n  <!-- note -->\n  ~~~md\n     ~~~",
+            "<!-- note -->\n2. Two:\n   ~~~md\n      ~~~",
+            "# Heading\n2. Two:\n   ~~~md\n      ~~~",
+            "Heading\n===\n2. Two:\n   ~~~md\n      ~~~",
+            "1. One:\n2. Two:\n\n   ~~~md\n      ~~~",
+            "-\n  One:\n\n  ~~~md\n     ~~~",
+            // Code by its indent alone, in pairs.
+            "    ~~~\n    ~~~",
+        ] {
+            let now = write(&mut intent(), &page(example), "One.");
+            let expected = page(&format!("{example}\n\n{}", part(1, "One.")));
+            assert_eq!(now, Some((expected, false)), "{example}");
+        }
+    }
+
     const MODEL: &str = "Family claude, model claude-opus-5-6. ";
 
     fn said(headline: Option<&str>, text: &str) -> Option<String> {
