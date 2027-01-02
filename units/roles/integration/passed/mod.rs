@@ -350,6 +350,58 @@ fn a_ready_never_goes_out_with_a_run_or_a_build_that_was_replaced() {
     }
 }
 
+/// hgl-ai#8786: a build reusing a source fenced for another ask still stands; one fenced for
+/// the same ask is dropped.
+#[test]
+fn a_ready_keeps_a_pass_whose_build_reuses_a_source_fenced_for_another_ask() {
+    const MAKER: &str = "20261218-161000-5d3e7d";
+    const NEW: &str = "20261219-100000-5d3e7b";
+    const OTHER_RUN: &str = "20261218-163500-5d3e70";
+
+    let p = passed();
+    p.sent(&p.f.turn(&p.pass));
+    let build_id = p.build.as_str().unwrap();
+    let build_path = p.f.root.join(p.record(false));
+    let maker_path = p.f.root.join(format!("records/doc.builder.build.{MAKER}"));
+    let ask =
+        |env: &str, body: &str| json!({"request": {"env": {"id": env}, "body": {"id": body}}});
+    fs::write(
+        &build_path,
+        json!({
+            "reused": {"from": MAKER},
+            "asked": ask("ask-b", build_id),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &maker_path,
+        json!({
+            "asked": ask("ask-a", MAKER),
+            "replaced": {"by": NEW, "ready_run": OTHER_RUN},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    p.f.model(&reword(""));
+    let mut req = said();
+    req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
+    p.sent(&p.f.bound(&req, accept).0);
+
+    // Same-ask fence drops the pass and asks for a new build.
+    fs::write(
+        &maker_path,
+        json!({
+            "asked": ask("ask-b", build_id),
+            "replaced": {"by": NEW, "ready_run": OTHER_RUN},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-4");
+    p.rebuilt(&p.f.bound(&req, accept).0);
+}
+
 #[test]
 fn a_ready_that_waits_with_a_replaced_run_goes_to_the_model() {
     let p = passed();
