@@ -441,6 +441,19 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A list that changed names nothing twice, which the schema cannot hold. A stored repeat
+/// blocks no other change.
+fn no_repeat(list: &str, names: &Value, old: &Value) -> Result<()> {
+    if names == old {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    for name in rows(names).map(text) {
+        ensure!(seen.insert(name), "{list} names {name} twice");
+    }
+    Ok(())
+}
+
 /// The words on `repos` and `triage.repos` that the schema cannot hold (hgl-ai#4579). As
 /// with [`changed_rows`], a stored document that breaks one blocks no other change: a
 /// list is checked when it changes, and a pair when either of its lists does.
@@ -449,15 +462,8 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
     let moved = *repos != old["repos"];
     let triage = &doc["triage"]["repos"];
     let triage_moved = *triage != old["triage"]["repos"];
-    for (list, names, changed) in [
-        ("repos", repos, moved),
-        ("triage.repos", triage, triage_moved),
-    ] {
-        let mut seen = BTreeSet::new();
-        for name in rows(names).map(text).filter(|_| changed) {
-            ensure!(seen.insert(name), "{list} names {name} twice");
-        }
-    }
+    no_repeat("repos", repos, &old["repos"])?;
+    no_repeat("triage.repos", triage, &old["triage"]["repos"])?;
     let queue = &doc["queue_priority"];
     // Without `repos` no order is configured, and any name may have priority.
     let queue_checked = repos.is_array() && (moved || *queue != old["queue_priority"]);
@@ -472,20 +478,6 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
                 text(name)
             );
         }
-    }
-    Ok(())
-}
-
-/// A class stands once in `hosts.order`, which the schema cannot hold (hgl-ai#8599). As
-/// with [`repositories`], the list is checked when it changes.
-fn class_order(doc: &Value, old: &Value) -> Result<()> {
-    let order = &doc["hosts"]["order"];
-    let mut seen = BTreeSet::new();
-    for class in rows(order)
-        .map(text)
-        .filter(|_| *order != old["hosts"]["order"])
-    {
-        ensure!(seen.insert(class), "hosts.order names {class} twice");
     }
     Ok(())
 }
@@ -671,7 +663,11 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
-    class_order(doc, old)?;
+    no_repeat(
+        "hosts.order",
+        &doc["hosts"]["order"],
+        &old["hosts"]["order"],
+    )?;
     no_new_fault("deputy", deputy_faults, doc, old)?;
     standing::check(doc, old)?;
     turn_programs::check(doc, old)?;
