@@ -1469,8 +1469,7 @@ impl Handling<'_> {
             // Failed work goes back, so nobody is asked to read it.
             let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
-            let read =
-                boxed(|| self.contract_read(hub, &mut j, &mut rev, c, by, at, label_hold)).await?;
+            let read = boxed(|| self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let ControlFlow::Break(read) = read else {
                 return Ok(ControlFlow::Continue(()));
             };

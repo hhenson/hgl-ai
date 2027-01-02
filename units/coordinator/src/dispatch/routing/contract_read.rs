@@ -802,11 +802,11 @@ impl Handling<'_> {
         c: &Candidate,
         (rules, at): (&Rules, Revision),
         trigger: Option<u64>,
-        label_hold: bool,
     ) -> Result<ControlFlow<Option<Gate>>> {
         if !c.area.needs_read() {
             return Ok(ControlFlow::Break(None));
         }
+        let label_hold = rules.label_hold(&j.row.task.repo, j.row.review.labels());
         let was_held = std::mem::replace(&mut j.row.routing.read_label_hold, label_hold);
         let renew = was_held
             && !label_hold
