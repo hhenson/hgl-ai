@@ -88,24 +88,25 @@ pub async fn turn(
     if let Some(result) = stopped(j, control, None) {
         return Ok(bare.finish(j, result, None));
     }
+    let (limits, relay) = (Limits::read(env), control.bridge.is_some());
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    let base_text = prompt::start(&base);
+    let fitted = if j.owners_words() {
+        prompt::said_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
+    } else if j.main_failed() {
+        prompt::main_failure_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
+    } else if j.placed() {
+        prompt::place_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
+    } else {
+        prompt::escalate_fitted(j, &limits, relay, &base_text, bare.dir(), limit)?
+    };
     // A turn without a topic has no number of a binding, so there is nothing to prepare.
     if !j.taskless()
         && let Some(result) = bare.refused(j, control, session(j)).await
     {
         return Ok(bare.finish(j, result, None));
     }
-    let (limits, relay) = (Limits::read(env), control.bridge.is_some());
-    let task = if j.owners_words() {
-        prompt::said(j, &limits, relay)
-    } else if j.main_failed() {
-        prompt::main_failure(j, &limits, relay)
-    } else if j.placed() {
-        prompt::place(j, &limits, relay)
-    } else {
-        prompt::escalate(j, &limits, relay)
-    };
-    let prompt = prompt::start(&base) + &task;
-    let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
+    let (mut result, run) = bare.run(env, j, fitted.prompt, idle, out, control).await;
     base.state(env, j, &mut result, &run);
     if result["outcome"] == "clean" {
         let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);

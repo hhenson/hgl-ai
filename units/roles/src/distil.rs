@@ -184,13 +184,24 @@ pub async fn turn(
         }
     };
     // As the bridge has it: a turn that prepares `none` runs no model.
-    let (runs, base) = match &plan {
-        Plan::Ask(_, rules) => {
+    let (runs, base, prepared_prompt) = match &plan {
+        Plan::Ask(place, rules) => {
             crate::groups::read(env, j, control).await;
             let base = base::load(env, j, Ok(rules.clone()), &[], control).await;
-            (session(j), base)
+            let has = base.versions().get("role").is_some();
+            let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+            let fitted = prompt::distil_fitted(
+                j,
+                place,
+                has,
+                &Limits::read(env),
+                &prompt::start(&base),
+                bare.dir(),
+                limit,
+            )?;
+            (session(j), base, Some((has, fitted.prompt)))
         }
-        _ => ("none", Base::default()),
+        _ => ("none", Base::default(), None),
     };
     if let Some(result) = stopped(j, control, None) {
         return Ok(bare.finish(j, result, None));
@@ -209,9 +220,7 @@ pub async fn turn(
         }
         Plan::Send(write) => Some(write),
         Plan::Ask(place, _) => {
-            let has = base.versions().get("role").is_some();
-            let task = prompt::distil(j, &place, has, &Limits::read(env));
-            let prompt = prompt::start(&base) + &task;
+            let (has, prompt) = prepared_prompt.expect("prompt fitted for Ask");
             let (ended, ran) = bare.run(env, j, prompt, idle, out, control).await;
             result = ended;
             base.state(env, j, &mut result, &ran);
