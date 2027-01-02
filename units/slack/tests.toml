@@ -4,7 +4,6 @@ unit = "slack"
 # Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_slack"
 parser = "cargo"
 time = "10m"

@@ -3,7 +3,6 @@ unit = "install"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tar -xf artifacts/compile/install-tests.tar && cd units/install && tests/unit"
 needs = ["tool:tar"]
 time = "10m"

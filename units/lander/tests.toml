@@ -3,14 +3,12 @@ unit = "lander"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_lander"
 parser = "cargo"
 time = "10m"
 
 [[step]]
 name = "cli"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl-ai-lander"
 parser = "cargo"
 time = "10m"

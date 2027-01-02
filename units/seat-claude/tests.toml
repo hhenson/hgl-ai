@@ -3,7 +3,6 @@ unit = "seat-claude"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_seat_claude"
 parser = "cargo"
 time = "10m"

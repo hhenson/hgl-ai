@@ -3,7 +3,6 @@ unit = "tree"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_tree"
 parser = "cargo"
 time = "10m"
