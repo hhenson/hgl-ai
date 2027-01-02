@@ -1840,7 +1840,11 @@ fn a_limit_before_the_retry_leaves_the_finding_of_an_outdated_program_no_verdict
         assert_eq!((step.status, step.exit), (status, Some(3)), "{outdated}");
         assert_eq!(step.limit.as_deref(), Some("time"), "{outdated}");
         let why = step.reason.as_deref().unwrap();
-        assert!(why.contains("retry refused"), "{why}");
+        assert!(
+            why.contains("retry refused: verification reached its time limit"),
+            "{why}"
+        );
+        assert_eq!(why.contains("no verdict on the change"), outdated, "{why}");
     }
 }
 

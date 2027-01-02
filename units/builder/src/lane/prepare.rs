@@ -271,12 +271,13 @@ impl Lane {
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
         // A build of purpose `main` runs no built-in check.
-        let installed = match purpose {
+        let snapshot = match purpose {
             "main" => None,
-            _ => self.installed_checks(repo)?,
+            _ => self.snapshot_checks(repo, &ws)?,
         };
-        let judge = (installed.as_ref())
-            .map(|installed| self.judge(&ws, main, programs, installed))
+        let installed = snapshot.as_ref().map(|s| s.installed.clone());
+        let judge = snapshot
+            .map(|snapshot| self.judge(&ws, main, programs, snapshot))
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));

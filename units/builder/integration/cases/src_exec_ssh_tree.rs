@@ -39,25 +39,39 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     let missing = ssh.check_commands(&tree, "/missing/checks").unwrap_err();
     assert!(missing.to_string().ends_with("failed for checks"));
     ssh.check_commands(&tree, &checks).unwrap();
-    let sum = sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(
-        fs::read(&checks).unwrap(),
-    ));
-    assert_eq!(ssh.sha256(&checks).unwrap(), hex::encode(sum));
-    assert!(ssh.sha256("/missing/checks").is_err());
+    let digest = |path: &Path| {
+        hex::encode(sha2::Digest::finalize(
+            <sha2::Sha256 as sha2::Digest>::new_with_prefix(fs::read(path).unwrap()),
+        ))
+    };
+    let (sum, version) = ssh.inspect_program(&checks).unwrap();
+    assert_eq!(sum, digest(Path::new(&checks)));
+    assert_eq!(version.as_deref(), Some("1"));
+    assert!(ssh.inspect_program("/missing/checks").is_err());
     // A failed check of its health: the version is known, and it is not taken into service.
     let failing = remote.join("failing");
     let says = json!({"unit":"checks","version":"2","checks":[]});
     crate::program::executable(&failing, &format!("#!/bin/sh\necho '{says}'\nexit 1\n"));
-    let failing = failing.to_str().unwrap();
-    assert_eq!(ssh.version(failing).as_deref(), Some("2"));
-    assert!(ssh.check_commands(&tree, failing).is_err());
+    let failing_path = failing.to_str().unwrap();
+    assert_eq!(ssh.version(failing_path).as_deref(), Some("2"));
+    assert_eq!(
+        ssh.inspect_program(failing_path).unwrap(),
+        (digest(&failing), Some("2".into()))
+    );
+    assert!(ssh.check_commands(&tree, failing_path).is_err());
+    assert!(fs::read_dir(&remote).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("checks-")
+    }));
     // The copy stays as it is while the program is written in place.
     let source = remote.join("source");
     let dir = remote.join("copies");
     let copy = || ssh.copy_program(source.to_str().unwrap(), dir.to_str().unwrap(), "checks");
     fs::write(&source, "first").unwrap();
     let sum = copy().unwrap();
-    assert_eq!(sum, ssh.sha256(source.to_str().unwrap()).unwrap());
+    assert_eq!(sum, digest(&source));
     fs::write(&source, "second").unwrap();
     assert_eq!(fs::read(dir.join("checks")).unwrap(), b"first");
     assert_ne!(copy().unwrap(), sum);

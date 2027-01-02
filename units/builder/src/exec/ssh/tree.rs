@@ -216,10 +216,27 @@ impl ShellExecutor {
             ))),
         }
     }
-    /// Of a file on the remote.
-    pub(crate) fn sha256(&self, path: &str) -> Result<String, HostError> {
-        let out = self.exec(&format!("sha256sum < {}", self.dialect.quote(path)), SHORT)?;
-        summed(&out).ok_or_else(|| HostError::Failed(format!("cannot read {path}")))
+    /// Copy `from` to a temporary path on the remote, read its SHA-256 and health version
+    /// from that copy, and remove the copy.
+    pub(crate) fn inspect_program(
+        &self,
+        from: &str,
+    ) -> Result<(String, Option<String>), HostError> {
+        let nonce =
+            crate::exec::launch::new_nonce().map_err(|e| HostError::Failed(e.to_string()))?;
+        let dir = format!("{}/checks-{nonce}", self.work_dir);
+        let copy = format!("{dir}/hgl-ai-checks");
+        let sha256 = self.copy_program(from, &dir, "hgl-ai-checks");
+        let result = sha256.map(|sum| (sum, self.version(&copy)));
+        if !matches!(result, Err(HostError::Unreachable(_))) {
+            let _ = self.exec_recorded(
+                "remove",
+                std::slice::from_ref(&dir),
+                &self.dialect.remove(&dir),
+                SHORT,
+            );
+        }
+        result
     }
     /// Copy the program `from` into `dir` as `name`, both on the remote. Returns the SHA-256
     /// of the copy.

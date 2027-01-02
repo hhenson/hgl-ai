@@ -295,13 +295,26 @@ async fn a_pass_is_reused_only_while_the_installed_program_says_the_same() {
 }
 
 /// hgl-ai#8601: a program names its version also where a check of its health fails. This host
-/// and one over SSH then choose the same one.
+/// and one over SSH then choose the same one over an older landed artifact.
 #[tokio::test]
 async fn a_failed_health_reply_chooses_the_same_program_here_and_over_ssh() {
     let mut home = Home::with_old_rules().await;
     home.land(&[(PROGRAM, "first\n")]);
     home.built_checks(&id(0), "-").await;
     let newest = home.land(&[(PROGRAM, "second\n")]);
+    let landed = home
+        .site
+        .worker
+        .landed_checks(records(home.site.h.as_ref()).await.unwrap().iter());
+    assert_eq!(landed.len(), 1);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    // Without a version in health, the older landed candidate wins.
+    let job = home
+        .prepare_with_programs("ready", "demo", &head, &landed)
+        .unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.program.as_ref(), Some(&landed[0]));
+    assert_eq!(main.outdated.as_deref(), Some(newest.as_str()));
     let says = json!({"unit":"checks","version":format!("1 ({newest:.12})"),
         "checks":[{"name":"store","level":"fail","text":"away"}]});
     let text = format!(
@@ -309,10 +322,12 @@ async fn a_failed_health_reply_chooses_the_same_program_here_and_over_ssh() {
         program("-")
     );
     install(&home.installed(), &text);
-    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
     let judged = |home: &Home| {
-        let job = home.prepare("ready", "demo", &head).unwrap();
+        let job = home
+            .prepare_with_programs("ready", "demo", &head, &landed)
+            .unwrap();
         let main = job.opts.main.as_ref().unwrap();
+        assert_eq!(main.program, None, "{}", main.judge);
         assert_eq!(main.outdated, None, "{}", main.judge);
         main.judge.clone()
     };
@@ -323,30 +338,82 @@ async fn a_failed_health_reply_chooses_the_same_program_here_and_over_ssh() {
     assert_eq!(judged(&home), here);
 }
 
-/// hgl-ai#8601: an update takes the place of the installed program after its look and before
-/// its copy. No build names the one and runs the other, here and over SSH.
+/// hgl-ai#8601: digest, health and execution come from one snapshot of the installed program.
+/// An update during health and a rollback after never mix executables, and a missing program
+/// fails preparation with a host error instead of `invalid-request`.
 #[tokio::test]
-async fn an_update_during_the_look_at_the_installed_program_gives_no_build() {
+async fn an_update_during_health_or_a_missing_program_keeps_verdicts_tied_to_its_snapshot() {
     let mut home = Home::with_old_rules().await;
-    home.land(&[(PROGRAM, "first\n")]);
+    let own = "units/demo/list.toml";
+    let old = home.land(&[(PROGRAM, "first\n")]);
+    let newest = home.land(&[(PROGRAM, "second\n")]);
     let installed = home.installed();
-    let next = installed.with_extension("next");
-    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
-    for ssh in [false, true] {
-        if ssh {
-            home.over_ssh().await;
-        }
-        install(&next, &program("-"));
-        let text = format!(
-            "#!/bin/sh\n[ \"$1\" != health ] || mv -f '{}' '{}'\n",
-            next.display(),
-            installed.display()
-        );
-        install(&installed, &text);
-        let why = home.prepare("ready", "demo", &head).err().unwrap();
-        assert!(why.to_string().contains("changed meanwhile"), "{why:#}");
-        home.prepare("ready", "demo", &head).unwrap();
-    }
+    let current = installed.with_extension("current");
+    let outdated = installed.with_extension("outdated");
+    let says_old = json!({"unit":"checks","version":format!("1 ({old:.12})"),"checks":[]});
+    let says_new = json!({"unit":"checks","version":format!("1 ({newest:.12})"),"checks":[]});
+    let current_text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then echo '{says_new}'; exit 0; fi\n{}",
+        program(own)
+    );
+    let outdated_text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then echo '{says_old}'; exit 0; fi\n{}",
+        program("-")
+    );
+    let swap_tmp = installed.with_extension("swap");
+    let swap_text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then cp -f '{}' '{}' && mv -f '{}' '{}'; echo '{says_old}'; exit 0; fi\n{}",
+        current.display(),
+        swap_tmp.display(),
+        swap_tmp.display(),
+        installed.display(),
+        program("-")
+    );
+    install(&current, &current_text);
+    install(&outdated, &outdated_text);
+    let head = home.change(&[(own, Some("name\n"))]);
+
+    // Missing installed program fails with a host error (not invalid-request).
+    fs::remove_file(&installed).unwrap();
+    let built = home.build("ready", "demo", &id(0), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    assert_eq!(built["not_run_cause"], Value::Null, "{built}");
+
+    // Outdated swaps live path to current during health: Ready 1 still runs its outdated
+    // snapshot (not-run on exit 3), Ready 2 runs current (pass), and after rollback to
+    // outdated, the gate does not reuse Ready 2 and ends not-run (not fail).
+    install(&installed, &swap_text);
+    let swap_sha = hex::encode(Sha256::digest(fs::read(&installed).unwrap()));
+    let (first, step) = home.rows("ready", &id(1), &head).await;
+    assert_eq!(first["status"], "not-run", "{first}");
+    assert_eq!(step["status"], "not-run", "{step}");
+    let why = step["reason"].as_str().unwrap();
+    assert!(why.contains(&swap_sha[..12]), "{why}");
+    assert!(why.contains(&newest[..12]), "{why}");
+
+    let (second, _) = home.rows("ready", &id(2), &head).await;
+    assert_eq!(second["status"], "pass", "{second}");
+
+    install(&installed, &outdated_text);
+    let (gate, step) = home.rows("gate", &id(3), &head).await;
+    assert_eq!(gate["reused"], Value::Null, "{gate}");
+    assert_eq!(gate["status"], "not-run", "{gate}");
+    assert_eq!(step["status"], "not-run", "{step}");
+
+    // Over SSH too: an update during health keeps the snapshot's version and digest, and a
+    // missing source fails with a host error (not WrongTarget).
+    home.over_ssh().await;
+    install(&installed, &swap_text);
+    let job = home.prepare("ready", "demo", &head).unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.outdated.as_deref(), Some(newest.as_str()));
+    assert!(main.judge.contains(&swap_sha[..12]), "{}", main.judge);
+    let job = home.prepare("ready", "demo", &head).unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.outdated, None, "{}", main.judge);
+    fs::remove_file(&installed).unwrap();
+    let why = home.prepare("ready", "demo", &head).err().unwrap();
+    assert!(!why.is::<crate::lane::WrongTarget>(), "{why:#}");
 }
 
 /// Later rules than those of its own main do not judge a tree.

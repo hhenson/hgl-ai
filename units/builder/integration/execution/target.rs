@@ -175,6 +175,21 @@ impl Home {
         self.prepare_with(purpose, unit, head, |_| {})
     }
 
+    pub(super) fn prepare_with_programs(
+        &self,
+        purpose: &str,
+        unit: &str,
+        head: &str,
+        programs: &[crate::lane::Landed],
+    ) -> anyhow::Result<Prepared> {
+        let asked = self.asked(purpose, unit, FIRST, head);
+        let worker = &self.site.worker;
+        let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
+        let job = worker.lane.prepare(&row, programs, &Default::default());
+        assert!(worker.lane.free_owned(FIRST).unwrap());
+        job
+    }
+
     fn prepare_with(
         &self,
         purpose: &str,
@@ -1102,8 +1117,8 @@ async fn the_remote_commands_of_a_gate_do_not_grow_with_its_group() {
     });
     // The first gate also reads the unit's recipe.
     // Each asks once for the versions of the checks program on main, which has none here,
-    // and for that of the installed one (hgl-ai#8350), which it then copies (hgl-ai#8601).
-    assert_eq!(counts, [[35, 29], [34, 29]]);
+    // and copies the installed one before reading its health (hgl-ai#8350, hgl-ai#8601).
+    assert_eq!(counts, [[34, 28], [33, 28]]);
 }
 
 /// A member may not change another unit, whatever the other members are of.

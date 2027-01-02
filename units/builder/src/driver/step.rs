@@ -73,8 +73,11 @@ impl Completion {
         } else {
             StepStatus::Fail
         };
-        self.summary.reason =
-            Some("retry refused: tracked inputs changed or could not be verified".into());
+        let why = match check.limit {
+            Some(limit) => format!("retry refused: verification reached its {limit} limit"),
+            None => "retry refused: tracked inputs changed or could not be verified".into(),
+        };
+        self.summary.reason = Some(why);
     }
 
     /// Keep the `limit` that left the retry without a result beside that of the first attempt.
