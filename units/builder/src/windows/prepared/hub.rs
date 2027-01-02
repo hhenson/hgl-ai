@@ -1,5 +1,5 @@
 //! Serve trusted artifact builds through the kit, from one configured source.
-use super::{BuilderRoot, Directory, Inspect, Source, fetch, inspect, start};
+use super::{BuilderRoot, Directory, HubRun, Inspect, Source, fetch, inspect, start};
 use crate::windows_hub::{self, Backend};
 use anyhow::{Context, Result, ensure};
 use futures::future::Either;
@@ -9,6 +9,7 @@ use hgl_ai_kit::{
     service::scm,
     settings::{self, ConfigError, HubSettings},
     way,
+    windows::job,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -249,7 +250,12 @@ impl Backend for Native {
                 id,
                 None,
                 Some(head.into()),
-                Some((repo, unit, seed)),
+                Some(HubRun {
+                    repo,
+                    unit,
+                    step_jobs: seed,
+                    drain: job::resolve_drain_interval(),
+                }),
             )?;
             ensure!(owner.wait()?.success(), "owner failed");
             // The owner sends one small completion record after publication.

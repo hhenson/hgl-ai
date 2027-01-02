@@ -782,8 +782,8 @@ impl Message {
     /// When the hub took the request as its asker sent it. Of a copy that the kit passed
     /// to this host that is the time of the original, and [`Self::accepted_at`] the later
     /// one of the copy; of any other record the two are the same. `None` for a copy whose
-    /// original's time was not kept: of a request that only reads, or passed on a choice
-    /// that an earlier kit wrote.
+    /// original's time was not kept: of a request that only reads, or passed by an earlier
+    /// kit or on a choice that an earlier kit wrote.
     pub fn original_accepted_at(&self) -> Option<Time> {
         match self.env.original.0 {
             None if !self.env.passed => self.accepted_at(),

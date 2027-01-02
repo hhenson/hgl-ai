@@ -147,6 +147,11 @@ one of them still has cannot be taken out of `repos`. Edits and reverts check a
 list when it changes, and a pair when either of its lists does. A stored document
 that breaks one of these blocks no other edit, hold expiry or recovery.
 
+`stall_limits.hub_store_critical_percent` is above `stall_limits.hub_store_percent`. A
+row that is absent counts with its default, 90 and 70. Edits and reverts check the pair
+when either row changes. A stored pair in another order blocks no other edit, hold
+expiry or recovery.
+
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,

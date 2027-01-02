@@ -2876,6 +2876,209 @@ async fn a_choice_of_an_earlier_kit_gives_no_time_of_the_original() {
     }
 }
 
+/// Store the shared request `id` with `ttl` and a sub-second timestamp, then advance `wait`.
+#[cfg(test)]
+fn store_shared_ttl(
+    f: &Memory,
+    id: &str,
+    ttl: chrono::Duration,
+    wait: chrono::Duration,
+) -> (Place, crate::Time) {
+    f.clock.advance(chrono::Duration::nanoseconds(123_456_789));
+    let at = f.clock.now();
+    let env = json!({ "id": id, "kind": "req.per-host.work.item", "v": 1,
+        "time": utc_stamp(at), "sender": "asker", "until": utc_stamp(at + ttl) });
+    let bytes = serde_json::to_vec(&json!({ "env": env, "body": {} })).unwrap();
+    let place = f.hub.inject("req.per-host.work.item", bytes);
+    f.clock.advance(wait);
+    (place, at)
+}
+
+/// A later record under the same request id (after the first was refused as late, on a
+/// passed choice, a local choice switched to a pass, or a choice of an earlier kit) keeps
+/// its own original storage time rather than the first record's or `None`.
+#[cfg(test)]
+#[tokio::test]
+async fn a_later_record_under_the_same_id_keeps_its_own_original_time() {
+    #[derive(Clone, Copy, Debug)]
+    enum First {
+        Passed,
+        Local,
+        EarlierWithFrom,
+        EarlierBare,
+    }
+    for case in [
+        First::Passed,
+        First::Local,
+        First::EarlierWithFrom,
+        First::EarlierBare,
+    ] {
+        let f = Memory::default();
+        let unit = Chooser::default();
+        let retry = chrono::Duration::seconds(30);
+        let hub = f.connect("per-host.host-a").await;
+        // First record expires before host-a acts, so host-a refuses it as late.
+        let (first_place, first_at) = store_shared_ttl(
+            &f,
+            "later",
+            chrono::Duration::seconds(1),
+            chrono::Duration::seconds(5),
+        );
+        match case {
+            First::Passed => {
+                unit.next(&[Some("host-a")]);
+                let mut b = start_chooser(&f, "host-b", &unit, retry).await;
+                b.wait(|s| s.passed.len() == 1).await;
+                let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+                a.wait(|s| s.settled.len() == 1).await;
+                assert!(unit.did().is_empty(), "{case:?}");
+                a.stop().await.unwrap();
+                b.stop().await.unwrap();
+            }
+            First::Local => {
+                unit.next(&[None]);
+                let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+                a.wait(|s| s.settled.len() == 1).await;
+                assert!(unit.did().is_empty(), "{case:?}");
+                a.stop().await.unwrap();
+                let route = hub.doc_get(&route_of("later")).await.unwrap().unwrap();
+                assert_eq!(route.value["passed"], json!(false), "{case:?}");
+            }
+            First::EarlierWithFrom | First::EarlierBare => {
+                // Consume and settle the first record directly so only the seeded route stands.
+                let mut shared = hub.requests("per-host").await.unwrap();
+                let first = next(&mut shared).await;
+                first.ack().await.unwrap();
+                drop(shared);
+                let route = match case {
+                    First::EarlierWithFrom => {
+                        json!({ "host": "host-a", "passed": true, "taken": true,
+                            "moves": 0, "from": first_place })
+                    }
+                    First::EarlierBare => json!({ "host": "host-a", "passed": true }),
+                    _ => unreachable!(),
+                };
+                hub.doc_create(&route_of("later"), route).await.unwrap();
+            }
+        }
+
+        // A later record under the same id is admitted and forwarded by host-b to host-a.
+        let (second_place, second_at) = store_shared(&f, "later");
+        assert!(second_at > first_at);
+        let mut b = start_chooser(&f, "host-b", &unit, retry).await;
+        b.wait(|s| s.passed.iter().any(|p| p.0 == second_place))
+            .await;
+        let copied = f.clock.now();
+        f.clock.advance(chrono::Duration::seconds(1));
+        let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+        a.wait(|s| !s.settled.is_empty()).await;
+        assert_eq!(unit.did(), ["host-a"], "{case:?}");
+        assert_eq!(unit.times(), [[Some(second_at), Some(copied)]], "{case:?}");
+        let route = hub.doc_get(&route_of("later")).await.unwrap().unwrap();
+        assert_eq!(
+            route.value["origins"][second_place.seq.to_string()],
+            json!(second_at),
+            "{case:?}: {}",
+            route.value
+        );
+        if matches!(case, First::Passed | First::Local) {
+            assert_eq!(route.value["from"], json!(first_place), "{case:?}");
+            assert_eq!(route.value["accepted_at"], json!(first_at), "{case:?}");
+        }
+        a.stop().await.unwrap();
+        b.stop().await.unwrap();
+    }
+}
+
+/// Forwarding a later record under the same id while the first copy is still untaken does
+/// not advance `from` (so the first copy is not dropped), and each copy carries its own
+/// original storage time.
+#[cfg(test)]
+#[tokio::test]
+async fn a_later_record_keeps_an_untaken_first_copy_and_each_gets_its_own_time() {
+    let f = Memory::default();
+    let unit = Chooser::default();
+    unit.next(&[Some("host-a")]);
+    let retry = chrono::Duration::seconds(30);
+    // A has given its sign of life, so the request stays with it.
+    let a = start_chooser(&f, "host-a", &unit, retry).await;
+    a.stop().await.unwrap();
+
+    let (first_place, first_at) = store_shared(&f, "both");
+    let mut b = start_chooser(&f, "host-b", &unit, retry).await;
+    b.wait(|s| s.passed.len() == 1).await;
+    let first_copied = f.clock.now();
+    let (second_place, second_at) = store_shared(&f, "both");
+    b.wait(|s| s.passed.len() == 2).await;
+    let second_copied = f.clock.now();
+    b.stop().await.unwrap();
+
+    f.clock.advance(chrono::Duration::seconds(1));
+    let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+    a.wait(|s| s.settled.len() == 2).await;
+    assert_eq!(unit.did(), ["host-a", "host-a"]);
+    assert_eq!(
+        unit.times(),
+        [
+            [Some(first_at), Some(first_copied)],
+            [Some(second_at), Some(second_copied)],
+        ]
+    );
+    let hub = f.connect("per-host.host-a").await;
+    let route = hub.doc_get(&route_of("both")).await.unwrap().unwrap();
+    assert_eq!(route.value["taken"], json!(true));
+    assert_eq!(route.value["from"], json!(first_place));
+    assert_eq!(route.value["accepted_at"], json!(first_at));
+    assert_eq!(
+        route.value["origins"][second_place.seq.to_string()],
+        json!(second_at)
+    );
+    a.stop().await.unwrap();
+}
+
+/// If an earlier kit forwards a later record without recording its origin time in `Route`,
+/// the destination does not attach the first record's `accepted_at` to the later copy.
+#[cfg(test)]
+#[tokio::test]
+async fn an_unrecorded_later_copy_does_not_reuse_the_first_records_time() {
+    let f = Memory::default();
+    let unit = Chooser::default();
+    unit.next(&[None]);
+    let retry = chrono::Duration::seconds(30);
+    let (_, first_at) = store_shared_ttl(
+        &f,
+        "mixed",
+        chrono::Duration::seconds(1),
+        chrono::Duration::seconds(5),
+    );
+    let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+    a.wait(|s| s.settled.len() == 1).await;
+    assert!(unit.did().is_empty());
+    a.stop().await.unwrap();
+    let hub_a = f.connect("per-host.host-a").await;
+    let route = hub_a.doc_get(&route_of("mixed")).await.unwrap().unwrap();
+    assert_eq!(route.value["accepted_at"], json!(first_at));
+
+    // Simulate an earlier kit forwarding m2 directly without updating Route::origins.
+    let (second_place, _) = store_shared(&f, "mixed");
+    let hub_b = f.connect("per-host.host-b").await;
+    let mut shared = hub_b.requests("per-host").await.unwrap();
+    let second = next(&mut shared).await;
+    assert_eq!(second.place(), &second_place);
+    let m2 = second.message.as_ref().unwrap();
+    let copy = hub_b.pass(m2, "host-a").await.unwrap().place;
+    let copied = f.clock.now();
+    second.ack().await.unwrap();
+    drop(shared);
+
+    f.clock.advance(chrono::Duration::seconds(1));
+    let mut a = start_chooser(&f, "host-a", &unit, retry).await;
+    a.wait(|s| s.settled.contains(&copy)).await;
+    assert_eq!(unit.did(), ["host-a"]);
+    assert_eq!(unit.times(), [[None, Some(copied)]]);
+    a.stop().await.unwrap();
+}
+
 /// Cut the service itself at the first delivery's acknowledgement. The
 /// destination gets both the original and the pass. Its own routing decision
 /// would be local, but only the pass may cause an answer.

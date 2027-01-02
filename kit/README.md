@@ -58,8 +58,8 @@ for stream order. The sender's clock supplies `env.time` by default.
 A request passed to another host is a copy, a later record, and `accepted_at()` is the
 copy's time. `Message::original_accepted_at()` is the time of the request that the asker
 sent, on a copy and on any other record. It is `None` for a copy whose original's time was
-not kept: of a request that only reads, or passed on a choice that an earlier kit wrote.
-In a test, `Message::with_original_accepted_at(time)` supplies it.
+not kept: of a request that only reads, or passed by an earlier kit or on a choice that an
+earlier kit wrote. In a test, `Message::with_original_accepted_at(time)` supplies it.
 
 For a durable event, persist the id, firing time and body together. On every
 attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
@@ -823,7 +823,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for, `accepted_at` when the hub took that) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
+| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for, `accepted_at` when the hub took that, and `origins` when the hub took other originals forwarded on the same choice) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. A done reply has the record's `set_aside` in its `value`, also when asked again, and no `value` where there is none. |
