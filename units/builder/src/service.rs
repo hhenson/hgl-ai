@@ -946,10 +946,13 @@ impl Worker {
                 change.before = Some(d.value.clone());
                 if way == "end" {
                     let reason = field(&m.body, "reason")?;
-                    let wished = self.wish_end(h.as_ref(), id, reason).await?;
+                    let wished = self.place_wish(h.as_ref(), id, reason).await?;
                     let ended = self.end(h.as_ref(), id, Some(reason)).await;
-                    if wished {
-                        self.end_obeyed(h.as_ref(), id).await;
+                    if let Some(wished) = wished {
+                        match &ended {
+                            Ok(_) => self.end_obeyed(h.as_ref(), id).await,
+                            Err(_) => self.unwish_end(h.as_ref(), id, wished).await,
+                        }
                     }
                     let ended = ended?;
                     change.revision = Some(ended.revision.0);

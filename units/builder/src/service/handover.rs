@@ -81,6 +81,12 @@ impl Worker {
             // remove a checkout.
             () = self.ended_running() => return false,
         };
+        // No program build is still running or clearing its claim while this is held.
+        let _programs = tokio::select! {
+            biased;
+            held = self.programs.working.lock() => held,
+            () = self.ended_running() => return false,
+        };
         if !ownership.is_finished() {
             ownership.abort();
             let _ = ownership.await;

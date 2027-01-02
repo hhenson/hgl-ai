@@ -332,6 +332,63 @@ async fn discovery_scans_once_for_all_tasks_and_skips_gaps() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_moved_builds_settled_opening_does_not_keep_discover_ends_scanning() {
+    let site = Ended::new().await;
+    site.build(FIRST, "pass", None, Some("first")).await;
+    // Build moves to another host, keeping `openings["host-a"]`.
+    site.change(FIRST, |r| {
+        r["host"] = "host-b".into();
+        r["moved"] = json!([{"from":"host-a","at":"20261218T170000Z"}]);
+    })
+    .await;
+    let mut end = site.end("closed", 50).await;
+    end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&end).await;
+    site.look().await;
+    assert_eq!(site.row().await["done"], true);
+    assert_eq!(site.place(), (None, 1));
+    // `host-b` marks the moved build gone on its own side; `r["host"]` stays `"host-b"`.
+    site.change(FIRST, |r| r["gone"] = true.into()).await;
+    // More events arrive on EVT after cleanup settled.
+    for seq in 52..=54 {
+        site.event(seq, "evt.demo.other", Value::Null, json!({}))
+            .await;
+    }
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let hub = Faulty::picked(&site.h, move |call, _, value| {
+        if call == "next" {
+            seen.lock().unwrap().push(value.as_u64().unwrap());
+        }
+        Fault::No
+    });
+    // Neither periodic ticks nor a fresh restart scan EVT for the settled opening.
+    site.worker.discover_ends(hub.as_ref()).await.unwrap();
+    let restarted = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+    restarted.resume_landings(hub.as_ref()).await.unwrap();
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "{:?}",
+        reads.lock().unwrap()
+    );
+
+    // A later reopening on `host-a` is still discovered from its own opening (not from 0).
+    site.open("second");
+    site.build(SECOND, "pass", Some(54), Some("second")).await;
+    let mut second_end = site.end("closed", 60).await;
+    second_end.body["trigger_evt_created"] = json!(site.made().await.created);
+    site.tell(&second_end).await;
+    restarted.resume_landings(hub.as_ref()).await.unwrap();
+    assert_eq!(site.row().await["ended_seq"], 60);
+    assert_eq!(site.place(), (None, 2));
+    assert!(
+        reads.lock().unwrap().iter().all(|&seq| seq >= 54),
+        "{:?}",
+        reads.lock().unwrap()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_opening_rewinds_the_shared_scan_on_the_same_worker() {
     let site = Ended::new().await;
     site.build(SECOND, "running", None, Some("other")).await;
