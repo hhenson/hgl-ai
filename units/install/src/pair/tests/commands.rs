@@ -162,7 +162,10 @@ impl Played {
     fn with_places(&self) -> Vec<PathBuf> {
         let files = self.files().into_iter();
         files
-            .filter(|(_, t)| t.contains("unit_places"))
+            .filter(|(p, t)| {
+                p.file_name().and_then(|name| name.to_str()) != Some(".host-recorded")
+                    && t.contains("unit_places")
+            })
             .map(|(p, _)| p)
             .collect()
     }
