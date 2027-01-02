@@ -262,6 +262,7 @@ one that a bind displaced is (#4254). It is told at once and not run again.
 A wrong-branch Ready mend turn (`evt.bridge.turn.v3` `mend`) runs no model and writes nothing; one whose fields break the contract's reader checks is refused (#8868).
 A clean mend emits a new Ready and gives no escalation.
 Any mend that does not end clean, whatever its outcome (`failed`, `prep-failed`, `busy`, `restart` or another, with or without `ready_refused`), gives one `turn-failed` escalation to the controller and is never retried automatically.
+That escalation goes to the controller even after a one-more turn at the same head, and does not offer `hgl-ai coordinator again`.
 
 ### A commit that was refused
 

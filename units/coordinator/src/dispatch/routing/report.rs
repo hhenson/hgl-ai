@@ -1135,8 +1135,12 @@ impl Handling<'_> {
                 halt,
                 Halt::Unready { again: true, .. } | Halt::ReadyRefused { again: true, .. }
             );
+            // A failed mend needs branch/copy repair before any new worker turn,
+            // and must always tell the controller even after a one-more turn at
+            // the same head (#8868).
+            let no_again = replaced_checkout || goes_on || matches!(halt, Halt::MendFailed { .. });
             match to {
-                to if replaced_checkout || goes_on => Decides::Control(to),
+                to if no_again => Decides::Control(to),
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
                 to => {

@@ -141,7 +141,7 @@ builder logs each change with the old and the new value. A row that the hub does
 take is written again later, and the figures change all the same.
 
 A start reads the peaks from the hub's records of this host's builds. The builder
-processes of a lane share those of their steps in `ledger/.peaks`, so a handover
+processes of a lane share those of their steps in `ledger/.peaks.v2`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
 process ends.

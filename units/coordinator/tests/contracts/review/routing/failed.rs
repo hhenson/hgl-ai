@@ -2059,6 +2059,84 @@ async fn a_failed_mend_tells_the_controller_once_with_both_heads_and_starts_no_t
     let note_text = note.body["text"].as_str().unwrap();
     assert!(note_text.contains(HEAD), "{note_text}");
     assert!(note_text.contains(claimed_head), "{note_text}");
+    assert!(
+        !note_text.contains("hgl-ai coordinator again"),
+        "{note_text}"
+    );
+    let ask = super::one_more::again("ask-mend", &said.env.id);
+    let reply = service().request(&ctx, &ask).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Refused, "{reply:?}");
+    assert!(notes(&p).is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// #8868: a failed mend still tells the controller once even when the implementor
+/// already used its one-more turn at the same head, and refuses `again`.
+#[tokio::test]
+async fn a_failed_mend_still_tells_the_controller_after_one_more_at_the_same_head() {
+    let (mut p, unit, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let first_esc = told(&p).pop().unwrap();
+    let ask = super::one_more::again("ask-1", &first_esc.env.id);
+    let reply = service().request(&ctx, &ask).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted, "{reply:?}");
+    assert_eq!(notes(&p).len(), 1);
+    let assigned = notes(&p).pop().unwrap();
+    crate::step::over(&p, &assigned).await;
+
+    let mut first = ready(0, HEAD, None);
+    first.env.id = "ready-after-again".into();
+    inject(&p, &mut first);
+    play(&ctx, &first).await;
+
+    let mut refusal = event(
+        "forge/evt.forge.refused.v1.examples/ok/wrong-branch-for-the-service-to-mend",
+        0,
+    );
+    refusal.env.about = first.env.about.clone();
+    refusal.body["ready"] = json!(first.env.id);
+    inject(&p, &mut refusal);
+    play(&ctx, &refusal).await;
+    assert_eq!(told(&p).len(), 1);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    let claimed_head = "c0ea2788a5dae72f06120952a7891a478fe0bcc5";
+    let why = format!(
+        "Ready mend refused: work head {HEAD} does not contain claimed branch \
+         v3/q12-task at head {claimed_head}."
+    );
+    let end = mend_turn(&p, "mend-after-again", &refusal.env.id, |m| {
+        m.body["error"] = json!(why);
+        m.body["ending"] = json!({"kind": "crashed", "why": why});
+        m.body["ready_refused"] = json!({"head": HEAD, "reason": why});
+    });
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!(told(&p).len(), 2);
+        assert_eq!(all(&p, "note.escalate").len(), 2);
+        assert_eq!(notes(&p).len(), 1);
+    }
+    let said = told(&p).pop().unwrap();
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert!(
+        !reason(&said).contains("one more turn"),
+        "{}",
+        reason(&said)
+    );
+    let note = all(&p, "note.escalate").pop().unwrap();
+    let note_text = note.body["text"].as_str().unwrap();
+    assert!(note_text.contains(HEAD), "{note_text}");
+    assert!(note_text.contains(claimed_head), "{note_text}");
+    assert!(
+        !note_text.contains("hgl-ai coordinator again"),
+        "{note_text}"
+    );
+
+    let second_ask = super::one_more::again("ask-2", &said.env.id);
+    let reply = service().request(&ctx, &second_ask).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Refused, "{reply:?}");
+    assert_eq!(notes(&p).len(), 1);
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
