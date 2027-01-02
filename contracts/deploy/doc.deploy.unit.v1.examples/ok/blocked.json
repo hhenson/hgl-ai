@@ -1,0 +1,19 @@
+{
+  "unit": "deploy",
+  "at": "20270102T120400Z",
+  "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "state": "blocked",
+  "reason": "host-a does not report",
+  "way": "hgl-ai deploy override end order-0002-d4e5f6 --reason TEXT",
+  "order": "order-0002-d4e5f6",
+  "hosts": {
+    "host-a": {
+      "installed": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "state": "blocked",
+      "reason": "host-a does not report",
+      "way": "hgl-ai deploy override end order-0002-d4e5f6 --reason TEXT",
+      "order": "order-0002-d4e5f6"
+    }
+  }
+}

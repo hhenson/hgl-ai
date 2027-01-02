@@ -1,0 +1,21 @@
+{
+  "unit": "bridge",
+  "at": "20270102T120100Z",
+  "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "state": "rolling",
+  "order": "order-0001-a1b2c3",
+  "hosts": {
+    "host-a": {
+      "installed": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "state": "rolling",
+      "order": "order-0001-a1b2c3"
+    },
+    "host-b": {
+      "installed": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "state": "waiting",
+      "reason": "waiting for host-a"
+    }
+  }
+}

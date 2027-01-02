@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.watcher.cleared: a stall that the watcher previously reported has ended and left its active ledger (hgl-ai#8944). New in v3. Matched to the earlier `evt.watcher.stall` by `key` and `event`.",
+  "properties": {
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^\\S([^\\r\\n]*\\S)?$",
+      "description": "The watcher's stable incident key for the stall that cleared, matching `key` on `evt.watcher.stall.v10`. Single-line, non-empty, with no leading or trailing whitespace."
+    },
+    "event": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The `env.id` of the `evt.watcher.stall` event that this clears (the last stall event published for `key`)."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the watcher observed that the stall was no longer active, UTC."
+    }
+  },
+  "required": [
+    "key",
+    "event",
+    "at"
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "env": {
+    "id": "stall-wait-overdue-old",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270102T120000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "demo",
+      "pr": 40
+    }
+  },
+  "body": {
+    "kind": "wait_overdue",
+    "key": "wait:coordinator:pull.demo.40",
+    "unit": "coordinator",
+    "item": {
+      "pull": {
+        "repo": "demo",
+        "pr": 40
+      }
+    },
+    "cause": "old",
+    "on": "review",
+    "owed_by": {
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 12
+      }
+    },
+    "since": "20270101T100000Z",
+    "until": "20270102T130000Z",
+    "limit": {
+      "name": "wait.oldest.review",
+      "seconds": 86400
+    }
+  }
+}
