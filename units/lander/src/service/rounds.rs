@@ -256,7 +256,7 @@ impl Lander {
             (Some(wait), Some(other)) => Some(beside(&wait, &other)),
             (wait, other) => wait.or(other),
         };
-        self.note(&lane.repo, why);
+        self.note(&lane.repo, lane.with_stop(why));
         let next = self.now() + seconds(wait);
         Some(lane.train_recheck_at.map_or(next, |due| next.min(due)))
     }
@@ -294,6 +294,7 @@ impl Lander {
             Err(_) => !lane.served,
         };
         if followed {
+            lane.ahead_stop = None;
             let file = file?;
             return self.round_followed(lane, &r, &s, &file).await;
         }
@@ -708,10 +709,7 @@ impl Lander {
                 }
             }
         }
-        // It holds up no landing, so it is no trouble of an ask.
-        if let Some(stop) = stop {
-            behind = Some(behind.map_or(stop.clone(), |why| beside(&why, &stop)));
-        }
+        lane.ahead_stop = stop;
         Ok(Prepared {
             asks,
             refusing,
@@ -932,14 +930,14 @@ impl Lander {
         };
         // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
         if again || lane.unread {
-            self.note(&lane.repo, trouble.clone());
+            self.note(&lane.repo, lane.with_stop(trouble.clone()));
             return (true, trouble);
         }
         // After an error the rest is read at the next look.
         let more = more && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
-            self.note(&lane.repo, None);
+            self.note(&lane.repo, lane.with_stop(None));
         }
         (more, trouble)
     }

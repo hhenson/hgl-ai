@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "ov-20261231-121-v6",
+    "kind": "req.coordinator.override",
+    "v": 6,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261231-121-v6"
+  },
+  "body": {
+    "way": "step",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "value": {
+      "step": "assign"
+    },
+    "reason": "the count stands against it",
+    "thread": "q-7a1b2c3d"
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.tester.main-steps.<id> (hgl-ai#8327): the record of a run of named test steps on main, by its run id (contracts/README.md, \"Named steps on main\"). It keeps the builder's verified event. The terminal state is written before its event goes out. It is no doc.tester.run.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "evt.builder.main-steps"
+                },
+                "v": {
+                  "const": 1
+                },
+                "sender": {
+                  "pattern": "^builder\\.[a-z0-9-]+$"
+                }
+              },
+              "$ref": "../builder/main-envelope.v1.schema.json"
+            },
+            "body": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "const": "pass"
+                },
+                "named": {
+                  "properties": {
+                    "part": {
+                      "const": "test"
+                    }
+                  }
+                }
+              },
+              "$ref": "../builder/evt.builder.main-steps.v1.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "event"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "oneOf": [
+    {
+      "$ref": "main-steps-test.v1.schema.json",
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        }
+      }
+    },
+    {
+      "$ref": "evt.tester.main-steps.v1.schema.json"
+    }
+  ]
+}

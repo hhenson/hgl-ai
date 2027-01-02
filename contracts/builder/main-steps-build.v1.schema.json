@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. The fields of a build of named steps on main (hgl-ai#8327; contracts/README.md, \"Named steps on main\"), which doc.builder.main-steps.v1 and evt.builder.main-steps.v1 share. A part, not a message: an example is the value.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "host": {
+      "$ref": "summary.v1.schema.json#/properties/host"
+    },
+    "ask": {
+      "description": "The `env.id` of the request.",
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "main_head": {
+      "description": "The tip of main that the builder saw at admission.",
+      "$ref": "summary.v1.schema.json#/properties/head"
+    },
+    "checkout_sha": {
+      "description": "The commit that was checked out. Equal to `head` when present (reader check).",
+      "$ref": "summary.v1.schema.json#/properties/checkout_sha"
+    },
+    "tree": {
+      "$ref": "summary.v1.schema.json#/properties/tree"
+    },
+    "recipe_rev": {
+      "$ref": "summary.v1.schema.json#/properties/recipe_rev"
+    },
+    "steps": {
+      "description": "A row for each named step and each step that these need, in recipe order. Any other step of the recipe has no row. An end of `not-run` or `stopped` has the rows that it reached.",
+      "$ref": "main-build.v1.schema.json#/properties/steps"
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "not_run_cause": {
+      "$ref": "main-build.v1.schema.json#/properties/not_run_cause"
+    },
+    "handoff": {
+      "description": "The tester's one run. Its plan has the named test steps and the test steps that these need, in recipe order, each `planned`.",
+      "$ref": "main-build.v1.schema.json#/properties/handoff",
+      "properties": {
+        "test_plan": {
+          "items": {
+            "properties": {
+              "status": {
+                "const": "planned"
+              }
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "$ref": "summary.v1.schema.json#/properties/resources"
+    },
+    "test": {
+      "enum": []
+    },
+    "tests": {
+      "enum": []
+    },
+    "status": {
+      "$ref": "summary.v1.schema.json#/properties/status"
+    }
+  },
+  "required": [
+    "id",
+    "host",
+    "status",
+    "ask",
+    "main_head",
+    "steps"
+  ],
+  "$ref": "main-steps-scope.v1.schema.json"
+}

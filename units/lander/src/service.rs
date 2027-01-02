@@ -225,6 +225,9 @@ struct Lane {
     passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,
     gate_wait: Option<String>,
+    /// Why nothing is compiled ahead. It holds up no landing, so health shows it beside
+    /// the rest and no retry or lease refresh goes by it.
+    ahead_stop: Option<String>,
     refused_push: bool,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -277,6 +280,7 @@ impl Lane {
             passed_over: BTreeMap::new(),
             train_recheck_at: None,
             gate_wait: None,
+            ahead_stop: None,
             refused_push: false,
             train_tip: None,
             kept: None,
@@ -1176,7 +1180,9 @@ impl Lander {
             let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let current = self.settings.for_repo(&ask.repo);
             ensure!(
-                s.write_v5 == current.write_v5 && !current.train_repositories.contains(&ask.repo),
+                s.write_v5 == current.write_v5
+                    && s.write_scoped == current.write_scoped
+                    && !current.train_repositories.contains(&ask.repo),
                 "landing mode changed"
             );
             let place = self.newest().await?;

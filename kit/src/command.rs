@@ -356,7 +356,9 @@ impl Write for CommandOutput<'_> {
 /// Run the result of [parse] or [parse_process] with the caller's streams.
 /// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
 /// A caller can add `--json` to `args` after parsing to require a JSON result.
-/// On a parse error, look for `--json` in the raw arguments.
+/// On a parse error, a global `--json` selects JSON output. So does one in the place of a
+/// missing file after `--host-file` or `--request`, where the added flag can land. One that
+/// is the value of an override's option selects nothing.
 /// The command gets `stdin` as supplied here, without reading the request again.
 pub fn run_parsed(
     cmd: &dyn Command,
@@ -368,7 +370,18 @@ pub fn run_parsed(
 ) -> i32 {
     let json = match &parsed {
         Ok(ctx) => ctx.json || arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
-        Err(_) => args.iter().any(|a| a == "--json"),
+        // The caller may have mapped the error, so it cannot tell who wrote the flag.
+        Err(_) => arguments(args, false).any(|arg| {
+            matches!(
+                arg,
+                Ok(Arg::Json
+                    | Arg::File {
+                        path: "--json",
+                        inline: false,
+                        ..
+                    })
+            )
+        }),
     };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
@@ -606,6 +619,29 @@ mod tests {
         );
     }
 
+    /// The seat commands map the parse error, then add the flag.
+    #[test]
+    fn a_json_result_can_be_required_after_an_option_without_its_file() {
+        for flag in ["--host-file", "--request"] {
+            let mut args = vec!["run".to_owned(), flag.to_owned()];
+            let mut stdin = io::empty();
+            let parsed = parse(&args, &mut stdin).map_err(|e| {
+                assert!(e.is::<Usage>(), "{e:#}");
+                WithValue::new(anyhow::anyhow!("{e:#}"), json!({ "ended": "cannot-start" })).into()
+            });
+            args.push("--json".into());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_parsed(&Echo, &args, parsed, &mut stdin, &mut out, &mut err);
+            assert_eq!(code, EXIT_FAIL);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out).unwrap(),
+                json!({ "ended": "cannot-start", "error": format!("{flag} needs a file") })
+            );
+        }
+        let (code, out, _) = call(&["say", "--request", "-", "--host-file=--json"], "bad");
+        assert_eq!((code, &*out), (EXIT_FAIL, ""));
+    }
+
     #[test]
     fn only_a_global_json_flag_selects_json_output_for_an_override() {
         for way in [way::SKIP, way::UNSKIP] {
@@ -625,6 +661,21 @@ mod tests {
                 );
             }
         }
+        let (code, out, err) = call(
+            &[
+                "override",
+                "skip",
+                "m-1",
+                "--reason",
+                "--json",
+                "--request",
+                "-",
+            ],
+            "bad",
+        );
+        assert_eq!(code, EXIT_FAIL);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("reading JSON"), "{err}");
         let (code, out, _) = call(&["say", "--request", "-", "--json"], "bad");
         assert_eq!(code, EXIT_FAIL);
         assert!(serde_json::from_str::<Value>(&out).unwrap()["error"].is_string());

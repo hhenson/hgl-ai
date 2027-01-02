@@ -1,0 +1,9 @@
+{
+  "status": "proved",
+  "job_id": "20261231-120000-ab7606",
+  "event_id": "compiled-train-14",
+  "host": "lab1",
+  "compile_rev": 870,
+  "evt_created": "2026-12-20T04:15:30.123456789Z",
+  "seq": 4001
+}

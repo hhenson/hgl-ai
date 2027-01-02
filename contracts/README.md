@@ -1001,7 +1001,7 @@ object with one key, its kind. One of each:
   From a control seat or its topic, as with a designer's edits or an architect's objection,
   it is passed over and makes no wait (reader check).
 - The operator can give a wait too, by `wait` of
-  [`override.coordinator.v5`](coordinator/override.coordinator.v5.schema.json), with the
+  [`override.coordinator.v6`](coordinator/override.coordinator.v6.schema.json), with the
   same `waits_for`. Then `said` names no event and no worker. `unwait` ends a wait,
   whoever gave it, at the revision that `why` shows in `waiting`. The coordinator serves
   both with hgl-ai#8002.
@@ -1495,6 +1495,8 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
 | `tests` | `demo-main-linux-tests-01` |
 | `build` | `demo-main-macos-build-01` |
 | `test-in-failing-step` | `demo-main-linux-tests-02` |
+| `named-steps` ("The escalation") | `demo-main-steps-tests-01` |
+| `named-steps-no-earlier-pass` | `main-steps-built-clippy` |
 
 **What counts.** The outcomes are `evt.builder.built.v5` and `evt.tester.verdict.v3`.
 
@@ -1522,6 +1524,8 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
   not rest on this: once the step passed, its next failure is told.
 - Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
   an older main than the newest one counted for the same unit and pair.
+- A run of named steps ("Named steps on main") is no full run. It neither starts nor ends a
+  streak and moves no last known pass.
 - One decision has every streak that starts with one outcome. A later main that fails in
   the same steps and tests has no decision. One with other failures has a decision for those.
 
@@ -1567,8 +1571,8 @@ tree, no round end, and a new session. The note gives the controller no new righ
 - It may read, and use the commands that its role already has, such as `rules set`.
 - It sends no note. `coordinator again` is refused, since there is no escalation and no
   worker. `req.builder.again` and `req.tester.again` are for work that was not run, and a
-  failure is a result. Only the operator, or the builder after a landing, starts a run of
-  main.
+  failure is a result. Only the operator, or the builder after a landing, starts a full run
+  of main.
 - It ends with a finding: what it did, or what it could not do and who can. That is the
   summary of the turn. Nothing waits for it, and it ends no streak.
 
@@ -1581,6 +1585,149 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## Named steps on main
+
+When one failure shows in several tasks, the coordinator asks whether it is on main too
+(hgl-ai#7241). Nothing lands because of the answer.
+
+| Contract | What it says |
+| --- | --- |
+| `req.builder.main-steps.v1` | The coordinator's request: named steps of one recipe, for one unit and platform pair, at a commit of main |
+| `doc.builder.main-steps.v1`, `evt.builder.main-steps.v1` | The build's record and its end; `main-steps-build.v1` has the fields of both |
+| `doc.tester.main-steps.v1`, `evt.tester.main-steps.v1` | The same of the run, where the steps are tests; `main-steps-test.v1` has the fields of both |
+| `override.coordinator.v6` | The operator's ruling, by the way `main-fault`: it is main, or it is not |
+| `note.main-failure.v1` | The escalation |
+
+**Authority.** The request has a name of its own, so the hub lets the coordinator alone send
+it, and the coordinator gets no right to `req.builder.run`. A full run stays the operator's
+(`req.builder.run.v4`) or the builder's own after a landing ("Automatic main runs after a
+landing"). This request starts neither, and needs no opt-in of the repository.
+
+**Admission.** As for v4 ("Full runs of a fixed main"): the authenticated sender, here
+`coordinator`; `head` as the tip or an ancestor of the primary's `refs/heads/main`, with the
+tip seen in `main_head`; the requested pair as one of the unit's, resolved as there; and
+`main-envelope.v1`, whose `about` agrees with the body. The request is no batch and has no
+`matrix`. The builder also refuses:
+
+- no step, more than 16, one twice, or a step that the recipe at `head` does not have or
+  leaves out on this pair;
+- `checks-change`, which judges a change against its base. Main alone is no change. The other
+  built-in checks can be named with `part` `build`.
+
+What only shows after acceptance ends as `not-run` with the cause `invalid-request`.
+
+**Replay.** As for v4. The build ID is claimed in one write with the request and the admission.
+The same envelope ID, build ID, sender and body get the recorded acceptance, and unfinished
+work goes on under the same record. Another request under either ID is refused. Only a pass with
+`part` `test` reserves a run ID: in its record, before the event goes out. Recovery uses it again.
+
+**What runs.** The named steps and what they need, from the recipes at `head`:
+
+- `build`: the named steps and, through `needs`, each step that they rest on.
+- `test`: the steps of a compile-only build, then the named test steps and the test steps that
+  they rest on, each once.
+
+A named step runs whatever its `on` and `paths` say, since it may have failed in a Ready or a
+gate. `platforms`, `arch` and what the recipe leaves out still hold. A step that reads a base
+gets none. The record and the events have a row for each of these steps and for no other.
+
+**The checkout.** Every host checks out exactly `head`, also when main has moved, and
+`checkout_sha` equals `head` wherever it is present. The builder reserves no run and hands nothing
+over from another checkout: it ends as `not-run`, without `checkout_sha`. The tester refuses a
+handoff with another `checkout_sha`, and the coordinator takes no answer from such an outcome.
+
+**Order.** It starts only while no gate, group compile or Ready work waits that the host could
+take, at the builder and at the tester. It may be paused or stopped for such work, and holds up
+no landing.
+
+**The handoff.** Only a pass with `part` `test` has one. The tester takes it as v4's: it checks
+the sender and matches the event to `doc.builder.main-steps.<build>`. It fetches the pack by
+build ID, which `req.builder.artifact` serves for these builds too, as the two `log` requests
+serve their logs. `again` and `cancel` of both units refuse these IDs. There is no
+`evt.tester.run`.
+
+**Progress.** The build and the run state theirs as any other, in `evt.builder.progress.v1` and
+`evt.tester.progress.v1`, under their own ID and with no task. Every `evt.builder.main-steps`
+ends the build's, and every `evt.tester.main-steps` the run's, whatever its status. A reader
+that keeps such progress clears it on these.
+
+**The answer.** It is about the named steps alone. The same key as in "What counts" is used.
+
+| On main | Where |
+| --- | --- |
+| A build step fails | Its row says `fail` |
+| A test step fails in itself | Its row says `fail`, and `tests.failures` names no test of it. An entry with the step's own name names none |
+| A step passes | Its row says `pass` |
+| A test fails | The row of its step says `fail`, and `tests.failures` has the test under that step |
+| A test passes | The outcome proves it, by the rules of "What counts" |
+| Not known | Anything else, such as a build that failed before the named test steps, a step that was only needed and failed, or, for a test step's own failure, a `fail` in which a test is named |
+
+`tests.failures` has the step, the name and the message of each failed test, as a Ready's has.
+
+**No answer.** A refusal, `not-run`, `stopped`, "not known" or no end in the coordinator's own
+time leaves it with today's send-backs. It does not ask again for that failure at that commit.
+An end that comes later changes nothing. A request that waits on the hub past `env.until` is
+refused as late.
+
+**How it differs from a full run.** The outcome of a full run, whoever started it, has a row for
+every step of the recipe, and a pass says that main passed on the pair. This one says nothing of
+the steps that it does not name. So its events and records have names of their own, and no
+reader of `evt.builder.built`, `evt.tester.verdict`, `doc.builder.build` or `doc.tester.run`
+meets it. It neither starts nor ends a streak of "The controller's note of a failure", and it is
+no "tested up to" commit. It is proof for no landing, gate, Ready or release, and no other work
+reuses its result.
+
+### The operator's ruling on a fault of main
+
+`override.coordinator.v6` has the way `main-fault`. Its `item` is the failure's key: the
+repository, the unit, the platform pair, `part`, the step and, where one is named, the test.
+Without `test` it is the step's own failure, in which no test is named, and it covers no named
+test. `value.ruling` is `main` or `not-main`. A reason is required, and the override's record
+keeps it. The latest ruling on a key holds, and it outranks each answer from main up to then.
+
+- `main`: the coordinator holds the send-backs for that failure, as after a failure on main, and
+  asks for no run first. It ends with a later ruling, or when the failure is known to have passed
+  on a newer main than the newest landed one at the ruling. It sends no escalation, since a
+  person knows already.
+- `not-main`: the tasks held for that failure go back as today. For one window of hgl-ai#7241
+  (the setting, 2 hours by default) from the ruling the coordinator neither asks nor holds for
+  it, whatever an open request answers.
+
+A task with another failure beside it goes back for that one, whatever the ruling.
+
+### The escalation
+
+`note.main-failure.v1` carries it, with its decision, as for a full run. The failure is main's,
+so the note has the repository and the tested head, and no task. `note.escalate.v1` needs one
+task and would open the topic of that one alone.
+
+- One outcome that makes the coordinator hold tasks has one decision and one note. Their ids
+  come from the `env.id` of that `evt.builder.main-steps` or `evt.tester.main-steps`, as in the
+  table of "The controller's note of a failure".
+- The first line ends in `named steps`. Then come the steps and tests that failed, each with
+  its last known pass, the held tasks with their runs, and the landings. The tasks are text:
+  nobody reads them from there, and the coordinator keeps its own list. What is cut for length
+  is counted, here too.
+- The landings are those after the oldest last known pass among the entries, up to the tested
+  head, and their line names that pass. An entry with none does not count for this. Where no
+  entry has one, the line is `Landings not listed: no earlier pass known.`, as in the example
+  `named-steps-no-earlier-pass`.
+- Its order and replay, the controller's turn and the readers that have to come first are those
+  of that section. It has no streak to save. A full run that fails in the same way is told on
+  its own account.
+
+**Rollout.** The builder and the tester take the request and the handoff first. Then the
+coordinator asks (hgl-ai#7241).
+
+The ruling needs only the coordinator, by a change-over of its override ("When a version goes").
+v6 has every way of v2 to v5, so the version follows from no way:
+
+1. The coordinator takes v6, each way of it that it serves, beside what it takes today. `wait`
+   and `unwait` (hgl-ai#8002) come in v6 alone: nothing reads or writes v5.
+2. Its command writes v6 for every way.
+3. v2 to v4 go from its code.
+4. A later contracts change deletes v2 to v5.
 
 ## The hub's store as a whole
 
@@ -1997,16 +2144,30 @@ producer for compile ahead.
    packing, built-in checks or test steps. A producer may itself emit an
    archive. Require neither a test inventory nor a release plan.
    In `group-build-only.json` the train runs `generate` then `build`.
-   The four `build-only.json` examples show the corresponding exchange.
+   The `build-only.json` examples of `req.builder.compile.v1`,
+   `evt.builder.compiled.v1`, `doc.builder.compile-receipt.v1` and
+   `landing-attempt.v8` pair with
+   `doc.builder.compile.v1.examples/ok/with-publish-bound.json` at
+   revision 870 (`after` 4000, original `seq` 4001) to show the
+   corresponding passing exchange. Keep the published
+   `doc.builder.compile.v1.examples/ok/build-only.json` unchanged as
+   readable legacy data without `publish_bound`, which cannot prove a
+   compile gate.
 
 Only the lander sends the request. Bind `env.about` to the repository,
 tip, last PR and its task as for a train build. Use the ordinary build
 acceptance reply with the id. Save the request before sending. Keep one
 id per job across placement and redelivery, refuse conflicting reuse.
 Publish `evt.builder.progress.v1` under the job id during compilation.
-Persist `doc.builder.compile.v1` by id before publishing its exact
-`evt.builder.compiled.v1`. Recover publication with the same event id.
-State clears progress for that job on every compiled outcome.
+Before publishing `evt.builder.compiled.v1`, read EVT stream state and
+persist create-only `doc.builder.compile.v1` by job id with a fresh,
+unique `event.env.id` and `publish_bound` (`created`, `after`). After
+publishing the exact stored event, write create-only
+`doc.builder.compile-receipt.v1` at
+`doc.builder.compile-receipt.<event_id>` for every outcome (`pass`,
+`fail` and `not-run`). Recover publication and receipt creation as under
+First-publication receipt below. State clears progress for that job on
+every compiled outcome.
 Report the actual executed rows. A failed command ends in `fail`.
 After acceptance, `not-run` requires a reason and a `not_run_cause`.
 
@@ -2019,6 +2180,117 @@ Only `invalid-request` stops and alarms. For either other cause the
 lander may ask again with a fresh id. Only a complete pass carries proof.
 No tester starts or issues a verdict for this event. Neither a kept gate
 nor a named program request can use this record.
+
+### First-publication receipt
+
+`doc.builder.compile-receipt.v1` (key `doc.builder.compile-receipt.<event_id>`)
+durably ties each `evt.builder.compiled.v1` event and job to its original
+EVT sequence across EVT retention gaps (#8726). Together with create-only
+`doc.builder.compile.<job_id>`, it enforces a one-to-one mapping between
+`job_id` and `event_id`.
+
+- **Writer:** only the executing builder (`builder.<host>`, matching
+  `doc.builder.compile.<job_id>` `event.body.host` and `event.env.sender`).
+  Write create-only (`doc_create`), once; never update or delete.
+- **Readers:** the Forge receiver verifies the receipt directly from
+  `KV_doc_builder` under the bound `KV_doc_builder` stream identity; the
+  builder checks it before recovery; the lander may read it before citing
+  a compile pass (skipping replays and replacing `unproved` jobs with a
+  fresh job id). No change to `hub.toml` is needed: builder already writes
+  `doc.builder.>` and reads `EVT`, receiver already reads `KV_doc_builder`
+  and `EVT` by sequence, and lander gains read access via `unit.toml`.
+- **Continuity and certification (normal write and recovery):** both
+  normal publication and recovery certify original publication by one
+  rule, requiring `publish_bound` (`created`, `after`) on
+  `doc.builder.compile.<job_id>` to prove continuity with the original
+  publication attempt. Missing `publish_bound` (unknown origin) or EVT
+  stream recreation (`now.created != publish_bound.created`) never
+  certifies `proved`—even when the replacement EVT stream is intact from
+  sequence 1 and `publish` returns `duplicate: false`. For example, a
+  pass can land on stream A at 5, lose its acknowledgement, and retry on
+  replacement stream B at 9 after a failure at B:7; B holds no earlier
+  copy, so continuity with A is unprovable. On recreation or missing
+  `publish_bound`, record `status: "unproved"` (for example,
+  `doc.builder.compile-receipt.v1.examples/ok/unproved-evt-recreated.json`),
+  refuse any citation of that job, and require a fresh job id.
+- **Certifying a candidate sequence `S`:** after publishing the exact
+  stored event on the normal path (or after recovery publishes when no
+  earlier copy was found), first check whether
+  `doc.builder.compile-receipt.<event_id>` already exists (verify
+  matching `(job_id, event_id, host, compile_rev)` and keep an existing
+  `proved` or `unproved` receipt without overwriting). Otherwise require
+  `publish_bound` present (`floor = publish_bound.after`,
+  `C = publish_bound.created`), current EVT `created == C`, `S > floor`,
+  and `first_seq <= floor + 1`. Scan `evt.builder.compiled` in ascending
+  order across `(floor, S]` while checking for interior deletions and
+  matching `env.id == event_id` or `body.job.id == job_id`. This prevents
+  a delayed writer that resumes after recovery published at 5 (and
+  crashed before writing the receipt) from certifying a post-window
+  republication at 9 over a failure at 7 once 5 expires.
+  - If an interior deletion precedes any match, or `created != C`, or
+    `first_seq > floor + 1`, or `publish_bound` is absent, create the
+    receipt with `status: "unproved"` and a concise `reason`; never
+    certify `proved`. If `publish` returned `duplicate: true`, confirm
+    the exact saved event is retained in EVT before settling delivery
+    (keeping delivery pending to retry with the same `env.id` if the
+    duplicate place was deleted).
+  - Otherwise let `S_orig` be the earliest match in `(floor, S]` with
+    `(floor, S_orig]` intact. Verify exact stored event equality
+    (`env.fixed()` and `body` equal) at `S_orig` and at every subsequent
+    match in `(S_orig, S]` (including `S`). If any match has conflicting
+    content, alarm and create `status: "unproved"` (never `proved`).
+  - Re-verify EVT `created == C` and intact `(floor, S_orig]` after
+    reading, then create `doc.builder.compile-receipt.<event_id>`
+    create-only (`doc_create`) with `status: "proved"`, `job_id`,
+    `event_id`, `host`, `compile_rev`, `evt_created: C` and
+    `seq: S_orig`. On `Conflict`, accept only an identical `proved`
+    receipt at `S_orig` or an existing matching `unproved` receipt;
+    never overwrite or delete.
+- **Lost-receipt recovery:** when `doc.builder.compile.<job_id>` has an
+  unsettled publication or receipt obligation (for example, crash after
+  persist or after publication and before receipt creation), check
+  `doc.builder.compile-receipt.<event_id>` first:
+  - If `status: "proved"` is present, verify matching
+    `(job_id, event_id, host, compile_rev)` and stop without
+    republishing, then settle recovery.
+  - If `status: "unproved"` is present, verify matching
+    `(job_id, event_id, host, compile_rev)` and keep the receipt
+    permanently `unproved` (never overwrite or delete it). While terminal
+    delivery has not yet been confirmed, ensure idempotent delivery of
+    the exact saved `evt.builder.compiled.v1` with the same `env.id`
+    before settling recovery so state always clears progress
+    (`design/v3/3-contracts.md`, What holds for every contract, points 5
+    and 7): skip publish only if `fetch(event_id)` already finds the
+    exact saved event retained (alarming on conflicting content);
+    otherwise publish with the same `env.id`. If `publish` returns
+    `duplicate: true`, confirm via `read_at(place)` (or `fetch(event_id)`)
+    that the exact saved event is actually retained in EVT (alarming on
+    conflicting content); a duplicate acknowledgement for a deleted place
+    stores no event, so if missing, do not settle—keep delivery pending
+    and retry with the same `env.id`, leaving the receipt permanently
+    `unproved`.
+  - If the receipt is absent, retry on transient hub errors without
+    writing any receipt. If `publish_bound` is absent, EVT `created`
+    differs from `publish_bound.created`, or `first_seq > floor + 1`,
+    create the `unproved` receipt first, then run the `unproved` delivery
+    confirmation above before settling recovery.
+    Otherwise scan `evt.builder.compiled` from `floor + 1` through `tail`
+    in ascending order checking for interior deletions:
+    1. If `env.id == event_id` or `body.job.id == job_id` is found at
+       earliest `S_orig` with `(floor, S_orig]` intact, run the exact
+       match/conflict check and `proved` receipt creation at `S_orig`
+       above without republishing, then settle recovery.
+    2. If an interior deletion precedes any match, create the `unproved`
+       receipt first, then run the `unproved` delivery confirmation
+       above before settling recovery.
+    3. If the scan reaches `tail` with no match and `(floor, tail]`
+       intact, publish the exact saved event with the same `env.id` to
+       obtain `S` and certify `S` by the single rule above. Settle
+       recovery once `proved` is written at `S_orig`; if certification
+       writes `unproved`, settle only after confirming a non-duplicate
+       store or retained exact event for a `duplicate: true` reply
+       (keeping delivery pending to retry with the same `env.id` if the
+       duplicate place is missing).
 
 ### Receiver and recovery
 
@@ -2042,8 +2314,52 @@ Replace only the full gate proof as follows.
   Bind `evt.builder.compiled` in addition to the v7 subjects and each
   exact `$KV.doc_builder.compile.<id>` revision. Read distinct original
   EVT places through the bound. Verify subject, version, proved builder
-  identity for the host, envelope, matching stored event and lander
-  request, and unique job ids. Refuse later conflicting work.
+  identity for the host, envelope, immutable create-only
+  `doc.builder.compile.<id>` matching the stored event and lander request,
+  and unique job and event ids.
+- Verify each cited place `C` against `doc.builder.compile-receipt.<event_id>`
+  in `KV_doc_builder` under the bound `KV_doc_builder` stream identity,
+  rechecking under the Forge landing locks. Require a create-only PUT
+  with no later revision or deletion, valid `doc.builder.compile-receipt.v1`,
+  `status: "proved"`, matching `job_id`, `event_id`, `host`,
+  `compile_rev` equal to the bound `$KV.doc_builder.compile.<id>` revision,
+  `evt_created` equal to the bound `EVT` stream `created`, and `seq == C`.
+  Require `doc.builder.compile.<id>` to carry `publish_bound` with
+  `publish_bound.created == receipt.evt_created` and
+  `receipt.seq > publish_bound.after` (refusing missing `publish_bound`
+  or a recreated EVT stream such as
+  `doc.builder.compile-receipt.v1.examples/reader-bad/recreated-evt-stream.json`).
+  Refuse missing, modified, deleted, `unproved`, mismatched or
+  conflicting receipts, and refuse if any retained event in
+  `[first_seq, C)` shares `event_id` or `job_id`.
+- An expired prefix (`first_seq <= C`) or interior deletion strictly
+  before `C` does not refuse a fresh job whose receipt proves `seq == C`.
+  Require continuous intact EVT coverage (no expiry past `C`, no interior
+  deletions, no stream recreation) across `[C, bound.after]` and through
+  the locked tail `T` in Last check: refuse any gap that may conceal
+  superseding work. Within `(C, bound.after]`, allow an exact identical
+  replay of a cited pass (`env.fixed()` and `body` equal) and refuse any
+  conflicting reuse of `event_id` or `job_id`. Refuse any other
+  conflicting or superseding `evt.builder.compiled` in `(C, bound.after]`
+  unless an immutable `proved` receipt and matching immutable
+  `doc.builder.compile.<job_id>` (with matching `publish_bound.created`
+  and `seq > publish_bound.after`) prove it is an exact identical replay
+  of an event originally published on the same `evt_created` strictly
+  before `C`. A replay can never become the original: for an expired
+  pass at 5 (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`,
+  job `20261231-120000-aa0005`, event `compiled-train-14-pass-5`, host
+  `lab1`, revision 865), a failure at 7 and an identical replay at 9, a
+  mark citing `compiled: 9` (binding
+  `$KV.doc_builder.compile.20261231-120000-aa0005` at revision 865 and
+  `evt.builder.compiled` `after: 10`) is refused because the receipt
+  fixes the original at 5. If
+  the receipt was lost before 5 expired, citing 9 is likewise refused
+  either when the receipt is absent or when it is replaced by a matching
+  `unproved` receipt for the same job, event `compiled-train-14-pass-5`,
+  host `lab1` and revision 865 (replacing only `status`, `evt_created`
+  and `seq` in `expired-original.json` with `status: "unproved"` and a
+  `reason`, in the shape of `ok/unproved-coverage-lost.json`). Citing 5
+  is refused because 5 is unretained and 7 supersedes it.
 - Match all routing and job fields including base, tip, Git tree, pair
   (write `aarch64` as `arm64` in the mark), recipe revision and purpose.
   Require pass with exactly the expected ordered passing rows. Reject
@@ -2052,7 +2368,10 @@ Replace only the full gate proof as follows.
   the exact final inputs. Never interpret an older mark as compile.
 
 Deploy hub rights, the same kit command list to all three participants,
-builder support, the state reader for `evt.builder.compiled`, the receiver
-and all mark and recovery readers before enabling writers and rules.
-Refuse unsupported versions and missing evidence. Never fall back to a
-weaker gate.
+the Forge receiver reader for `doc.builder.compile-receipt.v1`, builder
+support writing `publish_bound` and `doc.builder.compile-receipt.v1`
+(including lost-receipt recovery), the state reader for
+`evt.builder.compiled`, and all mark and recovery readers in separate
+changes before enabling `landing-attempt.v8` writers and `compile` rules
+on affected hubs. Refuse unsupported versions, unproved positions and
+missing evidence. Never fall back to a weaker gate.

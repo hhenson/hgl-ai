@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.main-steps.<id> (hgl-ai#8327): the record of a build of named steps on main, by its build id (contracts/README.md, \"Named steps on main\"). It keeps the authenticated request through placement and restart. The terminal state is written before its event goes out. It is no doc.builder.build, so a reader of results that prove something never finds it there.",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "req.builder.main-steps"
+                },
+                "v": {
+                  "const": 1
+                },
+                "sender": {
+                  "const": "coordinator"
+                }
+              },
+              "$ref": "main-envelope.v1.schema.json",
+              "required": [
+                "reply",
+                "until"
+              ]
+            },
+            "body": {
+              "$ref": "req.builder.main-steps.v1.schema.json"
+            }
+          },
+          "required": [
+            "env",
+            "body"
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    }
+  },
+  "required": [
+    "asked"
+  ],
+  "oneOf": [
+    {
+      "$ref": "main-steps-build.v1.schema.json",
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running"
+          ]
+        },
+        "handoff": {
+          "enum": []
+        }
+      }
+    },
+    {
+      "$ref": "evt.builder.main-steps.v1.schema.json"
+    }
+  ]
+}

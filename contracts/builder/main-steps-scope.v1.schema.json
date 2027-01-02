@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. What one run of named steps on main is about (hgl-ai#8327; contracts/README.md, \"Named steps on main\"): one unit and platform pair at a fixed commit of main, and the steps. A part, not a message: an example is the value. It has no `purpose` and no `batch`, so nothing that reads a full run of main, a Ready, a gate or a release takes it for one. It names no task, pull request or issue.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/repo"
+    },
+    "head": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/head"
+    },
+    "unit": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/unit"
+    },
+    "platform": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/platform"
+    },
+    "arch": {
+      "$ref": "req.builder.run.v2.schema.json#/properties/arch"
+    },
+    "named": {
+      "description": "The steps that are asked for, all of one recipe.",
+      "type": "object",
+      "properties": {
+        "part": {
+          "description": "`build`: steps of the build recipe or built-in checks. `test`: steps of the test recipe.",
+          "enum": [
+            "build",
+            "test"
+          ]
+        },
+        "steps": {
+          "description": "1 to 16 names, each once, in any order (reader check).",
+          "type": "array",
+          "items": {
+            "$ref": "summary.v1.schema.json#/properties/steps/items/properties/name"
+          }
+        }
+      },
+      "required": [
+        "part",
+        "steps"
+      ]
+    },
+    "purpose": {
+      "enum": []
+    },
+    "batch": {
+      "enum": []
+    },
+    "issue": {
+      "enum": []
+    },
+    "pr": {
+      "enum": []
+    },
+    "task": {
+      "enum": []
+    },
+    "base": {
+      "enum": []
+    },
+    "base_sha": {
+      "enum": []
+    },
+    "compile_only": {
+      "enum": []
+    },
+    "notify": {
+      "enum": []
+    },
+    "notify_parts": {
+      "enum": []
+    },
+    "life": {
+      "enum": []
+    },
+    "for": {
+      "enum": []
+    },
+    "without": {
+      "enum": []
+    },
+    "compared": {
+      "enum": []
+    },
+    "ready_alternatives": {
+      "enum": []
+    },
+    "proof": {
+      "enum": []
+    },
+    "reused": {
+      "enum": []
+    },
+    "worktree": {
+      "enum": []
+    },
+    "worktree_trigger": {
+      "enum": []
+    }
+  },
+  "required": [
+    "repo",
+    "head",
+    "unit",
+    "platform",
+    "arch",
+    "named"
+  ]
+}

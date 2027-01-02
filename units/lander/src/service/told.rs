@@ -232,6 +232,14 @@ pub(super) fn rebuilt(lines: &[String]) -> Check {
 }
 
 impl Lane {
+    /// This trouble with the stop of compiling ahead beside it, which hides none.
+    pub(super) fn with_stop(&self, why: Option<String>) -> Option<String> {
+        match (why, self.ahead_stop.clone()) {
+            (Some(why), Some(stop)) => Some(beside(&why, &stop)),
+            (why, stop) => why.or(stop),
+        }
+    }
+
     /// A rejected request, stale receipt or tier shortfall needs a change.
     /// Ordinary waits for a turn, gate or train have no deadline here.
     pub(super) fn stale_evidence(&mut self, now: Time, limit: u32) -> BTreeMap<String, String> {

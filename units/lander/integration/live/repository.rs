@@ -209,6 +209,85 @@ async fn a_scoped_single_names_its_task_and_settles_from_the_saved_mark() -> Res
     Ok(())
 }
 
+/// The rule can be turned off at any time in a round. No scoped mark rests on the rules
+/// that have it off. One that rests on those before is refused by the receiver, which the
+/// forge of this test does not check.
+#[tokio::test]
+async fn no_scoped_mark_rests_on_rules_that_have_it_off() -> Result<()> {
+    // At each read of the risk in turn, until the change lands before the next.
+    let mut reads = 0;
+    while scoped_until_read(reads).await? {
+        reads += 1;
+    }
+    assert!(reads > 0);
+    Ok(())
+}
+
+/// Turn the rule off while this read of the risk is held. `false`: there was none.
+async fn scoped_until_read(after: usize) -> Result<bool> {
+    const RULES: &str = "doc.rules.rules";
+    let rig = change("", None, &["src/b"]).await?;
+    let clock = ScriptedClock::at_epoch();
+    let idle = Arc::new(Idle::default());
+    let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::of(connect, clock, Work::Pass, rig, ONLY).await?;
+    fleet.figures(&format!("retry_seconds={RETRY}"))?;
+    let rules = fleet.hub("rules");
+    let set = async |on: bool| -> Result<u64> {
+        let mut doc = rules.doc_get(RULES).await?.unwrap();
+        doc.value["lander"]["write_scoped"] = json!(on);
+        let revision = rules.doc_update(RULES, doc.value, doc.revision).await?;
+        Ok(revision.0)
+    };
+    set(true).await?;
+    let (lander, running) = begin(&fleet).await?;
+    let point = "get:doc.forge.risk.demo.34";
+    let mut read = hub.gate(point);
+    let sent = || attempts(&fleet.rig.primary);
+    let landing = async || {
+        for _ in 0..WAITS {
+            tokio::select! {
+                biased;
+                () = hub.until(landed) => return,
+                () = idle.notified() => fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        panic!("not landed");
+    };
+    let act = async {
+        let reached = tokio::select! {
+            biased;
+            () = held_before(&hub, point, after, &mut read) => true,
+            () = landing() => false,
+        };
+        if !reached {
+            assert_eq!(sent().last().unwrap()["v"], 6);
+            return Ok(false);
+        }
+        let off = set(false).await?;
+        read.open();
+        landing().await;
+        for mark in sent().iter().filter(|a| a["v"] == 6) {
+            let bounds = mark["land"]["evidence"]["hub"].as_array().unwrap();
+            let rules = bounds
+                .iter()
+                .find(|b| b["subject"] == "$KV.doc_rules.rules")
+                .unwrap();
+            assert!(rules["after"].as_u64().unwrap() < off, "read {after}");
+        }
+        anyhow::Ok(true)
+    };
+    let reached = tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    };
+    running.stop().await?;
+    Ok(reached)
+}
+
 #[tokio::test]
 async fn batch_zero_holds_a_repository_gate_until_reenabled() -> Result<()> {
     let rig = change("", None, &["src/b"]).await?;

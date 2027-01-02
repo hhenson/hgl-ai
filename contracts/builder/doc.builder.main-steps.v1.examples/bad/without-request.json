@@ -1,0 +1,24 @@
+{
+  "repo": "demo",
+  "head": "1111111111111111111111111111111111111111",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "named": {
+    "part": "test",
+    "steps": [
+      "unit"
+    ]
+  },
+  "id": "20270101-150000-aa0001",
+  "host": "build-a",
+  "ask": "ask-main-steps-tests",
+  "main_head": "4444444444444444444444444444444444444444",
+  "status": "running",
+  "steps": [
+    {
+      "name": "fmt",
+      "status": "running"
+    }
+  ]
+}

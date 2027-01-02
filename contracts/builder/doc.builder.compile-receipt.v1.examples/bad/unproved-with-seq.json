@@ -1,0 +1,9 @@
+{
+  "status": "unproved",
+  "job_id": "20261231-120000-aa0006",
+  "event_id": "compiled-train-14-lost-6",
+  "host": "lab1",
+  "compile_rev": 866,
+  "seq": 9,
+  "reason": "replayed after coverage loss"
+}
