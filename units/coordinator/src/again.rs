@@ -459,6 +459,16 @@ pub(crate) async fn silent_hosts(hub: &dyn Hub, task: Option<&Task>) -> Result<B
     Ok(others.filter_map(|a| a.host).collect())
 }
 
+/// The silent host that this task's entry waits for, if any.
+pub(crate) async fn host_of(hub: &dyn Hub, task: &Task) -> Result<Option<String>> {
+    let (asks, _) = Asks::read(&BIND, hub).await?;
+    Ok(asks
+        .asks
+        .into_iter()
+        .find(|a| a.task == *task)
+        .and_then(|a| a.host))
+}
+
 /// Whether a first bind of this task on this host is not sent now, since the
 /// host is known to be silent. A task that is listed itself can ask.
 pub(crate) async fn waits_for_host(hub: &dyn Hub, task: &Task, host: &str) -> Result<bool> {

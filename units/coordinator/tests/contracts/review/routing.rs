@@ -1114,7 +1114,9 @@ async fn service_routes_both_policies_through_the_subscriptions() {
         let (p, unit, ctx, mut m) = setup_route(day, day == 19, true).await;
         let answering = p.answer_requests(&unit).await;
         let now = ctx.hub.clock().now();
-        let mut running = service()
+        let d = service();
+        let kept = d.kept.clone();
+        let mut running = d
             .start(
                 Service::new("coordinator", "v1", ctx.hub.clone())
                     .boot(now, None)
@@ -1133,10 +1135,86 @@ async fn service_routes_both_policies_through_the_subscriptions() {
         let mut final_reply = receipt(&asks(&p)[1], 42, last, "clean");
         deliver_to_service(&p, &mut running, &mut final_reply).await;
         running.stop().await.unwrap();
+        assert_touch_clean(&kept);
         assert_eq!(asks(&p).len(), 2);
         assert_eq!(all(&p, "note.signoff").len(), 1);
         assert!(answering.findings().is_empty());
     }
+}
+
+/// Exercise incremental `Rows::put` updates in `Waiters` on a single persistent
+/// `Dispatch` across signed-out login recovery, `dispatch_hold` lifting with a
+/// mixed full+held refusal (`For::Room`), and a PR-only landing.
+#[tokio::test]
+async fn persistent_dispatch_keeps_waiters_clean_across_logins_holds_and_landings() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        // `control.designer` holds 1 slot on `codex-b`, leaving 1 for task 12's review.
+        // Fixture hold #1 already holds `claude-b`.
+        r["accounts"]["codex-b"]["workers"] = json!(2);
+        r["accounts"]["claude-b"]["workers"] = json!(2);
+        r["mix"][0]["models"] = json!([
+            {"model": CARBON, "accounts": ["codex-b", "claude-b"]},
+            {"model": SOL, "accounts": ["codex-b", "claude-b"]}
+        ]);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    let d = service();
+
+    // 1. Sign out `codex-b` while `claude-b` is held, then deliver Ready: review is
+    // refused with no `review_short`. Signing `codex-b` back in must select it via `Key::Login`.
+    assert_eq!(
+        d.handle(&ctx, &read_login(8, "host-b", "codex-b", false))
+            .await,
+        Handled::Done
+    );
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    assert!(asks(&p).is_empty());
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+
+    assert_eq!(
+        d.handle(&ctx, &read_login(9, "host-b", "codex-b", true))
+            .await,
+        Handled::Done
+    );
+    assert_eq!(asks(&p).len(), 1);
+
+    // 2. Open a second task: `codex-b` is full (`Cause::Full`) and `claude-b` is under
+    // `dispatch_hold` (`Cause::Hold`), so it parks with `For::Room`. Lifting `dispatch_hold`
+    // via narrow `evt.rules.changed` must select it via `Key::Hand`.
+    labels(&p, &ctx, 10, "demo", 13, "sensitive").await;
+    implementor(&p, 13).await;
+    let mut ready2 = prepare_pr(&p, &ctx, 13, 41).await;
+    inject(&p, &mut ready2);
+    assert_eq!(d.handle(&ctx, &ready2).await, Handled::Done);
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "park").last().unwrap().body["for"], "room");
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+    })
+    .await;
+    let mut lift = changed(0);
+    lift.env.id = "lift-hold".into();
+    lift.body["keys"] = json!(["dispatch_hold"]);
+    inject(&p, &mut lift);
+    assert_eq!(d.handle(&ctx, &lift).await, Handled::Done);
+    assert_eq!(asks(&p).len(), 2);
+
+    // 3. A PR-only landing (`issue` omitted) resolves its task via `locate()` and updates
+    // `Waiters` incrementally on the same persistent `Dispatch`.
+    let mut land = event("lander/evt.lander.landed.v1.examples/ok/by-owner", 0);
+    land.env.id = "land-40".into();
+    let about = land.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    about.issue = None;
+    about.pr = Some(40);
+    about.head = Some(HEAD.into());
+    land.body["merge"]["previous_main"] = json!(MAIN);
+    inject(&p, &mut land);
+    assert_eq!(d.handle(&ctx, &land).await, Handled::Done);
+    assert!(answering.findings().is_empty());
 }
 async fn bridge_wrote(p: &Player, request: &Message) {
     let mut binding = request.body.clone();

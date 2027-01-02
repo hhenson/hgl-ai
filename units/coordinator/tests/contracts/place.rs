@@ -619,9 +619,11 @@ async fn why_says_where_a_role_serves_and_why() {
 async fn the_operators_commands_pin_and_release_a_role() {
     let rig = Rig::new().await;
     let now = rig.ctx.hub.clock().now();
+    let d = dispatch();
+    let kept = d.kept.clone();
     let service = Service::new("coordinator", "v1", rig.ctx.hub.clone());
-    let running = dispatch().start(service.boot(now, None).started(now));
-    let _running = running.await.unwrap();
+    let running = d.start(service.boot(now, None).started(now));
+    let running = running.await.unwrap();
     let hub = rig.p.connect("operator");
     let send = async |args: &str| {
         let args: Vec<_> = args.split(' ').collect();
@@ -674,6 +676,8 @@ async fn the_operators_commands_pin_and_release_a_role() {
         let args: Vec<_> = args.split(' ').collect();
         assert!(step::asked(&words(&args)).is_err(), "{args:?}");
     }
+    running.stop().await.unwrap();
+    assert_touch_clean(&kept);
     rig.clean();
 }
 

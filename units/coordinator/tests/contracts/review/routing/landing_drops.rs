@@ -9,7 +9,7 @@ use std::sync::Mutex;
 struct Lander(Arc<Mutex<Vec<String>>>);
 
 #[async_trait::async_trait]
-impl Unit for Lander {
+impl hgl_ai_kit::Unit for Lander {
     async fn request(&self, _: &Ctx, m: &Message) -> Reply {
         self.0.lock().unwrap().push(m.env.id.clone());
         Reply::accepted()

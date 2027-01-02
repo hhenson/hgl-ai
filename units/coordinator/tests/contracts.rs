@@ -1,13 +1,97 @@
 // Exercise the unit and each of its neighbours on the kit's hub in memory.
-use hgl_ai_coordinator::{Dispatch, Inbox, Live, NotInMix, Notes, Worker};
+use hgl_ai_coordinator::{Dispatch, Inbox, Kept, Live, NotInMix, Notes, Worker};
 use hgl_ai_kit::{
-    Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
+    Ctx, Draft, Handled, Hub, Message, Place, Reply, Service,
     testing::{
         contract,
         hub_process::OwnedDir,
         player::{Fixtures, Player, UnitToml},
     },
 };
+
+fn assert_touch_clean(kept: &Kept) {
+    let check = kept.touch_check();
+    assert_eq!(check.level, hgl_ai_kit::Level::Ok, "{check:?}");
+}
+
+/// Post-step helper across all contract tests: every step on `Dispatch`
+/// must leave `touch-misses` empty.
+#[async_trait::async_trait]
+trait CheckedDispatch {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled;
+    async fn way(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        ov: &hgl_ai_kit::way::Override,
+    ) -> hgl_ai_kit::way::WayOutcome;
+    async fn way_or_later(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        ov: &hgl_ai_kit::way::Override,
+    ) -> Option<hgl_ai_kit::way::WayOutcome>;
+    async fn request(&self, ctx: &Ctx, req: &Message) -> Reply;
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        reply: Reply,
+    ) -> Result<bool, hgl_ai_kit::HubError>;
+    async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check>;
+}
+
+#[async_trait::async_trait]
+impl CheckedDispatch for Dispatch {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        let outcome = hgl_ai_kit::Unit::handle(self, ctx, m).await;
+        assert_touch_clean(&self.kept);
+        outcome
+    }
+
+    async fn way(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        ov: &hgl_ai_kit::way::Override,
+    ) -> hgl_ai_kit::way::WayOutcome {
+        let outcome = hgl_ai_kit::Unit::way(self, ctx, req, ov).await;
+        assert_touch_clean(&self.kept);
+        outcome
+    }
+
+    async fn way_or_later(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        ov: &hgl_ai_kit::way::Override,
+    ) -> Option<hgl_ai_kit::way::WayOutcome> {
+        let outcome = hgl_ai_kit::Unit::way_or_later(self, ctx, req, ov).await;
+        assert_touch_clean(&self.kept);
+        outcome
+    }
+
+    async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
+        let outcome = hgl_ai_kit::Unit::request(self, ctx, req).await;
+        assert_touch_clean(&self.kept);
+        outcome
+    }
+
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        req: &Message,
+        reply: Reply,
+    ) -> Result<bool, hgl_ai_kit::HubError> {
+        let outcome = hgl_ai_kit::Unit::answer_or_later(self, ctx, req, reply).await;
+        assert_touch_clean(&self.kept);
+        outcome
+    }
+
+    async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        hgl_ai_kit::Unit::checks(self, ctx).await
+    }
+}
 use row::POOL;
 use serde_json::{Value, json};
 use std::{
@@ -188,17 +272,25 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 async fn play_examples(roots: &[PathBuf]) -> contract::Report {
-    let mut report = contract::service_with(roots, &manifest(), fixtures, |hub| async move {
-        let now = hub.clock().now();
-        dispatch()
-            .start(
+    let kept = Kept::default();
+    let seen = kept.clone();
+    let mut report = contract::service_with(roots, &manifest(), fixtures, move |hub| {
+        let d = Dispatch {
+            kept: seen.clone(),
+            ..dispatch()
+        };
+        async move {
+            let now = hub.clock().now();
+            d.start(
                 Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub)
                     .boot(now, None)
                     .started(now),
             )
             .await
+        }
     })
     .await;
+    assert_touch_clean(&kept);
     // The good request answers an escalation that no example makes, so this one
     // refusal is right. review/routing/one_more.rs plays the request in full.
     let good = "req.coordinator.again.v1.examples/ok/controller.json: ";
@@ -1218,7 +1310,9 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         }
         inject(&p, &mut m);
         let now = ctx.hub.clock().now();
-        let mut running = dispatch()
+        let d = dispatch();
+        let kept = d.kept.clone();
+        let mut running = d
             .start(
                 Service::new("coordinator", "v1", ctx.hub.clone())
                     .boot(now, None)
@@ -1288,6 +1382,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
             Reply::done()
         );
         running.stop().await.unwrap();
+        assert_touch_clean(&kept);
         let row = row::saved(&ctx).await;
         assert!(row["pending"].is_null());
         assert!(row["deferred"].is_null());

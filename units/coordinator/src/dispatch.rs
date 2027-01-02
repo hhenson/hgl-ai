@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     pin::Pin,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -67,6 +67,7 @@ mod seats;
 mod status;
 mod step;
 mod still;
+mod touch;
 mod triage;
 mod waiting;
 use closing::Lands;
@@ -1029,6 +1030,7 @@ impl Handling<'_> {
             Default::default()
         };
         let due = self.review_inputs(hub, &look, &still).await?;
+        let selected = self.reading.selected(look.keys());
         let mut tasks: Vec<_> = due.into_iter().map(|input| input.task).collect();
         // A pushed pin can wait for the same account before it has any
         // review inputs. Offer it room before admitting a new task.
@@ -1047,7 +1049,12 @@ impl Handling<'_> {
             if own != Some(task) && again::held(&BIND, hub).await?.contains(task) {
                 continue;
             }
+            let before = self.reading.row(hub, task).await?;
             let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
+            let after = self.reading.row(hub, task).await?;
+            if !Arc::ptr_eq(&before, &after) && !selected.contains(task) {
+                self.kept.touch_miss(task.clone());
+            }
             if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
                 self.rests(hub, task, inputs).await?;
             }
@@ -1129,6 +1136,7 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
             crate::again::check(&BIND, ctx.hub.as_ref()).await,
             documents,
+            self.kept.touch_check(),
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
@@ -1255,5 +1263,270 @@ impl Unit for Dispatch {
             }
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+    use serde_json::json;
+    use touch::{Key, Waiters, rule_keys, touched};
+
+    fn task(issue: u64) -> Task {
+        Task {
+            repo: "demo".into(),
+            issue,
+        }
+    }
+
+    fn login(host: &str, login: &str) -> Key {
+        Key::Login(allowance::Login {
+            host: host.into(),
+            login: login.into(),
+        })
+    }
+
+    #[test]
+    fn waiters_are_added_removed_and_unioned_by_key() {
+        let (one, two) = (task(1), task(2));
+        let hand = BTreeSet::from([Key::Hand]);
+        let main = BTreeSet::from([Key::Main("demo".into())]);
+        let mut waiters = Waiters::default();
+        waiters.put(&one, &BTreeSet::new(), &hand);
+        waiters.put(&two, &BTreeSet::new(), &hand);
+        waiters.put(&two, &hand, &main);
+        assert_eq!(waiters.of(&hand), BTreeSet::from([one.clone()]));
+        assert_eq!(waiters.of(&main), BTreeSet::from([two.clone()]));
+        waiters.put(&one, &hand, &main);
+        assert_eq!(waiters.of(&hand), BTreeSet::new());
+        assert_eq!(waiters.of(&main), BTreeSet::from([one, two]));
+    }
+
+    #[test]
+    fn a_row_names_its_open_waits() {
+        let mut row = Row::new(&task(1));
+        row.wants_room = true;
+        row.repo_full = true;
+        row.parked = Some(For::Hold);
+        row.short = Some(allowance::Short {
+            at: 1,
+            spent: [allowance::Offered {
+                account: "claude-a".into(),
+                model: "model-a".into(),
+            }]
+            .into(),
+            waiting: BTreeMap::new(),
+        });
+        row.waits.now = serde_json::from_value(json!({
+            "waits_for":[{"issue":{"repo":"demo","issue":2}}],
+            "since":"20270102T000000Z","said":{},"event":"e","first":"e",
+            "role":"impl","prior_note":null
+        }))
+        .unwrap();
+        let keys = row.waits();
+        for key in [
+            Key::any_rule(),
+            Key::Fold(task(1)),
+            Key::Hand,
+            Key::Cap("demo".into()),
+            Key::Rules("dispatch_hold".into()),
+            login("", "claude-a"),
+            Key::Item {
+                repo: "demo".into(),
+                number: 2,
+            },
+        ] {
+            assert!(keys.contains(&key), "missing {key:?}");
+        }
+    }
+
+    #[test]
+    fn a_seat_touches_its_task_and_each_bound_host() {
+        let mut message = Message::decode(
+            include_str!("../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/bound.json")
+                .as_bytes(),
+            Place::new("EVT", 1),
+        )
+        .unwrap();
+        message.body = json!({"bindings":[{"host":"host-a"},{"host":"host-b"}]});
+        let keys = touched(&message, &Fact::Seat(task(12).worker("impl")));
+        assert!(keys.contains(&Key::Fold(task(12))));
+        assert!(keys.contains(&Key::Host("host-a".into())));
+        assert!(keys.contains(&Key::Host("host-b".into())));
+    }
+
+    #[test]
+    fn known_rules_are_narrow_and_an_unknown_rule_touches_every_open_row() {
+        let known = rule_keys(&["tasks_in_hand".into(), "fleet.open_prs.demo".into()]);
+        assert_eq!(
+            known,
+            BTreeSet::from([
+                Key::Hand,
+                Key::Rules("tasks_in_hand".into()),
+                Key::Rules("fleet.open_prs".into()),
+                Key::Cap("demo".into()),
+            ])
+        );
+        assert_eq!(
+            rule_keys(&["dispatch_hold".into()]),
+            BTreeSet::from([Key::Hand, Key::Rules("dispatch_hold".into())])
+        );
+        assert_eq!(
+            rule_keys(&["fleet.open_prs".into()]),
+            BTreeSet::from([Key::Rules("fleet.open_prs".into()), Key::any_rule()])
+        );
+        let message = Message::decode(
+            include_str!("../../../contracts/rules/evt.rules.changed.v1.examples/ok/set.json")
+                .as_bytes(),
+            Place::new("EVT", 1),
+        )
+        .unwrap();
+        assert!(touched(&message, &Fact::Rules).contains(&Key::any_rule()));
+    }
+
+    #[test]
+    fn row_waits_cover_group_off_cap_signed_out_and_silent_host_reviews() {
+        // Cause::Off when fleet.open_prs.<repo> == 0 leaves wants_room == true, repo_full == false.
+        let mut off_row = Row::new(&task(1));
+        off_row.wants_room = true;
+        assert!(off_row.waits().contains(&Key::Cap("demo".into())));
+
+        // routing.group waits on its blocking member PR.
+        let mut grouped = Row::new(&task(2));
+        grouped.routing.group = Some(Box::new(
+            serde_json::from_value(json!({
+                "at": {"seq": 1},
+                "member": {"pr": 55, "head": "a".repeat(40), "request": "req-1"},
+                "released": false
+            }))
+            .unwrap(),
+        ));
+        assert!(grouped.waits().contains(&Key::Item {
+            repo: "demo".into(),
+            number: 55,
+        }));
+
+        // Review refused only by Cause::SignedOut or a silent host has escalate + missing + no review_short/refused_offers.
+        let mut escalated = Row::new(&task(3));
+        *escalated.routing = serde_json::from_value(json!({
+            "review": {
+                "id": "rev-1", "trigger": 1, "visit": 1, "revision": 1,
+                "supersedes": null, "bind": false, "sent": true,
+                "intent": {
+                    "head": "a".repeat(40), "pr": 40, "action": "escalate",
+                    "recipient": null, "reason": "signed-out or silent",
+                    "missing": {"rule": "r", "path": "p", "stage": "s"},
+                    "reviewer": null, "stamp": null, "answered": null
+                }
+            }
+        }))
+        .unwrap();
+        // Healthy sent review on host-b / codex-b should not match host-a or unrelated allowance.
+        let mut healthy = Row::new(&task(4));
+        *healthy.routing = serde_json::from_value(json!({
+            "review": {
+                "id": "rev-2", "trigger": 1, "visit": 1, "revision": 1,
+                "supersedes": null, "bind": true, "sent": true,
+                "intent": {
+                    "head": "b".repeat(40), "pr": 41, "action": "review",
+                    "recipient": null, "reason": "ok",
+                    "reviewer": [
+                        {"repo": "demo", "issue": 4, "role": "review"},
+                        {"number": 1, "host": "host-b", "account": "codex-b", "model": "m", "session": "s"}
+                    ],
+                    "stamp": null, "answered": null
+                }
+            }
+        }))
+        .unwrap();
+
+        let mut waiters = Waiters::default();
+        waiters.put(&task(3), &BTreeSet::new(), &escalated.waits());
+        waiters.put(&task(4), &BTreeSet::new(), &healthy.waits());
+
+        // Signed-in reading for host-a / claude-a selects escalated, not healthy.
+        let reading = BTreeSet::from([login("host-a", "claude-a")]);
+        assert_eq!(waiters.of(&reading), BTreeSet::from([task(3)]));
+        // Allowance reset selects escalated, not healthy, and does not use Key::any_rule().
+        let dummy = Message::decode(
+            include_str!("../../../contracts/rules/evt.rules.changed.v1.examples/ok/set.json")
+                .as_bytes(),
+            Place::new("EVT", 1),
+        )
+        .unwrap();
+        let allowance_keys = touched(&dummy, &Fact::Allowance);
+        assert!(!allowance_keys.contains(&Key::any_rule()));
+        assert_eq!(waiters.of(&allowance_keys), BTreeSet::from([task(3)]));
+        // Silent host-a answering again selects escalated, not healthy on host-b.
+        assert_eq!(
+            waiters.of(&BTreeSet::from([Key::Host("host-a".into())])),
+            BTreeSet::from([task(3)])
+        );
+    }
+
+    #[test]
+    fn touched_and_located_cover_hand_and_pr_only_landings() {
+        let mut msg = Message::decode(
+            include_str!("../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/bound.json")
+                .as_bytes(),
+            Place::new("EVT", 1),
+        )
+        .unwrap();
+        let landed_fact = Fact::Landed(crate::events::Landing {
+            repo: "demo".into(),
+            issue: None,
+            pr: Some(40),
+            head: "a".repeat(40),
+            base: "b".repeat(40),
+        });
+        let mut keys = touched(&msg, &landed_fact);
+        assert!(keys.contains(&Key::Hand));
+        assert!(keys.contains(&Key::Cap("demo".into())));
+        assert!(keys.contains(&Key::Main("demo".into())));
+        assert!(keys.contains(&Key::Item {
+            repo: "demo".into(),
+            number: 40,
+        }));
+        // After locate() proves task demo#12 for a PR-only landing, located() adds Fold and Item(12).
+        msg.env.kind = "evt.lander.landed".into();
+        touch::located(
+            &mut keys,
+            &msg,
+            &Fact::Closed(
+                task(12),
+                Some(crate::events::Landing {
+                    repo: "demo".into(),
+                    issue: None,
+                    pr: Some(40),
+                    head: "a".repeat(40),
+                    base: "b".repeat(40),
+                }),
+            ),
+            Some(&task(12)),
+        );
+        assert!(keys.contains(&Key::Fold(task(12))));
+        assert!(keys.contains(&Key::Item {
+            repo: "demo".into(),
+            number: 12,
+        }));
+
+        // Closed without landing, Answered, Asked, and moved Bound all emit Key::Hand.
+        for f in [
+            Fact::Closed(task(12), None),
+            Fact::Answered(task(12)),
+            Fact::Asked(task(12)),
+        ] {
+            assert!(touched(&msg, &f).contains(&Key::Hand));
+        }
+        msg.env.kind = "evt.bridge.seat".into();
+        msg.body = json!({
+            "state": "bound",
+            "host": "host-a",
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "binding": {"number": 2, "host": "host-a"}
+        });
+        let bound_keys = touched(&msg, &Fact::Bound(task(12), task(12).worker("impl").seat()));
+        assert!(bound_keys.contains(&Key::Hand));
+        assert!(bound_keys.contains(&Key::Host("host-a".into())));
     }
 }

@@ -47,6 +47,8 @@ pub struct Kept {
     claims: Arc<Mutex<Claims>>,
     /// The reviews that are out, with what each was last routed by.
     pub(super) still: Arc<Mutex<BTreeMap<Task, super::still::Inputs>>>,
+    /// Saves that the waiters index did not select.
+    misses: Arc<Mutex<BTreeSet<Task>>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
     /// The EVT that the row of each task is known to have on record,
@@ -85,10 +87,24 @@ struct Rows {
     rows: BTreeMap<String, Arc<Row>>,
     /// The keys of those whose task has not ended.
     open: BTreeSet<String>,
+    /// The open tasks by what they wait for.
+    waiters: super::touch::Waiters,
 }
 
 impl Rows {
     fn put(&mut self, key: String, row: Arc<Row>) {
+        let was = self
+            .rows
+            .get(&key)
+            .filter(|_| self.open.contains(&key))
+            .map(|row| row.waits())
+            .unwrap_or_default();
+        let now = if row.work.ended {
+            BTreeSet::new()
+        } else {
+            row.waits()
+        };
+        self.waiters.put(&row.task, &was, &now);
         if row.work.ended {
             self.open.remove(&key);
         } else {
@@ -106,6 +122,32 @@ impl Kept {
 
     pub(super) fn judges(&self, count: impl FnOnce(&mut Judged)) {
         count(&mut lock(&self.judged));
+    }
+
+    fn selected(&self, keys: &BTreeSet<super::touch::Key>) -> BTreeSet<Task> {
+        lock(&self.rows).waiters.of(keys)
+    }
+
+    pub(super) fn touch_miss(&self, task: Task) {
+        lock(&self.misses).insert(task);
+    }
+
+    /// The saves that the waiters index would have left out.
+    pub fn touch_check(&self) -> Check {
+        let misses = lock(&self.misses);
+        if misses.is_empty() {
+            return Check::ok("touch-misses", "none");
+        }
+        let tasks = misses
+            .iter()
+            .map(|task| format!("{}#{}", task.repo, task.issue))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Check::warn(
+            "touch-misses",
+            format!("saved but not selected: {tasks}"),
+            "check the row's wait keys and the event's touched keys",
+        )
     }
 
     /// Whether this process has seen to it that the task's row knows of this EVT.
@@ -461,6 +503,10 @@ impl Reading {
     pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Box<Row>) {
         lock(&self.state).pool = Some(at);
         self.kept.saved(before, at, row);
+    }
+
+    pub(super) fn selected(&self, keys: &BTreeSet<super::touch::Key>) -> BTreeSet<Task> {
+        self.kept.selected(keys)
     }
 
     /// The row of each task that has not ended, and the pool revision that they are
@@ -1246,5 +1292,81 @@ mod tests {
         assert_eq!(next.revision, rev2);
         assert_eq!(next.rules.tasks_in_hand, Some(4));
         assert!(!Arc::ptr_eq(&first.rules, &next.rules));
+    }
+
+    /// Caching a synthetic or non-whole archived row via `row()` must not prevent
+    /// `Rows::put` from indexing its keys in `waiters` once `saved()` makes it open.
+    #[tokio::test]
+    async fn unindexed_row_lookup_is_indexed_in_waiters_once_saved() {
+        use super::super::touch::Key;
+
+        let (_hub, _, [_, own], reading) = read().await;
+        // Seed the pool with task 7 so `kept.at` is `Some(_)`, without making `kept.whole` true.
+        let (j, rev) = Journal::load(&own, &reading, &task(7), None, 1)
+            .await
+            .unwrap();
+        j.save(&own, rev).await.unwrap();
+
+        // 1. Missing task: `row()` caches a synthetic `Row::new` (`ended == false`) without
+        // inserting it into `open` or `waiters`.
+        let missing = task(11);
+        assert!(!reading.row(&own, &missing).await.unwrap().work.ended);
+        assert!(
+            !reading
+                .selected(&BTreeSet::from([Key::Fold(missing.clone())]))
+                .contains(&missing)
+        );
+        assert!(
+            !reading
+                .selected(&BTreeSet::from([Key::any_rule()]))
+                .contains(&missing)
+        );
+
+        let (mut j, rev) = Journal::load(&own, &reading, &missing, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(rev, Some(Revision(1)));
+        j.row.wants_room = true;
+        let rev = j.save(&own, rev).await.unwrap();
+        for key in [Key::any_rule(), Key::Fold(missing.clone()), Key::Hand] {
+            assert!(
+                reading
+                    .selected(&BTreeSet::from([key.clone()]))
+                    .contains(&missing),
+                "synthetic task missing from waiters for {key:?}"
+            );
+        }
+
+        // 2. Non-whole archive lookup: archive task 12 after `kept` has `whole == false`,
+        // look it up via `row()`, then save it into the pool.
+        let archived_task = task(12);
+        let mut archived_row = Row::new(&archived_task);
+        archived_row.wants_room = true;
+        own.doc_create(
+            &Row::key(&archived_task),
+            json!({"revision": 1, "row": archived_row}),
+        )
+        .await
+        .unwrap();
+        // Reset `kept` to a non-whole state at the current pool revision by saving task 11 anew.
+        let fresh = Reading::default();
+        fresh.saved(None, rev, Box::new(Row::new(&missing)));
+        assert!(fresh.row(&own, &archived_task).await.unwrap().wants_room);
+        assert!(
+            !fresh
+                .selected(&BTreeSet::from([Key::Hand]))
+                .contains(&archived_task)
+        );
+        let mut saved_row = Row::new(&archived_task);
+        saved_row.wants_room = true;
+        fresh.saved(Some(rev), Revision(rev.0 + 1), Box::new(saved_row));
+        for key in [Key::any_rule(), Key::Fold(archived_task.clone()), Key::Hand] {
+            assert!(
+                fresh
+                    .selected(&BTreeSet::from([key.clone()]))
+                    .contains(&archived_task),
+                "non-whole archived task missing from waiters for {key:?}"
+            );
+        }
     }
 }

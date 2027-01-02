@@ -38,6 +38,8 @@ pub(super) struct Look {
     rules: bool,
     /// Each of these repositories.
     repos: BTreeSet<String>,
+    /// What the event touches, for the comparison with the waiters index.
+    keys: BTreeSet<super::touch::Key>,
 }
 
 impl Look {
@@ -68,7 +70,17 @@ impl Look {
         self.holds |= other.holds;
         self.rules |= other.rules;
         self.repos.extend(other.repos);
+        self.keys.extend(other.keys);
         self
+    }
+
+    pub(super) fn touched(mut self, keys: BTreeSet<super::touch::Key>) -> Self {
+        self.keys.extend(keys);
+        self
+    }
+
+    pub(super) fn keys(&self) -> &BTreeSet<super::touch::Key> {
+        &self.keys
     }
 
     /// Whether it is for each open review.

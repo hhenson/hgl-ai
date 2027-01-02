@@ -430,6 +430,7 @@ impl Handling<'_> {
         if m.env.kind == "evt.rules.changed" {
             boxed(|| self.main_failures(hub)).await?;
         }
+        let mut touched = touch::touched(m, &fact);
         if m.env.kind == "evt.coordinator.decision"
             && m.env.sender == hub.identity()
             && m.body["state"] == "not-acted"
@@ -438,7 +439,8 @@ impl Handling<'_> {
         {
             // The regular round looks at each open review once, whatever ended since.
             if m.body["rule"] == expected::RECHECK {
-                boxed(|| self.route_reviews(hub, m.place.seq, Look::all(), None, None)).await?;
+                let look = Look::all().touched(touched);
+                boxed(|| self.route_reviews(hub, m.place.seq, look, None, None)).await?;
                 self.reviews_looked().await;
             }
             boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
@@ -464,7 +466,7 @@ impl Handling<'_> {
             // Another bind can have found the host silent since this wake. The
             // task then has a later one.
             if !again::held(&BIND, hub).await?.contains(task) {
-                boxed(|| self.bind_again(hub, task, m.place.seq)).await?;
+                boxed(|| self.bind_again(hub, task, m.place.seq, touched)).await?;
             }
             return Ok(Handled::Done);
         }
@@ -498,7 +500,8 @@ impl Handling<'_> {
         };
         if back {
             // A review of work in hand goes before a new task.
-            boxed(|| self.route_reviews(hub, m.place.seq, Look::all(), None, None)).await?;
+            let look = Look::all().and(self.owed().await).touched(touched);
+            boxed(|| self.route_reviews(hub, m.place.seq, look, None, None)).await?;
             boxed(|| self.fill_room(hub, m.place.seq, true)).await?;
             self.looked().await;
             return Ok(Handled::Done);
@@ -522,6 +525,7 @@ impl Handling<'_> {
             Ok(found) => found,
             Err(why) => return Ok(Handled::Refused(why.into())),
         };
+        touch::located(&mut touched, m, &fact, task.as_ref());
         let rules = matches!(fact, Fact::Rules);
         if !names_main {
             boxed(|| self.release_group(hub, m, &fact)).await?;
@@ -596,7 +600,9 @@ impl Handling<'_> {
                 // Main moved for each review of the repository. The first member of a
                 // train says so for the whole group.
                 let moved = repo.filter(|_| !follows).map(Look::repo);
-                let look = Look::waiting().and(moved.unwrap_or_default());
+                let look = Look::waiting()
+                    .and(moved.unwrap_or_default())
+                    .touched(touched);
                 self.owe(m.place.seq, look).await;
                 return Ok(result);
             }
@@ -619,7 +625,8 @@ impl Handling<'_> {
                 // This look serves what ended before it too.
                 None if rules => Look::of_rules(m).and(self.owed().await),
                 None => Look::all(),
-            };
+            }
+            .touched(touched);
             boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
             if let Some(write) = main {
                 write.reviewed(hub).await?;
@@ -662,7 +669,7 @@ impl Handling<'_> {
             && again::lists(&BIND, hub, &task).await?
             && Row::newest(hub, &task).await?.binds_seat(seat)
         {
-            boxed(|| self.bind_again(hub, &task, m.place.seq)).await?;
+            boxed(|| self.bind_again(hub, &task, m.place.seq, touched)).await?;
             return Ok(result);
         }
         if !began && (bound || !matches!(result, Handled::Done)) {
@@ -679,14 +686,19 @@ impl Handling<'_> {
             boxed(|| self.wake_waiting(hub, Some(&task), m.place.seq)).await?;
         }
         if ended && !(began || answered || opened) {
-            self.owe(m.place.seq, Look::waiting()).await;
+            self.owe(m.place.seq, Look::waiting().touched(touched))
+                .await;
             return Ok(result);
         }
         // An end without a landing frees the same accounts as one with it. The
         // row of a new lifetime no longer has the end of the one before. A
         // helper's finished ask frees its place on an account.
         if ended || began || answered {
-            boxed(|| self.route_reviews(hub, m.place.seq, Look::waiting(), None, None)).await?;
+            if began {
+                touched.insert(touch::Key::Hand);
+            }
+            let look = Look::waiting().touched(touched);
+            boxed(|| self.route_reviews(hub, m.place.seq, look, None, None)).await?;
         }
         // The review of a landed change held back the task's own author.
         let freed = receipt && {
@@ -1252,6 +1264,7 @@ impl Handling<'_> {
         };
         for (m, fact) in facts {
             *self.given.lock().unwrap() = Some(m.clone());
+            let touched = touch::touched(&m, &fact);
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
             match self.boxed_handle_fact(hub, &m, fact).await {
@@ -1264,7 +1277,8 @@ impl Handling<'_> {
                         Err(e) => return Handled::Stuck(e.to_string()),
                     };
                     if (left != Left::Nothing || moved(&m))
-                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
+                        && let Err(e) =
+                            Box::pin(self.fill_moved(hub, m.place.seq, left, touched)).await
                     {
                         return Handled::Stuck(e.to_string());
                     }

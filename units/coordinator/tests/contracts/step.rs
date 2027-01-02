@@ -843,8 +843,10 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     let (p, unit, ctx, _) = full().await;
     let answering = p.answer_requests(&unit).await;
     let now = ctx.hub.clock().now();
+    let d = dispatch();
+    let kept = d.kept.clone();
     let service = Service::new("coordinator", "v1", ctx.hub.clone());
-    let running = dispatch().start(service.boot(now, None).started(now));
+    let running = d.start(service.boot(now, None).started(now));
     let running = running.await.unwrap();
     let hub = p.connect("operator");
     let ask = async |args: &str| {
@@ -985,6 +987,7 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     assert_eq!(p.hub.stored().len(), before);
     assert!(answering.findings().is_empty());
     running.stop().await.unwrap();
+    assert_touch_clean(&kept);
 }
 
 /// The first task's worker, with the note that no turn has taken yet.
