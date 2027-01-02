@@ -819,8 +819,9 @@ that write, so after a stop it is the same one that is sent again.
   the hub takes a used id for what it already has. An ask may have its own, for a state
   that names it. Under the id of an earlier ask it is that ask again, and with another
   body its cause is `NoAnswer`.
-- An ask waits for 23 h at most. Past its `until` it is not asked again, and its cause is
-  `NoAnswer`, also where an answer came while no process waited for it.
+- An ask waits for 5 min at most (within the hub's minimum 10 min `reply_age_seconds`).
+  Past its `until` it is not asked again, and its cause is `NoAnswer`, also where an answer
+  came while no process waited for it.
 - `commit` refuses what the hub would never take, as a wrong name, seat or size.
 - `take` knows a message given again by its place, so it is for a serial durable. A message
   from before the last one taken, as from an `unskip`, is not appended.

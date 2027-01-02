@@ -25,7 +25,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::hub::{EVENTS, Hub, HubError, NOTES, Result, Revision};
 
@@ -113,8 +112,8 @@ impl Lane {
     /// The state that the last commit left; the default before the first.
     pub fn state<S: DeserializeOwned + Default>(&self) -> Result<S> {
         match self.kept().record.state.clone() {
-            Value::Null => Ok(S::default()),
-            state => serde_json::from_value(state)
+            None => Ok(S::default()),
+            Some(state) => serde_json::from_value(state)
                 .map_err(|e| HubError::Invalid(format!("the state of {}: {e}", self.name))),
         }
     }
@@ -141,7 +140,7 @@ impl Lane {
         };
         let numbers: Vec<Option<u64>> = self
             .write(true, |r| {
-                r.state.clone_from(&state);
+                r.state = Some(state.clone());
                 r.closed = false;
                 out.iter().map(|(_, effect)| add(r, effect)).collect()
             })
