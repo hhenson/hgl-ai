@@ -70,7 +70,9 @@ mod mac {
             )
         };
         if result != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::other(format!(
+                "host_statistics64 failed with Mach error {result}"
+            )));
         }
         // SAFETY: the call takes no pointer.
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })

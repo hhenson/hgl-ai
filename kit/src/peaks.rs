@@ -24,7 +24,7 @@ pub struct Figures {
     pub margin_percent: u32,
     /// The least margin above one, in bytes.
     pub margin_least: u64,
-    /// What an unmeasured step expects, capped by its own limit.
+    /// What an unmeasured step without a per-job estimate expects, capped by its limit.
     pub unmeasured: u64,
 }
 
@@ -89,7 +89,8 @@ impl Peaks {
             .write(true)
             .truncate(false)
             .open(lock)?;
-        gate.lock()?;
+        let _gate =
+            crate::standby::lock::Lock::acquire(gate, true)?.expect("waiting for the peaks lock");
 
         let mut saved = match read(&self.file) {
             Ok(saved) => saved,
@@ -111,11 +112,12 @@ impl Peaks {
     }
 
     /// What the next run expects to hold: the greatest adjusted expectation of
-    /// its newest `figures.runs` runs, or the unmeasured figure, never over `limit`.
-    /// Jobs beyond those of a measured run add `per_job` each.
+    /// its newest `figures.runs` runs, or the unmeasured estimate, never over `limit`.
+    /// Jobs beyond those of a measured run add `per_job` each. Without a measurement,
+    /// a per-job estimate applies to every job instead of `figures.unmeasured`.
     pub fn expect(&self, key: &str, limit: u64, jobs: usize, per_job: u64, f: &Figures) -> u64 {
         let Some(runs) = self.saved.get(key).filter(|_| f.runs > 0) else {
-            return limit.min(f.unmeasured);
+            return unmeasured(limit, jobs, per_job, f);
         };
         let mut newest: Vec<_> = runs.iter().filter(|(_, m)| m.held_peak > 0).collect();
         newest.sort_unstable_by_key(|(id, m)| std::cmp::Reverse((m.at_us, *id)));
@@ -128,7 +130,18 @@ impl Peaks {
             let extra = usize_to_u64(jobs.saturating_sub(m.jobs));
             peak.saturating_add(per_job.saturating_mul(extra))
         });
-        wanted.max().unwrap_or(0).min(limit)
+        wanted.max().map_or_else(
+            || unmeasured(limit, jobs, per_job, f),
+            |peak| peak.min(limit),
+        )
+    }
+}
+
+fn unmeasured(limit: u64, jobs: usize, per_job: u64, f: &Figures) -> u64 {
+    if per_job > 0 {
+        per_job.saturating_mul(usize_to_u64(jobs)).min(limit)
+    } else {
+        limit.min(f.unmeasured)
     }
 }
 
@@ -178,7 +191,12 @@ fn read(file: &Path) -> io::Result<Saved> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Saved::new()),
         result => result?,
     };
-    serde_json::from_slice(&data).map_err(io::Error::other)
+    let mut saved: Saved = serde_json::from_slice(&data).map_err(io::Error::other)?;
+    for runs in saved.values_mut() {
+        runs.retain(|_, m| m.held_peak > 0);
+    }
+    saved.retain(|_, runs| !runs.is_empty());
+    Ok(saved)
 }
 
 fn sidecar(file: &Path, kind: &str) -> io::Result<PathBuf> {
@@ -230,13 +248,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unmeasured_step_expects_its_setting_capped_by_its_limit() {
+    fn an_unmeasured_step_expects_its_setting_or_its_per_job_estimate() {
         let dir = OwnedDir::new("kit-peaks").unwrap();
         let peaks = Peaks::open(&dir.path().join("peaks"), 50).unwrap();
         let f = figures();
         assert_eq!(peaks.expect("plain", 32 * GIB, 8, 0, &f), 8 * GIB);
         assert_eq!(peaks.expect("capped", 4 * GIB, 8, 0, &f), 4 * GIB);
-        assert_eq!(peaks.expect("other", 32 * GIB, 8, GIB, &f), 8 * GIB);
+        assert_eq!(peaks.expect("jobs", 32 * GIB, 16, GIB, &f), 16 * GIB);
+        assert_eq!(peaks.expect("limited", 8 * GIB, 16, GIB, &f), 8 * GIB);
+        assert_eq!(
+            peaks.expect("disabled", 32 * GIB, 16, GIB, &Figures { runs: 0, ..f }),
+            16 * GIB
+        );
     }
 
     #[test]
@@ -321,11 +344,15 @@ mod tests {
         for (first, retry) in [(2, 22), (22, 2)] {
             let key = format!("{first}-{retry}");
             record(&mut peaks, &key, "same", measured(1, first));
-            record(&mut peaks, "other", "new", measured(2, 1));
+            record(&mut peaks, &key, "new", measured(2, 1));
             record(&mut peaks, &key, "same", measured(3, retry));
             assert_eq!(peaks.expect(&key, 32 * GIB, 8, 0, &figures()), above(22));
-            record(&mut peaks, "third", "latest", measured(4, 1));
-            assert!(peaks.saved[&key].contains_key("same"));
+            record(&mut peaks, &key, "latest", measured(4, 1));
+            let runs = &peaks.saved[&key];
+            assert_eq!(runs.len(), 2);
+            assert!(!runs.contains_key("new"));
+            assert_eq!(runs["same"].at_us, 3);
+            assert_eq!(runs["same"].held_peak, 22 * GIB);
         }
     }
 
@@ -352,27 +379,24 @@ mod tests {
     }
 
     #[test]
-    fn opening_with_more_history_keeps_it_until_a_later_record_trims() {
+    fn opening_with_a_shorter_history_trims_only_at_the_next_record() {
         let dir = OwnedDir::new("kit-peaks").unwrap();
         let file = dir.path().join("peaks");
         let mut first = Peaks::open(&file, 3).unwrap();
-        for n in 1..=3 {
-            record(
-                &mut first,
-                "unit",
-                &format!("run-{n}"),
-                measured(n, n as u64),
-            );
+        record(&mut first, "unit", "run-1", measured(1, 20));
+        for n in 2..=3 {
+            record(&mut first, "unit", &format!("run-{n}"), measured(n, 2));
         }
-        let mut next = Peaks::open(&file, 5).unwrap();
+        let mut next = Peaks::open(&file, 1).unwrap();
         let f = Figures {
             runs: 3,
             ..figures()
         };
-        assert_eq!(next.expect("unit", 32 * GIB, 8, 0, &f), above(3));
-        next.kept = 1;
+        assert_eq!(next.expect("unit", 32 * GIB, 8, 0, &f), 22 * GIB);
         record(&mut next, "unit", "run-4", measured(4, 2));
-        assert_eq!(Peaks::open(&file, 5).unwrap().saved["unit"].len(), 1);
+        let reopened = Peaks::open(&file, 5).unwrap();
+        assert_eq!(reopened.saved["unit"].len(), 1);
+        assert_eq!(reopened.expect("unit", 32 * GIB, 8, 0, &f), above(2));
     }
 
     #[test]
@@ -391,6 +415,24 @@ mod tests {
         assert_eq!(
             fs::read(&file).unwrap(),
             serde_json::to_vec(&reopened.saved).unwrap()
+        );
+    }
+
+    #[test]
+    fn zero_peaks_and_empty_maps_on_disk_are_not_measurements() {
+        let dir = OwnedDir::new("kit-peaks").unwrap();
+        let file = dir.path().join("peaks");
+        let saved = serde_json::json!({
+            "zero": {"run": measured(1, 0)},
+            "empty": {}
+        });
+        fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let peaks = Peaks::open(&file, 50).unwrap();
+        assert!(peaks.saved.is_empty());
+        assert_eq!(peaks.expect("zero", 32 * GIB, 8, 0, &figures()), 8 * GIB);
+        assert_eq!(
+            peaks.expect("zero", 32 * GIB, 16, GIB, &figures()),
+            16 * GIB
         );
     }
 
