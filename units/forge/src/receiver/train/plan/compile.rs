@@ -10,51 +10,55 @@ pub(in crate::receiver::train) fn check(
     body: &Value,
     nightly: bool,
 ) -> Result<()> {
-    let src = Objects(cfg);
-    let job = &body["job"];
-    same_list(job)?;
-    let unit = job["unit"].as_str().context("missing compile unit")?;
-    let os = job["platform"]
-        .as_str()
-        .context("missing compile platform")?;
-    let cpu = job["arch"]
-        .as_str()
-        .context("missing compile architecture")?;
-    let reviewed = matches!(unit, "kit" | "contracts")
-        || (unit != REPOSITORY
-            && cfg.judge_repository.as_deref() == Some(repo)
-            && !src.inventory(&train.base)?.contains(unit));
-    let dir = if reviewed {
-        format!("units/builder/plans/{repo}/{unit}/")
-    } else if unit == REPOSITORY {
-        String::new()
-    } else {
-        format!("units/{unit}/")
-    };
-    let text = src.file(&train.base, &format!("{dir}recipe.toml"))?;
+    same_list(&body["job"])?;
+    let judge = cfg.judge_repository.as_deref();
     ensure!(
-        job["recipe_rev"] == revision(&text),
+        judge.is_none_or(|name| name == repo || !name.eq_ignore_ascii_case(repo)),
+        "ambiguous judge repository"
+    );
+    planned(
+        &Objects(cfg),
+        repo,
+        train,
+        body,
+        nightly,
+        judge == Some(repo),
+    )
+}
+
+pub(in crate::receiver::train) fn planned(
+    src: &impl Source,
+    repo: &str,
+    train: &Train,
+    body: &Value,
+    nightly: bool,
+    judged: bool,
+) -> Result<()> {
+    let job = &body["job"];
+    let unit = job["unit"].as_str().context("missing compile unit")?;
+    let inventory = src.inventory(&train.base)?;
+    let schema = "file.builder.recipe.v3";
+    let plan = Activated::read(src, repo, &train.base, unit, &inventory, judged, schema)?;
+    ensure!(
+        job["recipe_rev"] == plan.rev,
         "wrong compile recipe revision"
     );
-    let recipe = Recipe::parse(&text, "file.builder.recipe.v3")?;
-    ensure!(
-        recipe.repo == repo
-            && recipe
-                .unit
-                .as_deref()
-                .map_or(!reviewed && unit != REPOSITORY, |u| u == unit),
-        "wrong compile recipe owner"
-    );
-    if reviewed {
+    if plan.reviewed {
+        let os = job["platform"]
+            .as_str()
+            .context("missing compile platform")?;
+        let cpu = job["arch"]
+            .as_str()
+            .context("missing compile architecture")?;
         let arch = if cpu == "aarch64" { "arm64" } else { cpu };
         let platform = format!("{os}-{arch}");
         reviewed::check(
-            &src,
+            src,
             train,
             std::iter::once(platform.as_str()),
             unit,
-            &dir,
-            &[&recipe],
+            &plan.dir,
+            &[&plan.recipe],
         )?;
     }
     let trigger = if nightly { "nightly" } else { "pull-request" };
@@ -64,7 +68,7 @@ pub(in crate::receiver::train) fn check(
         "kit" | "contracts" => "kit/".into(),
         _ => format!("units/{unit}/"),
     };
-    verify(&recipe, body, trigger, |path| {
+    verify(&plan.recipe, body, trigger, |path| {
         src.file(&train.tip, &format!("{package}{path}"))
     })
 }

@@ -4,7 +4,6 @@ use super::*;
 use crate::receiver::flow::identity;
 use crate::receiver::train::Landing;
 use crate::receiver::train::scope::RepositoryGate;
-use hgl_ai_kit::hub::key_token;
 
 pub(in crate::receiver::train) fn verify(
     cfg: &Config,
@@ -17,7 +16,6 @@ pub(in crate::receiver::train) fn verify(
 ) -> Result<Option<hub::Related>> {
     let (_, bounds) = land.evidence().context("missing scoped evidence")?;
     let full = format!("{owner}/{}", tasks.repo);
-    let token = key_token(&tasks.repo).map_err(anyhow::Error::msg)?;
     let mut schemas = Contracts::built().ok().context("missing proof contracts")?;
     let mut related = None;
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
@@ -25,14 +23,10 @@ pub(in crate::receiver::train) fn verify(
         let inputs = land.inputs();
         let mut risks = Vec::new();
         for member in &inputs {
-            let subject = format!("$KV.doc_forge.risk.{token}.{}", member.pr);
-            let mut matches = bounds.iter().filter(|b| b.subject == subject);
-            let bound = matches.next().context("missing member risk")?;
-            ensure!(
-                bound.after > 0 && matches.all(|b| b == bound),
-                "ambiguous risk revision"
-            );
-            let data = source.exact(&bound.stream, &subject, bound.after).await?;
+            let bound = tasks.risk(bounds, member.pr)?;
+            let data = source
+                .exact(&bound.stream, &bound.subject, bound.after)
+                .await?;
             crate::receiver::unique::check(&data)?;
             let doc: Value = serde_json::from_slice(&data)
                 .ok()
@@ -68,7 +62,7 @@ pub(in crate::receiver::train) fn verify(
                 anyhow::bail!("expected compile train")
             };
             return proof
-                .verify(&source, cfg, &tasks.repo, train, &mut schemas)
+                .verify(&source, cfg, train, &mut schemas, &tasks.history)
                 .await;
         }
         // Unit mode already verifies every event and record in verify_all.

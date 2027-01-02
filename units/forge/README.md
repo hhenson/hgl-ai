@@ -1231,7 +1231,13 @@ protected defaults in `[receiver].train_repositories` and
 `full` respectively. The bound live rules override each default.
 The receiver selects the steps of each compilation again with the kit's
 `compile_command`, from the recipe on published main, and checks a pinned
-script at the train's tip. A job planned with another command list is refused
+script at the train's tip. Recipes, rules and evidence have the repository's
+name as the protected settings spell it. The mark may use another case. The
+receiver indexes the compilations in `forge-history-v2.sqlite` too, so a large
+stream can take several attempts once. A mark cites the first publication of a
+compilation. The same event published again changes nothing, another one under
+its event or job ID refuses. A cold index cannot tell a copy from an original
+that has already expired. A job planned with another command list is refused
 with `compile command list differs`. So install the receiver, the builder and
 the lander with the same list before v8 is written.
 

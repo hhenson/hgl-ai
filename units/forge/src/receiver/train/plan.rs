@@ -140,6 +140,74 @@ impl Recipe {
     }
 }
 
+impl Recipe {
+    /// A reviewed plan has to run whole, so no filter may leave out a step.
+    fn owned(&self, repo: &str, unit: &str, optional_unit: bool, reviewed: bool) -> Result<()> {
+        ensure!(
+            self.repo == repo
+                && self
+                    .unit
+                    .as_deref()
+                    .map_or(optional_unit, |name| name == unit),
+            "wrong gate recipe owner"
+        );
+        ensure!(
+            unit == REPOSITORY || self.release.is_none(),
+            "unexpected release rule"
+        );
+        ensure!(
+            !reviewed
+                || self
+                    .step
+                    .iter()
+                    .all(|s| s.on.is_none() && s.paths.is_none()),
+            "partial reviewed plan"
+        );
+        Ok(())
+    }
+}
+
+/// The build recipe that published main has for a unit. Every gate reads it here.
+struct Activated {
+    dir: String,
+    /// It is a reviewed plan and not the unit's own recipe.
+    reviewed: bool,
+    recipe: Recipe,
+    rev: u64,
+}
+
+impl Activated {
+    fn read(
+        src: &impl Source,
+        repo: &str,
+        base: &str,
+        unit: &str,
+        inventory: &BTreeSet<String>,
+        judged: bool,
+        schema: &str,
+    ) -> Result<Self> {
+        let whole = unit == REPOSITORY;
+        let area = matches!(unit, "kit" | "contracts");
+        let reviewed = area || (judged && !whole && !inventory.contains(unit));
+        let dir = if reviewed {
+            format!("units/builder/plans/{repo}/{unit}/")
+        } else if whole {
+            String::new()
+        } else {
+            format!("units/{unit}/")
+        };
+        let text = src.file(base, &format!("{dir}recipe.toml"))?;
+        let recipe = Recipe::parse(&text, schema)?;
+        recipe.owned(repo, unit, false, reviewed)?;
+        Ok(Self {
+            dir,
+            reviewed,
+            recipe,
+            rev: revision(&text),
+        })
+    }
+}
+
 fn revision(text: &str) -> u64 {
     u64::from_be_bytes(Sha256::digest(text.as_bytes())[..8].try_into().unwrap()) >> 1
 }
@@ -291,17 +359,13 @@ impl Plans {
         let inventory = src.inventory(&train.base)?;
         let mut plans = BTreeMap::new();
         for unit in units {
-            let area = matches!(unit, "kit" | "contracts");
             let whole = unit == REPOSITORY;
-            let reviewed = area || (judged && !whole && !inventory.contains(unit));
-            let dir = if reviewed {
-                format!("units/builder/plans/{repo}/{unit}/")
-            } else if whole {
-                String::new()
-            } else {
-                format!("units/{unit}/")
-            };
-            let build = src.file(&train.base, &format!("{dir}recipe.toml"))?;
+            let Activated {
+                dir,
+                reviewed,
+                recipe: build,
+                ..
+            } = Activated::read(src, repo, &train.base, unit, &inventory, judged, BUILD)?;
             let (tests, test_rev, nightly) = if whole {
                 let (tests, rev) = root.tests.take().context("missing repository tests")?;
                 (tests, rev, root.nightly.context("no repository trigger")?)
@@ -310,29 +374,10 @@ impl Plans {
                 let text = src.file(at, &format!("{dir}tests.toml"))?;
                 (Recipe::parse(&text, TESTS)?, revision(&text), false)
             };
-            let build = Recipe::parse(&build, BUILD)?;
             if whole {
                 validate_repository(repo, &build, &tests, &src.file(&train.tip, "recipe.toml")?)?;
             }
-            for (recipe, optional_unit) in [(&build, false), (&tests, !whole && !reviewed)] {
-                ensure!(
-                    recipe.repo == repo
-                        && recipe
-                            .unit
-                            .as_deref()
-                            .map_or(optional_unit, |name| name == unit),
-                    "wrong gate recipe owner"
-                );
-                ensure!(whole || recipe.release.is_none(), "unexpected release rule");
-                ensure!(
-                    !reviewed
-                        || recipe
-                            .step
-                            .iter()
-                            .all(|s| s.on.is_none() && s.paths.is_none()),
-                    "partial reviewed plan"
-                );
-            }
+            tests.owned(repo, unit, !whole && !reviewed, reviewed)?;
             if reviewed {
                 reviewed::check(
                     src,

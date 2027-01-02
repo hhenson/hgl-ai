@@ -23,6 +23,7 @@ mod facts;
 mod flow;
 mod hold;
 pub mod hub;
+mod index;
 mod record;
 mod report;
 mod train;

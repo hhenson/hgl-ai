@@ -156,8 +156,10 @@ impl Gate {
             .as_deref()
             .context("scoped landing requires local settings")?;
         let (repo, gate) = Self::settings(dir, file, digest)?;
-        if tasks.compile.is_some() {
-            ensure!(repo == tasks.repo, "ambiguous compile repository");
+        if let Some(proof) = &mut tasks.compile {
+            // The mark may spell the name in another case. Recipes, rules and
+            // evidence have the one of the settings.
+            proof.repo = repo;
         }
         let units = gate.units.keys().any(|u| u != "repository");
         ensure!(

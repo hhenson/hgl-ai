@@ -1,6 +1,6 @@
 //! v8 replaces only the full gate of a scoped train.
 use super::{Bound, Train};
-use crate::receiver::{Config, flow, hub::Reader, unique};
+use crate::receiver::{Config, facts::Database, flow, hub::Reader, index, unique};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message, Place,
@@ -9,7 +9,8 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 const EVENT: &str = "evt.builder.compiled";
 const DOCUMENT: &str = "$KV.doc_builder.compile.";
@@ -19,8 +20,112 @@ pub(in crate::receiver) struct Compile {
     pub rules_rev: u64,
     #[serde(skip)]
     pub(super) nightly: Option<bool>,
+    /// The repository as the protected settings spell it.
+    #[serde(skip)]
+    pub(super) repo: String,
     mode: String,
     gate: Vec<Job>,
+}
+
+/// One delivery of a compilation in the index. All but the place is in hex.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+struct Entry {
+    seq: u64,
+    id: String,
+    job: String,
+    /// The repository, the head, the unit and the platform.
+    scope: String,
+    digest: String,
+}
+
+const COMPILED: &str = "CREATE TABLE IF NOT EXISTS compiled(stream TEXT, seq INTEGER, id TEXT, job TEXT, scope TEXT, digest TEXT, PRIMARY KEY(stream,seq))";
+
+impl Entry {
+    fn read(msg: &Message) -> Result<Self> {
+        let seq = msg.place.seq;
+        let job = &msg.body["job"];
+        let text = |key: &str| {
+            job[key]
+                .as_str()
+                .with_context(|| format!("compiled job without {key} at {seq}"))
+        };
+        let scope = [
+            text("repo")?,
+            text("head")?,
+            text("unit")?,
+            text("platform")?,
+            text("arch")?,
+        ];
+        Ok(Self {
+            seq,
+            id: hex::encode(&msg.env.id),
+            job: hex::encode(text("id")?),
+            scope: hex::encode(Sha256::digest(serde_json::to_vec(&scope)?)),
+            digest: index::digest(msg)?,
+        })
+    }
+
+    fn row(stream: &str, msg: &Message) -> Result<String> {
+        let Self {
+            seq,
+            id,
+            job,
+            scope,
+            digest,
+        } = Self::read(msg)?;
+        Ok(format!(
+            "INSERT OR IGNORE INTO compiled VALUES('{stream}',{seq},'{id}','{job}','{scope}','{digest}');"
+        ))
+    }
+
+    /// Every delivery that can bear on the cited ones.
+    fn query(cited: &[Self], stream: &str, after: u64) -> String {
+        let any = |field: fn(&Self) -> &String| {
+            let all: Vec<_> = cited.iter().map(|e| format!("'{}'", field(e))).collect();
+            all.join(",")
+        };
+        format!(
+            "SELECT seq, id, job, scope, digest FROM compiled
+             WHERE stream='{stream}' AND seq<={after}
+             AND (id IN ({}) OR job IN ({}) OR scope IN ({})) ORDER BY seq;",
+            any(|e| &e.id),
+            any(|e| &e.job),
+            any(|e| &e.scope)
+        )
+    }
+}
+
+/// A builder that recovers publishes the same event again, which changes
+/// nothing. The mark cites the first place. Another event under the same
+/// identities conflicts, and a later compilation of the pair replaces this one.
+fn originals(cited: &[Entry], all: &[Entry]) -> Result<()> {
+    for entry in cited {
+        let seq = entry.seq;
+        let same = || {
+            all.iter()
+                .filter(|e| e.id == entry.id || e.job == entry.job)
+        };
+        ensure!(
+            same().all(|e| e.digest == entry.digest),
+            "conflicting compile publications under the identity of {seq}"
+        );
+        ensure!(
+            same().map(|e| e.seq).min() == Some(seq),
+            "compilation {seq} is not its first publication"
+        );
+        let first = |e: &Entry| {
+            !all.iter()
+                .any(|old| old.seq < e.seq && old.digest == e.digest)
+        };
+        ensure!(
+            !all.iter().any(|e| e.seq > seq
+                && e.scope == entry.scope
+                && e.digest != entry.digest
+                && first(e)),
+            "superseded compilation"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,10 +248,12 @@ impl Compile {
         &self,
         source: &Reader,
         cfg: &Config,
-        repo: &str,
         train: &Train,
         schemas: &mut Contracts,
+        history: &Path,
     ) -> Result<()> {
+        let repo = self.repo.as_str();
+        ensure!(!repo.is_empty(), "missing compile repository");
         let bounds = &train.evidence.hub;
         let rules = decode(
             &source
@@ -158,7 +265,7 @@ impl Compile {
             "invalid compile rules"
         );
         Self::rules(cfg, repo, &rules)?;
-        let mut ids = BTreeMap::new();
+        let mut cited = Vec::new();
         for job in &self.gate {
             let event = decode(&source.exact(EVENTS, EVENT, job.compiled).await?)?;
             let id = event["body"]["job"]["id"]
@@ -176,37 +283,22 @@ impl Compile {
             let nightly =
                 job.unit == "repository" && self.nightly.context("missing compile trigger")?;
             super::plan::compile::check(cfg, repo, train, &event["body"], nightly)?;
-            ensure!(
-                ids.insert(id.to_owned(), job.compiled).is_none(),
-                "repeated compile id"
-            );
+            let msg = Message::from_value(event, Place::new(EVENTS, job.compiled))
+                .map_err(anyhow::Error::msg)?;
+            cited.push(Entry::read(&msg)?);
         }
         let b = bound(bounds, EVENT)?;
-        let mut start = source.coverage(b, b.after).await?;
-        let floor = start;
-        while start <= b.after {
-            let Some((seq, _, bytes)) = source.next_value(b, start).await? else {
-                break;
-            };
-            if seq > b.after {
-                break;
-            }
-            let wire = decode(&bytes)?;
-            let job = &wire["body"]["job"];
-            let id = job["id"].as_str().context("missing compiled job")?;
-            if let Some(original) = ids.get(id) {
-                ensure!(seq == *original, "repeated compile publication");
-            } else if job["repo"] == repo && job["head"] == train.tip {
-                ensure!(
-                    !self.gate.iter().any(|j| j.compiled < seq && j.pair(job)),
-                    "superseded compilation"
-                );
-            }
-            start = seq.checked_add(1).context("invalid event place")?;
-        }
+        let tables = format!("{}{COMPILED}", index::COVERAGE);
+        let mut db = Database::at(history, &tables, Duration::from_millis(250))?;
+        index::extend(source, b, &mut db, Entry::row).await?;
+        let all: Vec<Entry> = db.rows(&Entry::query(&cited, &b.created.to_rfc3339(), b.after))?;
+        originals(&cited, &all)?;
+        // Older events may expire meanwhile, but not those that the mark cites.
+        // A later one of the same pair is then retained too.
+        let floor = source.coverage(b, b.after).await?;
         ensure!(
-            source.coverage(b, b.after).await? == floor,
-            "lost compile history"
+            cited.iter().all(|e| e.seq >= floor),
+            "compile evidence expired during the check"
         );
         Ok(())
     }
@@ -310,6 +402,19 @@ mod tests {
     fn compile_scope_needs_each_member_and_the_final_merge() {
         let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}"), |_, _| {});
         let body = mark();
+        // The evidence keeps the spelling of the settings.
+        let mut cased = body.clone();
+        cased["land"]["repo"] = json!("Demo");
+        read(&cased).unwrap();
+        let hub = cased["land"]["evidence"]["hub"].as_array_mut().unwrap();
+        let mut second = hub
+            .iter()
+            .find(|b| b["subject"] == "$KV.doc_forge.risk.demo.12")
+            .unwrap()
+            .clone();
+        second["subject"] = json!("$KV.doc_forge.risk.Demo.12");
+        hub.push(second);
+        assert!(read(&cased).is_err());
         let parsed = read(&body).unwrap();
         assert_eq!(parsed.land.unwrap().inputs().len(), 2);
         let proof = parsed.tasks.unwrap().compile.unwrap();
@@ -351,6 +456,70 @@ mod tests {
                 .unwrap()
                 .retain(|b| b["subject"] != subject);
             assert!(read(&bad).is_err(), "{subject}");
+        }
+    }
+
+    fn delivery(seq: u64, change: impl Fn(&mut Value)) -> Entry {
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/builder/evt.builder.compiled.v1.examples/ok/build-only.json"
+        ))
+        .unwrap();
+        change(&mut event);
+        Entry::read(&Message::from_value(event, Place::new(EVENTS, seq)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_repeated_publication_changes_nothing_and_a_conflicting_one_refuses() {
+        let again = |seq| delivery(seq, |_| {});
+        let cited = [again(5)];
+        let refusal = |all: &[Entry]| originals(&cited, all).unwrap_err().to_string();
+        originals(&cited, &cited).unwrap();
+        originals(&cited, &[again(5), again(9)]).unwrap();
+        for all in [vec![], vec![again(3), again(5)]] {
+            assert_eq!(refusal(&all), "compilation 5 is not its first publication");
+        }
+        for (pointer, value) in [
+            ("/env/id", "other"),
+            ("/body/job/id", "20261231-120000-ab7607"),
+            ("/body/status", "fail"),
+        ] {
+            for seq in [3, 9] {
+                let other = delivery(seq, |e| *e.pointer_mut(pointer).unwrap() = json!(value));
+                assert_eq!(
+                    refusal(&[again(5), other]),
+                    "conflicting compile publications under the identity of 5",
+                    "{pointer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_new_work_on_the_same_pair_supersedes_a_compilation() {
+        let other = |seq, key: &str, value: &str| {
+            delivery(seq, |e| {
+                e["env"]["id"] = json!("compiled-other");
+                e["body"]["job"]["id"] = json!("20261231-120000-ab7607");
+                e["body"]["job"][key] = json!(value);
+            })
+        };
+        let cited = [delivery(5, |_| {})];
+        let check = |others: &[Entry]| originals(&cited, &[&cited[..], others].concat());
+        let pair = |seq| other(seq, "unit", "repository");
+        assert_eq!(
+            check(&[pair(9)]).unwrap_err().to_string(),
+            "superseded compilation"
+        );
+        // An older compilation that is published again is no new work.
+        check(&[pair(3), pair(9)]).unwrap();
+        for (key, value) in [
+            ("repo", "other"),
+            ("head", "other"),
+            ("unit", "other"),
+            ("platform", "macos"),
+            ("arch", "aarch64"),
+        ] {
+            check(&[other(9, key, value)]).unwrap();
         }
     }
 

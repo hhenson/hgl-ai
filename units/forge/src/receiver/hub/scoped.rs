@@ -141,12 +141,8 @@ impl Tasks {
                 ensure!(subjects.contains(subject), "incomplete designer evidence");
             }
         }
-        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
         for pr in self.members.keys() {
-            ensure!(
-                subjects.contains(format!("$KV.doc_forge.risk.{token}.{pr}").as_str()),
-                "missing member risk"
-            );
+            self.risk(bounds, *pr)?;
         }
         if let Some(proof) = &self.compile {
             return proof.check(bounds);
@@ -160,6 +156,22 @@ impl Tasks {
             );
         }
         Ok(())
+    }
+
+    /// The bound risk record of a member. Its key has the repository's own
+    /// spelling, which the mark may give in another case.
+    pub(in crate::receiver) fn risk<'a>(&self, bounds: &'a [Bound], pr: u64) -> Result<&'a Bound> {
+        let token = key_token(&self.repo).map_err(anyhow::Error::msg)?;
+        let subject = format!("$KV.doc_forge.risk.{token}.{pr}");
+        let mut matches = bounds
+            .iter()
+            .filter(|b| b.subject.eq_ignore_ascii_case(&subject));
+        let bound = matches.next().context("missing member risk")?;
+        ensure!(
+            bound.after > 0 && matches.all(|b| b == bound),
+            "ambiguous risk revision"
+        );
+        Ok(bound)
     }
 
     fn unrelated(&self, wire: &Value) -> bool {
