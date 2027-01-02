@@ -931,6 +931,11 @@ impl Handling<'_> {
         let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
         };
+        let main_waiters = if look.each() {
+            BTreeSet::new()
+        } else {
+            self.reading.selected(&look.main_keys())
+        };
         let rules = self.reading.rules(hub).await?;
         let rules = &rules.rules;
         let reads = self.tuning.get().history_reads;
@@ -949,7 +954,7 @@ impl Handling<'_> {
                     step.is_some_and(|step| step.choice.is_ok())
                 }
             };
-            if !look.covers(row) && !(look.waiting && due()) {
+            if !look.covers(row) && !main_waiters.contains(&row.task) && !(look.waiting && due()) {
                 continue;
             }
             let mut review = row.review.clone();
@@ -1101,6 +1106,7 @@ impl Handling<'_> {
         trigger: u64,
         keys: &BTreeSet<touch::Key>,
         past: Option<&Task>,
+        own: Option<&Task>,
     ) -> Result<BTreeSet<Task>> {
         if keys.is_empty() {
             return Ok(BTreeSet::new());
@@ -1112,7 +1118,7 @@ impl Handling<'_> {
             return Ok(selected);
         }
         let (still, inputs) = if keys.contains(&touch::Key::any_rule()) {
-            self.still(hub, None).await?
+            self.still(hub, own).await?
         } else {
             Default::default()
         };
@@ -1141,7 +1147,7 @@ impl Handling<'_> {
             tasks.extend(due.into_iter().map(|input| input.task));
         }
         tasks.extend(pins);
-        self.route_tasks(hub, trigger, &tasks, (None, None), inputs, None)
+        self.route_tasks(hub, trigger, &tasks, (None, own), inputs, None)
             .await?;
         Ok(selected)
     }
@@ -1520,7 +1526,7 @@ mod touch_tests {
         );
         assert_eq!(
             rule_keys(&["lander.hold_labels.demo".into()]),
-            BTreeSet::from([Key::Main("demo".into())])
+            BTreeSet::from([Key::Rules("lander.hold_labels.demo".into())])
         );
         assert_eq!(
             rule_keys(&["lander.group_conflict.demo".into()]),
@@ -1736,5 +1742,120 @@ mod touch_tests {
         let bound_keys = touched(&msg, &Fact::Bound(task(12), task(12).worker("impl").seat()));
         assert!(bound_keys.contains(&Key::Hand));
         assert!(bound_keys.contains(&Key::Host("host-a".into())));
+    }
+
+    #[test]
+    fn row_waits_for_main_only_when_main_can_change_its_route() {
+        let head = "a".repeat(40);
+        let main = "b".repeat(40);
+        let with_visit = |mergeable: Option<bool>| {
+            let mut row = Row::new(&task(12));
+            let mut review = serde_json::to_value(crate::review::History::default()).unwrap();
+            review["step"] = json!({
+                "task": {"repo": "demo", "issue": 12},
+                "trigger": 1,
+                "head": head,
+                "pr": 40,
+                "choice": {"Err": "waiting"}
+            });
+            review["pull"] = json!({
+                "number": 40,
+                "closed": false,
+                "seen": [],
+                "timeline": {
+                    "1": {
+                        "head": head,
+                        "issue": 12,
+                        "change": {"Open": {"compared": true, "push": null}},
+                        "mergeable": mergeable
+                    },
+                    "2": {
+                        "head": head,
+                        "issue": 12,
+                        "change": {"Read": false}
+                    }
+                },
+                "files": {},
+                "risk_high": false
+            });
+            row.review = serde_json::from_value(review).unwrap();
+            row
+        };
+
+        // An open review without receipts, refusals, land step or forge conflict
+        // waits on lander.hold_labels.demo, not Key::Main("demo").
+        let plain = with_visit(None);
+        let plain_keys = plain.waits();
+        assert!(!plain_keys.contains(&Key::Main("demo".into())));
+        assert!(plain_keys.contains(&Key::Rules("lander.hold_labels.demo".into())));
+
+        // A queued land step without receipts/refusals/conflict does not wait on main.
+        let mut queued_land = with_visit(None);
+        queued_land.routing.land = Some(
+            serde_json::from_value(json!({
+                "id": "land-1", "trigger": 1, "visit": 1, "pr": 40, "head": head,
+                "revision": 1, "reason": "ok", "supersedes": null, "request": "req-1",
+                "entry": "req-1", "prior": null, "denied_at": 0, "wrote": [],
+                "status": [0, null], "state": "Queued"
+            }))
+            .unwrap(),
+        );
+        assert!(!queued_land.waits().contains(&Key::Main("demo".into())));
+
+        // A denied land step waits on main.
+        let mut denied_land = with_visit(None);
+        denied_land.routing.land = Some(
+            serde_json::from_value(json!({
+                "id": "land-1", "trigger": 1, "visit": 1, "pr": 40, "head": head,
+                "revision": 1, "reason": "ok", "supersedes": null, "request": "req-1",
+                "entry": null, "prior": null, "denied_at": 0, "wrote": [],
+                "status": [0, null],
+                "state": {"Denied": {"seq": 5, "main": main, "reason": "busy"}}
+            }))
+            .unwrap(),
+        );
+        assert!(denied_land.waits().contains(&Key::Main("demo".into())));
+
+        // An unmergeable PR waits on main.
+        let unmergeable = with_visit(Some(false));
+        assert!(unmergeable.waits().contains(&Key::Main("demo".into())));
+
+        // A worker review receipt on the PR waits on main; an architect signoff alone does not.
+        let with_proof = |id: &str, reviewer: Value| {
+            let mut row = with_visit(None);
+            let mut proofs = serde_json::to_value(crate::proof::Proofs::default()).unwrap();
+            proofs["seen"][id] = json!({
+                "seq": 5, "sender": "bridge.host-b", "pr": 40, "head": head, "main": main,
+                "reviewer": reviewer,
+                "original": format!("orig-{id}"), "model": "m", "family": "f",
+                "effort": null, "account": "codex-b", "request": 1,
+                "verdict": "clean", "evidence": "ok", "base": null
+            });
+            row.proofs = serde_json::from_value(proofs).unwrap();
+            row
+        };
+        let with_signoff = with_proof("sig-1", json!({"kind": "control", "name": "arch"}));
+        assert!(!with_signoff.waits().contains(&Key::Main("demo".into())));
+
+        let with_receipt = with_proof(
+            "rec-1",
+            json!({"kind": "worker", "role": "review", "repo": "demo", "issue": 12}),
+        );
+        assert!(with_receipt.waits().contains(&Key::Main("demo".into())));
+
+        // An ended refusal at this visit waits on main.
+        let mut with_refusal = with_visit(None);
+        with_refusal.refusals = serde_json::from_value(json!({
+            "ended": {
+                "ref-1": {
+                    "repo": "demo", "pr": 40, "issue": 12, "head": head, "seq": 5,
+                    "request": "req-1", "failure": "blocked", "kind": "WAIT",
+                    "retry": false, "main": main, "line": "wait", "ids": []
+                }
+            },
+            "asked": {"req-1": 5}
+        }))
+        .unwrap();
+        assert!(with_refusal.waits().contains(&Key::Main("demo".into())));
     }
 }

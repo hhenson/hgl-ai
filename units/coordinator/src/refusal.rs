@@ -507,6 +507,11 @@ impl Refusals {
             .collect()
     }
 
+    /// Whether any refusal ended a land ask at this visit.
+    pub fn has_ended(&self, now: &Visit) -> bool {
+        !self.at(now).is_empty()
+    }
+
     /// The faults at this visit that no newer `main` overtook, oldest first.
     pub fn faults(&self, now: &Visit, main: Option<(At, &str)>) -> Vec<(&Refusal, Fault)> {
         let found = self

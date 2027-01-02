@@ -504,7 +504,8 @@ impl Handling<'_> {
             if owed {
                 keys.extend(self.owed().await.keys().iter().cloned());
             }
-            let selected = boxed(|| self.route_waiters(hub, m.place.seq, &keys, None)).await?;
+            let selected =
+                boxed(|| self.route_waiters(hub, m.place.seq, &keys, None, None)).await?;
             if owed || self.room_needed(hub, &selected).await? {
                 boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
             }
@@ -622,13 +623,17 @@ impl Handling<'_> {
                 if let Some(task) = &task {
                     boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
                 }
-                // Main moved for each review of the repository. The first member of a
-                // train says so for the whole group.
-                let moved = repo.filter(|_| !follows).map(Look::repo);
-                let look = Look::waiting()
-                    .and(moved.unwrap_or_default())
-                    .touched(touched);
-                self.owe(m.place.seq, look).await;
+                // Main moved for the tasks of the repository that wait for it. The
+                // first member of a train says so for the whole group.
+                let mut look = Look::waiting();
+                if let Some(repo) = repo {
+                    if follows {
+                        touched.remove(&touch::Key::Main(repo.to_owned()));
+                    } else {
+                        look = look.moved_main(repo);
+                    }
+                }
+                self.owe(m.place.seq, look.touched(touched)).await;
                 return Ok(result);
             }
             // The lander refuses each change of a group. Only a main that is new says
@@ -645,12 +650,32 @@ impl Handling<'_> {
                 }
                 return Ok(result);
             }
-            let look = match repo.filter(|_| closing.is_none()) {
-                Some(repo) => Look::repo(repo),
-                None => Look::all(),
+            if closing.is_some() {
+                let look = Look::all().touched(touched);
+                boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
+            } else if began {
+                touched.insert(touch::Key::Hand);
+                let mut look = Look::waiting();
+                if let Some(repo) = repo {
+                    if moved {
+                        look = look.moved_main(repo);
+                    } else {
+                        touched.remove(&touch::Key::Main(repo.to_owned()));
+                    }
+                }
+                let past = task.as_ref();
+                boxed(|| self.route_reviews(hub, m.place.seq, look.touched(touched), past, None))
+                    .await?;
+            } else {
+                let mut keys = BTreeSet::new();
+                if let Some(repo) = repo {
+                    keys.insert(touch::Key::Main(repo.to_owned()));
+                }
+                if let Some(own) = own {
+                    keys.insert(touch::Key::Fold(own.clone()));
+                }
+                boxed(|| self.route_waiters(hub, m.place.seq, &keys, None, own)).await?;
             }
-            .touched(touched);
-            boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
             if let Some(write) = main {
                 write.reviewed(hub).await?;
             }
