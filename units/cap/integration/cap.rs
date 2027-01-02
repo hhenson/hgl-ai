@@ -970,10 +970,16 @@ fn wait_for_caps_left(
 /// An absolute path uses lock files; any other string uses Linux abstract sockets.
 fn shared_host(space: &str) -> hgl_ai_cap::host::Host {
     let settings = Settings {
+        count: hgl_ai_cap::host::Count::Size,
         total: 70 << 30,
         reserve: 0,
         count_percent: 100,
         start_percent: 25,
+        growth_percent: hgl_ai_cap::host::DEFAULT_GROWTH_PERCENT,
+        growth_largest_percent: hgl_ai_cap::host::DEFAULT_GROWTH_LARGEST_PERCENT,
+        small: hgl_ai_cap::host::DEFAULT_SMALL,
+        alone_percent: hgl_ai_cap::host::DEFAULT_ALONE_PERCENT,
+        alone_wait: hgl_ai_cap::host::DEFAULT_ALONE_WAIT,
         block_for: Duration::from_secs(300),
         recheck: Duration::from_secs(2),
         report_every: Duration::from_secs(60),

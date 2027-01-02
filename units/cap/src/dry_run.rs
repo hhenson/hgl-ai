@@ -117,11 +117,12 @@ pub fn method_from_probe(probe: &MethodProbe) -> (Method, String) {
 
 fn admission_from_inputs(
     mem_bytes: u64,
+    expect: Option<u64>,
     host_file: Option<&Path>,
     nested: io::Result<crate::host::PreviewNested>,
     host_ram: Option<u64>,
 ) -> AdmissionPlan {
-    use crate::host::{self, PreviewNested};
+    use crate::host::{self, Count, PreviewNested};
 
     let (settings, settings_note) = match host::inspect_settings(host_file) {
         Ok(s) => (s, None),
@@ -132,19 +133,38 @@ fn admission_from_inputs(
             )),
         ),
     };
-    let counted = settings.counted(mem_bytes);
-    let total = settings.total;
-    let needed = settings.needs(mem_bytes);
-    let fit_note = if counted > total {
-        let (c, t) = (format_size(counted), format_size(total));
-        Some(format!("exceeds host cap total ({c} > {t})"))
-    } else if host_ram.is_some_and(|ram| needed > ram) {
-        let needed_str = format_size(needed);
-        Some(format!(
-            "needs {needed_str} available, which exceeds host RAM"
-        ))
-    } else {
-        settings_note
+    let (counted, total, needed, fit_note) = match settings.count {
+        Count::Size => {
+            let counted = settings.counted(mem_bytes);
+            let total = settings.total;
+            let needed = settings.needs(mem_bytes);
+            let fit_note = if counted > total {
+                let (c, t) = (format_size(counted), format_size(total));
+                Some(format!("exceeds host cap total ({c} > {t})"))
+            } else if host_ram.is_some_and(|ram| needed > ram) {
+                let needed_str = format_size(needed);
+                Some(format!(
+                    "needs {needed_str} available, which exceeds host RAM"
+                ))
+            } else {
+                settings_note
+            };
+            (counted, total, needed, fit_note)
+        }
+        Count::Held => {
+            let expected = expect
+                .map(|e| e.min(mem_bytes))
+                .unwrap_or_else(|| settings.counted(mem_bytes));
+            let total = host_ram.map_or(settings.total, |ram| settings.effective_total(ram));
+            let needed = settings.reserve.saturating_add(expected);
+            let fit_note = if expected > total {
+                let (c, t) = (host::tenths(expected, true), host::tenths(total, false));
+                Some(format!("expectation exceeds host cap total ({c} > {t})"))
+            } else {
+                settings_note
+            };
+            (expected, total, needed, fit_note)
+        }
     };
     match nested {
         Ok(PreviewNested::Inside) => AdmissionPlan {
@@ -188,7 +208,7 @@ fn admission_from_inputs(
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
+fn inspect_admission(mem_bytes: u64, expect: Option<u64>) -> AdmissionPlan {
     use crate::host;
 
     if std::env::var_os(crate::POOLED_ENV).is_some() {
@@ -223,11 +243,11 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
     let file = hgl_ai_kit::settings::default_path().ok();
     let nested = host::preview_nested(share.as_deref(), slice.as_deref());
     let ram = host::host_ram().ok();
-    admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
+    admission_from_inputs(mem_bytes, expect, file.as_deref(), nested, ram)
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
+fn inspect_admission(mem_bytes: u64, expect: Option<u64>) -> AdmissionPlan {
     use crate::host::{self, MacOsDecision};
 
     if std::env::var_os(crate::POOLED_ENV).is_some() {
@@ -298,11 +318,11 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
     };
     let nested = host::preview_nested_in(&dir, share.as_deref(), None);
     let ram = host::host_ram().ok();
-    admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
+    admission_from_inputs(mem_bytes, expect, file.as_deref(), nested, ram)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn inspect_admission(_mem_bytes: u64) -> AdmissionPlan {
+fn inspect_admission(_mem_bytes: u64, _expect: Option<u64>) -> AdmissionPlan {
     AdmissionPlan {
         mode: "none",
         counted_bytes: None,
@@ -316,6 +336,7 @@ fn inspect_admission(_mem_bytes: u64) -> AdmissionPlan {
 /// acquiring admission locks or spawning any child process.
 pub fn inspect(
     spec: &CapSpec,
+    expect: Option<u64>,
     soft: &SoftLimits,
     sandbox: SandboxInput<'_>,
     executable: &Path,
@@ -333,7 +354,7 @@ pub fn inspect(
         args,
     )?;
     let (method, method_detail) = method_from_probe(&health::probe_method());
-    let admission = inspect_admission(spec.mem_bytes);
+    let admission = inspect_admission(spec.mem_bytes, expect);
     Ok(DryRunPlan::build(
         method,
         Some(method_detail),
@@ -1110,6 +1131,7 @@ mod tests {
         std::fs::write(&file, "[cap]\ntotal_gib = 1\nsocket_calls = 0\n").unwrap();
         let plan = admission_from_inputs(
             4 << 30,
+            None,
             Some(&file),
             Ok(PreviewNested::Outside),
             Some(64 << 30),
@@ -1119,8 +1141,67 @@ mod tests {
         let detail = plan.detail.as_deref().unwrap_or_default();
         assert!(detail.contains("exceeds host cap total"), "{detail}");
 
+        // Under count = "held", --expect and min(total_gib, RAM - reserve) govern fit.
+        std::fs::write(
+            &file,
+            "[cap]\ncount = \"held\"\ntotal_gib = 100\nreserve_gib = 20\n",
+        )
+        .unwrap();
+        let held_ok = admission_from_inputs(
+            64 << 30,
+            Some(10 << 30),
+            Some(&file),
+            Ok(PreviewNested::Outside),
+            Some(64 << 30),
+        );
+        assert_eq!(held_ok.counted_bytes, Some(10 << 30));
+        assert_eq!(held_ok.total_bytes, Some(44 << 30));
+        assert_eq!(held_ok.needed_available_bytes, Some(30 << 30));
+        assert_eq!(held_ok.detail, None);
+
+        let held_big = admission_from_inputs(
+            64 << 30,
+            Some(50 << 30),
+            Some(&file),
+            Ok(PreviewNested::Outside),
+            Some(64 << 30),
+        );
+        assert!(
+            held_big
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("expectation exceeds host cap total (50G > 44G)"),
+            "{held_big:?}"
+        );
+
+        // Fractional host RAM (e.g. 62.7 GiB -> 42.7 GiB effective total) never displays a
+        // shortfall as equal rounded sizes like "(43G > 43G)".
+        let gib = 1u64 << 30;
+        let held_frac = admission_from_inputs(
+            64 * gib,
+            Some(42 * gib + (8 * gib) / 10),
+            Some(&file),
+            Ok(PreviewNested::Outside),
+            Some(62 * gib + (7 * gib).div_ceil(10)),
+        );
+        assert!(
+            held_frac
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("expectation exceeds host cap total (42.8G > 42.7G)"),
+            "{held_frac:?}"
+        );
+
         // Unsliced nested cap describes immediate check and possible refusal.
-        let loose = admission_from_inputs(1 << 30, None, Ok(PreviewNested::Loose), Some(64 << 30));
+        let loose = admission_from_inputs(
+            1 << 30,
+            None,
+            None,
+            Ok(PreviewNested::Loose),
+            Some(64 << 30),
+        );
         assert_eq!(loose.mode, "loose");
         let detail = loose.detail.as_deref().unwrap_or_default();
         assert!(detail.contains("refuses if unavailable"), "{detail}");
