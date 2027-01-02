@@ -15,3 +15,10 @@ run = "tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
+
+[[step]]
+name = "waits"
+run = "tests/waits"
+parser = "cargo"
+needs = ["step:unit"]
+time = "10m"

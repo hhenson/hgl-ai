@@ -821,6 +821,8 @@ coordinator	review_pools.*.tier1	absent	rules	yes	rules: doc.rules.v2	doc.rules.
 coordinator	review_pools.*.tier2	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#review_pools.*.tier2
 coordinator	review_pools.*.tier3	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#review_pools.*.tier3
 coordinator	review_trigger	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#review_trigger
+coordinator	stall_limits.not_run_tries	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.not_run_tries
+coordinator	stall_limits.not_run_wait	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.not_run_wait
 coordinator	standing.DETAIL	200	constant	no	move: operating limit #7617	coordinator/standing:DETAIL
 coordinator	tasks_in_hand	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#tasks_in_hand
 coordinator	triage	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triage
@@ -2394,8 +2396,6 @@ watcher	stall_limits.idle_intake_controller	30m	rules	yes	rules: doc.rules.v2	do
 watcher	stall_limits.idle_intake_owner	60m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.idle_intake_owner
 watcher	stall_limits.min_free_gb	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.min_free_gb
 watcher	stall_limits.nightly	1d	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.nightly
-watcher	stall_limits.not_run_tries	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.not_run_tries
-watcher	stall_limits.not_run_wait	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.not_run_wait
 watcher	stall_limits.operator_silent	20m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.operator_silent
 watcher	stall_limits.places_empty	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.places_empty
 watcher	stall_limits.queued_build	15m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.queued_build

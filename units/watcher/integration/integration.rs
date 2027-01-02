@@ -113,7 +113,6 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
 
     // Populate an example picture with multiple things past their limits.
     let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
-    rules["stall_limits"]["not_run_wait"] = json!("1m");
     rules["stall_limits"]["forge_aside"] = json!("1m");
     rules["stall_limits"]["restart_hold"] = json!("1m");
     rules["stall_limits"]["reboot_pending"] = json!("1m");
@@ -176,7 +175,6 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         "restart_hold",
         "reboot_pending",
         "ready_stalled",
-        "not_run_wait",
         "forge_aside",
     ] {
         assert!(
@@ -278,7 +276,6 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         "stuck_bridge",
         "ready_stalled",
         "operator_silent",
-        "not_run_wait",
         "forge_aside",
         "restart_hold",
         "reboot_pending",
