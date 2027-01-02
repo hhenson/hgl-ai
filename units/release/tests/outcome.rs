@@ -1495,23 +1495,27 @@ async fn abandon_is_preserved_for_a_tag_at_another_commit_or_no_forge_tag() {
 /// absent forge tag still allows `abandon`.
 #[tokio::test]
 async fn a_damaged_commit_field_does_not_allow_abandoning_a_tagged_release() {
+    let publishing = |commit: &str, started_at: Value| {
+        json!({
+            "repo": COMPILER,
+            "id": "ask-1",
+            "state": "publishing",
+            "version": V,
+            "commit": commit,
+            "started_at": started_at,
+            "steps": [
+                { "name": "tag", "state": "done", "at": "20261224T060000Z" },
+                { "name": "forge-tag", "state": "open", "at": "20261224T060100Z" },
+            ],
+        })
+    };
+
     // 1. Publishing run with valid id/version, unfinished `forge-tag`, and damaged `commit`
     //    while the forge holds the final tag at the real cut: `abandon` must be refused.
     let case = Case::new().await;
     case.bench.world.forge_tag_at(COMPILER, V, &case.cut);
-    case.replace_run(json!({
-        "repo": COMPILER,
-        "id": "ask-1",
-        "state": "publishing",
-        "version": V,
-        "commit": "broken",
-        "started_at": "20261224T050000Z",
-        "steps": [
-            { "name": "tag", "state": "done", "at": "20261224T060000Z" },
-            { "name": "forge-tag", "state": "open", "at": "20261224T060100Z" },
-        ],
-    }))
-    .await;
+    case.replace_run(publishing("broken", json!("20261224T050000Z")))
+        .await;
     let Started::No(why) = case
         .bench
         .preparer()
@@ -1537,19 +1541,8 @@ async fn a_damaged_commit_field_does_not_allow_abandoning_a_tagged_release() {
 
     // 2. Same damaged `commit`, but the forge has no tag: `abandon` is still allowed.
     let case = Case::new().await;
-    case.replace_run(json!({
-        "repo": COMPILER,
-        "id": "ask-1",
-        "state": "publishing",
-        "version": V,
-        "commit": "broken",
-        "started_at": "20261224T050000Z",
-        "steps": [
-            { "name": "tag", "state": "done", "at": "20261224T060000Z" },
-            { "name": "forge-tag", "state": "open", "at": "20261224T060100Z" },
-        ],
-    }))
-    .await;
+    case.replace_run(publishing("broken", json!("20261224T050000Z")))
+        .await;
     let went = case
         .bench
         .preparer()
@@ -1564,19 +1557,7 @@ async fn a_damaged_commit_field_does_not_allow_abandoning_a_tagged_release() {
     let case = Case::new().await;
     let other = case.bench.world.land(COMPILER, "Later (#4)", &[]);
     case.bench.world.forge_tag_at(COMPILER, V, &other);
-    case.replace_run(json!({
-        "repo": COMPILER,
-        "id": "ask-1",
-        "state": "publishing",
-        "version": V,
-        "commit": case.cut,
-        "started_at": 7,
-        "steps": [
-            { "name": "tag", "state": "done", "at": "20261224T060000Z" },
-            { "name": "forge-tag", "state": "open", "at": "20261224T060100Z" },
-        ],
-    }))
-    .await;
+    case.replace_run(publishing(&case.cut, json!(7))).await;
     let went = case
         .bench
         .preparer()
