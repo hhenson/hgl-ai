@@ -28,6 +28,8 @@ struct Main {
     /// The next build tells the one and waits for the other.
     hold: Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>,
     stopped: Arc<Notify>,
+    /// The stop that the commands of the last build go by.
+    stop: Mutex<Option<crate::exec::BuildStop>>,
     ended: Notify,
 }
 
@@ -68,6 +70,7 @@ impl Maker for Main {
 
     fn build(&self, ask: &Ask, cancel: &Cancel) -> Result<Built> {
         self.built.lock().unwrap().push(ask.main_sha.clone());
+        *self.stop.lock().unwrap() = Some(crate::exec::build_stop());
         let stopped = self.stopped.clone();
         let _hook = cancel.hook(move || stopped.notify_one());
         self.ids.lock().unwrap().push(ask.id.clone());
@@ -537,6 +540,48 @@ async fn a_stop_ends_the_build_and_its_claim_and_says_nothing_of_the_commit() {
     assert!(doc["trying"].is_null() && doc["failed"].is_null() && doc["kept"].is_null());
     assert!(other.others().unwrap().builds.is_empty());
     assert!(!site.worker.slots.written().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_kills_a_program_build_that_does_not_end() {
+    // Also after its limit, when no stop has come yet.
+    for late in [false, true] {
+        let site = Site::new().await;
+        let (started, go) = site.main.hold();
+        let follow = site.follow();
+        started.await.unwrap();
+        if late {
+            site.clock
+                .advance(chrono::Duration::from_std(LIMIT).unwrap());
+        } else {
+            site.worker.quiesce();
+        }
+        site.main.stopped.notified().await;
+        let kill = site.main.stop.lock().unwrap().clone().unwrap().kill;
+        assert!(!kill.is_cancelled(), "its grace is not over");
+        // What `cli::serve` does at the second stop.
+        follow.abort();
+        let _ = follow.await;
+        assert!(kill.is_cancelled(), "late: {late}");
+        go.send(()).unwrap();
+        site.main.ended.notified().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_builder_resumed_while_it_looks_still_starts_its_programs() {
+    let site = Site::new().await;
+    let control = "doc.builder.control.host-a";
+    let set = |state| owner::replace(site.h.as_ref(), control, json!({"state":state}));
+    set("draining").await.unwrap();
+    // The look has read `draining`, and the state changes before it goes on.
+    let read = site.memory.gate(&format!("get:{control}"));
+    let follow = site.follow();
+    read.reached().await;
+    set("active").await.unwrap();
+    read.open();
+    assert_eq!(site.kept('a').await["kept"]["main_sha"], commit('a'));
+    follow.abort();
 }
 
 #[tokio::test(start_paused = true)]

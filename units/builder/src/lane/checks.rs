@@ -1,12 +1,12 @@
-//! Which `checks` program judges a build of hgl-ai (hgl-ai#4453): the newest one here of the
-//! main which the build is on. That is a landed artifact, or the installed program where its
-//! health names a newer commit of that main (hgl-ai#8350) or no artifact is here. Either way
-//! the build runs a copy of its own, so that an update meanwhile changes no verdict.
+//! Which `checks` program judges a build of the configured judge repository (hgl-ai#4453):
+//! the newest one here of the main which the build is on. That is a landed artifact, or the
+//! installed program where its health names a newer commit of that main (hgl-ai#8350) or no
+//! artifact is here. Either way the build runs a copy of its own, so that an update meanwhile
+//! changes no verdict.
 use super::Lane;
 use crate::{
     driver::known::Main,
     exec::{JUDGE_DIR, Workspace},
-    unit::HOME,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -137,7 +137,11 @@ impl Lane {
     /// `row` as a program that can judge, if it is one.
     pub(crate) fn landed_checks(&self, row: &Value, work: &str) -> Option<Landed> {
         let version = row["version"].as_str().unwrap_or_default();
-        let ours = row["repo"] == HOME && row["unit"] == UNIT && !self.skips_checks(version);
+        let ours = row["repo"]
+            .as_str()
+            .is_some_and(|repo| self.cfg.is_judge(repo))
+            && row["unit"] == UNIT
+            && !self.skips_checks(version);
         (ours && crate::build::check_build_id(work).is_ok() && self.packed_checks(work).is_file())
             .then(|| {
             Some(Landed {
@@ -203,7 +207,7 @@ impl Lane {
     /// The installed program, from a temporary copy whose digest and health are read together.
     /// None for a repository that no such program judges.
     pub(crate) fn installed_checks(&self, repo: &str) -> Result<Option<Installed>> {
-        if repo != HOME {
+        if !self.cfg.is_judge(repo) {
             return Ok(None);
         }
         let path = self.checks()?;
@@ -288,7 +292,7 @@ impl Lane {
         main: &str,
         landed: &[Landed],
     ) -> Result<Option<(Judge, Option<Installed>)>> {
-        if repo != HOME {
+        if !self.cfg.is_judge(repo) {
             return Ok(None);
         }
         let git = |args: &[&str]| self.git(&ws.src, args);

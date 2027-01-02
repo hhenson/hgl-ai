@@ -230,8 +230,7 @@ impl Worker {
             let submission = claim.value["submission"].clone();
             if submission.is_null() {
                 let b = asked_body(&asked);
-                let mut r = self.initial(h.as_ref(), id, asked.clone());
-                r["landing"] = issue.into();
+                let mut r = self.of_claim(h.as_ref(), id, &claim.value);
                 for k in ["platform", "arch"] {
                     r[k] = b[k].clone();
                 }

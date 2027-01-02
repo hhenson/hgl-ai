@@ -4051,6 +4051,7 @@ fn checks_compile_receives_only_the_prepared_proof_base() {
         let request = serde_json::json!({"purpose": purpose});
         build.opts.trigger = crate::request::trigger(&request);
         build.opts.gate = purpose == "gate";
+        build.opts.judge = true;
         build.opts.ready = purpose == "ready";
         let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = ran.clone();

@@ -426,6 +426,7 @@ async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artif
     );
     let ssh = Arc::new(remote.ssh_program(1, ssh_bin));
     let mut cfg = remote.settings();
+    cfg.judge_repository = Some(HOME.into());
     let remote_cfg = cfg.remote.take();
     let mut lane = Lane::for_shell(cfg).await.unwrap();
     lane.cfg.remote = remote_cfg;

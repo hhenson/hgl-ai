@@ -396,6 +396,46 @@ async fn an_end_that_is_written_is_not_answered_as_refused() {
     assert_eq!(not_run_events(&memory, &id).len(), 1);
 }
 
+/// hgl-ai#8247: its owner takes it later, no builder is there for it, or it is ended.
+#[tokio::test(start_paused = true)]
+async fn a_build_of_a_claim_was_asked_when_the_hub_took_its_landing() {
+    for way in ["taken", "away", "ended"] {
+        let (memory, clock) = fleet();
+        let a = match way {
+            "away" => None,
+            _ => Some(Site::new(&memory, LINUX).await),
+        };
+        let b = Site::new(&memory, MAC).await;
+        let peer = &b.worker;
+        let (mut event, id, claim) = landing();
+        let at = b.h.clock().now();
+        event.place = event.place.with_accepted_at(at);
+        clock.advance(chrono::Duration::milliseconds(1500));
+        if let Some(a) = &a {
+            a.control("draining").await;
+        }
+        peer.handle(b.h.clone(), &event).await.unwrap();
+        if let Some(a) = &a {
+            let claim = doc(b.h.as_ref(), &claim).await;
+            assert!(claim["submission"].is_null(), "{way}: {claim}");
+            clock.advance(chrono::Duration::milliseconds(1500));
+            if way == "ended" {
+                over(peer, &b.h, "end", &id).await.unwrap();
+            } else {
+                let owner = placement::pair(a, "x86_64").await;
+                owner.handle(a.h.clone(), &event).await.unwrap();
+                stop(&owner).await;
+            }
+        }
+        let row = get(b.h.as_ref(), &id).await.unwrap().value;
+        let pending = way == "taken";
+        assert_eq!(row["status"] == "queued", pending, "{way}: {row}");
+        assert_eq!(rank::of_record(&row).asked, Some(at), "{way}: {row}");
+        assert_eq!(row["landing_seq"], event.place.seq, "{way}: {row}");
+        stop(peer).await;
+    }
+}
+
 /// hgl-ai#4518: host-b writes the end of a claim that nobody took, and stops before its
 /// result is out. The hub gives the request again, to host-b or to host-c.
 #[tokio::test(start_paused = true)]

@@ -576,78 +576,74 @@ impl Worker {
     }
 
     /// Wait until this builder may start a program build (`takes_over`), or until it stops.
+    /// What it waits for is what one look found missing, and each watch is older than that
+    /// look. So a change during the look ends the wait too.
     async fn wait_to_start_program(&self, h: &dyn Hub) -> Result<bool> {
-        let control = format!("doc.builder.control.{}", self.lane.cfg.host);
+        let host = &self.lane.cfg.host;
         let mut admits = self.admits.subscribe();
-        let mut kept = self.lane.exec.kept_changes();
+        let mut connection = self.lane.connection_changes();
+        let mut refusal = self.lane.refusal_changes();
+        let mut controls: Option<Revisions> = None;
         loop {
-            drop(admits.borrow_and_update());
-            if let Some(kept) = &mut kept {
-                drop(kept.borrow_and_update());
+            let admitted = *admits.borrow_and_update();
+            if let Some(connection) = &mut connection {
+                drop(connection.borrow_and_update());
             }
-            if self.starts_none() {
+            drop(refusal.borrow_and_update());
+            let refuses = self.lane.refuses();
+            let here = admitted && self.lane.available() && !refuses;
+            if self.starts_none() || !self.leads(h).await? {
                 return Ok(false);
             }
-            if self.takes_over(h).await? {
-                return Ok(true);
+            let state = routing::control(h, host).await?;
+            match state.as_str() {
+                "active" if here => return Ok(true),
+                "active" => {}
+                "handover" | "retired" => return Ok(false),
+                _ if controls.is_none() => {
+                    // Look again: a document deleted before the watch began gives it nothing.
+                    let control = format!("doc.builder.control.{host}");
+                    controls = Some(h.doc_watch(&control).await?);
+                    continue;
+                }
+                _ => {}
             }
-            if !self.leads(h).await? {
-                return Ok(false);
-            }
-            let state = routing::control(h, &self.lane.cfg.host).await?;
-            if matches!(state.as_str(), "handover" | "retired") {
-                return Ok(false);
-            }
-            let mut controls = if state != "active" {
-                Some(h.doc_watch(&control).await?)
-            } else {
-                None
-            };
-            let resumed = async {
+            let controlled = async {
                 let Some(updates) = &mut controls else {
-                    return std::future::pending::<Result<()>>().await;
+                    return std::future::pending().await;
                 };
                 loop {
                     let row = updates.next().await.context("control stream ended")??;
-                    if row.value["state"].as_str() != Some(state.as_str()) {
-                        return Ok(());
+                    // Without the document the builder is active.
+                    if row.value["state"].as_str().unwrap_or("active") != state {
+                        return anyhow::Ok(());
                     }
                 }
             };
-            let kept_changed = async {
-                match &mut kept {
-                    Some(kept) => {
-                        if kept.changed().await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let admits_changed = async {
-                if admits.changed().await.is_err() {
+            let connected = async {
+                let changed = match &mut connection {
+                    Some(up) => up.changed().await.is_ok(),
+                    None => false,
+                };
+                if !changed {
                     std::future::pending::<()>().await;
                 }
             };
-            // Availability has no watch, and `follow_kept` updates `refuses()` after `kept` changes.
-            let poll = !self.lane.available() || self.lane.refuses();
-            let retry = async {
-                if poll {
-                    self.lane
-                        .cfg
-                        .waits
-                        .pause(h.clock().as_ref(), |w| w.look_retry)
-                        .await;
-                } else {
-                    std::future::pending::<()>().await;
+            // `Lane::refuses` also asks the executor, which can settle without a new look.
+            let settled = async {
+                if !refuses {
+                    return std::future::pending().await;
                 }
+                let waits = &self.lane.cfg.waits;
+                waits.pause(h.clock().as_ref(), |w| w.look_retry).await;
             };
             tokio::select! {
                 () = self.none_starts() => return Ok(false),
-                () = admits_changed => {}
-                resumed = resumed => resumed?,
-                () = kept_changed => {}
-                () = retry => {}
+                Ok(()) = admits.changed() => {}
+                Ok(()) = refusal.changed() => {}
+                () = connected => {}
+                controlled = controlled => controlled?,
+                () = settled => {}
             }
         }
     }
@@ -835,23 +831,26 @@ impl Worker {
             () = clock.until(until) => false,
             () = self.none_starts() => true,
         };
-        if let Some(stop) = end.1.take() {
+        // `end` keeps its own until the thread is over: where this waiter is dropped before,
+        // as at a second stop, the kill does not wait for the grace.
+        if let Some(stop) = end.1.clone() {
             self.stop_writer(h.as_ref(), stop);
         }
         cancel.request_stop();
         // As after the limit of any build. No other program starts beside its last command.
         drop(held);
-        if stopping {
-            let _ = work.await;
-            return Ok(None);
-        }
-        tokio::select! {
-            _ = &mut work => bail!("the build took too long"),
-            () = self.none_starts() => {
-                let _ = work.await;
-                Ok(None)
+        if !stopping {
+            tokio::select! {
+                _ = &mut work => {
+                    end.1 = None;
+                    bail!("the build took too long");
+                }
+                () = self.none_starts() => {}
             }
         }
+        let _ = work.await;
+        end.1 = None;
+        Ok(None)
     }
 
     /// Name the program that was built, if its commit still is in main, is not older there
