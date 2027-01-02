@@ -120,7 +120,11 @@ fn build_ask(record: &Value) -> Option<Ask<'_>> {
             let body = request["body"]["id"].as_str().filter(|id| !id.is_empty())?;
             Some(Ask::Request(env, body))
         }
-        (None, Some(event)) if event.is_object() => Some(Ask::Event),
+        (None, Some(event)) => {
+            event["kind"].as_str().filter(|kind| !kind.is_empty())?;
+            event["id"].as_str().filter(|id| !id.is_empty())?;
+            Some(Ask::Event)
+        }
         _ => None,
     }
 }
@@ -268,6 +272,9 @@ mod tests {
             json!({"id": B3, "asked": {"request": {"env": {"id": "ask-b"}}}}),
             json!({"id": B3, "asked": {"request": {"env": {"id": ""}, "body": {"id": B3}}}}),
             json!({"id": B3, "asked": {"request": {"env": {"id": "ask-b"}, "body": {"id": ""}}}}),
+            json!({"id": B3, "asked": {"event": {}}}),
+            json!({"id": B3, "asked": {"event": {"kind": "evt.lander.landed", "id": ""}}}),
+            json!({"id": B3, "asked": {"event": {"kind": "", "id": "evt-1"}}}),
             json!({
                 "id": B3,
                 "asked": {
@@ -280,6 +287,11 @@ mod tests {
             assert_eq!(r.which(), Which::Source, "{incomplete}");
             assert!(r.fenced(), "{incomplete}");
         }
+
+        // A missing build record never bypasses a source fence either.
+        let r = build(&Value::Null, Some(&valid_source)).unwrap();
+        assert_eq!(r.which(), Which::Source);
+        assert!(r.fenced());
 
         let borrower = requested(B3, "ask-b", B3);
         for unknown_source in [
