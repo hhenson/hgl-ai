@@ -1,0 +1,17 @@
+{
+  "args": [
+    "8G",
+    "--profile",
+    "fetch",
+    "--readable",
+    "work/demo#12",
+    "--writable",
+    "work/demo#12/build",
+    "--",
+    "cargo",
+    "fetch"
+  ],
+  "exit": 1,
+  "lines": [],
+  "error": "hgl-ai cap: fetch writes overlap the checkout"
+}
