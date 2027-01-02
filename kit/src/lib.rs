@@ -13,6 +13,7 @@ pub mod adaptor;
 pub mod admission;
 #[cfg(unix)]
 pub mod apple;
+pub mod cap;
 pub mod clock;
 pub mod command;
 pub mod command_path;
