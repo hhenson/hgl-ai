@@ -726,6 +726,9 @@ impl Worker {
                 if h.doc_get(&key(id)).await?.is_some() {
                     return self.submit(h, r).await;
                 }
+                if let Some(why) = self.barred_here(&r["asked"]["request"]) {
+                    bail!(why);
+                }
                 self.check_deadline(h.as_ref(), &r)?;
                 date(h.as_ref(), m, &mut r);
                 self.stamp_asked(h.as_ref(), m, &mut r).await?;
@@ -770,6 +773,12 @@ impl Worker {
                     if !self.placed_anew(h.as_ref(), old).await? {
                         self.owner_here(h.as_ref(), m).await?;
                     }
+                }
+                // A retry is accepted anew, and one that is there already is not.
+                if let Some(why) = self.barred_here(&doc.value["asked"]["request"])
+                    && h.doc_get(&key(&next_id(m, "again"))).await?.is_none()
+                {
+                    bail!(why);
                 }
                 self.again(h, m, &doc.value, "again").await
             }
