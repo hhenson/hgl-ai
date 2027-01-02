@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
-use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -19,7 +18,6 @@ use crate::way::Check;
 const VERBS: &[&str] = &[
     "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
 ];
-const MAX_PROMPT: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,65 +80,89 @@ pub struct Refusal {
 
 pub trait Vendor: Default {
     const RUNTIME: &'static str;
+    const VERSION: &'static str;
     const PROVEN: &[(&str, &str, &str)] = &[];
     type Config;
+    type Args;
+    type Ready;
 
-    fn load(host_file: &Path, ctx: &Ctx) -> anyhow::Result<Self::Config>;
+    fn load(&self, host_file: &Path, ctx: &Ctx) -> anyhow::Result<Self::Config>;
 
-    fn look(host_file: &Path, ctx: &Ctx) -> anyhow::Result<Self::Config> {
-        Self::load(host_file, ctx)
+    fn look(&self, host_file: &Path, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.load(host_file, ctx)
     }
 
-    fn version(cfg: &Self::Config) -> Result<String, NotInstalled>;
+    fn version(&self, cfg: &Self::Config) -> Result<String, NotInstalled>;
+
+    fn parse_run(&self, args: &[String]) -> Result<Self::Args, String>;
+    fn check_run(&self, cfg: &Self::Config, args: Self::Args) -> Result<Self::Ready, String>;
+    fn prompt(
+        &self,
+        cfg: &Self::Config,
+        ready: &Self::Ready,
+        input: &mut dyn BufRead,
+    ) -> Result<Vec<u8>, String>;
 
     fn turn(
+        &self,
         cfg: &Self::Config,
-        args: &[String],
-        prompt: &str,
+        ready: &Self::Ready,
+        prompt: &[u8],
         line: &mut dyn FnMut(&Value),
     ) -> (bool, Value);
 
     fn sign_in(
+        &self,
         cfg: &Self::Config,
         account: &str,
         by: &str,
+        input: &mut dyn BufRead,
         line: &mut dyn FnMut(&Value),
     ) -> Result<Value, Refusal>;
 
-    fn usage(cfg: &Self::Config, account: &str) -> anyhow::Result<Value>;
-    fn export(cfg: &Self::Config, req: &Value) -> anyhow::Result<Value>;
-    fn import(cfg: &Self::Config, req: &Value) -> anyhow::Result<Value>;
+    fn usage(&self, cfg: &Self::Config, account: &str) -> anyhow::Result<Value>;
+    fn export(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value>;
+    fn import(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value>;
 
-    fn place(cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value>;
+    fn place(&self, cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value>;
 
-    fn forget(cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value>;
+    fn forget(&self, cfg: &Self::Config, account: &str, binding: &Binding)
+    -> anyhow::Result<Value>;
 
-    fn checks(cfg: anyhow::Result<Self::Config>) -> Vec<Check>;
+    fn checks(&self, cfg: anyhow::Result<Self::Config>) -> Vec<Check>;
 }
 
-struct Frame<V>(PhantomData<V>);
+pub struct Frame<V> {
+    vendor: V,
+}
 
-impl<V> Default for Frame<V> {
+impl<V> Frame<V> {
+    pub fn new(vendor: V) -> Self {
+        Self { vendor }
+    }
+}
+
+impl<V: Default> Default for Frame<V> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self::new(V::default())
     }
 }
 
 impl<V: Vendor> Frame<V> {
-    fn config_by(
-        &self,
-        ctx: &Ctx,
-        load: fn(&Path, &Ctx) -> anyhow::Result<V::Config>,
-    ) -> anyhow::Result<V::Config> {
+    fn config_by(&self, ctx: &Ctx, look: bool) -> anyhow::Result<V::Config> {
         let host = match &ctx.host_file {
             Some(path) => path.clone(),
             None => crate::settings::host_file_from(|key| ctx.env.get(OsStr::new(key)).cloned())?,
         };
-        load(&host, ctx)
+        if look {
+            self.vendor.look(&host, ctx)
+        } else {
+            self.vendor.load(&host, ctx)
+        }
     }
 
     fn config(&self, ctx: &Ctx) -> anyhow::Result<V::Config> {
-        self.config_by(ctx, V::load)
+        self.config_by(ctx, false)
     }
 
     fn turn(
@@ -152,13 +174,20 @@ impl<V: Vendor> Frame<V> {
         if ctx.request.is_some() {
             return Err(invalid::<V>(Some("run"), "run takes no request".into()));
         }
+        let args = self
+            .vendor
+            .parse_run(&ctx.args[1..])
+            .map_err(|why| invalid::<V>(Some("run"), why))?;
         let cfg = self
             .config(ctx)
             .map_err(|e| cannot_start(format!("{e:#}")))?;
-        let prompt = command::read_bounded(input, "the prompt", MAX_PROMPT)
-            .map_err(|e| cannot_start(format!("{e:#}")))?;
+        let ready = self.vendor.check_run(&cfg, args).map_err(cannot_start)?;
+        let prompt = self
+            .vendor
+            .prompt(&cfg, &ready, input)
+            .map_err(cannot_start)?;
         let mut written = Ok(());
-        let (success, value) = V::turn(&cfg, &ctx.args[1..], &prompt, &mut |value| {
+        let (success, value) = self.vendor.turn(&cfg, &ready, &prompt, &mut |value| {
             if written.is_ok() {
                 written = command::write_line(out, value);
             }
@@ -172,11 +201,17 @@ impl<V: Vendor> Frame<V> {
         }
     }
 
-    fn sign_in(&self, cfg: &V::Config, req: &Value, out: &mut dyn Write) -> anyhow::Result<Value> {
+    fn sign_in(
+        &self,
+        cfg: &V::Config,
+        req: &Value,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> anyhow::Result<Value> {
         let account = str_of(req, "account");
         let by = str_of(req, "by");
         let mut written = Ok(());
-        let signed = V::sign_in(cfg, account, by, &mut |value| {
+        let signed = self.vendor.sign_in(cfg, account, by, input, &mut |value| {
             if written.is_ok() {
                 written = command::write_line(out, value);
             }
@@ -192,11 +227,11 @@ impl<V: Vendor> Command for Frame<V> {
     }
 
     fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+        V::VERSION
     }
 
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        V::checks(self.config_by(ctx, V::look))
+        self.vendor.checks(self.config_by(ctx, true))
     }
 
     fn words(&self, id: &str) -> Vec<String> {
@@ -226,19 +261,21 @@ impl<V: Vendor> Command for Frame<V> {
         let req = ctx.request.as_ref().unwrap_or(&Value::Null);
         let cfg = self.config(ctx)?;
         let value = match verb {
-            Some("login") => self.sign_in(&cfg, req, out)?,
-            Some("describe") => describe::<V>(&cfg)?,
-            Some("usage") => V::usage(&cfg, usage_account(&ctx.args[1..]).unwrap())?,
-            Some("export") => V::export(&cfg, req)?,
+            Some("login") => self.sign_in(&cfg, req, input, out)?,
+            Some("describe") => describe(&self.vendor, &cfg)?,
+            Some("usage") => self
+                .vendor
+                .usage(&cfg, usage_account(&ctx.args[1..]).unwrap())?,
+            Some("export") => self.vendor.export(&cfg, req)?,
             Some("accepts") => accepts::<V>(req)?,
-            Some("import") => V::import(&cfg, req)?,
+            Some("import") => self.vendor.import(&cfg, req)?,
             Some("where") => {
                 let binding = binding_of(req)?;
-                V::place(&cfg, str_of(req, "account"), &binding)?
+                self.vendor.place(&cfg, str_of(req, "account"), &binding)?
             }
             Some("forget") => {
                 let binding = binding_of(req)?;
-                V::forget(&cfg, str_of(req, "account"), &binding)?
+                self.vendor.forget(&cfg, str_of(req, "account"), &binding)?
             }
             _ => return Err(invalid::<V>(verb, "no command".into())),
         };
@@ -429,8 +466,8 @@ fn usage<V: Vendor>(ctx: &Ctx) -> Result<(), String> {
     }
 }
 
-fn describe<V: Vendor>(cfg: &V::Config) -> anyhow::Result<Value> {
-    let version = V::version(cfg).map_err(|failure| {
+fn describe<V: Vendor>(vendor: &V, cfg: &V::Config) -> anyhow::Result<Value> {
+    let version = vendor.version(cfg).map_err(|failure| {
         refuse(
             failure.not_installed.then_some("not-installed"),
             failure.why,
@@ -454,7 +491,7 @@ fn describe<V: Vendor>(cfg: &V::Config) -> anyhow::Result<Value> {
     }))
 }
 
-fn tags_ok(tags: &Value) -> Result<(), String> {
+pub fn tags_ok(tags: &Value) -> Result<(), String> {
     let runtime = tags["runtime"].as_str().unwrap_or_default();
     if !vendors().iter().any(|row| row.runtime == runtime) {
         return Err(format!("the tags' runtime {runtime} is not one"));
@@ -506,13 +543,23 @@ pub fn verb_of(args: &[String]) -> Option<(usize, &str)> {
 
 pub fn main<V: Vendor>(
     args: &[String],
+    input: Input,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    main_with(V::default(), args, input, out, err)
+}
+
+pub fn main_with<V: Vendor>(
+    vendor: V,
+    args: &[String],
     mut input: Input,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
     let verb = verb_of(args).map(|(_, verb)| verb);
     let mut flags = args.to_vec();
-    let parsed = if verb == Some("run") {
+    let parsed = if matches!(verb, Some("run" | "login")) {
         command::parse_process(args, &mut io::empty())
     } else {
         command::parse_process(args, &mut input)
@@ -527,36 +574,59 @@ pub fn main<V: Vendor>(
     if verb != Some("health") && !args.iter().any(|arg| arg == "--json") {
         flags.push("--json".into());
     }
-    command::run_parsed(&Frame::<V>::default(), &flags, parsed, &mut input, out, err)
+    command::run_parsed(&Frame::new(vendor), &flags, parsed, &mut input, out, err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct StandIn;
+    struct StandIn {
+        installed: bool,
+    }
+
+    impl Default for StandIn {
+        fn default() -> Self {
+            Self { installed: true }
+        }
+    }
 
     struct Config {
         host: std::path::PathBuf,
+        installed: bool,
     }
 
     impl Vendor for StandIn {
         const RUNTIME: &'static str = "codex";
+        const VERSION: &'static str = "9.8.7";
         const PROVEN: &[(&str, &str, &str)] = &[
             ("full", "old", "old"),
             ("replay", "old", "new"),
             ("full", "other", "other"),
         ];
         type Config = Config;
+        type Args = Vec<String>;
+        type Ready = Vec<String>;
 
-        fn load(host_file: &Path, _ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        fn load(&self, host_file: &Path, _ctx: &Ctx) -> anyhow::Result<Self::Config> {
+            anyhow::ensure!(!host_file.is_dir(), "the host file is a directory");
+            anyhow::ensure!(
+                host_file.file_name().is_none_or(|name| name != "bad.toml"),
+                "the host file does not read"
+            );
             Ok(Config {
                 host: host_file.to_path_buf(),
+                installed: self.installed,
             })
         }
 
-        fn version(cfg: &Self::Config) -> Result<String, NotInstalled> {
+        fn version(&self, cfg: &Self::Config) -> Result<String, NotInstalled> {
+            if !cfg.installed {
+                return Err(NotInstalled {
+                    not_installed: true,
+                    why: "the stand-in CLI is not installed".into(),
+                });
+            }
             Ok(cfg
                 .host
                 .file_name()
@@ -565,51 +635,111 @@ mod tests {
                 .into_owned())
         }
 
-        fn turn(
+        fn parse_run(&self, args: &[String]) -> Result<Self::Args, String> {
+            if args.iter().any(|arg| arg == "--bogus") {
+                return Err("unknown argument --bogus".into());
+            }
+            Ok(args.to_vec())
+        }
+
+        fn check_run(&self, _cfg: &Self::Config, args: Self::Args) -> Result<Self::Ready, String> {
+            if !args
+                .iter()
+                .any(|arg| arg == "--model" || arg.starts_with("--model="))
+            {
+                return Err("run needs --model".into());
+            }
+            Ok(args)
+        }
+
+        fn prompt(
+            &self,
             _cfg: &Self::Config,
-            args: &[String],
-            prompt: &str,
+            _ready: &Self::Ready,
+            input: &mut dyn BufRead,
+        ) -> Result<Vec<u8>, String> {
+            use std::io::Read as _;
+
+            let mut prompt = Vec::new();
+            input
+                .take(17)
+                .read_to_end(&mut prompt)
+                .map_err(|error| format!("reading the prompt: {error}"))?;
+            if prompt.len() > 16 {
+                return Err("the stand-in prompt is over 16 bytes".into());
+            }
+            Ok(prompt)
+        }
+
+        fn turn(
+            &self,
+            _cfg: &Self::Config,
+            ready: &Self::Ready,
+            prompt: &[u8],
             line: &mut dyn FnMut(&Value),
         ) -> (bool, Value) {
-            line(&json!({"line": "started", "args": args}));
+            line(&json!({"line": "started", "args": ready}));
             (
                 true,
-                json!({"line": "result", "result_ok": true, "prompt": prompt}),
+                json!({
+                    "line": "result",
+                    "result_ok": true,
+                    "prompt": String::from_utf8_lossy(prompt),
+                }),
             )
         }
 
         fn sign_in(
+            &self,
             _cfg: &Self::Config,
             account: &str,
             by: &str,
+            input: &mut dyn BufRead,
             line: &mut dyn FnMut(&Value),
         ) -> Result<Value, Refusal> {
             line(&json!({"line": "code", "code": "ABCD-EFGH"}));
-            if by == "pasted" {
+            if account == "refused" {
                 return Err(Refusal {
                     code: Some("not-signed-in"),
-                    error: "the pasted code was refused".into(),
+                    error: "the sign-in was refused".into(),
                 });
             }
-            Ok(json!({"account": account, "by": by, "signed_in": true}))
+            let mut pasted = String::new();
+            if by == "pasted" {
+                input.read_line(&mut pasted).map_err(|error| Refusal {
+                    code: None,
+                    error: format!("reading the pasted code: {error}"),
+                })?;
+            }
+            Ok(json!({
+                "account": account,
+                "by": by,
+                "signed_in": true,
+                "pasted": pasted.trim_end(),
+            }))
         }
 
-        fn usage(_cfg: &Self::Config, account: &str) -> anyhow::Result<Value> {
+        fn usage(&self, _cfg: &Self::Config, account: &str) -> anyhow::Result<Value> {
             if account == "missing" {
                 return Err(refuse(Some("no-login"), "no login for the account"));
             }
             Ok(json!({"account": account, "observed": "20270102T000000Z"}))
         }
 
-        fn export(_cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        fn export(&self, _cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
             Ok(json!({"exported": req["session"], "out": req["out"]}))
         }
 
-        fn import(_cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        fn import(&self, _cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
             Ok(json!({"session": "new-session", "level": req["level"]}))
         }
 
-        fn place(_cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+        fn place(
+            &self,
+            _cfg: &Self::Config,
+            account: &str,
+            binding: &Binding,
+        ) -> anyhow::Result<Value> {
             Ok(json!({
                 "dir": format!("sessions/{}", binding.key()),
                 "account": account,
@@ -617,11 +747,16 @@ mod tests {
             }))
         }
 
-        fn forget(_cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+        fn forget(
+            &self,
+            _cfg: &Self::Config,
+            account: &str,
+            binding: &Binding,
+        ) -> anyhow::Result<Value> {
             Ok(json!({"account": account, "forgotten": binding.key()}))
         }
 
-        fn checks(cfg: anyhow::Result<Self::Config>) -> Vec<Check> {
+        fn checks(&self, cfg: anyhow::Result<Self::Config>) -> Vec<Check> {
             match cfg {
                 Ok(cfg) => vec![Check::ok("settings", cfg.host.display().to_string())],
                 Err(error) => vec![Check::fail("settings", format!("{error:#}"), "fix it")],
@@ -629,21 +764,32 @@ mod tests {
         }
     }
 
-    fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
+    fn call_with(
+        vendor: StandIn,
+        args: &[&str],
+        input: Box<dyn BufRead + Send>,
+    ) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = main::<StandIn>(
-            &args,
+        let code = main_with(vendor, &args, input, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
+        let (code, out, err) = call_with(
+            StandIn::default(),
+            args,
             Box::new(io::Cursor::new(input.to_vec())),
-            &mut out,
-            &mut err,
         );
-        let lines = String::from_utf8(out)
-            .unwrap()
+        let lines = out
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        (code, lines, String::from_utf8(err).unwrap())
+        (code, lines, err)
     }
 
     fn binding() -> Value {
@@ -738,30 +884,50 @@ mod tests {
     }
 
     #[test]
-    fn login_streams_its_code_and_preserves_a_refusal() {
-        let request = json!({"account": "codex-a", "by": "device"}).to_string();
+    fn login_reads_pasted_input_and_preserves_a_refusal() {
+        let scratch = crate::testing::hub_process::OwnedDir::new("kit-frame-login").unwrap();
+        let request = |request: Value| {
+            let path = scratch.path().join("request.json");
+            std::fs::write(&path, request.to_string()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        let device = request(json!({"account": "codex-a", "by": "device"}));
         let (code, lines, _) = call(
-            &["login", "--request", "-", "--host-file", "host.toml"],
-            request.as_bytes(),
+            &["login", "--request", &device, "--host-file", "host.toml"],
+            b"",
         );
         assert_eq!(code, 0);
         assert_eq!(
             lines,
             [
                 json!({"line": "code", "code": "ABCD-EFGH"}),
-                json!({"account": "codex-a", "by": "device", "signed_in": true}),
+                json!({
+                    "account": "codex-a",
+                    "by": "device",
+                    "signed_in": true,
+                    "pasted": "",
+                }),
             ]
         );
 
-        let request = json!({"account": "codex-a", "by": "pasted"}).to_string();
+        let pasted = request(json!({"account": "codex-a", "by": "pasted"}));
+        let (code, lines, _) = call(
+            &["login", "--request", &pasted, "--host-file", "host.toml"],
+            b"a pasted code\n",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(lines[1]["pasted"], "a pasted code");
+
+        let refused = request(json!({"account": "refused", "by": "device"}));
         let (code, lines, err) = call(
-            &["login", "--request", "-", "--host-file", "host.toml"],
-            request.as_bytes(),
+            &["login", "--request", &refused, "--host-file", "host.toml"],
+            b"",
         );
         assert_eq!((code, lines.len()), (1, 2));
         assert_eq!(lines[0]["line"], "code");
         assert_eq!(lines[1]["code"], "not-signed-in");
-        assert!(err.contains("the pasted code was refused"));
+        assert!(err.contains("the sign-in was refused"));
     }
 
     #[test]
@@ -848,5 +1014,167 @@ mod tests {
         );
         assert_eq!(code, 1);
         assert_eq!(lines[0]["code"], "no-login");
+    }
+
+    #[test]
+    fn global_options_can_come_before_the_command() {
+        assert_eq!(
+            verb_of(&[
+                "--host-file".into(),
+                "h".into(),
+                "--json".into(),
+                "run".into(),
+            ]),
+            Some((3, "run"))
+        );
+        assert_eq!(
+            verb_of(&["--request=r".into(), "where".into()]),
+            Some((1, "where"))
+        );
+        assert_eq!(verb_of(&["--json".into()]), None);
+    }
+
+    #[test]
+    fn login_validation_and_load_failures_keep_their_exit_statuses() {
+        let scratch = crate::testing::hub_process::OwnedDir::new("kit-frame-errors").unwrap();
+        let request = scratch.path().join("login.json");
+        std::fs::write(&request, r#"{"account":"codex-a","by":"email"}"#).unwrap();
+        let (code, lines, err) = call(
+            &[
+                "--host-file",
+                scratch.path().to_str().unwrap(),
+                "login",
+                "--request",
+                request.to_str().unwrap(),
+            ],
+            b"",
+        );
+        assert_eq!((code, lines.len()), (command::EXIT_USAGE, 0));
+        assert!(err.contains("device or pasted"));
+
+        std::fs::write(&request, r#"{"account":"codex-a","by":"device"}"#).unwrap();
+        let (code, lines, _) = call(
+            &[
+                "--host-file",
+                scratch.path().to_str().unwrap(),
+                "login",
+                "--request",
+                request.to_str().unwrap(),
+            ],
+            b"",
+        );
+        assert_eq!((code, lines.len()), (1, 1));
+        assert!(lines[0]["error"].as_str().unwrap().contains("directory"));
+
+        let (code, lines, _) = call(&["describe", "--host-file", "bad.toml"], b"");
+        assert_eq!((code, lines.len()), (1, 1));
+        assert!(
+            lines[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not read")
+        );
+    }
+
+    #[test]
+    fn run_arguments_are_checked_before_settings_and_prompt_input() {
+        struct Unread;
+        impl std::io::Read for Unread {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                panic!("an invalid run must not read its prompt")
+            }
+        }
+        impl BufRead for Unread {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                panic!("an invalid run must not read its prompt")
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        let (code, lines, err) =
+            call_with(StandIn::default(), &["run", "--bogus"], Box::new(Unread));
+        assert_eq!(code, 1);
+        let lines: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["ended"]["kind"], "cannot-start");
+        assert!(
+            lines[0]["ended"]["why"]
+                .as_str()
+                .unwrap()
+                .contains("unknown argument --bogus")
+        );
+        assert!(err.contains("usage"));
+
+        let (code, lines, _) = call_with(
+            StandIn::default(),
+            &["run", "--host-file", "host.toml"],
+            Box::new(Unread),
+        );
+        assert_eq!(code, 1);
+        let lines: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            lines[0]["ended"]["why"]
+                .as_str()
+                .unwrap()
+                .contains("run needs --model")
+        );
+    }
+
+    #[test]
+    fn a_prompt_need_not_be_utf8() {
+        let (code, lines, _) = call(
+            &["run", "--host-file", "host.toml", "--model", "m"],
+            &[0xff, 0xfe],
+        );
+        assert_eq!(code, 0);
+        assert_eq!(lines[1]["result_ok"], true);
+        assert!(lines[1]["prompt"].as_str().unwrap().contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn usage_bad_arguments_always_return_json_failure() {
+        for args in [
+            &["--json", "usage"][..],
+            &["usage", "--bogus"][..],
+            &["usage", "--host-file"][..],
+        ] {
+            let (code, lines, _) = call(args, b"");
+            assert_eq!((code, lines.len()), (1, 1), "{args:?}");
+            assert!(lines[0]["error"].is_string(), "{args:?}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn stateful_vendors_and_health_use_the_vendor_version() {
+        let (code, lines, _) = call_with(
+            StandIn { installed: false },
+            &["describe", "--host-file", "host.toml"],
+            Box::new(io::empty()),
+        );
+        assert_eq!(code, 1);
+        let value: Value = serde_json::from_str(lines.trim_end()).unwrap();
+        assert_eq!(value["code"], "not-installed");
+
+        assert_eq!(Command::version(&Frame::new(StandIn::default())), "9.8.7");
+        let (code, out, err) = call_with(
+            StandIn::default(),
+            &["health", "--host-file", "host.toml"],
+            Box::new(io::empty()),
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.starts_with("seat-codex 9.8.7\n"), "{out}");
+
+        let (code, out, err) = call_with(
+            StandIn::default(),
+            &["health", "--host-file", "host.toml", "--bogus"],
+            Box::new(io::empty()),
+        );
+        assert_eq!((code, out.as_str()), (command::EXIT_USAGE, ""));
+        assert!(err.contains("health takes --json alone"));
     }
 }

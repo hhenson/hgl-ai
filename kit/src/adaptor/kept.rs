@@ -98,6 +98,9 @@ impl Kept {
 
     pub fn recall(&mut self, logins: &Logins, defaults: &Good) -> bool {
         let Some(dir) = safe_root(logins) else {
+            if !self.bad.is_empty() {
+                self.unsure = Some("the logins' directory is not safe".into());
+            }
             return false;
         };
         self.recall_dir(&dir, defaults)
@@ -131,6 +134,8 @@ impl Kept {
     pub fn foresee_logins(&mut self, logins: &Logins) {
         if let Some(dir) = safe_root(logins) {
             self.foresee(&dir);
+        } else {
+            self.unsure = Some("the logins' directory is not safe".into());
         }
     }
 
@@ -256,7 +261,42 @@ fn access(path: &Path, mode: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn foresee(dir: &Path, name: &str) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn pinned(path: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: path is NUL-terminated and stat is valid for writes.
+    unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            0,
+            &mut stat,
+        ) == 0
+            && stat.stx_attributes & (libc::STATX_ATTR_IMMUTABLE | libc::STATX_ATTR_APPEND) as u64
+                != 0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pinned(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+
+    let pins = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.st_flags() & pins != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pinned(_path: &Path) -> bool {
+    false
+}
+
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
+pub fn foresee(dir: &Path, name: &str) -> io::Result<()> {
     let missing = |path: &Path| {
         path.symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -272,13 +312,20 @@ fn foresee(dir: &Path, name: &str) -> io::Result<()> {
             _ => {}
         }
     }
-    match dir.join(name).symlink_metadata() {
+    let file = dir.join(name);
+    for (path, what) in [(dir, "the logins root"), (file.as_path(), "the file")] {
+        if pinned(path) {
+            let why = format!("{what} is immutable or append-only");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+    }
+    match file.symlink_metadata() {
         Ok(meta) if meta.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
         _ => Ok(()),
     }
 }
 
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = dir.join(format!(".hgl-settings.tmp-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -395,5 +442,71 @@ mod tests {
         assert!(safe_root(&overlapping).is_none());
         assert!(lock(&overlapping).is_none());
         assert!(!scratch.path().join("native").exists());
+    }
+
+    #[test]
+    fn an_unsafe_root_marks_kept_settings_unsure() {
+        let relative = Logins {
+            root: "relative".into(),
+            native: None,
+        };
+        let mut recalled = Kept::default();
+        recalled.set_positive("wait", Some(&Value::from("bad")), Duration::from_secs(5));
+        assert!(!recalled.recall(&relative, &Good::new()));
+        assert_eq!(
+            recalled.unsure.as_deref(),
+            Some("the logins' directory is not safe")
+        );
+
+        let mut foreseen = Kept::default();
+        foreseen.foresee_logins(&relative);
+        assert_eq!(
+            foreseen.unsure.as_deref(),
+            Some("the logins' directory is not safe")
+        );
+    }
+
+    #[test]
+    fn retention_files_share_foresee_and_atomic_write() {
+        let scratch = OwnedDir::new("kit-kept-retention").unwrap();
+        foresee(scratch.path(), "retention").unwrap();
+        write_atomic(scratch.path(), "retention", b"14d").unwrap();
+        assert_eq!(
+            std::fs::read(scratch.path().join("retention")).unwrap(),
+            b"14d"
+        );
+
+        std::fs::create_dir(scratch.path().join("directory")).unwrap();
+        assert_eq!(
+            foresee(scratch.path(), "directory").unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foresee_refuses_a_pinned_root_or_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        for (pin, on_root) in [
+            (libc::UF_IMMUTABLE, false),
+            (libc::UF_APPEND, false),
+            (libc::UF_IMMUTABLE, true),
+            (libc::UF_APPEND, true),
+        ] {
+            let scratch = OwnedDir::new("kit-kept-pinned").unwrap();
+            let file = scratch.path().join("retention");
+            std::fs::write(&file, b"14d").unwrap();
+            let target = if on_root { scratch.path() } else { &file };
+            let name = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+            // SAFETY: name is a valid NUL-terminated path.
+            let flag = |flags| unsafe { libc::chflags(name.as_ptr(), flags) };
+            assert_eq!(flag(pin), 0);
+            let result = foresee(scratch.path(), "retention");
+            assert_eq!(flag(0), 0);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("immutable or append-only"));
+        }
     }
 }

@@ -63,24 +63,35 @@ impl Cli {
     pub async fn exited(&self) -> io::Result<()> {
         use tokio::signal::unix::{SignalKind, signal};
 
-        let Some(pid) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) else {
+        let Some(pid) = self
+            .child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+        else {
             return Ok(());
         };
         let mut changed = signal(SignalKind::child())?;
         loop {
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: info is valid for writes and pid names this process's child.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
+            let info = loop {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: info is valid for writes and pid names this process's child.
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                    )
+                };
+                if result == 0 {
+                    break info;
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
+                }
             };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
             // SAFETY: waitid initialized info for this P_PID query.
             if unsafe { info.si_pid() } != 0 {
                 return Ok(());
