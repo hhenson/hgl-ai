@@ -374,14 +374,19 @@ pub fn commit_of(
 /// Where a build of an earlier commit runs. The task's own tree stands at the head on this host,
 /// so the builder here takes the task's test tree, which the bridge lets an implementor name
 /// (hgl-ai#8524). That name ties the build to this host. So there is none where the build is for
-/// another platform, or where the rules give this host no place for it: then the builders place
-/// it as any other build of the author, among the hosts with a TEST slot, which have no writer's
-/// tree of the task.
+/// another platform, or where the rules give this host no place for it: then the builders choose
+/// among the others, which have no writer's tree.
 fn place(j: &Job, body: &mut Value) {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let here = |key: &str, own: &str| body[key].as_str().is_none_or(|asked| asked == own);
-    if here("platform", os) && here("arch", arch) && j.own_places.get() != Some(&false) {
+    if !here("platform", os) || !here("arch", arch) {
+        return;
+    }
+    if j.own_places.get() != Some(&false) {
         body["tree"] = json!(format!("{}=test", j.key()));
+    } else if body["platform"].is_null() {
+        // Without a platform the builders prefer the host of the asker.
+        body["platform"] = json!(os);
     }
 }
 
@@ -656,22 +661,33 @@ mod tests {
     /// hgl-ai#8521
     #[test]
     fn a_build_of_an_earlier_commit_is_in_the_test_tree_of_this_host_alone() {
-        let j = Job::parse(&example("assign")).unwrap();
+        let base = Job::parse(&example("assign")).unwrap();
         let commit = "a".repeat(40);
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
         let other = if os == "macos" { "linux" } else { "macos" };
-        let tree = format!("{}=test", j.key());
+        let tree = format!("{}=test", base.key());
         let mut contracts = Contracts::built().unwrap();
-        for (at, platform, arch, tree) in [
-            (true, Some(os), Some(arch), Some(&tree)),
-            (true, Some(os), None, Some(&tree)),
-            (true, None, None, Some(&tree)),
-            (true, Some(other), Some(arch), None),
-            (true, None, Some("other"), None),
-            (false, Some(os), Some(arch), None),
+        for (at, own, platform, arch, tree, sent) in [
+            (true, None, Some(os), Some(arch), Some(&tree), Some(os)),
+            (true, None, Some(os), None, Some(&tree), Some(os)),
+            (true, None, None, None, Some(&tree), None),
+            (true, None, Some(other), Some(arch), None, Some(other)),
+            (true, None, None, Some("other"), None, None),
+            (false, None, Some(os), Some(arch), None, Some(os)),
+            // Without a place on this host it is tied to none, and the platform keeps the
+            // builders from taking this host first.
+            (true, Some(true), None, None, Some(&tree), None),
+            (true, Some(false), None, None, None, Some(os)),
+            (true, Some(false), Some(os), None, None, Some(os)),
+            (true, Some(false), Some(other), None, None, Some(other)),
         ] {
+            let j = Job::parse(&example("assign")).unwrap();
+            if let Some(own) = own {
+                j.own_places.set(own).unwrap();
+            }
+            let unit = if own.is_some() { "repository" } else { "demo" };
             let target = |_: &Choice, _: Named| {
-                let mut plan = json!({"unit":"demo"});
+                let mut plan = json!({"unit":unit});
                 for (key, value) in [("platform", platform), ("arch", arch)] {
                     if let Some(value) = value {
                         plan[key] = json!(value);
@@ -685,6 +701,7 @@ mod tests {
             let (message, asked) = made.unwrap();
             let body = &message["body"];
             assert_eq!(body["tree"].as_str(), tree.map(String::as_str), "{body}");
+            assert_eq!(body["platform"].as_str(), sent, "{body}");
             assert_eq!(body["head"], commit);
             assert_eq!(message["about"]["head"], commit);
             assert_eq!(body["purpose"], "iterate");
@@ -696,31 +713,6 @@ mod tests {
             assert_eq!(asked.told().contains("no result of the branch's head"), at);
             // The journal of a program before this has no such field.
             assert_eq!(json!(asked).get("at").is_some(), at);
-        }
-
-        // Without a place on this host it is tied to none, and its platform stays as asked so any
-        // eligible host with a TEST slot (same platform or another) can take it.
-        for (own, platform, tree) in [
-            (true, None, Some(&tree)),
-            (false, None, None),
-            (false, Some(os), None),
-            (false, Some(other), None),
-        ] {
-            let j = Job::parse(&example("assign")).unwrap();
-            j.own_places.set(own).unwrap();
-            let target = |_: &Choice, _: Named| {
-                let mut plan = json!({"unit":"repository"});
-                if let Some(os) = platform {
-                    plan["platform"] = json!(os);
-                }
-                Ok(plan)
-            };
-            let wanted = wanted("--tests unit --at aaaaaaa").unwrap();
-            let of = (commit.as_str(), true);
-            let made = request(&j, None, &wanted, of, ID.into(), target).unwrap();
-            let body = made.unwrap().0["body"].take();
-            assert_eq!(body["tree"].as_str(), tree.map(String::as_str), "{body}");
-            assert_eq!(body["platform"].as_str(), platform, "{body}");
         }
     }
 
