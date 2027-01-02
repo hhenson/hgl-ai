@@ -2973,8 +2973,9 @@ impl Hub for Fence {
     }
 
     async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
-        self.open(&request.env.kind)?;
-        self.hub.answer_once(request, body).await
+        self.write(&request.env.kind)?
+            .answer_once(request, body)
+            .await
     }
 
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
@@ -3164,7 +3165,7 @@ impl Hub for Fence {
     }
 
     async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
-        self.hub.doc_keys_from(prefix, from).await
+        self.call().doc_keys_from(prefix, from).await
     }
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
@@ -3569,6 +3570,84 @@ mod tests {
         *fence.count.lock().unwrap() = (u32::MAX, u32::MAX);
         fence.count(1);
         assert_eq!(fence.counted(), (u32::MAX, u32::MAX));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_once_and_doc_keys_from_are_counted_and_fenced() {
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let client: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        client
+            .doc_create("doc.worker.a", Value::Null)
+            .await
+            .unwrap();
+        let mut requests = client.requests("worker").await.unwrap();
+        let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let request = delivery.message.as_ref().unwrap();
+        let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
+
+        let fence = Fence::new(client.clone(), until);
+        assert_eq!(fence.counted(), (0, 0));
+        let part = fence.doc_keys_from("doc.worker.", None).await.unwrap();
+        assert_eq!(part.names, ["doc.worker.a"]);
+        assert_eq!(fence.counted(), (1, 0));
+        fence.answer_once(request, body("first")).await.unwrap();
+        assert_eq!(fence.counted(), (2, 1));
+        assert_eq!(hub.take_reply(&subject).unwrap().body, body("first"));
+
+        fence.close();
+        assert!(matches!(
+            fence.answer_once(request, body("closed")).await,
+            Err(HubError::Invalid(reason)) if reason.contains("unskip")
+        ));
+        assert_eq!(fence.counted(), (2, 1));
+        assert!(hub.take_reply(&subject).is_none());
+        let part = fence.doc_keys_from("doc.worker.", None).await.unwrap();
+        assert_eq!(part.names, ["doc.worker.a"]);
+        assert_eq!(fence.counted(), (3, 1));
+        delivery.ack().await.unwrap();
+
+        struct UsesBoth(Message);
+
+        #[async_trait]
+        impl Unit for UsesBoth {
+            async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+                let part = ctx.hub.doc_keys_from("doc.worker.", None).await.unwrap();
+                assert_eq!(part.names, ["doc.worker.a"]);
+                let reply = Reply::value("handled".into()).body(&self.0.env.id);
+                ctx.hub.answer_once(&self.0, reply).await.unwrap();
+                Handled::Done
+            }
+        }
+
+        let (_, handled_subject) = inject_worker_request(&hub, &clock, "worked", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let pending = delivery.message.clone().unwrap();
+        drop(requests);
+        let mut running = Service::new("worker", "v1", client.clone())
+            .boot(clock.now(), None)
+            .consume(&["evt.worker.x"])
+            .start(UsesBoth(pending))
+            .await
+            .unwrap();
+        let draft = Draft::new("evt.worker.x", Value::Null).id("m1");
+        client.publish(draft).await.unwrap();
+        let status = running.wait(|s| s.handled.len() == 1).await;
+        assert_eq!(
+            status.worked[0].cost,
+            Cost {
+                ms: 0,
+                hub_calls: 2,
+                writes: 1,
+            }
+        );
+        assert_eq!(
+            hub.take_reply(&handled_subject).unwrap().body,
+            Reply::value("handled".into()).body("worked")
+        );
+        running.stop().await.unwrap();
+        delivery.ack().await.unwrap();
     }
 
     #[tokio::test]
