@@ -409,6 +409,31 @@ impl Worker {
         Ok(QueuedAgain.into())
     }
 
+    /// Put `d` back in the queue for the next builder, however long the hub does not take it.
+    /// The build has no checkout any more.
+    async fn leave_queued(
+        &self,
+        h: &dyn Hub,
+        d: &Doc,
+        waiting: Value,
+        claim: Option<&str>,
+    ) -> Result<()> {
+        // Its limit must not end a build that is the next builder's.
+        deadline::queued();
+        let id = field(&d.value, "id")?;
+        self.insist(h, id, || async {
+            if get(h, id).await?.value["status"] == "queued" {
+                // An earlier try took effect, and its answer was lost.
+                return anyhow::Ok(());
+            }
+            let mut d = d.clone();
+            self.put_back(h, &mut d, waiting.clone(), claim)
+                .await
+                .map(drop)
+        })
+        .await
+    }
+
     /// Whether the task of `r` is over, for a build that moved here. The cleanup of the task
     /// can have looked for its builds here just before that. A later cleanup finds it.
     pub(super) async fn moved_task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
@@ -701,7 +726,6 @@ impl Worker {
                 },
             )
             .await?;
-            let r = &d.value;
             match admitted {
                 Admitted::Lead(steps) => {
                     passed = steps;
@@ -718,17 +742,8 @@ impl Worker {
                 }
                 Admitted::Successor => {
                     // The tree is free. Queue the build as it was claimed.
-                    deadline::clear(&mut waiting);
-                    waiting["status"] = "queued".into();
-                    waiting["gate_place"] = r["gate_place"].clone();
-                    if !r["openings"].is_null() {
-                        waiting["openings"] = r["openings"].clone();
-                    }
-                    if let Some(end) = d.value.get("reservation_ended") {
-                        waiting["reservation_ended"] = end.clone();
-                    }
-                    d.value = waiting;
-                    return self.save(h.as_ref(), &mut d).await;
+                    drop(suspended.take());
+                    return self.leave_queued(h.as_ref(), &d, waiting, None).await;
                 }
             }
         };
@@ -771,22 +786,14 @@ impl Worker {
                     self.settle_done(h.as_ref(), id, &mut row).await?;
                     waits_no_more(&mut d.value);
                     let Some(both) = both.filter(|_| !self.starts_none()) else {
-                        // Its limit must not end a build that is the next builder's.
-                        deadline::queued();
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
                         // checkout went with the place, so a fault of tree must not end it.
                         // This job ends with it: here it would never start.
-                        let again = self.insist(h.as_ref(), id, || async {
-                            if get(h.as_ref(), id).await?.value["status"] == "queued" {
-                                // An earlier try took effect, and its answer was lost.
-                                return anyhow::Ok(());
-                            }
-                            let (mut d, claim) = (d.clone(), Some(name.as_str()));
-                            let again = self.put_back(h.as_ref(), &mut d, waiting.clone(), claim);
-                            again.await.map(drop)
-                        });
-                        return again.await;
+                        drop(suspended.take());
+                        return self
+                            .leave_queued(h.as_ref(), &d, waiting, Some(name.as_str()))
+                            .await;
                     };
                     self.reserve_checkout(id, both.0);
                     both.1
