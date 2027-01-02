@@ -68,6 +68,15 @@ struct Rig {
 }
 
 async fn commit(ws: &GitWorkspace, parents: &[&str], name: &str) -> Result<String> {
+    commit_in(ws, parents, &[], name).await
+}
+
+async fn commit_in(
+    ws: &GitWorkspace,
+    parents: &[&str],
+    dirs: &[&str],
+    name: &str,
+) -> Result<String> {
     let blob = ws
         .run_checked(
             &["hash-object", "-w", "--stdin"],
@@ -75,13 +84,22 @@ async fn commit(ws: &GitWorkspace, parents: &[&str], name: &str) -> Result<Strin
             Some(name.as_bytes()),
         )
         .await?;
-    let tree = ws
+    let mut tree = ws
         .run_checked(
             &["mktree"],
             None,
             Some(format!("100644 blob {}\t{name}\n", blob.trim()).as_bytes()),
         )
         .await?;
+    for dir in dirs.iter().rev() {
+        tree = ws
+            .run_checked(
+                &["mktree"],
+                None,
+                Some(format!("040000 tree {}\t{dir}\n", tree.trim()).as_bytes()),
+            )
+            .await?;
+    }
     ws.commit_tree(
         tree.trim(),
         parents,
@@ -104,8 +122,8 @@ impl Rig {
         let visit = commit(&primary, &[], "visit-1").await?;
         let remote = Remotes::new(endpoint(&primary), endpoint(&mirror)).await?;
         let receiver = receive(&primary).await?;
-        let main = commit(&primary, &[], "base").await?;
-        let head = commit(&primary, &[&main], "change").await?;
+        let main = commit_in(&primary, &[], &["units", "demo"], "base").await?;
+        let head = commit_in(&primary, &[&main], &["units", "demo"], "change").await?;
         primary
             .run_checked(&["update-ref", SOURCE, &head], None, None)
             .await?;
@@ -345,7 +363,7 @@ impl Peers {
             events: &self.events,
             passed: &[],
             settings: self.settings.path(),
-            scope: &["base", "change"],
+            scope: &["units/demo/base", "units/demo/change"],
             full_repo: "acme/demo",
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
@@ -428,7 +446,7 @@ async fn gate_inputs<'a>(
         m.env.about.as_mut().unwrap().repo = Some("demo".into());
     }
     events[0].body["number"] = json!(12);
-    events[2].body["files"] = json!(["base", "change"]);
+    events[2].body["files"] = json!(["units/demo/base", "units/demo/change"]);
     events.extend([writer, review]);
     let mut built = Message::decode(
         include_bytes!("../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
