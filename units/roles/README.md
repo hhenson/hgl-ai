@@ -1183,8 +1183,9 @@ ends well without one fails the turn.
 
 A controller's turn without a topic takes one `note.place.v1` from the coordinator
 (#8585, `src/place.rs`): another standing seat moved to another account, waits for room, or
-has room again. `to` names the controller's seat, and the note's ID is `note-` and that of
-its `event`. Anything else is refused, as is a text over the contract's 1024 characters.
+has room again. `to` names the controller's seat, `about` is absent, and the note's ID is
+`note-` and that of its `event`. Anything else is refused, as is a text over the contract's
+1024 characters.
 
 It runs as the turn for a failure of main does, with the same commands. The prompt has
 `skills/place.md`: most such notes need no act, and the turn then ends with one line. A run
@@ -1192,11 +1193,14 @@ without last words does not fail the turn.
 
 ## A note of an unknown kind
 
-A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model and
-takes no tree (#8585, `src/unknown.rs`). The result is `blocked`, and its `why` names the
-kind. The turn has ended, so the bridge settles the note and does not give it again. The
-deputy's is `clean` with the same `why`: after a first turn that is `blocked` and published
-nothing, the bridge would run its note once more.
+A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model
+(#8585, `src/unknown.rs`). Without an owed round end it takes no tree and returns `blocked`,
+with a `why` that names the kind. With `owed` it runs the owed round end alone first
+(#8712): where that succeeds, it returns `blocked` with that `why`, `owed_end` and
+`handoff`; where the owed round end fails, that failure stands as-is. In either case the
+turn has ended, so the bridge settles the note and does not give it again. The deputy's is
+`clean` with the same `why`: after a first turn that is `blocked` and published nothing,
+the bridge would run its note once more.
 
 ## The owner's words to a control seat
 
