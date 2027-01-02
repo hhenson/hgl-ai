@@ -342,6 +342,7 @@ impl Known {
         &self,
         name: &str,
         pending: &VecDeque<Delivery>,
+        refusals: &refusals::Refusals,
         held: impl Fn(&Message) -> Option<String>,
     ) -> Vec<String> {
         let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -353,7 +354,9 @@ impl Known {
             let why = if self.unread.contains(id) {
                 Some(NOTE_UNREAD.into())
             } else {
-                held(msg).or_else(|| self.why.get(id).cloned())
+                held(msg)
+                    .or_else(|| self.why.get(id).cloned())
+                    .or_else(|| refusals.of(id))
             };
             if let Some(why) = why {
                 let at = self.at.get(id).map_or("none".into(), u64::to_string);
@@ -446,7 +449,9 @@ impl Waiting {
             "notes",
             rows.join("; "),
             "end the cause, or take one note past it: `hgl-ai bridge override \
-             deliver|move|drop NOTE --at REVISION --reason REASON`",
+             deliver|move|drop NOTE --at REVISION --reason REASON`. Where a reply of a \
+             build or a test is not proven, `hgl-ai bridge status` names the command that ends \
+             its wait. The wait for a helper's report ends by itself after `helper_report_s`",
         )
     }
 }
@@ -473,9 +478,13 @@ impl Bridge {
             due.insert(cfg.name, of);
         }
         let (state, now) = (&self.state, self.bus.hub.clock().now());
+        let refusals = &self.bus.bound.refusals;
+        let pending = (self.seats.values().flat_map(|seat| &seat.pending))
+            .chain(self.bound.values().flat_map(|bound| &bound.pending));
+        refusals.keep(&pending.filter_map(id_of).collect());
         let mut rows = Vec::new();
         for (name, seat) in &self.seats {
-            rows.extend(seat.known.list(name, &seat.pending, |msg| {
+            rows.extend(seat.known.list(name, &seat.pending, refusals, |msg| {
                 // It waits for its tick, whatever else there is.
                 if due.get(name).is_some_and(|due| due.waits(msg)) {
                     return None;
@@ -498,7 +507,7 @@ impl Bridge {
             }));
         }
         for bound in self.bound.values() {
-            rows.extend(bound.list_waiting(state, now));
+            rows.extend(bound.list_waiting(state, refusals, now));
         }
         self.waiting.set(rows);
     }
