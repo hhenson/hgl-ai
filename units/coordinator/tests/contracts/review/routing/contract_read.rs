@@ -252,6 +252,47 @@ async fn one_request_goes_out_and_the_last_review_follows_the_read() {
     }
 }
 
+/// Small findings repeat no review of other changes (landing_mended.rs).
+#[tokio::test]
+async fn a_contract_change_is_read_again_after_small_findings() {
+    let (mut p, unit, ctx, _) = contract(14).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["path"][0]["stage"][0]["main"] = json!("any");
+        r["review"]["repeat_after"] = json!([]);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    let mut label = event("forge/evt.forge.issue.v1.examples/ok/labelled", 7);
+    label.env.about.as_mut().unwrap().repo = Some("demo".into());
+    label.body["number"] = json!(12);
+    label.body["names"][2] = json!("risk:ordinary");
+    fold(&p, &label).await;
+    give(&ctx, &label).await;
+    let first = ready(8, HEAD, Some(40));
+    give(&ctx, &first).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &word(&note, 41, false)).await;
+    give(&ctx, &ended(&note, 42)).await;
+    assert_eq!(asks(&p).len(), 1);
+    let mut finding = receipt(&asks(&p)[0], 43, NEON, "findings");
+    finding.body["worst"] = json!("P3");
+    upgrade(&p, 41);
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    pushed(&ctx, 50).await;
+    let notes = requests(&p);
+    assert_eq!((notes.len(), asks(&p).len()), (2, 1));
+    give(&ctx, &word(&notes[1], 61, false)).await;
+    give(&ctx, &ended(&notes[1], 62)).await;
+    assert_eq!((asks(&p).len(), asked(&p).len()), (2, 0));
+    let about = asks(&p)[1].env.about.clone().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 /// The designer's word is at 60 of an EVT that has gone since.
 /// The first review is clean, and the designer was done or objected at 60 of an EVT
 /// that has gone since. Gives the request that the designer has.

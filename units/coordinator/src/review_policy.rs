@@ -269,10 +269,29 @@ impl Rule {
     }
 }
 
+/// The worst finding of a receipt, as its reviewer states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Severity {
+    P1,
+    P2,
+    P3,
+}
+
+/// Whether the head after findings is reviewed again, by the worst of them. One that
+/// the receipt does not state counts as P1.
+pub(crate) fn repeats(policy: Option<&Policy>, worst: Option<Severity>) -> bool {
+    let listed = policy.and_then(|p| p.repeat_after.as_deref());
+    let listed = listed.unwrap_or(&[Severity::P1]);
+    listed.contains(&worst.unwrap_or(Severity::P1))
+}
+
 /// The parsed policy text. The first rule whose `when` matches is the rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// The worst findings after which the next head is reviewed again. Absent: P1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_after: Option<Vec<Severity>>,
     #[serde(default)]
     pub reviewers: BTreeMap<String, Reviewer>,
     #[serde(default)]
@@ -603,6 +622,9 @@ fn check_shape(top: &Value) -> Result<(), Fault> {
             _ => Err(format!("{at} is not an array of tables")),
         }
     }
+    if top.get("repeat_after").is_some_and(|v| !v.is_array()) {
+        return Err("repeat_after is not a list".into());
+    }
     if let Some(r) = top.get("reviewers") {
         let groups = r.as_object().ok_or("reviewers is not a table")?;
         for (name, g) in groups {
@@ -736,6 +758,35 @@ mod tests {
         assert!(decode(&stage).is_err());
         stage.as_object_mut().unwrap().remove("main");
         assert!(decode(&stage).is_err());
+    }
+
+    #[test]
+    fn repeat_after_lists_the_findings_that_are_read_again() {
+        use Severity::{P1, P2, P3};
+        let stage = json!({"id":"s","proof":["bridge"],"main":"any"});
+        let mut raw = json!({"rule":[{"id":"r","path":[{"id":"p","stage":[stage]}]}]});
+        let again = |policy: Option<&Policy>| {
+            [None, Some(P1), Some(P2), Some(P3)].map(|worst| repeats(policy, worst))
+        };
+        let absent = Policy::decode(&raw).unwrap();
+        assert_eq!(again(Some(&absent)), [true, true, false, false]);
+        assert_eq!(again(None), [true, true, false, false]);
+        let absent = serde_json::to_value(absent).unwrap();
+        assert!(absent.get("repeat_after").is_none());
+        for (list, want) in [
+            (json!([]), [false; 4]),
+            (json!(["P1"]), [true, true, false, false]),
+            (json!(["P2"]), [false, false, true, false]),
+            (json!(["P1", "P2", "P3"]), [true; 4]),
+        ] {
+            raw["repeat_after"] = list;
+            let policy = Policy::decode(&raw).unwrap();
+            assert_eq!(again(Some(&policy)), want, "{raw}");
+        }
+        for bad in [Value::Null, json!("P1"), json!(["P4"]), json!([null])] {
+            raw["repeat_after"] = bad;
+            assert!(Policy::decode(&raw).is_err(), "{raw}");
+        }
     }
 
     #[test]
