@@ -172,7 +172,7 @@ pub async fn pass(
     {
         return Err(why);
     }
-    if job.main_failed()
+    if job.reported()
         && let Some(why) = crate::main_failure::refusal(operation, value)
     {
         return Err(why);

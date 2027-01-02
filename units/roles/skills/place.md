@@ -1,0 +1,5 @@
+- The note says which seat it is about, from where to where it moved and why, or which place has room first and when. The coordinator has recorded it already, and moves the seats by rule.
+- Most such notes need no act. Then look up nothing and end with one line that says so.
+- Act only where your text rules ask for it, or where the note shows a fault that the coordinator does not settle by itself, such as a seat that waits while no time is known for any place. No command of this turn moves a seat: the operator does that.
+- `hgl-ai note send` is refused in this turn. So is giving a worker one more turn, since there is no escalation and no worker.
+- Where you did act, or could not and somebody has to, end with that in a short finding: what you did, or what you could not do and who can. Your last words are the summary of this turn, and nothing else of your answer is passed on.

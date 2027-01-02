@@ -2292,6 +2292,65 @@ mod relay_tests {
         }
     }
 
+    /// The build of the pass is a retry of a stopped one. A second retry that ends before
+    /// the Ready goes out leaves neither current, as at the admission of the pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_beside_a_second_result_of_its_build_is_refused() {
+        const RETRY: &str = "20261217-030000-dddddd";
+        const SECOND: &str = "20261217-040000-eeeeee";
+        for followed in [false, true] {
+            // Results of their own, the same one again, and an attempt without one.
+            for (status, reused, refused) in [
+                ("fail", false, true),
+                ("pass", false, true),
+                ("pass", true, false),
+                ("stopped", false, false),
+            ] {
+                let (p, handler, mut ready) = tested_relay().await;
+                let attempt = |id: &str, status: &str| {
+                    changed(&ready_build(), |b| {
+                        b["id"] = json!(id);
+                        b["status"] = json!(status);
+                    })
+                };
+                put_work(&p, BUILDS, &attempt(FIRST, "stopped")).await;
+                put_work(&p, BUILDS, &attempt(RETRY, "pass")).await;
+                let run = changed(&release(LATER), |r| {
+                    r["build"] = json!(RETRY);
+                    r["asked"]["event"]["build"] = json!(RETRY);
+                });
+                put_work(&p, RUNS, &run).await;
+                ready.body["tested"] = json!({"run":LATER,"build":RETRY});
+                let _index = followed.then(|| replies::follow(&handler.bus));
+                let key = seat::document(&handler.cfg.name);
+                let reserved = p.hub.gate(&format!("wrote:{key}"));
+                let send = handler.publish(ready, None);
+                tokio::pin!(send);
+                tokio::select! {
+                    result = &mut send => panic!("missed the reservation: {result:?}"),
+                    () = reserved.reached() => {}
+                }
+                let second = changed(&attempt(SECOND, status), |b| {
+                    if reused {
+                        b["reused"] = json!({"from":RETRY,"host":"build-a","how":"pass"});
+                    }
+                });
+                put_work(&p, BUILDS, &second).await;
+                reserved.open();
+                let case = format!("followed {followed}, {status}, reused {reused}");
+                let sent = send.await;
+                if !refused {
+                    sent.expect(&case);
+                    continue;
+                }
+                let error = sent.expect_err(&case).to_string();
+                let why = format!("build {RETRY} no longer counts alone");
+                assert!(error.contains(&why), "{case}: {error}");
+                assert!(p.hub.stored().is_empty(), "{case}");
+            }
+        }
+    }
+
     /// The refusal of a Ready, whatever its type, is in the record of its turn.
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_turn_says_why_its_ready_was_refused() {
