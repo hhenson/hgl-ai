@@ -598,7 +598,8 @@ impl<'a> Draw<'a> {
                     Ok(None) => {}
                     Err(error) if outage::away(&error) => return Err(error),
                     Err(error) => {
-                        tracing::warn!("a reply to {} proves nothing: {error:#}", self.name)
+                        let why = refusals::unread(&error);
+                        tracing::warn!("a reply to {} proves nothing: {why}", self.name)
                     }
                 }
             }
