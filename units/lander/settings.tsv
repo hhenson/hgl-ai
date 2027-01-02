@@ -71,3 +71,4 @@ lander	lander.write_version_five	absent	rules	yes	rules: doc.rules.v2	doc.rules.
 lander	lander.write_version_five.*	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.write_version_five.*
 lander	wait_labels	empty	service	file	move: service policy #7621	lander/settings:Settings
 lander	write_v9_repositories	empty	service	file	move: restrict to receiver-authorized repositories #7621	lander/settings:Settings
+lander	review.repeat_after	P1	rules	yes	rules: doc.rules.v2	doc.rules.v2#review.repeat_after

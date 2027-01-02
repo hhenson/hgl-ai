@@ -7,7 +7,7 @@ use crate::{
     contract_read,
     evidence::{
         Checked, Passed, Review, Target, VisitCutoff, Writers, complete_originals, main_carries,
-        merged, reviews,
+        mended, merged, reviews,
     },
     flow::Flow,
     follow,
@@ -820,6 +820,9 @@ impl<M: Borrow<Message>> Gate<'_, M> {
                 if let Some(waiver) = review.as_ref().filter(|_| waived.is_some()) {
                     st.says(2, &waiver.shown(&self.limits).to_string());
                 }
+                if let Some(head) = review.as_ref().and_then(Judgement::mended) {
+                    st.says(2, &crate::review_judge::show::mended(head));
+                }
                 if let Some(why) = unread {
                     st.take::<()>(1, Err(anyhow::Error::msg(why)));
                 }
@@ -1166,6 +1169,7 @@ async fn facts_inner<'a>(
         &mut on_main,
     )
     .await?;
+    let author = chain.author().clone();
     let writers = chain
         .prove(&target, |s| on_main.contains(s))
         .map_err(broken)?;
@@ -1269,6 +1273,21 @@ async fn facts_inner<'a>(
     {
         merged::extend(
             &remote.ws, originals, &writers, &links, &global, revoked, asked, policy, rule,
+            &mut facts,
+        )
+        .await;
+        mark_early(&mut facts);
+    }
+    if let (Some(asked), Some(rule)) = (asked, rule.as_ref())
+        && !judged(policy, &facts, &limits).holds()
+    {
+        let steps = mended::Steps {
+            author: &author,
+            merges: &links,
+        };
+        let train = matches!(stage, Stage::Member { .. }).then_some(published);
+        mended::extend(
+            &remote.ws, originals, &writers, steps, &global, revoked, asked, policy, rule, train,
             &mut facts,
         )
         .await;

@@ -55,6 +55,7 @@ fn aside(seq: u64, id: &str, tip: &str) -> Message {
 
 mod deputy;
 mod detached;
+mod mended;
 mod objection;
 mod refused;
 mod replay;

@@ -418,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn the_review_line_says_that_small_points_were_mended() {
+        let mut standing = judged(1..=7);
+        standing.says(2, &crate::review_judge::show::mended(&"b".repeat(40)));
+        let judgement = standing.judgement(HEAD, None);
+        assert_eq!(judgement.answer(), Answer::Lands);
+        let doc = judgement.document("demo", 40, None, None, 1);
+        assert!(crate::schema::accepts("doc.lander.judgement.v1", &doc));
+        let review = &doc["lines"][1];
+        assert_eq!(review["status"], "holds");
+        assert_eq!(
+            review["record"],
+            "reviewed at bbbbbbbbbbbb, small points mended since"
+        );
+        assert_eq!(review["needs"], json!([]));
+    }
+
+    #[test]
     fn a_broken_chain_is_a_need_and_an_unjudged_line_is_told_as_missing() {
         let mut standing = judged([1]);
         standing.take::<()>(2, Err(Broken("b".repeat(40)).into()));

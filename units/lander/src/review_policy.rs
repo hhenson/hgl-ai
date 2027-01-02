@@ -6,7 +6,8 @@ use hgl_ai_kit::{Doc, Hub, Revision, Time, clock::parse_stamp, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::review_facts::{Carry, Proof};
+pub use crate::review_facts::{Carry, Proof, Worst};
+use crate::review_facts::{Fact, Receipt};
 use crate::review_judge::Limits;
 
 /// Longest document text.
@@ -306,6 +307,13 @@ pub struct Policy {
     pub reviewers: BTreeMap<String, Reviewer>,
     #[serde(default)]
     pub rule: Vec<Rule>,
+    /// The worst findings after which the next head is reviewed again (hgl-ai#9084).
+    #[serde(default = "serious")]
+    pub repeat_after: Vec<Worst>,
+}
+
+fn serious() -> Vec<Worst> {
+    vec![Worst::P1]
 }
 
 pub(crate) fn is_id(id: &str) -> bool {
@@ -477,6 +485,15 @@ impl Policy {
             earlier.insert(&s.id);
         }
         Ok(())
+    }
+
+    /// Whether the author's next head needs no second review after the findings in
+    /// `receipts`. A sensitive change is read again whatever they are, and so is one whose
+    /// risk is not known.
+    pub(crate) fn settles(&self, risk: &Fact<String>, receipts: &[Receipt]) -> bool {
+        let mut found = receipts.iter().filter(|r| r.verdict != "clean");
+        risk.known().is_ok_and(|risk| risk != "sensitive")
+            && found.all(|r| !self.repeat_after.contains(&r.worst))
     }
 
     /// The stages of `rule`, each with its path.
@@ -655,6 +672,18 @@ mod tests {
         assert_eq!(p.rule[0].path.len(), 2);
         assert!(p.rule[0].path[1].stage[1].family_not_in.is_empty());
         assert!(!p.rule[0].path[1].stage[1].writer_family_counts);
+    }
+
+    #[test]
+    fn repeat_after_is_p1_unless_the_rules_name_others() {
+        let read = |list: &str| Policy::parse(&format!("{list}\n{DEC19}")).map(|p| p.repeat_after);
+        assert_eq!(read("").unwrap(), [Worst::P1]);
+        assert_eq!(read("repeat_after = []").unwrap(), []);
+        let both = read("repeat_after = [\"P1\", \"P2\"]").unwrap();
+        assert_eq!(both, [Worst::P1, Worst::P2]);
+        for bad in ["[\"P4\"]", "\"P1\"", "[1]"] {
+            assert!(read(&format!("repeat_after = {bad}")).is_err(), "{bad}");
+        }
     }
 
     /// Section 4: `set` refuses what does not parse, an unknown key, a later or unknown
