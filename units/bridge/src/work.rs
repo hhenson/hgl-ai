@@ -292,7 +292,9 @@ fn join(text: &mut Value, more: &Value) -> Result<()> {
 /// and two such notes are more than a role reads of one request.
 fn few_artifacts(note: &mut Value) {
     const MOST: usize = 10;
-    let steps = note.pointer_mut("/body/steps").and_then(Value::as_array_mut);
+    let steps = note
+        .pointer_mut("/body/steps")
+        .and_then(Value::as_array_mut);
     for step in steps.into_iter().flatten() {
         let Some(files) = step.get_mut("artifacts").and_then(Value::as_array_mut) else {
             continue;
