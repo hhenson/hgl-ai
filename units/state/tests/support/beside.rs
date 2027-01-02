@@ -1763,3 +1763,201 @@ async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover()
     let between = folds(next) - folds(last);
     assert!((1..=in_round).contains(&between), "{between} of {in_round}");
 }
+
+#[tokio::test]
+async fn a_slow_restore_of_a_saved_picture_keeps_the_handoff_alive_past_two_hours() {
+    let Pair {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        reading,
+        ..
+    } = serving(None, 901).await;
+    reading.open();
+    // Save a picture for fold `new` beforehand so the standby starts by restoring it.
+    round(&of("new"), &c).await;
+    let head = get(&c, "picture.head.new").await;
+    let mut slots: Vec<_> = head["digests"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    slots.sort();
+    assert!(slots.len() >= 4, "{slots:?}");
+    let gates: Vec<_> = slots
+        .iter()
+        .map(|slot| bus.gate(&format!("get:doc.state.picture.{slot}")))
+        .collect();
+
+    let new = tokio::spawn(serve(
+        Arc::new(bus.connect("state")),
+        of("new"),
+        None,
+        futures::stream::pending(),
+    ));
+    for gate in &gates {
+        gate.reached().await;
+    }
+    let (_tickets, asked) = ask_to_stop(&c, &first).await;
+    // Minute 1: restore has begun with 0 parts read yet.
+    renewals(&c, &clock, 1).await;
+    let word = get(&c, "handoff.progress").await;
+    assert_eq!(word["request"], asked.value["request"]);
+    assert_eq!(word["progress"]["whole"], true);
+    assert_eq!(
+        word["progress"]["steps"]["parts of the saved picture read"],
+        json!([0])
+    );
+
+    // Advance past two hours (131 minutes) while slowly reading one part at a time.
+    let mut gates = gates.into_iter();
+    for (read, minutes) in [(1, 50), (2, 50), (3, 30)] {
+        gates.next().unwrap().open();
+        renewals(&c, &clock, minutes).await;
+        let word = get(&c, "handoff.progress").await;
+        assert_eq!(
+            word["progress"]["steps"]["parts of the saved picture read"],
+            json!([read])
+        );
+    }
+    // Events arriving during the restore must not block the follow-up round.
+    deliver(&bus, &c, 902).await;
+    deliver(&bus, &c, 903).await;
+    assert_eq!(get(&c, "handoff").await, asked.value);
+
+    // Finish the restore; the original handoff request must still succeed without another stop.
+    for gate in gates {
+        gate.open();
+    }
+    old.await.unwrap().unwrap();
+    let accepted = get(&c, "handoff").await;
+    assert_eq!(accepted["request"], asked.value["request"]);
+    assert_eq!(accepted["accepted"], true);
+    deliver(&bus, &c, 904).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    new.abort();
+}
+
+#[tokio::test]
+async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
+    use hgl_ai_kit::Hub;
+    let Pair {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        original,
+        reading,
+        ..
+    } = serving(None, 920).await;
+    reading.open();
+    let new = tokio::spawn(serve(
+        Arc::new(bus.connect("state")),
+        of("new"),
+        None,
+        futures::stream::pending(),
+    ));
+    // Wait for the standby's initial round to finish and save its picture.
+    let mut saved = c.hub.doc_watch("doc.state.picture.head.new").await.unwrap();
+    while saved.try_next().await.unwrap().unwrap().value["through"].is_null() {}
+    let through = get(&c, "picture.head.new").await["through"]
+        .as_u64()
+        .unwrap();
+    // Keep the takeover threshold at 1 event so rounds of 3 events never catch up.
+    bus.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"state":{"beside_reads_per_second":1}}),
+        )
+        .await
+        .unwrap();
+
+    // Queue exactly 3 events after `through` for round 1 (including the standby's `up`
+    // if the writer committed it after the initial round), and pause before the 2nd event.
+    deliver(&bus, &c, 921).await;
+    let mut next_issue = 922;
+    let seqs = loop {
+        let mut seqs: Vec<u64> = c
+            .hub
+            .doc_keys("doc.state.event.")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|k| k.strip_prefix("doc.state.event.")?.parse::<u64>().ok())
+            .filter(|&seq| seq > through)
+            .collect();
+        seqs.sort_unstable();
+        if seqs.len() == 3 {
+            break seqs;
+        }
+        deliver(&bus, &c, next_issue).await;
+        next_issue += 1;
+    };
+    let r1_first = bus.gate(&format!("get:doc.state.event.{:020}", seqs[0]));
+    let pause_r1 = bus.gate(&format!("get:doc.state.event.{:020}", seqs[1]));
+    let (mut tickets, asked) = ask_to_stop(&c, &first).await;
+    r1_first.reached().await;
+    r1_first.open();
+    clock.advance(Duration::seconds(1));
+    pause_r1.reached().await;
+    // Minute 1: round 1 reports 1 of 3 events, setting the two-hour deadline to minute 121.
+    renewals(&c, &clock, 1).await;
+    let r1 = get(&c, "handoff.progress").await;
+    assert_eq!(r1["request"], asked.value["request"]);
+    assert_eq!(r1["progress"]["whole"], false);
+    assert_eq!(r1["progress"]["size"], 3);
+    assert_eq!(r1["progress"]["done"], 1);
+
+    // Stay in round 1 for an hour (to minute 61) with no further progress, then queue
+    // 3 more events so round 2 has the exact same size (3 > 1) and reports at minute 62.
+    renewals(&c, &clock, 60).await;
+    let mut next_seqs = Vec::new();
+    for _ in 0..3 {
+        next_seqs.push(deliver(&bus, &c, next_issue).await);
+        next_issue += 1;
+    }
+    // Pause round 2 before its 3rd event (done = 2 of 3, higher than round 1's 1).
+    let r2_first = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[0]));
+    let r2_second = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[1]));
+    let pause_r2 = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[2]));
+    pause_r1.open();
+    r2_first.reached().await;
+    r2_first.open();
+    clock.advance(Duration::seconds(1));
+    r2_second.reached().await;
+    r2_second.open();
+    clock.advance(Duration::seconds(1));
+    pause_r2.reached().await;
+    // Minute 62: round 2 reports 2 of 3 events with a new round ID.
+    renewals(&c, &clock, 1).await;
+    let r2 = get(&c, "handoff.progress").await;
+    assert_eq!(r2["request"], asked.value["request"]);
+    assert_eq!(r2["progress"]["whole"], false);
+    assert_eq!(r2["progress"]["size"], 3);
+    assert_eq!(r2["progress"]["done"], 2);
+    assert_ne!(r2["progress"]["round"], r1["progress"]["round"]);
+
+    // Advance past minute 121 (60 more minutes to minute 122, an hour before a reset at
+    // minute 62 would expire). If round 2 had reset the timer, the first wait would still
+    // be open past the 5-minute select below.
+    renewals(&c, &clock, 60).await;
+    first.unbounded_send(()).unwrap();
+    let again = tokio::select! {
+        biased;
+        again = tickets.try_next() => again.unwrap().unwrap(),
+        () = renewals(&c, &clock, 5) => panic!("an equal-sized round extended the handoff wait"),
+    };
+    assert_ne!(again.value["request"], asked.value["request"]);
+    deliver(&bus, &c, next_issue).await;
+    assert_eq!(writer(&c).await, original);
+    // Let the standby finish and take over on the second handoff request.
+    pause_r2.open();
+    old.await.unwrap().unwrap();
+    deliver(&bus, &c, next_issue + 1).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    new.abort();
+}
