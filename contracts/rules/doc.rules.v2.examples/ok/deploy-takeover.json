@@ -1,0 +1,7 @@
+{
+  "deploy": {
+    "limits": {
+      "takeover_seconds": 10800
+    }
+  }
+}

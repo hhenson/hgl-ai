@@ -9,6 +9,10 @@ use std::path::Path;
 #[path = "src/testing/data_list.rs"]
 mod data_list;
 
+#[allow(dead_code)]
+#[path = "gen/src/lib.rs"]
+mod kit_gen;
+
 fn main() -> std::io::Result<()> {
     let kit = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it");
     let root = Path::new(&kit).parent().expect("a directory above it");
@@ -30,8 +34,23 @@ fn main() -> std::io::Result<()> {
     for path in data_list::DATA {
         println!("cargo:rerun-if-changed=../{path}");
     }
+    println!("cargo:rerun-if-changed=gen/src");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
-    std::fs::write(Path::new(&out).join("contracts.rs"), built)?;
-    std::fs::write(Path::new(&out).join("contract-fixtures.rs"), fixtures)?;
-    std::fs::write(Path::new(&out).join("test-data"), text)
+    let out = Path::new(&out);
+    let vendors = root.join("contracts/seat/vendors.toml");
+    println!("cargo:rerun-if-changed={}", vendors.display());
+    std::fs::write(out.join("seat-vendors.toml"), std::fs::read(vendors)?)?;
+    let contracts_dir = root.join("contracts");
+    let generated = out.join("generated_contracts.rs");
+    if contracts_dir.is_dir() {
+        kit_gen::all_contracts(&contracts_dir, &generated)?;
+    } else {
+        std::fs::write(
+            &generated,
+            "#[allow(dead_code)]\npub fn roundtrip(_id: &str, _value: &serde_json::Value) -> Result<serde_json::Value, hgl_ai_kit::Refused> {\n    Err(hgl_ai_kit::Refused { id: \"unknown\", faults: vec![\"no contracts directory\".into()] })\n}\n",
+        )?;
+    }
+    std::fs::write(out.join("contracts.rs"), built)?;
+    std::fs::write(out.join("contract-fixtures.rs"), fixtures)?;
+    std::fs::write(out.join("test-data"), text)
 }

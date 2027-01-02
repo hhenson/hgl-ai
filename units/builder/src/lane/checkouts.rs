@@ -95,14 +95,17 @@ impl Lane {
     // Called under the release lock. On either side of cleanup and before
     // joining, a failed proof invalidates every outstanding reader grant.
     pub(super) fn settled_for_use(&self, key: &str, id: &str, dir: Option<&str>) -> bool {
-        self.exec.settle(dir).inspect_err(|error| {
-            self.gates.withdraw(key);
-            tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
-        }).is_ok()
+        self.exec
+            .settle_for(dir, Some(key))
+            .inspect_err(|error| {
+                self.gates.withdraw(key);
+                tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+            })
+            .is_ok()
     }
 
     // Without a workspace the build failed while it took the tree, or before a restart.
-    // If `dir` is not known either, a command in any checkout counts.
+    // If `dir` is not known either, `settle_for` scopes the fallback by `key`.
     pub(super) fn free_at(
         &self,
         key: &str,
@@ -123,7 +126,11 @@ impl Lane {
             return Ok(Outcome::Lent);
         }
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
-        let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
+        let dir = workspace
+            .as_ref()
+            .and_then(|ws| ws.job.clone())
+            .or(dir)
+            .or_else(|| self.gates.dir(key));
         let settled = || self.settled_for_use(key, id, dir.as_deref());
         if !settled() {
             return Ok(Outcome::Kept);
@@ -224,8 +231,8 @@ impl Lane {
             return Ok(Outcome::Freed);
         }
         // Tree only lists the first build. A reader can also fail during preparation.
-        if let Some(key) = self.gates.key(id) {
-            return self.release(&key, id);
+        if let Some((key, dir)) = self.gates.entry(id) {
+            return self.free_at(&key, id, Some(dir), || ());
         }
         // A make or copy whose reply was lost may write its row after this list.
         if let Err(error) = self.exec.settle_tree() {
@@ -240,7 +247,7 @@ impl Lane {
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
-                let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
+                let dir = self.checkout_path(&json!({"dir":row["path"]})).ok();
                 let result = self.free_at(field(row, "key")?, id, dir, || ())?;
                 if result != Outcome::Freed {
                     outcome = result;
@@ -254,7 +261,7 @@ impl Lane {
     }
 
     /// Settle any former writer before asking tree to move checkout `key`.
-    pub(super) fn before_change(&self, key: &str, borrower: Option<&Value>) -> Result<bool> {
+    pub(crate) fn before_change(&self, key: &str, borrower: Option<&Value>) -> Result<bool> {
         if self.exec.unsettled() {
             let mut others = Vec::new();
             let mut listed = false;
@@ -267,12 +274,12 @@ impl Lane {
                     }
                     self.settle(&row.dir?)?;
                     listed = true;
-                } else if let Ok(dir) = row.dir {
+                } else if let Some(dir) = row.path {
                     others.push(dir);
                 }
             }
             if !listed {
-                self.settle_new(others)?;
+                self.settle_new(Some(key), others)?;
             }
         }
         Ok(true)
@@ -312,9 +319,10 @@ impl Lane {
     }
 
     /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
-    /// where it goes: to none of these, and to no directory of this service (docs/placement.md). A
-    /// command that may write anywhere else may write there.
-    pub(super) fn settle_new(&self, mut others: Vec<String>) -> Result<()> {
+    /// where it goes: to none of these, to no directory of this service (docs/placement.md),
+    /// and to no other task or repository place. A command that may write into `key` (or
+    /// anywhere outside known places, for `None`) must settle first.
+    pub(super) fn settle_new(&self, key: Option<&str>, mut others: Vec<String>) -> Result<()> {
         // The records name what is below the root as it is configured, which can be
         // through a link.
         let service = [self.cfg.root.canonicalize()?, self.cfg.root.clone()];
@@ -324,7 +332,7 @@ impl Lane {
                 others.push(root.to_str().context("invalid root")?.into());
             }
         }
-        self.exec.settle_outside(&others).map_err(not_free)
+        self.exec.settle_outside_for(&others, key).map_err(not_free)
     }
 
     /// Look whether a former command keeps this host from making a new checkout. A remote
@@ -334,8 +342,8 @@ impl Lane {
         let mut listed = true;
         let mut keeps = || match self.checkouts() {
             Ok(rows) => {
-                let dirs = rows.into_iter().filter_map(|row| row.dir.ok());
-                self.settle_new(dirs.collect()).is_err()
+                let dirs = rows.into_iter().filter_map(|row| row.path);
+                self.settle_new(None, dirs.collect()).is_err()
             }
             Err(_) => {
                 listed = false;
@@ -392,10 +400,16 @@ impl Lane {
         let mut found = Vec::new();
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host {
-                let dir = self.checkout_dir(&json!({"dir":row["path"]}));
+                let input = json!({"dir":row["path"]});
+                let dir = self.checkout_dir(&input);
+                let path = match &dir {
+                    Ok(dir) => Some(dir.clone()),
+                    Err(_) => self.checkout_path(&input).ok(),
+                };
                 found.push(ListedCheckout {
                     key: field(row, "key")?.to_owned(),
                     dir,
+                    path,
                     user: row["user"].clone(),
                 });
             }

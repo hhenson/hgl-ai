@@ -464,11 +464,6 @@ async fn connected(host: &Host, s: &Settings) -> Result<Connected> {
     })
 }
 
-/// The hub of this host, as its operator.
-pub(crate) async fn operator(host: &Host, s: &Settings) -> Result<NatsHub> {
-    Ok(connected(host, s).await?.operator)
-}
-
 async fn hub_checks(
     host: &Host,
     s: &Settings,

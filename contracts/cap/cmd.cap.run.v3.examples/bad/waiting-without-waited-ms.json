@@ -1,0 +1,29 @@
+{
+  "args": [
+    "8G",
+    "--",
+    "make"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "waiting",
+      "why": "total",
+      "ask": 4294967296,
+      "counted": 429496729600,
+      "total": 429496729600,
+      "available": 0,
+      "ahead": 0
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "admitted": true,
+    "waited_ms": 1500,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}

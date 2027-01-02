@@ -53,10 +53,15 @@ be named on the way there, that id first needs a ruling of its own, stated here.
 
 Two exceptions, each by a ruling of the operator:
 
-- By the ruling on hgl-ai#8414 (q-0b1599e3) `evt.watcher.stall` may stand in four versions,
-  v2, v4, v6 and v9, until the hub holds none of the first three. That day is 14 days, the age
-  of the stream `EVT`, after the watcher that writes v9 alone is installed. hgl-ai#8518 records
-  the date, deletes the old versions and then removes this exception.
+- By the rulings on hgl-ai#8414 (q-0b1599e3) and hgl-ai#8972 (q-f28b83f2) `evt.watcher.stall`
+  may stand in v2, v4, v6, v9 and v10. The hub holds v2 alone: a count of `EVT` on 2 January
+  2027 found no event of v4, v6 or v9, whose watcher was never installed. So the readers drop
+  v4 and v6 as they take v10 (hgl-ai#8972, hgl-ai#8973). The watcher then writes v10 alone, and
+  v4 and v6 leave this exception (hgl-ai#8970). v2 stays until 14 days, the age of `EVT`, after
+  that watcher is installed. `units/checks/version-exceptions.tsv` carries the row for
+  `version-limit`. hgl-ai#8518 records the date, deletes the old versions and then removes this
+  exception and that row.
+
 - By the ruling on hgl-ai#8448 (q-02b5e38d) work of main has a version of its own of
   `doc.builder.build`, v7, and of `evt.tester.run`, v4. Other builds and runs keep theirs.
   hgl-ai#8517 ends it.
@@ -66,13 +71,26 @@ Enforced today:
 - `checks contracts` refuses, as `version-in-use`, to delete a version that a
   `unit.toml` names or a schema refers to. It does not see a test that loads an id, so
   search `units/`, `kit/` and `integration/` for the id before deleting it.
+- `checks contracts` refuses, as `own-version` (against the base), a new schema with a
+  `$ref` to another version of its own id, or a new such reference in an existing schema.
+- `checks units` refuses, as `version-limit` (against the base), a change that adds a
+  version of an id while all `unit.toml` together name more than two, unless
+  `units/checks/version-exceptions.tsv` lists the id and every version it may stand in.
+- `checks units` refuses, as `reader-behind` (against the base), a unit that adds a newer
+  version of an id (whether or not older versions stay in `provides`) while a unit that
+  consumes an older version lacks the new one, or drops a version in favor of a newer one
+  while a consumer takes no remaining provided version.
+  For a request, command or override, which the provider accepts, adding a newer version
+  alongside an old one passes until the old version is dropped.
 - Deploy holds the roll of a writer whose `unit.toml` no longer provides `v<N>` while
   another unit's installed or kept version consumes it, also one that takes `v<N+1>` too.
 
-Required and not built yet: the two refusals of landing 3. Deploy's hold is not its
-refusal: it does not ask for `v<N+1>`, and it stops the order above. Until both are
-built, the author shows in the pull request of landing 3 that every reader takes
-`v<N+1>` and is installed. Review covers the rest.
+Required and not built yet: Deploy's refusal of landing 3 (hgl-ai#8240).
+Deploy's hold is not its refusal: it does not ask for `v<N+1>`, and it stops the order
+above.
+Until Deploy's refusal is built, the author shows in the pull request of landing 3 that
+every reader of `v<N+1>` is installed.
+Review covers the rest.
 
 ## Its files
 
@@ -232,12 +250,22 @@ common shapes:
   The original ask's `Nats-Msg-Id` is `<kind>:<id>`, so asking again under the
   same kind and id stores nothing new for as long as the hub keeps a reply (a day by
   the kit's layout, `reply_age_seconds` on an installed hub), even if the host changes.
-  A pass has its own `Nats-Msg-Id`, `pass:<kind>:<id>`. The reply goes
-  to the stream `REPLY` on `_reply.<unit>.<asker's public key>.<digest of kind and
-  id>`: one subject for every ask under the id by that key. Only the unit publishes on
-  it, and only an identity of that key may make a reader of it. The last reply on it is
-  kept that long, so an ask again under the id by the same key finds it. The builder
-  removes the bytes of an artifact sooner (`req.builder.artifact`). The kit's layout
+  A pass has its own `Nats-Msg-Id`, `pass-<seq>-<moves>:<kind>:<id>`, using the original
+  `REQ` sequence and `env.moves` (for example, `pass-42-0:<kind>:<id>` for request 42 on
+  move 0), and carries that original sequence in `Hgl-Request-Sequence`.
+  The reply goes to the stream `REPLY` on `_reply.<unit>.<asker's public key>.<digest of
+  kind and id>`: one subject for every ask under the id by that key, also tagged with
+  `Hgl-Request-Sequence` for the original `REQ` sequence.
+  Only the unit publishes on it, and only an identity of that key may make a reader of it.
+  Only the last reply on that subject is kept for the reply window.
+  An ask again under the id by the same key matches a stored reply only when its
+  `Hgl-Request-Sequence` equals the `REQ` sequence of the ask's record (or when the header
+  is absent on an untagged legacy reply from an older program, which is judged by its
+  content binding alone).
+  A reply tagged with another sequence — for example, a stored reply tagged 41 when the ask
+  stored record 42 — is skipped even on the same reply subject with the same key and id,
+  and a malformed `Hgl-Request-Sequence` header is ignored as unreadable.
+  The builder removes the bytes of an artifact sooner (`req.builder.artifact`). The kit's layout
   makes both streams; `common/hub.toml` names neither.
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.
@@ -616,6 +644,28 @@ before, using `reason`. Readers that understand it check the Ready purpose,
 that no build started, and the path count, order and uniqueness.
 `reader-bad` examples exercise these reader checks, which the schema
 vocabulary cannot fully express.
+
+## The complete artifact inventory
+
+A build's `artifacts/@artifacts.txt` is the complete inventory of its kept artifacts,
+in the build's artifact directory: UTF-8, one path for each line, covering every step
+and failed attempt. The builder refuses to keep an artifact whose name has a line
+break. In a builder's `summary.v1` the first paths of each list stay, at most the
+builder's setting. `artifacts_total` is present only where that list is cut and gives
+its full count; without it the list is whole, as before. A tester's list is whole and
+has no inventory file. `req.builder.artifact.v1` serves the inventory by its fixed
+name and each artifact path in it, in the existing byte ranges. There is no new
+message kind. Paths under `artifacts/<step>@first/` are failed attempts': the builder
+keeps and serves them too, and a reader that fetches the pack leaves them out.
+
+An old record stays valid. An old reader of a cut record sees the listed prefix but
+misses the other names. Only where `artifacts_total` is present does a reader that
+needs a path outside the short list read the inventory first; without the field the
+list is whole and no file is read. A reader that shortens a list further takes the
+full number from `artifacts_total` where it is present. Install those readers in
+Tester, Deploy, Builder (including pack verification), Roles (including prompt
+shortening) and Bridge (including the shortening of earlier notes) before the builder
+starts cutting lists. Writing the inventory without cutting is safe at any time.
 
 ## An author's own build that did not run
 
@@ -1089,11 +1139,14 @@ boot, or one without that evidence, is no running version.
 
 **Rollout.** In order:
 
-1. State and the notifier read v6. State provides `doc.state.host.v2`. No unit does yet,
-   and the `trees` of v1 leave out a v3 task tree that nobody uses, so a list made from it
-   would look complete and be wrong.
-2. The watcher consumes `doc.state.host.v2` and `doc.tester.resources.v1`. Only then does
-   it fill `largest` and `over_budget` and report `version_drift` and `test_queue_idle`.
+1. State and the notifier read v6 (and v9), and state provides `doc.state.host.v2`
+   (landed with hgl-ai#7995).
+   The `trees` of `doc.state.host.v1` leave out a v3 task tree that nobody uses, so a list
+   made from it would look complete and be wrong.
+2. The watcher consumes `doc.state.host.v2` and `doc.tester.resources.v1` and reports
+   `test_queue_idle` (landed with hgl-ai#6292).
+   Reporting `version_drift` (hgl-ai#7243) and filling `largest` and `over_budget` in the
+   `disk` event remain open.
 3. `turns_at_limit` waits for step 1's readers, but not for `doc.state.host.v2`, and for
    the watcher card (`design/v3/3-contracts.md`) to list `evt.bridge.turn` under Reads
    (hgl-ai#7420). The watcher then consumes `evt.bridge.turn.v2` and `.v3` and reports it.
@@ -1604,8 +1657,15 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
   that a failed step may not have reached. Its streak stays open and its last known pass
   stays as it was. If it fails again, that is the same streak. The step's own streak does
   not rest on this: once the step passed, its next failure is told.
-- Skipped, not-run and stopped work neither starts nor ends a streak. Nor does an outcome of
-  an older main than the newest one counted for the same unit and pair.
+- Skipped, not-run and stopped work neither starts nor ends a streak.
+  Nor does an outcome of an older main than the newest one counted for the same unit, pair
+  and kind of outcome (`build` and `test` keep their newest main apart, by `main_place`).
+  Where the order to that newest main is unknown, the outcome does not become the newest
+  main counted.
+  A pass then changes nothing; a failure is still told if no streak is open for that step or
+  test, with the first line saying that the order is unknown.
+  After a forced push to a new line (`doc.builder.main-line.v1`), the first outcome on the
+  line that main stands on now becomes the newest main counted, and open streaks go on.
 - A run of named steps ("Named steps on main") is no full run. It neither starts nor ends a
   streak and moves no last known pass.
 - One decision has every streak that starts with one outcome. A later main that fails in
@@ -1660,13 +1720,15 @@ tree, no round end, and a new session. The note gives the controller no new righ
 
 **Rollout.** In order:
 
-1. Roles takes `note.main-failure.v1` in a controller's turn without a task. Today it
-   refuses that turn.
-2. Every bridge that can serve the controller, also after a move, has those roles and
-   passes the note to the seat's own turn. State and the other readers of
-   `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
-3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
-   does neither, since a note sent earlier would only fail its turn.
+1. Roles takes `note.main-failure.v1` in a controller's turn without a task (landed with
+   hgl-ai#8300).
+2. Bridge passes the note to the seat's own turn (landed with hgl-ai#8301).
+   Every bridge that can serve the controller, also after a move, must have both installed.
+   State and the other readers of `evt.coordinator.decision.v2` must take a decision without
+   an issue and make no task of it.
+3. The coordinator publishes the decision and sends the note (landed with hgl-ai#7984).
+   It does not check step 2, so that coordinator is installed only once step 2 is installed
+   everywhere, since a note sent earlier would only fail its turn.
 
 ## Named steps on main
 
@@ -1917,7 +1979,11 @@ An author has to know the commit, and nothing that a change's build wrote may re
 - Before it writes `kept` it checks that the commit is still in that branch and not older there than the `kept` before. Else it only removes its `trying`.
 - The bytes of `kept` are outside the pruning of artifacts. A builder removes bytes of its own that the document no longer names.
   Where `kept.main_sha` is no longer in main, or the row is gone, it removes `kept` and its bytes.
-- It publishes no built event and no proof. A failure is in `failed`, and `kept` stays. The same tip is tried again only at the periodic look or after a changed setting.
+- It publishes no built event and no proof.
+  A failure is in `failed`, with optional `failed.row` holding the `unit`, `step`, `file`,
+  `with` and effective `max_age_hours` that failed (hgl-ai#8610), and `kept` stays.
+  The same tip is tried again only at the periodic look or after a changed row: `failed.row`
+  lets a builder tell a changed row from the one that failed at the same tip after a restart.
 
 **The bridge** reads the rules and the document when a turn starts, for its host's platform.
 
@@ -2453,3 +2519,58 @@ support writing `publish_bound` and `doc.builder.compile-receipt.v1`
 changes before enabling `landing-attempt.v8` writers and `compile` rules
 on affected hubs. Refuse unsupported versions, unproved positions and
 missing evidence. Never fall back to a weaker gate.
+
+## Stall keys, overdue waits and cleared events
+
+`evt.watcher.stall.v10` stands alone with no reference to earlier versions (hgl-ai#8944). It
+keeps every kind of v9 unchanged, requires `key` on every stall so a reader can correlate
+repeats and endings, and adds `wait_overdue` for overdue `wait.v1` records (`Overdue` and
+`Wait` in `kit/src/wait.rs`).
+
+- **`wait_overdue`:** key `wait:<unit>:<item>`, where `<unit>` matches `unit` and `<item>` is
+  the item part of `doc.<unit>.wait.<item>` (`task.<repo>.<issue>`, `pull.<repo>.<pr>`,
+  `message.<id>`, `pass.<repo>`). Three causes: `unnamed` (no wait record past
+  `stall_limits.wait.unnamed`; `on`, `says`, `owed_by`, `until` and `way` absent), `late`
+  (`until` passed by more than `stall_limits.wait.grace`), and `old` (`now - since` past
+  `stall_limits.wait.oldest`). `late` and `old` require `on`, `owed_by` and `until`, and take
+  optional `says` and `way` from the wait record.
+- **`evt.watcher.cleared.v1`:** published by the watcher when a stall's `key` leaves its
+  active ledger. Carries `key`, `event` (the `env.id` of the last stall event for that key)
+  and `at` (UTC). No hub rights change is needed (`watcher` publishes `evt.watcher.>`).
+
+**Rollout.** `evt.watcher.stall.v9` already has readers (`state`, `notifier`) and its writer
+(`watcher`), and `evt.watcher.stall` stands under the version exception of hgl-ai#8414
+(hgl-ai#8518). Follow [When a version goes](#when-a-version-goes): readers take v10 and
+`evt.watcher.cleared.v1` before the watcher writes them, and old stall versions drop once the
+hub holds none (or under an explicit ruling before adding a fifth version to `unit.toml`).
+
+## Coordinator's hand
+
+`doc.coordinator.hand.v1` is one document (`doc.coordinator.hand`) written by the coordinator
+from its own `in_hand` and `waits_for_owner` rules (`units/coordinator/src/cap.rs`,
+hgl-ai#8944). Readers read it fresh instead of recomputing tasks in hand from seat documents.
+
+- Fields: `at` (UTC), optional `limit` (`tasks_in_hand` in force; `0` pauses new assignments;
+  absent when unset), `in_hand` and `waiting_for_owner`.
+- Both task lists are sorted by `(repo, issue)`, name each task at most once and are disjoint
+  (reader checks). `in_hand` may temporarily exceed `limit` when a task resumes from waiting
+  for the owner or when `tasks_in_hand` is lowered.
+- No hub rights change is needed (`coordinator` writes `doc.coordinator.>`).
+
+## Deploy's unit conclusion
+
+`doc.deploy.unit.v1` (key `doc.deploy.unit.<unit>`, `<unit>` in `key-token.v1` form) is the
+deploy service's rollout conclusion for one unit across its target hosts (hgl-ai#8944).
+Readers read it fresh instead of recomputing rollout state from `doc.deploy.set` and
+`doc.deploy.host.*`.
+
+- Fields: `unit` (matches key), `at` (UTC), optional `wanted` (commit SHA), `state`
+  (`rolled`, `rolling`, `waiting`, `stalled`, `blocked`), optional `reason`, `way` and
+  `order`, and `hosts` (by host name, carrying `installed`, `wanted`, `state`, `reason`,
+  `way` and `order`).
+- `rolled` requires `wanted` at the unit level and forbids `reason`, `way` and `order` at
+  both unit and host level; `stalled` and `blocked` require `reason`; a `rolling` host
+  requires `order`.
+- No hub rights change is needed (`deploy` writes `doc.deploy.>`). `units/deploy/src/unit_plan.rs`
+  currently uses the same `doc.deploy.unit.` prefix for internal plan storage; the deploy
+  writer task reconciles the two before publishing `doc.deploy.unit.v1`.
