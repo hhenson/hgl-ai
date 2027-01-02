@@ -622,6 +622,7 @@ impl<'a> History<'a> {
     pub async fn entries(&self, span: Range<u64>) -> Result<Entries<'_>> {
         let (asks, total) = self.plan(&span).await?;
         let (archive, reading) = (&self.archive, self.archive.reading);
+        reading.listed(total);
         // One turn after the other: only a read whose turn has come joins the others. A
         // part is unpacked as it is taken, so few are in memory.
         let reads = stream::iter(asks)
