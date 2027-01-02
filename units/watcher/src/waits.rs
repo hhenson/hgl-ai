@@ -94,12 +94,17 @@ fn stall(unit: &str, cause: &str, wait: &Wait, limit: serde_json::Value) -> Stal
     )
 }
 
-/// The item's part of its document's name. One of a kind that this program does not know
-/// has its whole value as the token.
+/// The item's part of its document's name, as the kit writes it. One of a kind that this
+/// program does not know has its whole value as the token.
 fn item_key(item: &Item) -> String {
-    item.key()
-        .or_else(|_| key_token(&json!(item).to_string()))
-        .unwrap_or_else(|_| "other".to_owned())
+    let token = |part: &str| key_token(part).unwrap_or_else(|_| "other".to_owned());
+    match item {
+        Item::Task { repo, issue } => format!("task.{}.{issue}", token(repo)),
+        Item::Pull { repo, pr } => format!("pull.{}.{pr}", token(repo)),
+        Item::Message { id } => format!("message.{}", token(id)),
+        Item::Pass { repo } => format!("pass.{}", token(repo)),
+        Item::Other(value) => token(&value.to_string()),
+    }
 }
 
 fn about(item: &Item) -> Option<About> {

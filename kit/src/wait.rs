@@ -43,8 +43,7 @@ pub enum Item {
 }
 
 impl Item {
-    /// The item's part of its document's name, after `doc.<unit>.wait.`.
-    pub fn key(&self) -> Result<String, HubError> {
+    fn key(&self) -> Result<String, HubError> {
         let token = |part: &str| key_token(part).map_err(HubError::Invalid);
         Ok(match self {
             Self::Task { repo, issue } => format!("task.{}.{issue}", token(repo)?),
