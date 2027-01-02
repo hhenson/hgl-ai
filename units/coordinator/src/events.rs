@@ -202,6 +202,8 @@ pub(crate) enum Fact {
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
     // The task timeline caught up with a parked row (wake.rs).
     Wake(Task),
+    /// A `Retry` wait record's `until` has come (waiting/due.rs).
+    WaitAgain(Task),
     /// A land ask is due again.
     Again(Task),
     /// An account can be used again, for a task that waits.
@@ -235,6 +237,7 @@ impl Fact {
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
             | Self::Wake(t)
+            | Self::WaitAgain(t)
             | Self::Again(t)
             | Self::StepAgain(t)
             | Self::BindAgain(t)
@@ -935,6 +938,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if crate::wake::wakes_by(&b["rule"]) && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
+            } else if b["rule"] == crate::waiting::due::RULE && b["state"] == "not-acted" {
+                Ok(Fact::WaitAgain(task(about()?.issue)?))
             } else if [&crate::again::LAND, &crate::again::RUN]
                 .iter()
                 .any(|list| b["rule"] == list.rule)

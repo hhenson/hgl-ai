@@ -254,21 +254,41 @@ pub(crate) fn step_home(scratch: &str) -> String {
 }
 /// Why no command may start, as one value: a reader never sees the change from one reason
 /// to another as none.
-#[derive(Debug, Clone, Default)]
-pub struct Fence(Arc<Mutex<Up>>);
+#[derive(Debug, Clone)]
+pub struct Fence {
+    up: Arc<Mutex<Up>>,
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
+    #[cfg(all(test, unix))]
+    looks: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for Fence {
+    fn default() -> Self {
+        Self {
+            up: Default::default(),
+            changed: Arc::new(tokio::sync::watch::Sender::new(0)),
+            #[cfg(all(test, unix))]
+            looks: Default::default(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Up {
     /// A command may still run, and nothing here can prove that it ended.
     unproven: bool,
+    /// A command lost its result here; recovery has not yet settled it.
+    pending: bool,
     /// The last look at what other testers left failed. The next one can lift this.
     unseen: bool,
 }
 
-/// The reason that counts where there are two: the one that a next look cannot lift.
+/// The reason that counts where there are several: an unproven command first, then an
+/// unreadable record directory, then a local loss awaiting recovery.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Why {
     Unproven,
+    Pending,
     Unseen,
 }
 
@@ -276,6 +296,7 @@ impl Why {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Unproven => launch::RECOVERY,
+            Self::Pending => "a cap ended without its result; waiting for cap recovery",
             Self::Unseen => {
                 "the launch records of an earlier tester cannot be read: no test starts until they can"
             }
@@ -288,54 +309,89 @@ impl Up {
         match self {
             Up { unproven: true, .. } => Some(Why::Unproven),
             Up { unseen: true, .. } => Some(Why::Unseen),
+            Up { pending: true, .. } => Some(Why::Pending),
             _ => None,
         }
     }
 }
 
 impl Fence {
-    fn change(&self, change: impl FnOnce(&mut Up)) {
-        change(&mut self.0.lock().unwrap());
+    fn change(&self, always_notify: bool, change: impl FnOnce(&mut Up)) {
+        let mut up = self.up.lock().unwrap();
+        let before = up.why();
+        change(&mut up);
+        let after = up.why();
+        if always_notify || after != before {
+            self.changed.send_modify(|n| *n += 1);
+        }
     }
     pub fn why(&self) -> Option<Why> {
-        self.0.lock().unwrap().why()
+        self.up.lock().unwrap().why()
     }
     pub fn is_up(&self) -> bool {
         self.why().is_some()
     }
+    #[cfg(unix)]
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn looks(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.looks.subscribe()
+    }
     /// Do `start` unless a command may not start. The fence cannot go up before it is done.
     pub fn permit<T>(&self, start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        let up = self.0.lock().unwrap();
+        let up = self.up.lock().unwrap();
         match up.why() {
             Some(why) => Err(io::Error::other(why.text())),
             None => start(),
         }
     }
     pub fn raise(&self) {
-        self.change(|up| up.unproven = true);
+        self.change(true, |up| {
+            up.unproven = true;
+            up.pending = false;
+        });
+    }
+    /// A command lost its result here and was handed to recovery under the records lock.
+    /// Recovery clears this if the saved cap result proves exit, or raises `Unproven`.
+    pub fn mark_pending(&self) {
+        self.change(true, |up| up.pending = true);
     }
     /// After a look with the root alone: nothing else counts.
     pub fn reset(&self, unproven: bool) {
-        self.change(|up| {
+        self.change(false, |up| {
             *up = Up {
                 unproven,
+                pending: false,
                 unseen: false,
             }
         });
     }
     /// After a look beside live testers: whether it found an `unproven` command, or `None`
-    /// where it failed. It never lifts what is unproven.
+    /// where it failed. It lifts `pending` and `unseen` when clear, and never lifts what is
+    /// already `unproven`.
     pub fn look(&self, unproven: Option<bool>) {
-        self.change(|up| {
+        self.change(false, |up| {
             up.unseen = unproven.is_none();
-            up.unproven |= unproven == Some(true);
+            if let Some(bad) = unproven {
+                up.pending = false;
+                up.unproven |= bad;
+            }
         });
+        #[cfg(all(test, unix))]
+        self.looks.send_modify(|n| *n += 1);
     }
 }
 
 #[test]
 fn a_fence_goes_from_unseen_to_unproven_in_one_step_and_stays() {
     let fence = Fence::default();
+    fence.mark_pending();
+    assert_eq!(fence.why(), Some(Why::Pending));
+    fence.look(Some(false));
+    assert!(!fence.is_up());
+    fence.mark_pending();
     fence.look(None);
     assert_eq!(fence.why(), Some(Why::Unseen));
     fence.look(Some(false));
@@ -353,7 +409,7 @@ fn a_fence_goes_from_unseen_to_unproven_in_one_step_and_stays() {
 #[test]
 fn a_fence_cannot_go_up_between_its_check_and_the_permit() {
     let fence = Fence::default();
-    let held = || Ok(fence.0.try_lock().is_err());
+    let held = || Ok(fence.up.try_lock().is_err());
     assert!(fence.permit(held).unwrap());
     fence.look(None);
     let refused = fence.permit(|| -> io::Result<()> { panic!("a permit") });

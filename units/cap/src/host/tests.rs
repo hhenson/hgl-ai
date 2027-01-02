@@ -10,7 +10,7 @@ use super::names::{
     Files, Name, Names, OLD_PREFIX, PREFIX, decode_stem, encode_file, existing_canonical,
     parse_sockets, parse_sockets_with_legacy, peek_tmp,
 };
-use super::room::{Wait, tenths};
+use super::room::{Growth, Hold, SharesSummary, Wait, held_summary, tenths};
 use super::*;
 use crate::{Admitted, SLICED, cap_level};
 use hgl_ai_kit::cap::{Ask, DEFAULT_RANK};
@@ -18,15 +18,26 @@ use hgl_ai_kit::cap::{Ask, DEFAULT_RANK};
 const G: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 const SETTINGS: Settings = Settings {
+    count: Count::Size,
     total: 70 * G,
     reserve: 20 * G,
     count_percent: 100,
     start_percent: 25,
+    growth_percent: DEFAULT_GROWTH_PERCENT,
+    growth_largest_percent: DEFAULT_GROWTH_LARGEST_PERCENT,
+    small: DEFAULT_SMALL,
+    alone_percent: DEFAULT_ALONE_PERCENT,
+    alone_wait: DEFAULT_ALONE_WAIT,
     block_for: Duration::from_secs(300),
     recheck: Duration::from_secs(2),
     report_every: Duration::from_secs(60),
     slice_wait: Duration::from_secs(1),
     held_step: DEFAULT_HELD_STEP,
+};
+
+const HELD_SETTINGS: Settings = Settings {
+    count: Count::Held,
+    ..SETTINGS
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -326,6 +337,7 @@ fn a_cap_looks_again_by_its_place_in_the_line() {
             ahead,
             available: 0,
             counted: 0,
+            total: 0,
         }
         .pause(recheck)
     };
@@ -336,12 +348,24 @@ fn a_cap_looks_again_by_its_place_in_the_line() {
     assert_eq!(
         Wait::Memory {
             available: 0,
-            counted: 0
+            need: 0,
+            counted: 0,
+            total: 0,
+            alone: false,
+            holdback: 0,
         }
         .pause(recheck),
         recheck
     );
-    assert_eq!(Wait::Sum(Vec::new()).pause(recheck), recheck);
+    assert_eq!(
+        Wait::Sum {
+            running: Vec::new(),
+            counted: 0,
+            total: 0,
+        }
+        .pause(recheck),
+        recheck
+    );
 }
 
 #[test]
@@ -1599,4 +1623,665 @@ fn v3_admit_ask_emits_structured_wait_notices_and_distinguishes_refusal_from_err
         let err = host.admit_ask(Ask::new(20 * G), |_| ()).unwrap_err();
         assert!(matches!(err, AdmitError::Error(_)), "{err:?}");
     }
+}
+
+/// Moved from builder (`units/builder/src/driver/capacity.rs`): a running share holds
+/// its current memory, expects growth up to its expectation beyond its peak (`most`),
+/// and expects regrowth from what it holds now for available memory.
+#[test]
+fn a_share_holds_its_residency_and_expects_the_rest_of_its_expectation() {
+    let parts = |expect, held, most| {
+        let h = Hold::new(expect, held, most);
+        (h.charged, h.growth, h.regrowth)
+    };
+    // Newly started or holding below held_step_mib (held == 0 && most == 0):
+    // holds 0 and expects growth/regrowth up to expect (governed by Growth::held).
+    assert_eq!(parts(12, 0, 0), (0, 12, 12));
+    // Rising: holds 5, expects 7 more for both total and available.
+    assert_eq!(parts(12, 5, 5), (5, 7, 7));
+    // Reached 11 of its 12 and fell back to 3: total expects 1 more,
+    // available memory still expects regrowth of 9 up to 12.
+    assert_eq!(parts(12, 3, 11), (3, 1, 9));
+    // Reached 11 and fell back to 0: holds 0, expects 1 / 12.
+    assert_eq!(parts(12, 0, 11), (0, 1, 12));
+    // Above its expectation (rule 7): counts what it holds, and no growth.
+    assert_eq!(parts(12, 14, 14), (14, 0, 0));
+    // Peaked above its expectation (14) and fell back to 3: total expects 0, available 9.
+    assert_eq!(parts(12, 3, 14), (3, 0, 9));
+    // Legacy v1 and unknown future version shares have expect == held == most == limit.
+    let legacy = Entry::parse("run/20/7/0/100").unwrap();
+    assert_eq!(
+        Hold::from_entry(&legacy),
+        Hold {
+            charged: 20,
+            growth: 0,
+            regrowth: 0,
+        }
+    );
+}
+
+// Moved from builder (`units/builder/src/driver/capacity.rs`): running shares hold back
+// `growth_percent` of total remaining growth and at least `growth_largest_percent` of
+// the largest single growth.
+// new-copy: exception: ported Growth test from builder::driver::capacity before builder drops its pool (C4)
+#[test]
+fn running_shares_hold_back_a_share_of_their_growth_and_at_least_the_largest() {
+    let held = |steps: &[u64], percent| {
+        let mut growth = Growth::default();
+        steps.iter().for_each(|&bytes| growth.add(bytes));
+        growth.held(percent, 100)
+    };
+    for (percent, bytes) in [(0, 20), (25, 25), (50, 50), (100, 100)] {
+        assert_eq!(held(&[20; 5], percent), bytes, "{percent}");
+    }
+    // One share can always reach its expectation.
+    assert_eq!(held(&[60], 0), 60);
+    assert_eq!(held(&[60, 10, 10], 25), 60);
+    assert_eq!(held(&[], 100), 0);
+    // Rounded up: a quarter of 9 is 3. The largest sum does not overflow.
+    assert_eq!(held(&[1; 9], 25), 3);
+    assert_eq!(held(&[u64::MAX, u64::MAX], 100), u64::MAX);
+    // The floor is a figure too: half of the largest, and none.
+    let mut growth = Growth::default();
+    [60, 11].iter().for_each(|&bytes| growth.add(bytes));
+    assert_eq!((growth.held(0, 50), growth.held(0, 0)), (30, 0));
+    assert_eq!(growth.held(100, 0), 71);
+}
+
+#[test]
+fn held_mode_counts_held_plus_growth_and_deducts_regrowth_from_available() {
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let held_host = || {
+            let h = lab.never();
+            h.settings.set(HELD_SETTINGS);
+            h
+        };
+        let ask = |limit_g, expect_g| Ask {
+            limit: limit_g * G,
+            expect: Some(expect_g * G),
+            rank: DEFAULT_RANK,
+            time: None,
+        };
+
+        // 1. Shares holding below held_step_mib (held=0, most=0) count 0 held plus
+        // Growth::held of their remaining growth (max(25% sum, 100% largest)).
+        let mut s1 = held_host()
+            .admit_ask(ask(60, 30), |_| panic!("waited"))
+            .unwrap()
+            .0;
+        let mut s2 = held_host()
+            .admit_ask(ask(60, 30), |_| panic!("waited"))
+            .unwrap()
+            .0;
+        // Two shares at held=0, expect=30G: growth sum = 60G (25% = 15G), largest = 30G ->
+        // counted = 0 + 30G = 30G (out of 70G: 40G fits, 41G does not).
+        assert!(held_host().admit_ask_now(ask(50, 41), |_| ()).is_err());
+        // Available check with reserve 20G and 30G regrowth holdback: needs 20 + 30 + expect.
+        lab.available.set(89 * G);
+        let err = held_host().admit_ask_now(ask(50, 40), |_| ()).unwrap_err();
+        assert!(
+            matches!(&err, AdmitError::Refused { why, .. } if why.contains("held-back growth")),
+            "{err:?}"
+        );
+        lab.available.set(90 * G);
+        // Crossing held_step_mib (0 -> 64M) causes no downward jump in counted or holdback.
+        let before_step = held_summary(&held_host().entries().unwrap(), &HELD_SETTINGS);
+        assert_eq!(
+            (
+                before_step.charged,
+                before_step.growth,
+                before_step.counted,
+                before_step.regrowth
+            ),
+            (0, 30 * G, 30 * G, 30 * G)
+        );
+        s1.holds(64 * MIB, 64 * MIB).unwrap();
+        let after_step = held_summary(&held_host().entries().unwrap(), &HELD_SETTINGS);
+        assert_eq!(
+            (
+                after_step.charged,
+                after_step.growth,
+                after_step.counted,
+                after_step.regrowth
+            ),
+            (64 * MIB, 30 * G, 30 * G + 64 * MIB, 30 * G)
+        );
+
+        // 2. As running shares hold more, total counts held + growth_held.
+        // s1 holds 5G of 30G (growth 25G); s2 holds 10G of 30G (growth 20G).
+        // Total growth sum = 45G -> 25% = 11.25G; largest = 25G -> 100% = 25G -> growth_held = 25G.
+        // Counted = 5 + 10 + 25 = 40G (out of 70G), so 30G fits!
+        s1.holds(5 * G, 5 * G).unwrap();
+        s2.holds(10 * G, 10 * G).unwrap();
+        assert!(held_host().admit_ask_now(ask(50, 31), |_| ()).is_err());
+        // Available check: 90 - 20 reserve - 25 regrowth = 45G >= 30G -> fits!
+        let mut s3 = held_host().admit_ask_now(ask(50, 30), |_| ()).unwrap().0;
+
+        // 3. Peak vs current held: s1 peaks at 26G then drops back to 4G.
+        // Total growth for s1 = 30 - 26 = 4G; regrowth for available = 30 - 4 = 26G!
+        s1.holds(26 * G, 26 * G).unwrap();
+        s1.holds(4 * G, 26 * G).unwrap();
+        s3.holds(10 * G, 10 * G).unwrap();
+        // Running:
+        // s1: held=4, most=26, expect=30 -> growth=4, regrowth=26
+        // s2: held=10, most=10, expect=30 -> growth=20, regrowth=20
+        // s3: held=10, most=10, expect=30 -> growth=20, regrowth=20
+        // Total: charged=24, growth=max(25%*44=11, 20)=20 -> counted=44G (26G room in 70G).
+        // Available: regrowth=max(25%*66=16.5, 26)=26G -> needs 20 reserve + 26 + expect.
+        let entries = held_host().entries().unwrap();
+        let summary = held_summary(&entries, &HELD_SETTINGS);
+        assert_eq!(
+            (
+                summary.charged,
+                summary.growth,
+                summary.counted,
+                summary.regrowth
+            ),
+            (24 * G, 20 * G, 44 * G, 26 * G)
+        );
+
+        // With available = 70G: 70 - 20 reserve - 26 regrowth = 24G -> 25G waits on available, 24G fits!
+        lab.available.set(70 * G);
+        let err = held_host().admit_ask_now(ask(40, 25), |_| ()).unwrap_err();
+        assert!(
+            matches!(&err, AdmitError::Refused { why, .. } if why.contains("available")),
+            "{err:?}"
+        );
+        let _s4 = held_host().admit_ask_now(ask(40, 24), |_| ()).unwrap().0;
+        drop(_s4);
+
+        // 4. Rule 7: growing past expectation counts what it holds, with 0 remaining growth.
+        s3.holds(45 * G, 45 * G).unwrap();
+        // Now s3: held=45 (> expect=30), growth=0, regrowth=0.
+        // charged = 4 + 10 + 45 = 59G; growth = max(25%*24=6, 20) = 20G -> counted = 79G > 70G!
+        // Nothing new starts until memory drops.
+        let err = held_host().admit_ask_now(ask(10, 1), |_| ()).unwrap_err();
+        assert!(
+            matches!(&err, AdmitError::Refused { why, .. } if why.contains("cap.count=held")),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn held_mode_caps_ceiling_at_min_of_total_and_ram_less_reserve() {
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let mut host = lab.never();
+        host.ram = 60 * G;
+        host.settings.set(Settings {
+            total: 400 * G,
+            reserve: 20 * G,
+            ..HELD_SETTINGS
+        });
+        // min(400G, 60G - 20G) = 40G!
+        // Expecting 41G never fits this host (refused immediately, waited_ms = 0).
+        let err = host
+            .admit_ask(
+                Ask {
+                    limit: 80 * G,
+                    expect: Some(41 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| panic!("waited"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, AdmitError::Refused { why, waited_ms: 0 } if why.contains("never fits") && why.contains("40G")),
+            "{err:?}"
+        );
+        // Limit may exceed 40G as long as expectation is <= 40G.
+        let mut s1 = host
+            .admit_ask(
+                Ask {
+                    limit: 80 * G,
+                    expect: Some(25 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| panic!("waited"),
+            )
+            .unwrap()
+            .0;
+        s1.holds(25 * G, 25 * G).unwrap();
+        // 25G held + 16G = 41G > 40G -> refused (notice reports total = 40G).
+        let err = host
+            .admit_ask_now(
+                Ask {
+                    limit: 40 * G,
+                    expect: Some(16 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| (),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, AdmitError::Refused { why, .. } if why.contains("of 40G")),
+            "{err:?}"
+        );
+        // 25G + 15G = 40G <= 40G -> fits!
+        let _s2 = host
+            .admit_ask_now(
+                Ask {
+                    limit: 40 * G,
+                    expect: Some(15 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| (),
+            )
+            .unwrap()
+            .0;
+    }
+}
+
+#[test]
+fn held_mode_orders_by_rank_then_age_and_small_skips_the_line() {
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let held_host = || {
+            let h = lab.never();
+            h.settings.set(HELD_SETTINGS);
+            h
+        };
+        let bind_waiter = |rank: u8, expect: u64, age: Duration, pid: u32| {
+            lab.never()
+                .hold(Entry {
+                    running: false,
+                    rank,
+                    limit: expect.max(4 * G),
+                    expect,
+                    held: 0,
+                    most: 0,
+                    pid,
+                    n: 0,
+                    since: lab.now.get() - age.as_millis() as u64,
+                })
+                .unwrap()
+        };
+
+        // Older waiter with rank 50 (age 60s < 300s block_for).
+        let _old_low_prio = bind_waiter(50, 20 * G, Duration::from_secs(60), 10);
+
+        // 1. Newer cap with LOWER rank (10 < 50) goes FIRST, not blocked by older rank-50 waiter!
+        let higher_prio = Ask {
+            limit: 20 * G,
+            expect: Some(10 * G),
+            rank: 10,
+            time: None,
+        };
+        let s = held_host().admit_ask_now(higher_prio, |_| ()).unwrap().0;
+        drop(s);
+
+        // 2. Cap with SAME rank (50) and newer age IS blocked by older rank-50 waiter.
+        let same_prio = Ask {
+            limit: 20 * G,
+            expect: Some(10 * G),
+            rank: 50,
+            time: None,
+        };
+        let err = held_host().admit_ask_now(same_prio, |_| ()).unwrap_err();
+        assert!(
+            matches!(&err, AdmitError::Refused { why, .. } if why.contains("rank 50") && why.contains("pid 10")),
+            "{err:?}"
+        );
+
+        // 3. Cap with HIGHER rank (100 > 50) IS blocked by rank-50 waiter, and when a
+        // newer rank-20 waiter also exists, `first` is the rank-20 waiter (ahead = 2).
+        let _new_high_prio = bind_waiter(20, 20 * G, Duration::from_secs(5), 20);
+        let me_entry = Entry {
+            running: false,
+            rank: 100,
+            limit: 10 * G,
+            expect: 10 * G,
+            held: 0,
+            most: 0,
+            pid: 99,
+            n: 0,
+            since: lab.now.get(),
+        };
+        match held_host().check(me_entry).unwrap() {
+            Err(Wait::Behind { first, ahead, .. }) => {
+                assert_eq!((first.rank, first.pid, ahead), (20, 20, 2));
+            }
+            other => panic!("expected Behind, got {other:?}"),
+        }
+
+        // 4. Small cap (expect <= small_mib = 1024 MiB) skips the line despite worse rank!
+        let small = Ask {
+            limit: 4 * G,
+            expect: Some(1024 * MIB),
+            rank: 255,
+            time: None,
+        };
+        let _small_share = held_host().admit_ask_now(small, |_| ()).unwrap().0;
+        drop(_small_share);
+
+        // 1024 MiB + 1 byte does NOT skip the line.
+        let just_over = Ask {
+            limit: 4 * G,
+            expect: Some(1024 * MIB + 1),
+            rank: 255,
+            time: None,
+        };
+        assert!(held_host().admit_ask_now(just_over, |_| ()).is_err());
+
+        // Setting small_mib = 0 disables skipping.
+        let no_small = held_host();
+        no_small.settings.set(Settings {
+            small: 0,
+            ..HELD_SETTINGS
+        });
+        assert!(no_small.admit_ask_now(small, |_| ()).is_err());
+
+        // 5. After block_for elapses, waiters no longer block later caps.
+        let expired = held_host();
+        expired.settings.set(Settings {
+            block_for: Duration::from_secs(5),
+            ..HELD_SETTINGS
+        });
+        let _ok = expired.admit_ask_now(same_prio, |_| ()).unwrap().0;
+    }
+}
+
+#[test]
+fn held_mode_alone_rule_starts_at_alone_percent_and_times_out_after_alone_wait() {
+    for kind in BACKENDS {
+        // 1. Alone on the host (0 running): starts with alone_percent (50%) of expect
+        // available beyond reserve (#4491 case where expect == RAM - reserve).
+        let lab = Lab::new(kind);
+        let mut host = lab.never();
+        host.ram = 32 * G;
+        host.settings.set(Settings {
+            total: 400 * G,
+            reserve: 8 * G,
+            alone_percent: 50,
+            alone_wait: Duration::from_secs(60),
+            ..HELD_SETTINGS
+        });
+        // Effective total = 32 - 8 = 24G. Expect = 24G -> alone needs 8 + 12 = 20G available.
+        lab.available.set(20 * G);
+        let ask_whole = Ask {
+            limit: 44 * G,
+            expect: Some(24 * G),
+            rank: DEFAULT_RANK,
+            time: None,
+        };
+        let share = host
+            .admit_ask(ask_whole, |_| panic!("should start alone"))
+            .unwrap()
+            .0;
+        drop(share);
+
+        // 2. Below alone_percent (20G - 1): waits alone and refuses (status 125) at alone_wait.
+        lab.available.set(20 * G - 1);
+        let start = lab.now.get();
+        let mut host = lab.host(|_| {});
+        host.ram = 32 * G;
+        host.settings.set(Settings {
+            total: 400 * G,
+            reserve: 8 * G,
+            alone_percent: 50,
+            alone_wait: Duration::from_secs(60),
+            recheck: Duration::from_secs(2),
+            report_every: Duration::from_secs(30),
+            ..HELD_SETTINGS
+        });
+        let mut notices = Vec::new();
+        let err = host
+            .admit_ask(ask_whole, |n| notices.push(n.clone()))
+            .unwrap_err();
+        assert_eq!(lab.now.get() - start, 60_000);
+        match err {
+            AdmitError::Refused { why, waited_ms } => {
+                assert_eq!(waited_ms, 60_000);
+                assert!(why.contains("alone on the host"), "{why}");
+                assert!(why.contains("cap.alone_percent"), "{why}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert!(notices.iter().all(|n| n.why == WaitWhy::Available));
+        // Waiter was cleaned up on refusal.
+        assert!(lab.never().entries().unwrap().is_empty());
+
+        // 3. Recovery right at alone_wait starts the cap instead of refusing.
+        let available = lab.available.clone();
+        let clock = lab.now.clone();
+        let start = lab.now.get();
+        let mut host = lab.host(move |_| {
+            if clock.get() - start >= 60_000 {
+                available.set(20 * G);
+            }
+        });
+        host.ram = 32 * G;
+        host.settings.set(Settings {
+            total: 400 * G,
+            reserve: 8 * G,
+            alone_percent: 50,
+            alone_wait: Duration::from_secs(60),
+            recheck: Duration::from_secs(25),
+            report_every: Duration::from_secs(300),
+            ..HELD_SETTINGS
+        });
+        let (share, waited_ms) = host.admit_ask(ask_whole, |_| ()).unwrap();
+        // Pause was capped to wake up right at alone_wait (60s), not 75s.
+        assert_eq!(waited_ms, 60_000);
+        drop(share);
+
+        // 4. Another running cap resets alone_since, so the 60s timer restarts once alone again.
+        lab.available.set(20 * G - 1);
+        let running_holder: RefCell<Option<Name>> = RefCell::new(None);
+        let backend_names = lab.backend.names();
+        let clock = lab.now.clone();
+        let start = lab.now.get();
+        let mut host = lab.host(move |_| {
+            let elapsed = clock.get() - start;
+            if elapsed == 40_000 {
+                // Another cap runs briefly at t=40s, resetting alone_since.
+                let other = Entry {
+                    running: true,
+                    rank: DEFAULT_RANK,
+                    limit: 2 * G,
+                    expect: 2 * G,
+                    held: G,
+                    most: G,
+                    pid: 77,
+                    n: 0,
+                    since: clock.get(),
+                };
+                *running_holder.borrow_mut() = Some(backend_names.bind(&other.name()).unwrap());
+            } else if elapsed == 50_000 {
+                running_holder.borrow_mut().take();
+            }
+        });
+        host.ram = 32 * G;
+        host.settings.set(Settings {
+            total: 400 * G,
+            reserve: 8 * G,
+            alone_percent: 50,
+            alone_wait: Duration::from_secs(60),
+            recheck: Duration::from_secs(10),
+            report_every: Duration::from_secs(300),
+            ..HELD_SETTINGS
+        });
+        let err = host.admit_ask(ask_whole, |_| ()).unwrap_err();
+        // Reset at t=40s, alone again at t=50s, expires 60s later at t=110s.
+        assert!(
+            matches!(
+                err,
+                AdmitError::Refused {
+                    waited_ms: 110_000,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn held_mode_counts_unknown_future_and_legacy_shares_at_full_limit_and_live_switches() {
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let held_host = || {
+            let h = lab.never();
+            h.settings.set(Settings {
+                count_percent: 40,
+                ..HELD_SETTINGS
+            });
+            h
+        };
+        // Rule 9: unknown future v3 share counts at its whole limit (30G), NOT 40%.
+        let _future = lab
+            .never()
+            .names
+            .bind(&format!("v3/run/{:x}/opaque", 30 * G))
+            .unwrap();
+        // Legacy v1 share also counts at its whole limit (20G).
+        let _legacy = lab
+            .never()
+            .names
+            .bind(&format!("run/{}/42/0/100", 20 * G))
+            .unwrap();
+        // 30 + 20 = 50G out of 70G: expecting 21G does not fit, expecting 20G does.
+        assert!(
+            held_host()
+                .admit_ask_now(
+                    Ask {
+                        limit: 40 * G,
+                        expect: Some(21 * G),
+                        rank: DEFAULT_RANK,
+                        time: None,
+                    },
+                    |_| (),
+                )
+                .is_err()
+        );
+        let _ok = held_host()
+            .admit_ask_now(
+                Ask {
+                    limit: 40 * G,
+                    expect: Some(20 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| (),
+            )
+            .unwrap()
+            .0;
+        drop(_ok);
+
+        // Live switch from count = "size" to count = "held" unblocks a waiting cap whose
+        // running peer actually holds much less than its limit.
+        let lab2 = Lab::new(kind);
+        let mut peer = lab2
+            .never()
+            .admit_ask(
+                Ask {
+                    limit: 60 * G,
+                    expect: Some(20 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| panic!("waited"),
+            )
+            .unwrap()
+            .0;
+        peer.holds(5 * G, 5 * G).unwrap();
+        let settings = lab2.settings.clone();
+        let host = lab2.host(move |n| {
+            assert_eq!(n, 1);
+            settings.set(Some(HELD_SETTINGS));
+        });
+        // In size mode (count_percent=100), 60G + 30G = 90G > 70G waits.
+        // After flipping to held mode, peer counts 5G + 15G growth = 20G, and 20 + 30 = 50G <= 70G!
+        let _admitted = host
+            .admit_ask(
+                Ask {
+                    limit: 30 * G,
+                    expect: Some(30 * G),
+                    rank: DEFAULT_RANK,
+                    time: None,
+                },
+                |_| (),
+            )
+            .unwrap()
+            .0;
+    }
+}
+
+#[test]
+fn shares_summary_computes_size_and_held_sums_side_by_side() {
+    let settings = Settings {
+        count: Count::Size,
+        total: 400 * G,
+        count_percent: 40,
+        reserve: 20 * G,
+        growth_percent: 25,
+        growth_largest_percent: 100,
+        ..SETTINGS
+    };
+    let entries = vec![
+        // Running sampled share: limit 50G, expect 20G, held 6G, most 10G -> growth 10G, regrowth 14G.
+        Entry {
+            running: true,
+            rank: 10,
+            limit: 50 * G,
+            expect: 20 * G,
+            held: 6 * G,
+            most: 10 * G,
+            pid: 1,
+            n: 0,
+            since: 100,
+        },
+        // Running share below held_step_mib: limit 50G, expect 12G, held 0, most 0 ->
+        // charged 0, growth 12G, regrowth 12G.
+        Entry {
+            running: true,
+            rank: 20,
+            limit: 50 * G,
+            expect: 12 * G,
+            held: 0,
+            most: 0,
+            pid: 2,
+            n: 0,
+            since: 200,
+        },
+        // Waiting share: counted in `waiting`, not in running sums.
+        Entry {
+            running: false,
+            rank: 30,
+            limit: 100 * G,
+            expect: 40 * G,
+            held: 0,
+            most: 0,
+            pid: 3,
+            n: 0,
+            since: 300,
+        },
+    ];
+    let summary = SharesSummary::from_entries(&entries, &settings, Some(100 * G));
+    assert_eq!(summary.count, Count::Size);
+    assert_eq!((summary.running, summary.waiting), (2, 1));
+    // size sum: 40% of (50G + 50G) = 40G out of 400G.
+    assert_eq!(
+        (summary.size_counted, summary.size_total),
+        (40 * G, 400 * G)
+    );
+    // held sum: charged = 6G + 0 = 6G, growth = max(25%*(10+12)=5.5G, 12G) = 12G ->
+    // counted = 18G out of min(400G, 100-20=80G).
+    assert_eq!(
+        (
+            summary.held.charged,
+            summary.held.growth,
+            summary.held.counted,
+            summary.held_total
+        ),
+        (6 * G, 12 * G, 18 * G, 80 * G)
+    );
+    // available holdback (regrowth): max(25%*(14+12)=6.5G, 14G) = 14G.
+    assert_eq!(summary.held.regrowth, 14 * G);
 }

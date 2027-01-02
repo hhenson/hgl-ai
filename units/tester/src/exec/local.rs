@@ -218,7 +218,20 @@ impl Local {
     ) -> std::io::Result<StepRun> {
         let roots = self.step_roots(ws, step)?;
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        let mut launch = self.launcher.start("step", &roots)?;
+        let mut launch = loop {
+            match self.launcher.start("step", &roots) {
+                Ok(launch) => break launch,
+                Err(_) if self.launcher.why() == Some(super::Why::Pending) => {
+                    if !self.launcher.none_lost(cancel)? {
+                        return Ok(StepRun {
+                            stopped: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         launch.temp = Some(
             tempfile::Builder::new()
                 .prefix(".step-runner-")

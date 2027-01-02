@@ -163,6 +163,11 @@ impl Entry {
         (self.since, self.pid, self.n) < (other.since, other.pid, other.n)
     }
 
+    /// Priority order under `count = "held"`: lower `--rank` first, then oldest.
+    pub(super) fn before_ranked(&self, other: &Entry) -> bool {
+        (self.rank, self.since, self.pid, self.n) < (other.rank, other.since, other.pid, other.n)
+    }
+
     /// Whether two entries name the same share (ignoring sampled `held`/`most` updates).
     pub(super) fn same_share(&self, other: &Entry) -> bool {
         self.running == other.running

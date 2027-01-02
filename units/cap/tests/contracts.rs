@@ -123,8 +123,8 @@ fn release_tests_run_each_program_after_its_tier() {
 #[test]
 fn cap_health_reports_match_health_v1_schema() {
     use hgl_ai_cap::health::{
-        MacOsStack, MethodProbe, SandboxProbe, SyscallProbe, check_settings, evaluate,
-        evaluate_for_profile, report,
+        MacOsStack, MethodProbe, SandboxProbe, SharesProbe, SyscallProbe, check_settings, evaluate,
+        evaluate_for_profile, evaluate_with_shares, report,
     };
     use hgl_ai_cap::sandbox::Profile;
 
@@ -150,19 +150,20 @@ fn cap_health_reports_match_health_v1_schema() {
          census_retries = 5\n",
     )
     .unwrap();
+    let ready_linux = || SandboxProbe::Linux {
+        arch: "x86_64",
+        landlock_abi: Ok(6),
+        seccomp_arch: true,
+        seccomp_status: Some((2, Some(1))),
+        seccomp_install: SyscallProbe::ReachedKernel,
+        sockets_kernel: Ok(()),
+        sockets_listener: SyscallProbe::ReachedKernel,
+        sockets_unix: Ok(()),
+    };
     let valid_linux = report(&evaluate(
         check_settings(Some(&host_file)),
         MethodProbe::ScopeUnconfirmed,
-        SandboxProbe::Linux {
-            arch: "x86_64",
-            landlock_abi: Ok(6),
-            seccomp_arch: true,
-            seccomp_status: Some((2, Some(1))),
-            seccomp_install: SyscallProbe::ReachedKernel,
-            sockets_kernel: Ok(()),
-            sockets_listener: SyscallProbe::ReachedKernel,
-            sockets_unix: Ok(()),
-        },
+        ready_linux(),
     ));
     let errors = contracts.check("health.v1", &valid_linux);
     assert!(errors.is_empty(), "{errors:?}: {valid_linux}");
@@ -212,16 +213,7 @@ fn cap_health_reports_match_health_v1_schema() {
     let linux_profile = report(&evaluate_for_profile(
         check_settings(Some(&host_file)),
         MethodProbe::ScopeUnconfirmed,
-        SandboxProbe::Linux {
-            arch: "x86_64",
-            landlock_abi: Ok(6),
-            seccomp_arch: true,
-            seccomp_status: Some((2, Some(1))),
-            seccomp_install: SyscallProbe::ReachedKernel,
-            sockets_kernel: Ok(()),
-            sockets_listener: SyscallProbe::ReachedKernel,
-            sockets_unix: Ok(()),
-        },
+        ready_linux(),
         Some(Profile::Source),
     ));
     let errors = contracts.check("health.v1", &linux_profile);
@@ -255,6 +247,40 @@ fn cap_health_reports_match_health_v1_schema() {
         .unwrap();
     assert_eq!(mp["level"], "fail");
     assert!(mp["fix"].is_string());
+
+    // Health report with side-by-side size and held sums matches health.v1.
+    let with_shares = report(&evaluate_with_shares(
+        check_settings(Some(&host_file)),
+        MethodProbe::ScopeUnconfirmed,
+        ready_linux(),
+        SharesProbe::Active {
+            count: "size",
+            running: 1,
+            waiting: 0,
+            size_counted: 20 << 30,
+            size_total: 400 << 30,
+            held_counted: 12 << 30,
+            held_charged: 6 << 30,
+            held_growth: 6 << 30,
+            held_total: 80 << 30,
+            available: Some(60 << 30),
+            reserve: 20 << 30,
+            available_holdback: 6 << 30,
+        },
+        None,
+    ));
+    let errors = contracts.check("health.v1", &with_shares);
+    assert!(errors.is_empty(), "{errors:?}: {with_shares}");
+    let sc = with_shares["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "shares")
+        .unwrap();
+    assert_eq!(sc["level"], "ok");
+    let detail = sc["detail"].as_str().unwrap();
+    assert!(detail.contains("size=20G/400G"), "{detail}");
+    assert!(detail.contains("held=12G/80G"), "{detail}");
 }
 
 #[test]

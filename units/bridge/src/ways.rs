@@ -220,6 +220,29 @@ impl Made {
             };
             return Err(Unfit(why).into());
         }
+        if seat["turn"].get("mend").is_some() {
+            if body.get("override") != seat["turn"].get("mend_override") {
+                return Err(Unfit(
+                    "its Ready names another override than the refused Ready".into(),
+                )
+                .into());
+            }
+            if let Some(branch) = seat["turn"].get("mend_branch")
+                && body.get("branch") != Some(branch)
+            {
+                return Err(Unfit(format!(
+                    "a mend Ready must name claimed branch {}",
+                    branch.as_str().unwrap_or_default()
+                ))
+                .into());
+            }
+            if let Some(head) = seat["turn"]["mend_head"].as_str()
+                && about.head.as_deref() != Some(head)
+            {
+                return Err(Unfit(format!("a mend Ready must keep head {head}")).into());
+            }
+            return Ok(None);
+        }
         let by = seat["turn"].get("override");
         if body.get("override") != by {
             return Err(Unfit("its Ready names another override than its turn".into()).into());
@@ -2199,6 +2222,7 @@ mod tests {
             note: Some((msg, 1)),
             owing: None,
             ready: None,
+            mend: None,
             again: false,
             rules,
             document: &document,
@@ -2244,6 +2268,7 @@ mod tests {
             note: Some((&m.replies[2], 1)),
             owing: None,
             ready: None,
+            mend: None,
             again: false,
             rules,
             document: &Value::Null,
@@ -2348,6 +2373,7 @@ mod tests {
                 note: Some((msg, 1)),
                 owing: None,
                 ready: None,
+                mend: None,
                 again: false,
                 rules,
                 document: &Value::Null,
@@ -2459,6 +2485,7 @@ mod tests {
             note: None,
             owing: None,
             ready: Some(&ready),
+            mend: None,
             again: false,
             rules: at.0,
             document: &document,

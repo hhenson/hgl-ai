@@ -65,11 +65,17 @@ impl Launcher {
     pub fn why(&self) -> Option<super::Why> {
         self.fenced().then_some(super::Why::Unproven)
     }
+    pub fn health_why(&self) -> Option<super::Why> {
+        self.why()
+    }
 
     /// An error while no command may start.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.fenced(), RECOVERY);
         Ok(())
+    }
+    pub fn recheck(&self) -> Result<()> {
+        self.check()
     }
 
     // Windows rolls use side-by-side programs. Pin this one until the

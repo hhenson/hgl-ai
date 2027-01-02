@@ -365,9 +365,13 @@ past their preparation. It keeps the file of each such run, `live/<run>` below
   hub can be away, and a result on it can be of another host that took the run over.
   Without a memory pool no run starts beside one of these, whatever the places. The new
   tester also writes that row from then on;
-- looks before each start of a run and of a step, and each second while such a run has
-  steps, whether the old tester lost one of its commands: a cap that ended without its
-  result. Then no test starts here either, as below. The step that finds it is refused;
+- looks before each start of a run and of a step, under the step pool gate before
+  discounting any dead ledger, and each second while earlier runs are held or a local cap
+  loss is pending, whether any tester lost one of its commands: a cap that ended without a
+  valid result or with a status mismatch. Where the saved cap result proves exit, recovery
+  clears the record while live runs keep `live/<run>`, and both testers resume without a
+  restart. Where nothing proves exit, all live testers block launches, retain claims and
+  report the required restart in `health`;
 - leaves each of them alone and serves its log. When the old tester lets one go, also by
   its death, the new one ends the commands that were left, frees the place, and ends the
   run or finishes its sends as after a restart. It also starts the retry of a gate that the

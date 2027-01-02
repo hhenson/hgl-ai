@@ -30,6 +30,21 @@ fn wakes(p: &Player) -> Vec<Message> {
         .collect()
 }
 
+fn wait_wakes(p: &Player) -> Vec<Message> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["rule"] == "wait-again").collect()
+}
+
+/// Advance past `wait_look_seconds` and publish the due `wait-again` wake.
+async fn wait_due(p: &Player, ctx: &Ctx) -> Message {
+    let before = wait_wakes(p).len();
+    p.clock.advance(RETRY);
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    let mut found = wait_wakes(p);
+    assert_eq!(found.len(), before + 1);
+    found.pop().unwrap()
+}
+
 /// The one wake that is due for the wait, and only that one.
 pub(super) async fn woken(p: &Player, ctx: &Ctx) -> Message {
     hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
@@ -243,7 +258,7 @@ async fn a_refused_cross_host_takeover_renews_the_consumed_wake() {
             json!({"step":"assign","account":"codex-b","model":"other","over":true}),
         );
         if cut {
-            p.hub.cut("evt.coordinator.decision", 0);
+            p.hub.cut("doc.coordinator.wait.task.hgl-ai.2385", 0);
         }
         let (result, ()) = tokio::join!(
             take(&ctx, &takeover),
@@ -253,15 +268,15 @@ async fn a_refused_cross_host_takeover_renews_the_consumed_wake() {
         assert!(why.contains("the mix gives no other on codex-b"), "{why}");
         assert_eq!(refusal(take(&ctx, &takeover).await), why);
         assert!(assigned(&p).is_empty());
-        let found = wakes(&p);
-        assert_eq!(found.len(), 2, "{cut}");
+        assert_eq!(wakes(&p).len(), 1, "{cut}");
 
         let answering = p.answer_requests(&unit).await;
+        let due = wait_due(&p, &ctx).await;
         for _ in 0..2 {
-            assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
+            assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
             assert_eq!(assigned(&p), [2385]);
         }
-        assert_eq!(wakes(&p).len(), 2);
+        assert_eq!(wakes(&p).len(), 1);
         assert_eq!(waits(&ctx).await, json!([]));
         assert!(answering.findings().is_empty());
     }
@@ -321,7 +336,7 @@ async fn refused_step(cut: Cut) {
     match cut {
         Cut::None => (),
         Cut::OperatorSave => p.hub.cut(POOL, 0),
-        Cut::OperatorWake => p.hub.cut("evt.coordinator.decision", 0),
+        Cut::OperatorWake => p.hub.cut("doc.coordinator.wait.task.hgl-ai.2385", 0),
         Cut::Successive => {
             // Stop with ov-1 saved, before its wake or the kit's record.
             let saved = p.hub.gate(row::SAVED);
@@ -337,7 +352,7 @@ async fn refused_step(cut: Cut) {
             let point = if matches!(cut, Cut::TimerSave) {
                 POOL
             } else {
-                "evt.coordinator.decision"
+                "doc.coordinator.steps"
             };
             p.hub.cut(point, 0);
             assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
@@ -384,13 +399,13 @@ async fn refused_step(cut: Cut) {
     let retried = matches!(cut, Cut::OperatorSave | Cut::TimerSave);
     assert_eq!(original.count(), 4 + usize::from(retried), "{cut:?}");
     assert_eq!(assigned(&p), Vec::<u64>::new());
-    let found = wakes(&p);
-    assert_eq!(found.len(), 2, "{cut:?}");
+    assert_eq!(wakes(&p).len(), 1, "{cut:?}");
+    let due = wait_due(&p, &ctx).await;
     for _ in 0..2 {
-        assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
         assert_eq!(assigned(&p), [2385], "{cut:?}");
     }
-    assert_eq!(wakes(&p).len(), 2);
+    assert_eq!(wakes(&p).len(), 1);
     assert_ne!(binds().last().unwrap().body["step"], bind["step"]);
     assert!(ready.findings().is_empty());
     assert_eq!(waits(&ctx).await, json!([]));
@@ -497,9 +512,6 @@ async fn a_stale_refusal_cannot_cancel_the_next_steps_only_retry() {
 async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
     let next = unanswered(p, ctx, &request("ov-2", 2385, assign())).await;
     assert_eq!(next["number"], 2);
-    let recovered = wakes(p);
-    assert_eq!(recovered.len(), 2);
-    assert_eq!(dispatch().handle(ctx, &recovered[1]).await, Handled::Done);
     assert!(assigned(p).is_empty());
     revise(p, "bridge.host-a", IMPL_DOC, |seat| {
         seat["voided"] = json!([1, 2]);
@@ -523,9 +535,7 @@ async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
         ready
     });
     assert_eq!(result, Handled::Done);
-    let found = wakes(p);
-    assert_eq!(found.len(), 3);
-    assert_eq!(dispatch().handle(ctx, &found[2]).await, Handled::Done);
+    assert_eq!(wakes(p).len(), 1);
     assert_eq!(assigned(p), [2385]);
     let events = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
     let parks: Vec<_> = events
@@ -654,7 +664,7 @@ async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
         p.hub.until(|_| bind_requests(&p).len() == 3).await;
         let third = bind_requests(&p).remove(2);
         voided(&p, &third.body).await;
-        p.hub.cut("evt.coordinator.decision", 0);
+        p.hub.cut("doc.coordinator.steps", 0);
         refuse(&p, &third).await;
     });
     let record = ctx
@@ -677,11 +687,8 @@ async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
     p.clock.advance(RETRY);
     let timer = watched(&p, &ctx, 1).await.remove(0);
     assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
-    let found = wakes(&p);
-    assert_eq!(found.len(), 2);
-    assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
     assert_eq!(assigned(&p), [2385]);
-    assert_eq!(wakes(&p).len(), 2);
+    assert_eq!(wakes(&p).len(), 1);
     assert!(ready.findings().is_empty());
 }
 

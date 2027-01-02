@@ -235,6 +235,8 @@ pub(super) struct Bound {
     /// meanwhile that are not here.
     aside: bool,
     pub(super) pending: VecDeque<Delivery>,
+    /// Wrong-branch Ready refusals waiting for a no-model mend turn.
+    pub(super) mends: VecDeque<Delivery>,
     verification: resume::Verification,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
@@ -322,6 +324,12 @@ fn unsettled(value: &Value, id: &Value) -> bool {
     !list(value, "turns")
         .iter()
         .any(|t| t["body"]["id"] == *id && t["published"] == true)
+}
+
+/// Replace a held mend delivery with its redelivery without acking or naking the old handle.
+fn replace_mend(held: &mut Delivery, d: Delivery) {
+    // Dropped, the old handle would have the hub give the refusal again at once.
+    std::mem::replace(held, d).into_acker().superseded();
 }
 
 /// Whether a turn could run under the worker's binding in force. A pin
@@ -968,6 +976,7 @@ impl Bound {
             owed: Default::default(),
             aside: false,
             pending: VecDeque::new(),
+            mends: VecDeque::new(),
             verification: Default::default(),
             known: Default::default(),
             wrong: None,
@@ -1008,6 +1017,7 @@ impl Bound {
         !self.verifying()
             && !self.notes_wait(now)
             && !self.unresolved()
+            && self.mends.is_empty()
             && ways::readies(&self.seen).is_none()
     }
 
@@ -1048,7 +1058,7 @@ impl Bound {
             // Each host's durable has its own copy of a note: this one's is
             // acknowledged here, once the turn's end is out.
             || !self.settling.is_empty()
-            || (here && !self.pending.is_empty())
+            || (here && (!self.pending.is_empty() || !self.mends.is_empty()))
             || (self.lock.is_some() && self.unresolved())
             || concerns(&self.seen, self.worker(), host)
     }
@@ -1092,12 +1102,27 @@ impl Bound {
             && self.inbox.is_none()
             && self.running.is_none()
             && self.pending.is_empty()
+            && self.mends.is_empty()
             && self.settling.is_empty()
             && self.chore != chores::Chore::Runs
             && !self.unresolved()
         {
             self.lock = None;
         }
+    }
+
+    /// Take a mend refusal for this worker: ack only when cleared, over, or already published;
+    /// hold in `settling` while active or awaiting publication; otherwise queue in `mends`.
+    async fn accept_mend(&mut self, d: Delivery, refusal_id: &Value) {
+        if self.cleared() || ways::over(&self.seen) || mend::settled(&self.seen, refusal_id) {
+            let _ = d.ack().await;
+            return;
+        }
+        if let Some(turn_id) = mend::pending_turn(&self.seen, refusal_id) {
+            self.settling.push((Some(turn_id), d));
+            return;
+        }
+        self.mends.push_back(d);
     }
 
     /// Set the seat aside after a failed step: the next beat opens it again. It
@@ -1470,6 +1495,9 @@ impl Bound {
         for d in self.pending.drain(..) {
             d.nak(std::time::Duration::ZERO).await?;
         }
+        for d in self.mends.drain(..) {
+            d.ack().await?;
+        }
         if self.inbox.take().is_some() {
             self.replays.abort_all();
             self.said = Value::Null;
@@ -1533,8 +1561,10 @@ impl Bound {
         for d in self
             .pending
             .iter()
+            .chain(self.mends.iter())
             .chain(self.settling.iter().map(|(_, d)| d))
             .chain(self.running.as_ref().and_then(|r| r.delivery.as_ref()))
+            .chain(self.running.as_ref().and_then(|r| r.mend.as_ref()))
         {
             d.in_progress().await?;
         }
@@ -1564,6 +1594,7 @@ impl Bound {
             || self.running.is_some()
             || !self.settling.is_empty()
             || !self.pending.is_empty()
+            || !self.mends.is_empty()
             || self.owed.out(bus.hub.clock().now())
         {
             return Ok(());
@@ -1643,13 +1674,18 @@ impl Bound {
         self.reports.clear();
         self.inbox = None;
         let settling = self.settling.drain(..).map(|(_, d)| d);
-        self.pending.drain(..).chain(settling).collect()
+        self.pending
+            .drain(..)
+            .chain(self.mends.drain(..))
+            .chain(settling)
+            .collect()
     }
 
     /// The same with that of the running turn: every delivery that is held.
     pub fn give_up(&mut self) -> Vec<Delivery> {
         let mut held = self.close();
         held.extend(self.running.as_mut().and_then(|r| r.delivery.take()));
+        held.extend(self.running.as_mut().and_then(|r| r.mend.take()));
         held
     }
 
@@ -1758,7 +1794,8 @@ impl Bound {
         }
         let run = self.running.take().unwrap();
         let undo = self.done.take().and_then(|out| out.unstarted);
-        let open = matches!(decided, Ok(true)) && undo.is_some_and(|undo| !undo.notes.is_empty());
+        let unstarted = matches!(decided, Ok(true)) && undo.is_some();
+        let open = unstarted && undo.as_ref().is_some_and(|undo| !undo.notes.is_empty());
         self.activity.turn_ended(bus.hub.clock().now());
         // The note's end is durable, so a copy that comes again is only acked,
         // once the end is out: a bind's displacement may not be yet. It is
@@ -1767,6 +1804,13 @@ impl Bound {
         if let Some(d) = run.delivery {
             if open {
                 held::queue(&mut self.pending, d);
+            } else {
+                self.settling.push((Some(json!(run.id)), d));
+            }
+        }
+        if let Some(d) = run.mend {
+            if unstarted {
+                self.mends.push_front(d);
             } else {
                 self.settling.push((Some(json!(run.id)), d));
             }
@@ -1799,6 +1843,11 @@ impl Bound {
                 } else {
                     i += 1;
                 }
+            }
+        }
+        if self.cleared() || ways::over(&self.seen) {
+            for d in self.mends.drain(..) {
+                d.ack().await?;
             }
         }
         Ok(())
@@ -1888,8 +1937,19 @@ impl Bound {
             && tree == Tree::Free
             && !self.over()
             && self.seen.get("closing").is_none();
+        let mut mends = !self.mends.is_empty()
+            && tree == Tree::Free
+            && !ways::over(&self.seen)
+            && !owes
+            && !closing
+            && list(&self.seen, "asks")
+                .iter()
+                .all(|a| !dispatch::waiting(a));
+        if mends && follow::blocked(bus, &self.seat, None).await? {
+            mends = false;
+        }
         if (cut && self.seen["turn"]["round"] != true)
-            || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none())
+            || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none() && !mends)
         {
             return Ok(());
         }
@@ -1934,6 +1994,7 @@ impl Bound {
                 note: None,
                 owing: debt,
                 ready,
+                mend: None,
                 again: false,
                 rules,
                 document: &state.rules,
@@ -1971,6 +2032,7 @@ impl Bound {
                 note: Some((&msg, 1)),
                 owing: None,
                 ready: None,
+                mend: None,
                 again: true,
                 rules,
                 document: &state.rules,
@@ -1992,8 +2054,83 @@ impl Bound {
             }
             return self.look(bus).await;
         }
+        if !held && mends {
+            while let Some(d) = self.mends.front() {
+                let Ok(msg) = &d.message else {
+                    self.mends.pop_front().unwrap().ack().await?;
+                    continue;
+                };
+                let prepared = match mend::prepare(bus, &self.seen, msg).await? {
+                    mend::Prepared::Ready(order) => order,
+                    mend::Prepared::Pending(turn_id) => {
+                        let d = self.mends.pop_front().unwrap();
+                        self.settling.push((Some(turn_id), d));
+                        continue;
+                    }
+                    mend::Prepared::Drop(why) => {
+                        tracing::debug!(
+                            "{}: skipping refused Ready {}: {why}",
+                            self.name,
+                            msg.env.id
+                        );
+                        self.mends.pop_front().unwrap().ack().await?;
+                        continue;
+                    }
+                };
+                let order = work::Order {
+                    cfg: &cfg,
+                    value: &self.seen,
+                    control: None,
+                    note: None,
+                    owing: None,
+                    ready: None,
+                    mend: Some(&prepared),
+                    again: false,
+                    rules,
+                    document: &state.rules,
+                };
+                let Some(mut job) = order.job(bus).await? else {
+                    break;
+                };
+                if !self.verification.ready(bus, opts, state, self.at, &job)? {
+                    return Ok(());
+                }
+                let Some(held) = admission.hold(bus).await else {
+                    return Ok(());
+                };
+                if follow::blocked(bus, &self.seat, None).await? {
+                    break;
+                }
+                job.tree = held.tree.clone();
+                let begun =
+                    work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?;
+                drop(held);
+                if matches!(begun, work::Begun::Started) {
+                    let (doc, name) = (self.doc.clone(), self.name.clone());
+                    let job = (job.id.clone(), job);
+                    let mut run = work::run(bus, opts, cfg, doc, job, name, turns);
+                    run.mend = self.mends.pop_front();
+                    self.running = Some(run);
+                    return self.look(bus).await;
+                }
+                self.look(bus).await?;
+                if !self.serves(host)
+                    || self.over()
+                    || self.seen.get("closing").is_some()
+                    || self.seen.get("turn").is_some()
+                    || self.awaits()
+                {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        if !notes {
+            return Ok(());
+        }
         let journal = dispatch::journal(bus, &seat::document(&self.name), &self.seen).await?;
         let owing = bindings::owing(&self.seen, host).last();
+        let owes = owing.is_some();
         let (barred, account) = match state.admit(&cfg, &seat::task(&self.seat), now) {
             Ok(account) => (false, account),
             Err(_) => (true, state.logins.account(&cfg)),
@@ -2035,6 +2172,7 @@ impl Bound {
                 note: Some((msg, delivered)),
                 owing: if last { None } else { owing },
                 ready: None,
+                mend: None,
                 again: false,
                 rules,
                 document: &state.rules,
@@ -3088,6 +3226,101 @@ impl Bridge {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn on_refused(&mut self, d: Delivery) {
+        let Ok(msg) = &d.message else {
+            let _ = d.ack().await;
+            return;
+        };
+        let Some(target) = mend::target(&self.bus, msg) else {
+            let _ = d.ack().await;
+            return;
+        };
+        if let Some(old) = self
+            .unrouted_mends
+            .iter_mut()
+            .find(|old| old.place() == d.place())
+        {
+            replace_mend(old, d);
+            return;
+        }
+        let host = self.opts.host.clone();
+        let refusal_id = json!(target.refusal_id);
+        if let Some(bound) = self.bound.get_mut(&target.key) {
+            if let Some(old) = bound.mends.iter_mut().find(|old| old.place() == d.place()) {
+                replace_mend(old, d);
+                return;
+            }
+            if let Some(old) = bound
+                .running
+                .as_mut()
+                .and_then(|r| r.mend.as_mut())
+                .filter(|old| old.place() == d.place())
+            {
+                replace_mend(old, d);
+                return;
+            }
+            if let Some((_, old)) = bound
+                .settling
+                .iter_mut()
+                .find(|(_, old)| old.place() == d.place())
+            {
+                replace_mend(old, d);
+                if let Err(error) = bound.ack_settled(&self.bus).await {
+                    tracing::warn!("ack of a redelivered refused Ready: {error}");
+                }
+                return;
+            }
+            if bound.here(&host) {
+                bound.accept_mend(d, &refusal_id).await;
+                return;
+            }
+        }
+        match self.bus.hub.doc_get(&seat::document(&target.key)).await {
+            Ok(Some(doc))
+                if (bindings::host(&doc.value) == Some(host.as_str())
+                    || (concerns(&doc.value, true, &host)
+                        && mend::pending_turn(&doc.value, &refusal_id).is_some()))
+                    && !ways::over(&doc.value)
+                    && !mend::settled(&doc.value, &refusal_id) =>
+            {
+                self.track(&target.key).await;
+                if let Some(bound) = self.bound.get_mut(&target.key) {
+                    if bound.here(&host) {
+                        bound.accept_mend(d, &refusal_id).await;
+                    } else if let Some(turn_id) = mend::pending_turn(&bound.seen, &refusal_id) {
+                        bound.settling.push((Some(turn_id), d));
+                    } else {
+                        self.unrouted_mends.push_back(d);
+                    }
+                } else {
+                    self.unrouted_mends.push_back(d);
+                }
+            }
+            Ok(_) => {
+                let _ = d.ack().await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "could not route refused Ready {} for {}: {error:#}",
+                    target.refusal_id,
+                    target.key
+                );
+                self.unrouted_mends.push_back(d);
+            }
+        }
+    }
+
+    pub(super) async fn route_mends(&mut self) {
+        for d in std::mem::take(&mut self.unrouted_mends) {
+            self.on_refused(d).await;
+        }
+        for d in &self.unrouted_mends {
+            if let Err(error) = d.in_progress().await {
+                tracing::warn!("could not extend refused Ready delivery: {error:#}");
+            }
+        }
     }
 
     pub(super) async fn reconcile_bound(
@@ -4685,5 +4918,441 @@ mod tests {
                 assert_eq!(drops[0].get("sender").is_none(), gone, "{first}");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mend_deliveries_keep_lock_extend_progress_and_supersede_redeliveries() {
+        use futures::StreamExt;
+        use kit::hub::memory::Ev;
+        let dir = tempfile::tempdir().unwrap();
+        let (bus, _, hub) = Bus::test_hub();
+        let host = bus.host().unwrap().to_owned();
+        let name = "worker.impl.demo.12";
+        let key = seat::document(name);
+        let seat_doc = json!({
+            "seat": seat::parts(name).unwrap(),
+            "repo": "demo",
+            "issue": 12,
+            "bindings": [{"number": 1, "host": host, "account": "login", "model": "model-a"}],
+            "turns": []
+        });
+        let rev = bus.hub.doc_create(&key, seat_doc.clone()).await.unwrap();
+        let forge = hub.connect("forge");
+        let refusal_draft = |id: &str| {
+            Draft::new(
+                "evt.forge.refused",
+                json!({
+                    "ready": "ready-1",
+                    "cause": "branch",
+                    "expected_branch": "v3/q12-task",
+                    "to": "worker",
+                    "line": "wrong branch"
+                }),
+            )
+            .id(id)
+            .about(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                head: Some("7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b".into()),
+                ..Default::default()
+            })
+        };
+        let mut inbox = bus
+            .hub
+            .consume("refused-ready", &[mend::REFUSED.to_owned()])
+            .await
+            .unwrap();
+        let place = forge
+            .publish(refusal_draft("ref-hb-1"))
+            .await
+            .unwrap()
+            .place;
+        let d1 = inbox.next().await.unwrap().unwrap();
+        assert_eq!(d1.place(), &place);
+
+        // Finding 3: held mend keeps the seat in `kept()` and holds the seat lock across `loosen()`.
+        let opts: Options = serde_json::from_value(json!({
+            "host": host,
+            "roles": "roles",
+            "data_dir": dir.path()
+        }))
+        .unwrap();
+        let mut worker = Bound::open(&bus, name, seat_doc.clone(), rev);
+        assert!(worker.hold(&bus, &opts).unwrap());
+        assert!(worker.lock.is_some());
+        worker.mends.push_back(d1);
+        assert!(worker.kept(&host));
+        worker.loosen();
+        assert!(worker.lock.is_some());
+
+        // Finding 2: `Bound::beat` extends `in_progress()` for `mends`.
+        let before = hub.progress_count(&place);
+        worker.beat(&bus, &Tuning::default()).await.unwrap();
+        assert_eq!(hub.progress_count(&place), before + 1);
+
+        // Finding 2: `Bridge::on_refused` supersedes redeliveries in `mends` without ack/nak.
+        let boot = service::Boot::new(bus.hub.clock().now(), None);
+        let mut bridge = service::tests::empty_bridge(bus.clone(), opts, boot).await;
+        bridge.bound.insert(name.into(), worker);
+        hub.redeliver(&place);
+        let d2 = inbox.next().await.unwrap().unwrap();
+        assert_eq!(d2.place(), &place);
+        bridge.on_refused(d2).await;
+        assert!(hub.events(&place).is_empty(), "{:?}", hub.events(&place));
+
+        // Finding 2: `Bound::beat` extends `in_progress()` for `running.mend`, and redelivery
+        // while in `running.mend` supersedes without ack/nak.
+        let (tx, _rx) = mpsc::channel(1);
+        let w = bridge.bound.get_mut(name).unwrap();
+        let held = w.mends.pop_front().unwrap();
+        let mut run = RunningTurn::played("turn-mend-1", tx);
+        run.mend = Some(held);
+        w.running = Some(run);
+        let run_before = hub.progress_count(&place);
+        w.beat(&bus, &Tuning::default()).await.unwrap();
+        assert_eq!(hub.progress_count(&place), run_before + 1);
+        hub.redeliver(&place);
+        let d_run = inbox.next().await.unwrap().unwrap();
+        bridge.on_refused(d_run).await;
+        assert!(hub.events(&place).is_empty(), "{:?}", hub.events(&place));
+
+        // Redelivery while unpublished end exists in `turns` moves into `settling` without acking,
+        // and only acks once `published == true`.
+        let w = bridge.bound.get_mut(name).unwrap();
+        let running = w.running.take().unwrap();
+        running.mend.unwrap().into_acker().superseded();
+        w.maintenance = Maintenance::Beat;
+        w.loosen();
+        assert!(w.lock.is_none());
+        w.seen["turns"] = json!([{
+            "id": "end-1",
+            "body": {"id": "turn-mend-1", "mend": "ref-hb-1"},
+            "published": false
+        }]);
+        hub.redeliver(&place);
+        let d3 = inbox.next().await.unwrap().unwrap();
+        bridge.on_refused(d3).await;
+        assert!(hub.events(&place).is_empty(), "{:?}", hub.events(&place));
+        assert_eq!(bridge.bound[name].settling.len(), 1);
+        assert_eq!(bridge.bound[name].settling[0].0, Some(json!("turn-mend-1")));
+
+        // Redelivery while already in `settling` replaces handle via superseded(), still no ack.
+        hub.redeliver(&place);
+        let d4 = inbox.next().await.unwrap().unwrap();
+        bridge.on_refused(d4).await;
+        assert!(hub.events(&place).is_empty(), "{:?}", hub.events(&place));
+
+        // Once `published == true`, `ack_settled` acks it.
+        let w = bridge.bound.get_mut(name).unwrap();
+        w.seen["turns"][0]["published"] = json!(true);
+        w.ack_settled(&bus).await.unwrap();
+        assert!(w.settling.is_empty());
+        assert_eq!(hub.events(&place), vec![Ev::Ack]);
+
+        // Finding 2: `route_mends` extends `in_progress()` on `unrouted_mends`, and redelivery
+        // while in `unrouted_mends` supersedes cleanly without ack/nak.
+        let place_u = forge
+            .publish(refusal_draft("ref-unrouted-1"))
+            .await
+            .unwrap()
+            .place;
+        let u1 = inbox.next().await.unwrap().unwrap();
+        bridge.bound.clear();
+        bridge.unrouted_mends.push_back(u1);
+        hub.redeliver(&place_u);
+        let u2 = inbox.next().await.unwrap().unwrap();
+        bridge.on_refused(u2).await;
+        assert!(
+            hub.events(&place_u).is_empty(),
+            "{:?}",
+            hub.events(&place_u)
+        );
+        // Make `track()` refuse the seat doc (invalid contract) so `route_mends` keeps it
+        // in `unrouted_mends` and extends its `in_progress()` heartbeat.
+        let bad_rev = bus.hub.doc_get(&key).await.unwrap().unwrap().revision;
+        let mut bad_doc = seat_doc.clone();
+        bad_doc["repo"] = json!(123);
+        bus.hub.doc_update(&key, bad_doc, bad_rev).await.unwrap();
+        let u_before = hub.progress_count(&place_u);
+        bridge.route_mends().await;
+        assert_eq!(bridge.unrouted_mends.len(), 1);
+        assert_eq!(hub.progress_count(&place_u), u_before + 1);
+        assert!(
+            hub.events(&place_u).is_empty(),
+            "{:?}",
+            hub.events(&place_u)
+        );
+        bridge
+            .unrouted_mends
+            .pop_front()
+            .unwrap()
+            .ack()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_mend_does_not_starve_pending_notes_on_ask_debt_closing_or_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bus, state_hub, hub) = Bus::test_hub();
+        let host = bus.host().unwrap().to_owned();
+        let name = "worker.impl.demo.12";
+        let seat = seat::parts(name).unwrap();
+        let key = seat::document(name);
+        let head = "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b";
+        state_hub
+            .doc_create(
+                "doc.state.thread.demo.12",
+                json!({
+                    "repo": "demo",
+                    "issue": 12,
+                    "folded": {"id": "fold-1", "place": 1},
+                    "issue_text": {
+                        "title": "Fix branch mend",
+                        "body": "Body",
+                        "author": "user",
+                        "at": "2027-01-02T09:00:00Z"
+                    },
+                    "comments": []
+                }),
+            )
+            .await
+            .unwrap();
+        let base_doc = json!({
+            "seat": seat,
+            "repo": "demo",
+            "issue": 12,
+            "bindings": [{"number": 1, "host": host, "account": "login", "model": "model-a"}],
+            "turns": []
+        });
+        let rules = json!({
+            "accounts": {"login": {"host": host, "runtime": "codex", "user": "worker"}},
+            "models": {"model-a": {"family": "gpt"}},
+            "mix": [{"role": "impl", "class": "standard", "models": [{"model": "model-a", "accounts": ["login"]}]}]
+        });
+        let rules_rev = hub
+            .connect("rules")
+            .doc_create(RULES, rules.clone())
+            .await
+            .unwrap();
+        let state = RunState {
+            rules,
+            revision: rules_rev.0,
+            ..Default::default()
+        };
+        state
+            .logins
+            .allow_for_test("login", "codex", "worker", bus.hub.clock().now());
+        let mut opts: Options = serde_json::from_value(json!({
+            "host": host,
+            "roles": "roles",
+            "data_dir": dir.path()
+        }))
+        .unwrap();
+        opts.played_command = Some(Arc::new(|_, _| Err(std::io::ErrorKind::NotFound.into())));
+        let refusal_msg = || {
+            let env = json!({
+                "id": "ref-starve-1",
+                "kind": "evt.forge.refused",
+                "v": 1,
+                "time": "20270102T100000Z",
+                "sender": "forge",
+                "about": {"repo": "demo", "issue": 12, "head": head}
+            });
+            let body = json!({
+                "ready": "ready-1",
+                "cause": "branch",
+                "expected_branch": "v3/q12-task",
+                "to": "worker",
+                "line": "wrong branch"
+            });
+            let bytes = serde_json::to_vec(&json!({"env": env, "body": body})).unwrap();
+            Message::decode(&bytes, kit::Place::new("events", 1)).unwrap()
+        };
+        let mut rev = bus.hub.doc_create(&key, base_doc.clone()).await.unwrap();
+
+        let run_case =
+            |label: &'static str, doc: Value, rev: Revision, msg: Message, judge: bool| {
+                let bus = bus.clone();
+                let key = key.clone();
+                let state = &state;
+                let opts = &opts;
+                let refusal = refusal_msg();
+                async move {
+                    let mut worker = Bound::open(&bus, name, doc, rev);
+                    worker.inbox = Some(
+                        bus.hub
+                            .consume(&format!("test-{label}"), &["note.none".to_owned()])
+                            .await
+                            .unwrap(),
+                    );
+                    worker.pending.push_back(Delivery::detached(msg));
+                    worker.mends.push_back(Delivery::detached(refusal));
+                    if judge {
+                        assert!(worker.judge_until(&bus, None).await, "{label}");
+                        assert!(!worker.awaits(), "{label}");
+                    }
+                    let mut turns = Turns::new();
+                    let admission = Admission::default();
+                    worker
+                        .start_next(&bus, state, opts, &mut turns, Tree::Free, &admission)
+                        .await
+                        .unwrap();
+                    let run = worker
+                        .running
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{label}: pending note should start"));
+                    assert!(run.delivery.is_some(), "{label}");
+                    assert!(run.mend.is_none(), "{label}");
+                    assert_eq!(worker.mends.len(), 1, "{label}");
+                    bus.hub.doc_get(&key).await.unwrap().unwrap().revision
+                }
+            };
+
+        // Case 1: waiting ask judged in `ended` + reply note in `pending` + queued mend.
+        const BUILD: &str = "20270102-000000-aaaaaa";
+        let (ask_row, summary, record) = scripted::build(&json!(seat), "ask-1", BUILD);
+        hub.connect("builder.build-a")
+            .doc_create(&format!("doc.builder.build.{BUILD}"), record)
+            .await
+            .unwrap();
+        let mut ask_doc = base_doc.clone();
+        ask_doc["asks"] = json!([ask_row]);
+        rev = bus
+            .hub
+            .doc_update(&key, ask_doc.clone(), rev)
+            .await
+            .unwrap();
+        let reply = Message::decode(
+            &serde_json::to_vec(&json!({
+                "env": {
+                    "id": "reply-ask-1",
+                    "kind": "note.build",
+                    "v": 1,
+                    "time": "20270102T100000Z",
+                    "sender": "builder",
+                    "to_parts": seat,
+                    "about": {"repo": "demo", "issue": 12, "ask": "ask-1"}
+                },
+                "body": summary
+            }))
+            .unwrap(),
+            kit::Place::new("notes", 1),
+        )
+        .unwrap();
+        rev = run_case("ask", ask_doc, rev, reply, true).await;
+
+        // Case 2: already-attempted unpaid debt (`owes && debt.is_none()`) + pending note + queued mend.
+        let now_str = utc_stamp(bus.hub.clock().now());
+        let mut owed_doc = base_doc.clone();
+        let mut owed_body = json!({
+            "id": format!("{now_str}-owed"),
+            "phase": "ended",
+            "started_at": now_str,
+            "ended_at": now_str,
+            "duration_ms": 0,
+            "notes": [],
+            "seat": seat,
+            "role": "implementor",
+            "task": {"repo": "demo", "issue": 12},
+            "binding": 1,
+            "host": host,
+            "family": "gpt",
+            "can_write": true,
+            "outcome": "clean",
+            "end_head": head,
+            "forge_has": false,
+            "owed_host": host
+        });
+        let mut try_body = owed_body.clone();
+        try_body["id"] = json!(format!("{now_str}-try"));
+        try_body["phase"] = json!("failed");
+        try_body["family"] = Value::Null;
+        try_body["can_write"] = json!(false);
+        try_body["outcome"] = json!("failed");
+        try_body["from_turn"] = json!("end-owed");
+        try_body["ending"] = json!({"kind": "crashed", "why": "origin down"});
+        for k in ["duration_ms", "end_head", "forge_has", "owed_host"] {
+            try_body.as_object_mut().unwrap().remove(k);
+        }
+        owed_body["runtime"] = json!("codex");
+        owed_doc["turns"] = json!([
+            {
+                "id": "end-owed",
+                "model_ran": true,
+                "published": true,
+                "body": owed_body,
+                "owed": {"host": host, "committed": head}
+            },
+            {
+                "id": "end-try",
+                "model_ran": false,
+                "published": true,
+                "body": try_body
+            }
+        ]);
+        rev = bus
+            .hub
+            .doc_update(&key, owed_doc.clone(), rev)
+            .await
+            .unwrap();
+        rev = run_case("owed", owed_doc, rev, note("work-owed"), false).await;
+
+        // Case 3: `follow::blocked` + pending conflict note + queued mend -> falls through to pending note.
+        rev = bus
+            .hub
+            .doc_update(&key, base_doc.clone(), rev)
+            .await
+            .unwrap();
+        hub.connect("coordinator")
+            .send_note_to(
+                &seat,
+                Draft::new("note.assign", json!({"text": "resolve conflict"}))
+                    .id("follow-conflict-1"),
+            )
+            .await
+            .unwrap();
+        let follow_key = "doc.bridge.follow.demo.40";
+        let f_rev = bus
+            .hub
+            .doc_create(
+                follow_key,
+                json!({
+                    "issue": 12,
+                    "head": head,
+                    "main": head,
+                    "priority": ["follow-conflict-1"]
+                }),
+            )
+            .await
+            .unwrap();
+        let follow_msg = bus.hub.fetch("follow-conflict-1").await.unwrap().unwrap();
+        rev = run_case("follow", base_doc.clone(), rev, follow_msg, false).await;
+        bus.hub.doc_delete(follow_key, f_rev).await.unwrap();
+
+        // Case 4: closing note in `pending` + queued mend.
+        rev = bus
+            .hub
+            .doc_update(&key, base_doc.clone(), rev)
+            .await
+            .unwrap();
+        let close_msg = Message::decode(
+            &serde_json::to_vec(&json!({
+                "env": {
+                    "id": "close-1",
+                    "kind": "note.closed",
+                    "v": 1,
+                    "time": "20270102T100000Z",
+                    "sender": "coordinator",
+                    "to_parts": seat,
+                    "about": {"repo": "demo", "issue": 12}
+                },
+                "body": {"reason": "closed"}
+            }))
+            .unwrap(),
+            kit::Place::new("notes", 2),
+        )
+        .unwrap();
+        let _ = run_case("close", base_doc, rev, close_msg, false).await;
     }
 }

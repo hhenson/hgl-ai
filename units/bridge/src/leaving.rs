@@ -124,6 +124,7 @@ impl Bridge {
         for bound in self.bound.values_mut() {
             held.extend(bound.close());
         }
+        held.extend(self.unrouted_mends.drain(..));
         return_notes(held, self.state.tuning.return_after()).await;
         self.release_idle().await;
     }

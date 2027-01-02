@@ -4541,9 +4541,15 @@ fn cap_health_cli_matches_health_v1_contract() {
         assert!(detail.contains(expected), "{expected}: {detail}");
     }
     assert!(checks.iter().any(|c| c["name"] == "method"));
+    assert!(checks.iter().any(|c| c["name"] == "shares"));
     #[cfg(target_os = "linux")]
-    for name in ["landlock", "seccomp", "sockets"] {
-        assert!(checks.iter().any(|c| c["name"] == name), "missing {name}");
+    {
+        for name in ["landlock", "seccomp", "sockets"] {
+            assert!(checks.iter().any(|c| c["name"] == name), "missing {name}");
+        }
+        let shares_detail = find("shares")["detail"].as_str().unwrap();
+        assert!(shares_detail.contains("size="), "{shares_detail}");
+        assert!(shares_detail.contains("held="), "{shares_detail}");
     }
     #[cfg(target_os = "macos")]
     assert!(checks.iter().any(|c| c["name"] == "seatbelt"));

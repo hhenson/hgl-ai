@@ -380,6 +380,26 @@ impl Shown {
         self.1.notified().await;
     }
 
+    #[cfg(test)]
+    pub(super) fn allow_for_test(&self, name: &str, runtime: &str, user: &str, now: Time) {
+        let mut seen = Seen::new(
+            &Login {
+                runtime: runtime.into(),
+                user: user.into(),
+                login_dir: false,
+            },
+            true,
+        );
+        let at = utc_stamp(now);
+        seen.found = Some(json!({
+            "signed_in": true,
+            "observed_at": at,
+            "collected_at": at,
+            "buckets": [{"scope": "all", "used_pct": 10.0}]
+        }));
+        self.0.lock().unwrap().insert(name.into(), seen);
+    }
+
     /// Whether a model may start now under the login of a turn's binding, and
     /// the vendor account fingerprint from that reading when it may (hgl-ai#5247).
     /// `Ok(None)` is a role that runs no model (no `family`).

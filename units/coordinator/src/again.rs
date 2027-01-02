@@ -632,6 +632,12 @@ impl RetryLists {
             .min_by_key(|r| (!r.fault, r.at))
             .cloned()
     }
+
+    /// Whether `task` has any entry in the four retry lists (whose own
+    /// watchers wake it).
+    pub(crate) fn lists(&self, task: &Task) -> bool {
+        self.entries.contains_key(task)
+    }
 }
 
 /// Whether the list has an entry of this task, and whether it is a route fault.

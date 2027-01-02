@@ -18,7 +18,7 @@ use super::names::SandboxAdmission;
 use super::names::{Files, Name, Names};
 #[cfg(target_os = "linux")]
 use super::names::{OLD_PREFIX, PREFIX, Sockets, parse_sockets_with_legacy};
-use super::room::{Settings, Wait, room, sum, tenths, within_total};
+use super::room::{Count, Hold, Settings, SharesSummary, Wait, room, sum, tenths, within_total};
 #[cfg(any(target_os = "macos", test))]
 use super::settings::SharesDir;
 #[cfg(target_os = "linux")]
@@ -217,10 +217,31 @@ pub(crate) fn preview_nested(
     share: Option<&str>,
     slice: Option<&str>,
 ) -> io::Result<PreviewNested> {
-    preview_nested_with(share, slice, || {
-        let table = std::fs::read("/proc/net/unix")?;
-        Ok(parse_sockets_with_legacy(&table, PREFIX, OLD_PREFIX))
-    })
+    preview_nested_with(share, slice, read_shares_linux)
+}
+
+/// Read live share names on Linux without acquiring `gate` or binding any socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_shares_linux() -> io::Result<Vec<String>> {
+    let table = std::fs::read("/proc/net/unix")?;
+    Ok(parse_sockets_with_legacy(&table, PREFIX, OLD_PREFIX))
+}
+
+/// Read live share names from a lock-file directory without acquiring `gate` or removing
+/// stale files.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn read_shares_in(dir: &Path) -> io::Result<Vec<String>> {
+    Files::new(dir).list_readonly()
+}
+
+/// Parse raw share names and compute both `size` and `held` sums for `cap health`.
+pub(crate) fn summarize_share_names(
+    names: Vec<String>,
+    settings: &Settings,
+    ram: Option<u64>,
+) -> io::Result<SharesSummary> {
+    let all = entries(names)?;
+    Ok(SharesSummary::from_entries(&all, settings, ram))
 }
 
 /// Inspect whether this process is nested in a live outer cap in lock-file directory `dir`
@@ -479,13 +500,17 @@ impl Host {
             let (now, settings) = ((self.now)(), self.settings.get());
             if waiting.due(now, true, settings.report_every) {
                 let expected = expected_bytes(ask, &settings);
+                let total = match settings.count {
+                    Count::Size => settings.total,
+                    Count::Held => settings.effective_total(self.ram),
+                };
                 waiting.say(
                     now,
                     WaitNotice {
                         why: WaitWhy::Check,
                         ask: expected,
                         counted: 0,
-                        total: settings.total,
+                        total,
                         available: 0,
                         ahead: 0,
                         waited_ms: 0,
@@ -616,23 +641,64 @@ impl Host {
             n: next(),
             since: start,
         };
-        let mut queued = None;
+        let mut queued: Option<(Name, u64)> = None;
         let mut waited = false;
         let mut waiting = Waiting::new(start, reporter);
+        let mut alone_since: Option<u64> = None;
+        let mut alone_key = (
+            initial_settings.count,
+            initial_settings.reserve,
+            initial_settings.alone_percent,
+            entry.expect,
+        );
         loop {
             let settings = self.settings.get();
             entry.expect = expected_bytes(ask, &settings);
-            let never = if settings.counted(bytes) > settings.total {
-                let total = format_size(settings.total);
-                let by = settings.sum_of();
-                Some(format!("all caps together have {total} ({by})"))
-            } else if settings.needs(bytes) > self.ram {
-                let (needed, ram) = (settings.needed(bytes), tenths(self.ram, false));
-                Some(format!("it needs {needed} and the host has {ram}"))
-            } else {
-                None
+            let next_key = (
+                settings.count,
+                settings.reserve,
+                settings.alone_percent,
+                entry.expect,
+            );
+            if next_key != alone_key {
+                alone_since = None;
+                alone_key = next_key;
+            }
+            let never = match settings.count {
+                Count::Size => {
+                    if settings.counted(bytes) > settings.total {
+                        let total = format_size(settings.total);
+                        let by = settings.sum_of();
+                        Some(format!("all caps together have {total} ({by})"))
+                    } else if settings.needs(bytes) > self.ram {
+                        let (needed, ram) = (settings.needed(bytes), tenths(self.ram, false));
+                        Some(format!("it needs {needed} and the host has {ram}"))
+                    } else {
+                        None
+                    }
+                }
+                Count::Held => {
+                    let ram_usable = self.ram.saturating_sub(settings.reserve);
+                    if entry.expect > settings.total {
+                        let total = format_size(settings.total);
+                        Some(format!(
+                            "it expects {} and all caps together have {total} (cap.total_gib)",
+                            tenths(entry.expect, true)
+                        ))
+                    } else if entry.expect > ram_usable {
+                        Some(format!(
+                            "it expects {} and host RAM less {} cap.reserve_gib is {}",
+                            tenths(entry.expect, true),
+                            format_size(settings.reserve),
+                            tenths(ram_usable, false)
+                        ))
+                    } else {
+                        None
+                    }
+                }
             };
             if let Some(why) = never {
+                drop(queued.take());
                 let size = format_size(bytes);
                 let waited_ms = if waited {
                     (self.now)().saturating_sub(start)
@@ -669,8 +735,40 @@ impl Host {
                     waited_ms,
                 });
             }
-            if patient && queued.is_none() {
-                queued = Some(self.names.bind(&entry.name()).map_err(AdmitError::Error)?);
+            match &why {
+                Wait::Memory { alone: true, .. } => {
+                    let since = *alone_since.get_or_insert(now);
+                    let elapsed = Duration::from_millis(now.saturating_sub(since));
+                    if elapsed >= settings.alone_wait {
+                        drop(queued.take());
+                        let waited_ms = now.saturating_sub(start);
+                        return Err(AdmitError::Refused {
+                            why: format!(
+                                "waited {} alone on the host without enough available memory: {}",
+                                format_duration(settings.alone_wait),
+                                self.explain(&entry, &why, now),
+                            ),
+                            waited_ms,
+                        });
+                    }
+                }
+                Wait::Busy => {}
+                Wait::Sum { .. } | Wait::Memory { alone: false, .. } | Wait::Behind { .. } => {
+                    alone_since = None;
+                }
+            }
+            if patient {
+                match &queued {
+                    None => {
+                        let name = self.names.bind(&entry.name()).map_err(AdmitError::Error)?;
+                        queued = Some((name, entry.expect));
+                    }
+                    Some((_, bound_expect)) if *bound_expect != entry.expect => {
+                        let name = self.names.bind(&entry.name()).map_err(AdmitError::Error)?;
+                        queued = Some((name, entry.expect));
+                    }
+                    Some(_) => {}
+                }
             }
             if waiting.due(now, busy, settings.report_every) {
                 let notice = self.notice(&entry, &why, &settings);
@@ -682,8 +780,14 @@ impl Host {
                 // A line that is due before the next check brings the check forward, so
                 // that it says what holds then. The clock is read again, as whoever reads
                 // the last line may have been slow.
-                let left = waiting.left((self.now)(), settings.report_every);
+                let now_after = (self.now)();
+                let left = waiting.left(now_after, settings.report_every);
                 pause = pause.min(left.max(crate::POLL));
+                if let Some(since) = alone_since {
+                    let elapsed = Duration::from_millis(now_after.saturating_sub(since));
+                    let alone_left = settings.alone_wait.saturating_sub(elapsed);
+                    pause = pause.min(alone_left.max(crate::POLL));
+                }
             }
             waited = true;
             self.rest(pause).map_err(AdmitError::Error)?;
@@ -698,12 +802,12 @@ impl Host {
         let settings = self.settings.get();
         let now = (self.now)();
         let all = self.entries()?;
-        let counted = match within_total(&me, &all, &settings) {
-            Ok(counted) => counted,
+        let check = match within_total(&me, &all, self.ram, &settings) {
+            Ok(check) => check,
             Err(why) => return Ok(Err(why)),
         };
         let available = (self.available)()?;
-        if let Err(why) = room(&me, &all, available, counted, now, &settings) {
+        if let Err(why) = room(&me, &all, available, check, now, &settings) {
             return Ok(Err(why));
         }
         self.hold(Entry {
@@ -714,22 +818,32 @@ impl Host {
     }
 
     fn notice(&self, me: &Entry, why: &Wait, settings: &Settings) -> WaitNotice {
-        let (wait_why, counted, available, ahead) = match why {
-            Wait::Busy => (WaitWhy::Check, 0, 0, 0),
-            Wait::Sum(running) => (WaitWhy::Total, settings.counted(sum(running)), 0, 0),
-            Wait::Memory { available, counted } => (WaitWhy::Available, *counted, *available, 0),
+        let default_total = match settings.count {
+            Count::Size => settings.total,
+            Count::Held => settings.effective_total(self.ram),
+        };
+        let (wait_why, counted, total, available, ahead) = match why {
+            Wait::Busy => (WaitWhy::Check, 0, default_total, 0, 0),
+            Wait::Sum { counted, total, .. } => (WaitWhy::Total, *counted, *total, 0, 0),
+            Wait::Memory {
+                available,
+                counted,
+                total,
+                ..
+            } => (WaitWhy::Available, *counted, *total, *available, 0),
             Wait::Behind {
                 ahead,
                 available,
                 counted,
+                total,
                 ..
-            } => (WaitWhy::Line, *counted, *available, *ahead),
+            } => (WaitWhy::Line, *counted, *total, *available, *ahead),
         };
         WaitNotice {
             why: wait_why,
             ask: me.expect,
             counted,
-            total: settings.total,
+            total,
             available,
             ahead,
             waited_ms: 0,
@@ -741,16 +855,25 @@ impl Host {
     fn explain(&self, me: &Entry, why: &Wait, now: u64) -> String {
         let settings = self.settings.get();
         let size = format_size(me.limit);
-        match why {
-            Wait::Busy => format!("this cap needs {size}; {BUSY}"),
-            Wait::Behind { first: w, .. } => format!(
+        match (settings.count, why) {
+            (_, Wait::Busy) => format!("this cap needs {size}; {BUSY}"),
+            (Count::Size, Wait::Behind { first: w, .. }) => format!(
                 "this cap needs {size}; the {} cap of pid {} has waited {} and goes first until {} (cap.block_for)",
                 format_size(w.limit),
                 w.pid,
                 format_duration(Duration::from_secs(w.age(now).as_secs())),
                 format_duration(settings.block_for),
             ),
-            Wait::Sum(running) => {
+            (Count::Held, Wait::Behind { first: w, .. }) => format!(
+                "this cap expects {}; the {} cap (rank {}) of pid {} has waited {} and goes first until {} (cap.block_for)",
+                tenths(me.expect, true),
+                tenths(w.expect, true),
+                w.rank,
+                w.pid,
+                format_duration(Duration::from_secs(w.age(now).as_secs())),
+                format_duration(settings.block_for),
+            ),
+            (Count::Size, Wait::Sum { running, .. }) => {
                 let mut largest = running.clone();
                 largest.sort_by_key(|e| std::cmp::Reverse(e.limit));
                 let names: Vec<_> = largest
@@ -766,12 +889,90 @@ impl Host {
                     names.join(", "),
                 )
             }
-            Wait::Memory { available, .. } => format!(
+            (
+                Count::Held,
+                Wait::Sum {
+                    running,
+                    counted,
+                    total,
+                },
+            ) => {
+                let mut largest = running.clone();
+                largest.sort_by_key(|e| std::cmp::Reverse(Hold::from_entry(e).charged));
+                let names: Vec<_> = largest
+                    .iter()
+                    .map(|e| {
+                        let hold = Hold::from_entry(e);
+                        format!(
+                            "{} ({} expect) pid {}",
+                            tenths(hold.charged, true),
+                            tenths(e.expect, true),
+                            e.pid
+                        )
+                    })
+                    .collect();
+                format!(
+                    "this cap expects {} and {} running cap(s) count {} of {} (cap.count=held): {}",
+                    tenths(me.expect, true),
+                    running.len(),
+                    tenths(*counted, true),
+                    tenths(*total, false),
+                    names.join(", "),
+                )
+            }
+            (Count::Size, Wait::Memory { available, .. }) => format!(
                 "a cap of {} needs {} and the host has {}",
                 tenths(me.limit, true),
                 settings.needed(me.limit),
                 tenths(*available, false),
             ),
+            (
+                Count::Held,
+                Wait::Memory {
+                    available,
+                    need,
+                    alone: true,
+                    ..
+                },
+            ) => format!(
+                "a cap expecting {} needs {} available alone ({} cap.reserve_gib and {}% cap.alone_percent) and the host has {}",
+                tenths(me.expect, true),
+                tenths(*need, true),
+                format_size(settings.reserve),
+                settings.alone_percent,
+                tenths(*available, false),
+            ),
+            (
+                Count::Held,
+                Wait::Memory {
+                    available,
+                    need,
+                    alone: false,
+                    holdback,
+                    ..
+                },
+            ) => {
+                if *holdback > 0 {
+                    format!(
+                        "a cap expecting {} needs {} available ({} cap.reserve_gib, {} held-back growth and {} expectation) and the host has {}",
+                        tenths(me.expect, true),
+                        tenths(*need, true),
+                        format_size(settings.reserve),
+                        tenths(*holdback, true),
+                        tenths(me.expect, true),
+                        tenths(*available, false),
+                    )
+                } else {
+                    format!(
+                        "a cap expecting {} needs {} available ({} cap.reserve_gib and {} expectation) and the host has {}",
+                        tenths(me.expect, true),
+                        tenths(*need, true),
+                        format_size(settings.reserve),
+                        tenths(me.expect, true),
+                        tenths(*available, false),
+                    )
+                }
+            }
         }
     }
 

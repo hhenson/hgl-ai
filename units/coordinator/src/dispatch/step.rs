@@ -284,15 +284,6 @@ impl Row {
         }
     }
 
-    /// The next save clears the obligation. Until then the step ID makes
-    /// publishing it again harmless.
-    pub(super) async fn renew_wait(&mut self, hub: &dyn Hub) -> Result<()> {
-        if let (Some(through), Some(step)) = (self.awaits, self.renewal.take()) {
-            Box::pin(crate::wake::renew(hub, &self.task, through, &step)).await?;
-        }
-        Ok(())
-    }
-
     /// Whether an operator's step waits to hear of this seat's bind.
     pub(super) fn binds_for_operator(&self, seat: &Seat) -> bool {
         let step = self.pending.as_ref().filter(|p| p.asked.is_some());
@@ -1048,14 +1039,12 @@ impl Handling<'_> {
             request: request.into(),
             what,
         }));
-        j.row.renewal = j.row.awaits.map(|_| step.id());
         j.row.pending = None;
         j.row.deferred = None;
         if asked {
             j.row.stepped = None;
         }
         *rev = j.save(hub, Some(*rev)).await?;
-        j.row.renew_wait(hub).await?;
         let task = &j.row.task;
         let changed = again::step(hub, task, *rev, 0, None).await?;
         self.bind_over(hub, task).await?;
@@ -1120,14 +1109,8 @@ impl Handling<'_> {
             Box::pin(self.send_read(hub, j, &mut rev, push)).await?
         } else if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
-        } else if let Some(pending) = &j.row.pending {
-            // A refusal clears the pending step. Keep its stable ID for the wake.
-            let renewal = (retry && j.row.awaits.is_some()).then(|| pending.id());
-            let outcome = self.resolve(hub, j, &mut rev, retry).await?;
-            if outcome != Handled::Done {
-                j.row.renewal = renewal;
-            }
-            outcome
+        } else if j.row.pending.is_some() {
+            self.resolve(hub, j, &mut rev, retry).await?
         } else {
             self.one_more_turn(hub, j).await?
         };
@@ -1163,9 +1146,6 @@ impl Handling<'_> {
         j.row.drop_stale_wait();
         rev = j.save(hub, Some(rev)).await?;
         self.state_wait(hub, j, &mut rev).await?;
-        // An earlier publication could be consumed with the bind still open.
-        // Keep the timer until the saved refusal's wake is out.
-        j.row.renew_wait(hub).await?;
         let changed = again::step(hub, &j.row.task, rev, 0, None).await?;
         self.bind_over(hub, &j.row.task).await?;
         if changed {

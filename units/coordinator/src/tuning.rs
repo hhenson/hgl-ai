@@ -97,6 +97,9 @@ pub struct Tuning {
     /// Relative shares for ready builds eligible to run on either OS.
     pub ready_linux_weight: usize,
     pub ready_macos_weight: usize,
+    /// setting: 300 | file | rules: fallback for coordinator.wait_look_seconds
+    /// Seconds before a retry wait record wakes its task for another look.
+    pub wait_look_seconds: usize,
 }
 
 /// The part of the unit's table that a command needs. The host file of an
@@ -143,6 +146,7 @@ impl Default for Tuning {
             again_request_seconds: 70,
             ready_linux_weight: 1,
             ready_macos_weight: 1,
+            wait_look_seconds: 300,
         }
     }
 }
@@ -153,7 +157,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 34] = [
+const KEYS: [Key; 35] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -330,6 +334,11 @@ const KEYS: [Key; 34] = [
         // The longest window of an account is a week.
         range: 60..=604_800,
         slot: |t| &mut t.account_wait_seconds,
+    },
+    Key {
+        name: "wait_look_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.wait_look_seconds,
     },
 ];
 
@@ -813,7 +822,7 @@ mod tests {
                     override_request_seconds = 40\n\
                     again_request_seconds = 50\n\
                     ready_linux_weight = 3\nready_macos_weight = 2\n\
-                    account_wait_seconds = 900";
+                    account_wait_seconds = 900\nwait_look_seconds = 120";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -850,6 +859,7 @@ mod tests {
             again_request_seconds: 50,
             ready_linux_weight: 3,
             ready_macos_weight: 2,
+            wait_look_seconds: 120,
         };
         assert_eq!(t, first);
 
@@ -869,7 +879,7 @@ mod tests {
                      override_request_seconds = 0\n\
                      again_request_seconds = 3601\n\
                      ready_linux_weight = 0\nready_macos_weight = 4\n\
-                     account_wait_seconds = 59\nother = 1";
+                     account_wait_seconds = 59\nwait_look_seconds = 0\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -910,6 +920,7 @@ mod tests {
                 "again_request_seconds is 3601, not an integer from 1 to 3600",
                 "ready_linux_weight is 0, not an integer from 1 to 1000",
                 "account_wait_seconds is 59, not an integer from 60 to 604800",
+                "wait_look_seconds is 0, not an integer from 1 to 86400",
                 "unknown key other",
             ]
         );
