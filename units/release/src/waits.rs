@@ -414,6 +414,21 @@ pub async fn revision(hub: &dyn Hub, repo: &str) -> Result<Option<Revision>> {
     Ok(doc.map(|doc| doc.revision))
 }
 
+/// The saved `evt.release.published` event id of `run_id`, if `doc.release.waits.REPO` can be
+/// read and belongs to that run. Hub errors are propagated; an unreadable document yields `None`.
+pub async fn published_event(hub: &dyn Hub, repo: &str, run_id: &str) -> Result<Option<String>> {
+    let Some(doc) = hub.doc_get(&key(repo)?).await? else {
+        return Ok(None);
+    };
+    let Ok(waits) = serde_json::from_value::<Waits>(doc.value) else {
+        return Ok(None);
+    };
+    if waits.run != run_id {
+        return Ok(None);
+    }
+    Ok(waits.published.map(|a| a.event))
+}
+
 impl Held {
     /// Write what has changed, over the revision that was read. Whether anything had.
     pub async fn save(&mut self, hub: &dyn Hub) -> Result<bool> {

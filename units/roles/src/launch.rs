@@ -27,7 +27,7 @@ use tokio::{
     sync::mpsc,
 };
 
-mod author;
+pub(crate) mod author;
 
 const HOST_OOM: &str = "host out of memory";
 /// Where the provider refused a turn without a message.
@@ -218,13 +218,13 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// `reads` are directories beside the checkout that the run may read, and `record` the file
 /// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     dir: &Path,
-    (cwd, reads): (&Path, Option<&Path>),
+    (cwd, reads): (&Path, &[&Path]),
     session: &Path,
     binding: &Path,
     record: Option<&Path>,
@@ -256,7 +256,7 @@ fn cap(
     if j.role == "implementor" && j.author_cargo(&limits) {
         author::grant(&mut cmd, env, j, &limits, dir, cwd)?;
     }
-    if let Some(dir) = reads {
+    for dir in reads {
         cmd.arg("--readable").arg(dir);
     }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
@@ -628,6 +628,13 @@ pub async fn launch(
     run: &mut Run,
 ) -> Result<()> {
     let j = handler.job;
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    let size = crate::review::PromptSize::of(&prompt);
+    ensure!(
+        limit.accepts(size),
+        "The prompt is too large for {} at {size}, over the limit of {limit}.",
+        j.binding.runtime
+    );
     let copy = j.copy();
     let stop = control.stop.clone();
     let where_ = control
@@ -677,6 +684,14 @@ pub async fn launch(
         );
     }
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    let history = crate::prompt::existing_history_dir(dir, &j.seat);
+    let mut reads: Vec<&Path> = Vec::new();
+    if let Some(dir) = output.as_deref() {
+        reads.push(dir);
+    }
+    if let Some(dir) = history.as_deref() {
+        reads.push(dir);
+    }
     #[cfg(target_os = "linux")]
     let record = Some(idle.slice_record()?);
     #[cfg(not(target_os = "linux"))]
@@ -685,7 +700,7 @@ pub async fn launch(
         env,
         j,
         dir,
-        (cwd.as_path(), output.as_deref()),
+        (cwd.as_path(), &reads),
         &session,
         binding.path(),
         record.as_deref(),
