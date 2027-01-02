@@ -1533,6 +1533,217 @@ async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
 }
 
+/// hgl-ai#8919: a kept record of another repository does not block a gate build, before or
+/// after an exchange of the builder, and settles itself once its roots are gone.
+#[tokio::test(start_paused = true)]
+async fn a_record_of_another_repository_does_not_stop_a_gate_before_or_after_an_exchange() {
+    use crate::exec::{
+        local::Local,
+        record::{Container, Record, Records},
+    };
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let work = tempfile::tempdir().unwrap();
+    let other_root = work
+        .path()
+        .join(".tasks/hgl-compiler-5252/hgl-compiler-5252/build");
+    fs::create_dir_all(&other_root).unwrap();
+    let gate_task_dir = work.path().join(".tasks/hgl-ai-12/hgl-ai-12");
+    fs::create_dir_all(&gate_task_dir).unwrap();
+    site.script.tree.lock().unwrap().list = Some(json!([
+        {
+            "host": "host-a",
+            "key": "host-a=hgl-ai=12",
+            "path": gate_task_dir.display().to_string(),
+            "kind": "task",
+            "user": null
+        }
+    ]));
+    let root = site.worker.lane.cfg.root.clone();
+    let nonce = crate::exec::launch::new_nonce().unwrap();
+    let records = Records::new(root.join("records"));
+    drop(
+        records
+            .create(Record {
+                nonce: nonce.clone(),
+                what: "step".into(),
+                owner: 1,
+                container: Container::Session {
+                    sid: Some(std::process::id()),
+                    leader: Some(1),
+                },
+                roots: vec![other_root.display().to_string()],
+                boot: crate::procs::boot_id(),
+                slice: None,
+            })
+            .unwrap(),
+    );
+    let make_lane = |cfg: crate::lane::Settings| async move {
+        let mut lane = Lane::new(cfg.clone()).await.unwrap();
+        lane.exec = Arc::new(
+            Local::new(cfg.root, Default::default(), Default::default())
+                .on_host(&cfg.host)
+                .recorded_with(crate::cap::Method::Rlimit)
+                .unwrap(),
+        );
+        lane.exec.unit_launcher().unwrap().take_over().unwrap();
+        lane
+    };
+
+    // Before exchange: the record of hgl-compiler#5252 stays kept, does not poison the
+    // host, still refuses hgl-compiler#5252, and allows a new hgl-ai#12=gate checkout.
+    let first = make_lane(site.worker.lane.cfg.clone()).await;
+    assert!(first.exec.unsettled());
+    first.look_new();
+    assert!(!first.refuses());
+    assert!(first.before_change("host-a=hgl-ai=12=gate", None).unwrap());
+    assert!(first.before_change("host-a=hgl-ai=99", None).unwrap());
+    let own_err = first
+        .before_change("host-a=hgl-compiler=5252", None)
+        .unwrap_err()
+        .to_string();
+    assert!(own_err.contains(&nonce), "{own_err}");
+
+    // Exchange the builder while the record still exists: the successor keeps the same
+    // behavior and allows the hgl-ai gate checkout.
+    drop(first);
+    let exchanged = make_lane(site.worker.lane.cfg.clone()).await;
+    assert!(exchanged.exec.unsettled());
+    exchanged.look_new();
+    assert!(!exchanged.refuses());
+    assert!(
+        exchanged
+            .before_change("host-a=hgl-ai=12=gate", None)
+            .unwrap()
+    );
+    assert!(
+        exchanged
+            .before_change("host-a=hgl-compiler=5252", None)
+            .is_err()
+    );
+    // Releasing without a workspace or gate dir still scopes the None fallback by key.
+    assert_eq!(
+        exchanged
+            .release("host-a=hgl-ai=12=gate", "build-gate")
+            .unwrap(),
+        Outcome::Freed
+    );
+    assert_eq!(
+        exchanged
+            .release("host-a=hgl-compiler=5252", "build-other")
+            .unwrap(),
+        Outcome::Kept
+    );
+
+    // Once its roots are all gone, an exchange settles the record itself.
+    fs::remove_dir_all(&other_root).unwrap();
+    drop(exchanged);
+    let after = make_lane(site.worker.lane.cfg.clone()).await;
+    assert!(!after.exec.unsettled());
+    assert!(!root.join(format!("records/{nonce}.json")).exists());
+}
+
+/// hgl-ai#8919: when one kept record refuses a second build, the builder alerts once as a
+/// host health warning naming the record and the settle command, and clears on settle.
+#[tokio::test(start_paused = true)]
+async fn a_kept_record_alerts_once_on_a_second_refused_build_and_clears_on_settle() {
+    use hgl_ai_kit::{Check, Ctx, Level, Unit as _};
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (worker, nonce) = successor_with_record(&site, "tree", "/".into()).await;
+    let builder = Builder::new(Contracts::built().unwrap(), worker.clone());
+    let ctx = Ctx {
+        hub: site.h.clone(),
+        unit: "builder".into(),
+    };
+    let kept_check = |checks: &[Check]| checks.iter().find(|c| c.name == "kept records").cloned();
+
+    let reason = worker
+        .lane
+        .exec
+        .settle(Some("/"))
+        .unwrap_err()
+        .into_reason();
+    let full_reason = format!("the checkout is not free: {reason}");
+    let err = anyhow::anyhow!(full_reason.clone());
+
+    // First build refused: no host alert yet.
+    let mut first = site.ask(FIRST);
+    first["status"] = "running".into();
+    site.h.doc_create(&key(FIRST), first).await.unwrap();
+    worker
+        .recover(site.h.as_ref(), FIRST, Some(&err))
+        .await
+        .unwrap();
+    assert!(kept_check(&builder.checks(&ctx).await).is_none());
+    // Same build retried does not count as a second build.
+    assert!(worker.note_record_refusal(FIRST, &full_reason).is_none());
+    assert!(kept_check(&builder.checks(&ctx).await).is_none());
+
+    // A cancelled build finishing through recover does not count toward the host alert.
+    let cancelled = "20260409-120004-ca0001";
+    let mut cancelled_doc = site.ask(cancelled);
+    cancelled_doc["status"] = "running".into();
+    cancelled_doc["purpose"] = "gate".into();
+    cancelled_doc["asked"]["request"]["env"]["sender"] = "lander".into();
+    site.h
+        .doc_create(&key(cancelled), cancelled_doc)
+        .await
+        .unwrap();
+    site.memory
+        .connect("lander")
+        .doc_create(
+            &format!("doc.lander.cancel.{cancelled}"),
+            json!({"id": cancelled, "reason": format!("ended: replaced by {}", "a".repeat(40))}),
+        )
+        .await
+        .unwrap();
+    worker
+        .recover(site.h.as_ref(), cancelled, Some(&err))
+        .await
+        .unwrap();
+    assert!(kept_check(&builder.checks(&ctx).await).is_none());
+
+    // Second distinct build refused by the same record: alert once with full untruncated
+    // record path and settle command even when the stored build reason was truncated.
+    let mut second = site.ask(SECOND);
+    second["status"] = "running".into();
+    site.h.doc_create(&key(SECOND), second).await.unwrap();
+    worker
+        .recover(site.h.as_ref(), SECOND, Some(&err))
+        .await
+        .unwrap();
+    let expected_path = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join(format!("records/{nonce}.json"))
+        .display()
+        .to_string();
+    let check = kept_check(&builder.checks(&ctx).await).expect("host alert after 2nd refusal");
+    assert_eq!(check.level, Level::Warn);
+    assert!(check.detail.contains("host-a"), "{}", check.detail);
+    assert!(check.detail.contains(&nonce), "{}", check.detail);
+    assert!(
+        check.detail.contains(&expected_path) && !check.detail.contains('…'),
+        "expected full record path {expected_path}, got: {}",
+        check.detail
+    );
+    let fix = check.fix.expect("settle command");
+    assert!(
+        fix.contains(&format!("hgl-ai build override settle {nonce}")) && !fix.contains('…'),
+        "{fix}"
+    );
+
+    // Third distinct build does not emit a second alert; health warning reflects 3 builds.
+    assert!(worker.note_record_refusal(THIRD, &full_reason).is_none());
+    let check = kept_check(&builder.checks(&ctx).await).unwrap();
+    assert!(check.detail.contains("3 builds"), "{}", check.detail);
+
+    // Settling the record clears the host alert.
+    worker.lane.exec.set_aside(&nonce).unwrap();
+    assert!(kept_check(&builder.checks(&ctx).await).is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_successor_sees_a_parked_filesystem_writer_after_the_worker_is_gone() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
