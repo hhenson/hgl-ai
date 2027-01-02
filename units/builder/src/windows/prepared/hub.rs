@@ -1,5 +1,5 @@
 //! Serve trusted artifact builds through the kit, from one configured source.
-use super::{BuilderRoot, Directory, Expected, Inspect, Source, fetch, inspect, start};
+use super::{BuilderRoot, Directory, HubRun, Inspect, Source, fetch, inspect, start};
 use crate::windows_hub::{self, Backend};
 use anyhow::{Context, Result, ensure};
 use futures::future::Either;
@@ -250,11 +250,11 @@ impl Backend for Native {
                 id,
                 None,
                 Some(head.into()),
-                Some(Expected {
+                Some(HubRun {
                     repo,
                     unit,
-                    jobs: seed,
-                    interval: job::resolve_drain_interval(),
+                    step_jobs: seed,
+                    drain: job::resolve_drain_interval(),
                 }),
             )?;
             ensure!(owner.wait()?.success(), "owner failed");

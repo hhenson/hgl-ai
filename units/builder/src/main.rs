@@ -18,6 +18,7 @@ fn main() -> anyhow::Result<()> {
         cfg!(all(target_arch = "x86_64", target_env = "msvc")),
         "builder requires Windows x64 MSVC"
     );
+    hgl_ai_kit::log::init("warn");
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [command, action] = args.as_slice()
         && command == "builder"
@@ -55,7 +56,7 @@ fn main() -> anyhow::Result<()> {
         std::fs::File::create_new(version)?.write_all(value.as_bytes())?;
         return Ok(());
     }
-    if let [command, root, source, id, head, repo, unit, jobs, interval] = args.as_slice()
+    if let [command, root, source, id, head, repo, unit, jobs, drain] = args.as_slice()
         && command == "__fetch-owner"
     {
         let name = |s: &std::ffi::OsString| {
@@ -64,17 +65,18 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("invalid name"))
         };
         let jobs = name(jobs)?.parse::<std::num::NonZeroU32>()?;
+        let drain = name(drain)?.parse()?;
         return prepared::own(
             Path::new(root),
             source,
             id,
             head,
             true,
-            Some(prepared::Expected {
+            Some(prepared::HubRun {
                 repo: &name(repo)?,
                 unit: &name(unit)?,
-                jobs: jobs.get() as usize,
-                interval: name(interval)?.parse()?,
+                step_jobs: jobs.get() as usize,
+                drain,
             }),
         );
     }

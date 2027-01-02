@@ -63,16 +63,6 @@ fn refused(error: impl std::fmt::Display) -> Value {
     json!({"status":"refused", "reason":error.to_string()})
 }
 
-/// What the hub service tells the owner that it starts.
-#[derive(Clone, Copy)]
-pub struct Expected<'a> {
-    pub repo: &'a str,
-    pub unit: &'a str,
-    pub jobs: usize,
-    /// The live rules reach the service alone, so the owner cannot read this itself.
-    pub interval: DrainInterval,
-}
-
 enum Source {
     Prepared(Directory),
     Fetch(std::ffi::OsString),
@@ -163,6 +153,16 @@ pub fn serve(root: &Path, flag: &OsStr, path: &OsStr) -> Result<()> {
     Ok(())
 }
 
+/// What the hub service passes to the owner of one build.
+#[derive(Clone, Copy)]
+pub struct HubRun<'a> {
+    pub repo: &'a str,
+    pub unit: &'a str,
+    pub step_jobs: usize,
+    /// As the service has it in force. The owner cannot see a live override.
+    pub drain: DrainInterval,
+}
+
 fn start(
     program: &Path,
     root: &Path,
@@ -170,7 +170,7 @@ fn start(
     id: &str,
     step: Option<String>,
     head: Option<String>,
-    expected: Option<Expected<'_>>,
+    expected: Option<HubRun<'_>>,
 ) -> Result<(Child, Value, io::BufReader<ChildStdout>)> {
     check_build_id(id)?;
     let (command, location, target) = match (source, step, head) {
@@ -192,11 +192,11 @@ fn start(
         .arg(root)
         .arg(location)
         .args([id, &target]);
-    if let Some(expected) = expected {
+    if let Some(run) = expected {
         launch
-            .args([expected.repo, expected.unit])
-            .arg(expected.jobs.to_string())
-            .arg(expected.interval.seconds().to_string());
+            .args([run.repo, run.unit])
+            .arg(run.step_jobs.to_string())
+            .arg(run.drain.seconds().to_string());
     }
     let mut owner = launch
         .stdin(job::service_input()?)
@@ -302,7 +302,7 @@ pub fn own(
     id: &OsStr,
     target: &OsStr,
     fetch: bool,
-    expected: Option<Expected<'_>>,
+    expected: Option<HubRun<'_>>,
 ) -> Result<()> {
     let mut accepted = false;
     let mut run = || -> Result<()> {
@@ -372,13 +372,13 @@ impl Limits {
 }
 
 /// Run one worker to its end, a stop or its time limit. The job is empty when this returns.
-/// Without an `interval` this process resolves its own.
+/// Without a `drain` from the service, each job reads the setting of this host.
 fn execute(
     command: &mut Command,
     limits: Limits,
     checkout: &mut Checkout,
     stop: &OwnedHandle,
-    interval: Option<DrainInterval>,
+    drain: Option<DrainInterval>,
     admit: impl FnOnce() -> Result<()>,
 ) -> Result<(End, Outcome)> {
     let mut worker = command.stdin(Stdio::piped()).spawn()?;
@@ -401,7 +401,9 @@ fn execute(
             }
         })();
         // Even loss of the reply pipe must not strand the checkout.
-        job.finish_with_interval(interval.unwrap_or_else(job::resolve_drain_interval))?;
+        let drain = drain.unwrap_or_else(job::resolve_drain_interval);
+        tracing::debug!("job drain looks again after {}s", drain.seconds());
+        job.finish_with_interval(drain)?;
         Ok((ended, worker.wait()?))
     })?;
     let end = ended?;
