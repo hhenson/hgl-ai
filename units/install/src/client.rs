@@ -15,7 +15,7 @@ mod tuning;
 use crate::{
     files,
     managed::Managed,
-    refusal::{Found, Root, look, parsed, real_home, typed},
+    refusal::{Cause, Found, Root, Told, look, parsed, real_home, told, typed},
     sys::{Cmd, RealSystem, System, Within, shell_quote},
 };
 use anyhow::{Context, Result, ensure};
@@ -902,17 +902,32 @@ impl Host {
             home,
             cfg!(target_os = "macos"),
             files::DirectoryLock::shared,
+            mac::Queues::Checked,
         )
     }
 
+    /// For doctor alone, which shows a refused queue of a Mac in a row. Every other command is
+    /// refused by it.
+    pub fn open_to_diagnose() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+        Self::to_diagnose(home, cfg!(target_os = "macos"))
+    }
+
+    pub(crate) fn to_diagnose(home: PathBuf, mac: bool) -> Result<Self> {
+        let lock = files::DirectoryLock::after_shared;
+        Self::open_with(home, mac, lock, mac::Queues::Shown)
+    }
+
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
-        Self::open_with(home, mac, files::DirectoryLock::after_shared)
+        let lock = files::DirectoryLock::after_shared;
+        Self::open_with(home, mac, lock, mac::Queues::Checked)
     }
 
     fn open_with(
         home: PathBuf,
         mac: bool,
         lock_as: fn(File) -> Result<files::DirectoryLock>,
+        queues: mac::Queues,
     ) -> Result<Self> {
         real_home(&home, "invalid service home")?;
         let uid = unsafe { libc::geteuid() };
@@ -926,7 +941,7 @@ impl Host {
         files::child_dir(&root, &base.join("bin"), false)?;
         let role = if mac {
             files::directory(&home, false)?;
-            mac::adopt(&root, &home)?
+            mac::adopt(&root, &home, queues)?
         } else {
             files::child_dir(&root, &base.join("logins"), false)?;
             Role::Hub

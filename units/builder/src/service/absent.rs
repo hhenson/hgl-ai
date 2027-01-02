@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 14] = [
+const KEPT: [&str; 18] = [
     "asked_order",
     "reservation_parent",
     "reservation_ended",
@@ -25,7 +25,21 @@ pub(super) const KEPT: [&str; 14] = [
     "again_of",
     "without",
     "replaces",
+    "batch",
+    "main_head",
+    "main_place",
+    "ask",
 ];
+
+/// Carry [`KEPT`] from `row` to `next`, and the rank, also of a record that has none yet.
+pub(super) fn keep(row: &Value, next: &mut Value) {
+    for k in KEPT {
+        if !row[k].is_null() {
+            next[k] = row[k].clone();
+        }
+    }
+    next["rank"] = json!(rank::of_record(row));
+}
 
 /// The commit of main and the recipe revision that an attempt of the build `r` had chosen,
 /// or null. Main can have moved on since.
@@ -46,11 +60,7 @@ pub(super) fn sdk_mismatch(r: &Value, host: &str) -> bool {
 }
 
 fn carry_attempt(h: &dyn Hub, row: &Value, r: &mut Value, resolved: Value, mismatch: bool) {
-    for k in KEPT {
-        if !row[k].is_null() {
-            r[k] = row[k].clone();
-        }
-    }
+    keep(row, r);
     if !resolved.is_null() {
         r["resolved"] = resolved;
     }

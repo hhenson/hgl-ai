@@ -2,7 +2,8 @@
 
 ## The target of a change
 
-A gate or Ready build of `hgl-ai` is of the unit that the change is one of
+A gate or Ready build of the repository configured in `[builder].judge_repository`
+is of the unit that the change is one of
 (#2688). The builder asks `checks change`, of the program that judges the build (The
 rules of main), for the areas before it reads a recipe or reuses work of the tree. It sends the changed paths itself,
 from immutable Git objects: a gate's merged tree against its base, Ready's tree
@@ -33,20 +34,22 @@ its standard input, which has no limit on a remote host as a command line has.
 Each build still proves its own checkout.
 
 Everything else ends as not run with the cause `invalid-request`: another
-unit, a change that `checks change` refuses, one without a file, and an answer
+unit, a change that `checks change` refuses (unless that program is outdated, see below), one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
 other repositories have no such rule. Ready keys from before it (`ready.v2`)
 answer no gate.
 
 ## The rules of main
 
-The built-in checks of a build of `hgl-ai` are those of its own main (#4453): of the base of
+The built-in checks of a build of `[builder].judge_repository` are those of its own main (#4453): of the base of
 a gate, of the fetched main for a role's build, and of the landed commit itself. The
 installed `checks` knows the rules of its last update only.
 
 - **Which program:** the newest passed artifact of `units/checks` on this host whose version
   that main holds. If there is none, the installed one (`checks`, `remote.checks`).
   The installed one also judges where the commit in the `version` of its `health` is a newer version of main than that artifact.
+  That `version` counts also where a check of its health fails, on this host and over SSH.
+- **A copy for each build** (#8601): the builder copies the installed program first and reads its digest and health from that copy, which the steps also run, so an update or rollback meanwhile reaches the next build only. When the installed program is absent, a usable landed artifact still judges.
 - **Why not built from the tree:** the artifact was built from main and is there already, and
   its change passed its tests. A build of it would add a compile of the kit to the first
   build after each landing, and could fail for a reason of the host.
@@ -56,6 +59,8 @@ installed `checks` knows the rules of its last update only.
   The installed one counts as outdated while its `version` names no commit.
   A landing of the kit that only refreshed the lock of `units/checks` is no version: it builds no artifact.
   What it finds in a change is no verdict: the step and the build end as not run, and the reason names the program and main's version.
+  This holds for a built-in check and for a step of the recipe whose whole command is `"$HGL_AI_CHECKS" CHECK ...` with plain arguments.
+  A retry that reaches its limit without an exit leaves the finding of the first attempt, which is no verdict then either (#8488).
   The same goes for a refusal of `checks change` before the steps, which then is no `invalid-request`.
   A pass stays a pass.
   Past it: build the artifact of `checks` on that host, or install a program that names its commit.
@@ -72,7 +77,7 @@ entry after the repair has landed: it only names that version. The builder never
 a program by itself, since it cannot tell a fault of the program from one of the change.
 
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
-Each build of `hgl-ai` has it, also a compile-only gate without a built-in check (#8424).
+Each build of `[builder].judge_repository` has it, also a compile-only gate without a built-in check (#8424).
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
 something, the builder runs the same program on the commit that the change starts from. If

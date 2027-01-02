@@ -146,6 +146,11 @@ pub struct Job {
     pub since: Option<String>,
     /// The owner's ways of working that are for the role.
     pub ways: Option<crate::owner_ways::Ways>,
+    /// The programs of landed main for an implementor or a reviewer (hgl-ai#7877).
+    pub programs: Option<Vec<crate::programs::Row>>,
+    /// What the turn made of them, for its prompt and its sandbox.
+    #[serde(skip)]
+    pub runnable: std::cell::OnceCell<crate::programs::Programs>,
     pub mode: Option<String>,
 }
 
@@ -363,6 +368,9 @@ impl Job {
         }
         if let Some(ways) = &j.ways {
             ways.check()?;
+        }
+        for row in j.programs.iter().flatten() {
+            row.check()?;
         }
         if let Some(t) = &j.thread {
             ensure!(

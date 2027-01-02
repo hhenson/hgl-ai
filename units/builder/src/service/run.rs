@@ -191,11 +191,23 @@ impl Worker {
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
         // The program's health is a process: the build's end has to stop it too.
         let checks = self.blocking(self.writing(r)?, move || {
-            let installed = lane.installed_checks(&repo)?;
-            anyhow::Ok(lane.checks_choice(installed.as_ref(), &landed))
+            let installed = match lane.installed_checks(&repo) {
+                Ok(installed) => installed,
+                Err(error)
+                    if !crate::exec::build_stop().stop.is_cancelled() && !landed.is_empty() =>
+                {
+                    tracing::warn!(%repo, %error, "bypassing ready reuse: installed checks unavailable");
+                    return anyhow::Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            anyhow::Ok(Some(lane.checks_choice(installed.as_ref(), &landed)))
         });
+        let Some(checks) = checks.await?? else {
+            return Ok(None);
+        };
         let base = field(r, "base")?;
-        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
+        let Some(k) = self.lane.ready_key(b, base, &checks) else {
             return Ok(None);
         };
         let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
@@ -524,7 +536,10 @@ impl Worker {
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
-        let mut landed = if r["repo"] == crate::unit::HOME {
+        let mut landed = if r["repo"]
+            .as_str()
+            .is_some_and(|repo| self.lane.cfg.is_judge(repo))
+        {
             self.landed_checks(rows())
         } else {
             Vec::new()
@@ -870,10 +885,13 @@ impl Worker {
         &self,
         rows: impl Iterator<Item = &'a Value> + Clone,
     ) -> Vec<crate::lane::Landed> {
-        let home = json!({"repo":crate::unit::HOME});
+        let Some(judge) = self.lane.cfg.judge_repository.as_deref() else {
+            return Vec::new();
+        };
+        let judge = json!({"repo": judge});
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
         let host = &self.lane.cfg.host;
-        let here = |r: &&Value| package_available(rows.clone(), r, &home, host, os.as_str(), arch);
+        let here = |r: &&Value| package_available(rows.clone(), r, &judge, host, os.as_str(), arch);
         let mut found: Vec<_> = rows.clone().filter(here).collect();
         // The ids begin with the time of the ask.
         found.sort_by_key(|r| r["id"].as_str());
@@ -1128,7 +1146,7 @@ pub(super) async fn admit_while(
             {
                 // Give the leader priority before releasing the follower's place.
                 let _priority = match worker {
-                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                    Some(worker) if is_gate(r) && !is_gate(&d.value) => {
                         Some(worker.attach_gate(field(&d.value, "id")?))
                     }
                     _ => None,
