@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.lander.needs.v1, a whole read-only request from Coordinator to the active Lander for review forecasts. It neither starts nor changes work and is safe to repeat. The envelope id is a digest of the body, so identical forecasts share a reply and a different body never reuses the id. rules is the retained doc.rules revision to use. authors is the list of families that wrote the change, or null where not known. labels is null when State has not reported issue labels. class is the task's complexity label text. risk is its risk label text, or null when unknown. Reply once with needs-answer.v1.",
+  "type": "object",
+  "required": ["rules", "repo", "authors", "labels", "class", "risk"],
+  "properties": {
+    "rules": {"type": "integer", "minimum": 1},
+    "repo": {"$ref": "../common/envelope.v1.schema.json#/properties/about/properties/repo"},
+    "authors": {
+      "description": "The writer families for authors_within and authors_include conditions and for review exclusions; null makes those facts unknown.",
+      "type": ["array", "null"],
+      "items": {"$ref": "review-need.v1.schema.json#/properties/accepts/properties/wrote/properties/known/items"}
+    },
+    "labels": {
+      "type": ["array", "null"],
+      "items": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
+    "class": {"enum": ["simple", "standard", "complex"]},
+    "risk": {"enum": ["low", "ordinary", "sensitive", null]}
+  }
+}

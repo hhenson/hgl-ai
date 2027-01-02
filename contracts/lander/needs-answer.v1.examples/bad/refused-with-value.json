@@ -1,0 +1,6 @@
+{
+  "id": "needs-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "state": "refused",
+  "reason": "retained rules revision 42 is unavailable",
+  "value": {"rules": 42, "open": []}
+}

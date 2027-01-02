@@ -52,7 +52,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 23
+rules 25
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -153,8 +153,8 @@ shell pwsh pwsh
 shell pwsh powershell
 shell cmd cmd
 shell eval eval
-shell eval iex
-shell eval invoke-expression
+shell pwsh-eval iex
+shell pwsh-eval invoke-expression
 shell source source
 shell source .
 shell trap trap
@@ -326,6 +326,23 @@ holds tar I F --to-c --ch --us --info --new-v --rsh --rmt
 unclear git start setsid coproc start-process saps start-job sajb
 ";
 
+/// The shell that runs a step's command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Sh,
+    PowerShell,
+}
+
+impl Shell {
+    /// Derive the shell from the platform whose `run` was selected.
+    pub fn for_platform(platform: &str) -> Self {
+        match platform.split('-').next() {
+            Some("windows") => Self::PowerShell,
+            _ => Self::Sh,
+        }
+    }
+}
+
 /// What a command does in a compile-only build: `compile` of a recipe's step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -456,19 +473,25 @@ pub struct Selected {
     pub command: Command,
 }
 
-/// Select the producers and, once each, the steps that they need, in recipe order.
+/// Select the producers and, once each, the steps that they need, in recipe order,
+/// with `sh` as their shell.
 ///
 /// Give the steps that this gate would run, in recipe order: the caller applies the
 /// filters of platform, architecture, commands, triggers and paths, and keeps the needs
 /// for tools, sources, SDKs and git. A need for a resource is refused.
 pub fn select(steps: &[Step<'_>]) -> Result<Vec<Selected>, Refused> {
+    select_as(steps, Shell::Sh)
+}
+
+/// Select with the shell of the platform whose `run` was taken.
+pub fn select_as(steps: &[Step<'_>], shell: Shell) -> Result<Vec<Selected>, Refused> {
     let mut chosen = Vec::with_capacity(steps.len());
     for (at, step) in steps.iter().enumerate() {
         if steps[..at].iter().any(|earlier| earlier.name == step.name) {
             return Err(Refused::Repeated(step.name.to_owned()));
         }
         chosen.push(
-            step.classify()?
+            step.classify_as(shell)?
                 .filter(|command| command.kind.is_producer()),
         );
     }
@@ -501,7 +524,7 @@ pub fn select(steps: &[Step<'_>]) -> Result<Vec<Selected>, Refused> {
                 });
             };
             if chosen[found].is_none() {
-                chosen[found] = Some(steps[found].prerequisite()?);
+                chosen[found] = Some(steps[found].prerequisite_as(shell)?);
             }
         }
     }
@@ -512,8 +535,13 @@ pub fn select(steps: &[Step<'_>]) -> Result<Vec<Selected>, Refused> {
 }
 
 impl Step<'_> {
-    /// Classify the step while selecting producers. `None` is a step that is no
-    /// candidate, and that the build leaves out.
+    /// Classify the step as `sh` while selecting producers.
+    pub fn classify(&self) -> Result<Option<Command>, Refused> {
+        self.classify_as(Shell::Sh)
+    }
+
+    /// Classify with the shell of the platform whose `run` was taken. `None` is a step
+    /// that is no candidate, and that the build leaves out.
     ///
     /// A mark decides the kind of a command and vouches for what its text does not show,
     /// such as a script of its own or a variable that names a program. It permits no
@@ -521,11 +549,11 @@ impl Step<'_> {
     /// the background, and replaces no pin of a listed script. Shell arguments (`$1`), what `xargs` adds or replaces, the
     /// escapes of `env -S` and the value of an expansion are not followed: where they can
     /// change a subcommand, a target or a script, the text cannot be read.
-    pub fn classify(&self) -> Result<Option<Command>, Refused> {
+    pub fn classify_as(&self, shell: Shell) -> Result<Option<Command>, Refused> {
         let name = || self.name.to_owned();
         let named = self.cargo_parser || matches!(self.name, "compile" | "build" | "pack");
         let candidate = named || self.mark.is_some();
-        let Ok((calls, seen)) = look(self.run) else {
+        let Ok((calls, seen)) = look(self.run, shell) else {
             let run = look::folded(self.run);
             let hint = run.contains("cargo") || scripts().any(|(_, s)| run.contains(s));
             return if candidate || hint {
@@ -565,12 +593,17 @@ impl Step<'_> {
         }
     }
 
-    /// Classify a step that a selected one needs. It has to run, so one that is no
-    /// candidate is refused too.
+    /// Classify as `sh` a step that a selected one needs.
     pub fn prerequisite(&self) -> Result<Command, Refused> {
-        self.classify()?.ok_or_else(|| {
+        self.prerequisite_as(Shell::Sh)
+    }
+
+    /// Classify with the platform's shell a step that a selected one needs. It has to run,
+    /// so one that is no candidate is refused too.
+    pub fn prerequisite_as(&self, shell: Shell) -> Result<Command, Refused> {
+        self.classify_as(shell)?.ok_or_else(|| {
             let name = self.name.to_owned();
-            match look(self.run) {
+            match look(self.run, shell) {
                 Err(Unreadable) => Refused::Unreadable(name),
                 Ok((_, seen)) if seen.tests => Refused::RunsTests(name),
                 Ok((_, seen)) if seen.background => Refused::Background(name),

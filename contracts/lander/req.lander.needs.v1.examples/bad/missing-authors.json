@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "needs-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "kind": "req.lander.needs",
+    "v": 1,
+    "time": "20270102T093500Z",
+    "sender": "coordinator",
+    "about": {"repo": "demo"},
+    "until": "20270102T093600Z",
+    "reply": "_INBOX.coordinator.needs-demo"
+  },
+  "body": {
+    "rules": 42,
+    "repo": "demo",
+    "labels": ["complexity:standard", "risk:ordinary"],
+    "class": "standard",
+    "risk": "ordinary"
+  }
+}
