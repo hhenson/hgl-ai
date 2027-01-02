@@ -786,11 +786,11 @@ impl Handling<'_> {
                 now.pr, now.head
             )));
         }
-        let doc = hub.doc_get(RULES).await?.context("missing rules")?;
-        let rules: Rules = serde_json::from_value(doc.value)?;
+        let rules_at = self.reading.rules(hub).await?;
+        let (doc, rules) = (&rules_at.doc, &rules_at.rules);
         let candidate = row
             .review
-            .current(&row.task, &rules, &self.landing)
+            .current(&row.task, rules, &self.landing)
             .and_then(|step| step.choice.ok());
         let Some(c) = candidate.filter(|c| (c.pr, c.head.as_str()) == change) else {
             return Ok(Err("no current Ready for this change".into()));
@@ -798,7 +798,7 @@ impl Handling<'_> {
         if !c.area.needs_read() {
             return Ok(Err("this change needs no designer's read".into()));
         }
-        let to = match reader(row, &c, &rules) {
+        let to = match reader(row, &c, rules) {
             Ok(to) => to,
             Err(why) => return Ok(Err(why)),
         };
@@ -818,7 +818,7 @@ impl Handling<'_> {
         if now.after.newer(&from) || !now.holds(from) {
             return Ok(Err("EVT has not reached the present visit".into()));
         }
-        let ready = row.review.ready_place(&row.task, &rules, &c);
+        let ready = row.review.ready_place(&row.task, rules, &c);
         let order = request(
             &row.task,
             (&c, ready),

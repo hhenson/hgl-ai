@@ -6,7 +6,12 @@ kit	create_for	60s	service	file	hub: reader creation deadline	kit/hub/nats:Every
 kit	hub_away	60s	service	no	hub: outage limit of a call	kit/hub/nats/recovery:Every
 kit	hub_retry	1s	service	no	hub: first pause before a repeat	kit/hub/nats/recovery:Every
 kit	hub_retry_max	8s	service	no	hub: longest pause before a repeat	kit/hub/nats/recovery:Every
+kit	lane_warn	100	service	file	hub: open lane count warning	kit/service/lanes:Count
+kit	lanes_at_once	1	service	no	hub: lanes running steps at once	kit/service/lanes:Count
 kit	names_bytes	4 * 1024 * 1024	service	file	hub: byte limit of the direct batch a listing of names tries before a reader	kit/hub/nats/direct:Count
 kit	retry	30s	service	no	hub: redelivery of a message put off	kit/service/keep:Every
 kit	serial_ack_wait	300s	service	no	hub: redelivery wait of a serial reader	kit/hub/nats/recovery:Every
 kit	serial_progress	5s	service	no	hub: interval that extends a held delivery	kit/hub/nats/recovery:Every
+kit	stall_limits.wait.grace	5m	rules	yes	rules: grace before a wait is late	kit/wait:Limits
+kit	stall_limits.wait.unnamed	15m	rules	yes	rules: age before an open item without a wait is an alarm	kit/wait:Limits
+kit	stall_limits.wait.oldest.default	1d	rules	yes	rules: default age limit of a wait	kit/wait:Limits

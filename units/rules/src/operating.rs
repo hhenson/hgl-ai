@@ -195,13 +195,27 @@ pub fn check(doc: &Value, old: &Value) -> Result<()> {
         );
     }
     for (repo, train) in map(&lander["train_repositories"]) {
+        let train_changed = changed(
+            &lander["train_repositories"],
+            &old["lander"]["train_repositories"],
+            &[repo],
+        );
+        let ahead_bad = lander["compile_ahead"][repo].is_object()
+            && (train_changed
+                || changed(
+                    &lander["compile_ahead"],
+                    &old["lander"]["compile_ahead"],
+                    &[repo],
+                ));
+        let proof_bad = lander["group_proof"][repo] == "compile"
+            && (train_changed
+                || changed(
+                    &lander["group_proof"],
+                    &old["lander"]["group_proof"],
+                    &[repo],
+                ));
         ensure!(
-            ["train_repositories", "compile_ahead", "group_proof"]
-                .iter()
-                .all(|&field| { !changed(&lander[field], &old["lander"][field], &[repo]) })
-                || train != false
-                || !lander["compile_ahead"][repo].is_object()
-                    && lander["group_proof"][repo] != "compile",
+            train != false || !ahead_bad && !proof_bad,
             "lander compile modes require train membership for {repo}"
         );
     }

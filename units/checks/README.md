@@ -20,8 +20,8 @@ option is refused, as `--root` and `--base` are.
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use`, `own-version` |
-| `units` | `unit-toml`, `lib-toml`, `library`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-count`, `version-ref`, `version-in-use`, `own-version` |
+| `units` | `unit-toml`, `lib-toml`, `library`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `untyped-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
@@ -60,12 +60,19 @@ Three rules hold "When a version goes" (`contracts/README.md`) against the base,
 base already has passes:
 - `own-version` (`contracts`): a new schema has no `$ref` to another version of its own id,
   and an old one gains none. A reference through a third file is not followed.
+
+Two advisory inventories report the debt that those change rules leave in place, with or
+without a base: `version-count` names each id with more than one published schema version,
+and `version-ref` names every schema that refers to another version of its own id.
 - `version-limit` (`units`): a change adds no version of an id while all `unit.toml`
   together name more than two. `version-exceptions.tsv` has the exceptions: an id and
   every version it may stand in, and no other.
-- `reader-behind` (`units`): a unit that provides a newer version in place of `v<N>` waits
-  until each unit that consumes `v<N>` also consumes a version that it still provides. Whether
-  those readers are installed is Deploy's to ask.
+- `reader-behind` (`units`): a unit that adds a newer version of an id (whether or not it
+  keeps older versions in `provides`) waits until each unit that consumes an older version
+  also consumes the new version; dropping a version in favor of a newer one also waits until
+  each consumer takes a remaining version. For a request, command or override, which the
+  provider accepts, adding a newer version alongside an old one passes until the old version
+  is dropped. Whether those readers are installed is Deploy's to ask.
 
 `units` takes its base from `--base REV`, else from the merge base with `origin/main` or
 `main`. Where git finds none, as in a shallow clone, it says that it compared no versions and
@@ -121,6 +128,11 @@ refuses rows in `unit-reads.tsv` that are malformed, duplicate, name a nonexiste
 declare a self-read. Update `reads` in `units/lander/src/past.rs` only for a read by the
 unit's own gate build or gate tests. A file embedded at compile time counts if the gate compiles
 that target. A read that only an integration test does at run time needs no row there.
+
+`untyped-read` is an advisory per-file count of direct production reads from a message
+`body` or document `value` as JSON: indexing, JSON accessors and direct
+`serde_json::from_value` calls. It ignores tests, comments and strings. It is a migration
+inventory, not a judgement that a hand parser is wrong.
 
 `Recipe::parse_integration` expands each unit's `[pack]` target list for both the judge
 and the checkout runner. The pack and run steps inherit the gate runner and run in
@@ -183,9 +195,16 @@ directory with a refused name whole.
 ## Service settings
 
 Run `hgl-ai checks settings [--root DIR]` to print the sorted inventory
-(#7598, #7700). Each tab-separated row gives the unit, name, default,
+(#7598, #7700, #8862). Each tab-separated row gives the unit, name, default,
 source, live status, reason and reader. The command also accepts a request
 tree. JSON output has a `rows` array of tab-separated lines without the header.
+
+Where `contracts/<unit>/settings.<unit>.v1.schema.json` exists, its declared
+defaults produce the unit's `rules` rows, including nested properties and map
+or list children as `*`; those rows replace legacy `rules` rows for that unit.
+The reader is the settings contract id. Service, repository and constant rows
+still come from the readers below. A schema default of null is `none`, an empty
+list or map is `empty`, and defaults of several branches are `varies`.
 
 * `yes` means a rules entry. `file` means the reader picks up a file edit on
   refresh or next invocation, but an administrator still controls the file.
@@ -203,9 +222,8 @@ tree. JSON output has a `rows` array of tab-separated lines without the header.
   `type default` uses the member defaults. Constant expressions use Rust units.
 * `move` names the unit issue for an outstanding policy. The shared contract
   is #7611. `rules` on a service row names its live override. For example,
-  `tester.after_failure` overrides the file. Only the builder has a rule for
-  `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
-  rights outside the rules writer's control.
+  `tester.after_failure` overrides the file. Keep keys, hub bootstrap, receiver
+  checks and grants of rights outside the rules writer's control.
 
 `checks units --rule service-setting` uses the same reader walk and validation.
 Give each new field or key a reason (`move`, `rights`, `keys`, `hub`, `receiver`,
@@ -265,8 +283,9 @@ and ambiguous imports there or in the unit's own `service-readers.tsv`.
 Give the reader and its table prefix separated by a tab. Use `-` for the
 root. Repeat a registration for each prefix. `module:@` covers constant
 keys and `get` or `remove` on `table`. Name another variable explicitly,
-as in `roles/limits:@tree`. An unresolved record or a manual registration
-that matches no key in its module fails the gate.
+as in `roles/limits:@tree`. An unresolved record, a manual registration
+that matches no key in its module, or an `Every::new` or `Count::new` key that
+is no literal and resolves to no constant outside a `module:@` module fails the gate.
 
 Append inline modules with `/` and function scopes with `#`. For example,
 `builder/waits#Live#reread:Table` names the local record in `Live::reread`.

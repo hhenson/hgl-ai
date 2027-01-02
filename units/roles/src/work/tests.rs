@@ -364,6 +364,62 @@ async fn a_busy_step_is_tried_again_until_the_other_git_ends() {
     assert_eq!(start.elapsed(), Duration::from_secs(14));
 }
 
+#[test]
+fn an_oversized_work_record_reports_its_size_and_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = serde_json::to_vec(&json!({"held": ""})).unwrap();
+    for size in [(1 << 20) + 1, 1_405_761] {
+        let record = json!({"held": "x".repeat(size - empty.len())});
+        let bytes = serde_json::to_vec(&record).unwrap();
+        assert_eq!(bytes.len(), size);
+        std::fs::write(dir.path().join(WORK_FILE), bytes).unwrap();
+        let why = read_work(dir.path()).unwrap_err().to_string();
+        assert!(
+            why.contains(&format!("file has {size} bytes, over 1048576")),
+            "{why}"
+        );
+        assert!(!why.contains("EOF while parsing"), "{why}");
+    }
+}
+
+#[test]
+fn a_finished_merge_forgets_its_archive_entry_without_losing_late_writes() {
+    use std::io::{Seek as _, Write as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive_dir = dir.path().join(aside::ARCHIVES);
+    std::fs::create_dir(&archive_dir).unwrap();
+    let name = format!("orig.{}", aside::name_of(b"both.txt"));
+    let archive = archive_dir.join(&name);
+    std::fs::write(&archive, b"original\n").unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&archive)
+        .unwrap();
+    let mut reader = std::fs::File::open(&archive).unwrap();
+    let stat = rustix::fs::fstat(&reader).unwrap();
+    let print = aside::stream_print_reader(&mut reader, stat.st_mode).unwrap();
+    let mut rec = WorkRecord {
+        archived: BTreeMap::from([(
+            name,
+            Archived {
+                path: path_key(b"both.txt"),
+                print,
+            },
+        )]),
+        ..WorkRecord::default()
+    };
+
+    cleanup_archived(dir.path(), &mut rec).unwrap();
+    assert!(rec.archived.is_empty());
+    assert!(archive.is_file());
+    writer.set_len(0).unwrap();
+    writer.seek(std::io::SeekFrom::Start(0)).unwrap();
+    writer.write_all(b"late edit\n").unwrap();
+    writer.flush().unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), b"late edit\n");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_busy_step_ends_with_its_limit_or_with_the_turn_and_no_other_refusal_waits() {
     let dir = tempfile::tempdir().unwrap();

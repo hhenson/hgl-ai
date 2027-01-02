@@ -590,9 +590,6 @@ impl Host {
         };
         let jobs = rules.jobs_for(step, self.processors)?;
         let job = step.memory_per_job_mib.map(|_| step.job_bytes());
-        // An estimated session step may use a smaller pool exclusively.
-        // Lower its enforced limit to that same grant at dispatch.
-        let exclusive = self.reserves_limit() && step.memcap_bytes() > rules.total && job.is_some();
         let reserves = |percent| match job {
             _ if !measured.is_empty() => Reserves {
                 runs: measured
@@ -603,9 +600,6 @@ impl Host {
                 // The margin may ask for more than the step can get. It then has the pool alone.
                 most: step.memcap_bytes().min(rules.total),
             },
-            Some(job) if exclusive => {
-                Reserves::fixed(rules.total.max(job.saturating_mul(jobs as u64)))
-            }
             // Without a measured run, the recipe's own estimate for its jobs, where it has one.
             Some(job) if !self.reserves_limit() => Reserves {
                 job,
@@ -624,7 +618,6 @@ impl Host {
                 true => Lever::Percent,
                 false => Lever::None,
             },
-            Some(_) if exclusive => Lever::None,
             Some(_) if !self.reserves_limit() => match jobs > 1 {
                 true => Lever::Jobs,
                 false => Lever::None,
@@ -3365,6 +3358,40 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cold.state.lock().unwrap().reserved, 40 << 30);
+    }
+
+    #[test]
+    fn unmeasured_session_step_without_memcap_uses_unmeasured_gib_even_with_job_estimate() {
+        const G: u64 = 1 << 30;
+        let mut host = Host::new(24 * G, 8, false);
+        Arc::get_mut(&mut host).unwrap().session = true;
+        host.rules.write().unwrap().unmeasured = 8 * G;
+
+        let plain = step("");
+        let small = step("jobs=2\nmemory_per_job_mib=512");
+        let large = step("jobs=8\nmemory_per_job_mib=3584");
+        let explicit = step("jobs=2\nmemory_per_job_mib=512\nmemcap_gb=28");
+
+        {
+            let state = host.state.lock().unwrap();
+            let rules = host.rules();
+            for s in [&plain, &small, &large] {
+                let need = host.measure("demo", s, &state.peaks, &rules).unwrap();
+                assert_eq!(need.minimum, 8 * G, "{}", s.name);
+                assert_eq!(need.lever, Lever::Unmeasured, "{}", s.name);
+            }
+        }
+        assert_eq!(host.never_fits("demo", &[&plain, &small, &large]), None);
+        assert!(host.never_fits("demo", &[&explicit]).is_some());
+
+        let client = host.build().client(|| {});
+        let grant = client.admit_ready(0, "demo", &large).unwrap().unwrap();
+        assert_eq!((grant.jobs, grant.reserved), (8, 8 * G));
+        assert_eq!(grant.step_limit(&large), 24 * G);
+        assert!(matches!(
+            client.admit_ready(1, "demo", &explicit),
+            Err(HostError::Failed(_))
+        ));
     }
 
     #[test]

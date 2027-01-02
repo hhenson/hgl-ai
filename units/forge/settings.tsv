@@ -49,7 +49,7 @@ forge	forge.risk.retry_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge
 forge	forge.standby	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.standby
 forge	forge.standby.drain_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.standby.drain_s
 forge	forge.standby.look_again_ms	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.standby.look_again_ms
-forge	forge.standby.return_after_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.standby.return_after_s
+forge	forge.standby.return_after_s	ignored	rules	no	retired: compatibility only	doc.rules.v2#forge.standby.return_after_s
 forge	forge.tier	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.tier
 forge	forge.tier.retry_s	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.tier.retry_s
 forge	forge.write	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#forge.write

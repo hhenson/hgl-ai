@@ -32,6 +32,78 @@ fn kind(step: Step<'_>) -> Result<Option<Kind>, Refused> {
     Ok(step.classify()?.map(|command| command.kind))
 }
 
+fn kind_as(step: Step<'_>, shell: Shell) -> Result<Option<Kind>, Refused> {
+    Ok(step.classify_as(shell)?.map(|command| command.kind))
+}
+
+#[test]
+fn a_backslash_continues_only_sh_lines() {
+    for run in ["cargo build \\\n  --locked", "cargo build \\\r\n  --locked"] {
+        assert_eq!(
+            kind(marked(run, Kind::Build)),
+            Ok(Some(Kind::Build)),
+            "{run}"
+        );
+        assert_eq!(
+            kind_as(marked(run, Kind::Build), Shell::for_platform("windows")),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+    }
+
+    for run in ["echo C:\\out\\\ncargo test", "echo C:\\out\\\r\ncargo test"] {
+        assert_eq!(kind(marked(run, Kind::Build)), Ok(Some(Kind::Build)));
+        let shell = Shell::for_platform("windows-x86_64");
+        assert_eq!(
+            kind_as(marked(run, Kind::Build), shell),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+        assert_eq!(
+            marked(run, Kind::Build).prerequisite_as(shell),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+    }
+
+    let continued = [marked("cargo build \\\n  --locked", Kind::Build)];
+    assert_eq!(select(&continued).unwrap().len(), 1);
+    assert_eq!(
+        select_as(&continued, Shell::PowerShell),
+        Err(Refused::Unreadable("step".into()))
+    );
+
+    let nested = "pwsh -Command 'echo C:\\out\\\ncargo test'";
+    assert_eq!(
+        kind(marked(nested, Kind::Build)),
+        Err(Refused::Unreadable("step".into()))
+    );
+
+    for run in [
+        "iex 'echo C:\\out\\\ncargo test'",
+        "Invoke-Expression 'echo C:\\out\\\ncargo test'",
+        "iex -Command 'echo C:\\out\\\ncargo test'",
+        "pwsh -Command 'iex '\\''echo C:\\out\\\ncargo test'\\'''",
+    ] {
+        assert_eq!(
+            kind(marked(run, Kind::Build)),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+        assert_eq!(
+            kind_as(marked(run, Kind::Build), Shell::PowerShell),
+            Err(Refused::Unreadable("step".into())),
+            "{run}"
+        );
+    }
+    for run in [
+        "eval 'cargo build \\\n  --locked'",
+        "iex 'cargo build --locked'",
+    ] {
+        assert_eq!(kind(marked(run, Kind::Build)), Ok(Some(Kind::Build)));
+    }
+}
+
 #[test]
 fn each_row_can_be_read() {
     for row in LIST.lines() {

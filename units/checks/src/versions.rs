@@ -3,8 +3,11 @@
 //!
 //! - `version-limit`: the change adds a version of an id while all `unit.toml` together
 //!   name more than two. What an id may have beyond that is a row of `version-exceptions.tsv`.
-//! - `reader-behind`: a unit provides a newer version of an id in place of one that a
-//!   reader names, and the reader names none that the unit still provides.
+//! - `reader-behind`: a unit adds a newer version of an id (whether or not it keeps older
+//!   versions in `provides`) while a reader of an older version lacks the new version, or
+//!   drops a version in favor of a newer one while a reader names none that it still
+//!   provides. Requests, commands and overrides are accepted by their provider, so adding
+//!   a newer version alongside an old one passes there until an old version is dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -228,40 +231,68 @@ fn limit(
     }
 }
 
+/// Requests, commands and overrides are accepted by their provider (`contracts/README.md`,
+/// "When a version goes", rule 1): the provider takes the new version alongside the old
+/// one before callers switch, so adding a newer version alongside a kept one leaves no
+/// caller behind. Dropping an old version a caller still needs is still refused.
+fn is_accepted(family: &str) -> bool {
+    family.starts_with("req.") || family.starts_with("cmd.") || family.starts_with("override.")
+}
+
 fn readers(was: &Manifests, now: &Manifests, out: &mut Report) {
+    let none = BTreeSet::new();
     for (writer, manifest) in &now.units {
-        let Some(old) = was.units.get(writer) else {
-            continue;
-        };
-        let after = versions(manifest.provides.iter().map(String::as_str));
-        for (family, before) in versions(old.provides.iter().map(String::as_str)) {
-            let Some(after) = after.get(family) else {
-                // The unit provides the id no more: that is no change-over.
-                continue;
+        let old_provides = was
+            .units
+            .get(writer)
+            .map(|old| versions(old.provides.iter().map(String::as_str)))
+            .unwrap_or_default();
+        for (family, after) in versions(manifest.provides.iter().map(String::as_str)) {
+            let before = old_provides.get(family).unwrap_or(&none);
+            let added: BTreeSet<u32> = if is_accepted(family) {
+                BTreeSet::new()
+            } else {
+                after.difference(before).copied().collect()
             };
             let gone: BTreeSet<u32> = before
-                .difference(after)
+                .difference(&after)
                 .filter(|old| after.iter().any(|new| new > old))
                 .copied()
                 .collect();
-            if gone.is_empty() {
+            if added.is_empty() && gone.is_empty() {
                 continue;
             }
             for (reader, manifest) in &now.units {
-                let takes = versions(manifest.consumes.iter().map(String::as_str)).remove(family);
-                let takes = takes.unwrap_or_default();
-                if takes.is_disjoint(&gone) || !takes.is_disjoint(after) {
+                let takes = versions(manifest.consumes.iter().map(String::as_str))
+                    .remove(family)
+                    .unwrap_or_default();
+                let missing: BTreeSet<u32> = added
+                    .iter()
+                    .copied()
+                    .filter(|new| !takes.contains(new) && takes.iter().any(|old| old < new))
+                    .collect();
+                let dropped = !takes.is_disjoint(&gone) && takes.is_disjoint(&after);
+                if missing.is_empty() && !dropped {
                     continue;
                 }
+                let message = if dropped {
+                    format!(
+                        "provides {family} {} and no longer {}, and {reader} consumes only {}: each reader takes the new version first",
+                        words(&after),
+                        words(&gone),
+                        words(&takes)
+                    )
+                } else {
+                    format!(
+                        "provides {family} {}, and {reader} consumes only {}: each reader takes the new version first",
+                        words(&missing),
+                        words(&takes)
+                    )
+                };
                 out.push(Finding::new(
                     "reader-behind",
                     format!("units/{writer}/unit.toml"),
-                    format!(
-                        "provides {family} {} and no longer {}, and {reader} consumes only {}: each reader takes the new version first",
-                        words(after),
-                        words(&gone),
-                        words(&takes)
-                    ),
+                    message,
                 ));
             }
         }
@@ -345,7 +376,7 @@ mod tests {
         assert_eq!(found(named(&ids), named(&ids[..3])), []);
         assert_eq!(
             found(named(&ids[..3]), named(&ids)),
-            [at("version-limit", "a")]
+            [at("version-limit", "a"), at("reader-behind", "a")]
         );
         // Swapping an old version for a new one while staying above two is refused too.
         let swapped = tree(&[("a", &["evt.a.x.v2", "evt.a.x.v3", "evt.a.x.v4"], &[])]);
@@ -424,13 +455,93 @@ mod tests {
         let behind = [at("reader-behind", "a")];
         assert_eq!(found(units(&[v1], &[v1]), units(&[v2], &[v1])), behind);
         assert_eq!(found(units(&[v1], &[v1, v2]), units(&[v2], &[v1, v2])), []);
-        // The writer may add v2 first: then it is the end of v1 that the reader misses.
-        assert_eq!(found(units(&[v1], &[v1]), units(&[v1, v2], &[v1])), []);
+        // Keeping v1 in `provides` while adding v2 still leaves a v1-only reader behind.
+        assert_eq!(found(units(&[v1], &[v1]), units(&[v1, v2], &[v1])), behind);
+        assert_eq!(
+            found(units(&[v1], &[v1, v2]), units(&[v1, v2], &[v1, v2])),
+            []
+        );
         assert_eq!(found(units(&[v1, v2], &[v1]), units(&[v2], &[v1])), behind);
         // One that reads v2 alone, or another id, is not behind.
         assert_eq!(found(units(&[v1], &[v2]), units(&[v2], &[v2])), []);
+        assert_eq!(found(units(&[v2], &[v2]), units(&[v1, v2], &[v2])), []);
         let other = ["evt.a.y.v1", "evt.a.xx.v1"];
         assert_eq!(found(units(&[v1], &other), units(&[v2], &other)), []);
+    }
+
+    #[test]
+    fn watcher_rollout_keeping_old_versions_requires_every_reader_to_take_the_new_version() {
+        let row = "evt.w.stall\tv2,v4,v6,v9\thgl-ai#8414";
+        let old = &STALL[..3];
+        let with_v9 = &STALL[..4];
+        let state_behind_base = with_row(
+            tree(&[
+                ("watcher", old, &[]),
+                ("state", &[], old),
+                ("notifier", &[], with_v9),
+            ]),
+            row,
+        );
+        let state_behind_head = with_row(
+            tree(&[
+                ("watcher", with_v9, &[]),
+                ("state", &[], old),
+                ("notifier", &[], with_v9),
+            ]),
+            row,
+        );
+        assert_eq!(
+            found(state_behind_base, state_behind_head),
+            [at("reader-behind", "watcher")]
+        );
+        let all_ready_base = with_row(
+            tree(&[
+                ("watcher", old, &[]),
+                ("state", &[], with_v9),
+                ("notifier", &[], with_v9),
+            ]),
+            row,
+        );
+        let all_ready_head = with_row(
+            tree(&[
+                ("watcher", with_v9, &[]),
+                ("state", &[], with_v9),
+                ("notifier", &[], with_v9),
+            ]),
+            row,
+        );
+        assert_eq!(found(all_ready_base, all_ready_head), []);
+    }
+
+    #[test]
+    fn accepted_contracts_may_add_a_new_version_alongside_the_old_one_before_callers_switch() {
+        for (v1, v2) in [
+            ("req.a.run.v1", "req.a.run.v2"),
+            ("cmd.a.run.v1", "cmd.a.run.v2"),
+            ("override.a.v1", "override.a.v2"),
+        ] {
+            let units = |provides: &[&str], consumes: &[&str]| {
+                tree(&[("a", provides, &[]), ("b", &[], consumes)])
+            };
+            // Provider accepts both v1 and v2 first while caller still calls v1.
+            assert_eq!(
+                found(units(&[v1], &[v1]), units(&[v1, v2], &[v1])),
+                [],
+                "{v1} -> {v2}"
+            );
+            // Dropping v1 while caller still calls only v1 is still refused.
+            let behind = [at("reader-behind", "a")];
+            assert_eq!(
+                found(units(&[v1], &[v1]), units(&[v2], &[v1])),
+                behind,
+                "{v1} -> {v2}"
+            );
+            assert_eq!(
+                found(units(&[v1, v2], &[v1]), units(&[v2], &[v1])),
+                behind,
+                "{v1} -> {v2}"
+            );
+        }
     }
 
     #[test]

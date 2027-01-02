@@ -61,6 +61,9 @@ pub const MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
 /// A message published again with its id in this time is stored once (PROTO-9). Set here for
 /// both hubs: the hub in memory keeps to it by its clock.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
+/// The shortest time an installed hub may keep a reply and know a repeated request
+/// (`reply_age_seconds` in `units/install`).
+pub const MIN_REPLY_AGE: Duration = Duration::from_secs(600);
 /// The readers of replies, created only with a filter, which each identity's own
 /// permission narrows to its replies ([`Layout::publish_allow`]).
 const REPLY_READERS: &str = "$JS.API.CONSUMER.CREATE.REPLY.>";

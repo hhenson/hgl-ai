@@ -25,6 +25,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::clock::{Clock as _, UtcClock};
+use hgl_ai_kit::standby::lock::Lock;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
@@ -39,10 +40,17 @@ mod test_writer;
 // deliveries before make, including the interval after the checkout lock
 // drops but before free returns. Use the bridge account's state directory,
 // independent of the invocation's cwd, request path or temporary directory.
-pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
-    let lock = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
+pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<Lock> {
+    let file = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
+    Lock::acquire(file, false)?.context("in-use")
+}
+
+/// [`claim_lock`], held until every copy of the descriptor is closed: a child that is given
+/// one keeps the claim after this process.
+pub(crate) fn claim_lock_to_share(env: &Env, key: &str) -> Result<File> {
+    let file = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -100,6 +108,10 @@ struct Checkout {
     file: TaskFile,
     meta: Value,
     rules: Rules,
+    /// The forge's claimed branch (`doc.forge.branch.v1` or `request.mend.branch`), if known.
+    claimed: Option<String>,
+    /// The `tree make` user identity holding this turn's tree claim (`cmd.tree.set-branch.v1`).
+    user: Value,
     /// Why the last round end made no commit, where that is no fault of the role.
     unmade: RefCell<Option<Unmade>>,
 }
@@ -114,6 +126,8 @@ enum Unmade {
     Blocked,
     /// A file is over the size limit. The same tree is refused again.
     Oversized,
+    /// The work does not contain the forge's claimed branch (hgl-ai#8803).
+    BranchMismatch,
 }
 
 impl Checkout {
@@ -125,7 +139,7 @@ impl Checkout {
             .set(programs::prepare(env, j, limits, own, UtcClock.now()));
     }
 
-    fn lock_primary(made: &Value, j: &Job) -> Result<Self> {
+    fn lock_primary(made: &Value, j: &Job, claimed: Option<String>, user: Value) -> Result<Self> {
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
         ensure!(
@@ -145,7 +159,10 @@ impl Checkout {
                 way::with("wrong pull request branch", &way::renew(&j.key()))
             );
         }
-        Self::open(launch::task_dir(made)?, file, meta, j.review.is_none())
+        let mut ck = Self::open(launch::task_dir(made)?, file, meta, j.review.is_none())?;
+        ck.claimed = claimed;
+        ck.user = user;
+        Ok(ck)
     }
 
     fn paths(dir: PathBuf, create: bool) -> Result<(PathBuf, PathBuf)> {
@@ -210,6 +227,8 @@ impl Checkout {
             file,
             meta,
             rules: Rules::new()?,
+            claimed: None,
+            user: Value::Null,
             unmade: RefCell::default(),
         })
     }
@@ -318,10 +337,110 @@ impl Checkout {
         })
     }
 
+    /// The forge's claimed branch where it differs from the checkout's registered branch.
+    fn mend_target(&self) -> Option<String> {
+        let target = self.claimed.as_deref()?;
+        (self.file.branch.as_deref() != Some(target)).then(|| target.to_owned())
+    }
+
+    /// Register `target_branch` via `cmd.tree.set-branch.v1` using this turn's active claim,
+    /// then update the in-memory metadata and `work.json`.
+    async fn register_branch(
+        &mut self,
+        env: &Env,
+        j: &Job,
+        target_branch: &str,
+        head: &str,
+    ) -> Result<()> {
+        let old_local = self.file.local().map(str::to_owned);
+        if self.file.branch.as_deref() != Some(target_branch) {
+            let req = json!({
+                "key": j.key(),
+                "branch": target_branch,
+                "user": self.user,
+            });
+            let reply = launch::request(
+                env,
+                "hgl-ai",
+                &["tree", "set-branch"],
+                &req,
+                &self.trees.git.stop,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("tree set-branch failed: {e}"))?;
+            ensure!(
+                reply["key"] == j.key() && reply["branch"] == target_branch,
+                "tree set-branch returned another tree or branch"
+            );
+            self.file.branch = Some(target_branch.to_owned());
+            self.file.local_branch = None;
+            self.meta["branch"] = json!(target_branch);
+        }
+        self.trees
+            .finish_mend_work(&self.dir, old_local.as_deref(), target_branch, head)?;
+        Ok(())
+    }
+
+    /// Push a clean checkout whose branch differs from `target_branch` to `target_branch`,
+    /// switch to it and register it. Refuses without switching when dirty or divergent.
+    async fn mend_push(
+        &mut self,
+        env: &Env,
+        j: &Job,
+        expected_head: Option<&str>,
+        target_branch: &str,
+    ) -> std::result::Result<(), String> {
+        let head = match expected_head {
+            Some(head) => head.to_owned(),
+            None => self.trees.head().map_err(|e| e.to_string())?,
+        };
+        let outcome = self
+            .trees
+            .mend_git(&self.dir, &self.file, expected_head, target_branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        match outcome {
+            crate::mend::Outcome::Mended => self
+                .register_branch(env, j, target_branch, &head)
+                .await
+                .map_err(|e| e.to_string()),
+            crate::mend::Outcome::NotContaining {
+                head,
+                remote_head,
+                branch,
+            } => {
+                self.unmade.replace(Some(Unmade::BranchMismatch));
+                Err(crate::mend::Outcome::not_containing_reason(
+                    &head,
+                    &branch,
+                    &remote_head,
+                ))
+            }
+            crate::mend::Outcome::WrongHead { actual, expected } => {
+                self.unmade.replace(Some(Unmade::BranchMismatch));
+                Err(format!(
+                    "checkout HEAD {actual} differs from expected head {expected}; nothing was switched or pushed"
+                ))
+            }
+            crate::mend::Outcome::Dirty(why)
+            | crate::mend::Outcome::PushFailed(why)
+            | crate::mend::Outcome::SwitchFailed(why) => {
+                self.unmade.replace(Some(Unmade::BranchMismatch));
+                Err(why)
+            }
+        }
+    }
+
     /// The round end of a turn that asks for Ready: the work's commit, then main
     /// where it moved and merges cleanly, then one push. The build, the Ready and the
     /// review are all at that head. A head with a pass for `choice` stays as it is.
-    async fn ready_end(&self, env: &Env, j: &Job, start: &str, choice: &Choice) -> (Value, bool) {
+    async fn ready_end(
+        &mut self,
+        env: &Env,
+        j: &Job,
+        start: &str,
+        choice: &Choice,
+    ) -> (Value, bool) {
         let (end, committed) = self.round_end(start, Until::Commit).await;
         if end.get("refusal").is_some() {
             return (end, committed);
@@ -329,11 +448,11 @@ impl Checkout {
         if let Ok(head) = self.trees.head()
             && let Ok(ReadyAtHead::Passed(..)) = self.plan_ready(j, &head, choice, vec![])
         {
-            return self.round_end(start, Until::Push).await;
+            return self.round_end_for(env, j, start, Until::Push, &[]).await;
         }
         let why = match self.take_main(env, MergeFor::Ready).await {
             Ok(None) => {
-                let (end, committed) = self.round_end(start, Until::Push).await;
+                let (end, committed) = self.round_end_for(env, j, start, Until::Push, &[]).await;
                 if committed {
                     return (end, committed);
                 }
@@ -350,7 +469,31 @@ impl Checkout {
             let end = self.ended(start, end["head"].as_str(), Some(why), true);
             return (end, committed);
         }
-        self.round_end(start, Until::Push).await
+        self.round_end_for(env, j, start, Until::Push, &[]).await
+    }
+
+    /// Round end that mends a clean mismatched checkout to the forge's claimed branch before
+    /// pushing (`hgl-ai#8803`). A dirty or refused commit stays untouched.
+    async fn round_end_for(
+        &mut self,
+        env: &Env,
+        j: &Job,
+        start: &str,
+        until: Until,
+        pins: &[Want],
+    ) -> (Value, bool) {
+        if until == Until::Push
+            && let Some(target) = self.mend_target()
+        {
+            let (end, committed) = self.round_end_with(start, Until::Commit, pins).await;
+            if end.get("refusal").is_some() || !committed {
+                return (end, committed);
+            }
+            let head = end["head"].as_str().unwrap_or(start).to_owned();
+            let refusal = self.mend_push(env, j, Some(&head), &target).await.err();
+            return (self.ended(start, Some(&head), refusal, true), true);
+        }
+        self.round_end_with(start, until, pins).await
     }
 
     async fn round_end(&self, start: &str, until: Until) -> (Value, bool) {
@@ -384,7 +527,11 @@ impl Checkout {
     }
 
     /// The owed round end whose commit is known: only its push is left.
-    async fn push_end(&self, start: &str, committed: &str) -> Value {
+    async fn push_end(&mut self, env: &Env, j: &Job, start: &str, committed: &str) -> Value {
+        if let Some(target) = self.mend_target() {
+            let refusal = self.mend_push(env, j, Some(committed), &target).await.err();
+            return self.ended(start, Some(committed), refusal, true);
+        }
         let pushed = self
             .trees
             .push_checkpoint(&self.dir, &self.file, committed)
@@ -1265,7 +1412,9 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
         Some(Unmade::Blocked) => {
             return fail(j, result, &way::with(why, &way::renew(&j.key())), None);
         }
-        Some(Unmade::Oversized) | None => return fail(j, result, why, None),
+        Some(Unmade::Oversized) | Some(Unmade::BranchMismatch) | None => {
+            return fail(j, result, why, None);
+        }
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));
@@ -1332,14 +1481,18 @@ fn a_reader_s_claim_lock_has_the_id_of_its_last_turn_alone() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env::from([("XDG_STATE_HOME".into(), dir.path().as_os_str().into())]);
     let key = "host-a=demo=12=read-review";
+    // A child that another thread starts has a copy of the descriptor until `exec`.
+    let mut copies = Vec::new();
     for turn in ["20261219T100000Z-a-longer-turn", "20261219T110000Z-turn"] {
         let claim = claim_lock(&env, key).unwrap();
-        assert_eq!(claim_lock(&env, key).unwrap_err().to_string(), "in-use");
+        copies.push(claim.file().try_clone().unwrap());
+        let again = claim_lock(&env, key).err().unwrap();
+        assert_eq!(again.to_string(), "in-use");
         // The author's turn, and another reader's.
         for other in ["host-a=demo=12", "host-a=demo=12=read-review-final"] {
-            claim_lock(&env, other).unwrap();
+            drop(claim_lock(&env, other).unwrap());
         }
-        name_turn(&claim, turn).unwrap();
+        name_turn(claim.file(), turn).unwrap();
         let file = state_dir(&env).unwrap().join(format!("{key}.lock"));
         assert_eq!(std::fs::read_to_string(file).unwrap(), turn);
     }
@@ -1428,6 +1581,23 @@ async fn execute(
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
+    let mend = match &j.mend {
+        Some(raw) => Some(crate::mend::Checked::validate(j, raw)?),
+        None => None,
+    };
+    let claimed = if let Some(mend) = &mend {
+        Some(mend.expected_branch.clone())
+    } else if j.writes() && !j.test_writer() {
+        let doc = crate::mend::read_claimed(j, control).await;
+        if let Some((why, ending)) = control.ended() {
+            let mut result = json!({"messages":[]});
+            fail(j, &mut result, &why, Some(ending));
+            return Ok(result);
+        }
+        doc.map(|d| d.branch)
+    } else {
+        None
+    };
     let (key, locks) = (j.key(), j.locks());
     let claim = claim_lock(env, &locks)?;
     // A role can be killed while its run goes on. End that run before tree
@@ -1437,11 +1607,20 @@ async fn execute(
     let idle = runs.settle().await?;
     let reads = j.review.is_some();
     if reads {
-        name_turn(&claim, &j.turn_id)?;
+        name_turn(claim.file(), &j.turn_id)?;
     }
-    let make = j.make();
+    let mut make = j.make();
+    let user = make["user"].clone();
+    let forced_branch = if let Some(branch) = claimed.as_deref()
+        && make["create"]["kind"] == "implement"
+    {
+        make["create"]["branch"] = json!(branch);
+        true
+    } else {
+        false
+    };
     let stop = control.stop.clone();
-    let made = control
+    let mut made = control
         .step(launch::request(
             env,
             "hgl-ai",
@@ -1450,6 +1629,26 @@ async fn execute(
             &stop,
         ))
         .await;
+    if forced_branch
+        && control.ended().is_none()
+        && let Err(e) = &made
+        && e.downcast_ref::<launch::Refusal>().is_some_and(|r| {
+            r.code == "not-clean"
+                && r.to_string()
+                    .contains("requested branch differs from the working tree")
+        })
+    {
+        make["create"].as_object_mut().unwrap().remove("branch");
+        made = control
+            .step(launch::request(
+                env,
+                "hgl-ai",
+                &["tree", "make"],
+                &make,
+                &stop,
+            ))
+            .await;
+    }
     let result = match made {
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => {
@@ -1460,7 +1659,18 @@ async fn execute(
             drop(idle);
             Err(e)
         }
-        Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
+        Ok(made) => {
+            run_held(
+                env,
+                j,
+                &made,
+                (mend, claimed, user),
+                (&runs, idle),
+                out,
+                control,
+            )
+            .await
+        }
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
                 Some("removed") => Some(way::removed(j)),
@@ -1558,14 +1768,19 @@ async fn run_held(
     env: &Env,
     j: &Job,
     made: &Value,
+    (mend, claimed, user): (Option<crate::mend::Checked>, Option<String>, Value),
     (runs, idle): (&RunLock, Idle),
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    let mut ck = Checkout::lock_primary(made, j)?;
+    let mut ck = Checkout::lock_primary(made, j, claimed, user)?;
     ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
         return review_turn(env, j, review, &ck, (runs, idle), out, control).await;
+    }
+    if let Some(mend) = mend {
+        drop(idle);
+        return mend_turn(env, j, &mend, &mut ck, control).await;
     }
     if let Some(head) = j.resume_head() {
         let actual = ck
@@ -1633,8 +1848,12 @@ async fn run_held(
         ck.journal(|rec| rec.recover(owed, &writer, stamp(j)))?;
         let (mut end, mut committed) = match owed.committed.as_ref().or(kept.as_ref()) {
             // Never commit over it: what the tree holds past it is the next writer's.
-            Some(head) => (control.step(ck.push_end(before, head)).await, true),
-            None => control.step(ck.round_end(before, Until::Push)).await,
+            Some(head) => (control.step(ck.push_end(env, j, before, head)).await, true),
+            None => {
+                control
+                    .step(ck.round_end_for(env, j, before, Until::Push, &[]))
+                    .await
+            }
         };
         let mut unmade = ck.unmade.take();
         let ended = control.ended();
@@ -1744,7 +1963,15 @@ async fn run_held(
     }
 
     if !j.pins.is_empty() {
-        return pin_turn(j, &ck, (start, checkpoint), (result, draft), control).await;
+        return pin_turn(
+            env,
+            j,
+            &mut ck,
+            (start, checkpoint),
+            (result, draft),
+            control,
+        )
+        .await;
     }
     // A pass that this turn brings takes the place of the kept one, and an override needs none.
     if j.pass().is_none() && j.ready.is_none() {
@@ -1767,7 +1994,7 @@ async fn run_held(
         return unsent_turn(
             env,
             j,
-            &ck,
+            &mut ck,
             (start, checkpoint),
             ready,
             (result, draft),
@@ -1829,6 +2056,24 @@ async fn run_held(
         }
         let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
         draft.round_end(&end, true);
+        let mended = if let Some(target) = ck.mend_target() {
+            control
+                .step(ck.mend_push(env, j, Some(&start), &target))
+                .await
+        } else {
+            Ok(())
+        };
+        if let Err(why) = mended {
+            if let Some((ewhy, ending)) = control.ended() {
+                fail(j, &mut result, &ewhy, Some(ending));
+            } else {
+                refuse_ready(j, &mut result, &start, &why);
+            }
+            result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
+            result["round_end"] = end;
+            draft.finish(j, &mut result, &start, &ck.dir, None);
+            return Ok(result);
+        }
         let waiting = ask::waiting(j, &Outbox::default(), &kept);
         let pass = match (j.pass(), again) {
             (Some(item), _) => match check_pass(j, &item.note, &start) {
@@ -2023,7 +2268,8 @@ async fn run_held(
     }
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
-    let asked = handler.out.borrow().ready.as_ref().map(|r| r.0.clone());
+    let mut events = handler.out.into_inner();
+    let asked = events.ready.as_ref().map(|r| r.0.clone());
     let (end, committed) = match runs.settle().await {
         Ok(_idle) => {
             // Without a model that looked at it, a conflict without markers is not settled.
@@ -2040,7 +2286,11 @@ async fn run_held(
                     ck.drop_replaced(&start, control).await;
                     control.step(ck.ready_end(env, j, &start, &choice)).await
                 }
-                (Ok(()), None) => control.step(ck.round_end(&start, Until::Push)).await,
+                (Ok(()), None) => {
+                    control
+                        .step(ck.round_end_for(env, j, &start, Until::Push, &[]))
+                        .await
+                }
                 (Err(e), _) => unpaid(&start, &format!("no commit: {e}")),
             }
         }
@@ -2066,7 +2316,6 @@ async fn run_held(
     }
     ck.keep_given(j, &run, control, shown_given.as_ref());
     base.state(env, j, &mut result, &run);
-    let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
         tracing::warn!("a question for another issue will hold this task's Ready: {e}");
     }
@@ -2182,13 +2431,122 @@ async fn run_held(
     Ok(result)
 }
 
+/// Mend a wrong-branch Ready refusal without running a model (`cmd.roles.turn.v5`, hgl-ai#8803).
+async fn mend_turn(
+    env: &Env,
+    j: &Job,
+    mend: &crate::mend::Checked,
+    ck: &mut Checkout,
+    control: &mut Control<'_>,
+) -> Result<Value> {
+    let mut draft = record::Draft::new(j);
+    draft.mend(&mend.refusal_id);
+    let mut result = json!({"outcome":"clean","messages":[]});
+    let prior = work::read_work(&ck.dir).map_err(|e| way::unread(e.into(), &j.key()))?;
+    ensure!(
+        prior.active.is_none(),
+        way::with(
+            "unfinished writer needs the bridge's owed.turn end id",
+            &way::renew(&j.key())
+        )
+    );
+    let start = ck.trees.head()?;
+    let prepared = prepared::request((&j.turn_id, j.binding.number), false, Some(&start), "none");
+    let refused = control.prepare(&prepared).await.denied();
+    if refused.is_some() || control.ended().is_some() {
+        let why = refused.unwrap_or_default();
+        return Ok(ck.held_back(j, result, draft, &start, &why, control));
+    }
+    let outcome = control
+        .step(ck.trees.mend_git(
+            &ck.dir,
+            &ck.file,
+            Some(&mend.ready_head),
+            &mend.expected_branch,
+        ))
+        .await;
+    let end = match (control.ended(), outcome) {
+        (Some((why, ending)), _) => {
+            fail(j, &mut result, &why, Some(ending));
+            json!({"head":start,"branch":"task","pushed":false,"commits":[],"refusal":single_line(&why, 512)})
+        }
+        (None, Ok(crate::mend::Outcome::Mended)) => {
+            match control
+                .step(ck.register_branch(env, j, &mend.expected_branch, &mend.ready_head))
+                .await
+            {
+                Ok(()) if control.ended().is_none() => {
+                    result["messages"] = json!([mend.ready_message()]);
+                    json!({"head":mend.ready_head,"branch":"task","pushed":true,"commits":[]})
+                }
+                Ok(()) => {
+                    let (why, ending) = control.ended().unwrap();
+                    fail(j, &mut result, &why, Some(ending));
+                    json!({"head":mend.ready_head,"branch":"task","pushed":true,"commits":[],"refusal":single_line(&why, 512)})
+                }
+                Err(e) => {
+                    let why = e.to_string();
+                    if let Some((ewhy, ending)) = control.ended() {
+                        fail(j, &mut result, &ewhy, Some(ending));
+                    } else {
+                        refuse_ready(j, &mut result, &mend.ready_head, &why);
+                    }
+                    json!({"head":mend.ready_head,"branch":"task","pushed":true,"commits":[],"refusal":single_line(&why, 512)})
+                }
+            }
+        }
+        (
+            None,
+            Ok(crate::mend::Outcome::NotContaining {
+                head,
+                remote_head,
+                branch,
+            }),
+        ) => {
+            let why = crate::mend::Outcome::not_containing_reason(&head, &branch, &remote_head);
+            refuse_ready(j, &mut result, &head, &why);
+            json!({"head":head,"branch":"task","pushed":true,"commits":[]})
+        }
+        (None, Ok(crate::mend::Outcome::WrongHead { actual, expected })) => {
+            let why = format!(
+                "checkout HEAD {actual} differs from Ready head {expected}; nothing was switched or pushed"
+            );
+            refuse_ready(j, &mut result, &actual, &why);
+            json!({"head":actual,"branch":"task","pushed":false,"commits":[],"refusal":single_line(&why, 512)})
+        }
+        (None, Ok(crate::mend::Outcome::Dirty(why) | crate::mend::Outcome::PushFailed(why))) => {
+            refuse_ready(j, &mut result, &start, &why);
+            json!({"head":start,"branch":"task","pushed":false,"commits":[],"refusal":single_line(&why, 512)})
+        }
+        (None, Ok(crate::mend::Outcome::SwitchFailed(why))) => {
+            refuse_ready(j, &mut result, &mend.ready_head, &why);
+            json!({"head":mend.ready_head,"branch":"task","pushed":true,"commits":[],"refusal":single_line(&why, 512)})
+        }
+        (None, Err(e)) => {
+            let why = e.to_string();
+            refuse_ready(j, &mut result, &start, &why);
+            json!({"head":start,"branch":"task","pushed":false,"commits":[],"refusal":single_line(&why, 512)})
+        }
+    };
+    draft.mend_end(&end);
+    let mut handoff = ck.handoff(j, &end, json!(j.asked()));
+    if end["pushed"] != true {
+        handoff["role"].as_object_mut().unwrap().remove("owed");
+        handoff["role"]["head"] = end["head"].clone();
+    }
+    result["handoff"] = handoff;
+    result["round_end"] = end;
+    draft.finish(j, &mut result, &start, &ck.dir, None);
+    Ok(result)
+}
+
 /// The turn that brings again the order of a turn whose Ready could not go out (hgl-ai#4258).
 /// The work is on the forge by now, so it can send the message with no model. `at` is the
 /// start, with the checkpoint of an owed round end.
 async fn unsent_turn(
     env: &Env,
     j: &Job,
-    ck: &Checkout,
+    ck: &mut Checkout,
     (start, checkpoint): (String, Option<Value>),
     (unsent, ready): (Unsent, ReadyAtHead),
     (mut result, mut draft): (Value, record::Draft),
@@ -2211,6 +2569,26 @@ async fn unsent_turn(
     if refused.is_some() || control.ended().is_some() {
         let why = refused.unwrap_or_default();
         return Ok(ck.held_back(j, result, draft, &start, &why, control));
+    }
+    let mended = if let Some(target) = ck.mend_target() {
+        control
+            .step(ck.mend_push(env, j, Some(&start), &target))
+            .await
+    } else {
+        Ok(())
+    };
+    if let Err(why) = mended {
+        let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
+        draft.round_end(&end, true);
+        if let Some((ewhy, ending)) = control.ended() {
+            fail(j, &mut result, &ewhy, Some(ending));
+        } else {
+            refuse_ready(j, &mut result, &start, &why);
+        }
+        result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
+        result["round_end"] = end;
+        draft.finish(j, &mut result, &start, &ck.dir, None);
+        return Ok(result);
     }
     let (at, said) = ((start.as_str(), &ready), unsent.said);
     let waits = ck.ready_waits(env, j, at, &said, None, control).await;
@@ -2249,8 +2627,9 @@ async fn unsent_turn(
 /// Ready at that head. No model runs. `at` is the start, with the checkpoint of an owed
 /// round end.
 async fn pin_turn(
+    env: &Env,
     j: &Job,
-    ck: &Checkout,
+    ck: &mut Checkout,
     (start, checkpoint): (String, Option<Value>),
     (mut result, mut draft): (Value, record::Draft),
     control: &mut Control<'_>,
@@ -2289,7 +2668,7 @@ async fn pin_turn(
         vec![]
     };
     let (end, committed) = control
-        .step(ck.round_end_with(&start, Until::Push, &pins))
+        .step(ck.round_end_for(env, j, &start, Until::Push, &pins))
         .await;
     draft.round_end(&end, committed);
     if end["pushed"] != true || end["head"] != start.as_str() {

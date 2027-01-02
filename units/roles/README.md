@@ -508,8 +508,8 @@ the kept pass, and of the work that they reuse, as the turn begins, before the r
 a Ready, and last before the Ready goes out (#8336). Where one is replaced the pass leaves
 the journal: a Ready then asks for a build, and one that waited with that pass goes to the
 model. Where a record cannot be read, the Ready waits as it does for the rules below. One
-that is gone says nothing. A turn without a bridge reads none. A build whose source was
-replaced for another ask alone counts at the coordinator and not here: that costs a build.
+that is gone says nothing. A turn without a bridge reads none.
+A build whose reused source was fenced for another ask alone still stands (`hgl_ai_kit::replaced`, #8786).
 
 The tester gives no row for a step that is not for the OS of its run. So the result of
 a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
@@ -997,6 +997,17 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 
 The round end takes an owed commit as paid without a push only in a place with no
 journal of its own, and only where the task's branch on the forge holds that commit.
+
+Before opening a writable implementor or pin tree, the role reads `doc.forge.branch.v1`
+(`doc.forge.branch.<repo>.<issue>`) through the bridge relay. When it matches the task and life,
+that claimed branch overrides any branch in the handoff, the turn request or the host's record
+after `tree reopen`. If an existing checkout is registered on another branch, the role opens it and
+at round end before pushing—provided the checkout is clean and contains the claimed branch on
+origin—pushes the work to the claimed branch, switches the clean checkout to it and registers it
+with `cmd.tree.set-branch.v1` under the turn's active user. A dirty checkout or work that does not
+contain the claimed branch is neither switched nor pushed; divergence fails once naming both heads.
+A `cmd.roles.turn.v5` `request.mend` runs the same repair with no model turn and re-emits the
+refused `evt.roles.ready` with only `body.branch` updated and the same tests preserved.
 
 ## Review
 
@@ -1558,6 +1569,12 @@ A triage turn takes one `note.triage.v1` from the coordinator (#4555). `about`
 names the repository and no task, so there is no topic, no binding number and no
 saved session. Any other note or sender is refused, as is a request with a
 topic, a session or a debt.
+
+Before starting the model, the role prepares the pass read-only from the forge copy (`req.forge.find` v2, #8826).
+It hands the model ready-made material bounded to the runtime prompt limit: new and changed issues with their text, bundles closed since the last pass, and one line per remaining open issue (number, title, labels, bundle, last change).
+After a clean pass, it persists per-repository memory under the host's roles state directory (`triage/<repo>.json`) recording each seen issue's `updated_at`, whether it was left alone, and cached open bundle member lists.
+Unchanged issues previously looked at and left alone are omitted from later passes until their `updated_at` changes.
+When preparation succeeds and no new, changed or recently closed bundle issue remains, the role emits `evt.roles.done` directly without launching a model.
 
 It takes no tree, and has no round end and no handoff. The run starts in a
 private directory with the files of the forge's `main`, without Git's data and

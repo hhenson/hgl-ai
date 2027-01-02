@@ -558,7 +558,7 @@ impl Handling<'_> {
         let to = if to_worker {
             Some(worker.seat())
         } else {
-            control(&rules(hub).await?, "controller")
+            control(&self.reading.rules(hub).await?.rules, "controller")
         };
         let to = (to, again);
         let back = HandBack::new(&task, (place, at), r, to, &self.tuning.get());
@@ -647,7 +647,7 @@ impl Handling<'_> {
         if let Some(to) = back.worker() {
             let note = Draft::new("note.sendback", json!({"text":back.text}));
             let note = back.addressed(task, note);
-            let seq = match published(hub, &note, Some(to)).await? {
+            let seq = match self.kept.on_record_to(hub, &note, Some(to)).await? {
                 Some(seq) => seq,
                 None if !current => return Ok(Handed::Over(false)),
                 None if held => return Ok(Handed::Waits),
@@ -659,13 +659,13 @@ impl Handling<'_> {
                 .await?
                 .context("send-back note unavailable")?;
             let decision = back.decision(task, Some(&note));
-            if published(hub, &decision, None).await?.is_none() {
-                hub.publish(decision).await?;
+            if self.kept.on_record(hub, &decision).await?.is_none() {
+                self.kept.publish(hub, decision).await?;
             }
             return Ok(Handed::Over(true));
         }
         let decision = back.decision(task, None);
-        let decided = published(hub, &decision, None).await?.is_some();
+        let decided = self.kept.on_record(hub, &decision).await?.is_some();
         if !decided {
             if !current {
                 return Ok(Handed::Over(false));
@@ -673,7 +673,7 @@ impl Handling<'_> {
             if held {
                 return Ok(Handed::Waits);
             }
-            hub.publish(decision).await?;
+            self.kept.publish(hub, decision).await?;
         }
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
@@ -682,14 +682,14 @@ impl Handling<'_> {
         let note = note.map(|note| back.addressed(task, note));
         // It can be out from before a cut.
         if let Some(note) = &note
-            && published(hub, note, Some(to)).await?.is_some()
+            && self.kept.on_record_to(hub, note, Some(to)).await?.is_some()
         {
             return Ok(Handed::Over(true));
         }
         if decided && j.row.impl_started_after(hub, back.place()).await? {
             return Ok(Handed::Over(false));
         }
-        if control(&rules(hub).await?, "controller").as_ref() != Some(to) {
+        if control(&self.reading.rules(hub).await?.rules, "controller").as_ref() != Some(to) {
             return Ok(Handed::Over(false));
         }
         let Some(note) = note.filter(|_| !held) else {

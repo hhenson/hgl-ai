@@ -43,8 +43,9 @@ const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_IDS: usize = 64;
 const GB: u64 = 1_000_000_000;
-const BUCKET: &str = "bucket_size";
+pub(crate) const BUCKET: &str = "bucket_size";
 pub(crate) const HUB_STORE: &str = "hub_store";
+pub(crate) const TRAIN_HELD: &str = "train_held";
 /// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
 const BUCKET_EVERY_SECS: u64 = 86_400;
 /// The watcher counts from its own clock, so its repeat can come this much early.
@@ -106,6 +107,14 @@ pub enum StateTarget {
         doc_key: String,
         role: String,
     },
+    TrainHeld {
+        doc_key: String,
+        repo: String,
+        since: String,
+        spent: u64,
+        next: u64,
+        figure: u64,
+    },
     #[default]
     None,
 }
@@ -128,19 +137,22 @@ impl StateTarget {
             | Self::SeatHandover { doc_key, .. }
             | Self::HostDisk { doc_key, .. }
             | Self::HostReboot { doc_key, .. }
-            | Self::TaskUnbound { doc_key, .. } => Some(doc_key.as_str()),
+            | Self::TaskUnbound { doc_key, .. }
+            | Self::TrainHeld { doc_key, .. } => Some(doc_key.as_str()),
             Self::None => None,
         }
     }
 }
 
-/// Result of verifying an active stall against current `doc.state.*`.
+/// Result of verifying an active stall against current `doc.state.*` or `doc.lander.held.*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateCheck {
     /// Current state confirms the stall is still open, optionally supplying a reconciled
-    /// detail string and live measured scalar fields (e.g. current `free_gb`/`min_free_gb`).
+    /// detail string, an un-truncated suffix line (e.g. a `train_held` command), and live
+    /// measured scalar fields (e.g. current `free_gb`/`min_free_gb`).
     Active {
         detail: Option<String>,
+        suffix: Option<String>,
         live_fields: BTreeMap<String, String>,
     },
     /// Current state confirms the stall has resolved.
@@ -525,16 +537,8 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
                 return Err("since is no time");
             }
         }
-        "train_held" => {
-            let members: BTreeSet<_> = rows("members").iter().map(Value::as_u64).collect();
-            if members.len() != rows("members").len() {
-                return Err("a member is named twice");
-            }
-            let [spent, next, figure] =
-                ["spent", "next", "figure"].map(|f| b[f].as_u64().unwrap_or_default());
-            if figure != 0 && spent.saturating_add(next) <= figure {
-                return Err("the next step fits in the figure");
-            }
+        TRAIN_HELD => {
+            check_train_held(b)?;
         }
         BUCKET => {
             let limit = &b["limit"];
@@ -885,6 +889,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let reader_wait = ReaderWait::of(&msg.body);
     let target = state_target(&msg.body);
     let state_backed = match target.doc_key() {
+        Some(_) if matches!(target, StateTarget::TrainHeld { .. }) => true,
         Some(doc_key) => hub.doc_get(doc_key).await?.is_some(),
         None => false,
     };
@@ -1160,7 +1165,8 @@ fn open_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> 
 /// Active `ready_stalled` wait backing `on` (`"review"` or `"landing"`), matching
 /// `watcher`'s `check_ready_stalled` precedence between `doc.state.task` and `doc.state.pr`.
 fn ready_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
-    let gate = open_wait(pr, task, "gate");
+    let gate = open_wait(pr, task, "gate")
+        .or_else(|| (pr["waits"]["on"] == "gate").then_some(&pr["waits"]));
     match on {
         "review" => gate
             .is_none()
@@ -1221,36 +1227,66 @@ async fn pr_task(hub: &dyn Hub, pr: &Value, head: &str) -> PrTask {
         };
     }
     let prefix = format!("doc.state.task.{repo_key}.");
-    let mut keys = match hub.doc_keys(&prefix).await {
-        Ok(keys) => keys,
-        Err(why) => {
-            tracing::warn!(prefix, "could not list PR task state: {why}");
-            return PrTask::Uncertain;
-        }
-    };
-    keys.sort();
+    let mut from: Option<String> = None;
     let mut matched = None;
-    for key in keys {
-        match hub.doc_get(&key).await {
-            Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
-                if task_matches_pr(&doc.value, repo, number, head, None) {
-                    matched = Some(doc.value);
+    loop {
+        let part = match hub.doc_keys_from(&prefix, from.as_deref()).await {
+            Ok(part) => part,
+            Err(why) => {
+                tracing::warn!(prefix, "could not list PR task state: {why}");
+                return PrTask::Uncertain;
+            }
+        };
+        let mut keys = part.names;
+        keys.sort();
+        for key in keys {
+            match hub.doc_get(&key).await {
+                Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
+                    if task_matches_pr(&doc.value, repo, number, head, None) {
+                        matched = Some(doc.value);
+                    }
+                }
+                Ok(Some(_)) => {
+                    // Without `pr.task.issue`, any invalid or unreadable task in the repo could
+                    // carry this PR number and head (matching `watcher`'s uncertainty scope).
+                    tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
+                    return PrTask::Uncertain;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    tracing::warn!(doc = key, "could not read PR task state: {why}");
+                    return PrTask::Uncertain;
                 }
             }
-            Ok(Some(_)) => {
-                // Without `pr.task.issue`, any invalid or unreadable task in the repo could
-                // carry this PR number and head (matching `watcher`'s uncertainty scope).
-                tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
-                return PrTask::Uncertain;
-            }
-            Ok(None) => {}
-            Err(why) => {
-                tracing::warn!(doc = key, "could not read PR task state: {why}");
-                return PrTask::Uncertain;
-            }
+        }
+        from = part.next;
+        if from.is_none() {
+            break;
         }
     }
     PrTask::Known(matched)
+}
+
+/// Check current `doc.state.*` evidence for a queued reminder, falling back to
+/// `ledger.active` only for legacy items serialized without `target`.
+pub async fn check_ref(
+    hub: &dyn Hub,
+    stall_ref: &StallRef,
+    ledger: Option<&Ledger>,
+    rules: &Value,
+) -> hub::Result<StateCheck> {
+    let legacy = ledger
+        .and_then(|l| l.active.get(&stall_ref.key))
+        .filter(|_| stall_ref.target.is_none());
+    let (target, named_ids, state_backed) = match legacy {
+        Some(e) => (&e.target, e.named_ids.as_slice(), e.state_backed),
+        None => (
+            &stall_ref.target,
+            stall_ref.named_ids.as_slice(),
+            stall_ref.state_backed,
+        ),
+    };
+    check_target(hub, target, named_ids, state_backed, rules).await
 }
 
 /// Check current `doc.state.*` evidence for a stall target (used for both active ledger
@@ -1268,21 +1304,46 @@ pub async fn check_target(
     let doc = match hub.doc_get(doc_key).await {
         Ok(Some(doc)) => doc,
         Ok(None) => {
-            return Ok(if state_backed {
-                StateCheck::Resolved
-            } else {
-                StateCheck::Unknown
-            });
+            return Ok(
+                if state_backed || matches!(target, StateTarget::TrainHeld { .. }) {
+                    StateCheck::Resolved
+                } else {
+                    StateCheck::Unknown
+                },
+            );
         }
         Err(HubError::Invalid(why)) => {
             tracing::warn!(doc = doc_key, "could not read stall state: {why}");
             return Ok(StateCheck::Uncertain);
         }
+        Err(why) if matches!(target, StateTarget::TrainHeld { .. }) => {
+            tracing::warn!(doc = doc_key, "could not read held train state: {why}");
+            return Ok(StateCheck::Uncertain);
+        }
         Err(e) => return Err(e),
     };
     let v = &doc.value;
+    const HOST_VERSIONS: [&str; 2] = ["doc.state.host.v1", "doc.state.host.v2"];
+    let schema_ok = match target {
+        StateTarget::PrReady { .. } | StateTarget::PrGate { .. } => {
+            crate::schema::accepts("doc.state.pr.v1", v)
+        }
+        StateTarget::SeatNotRun { .. }
+        | StateTarget::SeatBoundAfterTask { .. }
+        | StateTarget::SeatHandover { .. } => crate::schema::accepts("doc.state.seat.v2", v),
+        StateTarget::HostDisk { .. } | StateTarget::HostReboot { .. } => {
+            HOST_VERSIONS.iter().any(|id| crate::schema::accepts(id, v))
+        }
+        StateTarget::TaskUnbound { .. } => crate::schema::accepts("doc.state.task.v1", v),
+        StateTarget::TrainHeld { .. } | StateTarget::None => true,
+    };
+    if !schema_ok {
+        tracing::warn!(doc = doc_key, "stall state does not match its schema");
+        return Ok(StateCheck::Uncertain);
+    }
     let active_plain = || StateCheck::Active {
         detail: None,
+        suffix: None,
         live_fields: BTreeMap::new(),
     };
     let state = match target {
@@ -1346,6 +1407,7 @@ pub async fn check_target(
                     );
                     StateCheck::Active {
                         detail: Some(reconciled),
+                        suffix: None,
                         live_fields: BTreeMap::new(),
                     }
                 }
@@ -1427,6 +1489,7 @@ pub async fn check_target(
                         ]);
                         StateCheck::Active {
                             detail,
+                            suffix: None,
                             live_fields,
                         }
                     } else {
@@ -1463,6 +1526,35 @@ pub async fn check_target(
                 StateCheck::Resolved
             } else {
                 active_plain()
+            }
+        }
+        StateTarget::TrainHeld {
+            repo,
+            since,
+            spent,
+            next,
+            figure,
+            ..
+        } => {
+            if !crate::schema::accepts("doc.lander.held.v1", v)
+                || check_train_held(v).is_err()
+                || v["repo"].as_str() != Some(repo.as_str())
+            {
+                tracing::warn!(doc = doc_key, "held train state is not doc.lander.held.v1");
+                StateCheck::Uncertain
+            } else if v["since"].as_str() == Some(since.as_str())
+                && v["spent"].as_u64() == Some(*spent)
+                && v["next"].as_u64() == Some(*next)
+                && v["figure"].as_u64() == Some(*figure)
+            {
+                let command = hgl_ai_kit::redact::redact(text(v, "command"));
+                StateCheck::Active {
+                    detail: Some(train_held_detail(v)),
+                    suffix: Some(format!("To go on: {command}")),
+                    live_fields: BTreeMap::new(),
+                }
+            } else {
+                StateCheck::Resolved
             }
         }
         StateTarget::None => StateCheck::Unknown,
@@ -1791,6 +1883,25 @@ pub(crate) fn state_target(b: &Value) -> StateTarget {
                 _ => StateTarget::None,
             }
         }
+        TRAIN_HELD => {
+            let raw_repo = text(b, "repo");
+            match (
+                key_token(raw_repo),
+                b["spent"].as_u64(),
+                b["next"].as_u64(),
+                b["figure"].as_u64(),
+            ) {
+                (Ok(repo), Some(spent), Some(next), Some(figure)) => StateTarget::TrainHeld {
+                    doc_key: format!("doc.lander.held.{repo}"),
+                    repo: raw_repo.to_owned(),
+                    since: text(b, "since").to_owned(),
+                    spent,
+                    next,
+                    figure,
+                },
+                _ => StateTarget::None,
+            }
+        }
         _ => StateTarget::None,
     }
 }
@@ -2023,6 +2134,45 @@ pub fn key(b: &Value) -> String {
         other => format!("other:{other}"),
     };
     short(raw)
+}
+
+/// Reader checks shared by `evt.watcher.stall` (`train_held`) and `doc.lander.held.v1`.
+pub fn check_train_held(b: &Value) -> Result<(), &'static str> {
+    let members_arr = b["members"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let members: BTreeSet<_> = members_arr.iter().map(Value::as_u64).collect();
+    if members.len() != members_arr.len() {
+        return Err("a member is named twice");
+    }
+    let [spent, next, figure] =
+        ["spent", "next", "figure"].map(|f| b[f].as_u64().unwrap_or_default());
+    if figure != 0 && next == 0 {
+        return Err("next is zero with a non-zero figure");
+    }
+    if figure != 0 && u128::from(spent) + u128::from(next) <= u128::from(figure) {
+        return Err("the next step fits in the figure");
+    }
+    Ok(())
+}
+
+/// Format a stall reminder title, keeping any un-truncated suffix line (e.g. a `train_held`
+/// command) whole on its own line below the bounded title.
+pub(crate) fn reminder_title(detail: &str, suffix: Option<&str>, max: usize) -> String {
+    let head = shown(&format!("stall still open: {detail}"), max);
+    match suffix {
+        Some(line) => format!("{head}\n{line}"),
+        None => head,
+    }
+}
+
+/// Optional un-truncated suffix line for a stall event body (currently `train_held`'s command).
+pub(crate) fn suffix_for(b: &Value) -> Option<String> {
+    (text(b, "kind") == TRAIN_HELD).then(|| {
+        let command = hgl_ai_kit::redact::redact(text(b, "command"));
+        format!("To go on: {command}")
+    })
 }
 
 /// Human-readable one-line title for an `evt.watcher.stall` body (before masking/cutting).
@@ -2326,37 +2476,62 @@ fn detail(on: &str, b: &Value) -> String {
             }
             s
         }
-        "train_held" => format!(
-            "{} train held by the red build limit since {}: {} spent, next step {}, limit {}",
-            text(b, "repo"),
-            text(b, "since"),
-            num(b, "spent"),
-            num(b, "next"),
-            num(b, "figure")
-        ),
-        BUCKET => {
-            let limit = &b["limit"];
-            let count = |v: &Value| grouped(v.as_u64().unwrap_or_default());
-            let (size, most) = match text(limit, "name") {
-                "bucket_keys" => (format!("{} keys", count(&b["keys"])), count(&limit["keys"])),
-                _ => {
-                    // Rounded up, so that it is never shown as the limit itself.
-                    let tenths = b["bytes"].as_u64().unwrap_or_default().div_ceil(GB / 10);
-                    (
-                        format!("{}.{} GB", grouped(tenths / 10), tenths % 10),
-                        format!("{} GB", count(&limit["gb"])),
-                    )
-                }
-            };
-            format!(
-                "{} bucket has {size} (limit {most}) since {}",
-                text(b, "unit"),
-                text(b, "since")
-            )
-        }
+        TRAIN_HELD => train_held_detail(b),
+        BUCKET => bucket_detail(b),
         HUB_STORE => hub_store(b),
         other => format!("{other} on {on}"),
     }
+}
+
+fn train_held_members(b: &Value) -> String {
+    b["members"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn train_held_detail(b: &Value) -> String {
+    let mut out = format!(
+        "{} train held by the red build limit since {}: {} spent, next step {}, limit {}",
+        text(b, "repo"),
+        text(b, "since"),
+        num(b, "spent"),
+        num(b, "next"),
+        num(b, "figure")
+    );
+    let members = train_held_members(b);
+    if !members.is_empty() {
+        out += &format!(" ({members})");
+    }
+    out
+}
+
+pub(crate) fn bucket_detail(b: &Value) -> String {
+    let limit = &b["limit"];
+    let count = |v: &Value| grouped(v.as_u64().unwrap_or_default());
+    let (size, most) = match text(limit, "name") {
+        "bucket_keys" => (format!("{} keys", count(&b["keys"])), count(&limit["keys"])),
+        _ => {
+            // Rounded up, so that it is never shown as the limit itself.
+            let tenths = b["bytes"].as_u64().unwrap_or_default().div_ceil(GB / 10);
+            (
+                format!("{}.{} GB", grouped(tenths / 10), tenths % 10),
+                format!("{} GB", count(&limit["gb"])),
+            )
+        }
+    };
+    format!(
+        "{} bucket has {size} (limit {most}) since {}",
+        text(b, "unit"),
+        text(b, "since")
+    )
 }
 
 fn stream_display(stream: &Value) -> String {
@@ -2785,6 +2960,24 @@ mod tests {
             Some("20261220T120000Z")
         );
         assert_eq!(ready_wait(&pr_review, &task_open_review, "landing"), None);
+
+        // State puts a running gate on the PR while `task.open_waits` still lists `review` and
+        // `queue`: review pauses (resolves), and landing stays backed by the PR gate.
+        let task_open_review_queue = json!({
+            "open_waits": [
+                { "on": "review", "since": "20261220T110000Z" },
+                { "on": "queue", "since": "20261220T120000Z" }
+            ]
+        });
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_review_queue, "review"),
+            None
+        );
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_review_queue, "landing")
+                .and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
 
         // Empty `open_waits` clears review even when PR/task summaries name it, while PR
         // landing/gate still counts for `landing`.

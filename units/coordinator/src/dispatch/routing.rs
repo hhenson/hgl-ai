@@ -475,6 +475,14 @@ impl Routing {
         }
     }
 
+    /// The bindings that the outstanding review and send-back choices name.
+    pub(super) fn reviewers(&self) -> impl Iterator<Item = &Binding> {
+        [&self.review, &self.sendback]
+            .into_iter()
+            .flatten()
+            .filter_map(|order| order.intent.reviewer.as_ref().map(|(_, binding)| binding))
+    }
+
     /// Binds whose outcome is not on record, each with the decision that
     /// records it: a review's, and that of an implementor who takes over a
     /// pin update.
@@ -1112,9 +1120,10 @@ impl Handling<'_> {
         if saved {
             self.publish_owed(hub, j, &mut at).await?;
         }
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
+        let rules = &rules.rules;
         let row = &*j.row;
-        let retiered = row.review.retiered(&row.task, &rules, &self.landing);
+        let retiered = row.review.retiered(&row.task, rules, &self.landing);
         if !retiered && (!moved || made) {
             *rev = at.unwrap_or(*rev);
             return Ok(());
@@ -1127,9 +1136,9 @@ impl Handling<'_> {
         // same trigger.
         let row = &mut *j.row;
         row.review
-            .refresh(&row.task, trigger, scope, &rules, &self.landing);
+            .refresh(&row.task, trigger, scope, rules, &self.landing);
         *rev = j.save(hub, at).await?;
-        Self::publish_review(hub, &j.row).await
+        self.publish_review(hub, &j.row).await
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
@@ -1229,8 +1238,8 @@ impl Handling<'_> {
             && !aside.published
         {
             let decision = aside.decision(task);
-            if published(hub, &decision, None).await?.is_none() {
-                hub.publish(decision).await?;
+            if self.kept.on_record(hub, &decision).await?.is_none() {
+                self.kept.publish(hub, decision).await?;
             }
             let mut saved = Some(rev);
             boxed(|| self.publish_owed(hub, &mut j, &mut saved)).await?;
@@ -1251,9 +1260,13 @@ impl Handling<'_> {
             && !order.sent
             && let Some((w, b)) = &order.intent.reviewer
             && let Some(to) = &order.intent.recipient
-            && published(hub, &order.decision(task), None).await?.is_some()
+            && self
+                .kept
+                .on_record(hub, &order.decision(task))
+                .await?
+                .is_some()
             && let Some(note) = order.note(task, self.notes.as_ref())
-            && let Some(seq) = published(hub, &note, Some(to)).await?
+            && let Some(seq) = self.kept.on_record_to(hub, &note, Some(to)).await?
         {
             j.row
                 .proofs
@@ -1269,9 +1282,17 @@ impl Handling<'_> {
         // So is an alert, before another controller can take its place.
         if let Some(order) = j.row.routing.unsent_read_alert()
             && let Some(to) = &order.intent.recipient
-            && published(hub, &order.decision(task), None).await?.is_some()
+            && self
+                .kept
+                .on_record(hub, &order.decision(task))
+                .await?
+                .is_some()
             && let Some(note) = order.note(task, self.notes.as_ref())
-            && published(hub, &note, Some(to)).await?.is_some()
+            && self
+                .kept
+                .on_record_to(hub, &note, Some(to))
+                .await?
+                .is_some()
         {
             order.sent = true;
             j.row.routing.keep_read_alert();
@@ -1281,9 +1302,13 @@ impl Handling<'_> {
             && !order.sent
             && order.intent.action == "signoff"
             && let Some(to) = &order.intent.recipient
-            && published(hub, &order.decision(task), None).await?.is_some()
+            && self
+                .kept
+                .on_record(hub, &order.decision(task))
+                .await?
+                .is_some()
             && let Some(note) = order.note(task, self.notes.as_ref())
-            && let Some(seq) = published(hub, &note, Some(to)).await?
+            && let Some(seq) = self.kept.on_record_to(hub, &note, Some(to)).await?
         {
             j.row.proofs.requested(seq, order.cause());
             order.sent = true;
@@ -1294,7 +1319,7 @@ impl Handling<'_> {
         if boxed(|| self.prove(hub, task, &mut j)).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
-        let pin_check = boxed(|| j.row.recheck_pin(hub, &tuning)).await?;
+        let pin_check = boxed(|| j.row.recheck_pin(hub, &self.reading, &tuning)).await?;
         if matches!(pin_check, pin::Recheck::Removed) {
             rev = j.save(hub, Some(rev)).await?;
         }
@@ -1374,8 +1399,8 @@ impl Handling<'_> {
         if !passes && j.row.routing.pass.take().is_some() {
             rev = j.save(hub, Some(rev)).await?;
         }
-        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
-        let rules = rules_of(&rules_doc)?;
+        let rules_at = self.reading.rules(hub).await?;
+        let (rules_doc, rules) = (&*rules_at.doc, &*rules_at.rules);
         if held && !passes && rules.flow.is_null() && rules.waivers.is_null() {
             return Ok(ControlFlow::Break(None));
         }
@@ -1394,7 +1419,7 @@ impl Handling<'_> {
         let mut candidate = j
             .row
             .review
-            .current(task, &rules, &self.landing)
+            .current(task, rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
         let needs_read = candidate.as_ref().is_some_and(|c| c.area.needs_read());
@@ -1405,14 +1430,14 @@ impl Handling<'_> {
             }
         }
         let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
-            .then(|| j.row.review.stuck(task, &rules))
+            .then(|| j.row.review.stuck(task, rules))
             .flatten();
         let blocked = j.row.pin_block().map(|p| p.at);
         if blocked.is_some() {
             candidate = None;
         }
         let ready = candidate.as_ref().or(stuck.as_ref());
-        let ready_at = blocked.or_else(|| ready.map(|c| j.row.review.ready_place(task, &rules, c)));
+        let ready_at = blocked.or_else(|| ready.map(|c| j.row.review.ready_place(task, rules, c)));
         let visit = j.row.review.visit();
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
@@ -1473,7 +1498,7 @@ impl Handling<'_> {
             sendback = None;
         }
         if sendback.is_none() && (blocked.is_some() || stuck.is_some()) {
-            let by = (&rules, rules_doc.revision);
+            let by = (rules, rules_doc.revision);
             let back =
                 boxed(|| self.unstick(hub, &mut j, stuck.as_ref(), by, (known, newer))).await?;
             (sendback, snapshot, spent) = back;
@@ -1484,7 +1509,7 @@ impl Handling<'_> {
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
             let at = (sendback.is_none() && !held).then_some(trigger);
-            let by = (&rules, rules_doc.revision);
+            let by = (rules, rules_doc.revision);
             let read = boxed(|| self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let ControlFlow::Break(read) = read else {
                 return Ok(ControlFlow::Continue(()));
@@ -1498,7 +1523,7 @@ impl Handling<'_> {
             }
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
-            let signer = control(&rules, "architect");
+            let signer = control(rules, "architect");
             let independent = signer
                 .as_ref()
                 .and_then(|s| s.key().ok())
@@ -1508,13 +1533,13 @@ impl Handling<'_> {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
-            let policy = inputs::PolicyAt::new(&rules_doc);
+            let policy = inputs::PolicyAt::new(rules_doc);
             boxed(|| {
                 self.reading.restore_with_policy(
                     hub,
                     task,
                     &mut snapshot,
-                    &rules,
+                    rules,
                     Some((&self.landing, tuning)),
                     Some(&policy),
                 )
@@ -1529,7 +1554,7 @@ impl Handling<'_> {
                 spent = rules.spent(&usage, &signed_out, now);
             }
             let pool = Pool {
-                rules: &rules,
+                rules,
                 snapshot: &snapshot,
                 usage: &usage,
                 signed_out: &signed_out,
@@ -1538,7 +1563,7 @@ impl Handling<'_> {
             let checks = ReviewChecks {
                 row: &j.row,
                 candidate: c,
-                rules: &rules,
+                rules,
                 snapshot: &snapshot,
                 landing: &self.landing,
                 after: j.row.routing.signoff_after(visit.as_ref()),
@@ -1621,7 +1646,7 @@ impl Handling<'_> {
                         whole: format!("{why}\n{}", detail.as_deref().unwrap_or_default()),
                         text: why,
                     };
-                    let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
+                    let mut stop = Intent::escalate(c, rules, why, tuning.escalation_bytes);
                     stop.text = detail;
                     stop.rule = Some(sendback::FINDINGS.into());
                     signoff = Some(stop);
@@ -1702,7 +1727,7 @@ impl Handling<'_> {
                     sendback = sendback.filter(|back| !back.untold);
                 }
                 let at = rules_doc.revision;
-                sendback = j.row.or_told(sendback, &rules, at, &tuning);
+                sendback = j.row.or_told(sendback, rules, at, &tuning);
             }
             let objected = withheld.is_some();
             contested = withheld.and_then(|o| {
@@ -1741,7 +1766,7 @@ impl Handling<'_> {
                 } else {
                     Intent::escalate(
                         c,
-                        &rules,
+                        rules,
                         "no independent architect configured".into(),
                         tuning.escalation_bytes,
                     )
@@ -1751,6 +1776,7 @@ impl Handling<'_> {
                 let doc = policy.get(hub).await?;
                 inputs::check(
                     hub,
+                    &self.reading,
                     task,
                     rules_doc.revision,
                     Some(&rules_doc.value),
@@ -1790,7 +1816,7 @@ impl Handling<'_> {
             // and architect. The operator's land step comes here too.
             if let Ok(facts) = &checked
                 && let Some(join) =
-                    join::Join::read(&rules, task, &c.head, &facts.change, &tuning, now)
+                    join::Join::read(rules, task, &c.head, &facts.change, &tuning, now)
                 && (!join.sign || signed)
                 && (!join.pull || read.is_none_or(|r| r.open()))
                 && !facts.conflict
@@ -1834,7 +1860,7 @@ impl Handling<'_> {
             {
                 // No reviewer and no signoff mends a chain of turns.
                 let why = why.into();
-                review = Some(Intent::escalate(c, &rules, why, tuning.escalation_bytes));
+                review = Some(Intent::escalate(c, rules, why, tuning.escalation_bytes));
             } else if !holds && !keep_review {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
@@ -1875,7 +1901,7 @@ impl Handling<'_> {
                     }
                 }) {
                     Ok(want) => want,
-                    Err(e) => Some(Intent::escalate(c, &rules, e, tuning.escalation_bytes)),
+                    Err(e) => Some(Intent::escalate(c, rules, e, tuning.escalation_bytes)),
                 };
                 early = last
                     && read
@@ -1884,7 +1910,7 @@ impl Handling<'_> {
             } else if holds && let Some(read) = read.filter(|r| !r.open()) {
                 // No review is due, and the landing waits for the read.
                 let turn = j.row.routing.read.as_ref().and_then(|read| read.turn());
-                review = read.reason(c, &rules, &tuning, turn.map(|(id, _)| id));
+                review = read.reason(c, rules, &tuning, turn.map(|(id, _)| id));
             }
             // No single gate of the lander serves it, so do not ask.
             if evidence.is_some()
@@ -1892,7 +1918,7 @@ impl Handling<'_> {
             {
                 evidence = None;
                 let why = format!("no landing is asked for: {why}").into();
-                let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
+                let mut stop = Intent::escalate(c, rules, why, tuning.escalation_bytes);
                 stop.rule = Some(AREA_UNSERVED.into());
                 review = Some(stop);
             }
@@ -1932,7 +1958,7 @@ impl Handling<'_> {
                 rules: rules_doc.revision,
                 main,
                 known,
-                limits: Limits::new(&rules, &tuning),
+                limits: Limits::new(rules, &tuning),
                 now: hub.clock().now(),
             }
         });
@@ -1942,7 +1968,7 @@ impl Handling<'_> {
             && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
             && let Some(why) = j.row.routing.attention(task, ask, Some(now), dropped)
-            && let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes)
+            && let intent = Intent::escalate(ask.change, rules, why.into(), tuning.escalation_bytes)
             // Review already owns a shared alert, such as a broken chain.
             // Leave its saved order in place even during migration.
             && review.as_ref() != Some(&intent)
@@ -1970,9 +1996,11 @@ impl Handling<'_> {
                 Some(order) if order.intent.recipient == intent.recipient => true,
                 // A new controller may take an alert whose decision is still
                 // unpublished. Once published, the decision fixes its recipient.
-                Some(order) if !order.sent => {
-                    published(hub, &order.decision(task), None).await?.is_none()
-                }
+                Some(order) if !order.sent => self
+                    .kept
+                    .on_record(hub, &order.decision(task))
+                    .await?
+                    .is_none(),
                 _ => false,
             };
             if due {
@@ -2096,130 +2124,131 @@ impl Handling<'_> {
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
             }
-            let order = if same {
-                let mut order = old.unwrap();
-                order.intent.needs_effort = want.as_ref().and_then(|i| i.needs_effort);
-                // An unpublished pick can be authorized again under the new
-                // revision. Preserve its id for any in-flight bridge bind.
-                if (order.revision != rules_doc.revision || by.is_some())
-                    && hub.fetch(&order.id).await?.is_none()
-                {
-                    order.revision = rules_doc.revision;
-                    order.by = by.or(order.by);
-                    j.row.routing.set_slot(slot, Some(order.clone()));
-                }
-                order
-            } else {
-                if let Some(previous) = &old
-                    && !previous.sent
-                {
-                    let evidence = boxed(|| self.supplant(hub, &mut j, previous)).await?;
-                    // The implementor started after all. The next delivery
-                    // finds that bind and finishes its send-back.
-                    ensure!(
-                        slot != Slot::Sendback
-                            || previous.step().is_none()
-                            || evidence != Evidence::Written,
-                        "send-back bind won during routing"
-                    );
-                    // A late write or void can consume the proposed number.
-                    // Rebuild this pick from the updated history on redelivery.
-                    if let Some(step) = previous.step()
-                        && want
-                            .as_ref()
-                            .and_then(|i| i.reviewer.as_ref())
-                            .is_some_and(|(w, b)| {
-                                w == step.worker && b.number == step.binding.number
-                            })
-                        && snapshot
-                            .workers
-                            .get(step.worker)
-                            .is_none_or(|h| h.last_number < step.binding.number)
+            let order =
+                if same {
+                    let mut order = old.unwrap();
+                    order.intent.needs_effort = want.as_ref().and_then(|i| i.needs_effort);
+                    // An unpublished pick can be authorized again under the new
+                    // revision. Preserve its id for any in-flight bridge bind.
+                    if (order.revision != rules_doc.revision || by.is_some())
+                        && !self.kept.has_record(hub, &order.id).await?
                     {
-                        j.row.routing.set_slot(slot, None);
-                        if let (Some(by), Some(i)) = (by, &want) {
-                            j.row.routing.pass = Some(Pass::review(*by, i));
+                        order.revision = rules_doc.revision;
+                        order.by = by.or(order.by);
+                        j.row.routing.set_slot(slot, Some(order.clone()));
+                    }
+                    order
+                } else {
+                    if let Some(previous) = &old
+                        && !previous.sent
+                    {
+                        let evidence = boxed(|| self.supplant(hub, &mut j, previous)).await?;
+                        // The implementor started after all. The next delivery
+                        // finds that bind and finishes its send-back.
+                        ensure!(
+                            slot != Slot::Sendback
+                                || previous.step().is_none()
+                                || evidence != Evidence::Written,
+                            "send-back bind won during routing"
+                        );
+                        // A late write or void can consume the proposed number.
+                        // Rebuild this pick from the updated history on redelivery.
+                        if let Some(step) = previous.step()
+                            && want.as_ref().and_then(|i| i.reviewer.as_ref()).is_some_and(
+                                |(w, b)| w == step.worker && b.number == step.binding.number,
+                            )
+                            && snapshot
+                                .workers
+                                .get(step.worker)
+                                .is_none_or(|h| h.last_number < step.binding.number)
+                        {
+                            j.row.routing.set_slot(slot, None);
+                            if let (Some(by), Some(i)) = (by, &want) {
+                                j.row.routing.pass = Some(Pass::review(*by, i));
+                            }
+                            j.save(hub, Some(rev)).await?;
+                            bail!("binding settled during routing");
                         }
-                        j.save(hub, Some(rev)).await?;
-                        bail!("binding settled during routing");
+                        // The void was waited for. The next round finds it settled.
+                        if starts && !j.fresh() {
+                            self.reading.end();
+                            return Ok(ControlFlow::Continue(()));
+                        }
                     }
-                    // The void was waited for. The next round finds it settled.
-                    if starts && !j.fresh() {
-                        self.reading.end();
-                        return Ok(ControlFlow::Continue(()));
+                    let supersedes = match &old {
+                        Some(o) if o.sent || self.kept.has_record(hub, &o.id).await? => {
+                            Some(o.id.clone())
+                        }
+                        _ => None,
+                    };
+                    let mut want = want;
+                    if let Some(i) = &mut want
+                        && i.action == "review"
+                    {
+                        let runs = &j.row.routing.tested;
+                        i.words = Some(tested::words(hub, runs, said_at, &i.head, &tuning).await?);
                     }
-                }
-                let supersedes = match &old {
-                    Some(o) if o.sent || hub.fetch(&o.id).await?.is_some() => Some(o.id.clone()),
-                    _ => None,
-                };
-                let mut want = want;
-                if let Some(i) = &mut want
-                    && i.action == "review"
-                {
-                    let runs = &j.row.routing.tested;
-                    i.words = Some(tested::words(hub, runs, said_at, &i.head, &tuning).await?);
-                }
-                if let Some(i) = &mut want
-                    && i.action == "signoff"
-                    && let Some((o, ready)) = &contested
-                {
-                    let objection = dispute::objected(hub, o, &tuning).await?;
-                    let answer = dispute::words(hub, *ready, &i.head, &tuning).await?;
-                    i.words = Some(objection + &answer);
-                }
-                let from = self.place_of(hub, trigger).await?;
-                let next = want.map(|intent| {
-                    let visit = ready_at.or(old.as_ref().map(Order::visit));
-                    let visit = visit.unwrap_or_default();
-                    let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
-                        snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
+                    if let Some(i) = &mut want
+                        && i.action == "signoff"
+                        && let Some((o, ready)) = &contested
+                    {
+                        let objection = dispute::objected(hub, o, &tuning).await?;
+                        let answer = dispute::words(hub, *ready, &i.head, &tuning).await?;
+                        i.words = Some(objection + &answer);
+                    }
+                    let from = self.place_of(hub, trigger).await?;
+                    let next = want.map(|intent| {
+                        let visit = ready_at.or(old.as_ref().map(Order::visit));
+                        let visit = visit.unwrap_or_default();
+                        let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
+                            snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
+                        });
+                        Order {
+                            // A rules or main event routes every task at its trigger.
+                            id: format!(
+                                "{}-{trigger}-{}-{}",
+                                if slot == Slot::Sendback {
+                                    "sendback"
+                                } else {
+                                    "review"
+                                },
+                                rev.0,
+                                crate::review::scope(task)
+                            ),
+                            trigger,
+                            trigger_origin: from.origin,
+                            visit: visit.seq,
+                            visit_origin: visit.origin,
+                            intent,
+                            revision: rules_doc.revision,
+                            supersedes,
+                            bind,
+                            sent: false,
+                            again: None,
+                            by,
+                        }
                     });
-                    Order {
-                        // A rules or main event routes every task at its trigger.
-                        id: format!(
-                            "{}-{trigger}-{}-{}",
-                            if slot == Slot::Sendback {
-                                "sendback"
-                            } else {
-                                "review"
-                            },
-                            rev.0,
-                            crate::review::scope(task)
-                        ),
-                        trigger,
-                        trigger_origin: from.origin,
-                        visit: visit.seq,
-                        visit_origin: visit.origin,
-                        intent,
-                        revision: rules_doc.revision,
-                        supersedes,
-                        bind,
-                        sent: false,
-                        again: None,
-                        by,
+                    if reviewing
+                        && let Some(previous) =
+                            old.filter(|o| o.sent && o.intent.action == "review")
+                    {
+                        j.row.routing.last_review = Some(Box::new(previous));
                     }
-                });
-                if reviewing
-                    && let Some(previous) = old.filter(|o| o.sent && o.intent.action == "review")
-                {
-                    j.row.routing.last_review = Some(Box::new(previous));
-                }
-                if let Some(order) = &next {
-                    j.row.routing.ordered(&order.intent);
-                }
-                j.row.routing.set_slot(slot, next.clone());
-                let Some(order) = next else {
-                    rev = j.save(hub, Some(rev)).await?;
-                    continue;
+                    if let Some(order) = &next {
+                        j.row.routing.ordered(&order.intent);
+                    }
+                    j.row.routing.set_slot(slot, next.clone());
+                    let Some(order) = next else {
+                        rev = j.save(hub, Some(rev)).await?;
+                        continue;
+                    };
+                    if order.bind
+                        && let Some((w, b)) = &order.intent.reviewer
+                    {
+                        j.reserve(w, b)?;
+                    }
+                    order
                 };
-                if order.bind
-                    && let Some((w, b)) = &order.intent.reviewer
-                {
-                    j.reserve(w, b)?;
-                }
-                order
-            };
             if slot == Slot::Sendback && order.step().is_some() {
                 // Only this bind's own refusal says what to wait for now.
                 j.row.routing.waiting = None;

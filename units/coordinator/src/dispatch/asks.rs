@@ -36,7 +36,13 @@ impl Handling<'_> {
         }
         // Before anything that a later event can change, such as a full account.
         let class = journal.row.work.class;
-        if let Some(why) = rules(hub).await?.not_in_mix(worker, class) {
+        if let Some(why) = self
+            .reading
+            .rules(hub)
+            .await?
+            .rules
+            .not_in_mix(worker, class)
+        {
             return Err(why.into());
         }
         let mut s = journal.snapshot(hub).await?;

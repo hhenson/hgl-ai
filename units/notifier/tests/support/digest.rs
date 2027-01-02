@@ -367,7 +367,7 @@ async fn long_stream_names_of_the_hub_store_are_in_the_digest() {
     for (n, name) in names.iter().enumerate() {
         event["body"]["largest"][n]["stream"] = json!(name);
     }
-    // One crossing has room for whole names, and ten have not.
+    // Both one crossing and ten crossings keep stream names whole (carrying overflow forward).
     for (n, count) in [(1, 1), (2, 10)] {
         for crossing in 0..count {
             let id = format!("store-{n}-{crossing}");
@@ -387,7 +387,7 @@ async fn long_stream_names_of_the_hub_store_are_in_the_digest() {
         assert!(title.contains(line), "{title}");
         let [a, b, c] = &names;
         let whole = format!("  Largest streams: {a} 21.5 GB, {b} 15.0 GB, {c} 9.7 GB");
-        assert_eq!(title.contains(&whole), count == 1, "{title}");
+        assert!(title.contains(&whole), "{title}");
         let shown = title.matches(line).count();
         assert_eq!(title.matches(" 9.7 GB").count(), shown, "{title}");
         assert!(title.len() <= 4000, "{title}");
@@ -395,6 +395,160 @@ async fn long_stream_names_of_the_hub_store_are_in_the_digest() {
             assert!(title.ends_with(&format!("and {} more", count - shown)));
         }
     }
+}
+
+/// Without a matching urgent rule, `bucket_size` and `train_held` reach the next digest (with
+/// `train_held`'s command whole), while other stalls stay out. When urgent, neither is duplicated
+/// into the digest, including repeat reports suppressed by backoff.
+#[tokio::test]
+async fn non_urgent_bucket_size_and_train_held_reach_the_digest() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.rule("urgent", json!([])).await;
+    let mut up = fleet.start().await;
+
+    let mut bucket = example("watcher/evt.watcher.stall.v9", "bucket-size-keys");
+    bucket["env"]["id"] = json!("bucket-1");
+    let mut held = example("watcher/evt.watcher.stall.v9", "train-held");
+    held["env"]["id"] = json!("held-1");
+    let held_cmd = "hgl-ai rules set lander.figures.red_builds 63 --reason 'red  build'";
+    held["body"]["command"] = json!(held_cmd);
+    let mut disk = example("watcher/evt.watcher.stall.v9", "disk");
+    disk["env"]["id"] = json!("disk-1");
+
+    for event in [&bucket, &held, &disk] {
+        let id = event["env"]["id"].as_str().unwrap();
+        fleet.inject(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await, None, "{id}");
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert_eq!(
+        title,
+        format!(
+            "Digest: 1 large bucket, 1 held train\n\
+             Large buckets:\n\
+             - forge bucket has 283,566 keys (limit 150,000) since 20270101T080000Z\n\
+             Held trains:\n\
+             - demo train held by the red build limit since 20270101T082300Z: \
+             20 spent, next step 43, limit 24 (#34, #36, #41)\n  To go on: {held_cmd}"
+        )
+    );
+    fleet.settled("tick-digest-1", "sent", "").await;
+    fleet
+        .once(digest::RECORD, |v| v.get("pending").is_none())
+        .await;
+
+    // Under urgent rules, both go out immediately and neither enters the digest, even if a
+    // repeat report arrives inside backoff in a later digest window.
+    fleet
+        .rule("urgent", json!([{ "event": "evt.watcher.stall" }]))
+        .await;
+    let mut bucket_u = bucket.clone();
+    bucket_u["env"]["id"] = json!("bucket-urgent");
+    let mut held_u = held.clone();
+    held_u["env"]["id"] = json!("held-urgent");
+    for event in [&bucket_u, &held_u] {
+        let id = event["env"]["id"].as_str().unwrap();
+        fleet.inject(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert!(fleet.attempts.recv().await.is_some());
+    }
+    fleet.schedule_tick("tick-digest-2", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-2").await, Handled::Done);
+    assert_eq!(fleet.item("tick-digest-2").await, None);
+
+    // Repeat report inside backoff has no item of its own, yet must stay out of the digest.
+    let mut bucket_repeat = bucket.clone();
+    bucket_repeat["env"]["id"] = json!("bucket-backoff");
+    fleet.inject(&bucket_repeat);
+    assert_eq!(handled(&mut up, "bucket-backoff").await, Handled::Done);
+    assert_eq!(fleet.item("bucket-backoff").await, None);
+    fleet.schedule_tick("tick-digest-3", "digest", 3, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-3").await, Handled::Done);
+    assert_eq!(fleet.item("tick-digest-3").await, None);
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// Six `hub_store` crossings with three 255-character stream names (including two names differing
+/// only at the end) reduce the list count before shortening names, never mark shortened rows as
+/// delivered, and deliver every crossing with whole distinct stream names across digests.
+#[tokio::test]
+async fn six_hub_store_crossings_with_long_distinct_end_names_deliver_whole_names_across_digests() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet.rule("urgent", json!([])).await;
+    let mut up = fleet.start().await;
+
+    let prefix = "s".repeat(250);
+    let name_a = format!("{prefix}-one1");
+    let name_b = format!("{prefix}-two2");
+    let name_c = format!("{prefix}-thr3");
+    assert_eq!(name_a.len(), 255);
+    assert_eq!(name_b.len(), 255);
+    assert_eq!(name_c.len(), 255);
+
+    let mut base = example("watcher/evt.watcher.stall.v9", "hub-store-file-high");
+    for (n, name) in [&name_a, &name_b, &name_c].into_iter().enumerate() {
+        base["body"]["largest"][n]["stream"] = json!(name);
+    }
+
+    // Also include a non-urgent bucket_size in window 1 to verify hub_store_after carry-forward
+    // never re-delivers settled bucket_size stalls in window 2.
+    let mut bucket = example("watcher/evt.watcher.stall.v9", "bucket-size-keys");
+    bucket["env"]["id"] = json!("bucket-with-stores");
+    fleet.inject(&bucket);
+    assert_eq!(handled(&mut up, "bucket-with-stores").await, Handled::Done);
+
+    for i in 0..6_usize {
+        let mut event = base.clone();
+        let id = format!("long-store-{i}");
+        event["env"]["id"] = json!(id);
+        event["body"]["since"] = json!(format!("20270102T1639{i:02}Z"));
+        fleet.inject(&event);
+        assert_eq!(handled(&mut up, &id).await, Handled::Done);
+    }
+
+    let whole = format!("  Largest streams: {name_a} 21.5 GB, {name_b} 15.0 GB, {name_c} 9.7 GB");
+    let mut delivered = 0_usize;
+    let mut bucket_deliveries = 0_usize;
+    for tick_n in 1_u64..=4 {
+        let tick = format!("tick-digest-{tick_n}");
+        fleet.schedule_tick(&tick, "digest", tick_n, 300).await;
+        assert_eq!(handled(&mut up, &tick).await, Handled::Done);
+        if fleet.item(&tick).await.is_none() {
+            break;
+        }
+        let title = fleet.attempts.recv().await.unwrap().title;
+        assert!(title.len() <= 4000, "{tick}: {} bytes", title.len());
+        let rows = title.matches("- hub file store high:").count();
+        assert!(rows > 0, "{tick}: {title}");
+        assert_eq!(
+            title.matches(&whole).count(),
+            rows,
+            "{tick}: every shown row must keep all three 255-char stream names whole:\n{title}"
+        );
+        bucket_deliveries += title.matches("forge bucket has 283,566 keys").count();
+        delivered += rows;
+        fleet.settled(&tick, "sent", "").await;
+        fleet
+            .once(digest::RECORD, |v| v.get("pending").is_none())
+            .await;
+    }
+    assert_eq!(delivered, 6);
+    assert_eq!(bucket_deliveries, 1);
+    assert_eq!(fleet.cursor().await.unwrap().get("hub_store_after"), None);
+    assert_eq!(
+        fleet
+            .notifier()
+            .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+            .await
+            .unwrap()
+            .len(),
+        6
+    );
 }
 
 /// An unhandled (set-aside) `hub_store` event delivered by a digest records its crossing identity

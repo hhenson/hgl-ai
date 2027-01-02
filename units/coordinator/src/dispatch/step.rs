@@ -842,7 +842,8 @@ impl Handling<'_> {
             let Some(class) = class else {
                 return refused("the issue has no class: one complexity and one risk label".into());
             };
-            let rules = self.reading.rules(hub).await?;
+            let rules_at = self.reading.pick_rules(hub).await?;
+            let rules = &rules_at.rules;
             if !bound {
                 if !state["queue"].is_object() {
                     set_aside.push(unqueued(j.row.review.labels()));
@@ -855,7 +856,9 @@ impl Handling<'_> {
                     set_aside.push("start_labels has none of its labels alone".into());
                 }
             }
-            let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+            let accounts = self
+                .accounts(hub, rules_at.rules.clone(), &j.row, &mut s)
+                .await?;
             let pool = accounts.pool(&s);
             let named = Named {
                 account: ask.account.as_deref(),
@@ -938,11 +941,12 @@ impl Handling<'_> {
             if (now.pr, now.head.as_str()) != (pr, head) || review.awaits_push() {
                 return Ok(Err("the pull request or head is no longer current".into()));
             }
-            let rules = rules(hub).await?;
-            if review.writers.chain(&task, head, &rules).is_ok() {
+            let rules = self.reading.rules(hub).await?;
+            let rules = &rules.rules;
+            if review.writers.chain(&task, head, rules).is_ok() {
                 return Ok(Err("no detached writer line to set aside".into()));
             }
-            if let Err(why) = review.writers.chain_with(&task, head, &rules, Some(commit)) {
+            if let Err(why) = review.writers.chain_with(&task, head, rules, Some(commit)) {
                 return Ok(Err(why));
             }
             review.writer_aside = Some(crate::review::WriterAside {
@@ -953,7 +957,7 @@ impl Handling<'_> {
                 published: false,
             });
             let trigger = hub.events_tail().await?.seq;
-            review.refresh(&task, trigger, None, &rules, &self.landing);
+            review.refresh(&task, trigger, None, rules, &self.landing);
             j.save(hub, Some(rev)).await?;
         }
         let trigger = hub.events_tail().await?.seq;
@@ -978,9 +982,9 @@ impl Handling<'_> {
         let Ok(pick) = &step.choice else {
             return Ok(Ok(()));
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
         let account = ask.account.as_deref().unwrap_or_default();
-        let Some(host) = rules.accounts.get(account).map(|a| a.host.as_str()) else {
+        let Some(host) = rules.rules.accounts.get(account).map(|a| a.host.as_str()) else {
             return Ok(Err(format!("the rules have no account {account}")));
         };
         // One on this host is finished by its own bridge, and so is one whose
@@ -1154,7 +1158,7 @@ impl Handling<'_> {
         let to = task.worker("impl").seat();
         let note = step.asked.note(task, step.class);
         let id = note.id.clone();
-        let seq = match routing::published(hub, &note, Some(&to)).await? {
+        let seq = match self.kept.on_record_to(hub, &note, Some(&to)).await? {
             Some(seq) => seq,
             None if j.row.work.ended => return Ok(Handled::Refused("the task is over".into())),
             None if !j.row.one_more.stands(&step.asked) => {
@@ -1185,8 +1189,8 @@ impl Handling<'_> {
                 issue: Some(task.issue),
                 ..About::default()
             });
-        if routing::published(hub, &decision, None).await?.is_none() {
-            hub.publish(decision).await?;
+        if self.kept.on_record(hub, &decision).await?.is_none() {
+            self.kept.publish(hub, decision).await?;
         }
         j.row.last_note = id;
         Ok(Handled::Done)

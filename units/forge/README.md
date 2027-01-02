@@ -1580,17 +1580,17 @@ Other requests are answered while it waits for the forge.
 
 An adaptor that starts while another one has the webhook address is a standby
 (`src/adaptor/standby.rs`, #7291). It is up and answers health. It takes no webhook, event
-or other request and writes nothing on the forge. A request that the hub gives it goes back
-and comes again after `return_after_s`.
+or other request and writes nothing on the forge. The kit gives a request that the hub gives
+it back, to come again after `[kit] return_after_s`.
 
 1. It first reads the kinds of event for which no place is saved, such as those that are new
    in its version. That is all of EVT and can take many minutes, in which the first adaptor
-   works on. Until it is done the health check `standby` fails and says `reads EVT for KIND,
+   works on. Until it is done the health check `standby-read` fails and says `reads EVT for KIND,
    at N of M`, so under `Type=notify` the service manager is not told that it is ready.
    `TimeoutStartSec` has to allow for that: a read that is cut begins again.
    If the first one still reads such a kind itself, the place that is saved first counts for
    both.
-2. Then `standby` is ok, and the first one can be stopped. At SIGTERM that one finishes its
+2. Then `standby-read` is ok, and the first one can be stopped. At SIGTERM that one finishes its
    message or request within `[kit] stop_for`, and takes webhooks meanwhile. Then it answers
    each new one with 503 at once, and has `drain_s` for those that have begun. It has the
    address until it ends. Its workers are cut where they are: what they do is in documents,
@@ -1612,7 +1612,6 @@ standby, and health answers only once all of EVT that is due is read.
 ```toml
 [forge.standby]
 look_again_ms = 200   # the address is tried again after this (1 to 60000)
-return_after_s = 1    # a request that it gives back comes again after this (1 to 300)
 drain_s = 10          # at a stop, webhooks that have begun have so long to end (1 to 60)
 ```
 

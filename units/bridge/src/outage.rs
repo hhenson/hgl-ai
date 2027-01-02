@@ -92,7 +92,7 @@ pub(super) struct Link {
     /// Why the call that waits now was not answered: of the seat loop, or in
     /// [`Link::beside`] of the service.
     fault: Arc<Mutex<Option<HubError>>>,
-    /// The service is a standby's, which takes no request but health.
+    /// The kit selects a standby's requests; their returns keep the bridge's configured wait.
     standby: bool,
     /// How many turns wait to start their command, for each [`Lack`].
     no_room: Arc<[AtomicUsize; 3]>,
@@ -262,12 +262,10 @@ impl Link {
         &self.logins
     }
 
-    /// The link of a standby: no seat loop is behind it, so no call waits.
-    pub fn standby(self) -> Self {
-        Self {
-            standby: true,
-            ..self
-        }
+    /// The kit limits this service's intake to health, with the bridge's own return delay.
+    pub fn standby(mut self) -> Self {
+        self.standby = true;
+        self
     }
 
     /// The same link for the service, whose calls wait beside the loop's: why
@@ -517,6 +515,11 @@ impl Acker for Held {
         self.link.wait(&self.what, |_| self.acker.ack()).await
     }
     async fn nak(&self, delay: std::time::Duration) -> Result<()> {
+        let delay = if self.link.standby {
+            self.link.shown.tuning().return_after()
+        } else {
+            delay
+        };
         self.link.wait(&self.what, |_| self.acker.nak(delay)).await
     }
     async fn term(&self) -> Result<()> {
@@ -573,10 +576,13 @@ impl Hub for Link {
     /// The service reads its requests here. They end with the seat loop, in
     /// its error, so that the service and the process do.
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        let mut requests = self.hub.requests(unit).await?;
-        if self.standby {
-            requests = standby::health_alone(requests, self.shown.tuning().return_after());
-        }
+        let requests = self.hub.requests(unit).await?;
+        let requests = if self.standby {
+            let link = self.clone();
+            requests.map(move |d| d.map(|d| link.held(d))).boxed()
+        } else {
+            requests
+        };
         let read = (requests, self.clone());
         Ok(
             futures::stream::unfold(read, |(mut requests, link)| async move {

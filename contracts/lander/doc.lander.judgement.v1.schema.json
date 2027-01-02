@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.lander.judgement.<repo>.<pr>, v1: the lander's judgement of one pull-request head. Level: the task's. The repository and pull request are separate key-token.v1 parts. The lander writes the document under the repository lease by put-if-revision, then publishes evt.lander.status only as a hint to look again. serial rises with every write for the pull request, also when the answer is unchanged. judged.through is the EVT place of the newest fact counted, so a reader acts only once it is at or past the newest receipt, sign-off or Ready it holds for this head. A later (head, serial) supersedes an earlier one; an equal serial is a no-op. The shapes are units/lander/src/judgement.rs and review_judge/need.rs. The eight lines exclude the land ask, which ask names separately. record and exception are for people; nothing acts on either.",
+  "type": "object",
+  "required": ["repo", "pr", "head", "serial", "judged", "answer", "ask", "wrote", "lines"],
+  "properties": {
+    "repo": {"$ref": "doc.lander.queue.v1.schema.json#/properties/repo"},
+    "pr": {"$ref": "doc.lander.queue.v1.schema.json#/properties/asks/items/properties/pr"},
+    "issue": {
+      "description": "The task where it differs from the pull request; omit when the pull request is its own task.",
+      "$ref": "doc.lander.queue.v1.schema.json#/properties/asks/items/properties/issue"
+    },
+    "head": {"$ref": "doc.lander.queue.v1.schema.json#/properties/asks/items/properties/head"},
+    "serial": {
+      "description": "The judgement's sequence within this pull request, beginning at 1 and rising on every write. It is independent of the hub document revision.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "judged": {
+      "description": "The basis of the judgement. A stacked judgement names the published base in main, not current main.",
+      "type": "object",
+      "required": ["through", "rules", "settings", "main"],
+      "properties": {
+        "through": {"type": "integer", "minimum": 0},
+        "rules": {
+          "description": "The retained doc.rules revision used for review policy and flow rows, or null when the rules could not be read. A null revision still writes a waits judgement rather than leaving the older document in place.",
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "settings": {
+          "description": "The complete landing-settings text used for tier, bar, disjointness and platform selection, as landing_tier_snapshot returns it, or null when the settings could not be read. The judgement is then still written, and its answer is never lands.",
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "main": {
+          "description": "The main or published train base judged against; null where no published base applies.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    },
+    "answer": {
+      "description": "The worst of the seven landing prerequisites: lands when all hold, waits when one is missing or unjudged, fails when one fails. batch alone does not change this answer.",
+      "enum": ["lands", "waits", "fails"]
+    },
+    "ask": {
+      "description": "The landing ask whose queue position this is, or null for a judgement made without one (every Ready is judged, asked or not).",
+      "type": ["object", "null"],
+      "required": ["request", "place", "of"],
+      "properties": {
+        "request": {"$ref": "doc.lander.queue.v1.schema.json#/properties/asks/items/properties/request"},
+        "place": {"type": "integer", "minimum": 1},
+        "of": {"type": "integer", "minimum": 1}
+      }
+    },
+    "wrote": {
+      "description": "The families that wrote the change where a review conflicts with them; null otherwise, including when the chain of turns breaks.",
+      "type": ["array", "null"],
+      "items": {"$ref": "review-need.v1.schema.json#/properties/accepts/properties/wrote/properties/known/items"}
+    },
+    "gone": {
+      "description": "True when this head cannot land on this main, including by override. Absent means false.",
+      "type": "boolean",
+      "default": false
+    },
+    "minimum_tier": {
+      "description": "The least tier that suffices on judged.main, 1 to 3, where the pull request's tier label is missing or lower. Absent when no minimum is stated here; that alone does not prove the label sufficient.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3
+    },
+    "lines": {
+      "description": "The seven landing prerequisites and batch, in standing.rs order: pull request, receipt, sign-off, findings, gate, merges, holds, batch. The land ask is not a line.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "status", "needed", "record", "needs"],
+        "properties": {
+          "name": {"enum": ["pull request", "receipt", "sign-off", "findings", "gate", "merges", "holds", "batch"]},
+          "status": {
+            "description": "unjudged means the judge stopped before this line; the legacy status event renders it missing.",
+            "enum": ["holds", "missing", "fails", "unjudged"]
+          },
+          "needed": {
+            "description": "Which steps require this line: joining a train or landing.",
+            "type": "object",
+            "required": ["join", "land"],
+            "properties": {
+              "join": {"type": "boolean"},
+              "land": {"type": "boolean"}
+            }
+          },
+          "record": {
+            "description": "The human record, printable ASCII and at most 512 bytes. Nothing acts on it.",
+            "type": "string",
+            "pattern": "^[ -~]{0,512}$"
+          },
+          "exception": {
+            "description": "The flow omission or waiver behind this line, rendered for people in the same bounded form as record.",
+            "$ref": "#/properties/lines/items/properties/record"
+          },
+          "needs": {
+            "description": "What this line still needs as typed data. Need is externally tagged in snake_case; the unit variants read and ask are strings.",
+            "type": "array",
+            "items": {
+              "type": ["object", "string"],
+              "properties": {
+                "review": {"$ref": "review-need.v1.schema.json"},
+                "read": {"enum": []},
+                "signoff": {
+                  "type": "object",
+                  "required": ["bar"],
+                  "properties": {
+                    "bar": {
+                      "description": "The sign-off bar from tier.rs: the architect's or the owner's.",
+                      "enum": ["architect", "owner"]
+                    }
+                  }
+                },
+                "findings": {
+                  "type": "object",
+                  "required": ["seq"],
+                  "properties": {
+                    "seq": {
+                      "description": "The newest blocking finding's EVT place.",
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "gate": {
+                  "type": "object",
+                  "required": ["unit", "platform", "state"],
+                  "properties": {
+                    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+                    "platform": {"type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"},
+                    "state": {
+                      "description": "The gate's plan.rs state without its request or work id: ask anew (open), repeat an unanswered request (unheard), wait for its retry (held), or wait for the build or tests.",
+                      "enum": ["open", "unheard", "held", "building", "testing"]
+                    }
+                  }
+                },
+                "chain": {
+                  "type": "object",
+                  "required": ["breaks_at"],
+                  "properties": {
+                    "breaks_at": {
+                      "description": "The head where the chain of turns breaks and writers become unknown.",
+                      "$ref": "#/properties/head"
+                    }
+                  }
+                },
+                "head": {
+                  "type": "object",
+                  "required": ["why"],
+                  "properties": {
+                    "why": {
+                      "description": "Why the head cannot be judged: the closed list closed, moved or draft, or unknown with the fact and reason. This is not a refused receipt's Cause.",
+                      "type": ["object", "string"],
+                      "properties": {
+                        "unknown": {
+                          "type": "object",
+                          "required": ["fact", "why"],
+                          "properties": {
+                            "fact": {"type": "string", "minLength": 1},
+                            "why": {"type": "string", "minLength": 1}
+                          }
+                        }
+                      },
+                      "oneOf": [
+                        {"const": "closed"},
+                        {"const": "moved"},
+                        {"const": "draft"},
+                        {"type": "object", "required": ["unknown"]}
+                      ]
+                    }
+                  }
+                },
+                "owner": {
+                  "type": "object",
+                  "required": ["thread"],
+                  "properties": {
+                    "thread": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
+                  }
+                },
+                "ask": {"enum": []}
+              },
+              "oneOf": [
+                {"type": "object", "required": ["review"]},
+                {"const": "read"},
+                {"type": "object", "required": ["signoff"]},
+                {"type": "object", "required": ["findings"]},
+                {"type": "object", "required": ["gate"]},
+                {"type": "object", "required": ["chain"]},
+                {"type": "object", "required": ["head"]},
+                {"type": "object", "required": ["owner"]},
+                {"const": "ask"}
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

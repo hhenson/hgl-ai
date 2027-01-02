@@ -555,3 +555,70 @@ async fn a_builder_that_hands_over_keeps_why_it_stopped_a_build() {
         }
     }
 }
+
+/// hgl-ai#8800 (2): a running landed packaging build superseded across a restart,
+/// crashed draining process (with `doc.builder.end.<id>`), or recovery error still records
+/// `superseded_by` so task cleanup does not wedge forever.
+#[tokio::test(start_paused = true)]
+async fn a_running_landed_build_superseded_across_restart_or_error_unblocks_cleanup() {
+    for mode in ["restart", "wish", "error"] {
+        let site = Site::of_landings().await;
+        let h = site.h.as_ref();
+        had_place(h, "host-a", "hgl-ai", 12).await;
+
+        let mut old = site.packaging(FIRST, 1);
+        old["status"] = "running".into();
+        let claim = json!({
+            "asked": old["asked"],
+            "landing": 12,
+            "submission": old,
+        });
+        h.doc_create(&format!("{CLAIMS}{FIRST}"), claim)
+            .await
+            .unwrap();
+        h.doc_create(&key(FIRST), old).await.unwrap();
+
+        let mut landed = ended_with(h, 9, json!([FIRST])).await;
+        landed["repo"] = "hgl-ai".into();
+        landed["issue"] = 12.into();
+        let landing = landing::landing(h, "hgl-ai", 12);
+        h.doc_create(&landing, landed).await.unwrap();
+
+        if mode == "wish" {
+            // Successor wrote `doc.builder.end.<FIRST>` with `by` before the draining process
+            // crashed; SECOND is not even pending any more.
+            site.worker.ask_end(h, FIRST, Some(SECOND)).await.unwrap();
+        } else {
+            let new = site.packaging(SECOND, 2);
+            h.doc_create(&key(SECOND), new).await.unwrap();
+        }
+
+        if mode == "error" {
+            let err = anyhow::anyhow!("preparation failed");
+            site.worker.recover(h, FIRST, Some(&err)).await.unwrap();
+            site.worker.look_at_landings(h).await;
+        } else {
+            site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        }
+
+        let row = site.saved(FIRST).await;
+        assert_eq!(row["status"], "not-run", "{mode}: {row}");
+        assert_eq!(row["superseded_by"], SECOND, "{mode}: {row}");
+        assert_eq!(
+            row["reason"],
+            landing::replaced_reason(SECOND),
+            "{mode}: {row}"
+        );
+        assert!(row["not_run_cause"].is_null(), "{mode}: {row}");
+
+        let landing_doc = h.doc_get(&landing).await.unwrap().unwrap().value;
+        assert_eq!(landing_doc["done"], true, "{mode}: {landing_doc}");
+        assert_eq!(
+            site.script.tree.lock().unwrap().removed,
+            [PLACE],
+            "{mode}: checkout must be removed"
+        );
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+}

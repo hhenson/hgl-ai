@@ -1,5 +1,6 @@
 //! A verdict names the work. Never carry a cached "passed" bit across a check.
 use super::*;
+pub use crate::flight::Flight;
 
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Entry {
@@ -333,26 +334,6 @@ pub struct Cancelled {
     pub order: u64,
     pub reason: String,
 }
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Flight {
-    pub signed: SignedOrder,
-    pub prior_build: String,
-    pub platform: String,
-    pub without: Vec<String>,
-    pub force: Option<String>,
-    pub request: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proof: Option<String>,
-}
-impl Flight {
-    pub fn op(&self) -> &Operation {
-        &self.signed.order.operation
-    }
-    pub fn id(&self) -> &str {
-        &self.signed.order.id
-    }
-}
-
 pub fn platform(b: &Value) -> String {
     let arch = match string(&b["arch"]) {
         "aarch64" => "arm64",
@@ -363,13 +344,10 @@ pub fn platform(b: &Value) -> String {
 
 impl Plan {
     pub async fn load(h: &dyn Hub) -> Result<(Self, Revision)> {
-        match h.doc_get(SET).await? {
+        let (mut p, revision) = match h.doc_get(SET).await? {
             Some(d) => {
-                let mut p: Self = serde_json::from_value(d.value)?;
-                p.fence_legacy();
-                p.place_legacy();
-                p.finish_legacy();
-                Ok((p, d.revision))
+                let p: Self = serde_json::from_value(d.value)?;
+                (p, d.revision)
             }
             None => {
                 let p = Self {
@@ -377,12 +355,25 @@ impl Plan {
                     places: Some(Default::default()),
                     ..Self::default()
                 };
-                Ok((p, Revision(0)))
+                (p, Revision(0))
             }
+        };
+        p.fence_legacy();
+        p.place_legacy();
+        p.finish_legacy();
+        Ok((p, revision))
+    }
+    pub(crate) async fn load_agent(h: &dyn Hub, host: &str) -> Result<(Self, Revision)> {
+        let (mut p, revision) = Self::load(h).await?;
+        if let Some((_, flight, _)) = flight::of_host(h, host).await?.into_iter().next() {
+            p.flight = Some(flight);
         }
+        Ok((p, revision))
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
-        put(h, SET, serde_json::to_value(self)?, rev).await
+        let revision = put(h, SET, serde_json::to_value(self)?, rev).await?;
+        flight::after_set_save(h).await?;
+        Ok(revision)
     }
 
     // Nobody noted whether these rolls were finished. One that is still asked for goes on.

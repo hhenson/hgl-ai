@@ -60,7 +60,7 @@ async fn step(lane: &Lane, cause: &Cause, now: crate::Time) -> Result<()> {
             },
             Effect::Ask {
                 request: Draft::new("req.other.work", json!(3)),
-                until: now + chrono::Duration::hours(23),
+                until: now + chrono::Duration::minutes(5),
             },
             Effect::Wake {
                 tag: "wake".into(),
@@ -126,8 +126,7 @@ struct World {
     hub: MemoryHub,
     worker: MemoryClient,
     go: Place,
-    /// Answers each request and leaves it unacknowledged: for as long the hub here joins
-    /// one asked again to it, as NATS does for its duplicate window.
+    /// Answers and acknowledges each request, as a live unit does on NATS.
     other: tokio::task::JoinHandle<()>,
 }
 
@@ -139,6 +138,8 @@ impl Drop for World {
 
 async fn world() -> World {
     let (hub, _) = MemoryHub::scripted();
+    hub.keep_receipts();
+    hub.reply_age(crate::testing::layout::MIN_REPLY_AGE);
     hub.grant("worker", "note.>");
     hub.only("req.other.work", &["worker"]);
     let other = hub.connect("other");
@@ -154,13 +155,12 @@ async fn world() -> World {
         worker: hub.connect("worker"),
         hub,
         other: tokio::spawn(async move {
-            let mut kept = Vec::new();
             while let Some(d) = asked.next().await {
                 let d = d.unwrap();
                 let m = d.message.as_ref().unwrap();
                 let body = Reply::done().body(&m.env.id);
                 other.answer(m, body).await.unwrap();
-                kept.push(d);
+                d.ack().await.unwrap();
             }
         }),
     }

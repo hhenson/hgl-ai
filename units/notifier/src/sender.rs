@@ -139,6 +139,21 @@ impl Queue {
         }
     }
 
+    /// Like [`Self::set_deferred`], also returning whether the queued entry is non-deferred
+    /// and due at `now` (`None` if no longer queued).
+    pub(crate) fn set_deferred_at(&self, name: &str, deferred: bool, now: Time) -> Option<bool> {
+        let mut entries = self.entries();
+        let e = entries.get_mut(name)?;
+        let next = deferred && e.took.is_none();
+        if e.deferred != next {
+            e.deferred = next;
+            if !next {
+                self.wake.notify_one();
+            }
+        }
+        Some(!e.is_deferred() && e.next_at <= now)
+    }
+
     pub fn remove(&self, name: &str) {
         self.entries().remove(name);
     }
@@ -477,17 +492,23 @@ impl Sender {
                 }
                 if let Some(s) = item.stall.as_ref() {
                     let (rules_doc, _, _) = self.live.read_rules(self.hub.as_ref()).await;
-                    let rules = rules_doc.ok().flatten();
-                    let rules = rules.as_deref().unwrap_or(&serde_json::Value::Null);
-                    match stall::check_target(
-                        self.hub.as_ref(),
-                        &s.target,
-                        &s.named_ids,
-                        s.state_backed,
-                        rules,
-                    )
-                    .await?
-                    {
+                    let rules_doc = rules_doc.ok().flatten();
+                    let urgent = rules_doc.as_deref().and_then(|r| crate::item::rows(r).ok());
+                    let rules = rules_doc.as_deref().unwrap_or(&serde_json::Value::Null);
+                    let ledger = if s.target.is_none() {
+                        match stall::load(self.hub.as_ref()).await {
+                            Ok((ledger, _)) => Some(ledger),
+                            Err(HubError::Invalid(why)) => {
+                                tracing::warn!(item = name, "could not read stall ledger: {why}");
+                                self.queue.set_deferred(name, true);
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    match stall::check_ref(self.hub.as_ref(), s, ledger.as_ref(), rules).await? {
                         stall::StateCheck::Resolved => {
                             item.state = ItemState::Dropped;
                             item.next_at = None;
@@ -505,7 +526,53 @@ impl Sender {
                             self.queue.set_deferred(name, true);
                             return Ok(());
                         }
-                        stall::StateCheck::Active { .. } | stall::StateCheck::Unknown => {}
+                        stall::StateCheck::Active {
+                            detail,
+                            suffix,
+                            live_fields,
+                        } => {
+                            if let Some(rows) = &urgent
+                                && !stall::is_ref_still_urgent(
+                                    self.hub.as_ref(),
+                                    s,
+                                    rows,
+                                    &live_fields,
+                                )
+                                .await?
+                            {
+                                item.state = ItemState::Dropped;
+                                item.next_at = None;
+                                let value = to_value(&item).expect("an item is JSON");
+                                match self.hub.doc_update(name, value, doc.revision).await {
+                                    Ok(_) => {
+                                        self.queue.remove(name);
+                                        return Ok(());
+                                    }
+                                    Err(HubError::Conflict { .. }) => continue,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if let Some(detail) = detail {
+                                let want = stall::reminder_title(
+                                    &detail,
+                                    suffix.as_deref(),
+                                    settings.tuning.title_chars as usize,
+                                );
+                                if item.title != want {
+                                    item.title = want;
+                                    let value = to_value(&item).expect("an item is JSON");
+                                    match self.hub.doc_update(name, value, doc.revision).await {
+                                        Ok(rev) => {
+                                            self.queue.retitle(name, &item);
+                                            doc.revision = rev;
+                                        }
+                                        Err(HubError::Conflict { .. }) => continue,
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                            }
+                        }
+                        stall::StateCheck::Unknown => {}
                     }
                 }
                 if self.queue.epoch() != epoch {

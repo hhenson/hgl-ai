@@ -269,13 +269,15 @@ impl Item {
         stall_key: &str,
         entry: &ActiveStall,
         refreshed_detail: Option<&str>,
+        refreshed_suffix: Option<&str>,
         settings: &Settings,
         now: Time,
     ) -> Self {
         let id = stall::reminder_id(tick_id, stall_key);
         let detail = refreshed_detail.unwrap_or(&entry.detail);
-        let title = shown(
-            &format!("stall still open: {detail}"),
+        let title = stall::reminder_title(
+            detail,
+            refreshed_suffix,
             settings.tuning.title_chars as usize,
         );
         let link = settings.link(entry.about.as_ref());

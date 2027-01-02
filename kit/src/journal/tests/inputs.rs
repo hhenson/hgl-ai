@@ -80,7 +80,7 @@ async fn answered(
     let a = Arc::new(lane(hub, "a").await);
     let ask = Effect::Ask {
         request: Draft::new("req.other.work", Value::Null),
-        until: worker.clock().now() + chrono::Duration::hours(1),
+        until: worker.clock().now() + chrono::Duration::minutes(5),
     };
     a.commit(&(), vec![ask]).await.unwrap();
     let named = hub.gate("wrote:doc.worker.lane.a");

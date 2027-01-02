@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "review-need.v1: one review stage still needed, as typed data in doc.lander.judgement.v1 and needs-answer.v1. Level: the task's. A part; each example is the value alone. The shape is units/lander/src/review_judge/need.rs ReviewNeed, including Accepts, Barred, After, Refused and Cause, and the serialized review fact, proof, main and carry types. A reader matches offers by glob and set membership; it does not read review policy or judge facts. Ids and globs have the policy's bounds. `stacked` requires an exact receipt on the published base of a clean train.",
+  "type": "object",
+  "required": ["rule", "path", "stage", "role", "last", "accepts", "refused"],
+  "properties": {
+    "rule": {
+      "description": "The matching review rule.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "path": {
+      "description": "A path of that rule, in the policy's order of preference.",
+      "$ref": "#/properties/rule"
+    },
+    "stage": {
+      "description": "The stage still needed. Every stage from the first missing one is listed.",
+      "$ref": "#/properties/rule"
+    },
+    "role": {
+      "description": "The worker role: review for the first stage, review-<stage id> for a later one.",
+      "type": "string",
+      "pattern": "^review(-[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+    },
+    "last": {
+      "description": "Whether this is the last stage of its path.",
+      "type": "boolean"
+    },
+    "accepts": {
+      "description": "What this stage accepts, with the facts of the change and earlier stages already put in. An absent who key accepts anything; an unknown fact matches no present key.",
+      "type": "object",
+      "required": ["who", "proof", "writers_count", "wrote", "family_not", "seat_not", "main", "carry", "after", "after_finding", "early"],
+      "properties": {
+        "who": {
+          "description": "Globs per receipt key. The keys are the closed set seat, family, model, effort and runtime; each list has 1 to 32 one-line globs of at most 128 bytes (reader check for the count).",
+          "type": "object",
+          "properties": {
+            "seat": {
+              "description": "Globs over kit seat keys (Seat::key): worker.<role>.<repo>.<issue>, control.<name>, or topic.<name>.<repo>.<issue>.",
+              "$ref": "#/properties/accepts/properties/who/properties/family"
+            },
+            "family": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$"
+              }
+            },
+            "model": {"$ref": "#/properties/accepts/properties/who/properties/family"},
+            "effort": {"$ref": "#/properties/accepts/properties/who/properties/family"},
+            "runtime": {"$ref": "#/properties/accepts/properties/who/properties/family"}
+          },
+          "additionalProperties": {"enum": []}
+        },
+        "proof": {
+          "description": "The authentication proofs that count.",
+          "type": "array",
+          "items": {"enum": ["sender", "key", "bridge", "stamp"]}
+        },
+        "writers_count": {
+          "description": "Whether a family that wrote the change counts. family_not still excludes what it names.",
+          "type": "boolean"
+        },
+        "wrote": {
+          "description": "The families that wrote the change, or why they are not known: Fact<Vec<String>>.",
+          "type": "object",
+          "properties": {
+            "known": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,22}$"
+              }
+            },
+            "unknown": {"type": "string", "minLength": 1}
+          },
+          "oneOf": [
+            {"required": ["known"], "properties": {"unknown": {"enum": []}}},
+            {"required": ["unknown"], "properties": {"known": {"enum": []}}}
+          ]
+        },
+        "family_not": {
+          "description": "Families that the stage refuses, and what makes them so. While names is unknown it refuses every receipt.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["by", "names"],
+            "properties": {
+              "by": {
+                "description": "authors, signers, contributors, or stage:<an earlier stage id>.",
+                "type": "string",
+                "pattern": "^(authors|signers|contributors|stage:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+              },
+              "names": {"$ref": "#/properties/accepts/properties/wrote"}
+            }
+          }
+        },
+        "seat_not": {
+          "description": "Seats that the stage refuses, in the same Barred form. Valid policy names contributors or an earlier stage.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["by", "names"],
+            "properties": {
+              "by": {"$ref": "#/properties/accepts/properties/family_not/items/properties/by"},
+              "names": {
+                "description": "Fact<Vec<String>> of kit seat keys, or why they are not known: worker.<role>.<repo>.<issue>, control.<name>, or topic.<name>.<repo>.<issue>.",
+                "type": "object",
+                "properties": {
+                  "known": {"type": "array", "items": {"type": "string"}},
+                  "unknown": {"type": "string", "minLength": 1}
+                },
+                "oneOf": [
+                  {"required": ["known"], "properties": {"unknown": {"enum": []}}},
+                  {"required": ["unknown"], "properties": {"known": {"enum": []}}}
+                ]
+              }
+            }
+          }
+        },
+        "main": {
+          "description": "TrainMain: any main; an exact receipt on the published base of a clean train (stacked); current or provably disjoint main; or current main only.",
+          "enum": ["any", "stacked", "disjoint", "current"]
+        },
+        "carry": {
+          "description": "The carry kinds that count besides exact.",
+          "type": "array",
+          "items": {"enum": ["exact", "merge", "same-patch", "generated", "delta"]}
+        },
+        "after": {
+          "description": "Earlier stages whose receipts must come first. A null seq means the earlier stage has no receipt yet, so no receipt fits this stage.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["stage", "seq"],
+            "properties": {
+              "stage": {"$ref": "#/properties/stage"},
+              "seq": {"type": ["integer", "null"], "minimum": 1}
+            }
+          }
+        },
+        "after_finding": {
+          "description": "The newest finding that the receipt must be later than, null for no finding, or why the finding place is unknown: Fact<Option<u64>>.",
+          "type": "object",
+          "properties": {
+            "known": {"type": ["integer", "null"], "minimum": 1},
+            "unknown": {"type": "string", "minLength": 1}
+          },
+          "oneOf": [
+            {"required": ["known"], "properties": {"unknown": {"enum": []}}},
+            {"required": ["unknown"], "properties": {"known": {"enum": []}}}
+          ]
+        },
+        "early": {
+          "description": "EVT places of receipts that began before the designer's read ended. Only the last stage refuses them. Each place occurs once (reader check).",
+          "type": "array",
+          "items": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    "refused": {
+      "description": "Receipts left for this stage, with the first fact on which each failed. Empty after the first missing stage of a path: later stages do not match receipts yet.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["seq", "seat", "cause"],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 1},
+          "seat": {
+            "description": "The refused receipt's kit seat key: worker.<role>.<repo>.<issue>, control.<name>, or topic.<name>.<repo>.<issue>. Empty where its seat is not authenticated.",
+            "type": "string"
+          },
+          "cause": {
+            "description": "Cause, externally tagged in snake_case as in need.rs. The unit variant early is a string; every other variant is a one-key object.",
+            "type": ["object", "string"],
+            "properties": {
+              "verdict": {"type": "string", "minLength": 1},
+              "early": {"enum": []},
+              "writer": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,22}$"},
+              "proof": {
+                "description": "ProofFact: the receipt's proof, or why it has none.",
+                "type": "object",
+                "properties": {
+                  "proven": {
+                    "type": "object",
+                    "required": ["kind"],
+                    "properties": {
+                      "kind": {"enum": ["sender", "key", "bridge", "stamp"]},
+                      "note": {"type": ["string", "null"]}
+                    }
+                  },
+                  "refused": {"type": "string", "minLength": 1}
+                },
+                "oneOf": [
+                  {"required": ["proven"], "properties": {"refused": {"enum": []}}},
+                  {"required": ["refused"], "properties": {"proven": {"enum": []}}}
+                ]
+              },
+              "who": {
+                "type": "object",
+                "required": ["key", "value"],
+                "properties": {
+                  "key": {"enum": ["seat", "family", "model", "effort", "runtime"]},
+                  "value": {
+                    "description": "Fact<String>: the receipt's value, or why it is unknown.",
+                    "type": "object",
+                    "properties": {
+                      "known": {"type": "string"},
+                      "unknown": {"type": "string", "minLength": 1}
+                    },
+                    "oneOf": [
+                      {"required": ["known"], "properties": {"unknown": {"enum": []}}},
+                      {"required": ["unknown"], "properties": {"known": {"enum": []}}}
+                    ]
+                  }
+                }
+              },
+              "main": {
+                "description": "MainFact: current, disjoint, published on a train's base, or not carried with the reason.",
+                "type": ["object", "string"],
+                "properties": {
+                  "published": {
+                    "type": "object",
+                    "required": ["not_disjoint"],
+                    "properties": {
+                      "not_disjoint": {
+                        "description": "Null when the published base is disjoint; otherwise why it is not.",
+                        "type": ["string", "null"]
+                      }
+                    }
+                  },
+                  "not_carried": {"type": "string", "minLength": 1}
+                },
+                "oneOf": [
+                  {"const": "current"},
+                  {"const": "disjoint"},
+                  {"type": "object", "required": ["published"], "properties": {"not_carried": {"enum": []}}},
+                  {"type": "object", "required": ["not_carried"], "properties": {"published": {"enum": []}}}
+                ]
+              },
+              "carry": {"$ref": "#/properties/accepts/properties/carry/items"},
+              "family": {
+                "type": "object",
+                "required": ["family", "by"],
+                "properties": {
+                  "family": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,22}$"},
+                  "by": {"$ref": "#/properties/accepts/properties/family_not/items/properties/by"}
+                }
+              },
+              "seat": {
+                "type": "object",
+                "required": ["seat", "by"],
+                "properties": {
+                  "seat": {
+                    "description": "The refused receipt's kit seat key in worker, control or topic form.",
+                    "type": "string"
+                  },
+                  "by": {"$ref": "#/properties/accepts/properties/family_not/items/properties/by"}
+                }
+              },
+              "unknown": {
+                "type": "object",
+                "required": ["fact", "why"],
+                "properties": {
+                  "fact": {"type": "string", "minLength": 1},
+                  "why": {"type": "string", "minLength": 1}
+                }
+              },
+              "order": {
+                "type": "object",
+                "required": ["seq", "after"],
+                "properties": {
+                  "seq": {"type": "integer", "minimum": 1},
+                  "after": {"$ref": "#/properties/accepts/properties/after/items"}
+                }
+              },
+              "finding": {
+                "type": "object",
+                "required": ["seq", "finding"],
+                "properties": {
+                  "seq": {"type": "integer", "minimum": 1},
+                  "finding": {"type": "integer", "minimum": 1}
+                }
+              }
+            },
+            "oneOf": [
+              {"const": "early"},
+              {"type": "object", "required": ["verdict"]},
+              {"type": "object", "required": ["writer"]},
+              {"type": "object", "required": ["proof"]},
+              {"type": "object", "required": ["who"]},
+              {"type": "object", "required": ["main"]},
+              {"type": "object", "required": ["carry"]},
+              {"type": "object", "required": ["family"]},
+              {"type": "object", "required": ["seat"]},
+              {"type": "object", "required": ["unknown"]},
+              {"type": "object", "required": ["order"]},
+              {"type": "object", "required": ["finding"]}
+            ]
+          }
+        }
+      }
+    }
+  }
+}

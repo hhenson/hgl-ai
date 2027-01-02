@@ -4,7 +4,7 @@
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{
     Hub,
-    hub::{Revision, is_id},
+    hub::{Revision, is_head, is_id},
     key_token, read_key_token,
 };
 use serde::{Deserialize, Serialize};
@@ -342,6 +342,11 @@ pub fn version_of(value: &Value) -> Option<&str> {
         let asked = json!({ "action": "abandon", "repo": "any", "version": version });
         schema::accepts("req.release.run.v1", &asked)
     })
+}
+
+/// The cut of a run, by its document as it is, where it is a valid commit hash.
+pub fn commit_of(value: &Value) -> Option<&str> {
+    value["commit"].as_str().filter(|commit| is_head(commit))
 }
 
 /// What a request names a run by that has no id to be named by, before the revision.

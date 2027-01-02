@@ -6,7 +6,7 @@ use futures::stream::FuturesUnordered;
 
 use super::cause::{Entry, Whole};
 use super::input::Stored;
-use super::out::{Asked, Out, Watched, Woken};
+use super::out::{Asked, Out, Seen, Watched, Woken};
 use super::record::Record;
 use super::{Kept, Lane};
 use crate::hub::{Answer, Hub, HubError, Result, Revision};
@@ -62,16 +62,23 @@ async fn answer(asked: Asked, hub: &dyn Hub) -> Result<Came> {
 }
 
 async fn changed(mut watched: Watched, hub: &dyn Hub) -> Result<Came> {
-    let mut revisions = hub.doc_watch(&watched.doc).await?;
+    let (bucket, mut revisions) = loop {
+        let before = hub.stream_state(&watched.doc).await?.created;
+        let revisions = hub.doc_watch(&watched.doc).await?;
+        let after = hub.stream_state(&watched.doc).await?.created;
+        if before == after {
+            break (before, revisions);
+        }
+    };
     // After the watch is open, which gives no deletion from before it.
-    if watched.seen != Revision(0) && hub.doc_get(&watched.doc).await?.is_none() {
-        watched.seen = Revision(0);
+    if watched.seen.revision != Revision(0) && hub.doc_get(&watched.doc).await?.is_none() {
+        watched.seen = Seen::default();
         return Ok(Came::Changed(watched));
     }
     while let Some(doc) = revisions.next().await {
-        let revision = doc?.revision;
-        if revision != watched.seen {
-            watched.seen = revision;
+        let seen = Seen::of(&doc?, bucket);
+        if seen != watched.seen {
+            watched.seen = seen;
             return Ok(Came::Changed(watched));
         }
     }
@@ -86,7 +93,7 @@ fn ended(doc: &str) -> HubError {
 fn entry(out: &mut Out, came: &Came, reply: &Option<Whole>) -> Option<Entry> {
     match came {
         Came::Answer(asked, _) => {
-            let of = |a: &Asked| a.number == asked.number;
+            let of = |a: &Asked| a.number == asked.number && a.request.id == asked.request.id;
             let asked = out.asks.remove(out.asks.iter().position(of)?);
             let (ask, reply) = (asked.request.id.unwrap_or_default(), reply.clone());
             Some(Entry::Answer { ask, reply })
@@ -98,7 +105,7 @@ fn entry(out: &mut Out, came: &Came, reply: &Option<Whole>) -> Option<Entry> {
         }
         Came::Changed(Watched { tag, doc, seen }) => {
             let of = |w: &&mut Watched| w.tag == *tag && w.doc == *doc && w.seen != *seen;
-            out.watches.iter_mut().find(of)?.seen = *seen;
+            out.watches.iter_mut().find(of)?.seen = seen.clone();
             let (tag, doc) = (tag.clone(), doc.clone());
             Some(Entry::Changed { tag, doc })
         }
@@ -116,9 +123,13 @@ impl Lane {
             if self.kept().grown != start {
                 return Ok(());
             }
-            let (out, due) = {
+            let (epoch, out, due) = {
                 let Kept { record, sent, .. } = &*self.kept();
-                (record.out.clone(), record.out.due(sent))
+                (
+                    record.epoch.clone(),
+                    record.out.clone(),
+                    record.out.due(sent),
+                )
             };
             let mut waits = waits(out, due, &*self.hub);
             let came = tokio::select! {
@@ -133,8 +144,14 @@ impl Lane {
             };
             let (mut reply, mut stored) = (None, None);
             if let Came::Answer(asked, Answer::Reply(m)) = &came {
-                // Beside a step, which can close the lane meanwhile.
-                let wanted = |r: &Record| r.out.asks.iter().any(|a| a.number == asked.number);
+                // Beside a step, which can close, sweep, and reuse the lane meanwhile.
+                let wanted = |r: &Record| {
+                    r.epoch == epoch
+                        && r.out
+                            .asks
+                            .iter()
+                            .any(|a| a.number == asked.number && a.request.id == asked.request.id)
+                };
                 let Some(kept) = self.store(m.to_json(), wanted).await? else {
                     continue;
                 };
@@ -147,7 +164,9 @@ impl Lane {
             }
             let now = self.hub.clock().now();
             let appended = self.write(false, |r| {
-                let entry = entry(&mut r.out, &came, &reply);
+                let entry = (r.epoch == epoch)
+                    .then(|| entry(&mut r.out, &came, &reply))
+                    .flatten();
                 let found = entry.is_some();
                 if let Some(stored) = &stored {
                     stored.settle(r, found, now);

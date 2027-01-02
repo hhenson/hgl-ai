@@ -13,16 +13,17 @@ use crate::{
     work::WorkRecord,
 };
 use anyhow::Result;
+use hgl_ai_kit::standby::lock::Lock;
 use serde_json::{Value, json};
 use std::{
-    fs::{File, Permissions},
+    fs::Permissions,
     io::Write,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
 pub struct Bare {
-    _claim: File,
+    _claim: Lock,
     _private: tempfile::TempDir,
     cwd: PathBuf,
     draft: record::Draft,

@@ -9,20 +9,26 @@ use super::cause::Entry;
 use super::effect::Effect;
 use super::record::{load, prefix, put};
 use crate::clock::Time;
-use crate::hub::{Draft, Hub, HubError, Place, Result, Revision, Seat};
+use crate::hub::{Doc, Draft, Hub, HubError, Place, Result, Revision, Seat};
 
 /// For so long after its commit an effect is sent again under its id alone: an hour less
 /// than the hub's duplicate window, as the time of a commit is that of this host's clock.
 pub(super) const WINDOW: chrono::Duration = chrono::Duration::hours(23);
+
+/// For so long an ask may wait: five minutes less than the shortest time an installed hub
+/// keeps a reply and knows a repeated request ([`crate::testing::layout::MIN_REPLY_AGE`],
+/// 10 minutes), so a replay before `until` never runs the request twice.
+pub(super) const ASK_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
 
 /// From [`WINDOW`] to here the hub's streams say whether it was sent: an hour less than they
 /// keep a message. Past it nothing does, and the effect is in doubt.
 pub(super) const HORIZON: chrono::Duration = chrono::Duration::hours(14 * 24 - 1);
 
 const _: () = {
-    use crate::testing::layout::{DUPLICATE_WINDOW, MAX_AGE};
+    use crate::testing::layout::{DUPLICATE_WINDOW, MAX_AGE, MIN_REPLY_AGE};
     assert!(WINDOW.num_seconds() as u64 + 3600 == DUPLICATE_WINDOW.as_secs());
     assert!(HORIZON.num_seconds() as u64 + 3600 == MAX_AGE.as_secs());
+    assert!(ASK_WINDOW.num_seconds() as u64 + 300 == MIN_REPLY_AGE.as_secs());
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,12 +86,53 @@ pub(super) struct Woken {
     pub at: Time,
 }
 
+/// What a watch last saw of its document: a recreated bucket starts its revisions at 1
+/// again, and a restored store can reuse a revision with the same bucket creation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Seen {
+    /// 0 of a document that is gone or has never been seen.
+    pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            revision: Revision(0),
+            bucket: None,
+            at: None,
+            digest: None,
+        }
+    }
+}
+
+impl Seen {
+    pub(super) fn of(doc: &Doc, bucket: Time) -> Self {
+        if doc.is_deleted() {
+            return Self::default();
+        }
+        let bytes = serde_json::to_vec(&doc.value).unwrap_or_default();
+        let digest = crate::adaptor::stamp::sha256_hex(&bytes);
+        Self {
+            revision: doc.revision,
+            bucket: Some(bucket),
+            at: Some(doc.created),
+            digest: Some(digest),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Watched {
     pub tag: String,
     pub doc: String,
-    /// The last revision given; 0 of a document that is gone.
-    pub seen: Revision,
+    /// What was last given; default (revision 0) of a document that is gone.
+    pub seen: Seen,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -133,7 +180,7 @@ impl Out {
             }
             Effect::Watch { tag, doc } => {
                 self.watches.retain(|w| w.tag != tag);
-                let seen = Revision(0);
+                let seen = Seen::default();
                 self.watches.push(Watched { tag, doc, seen });
                 return None;
             }
@@ -223,6 +270,13 @@ impl Out {
 }
 
 impl Unsent {
+    pub(super) fn handed_lane(&self) -> Option<&str> {
+        match &self.to {
+            To::Hand { lane, .. } => Some(lane),
+            _ => None,
+        }
+    }
+
     /// Send it from the lane `key` of `unit`, in its `epoch`.
     pub(super) async fn send(
         &self,

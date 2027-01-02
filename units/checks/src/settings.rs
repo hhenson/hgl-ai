@@ -115,6 +115,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Dis
     let mut calls = Calls {
         targets: records::Targets::ALL,
         matched: &mut matched,
+        path: String::new(),
         scope: String::new(),
         manual: &manual,
         pending: Vec::new(),
@@ -157,6 +158,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Dis
         }
         calls.targets = targets[&path].with(&file.attrs);
         calls.actual.module(&module, &file.attrs, calls.out);
+        calls.path = path;
         calls.scope = module;
         calls.visit_file(&file);
     }
@@ -313,6 +315,178 @@ fn service_row(
     Ok(columns.join("\t"))
 }
 
+struct SchemaDefaults<'a> {
+    head: &'a dyn Source,
+    out: &'a mut Report,
+    refs: BTreeSet<String>,
+    values: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl SchemaDefaults<'_> {
+    fn walk(
+        &mut self,
+        path: &str,
+        schema: &serde_json::Value,
+        root: &serde_json::Value,
+        prefix: &str,
+        inherited: bool,
+    ) -> Result<()> {
+        let own = schema.get("default");
+        if !prefix.is_empty()
+            && !inherited
+            && let Some(default) = own
+        {
+            self.values
+                .entry(prefix.to_owned())
+                .or_default()
+                .insert(schema_default(default));
+        }
+        let inherited = inherited || own.is_some();
+        if let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) {
+            if let Some(local) = reference.strip_prefix('#') {
+                let key = format!("{path}{reference}");
+                if self.refs.insert(key.clone()) {
+                    if let Some(target) = root.pointer(local) {
+                        self.walk(path, target, root, prefix, inherited)?;
+                    }
+                    self.refs.remove(&key);
+                }
+            } else {
+                let (file, fragment) = reference.split_once('#').unwrap_or((reference, ""));
+                let target_path = crate::schema::target_path(path, file);
+                let key = format!("{target_path}#{fragment}");
+                if self.refs.insert(key.clone()) {
+                    if let Some(text) = self.head.read(&target_path)? {
+                        match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(target) => {
+                                let selected = if fragment.is_empty() {
+                                    Some(&target)
+                                } else {
+                                    target.pointer(fragment)
+                                };
+                                if let Some(selected) = selected {
+                                    self.walk(&target_path, selected, &target, prefix, inherited)?;
+                                }
+                            }
+                            Err(error) => self.out.push(
+                                Finding::new(
+                                    RULE,
+                                    &target_path,
+                                    format!("cannot read settings schema: {error}"),
+                                )
+                                .advisory(),
+                            ),
+                        }
+                    }
+                    self.refs.remove(&key);
+                }
+            }
+        }
+        if let Some(properties) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (name, child) in properties {
+                let child_path = records::join(prefix, name);
+                self.walk(path, child, root, &child_path, false)?;
+            }
+        }
+        for child in schema
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            self.walk(path, child, root, prefix, inherited)?;
+        }
+        for child in [schema.get("items"), schema.get("additionalProperties")]
+            .into_iter()
+            .flatten()
+            .filter(|child| child.is_object())
+        {
+            let child_path = records::join(prefix, "\u{2a}");
+            self.walk(path, child, root, &child_path, false)?;
+        }
+        Ok(())
+    }
+}
+
+fn schema_default(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text)
+            if !text.trim().is_empty() && !text.contains(['\t', '\r', '\n']) =>
+        {
+            text.clone()
+        }
+        serde_json::Value::Null => "none".into(),
+        serde_json::Value::Array(items) if items.is_empty() => "empty".into(),
+        serde_json::Value::Object(entries) if entries.is_empty() => "empty".into(),
+        other => serde_json::to_string(other).expect("JSON serializes"),
+    }
+}
+
+fn schema_inventory(
+    head: &dyn Source,
+    paths: &[String],
+    out: &mut Report,
+) -> Result<(BTreeSet<String>, Vec<String>)> {
+    let mut units = BTreeSet::new();
+    let mut rows = Vec::new();
+    for path in paths {
+        let Some((unit, file)) = path
+            .strip_prefix("contracts/")
+            .and_then(|path| path.split_once('/'))
+        else {
+            continue;
+        };
+        if unit.contains('/') || file != format!("settings.{unit}.v1.schema.json") {
+            continue;
+        }
+        let Some(text) = head.read(path)? else {
+            continue;
+        };
+        let schema = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(schema) => schema,
+            Err(error) => {
+                out.push(
+                    Finding::new(RULE, path, format!("cannot read settings schema: {error}"))
+                        .advisory(),
+                );
+                continue;
+            }
+        };
+        units.insert(unit.to_owned());
+        let mut defaults = SchemaDefaults {
+            head,
+            out,
+            refs: BTreeSet::new(),
+            values: BTreeMap::new(),
+        };
+        defaults.walk(path, &schema, &schema, "", false)?;
+        for (name, values) in defaults.values {
+            let default = if values.len() == 1 {
+                values.first().expect("one default").clone()
+            } else {
+                out.push(
+                    Finding::new(
+                        RULE,
+                        path,
+                        format!(
+                            "setting {name} has several schema defaults; inventory says varies"
+                        ),
+                    )
+                    .advisory(),
+                );
+                "varies".into()
+            };
+            rows.push(format!(
+                "{unit}\t{name}\t{default}\trules\tyes\trules: declared by settings schema\tsettings.{unit}.v1"
+            ));
+        }
+    }
+    Ok((units, rows))
+}
+
 fn generate(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Vec<String>> {
     let mut rows = Inventory::default();
     for path in paths.iter().filter(|p| sidecar(p, "settings.tsv")) {
@@ -345,6 +519,15 @@ fn generate(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Vec
     for (reader, name) in rows.service.into_keys() {
         out.push(Finding::new(RULE, LIST, format!("no field {name} in {reader}")).advisory());
     }
+    let (schema_units, schema_rows) = schema_inventory(head, paths, out)?;
+    rows.output.retain(|row| {
+        let columns = row_columns(row);
+        !(columns.get(3) == Some(&"rules")
+            && columns
+                .first()
+                .is_some_and(|unit| schema_units.contains(*unit)))
+    });
+    rows.output.extend(schema_rows);
     rows.output.sort();
     Ok(rows.output)
 }
@@ -396,6 +579,104 @@ mod tests {
             #[serde(skip)] cache: Cache,
         }"#;
     const ROW: &str = "demo\tpoll_ms\t100\tservice\tno\tmove: polling interval\tdemo/main:Settings";
+
+    #[test]
+    fn a_settings_schema_supplies_rules_defaults_and_keeps_other_rows() {
+        let schema = serde_json::json!({
+            "properties": {
+                "poll_ms": {"type": "integer", "default": 100},
+                "nested": {"properties": {"enabled": {"default": true}}},
+                "alias": {"$ref": "#/properties/nested"},
+                "units": {"type": "object", "additionalProperties": {
+                    "properties": {"limit": {"default": 2}}
+                }},
+                "names": {"type": "array", "default": []},
+                "note": {"type": "string", "default": "plain"}
+            }
+        });
+        let legacy = "demo\tpoll_ms\t1\trules\tyes\tmove: old inventory\tmanual";
+        let constant = "demo\tretained\t0\tconstant\tno\tkeys: fixed key\tmanual";
+        let head = Mem::new([
+            (
+                "contracts/demo/settings.demo.v1.schema.json",
+                schema.to_string(),
+            ),
+            (LIST, format!("{legacy}\n{constant}")),
+        ]);
+        let mut out = Report::new("units");
+        let rows = generate(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert!(out.findings().is_empty(), "{:?}", out.findings());
+        assert!(!rows.iter().any(|row| row == legacy));
+        assert!(rows.iter().any(|row| row == constant));
+        for row in [
+            "demo\tpoll_ms\t100\trules\tyes\trules: declared by settings schema\tsettings.demo.v1",
+            "demo\tnested.enabled\ttrue\trules\tyes\trules: declared by settings schema\tsettings.demo.v1",
+            "demo\talias.enabled\ttrue\trules\tyes\trules: declared by settings schema\tsettings.demo.v1",
+            "demo\tunits.*.limit\t2\trules\tyes\trules: declared by settings schema\tsettings.demo.v1",
+            "demo\tnames\tempty\trules\tyes\trules: declared by settings schema\tsettings.demo.v1",
+            "demo\tnote\tplain\trules\tyes\trules: declared by settings schema\tsettings.demo.v1",
+        ] {
+            assert!(
+                rows.iter().any(|actual| actual == row),
+                "missing {row}: {rows:?}"
+            );
+        }
+        assert_eq!(rows.len(), 7, "{rows:?}");
+    }
+
+    #[test]
+    fn an_unreadable_settings_schema_is_advisory_and_leaves_the_legacy_rows() {
+        let legacy = "demo\tpoll_ms\t1\trules\tyes\tmove: old inventory\tmanual";
+        let head = Mem::new([
+            ("contracts/demo/settings.demo.v1.schema.json", "{"),
+            (LIST, legacy),
+        ]);
+        let mut out = Report::new("units");
+        let rows = generate(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(rows, [legacy]);
+        assert_eq!(out.findings().len(), 1);
+        assert!(out.findings()[0].advisory);
+    }
+
+    #[test]
+    fn schema_file_refs_and_direct_defaults_are_reported_once() {
+        let schema = serde_json::json!({
+            "properties": {
+                "aliased": {"$ref": "shared.v1.schema.json"},
+                "overridden": {"$ref": "shared.v1.schema.json", "default": 7},
+                "blank": {"default": "   "}
+            }
+        });
+        let shared = serde_json::json!({
+            "default": 1,
+            "properties": {"poll": {"default": 100}}
+        });
+        let head = Mem::new([
+            (
+                "contracts/demo/settings.demo.v1.schema.json",
+                schema.to_string(),
+            ),
+            ("contracts/demo/shared.v1.schema.json", shared.to_string()),
+        ]);
+        let mut out = Report::new("units");
+        let rows = generate(&head, &head.paths().unwrap(), &mut out).unwrap();
+        assert!(out.findings().is_empty(), "{:?}", out.findings());
+        let row = |name: &str, default: &str| {
+            format!(
+                "demo\t{name}\t{default}\trules\tyes\trules: declared by settings schema\tsettings.demo.v1"
+            )
+        };
+        assert_eq!(
+            rows,
+            [
+                row("aliased", "1"),
+                row("aliased.poll", "100"),
+                row("blank", "\"   \""),
+                row("overridden", "7"),
+                row("overridden.poll", "100"),
+            ]
+        );
+    }
 
     #[test]
     fn requires_a_reason_even_for_an_optional_setting() {
@@ -1254,5 +1535,31 @@ mod tests {
                 .iter()
                 .any(|f| f.message.contains("Count field other "))
         );
+    }
+
+    #[test]
+    fn unresolved_call_keys_are_refused_unless_module_is_registered() {
+        let source = r#"
+            fn read(key: &str) {
+                Every::new(file, key, 1, 5);
+                Every::new(file, &key, 1, 5);
+                Count::new(file, concat!("a", "b"), 1, 5);
+            }
+            #[cfg(test)]
+            fn in_tests(key: &str) {
+                Every::new(file, key, 1, 5);
+            }
+        "#;
+        let result = registered("", source, "");
+        assert_eq!(result.len(), 3, "{result:?}");
+        assert!(result.iter().all(|f| !f.advisory && f.rule == RULE));
+        assert!(result.iter().all(|f| f.file == "units/demo/src/main.rs"));
+
+        let manual_source = format!(
+            "//! setting hint ok: 1 | no | move: registered manual reader\n\
+             fn manual() {{ hint(\"ok\", 1); }}\n{source}"
+        );
+        let manual = registered("demo/main:@\t-", &manual_source, "");
+        assert!(manual.is_empty(), "{manual:?}");
     }
 }

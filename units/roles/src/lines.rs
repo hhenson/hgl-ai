@@ -485,27 +485,12 @@ fn parse_find_page(
     layer: &Layer,
     repo: &str,
 ) -> std::result::Result<FindPage, String> {
-    let reply: Value =
-        serde_json::from_slice(line).map_err(|_| "the answer is no JSON".to_owned())?;
-    if let Some(why) = reply["error"].as_str() {
-        return Err(single_line(why, 300));
-    }
-    let Some((_, reply)) = Reply::of(&reply["ok"]) else {
-        return Err("the answer is no reply".into());
-    };
-    if reply.state == State::Refused {
-        let why = reply.with_reason().reason.unwrap_or_default();
-        return Err(single_line(&why, 300));
-    }
-    if reply.state != State::Done {
-        return Err("the search did not finish".into());
-    }
-    let value = reply.value.as_ref();
-    let Some(issues) = value.and_then(|v| v["issues"].as_array()) else {
+    let value = relay::reply_value(line)?;
+    let Some(issues) = value["issues"].as_array() else {
         return Err("the search gave no issues".into());
     };
-    let next = value
-        .and_then(|v| v["next"].as_str())
+    let next = value["next"]
+        .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let (prefix, marker) = (layer.title_prefix(), layer.marker_line());

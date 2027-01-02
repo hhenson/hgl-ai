@@ -212,9 +212,10 @@ impl Handling<'_> {
             }
             row.reruns.remove(old);
         }
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
+        let rules = &rules.rules;
         let tuning = self.tuning.get();
-        let limits = Limits::new(&rules, &tuning);
+        let limits = Limits::new(rules, &tuning);
         let due = limits.due(hub.clock().now(), done);
         let refused_change = work.refused_change();
         let mut rerun = Rerun {
@@ -269,7 +270,7 @@ impl Handling<'_> {
                     Wait::Over => rerun.runs(),
                     Wait::Hidden => rerun.next = Next::Due(hub.clock().now()),
                     Wait::Stands => {
-                        let report = rerun.give_up(&why, control(&rules, "controller"), &tuning);
+                        let report = rerun.give_up(&why, control(rules, "controller"), &tuning);
                         if !report.told(hub).await? {
                             row.reports.push(report);
                         }
@@ -374,7 +375,7 @@ impl Handling<'_> {
         let tuning = self.tuning.get();
         let clock = hub.clock();
         if at > clock.now() {
-            let limits = Limits::new(&rules(hub).await?, &tuning);
+            let limits = Limits::new(&self.reading.rules(hub).await?.rules, &tuning);
             let what = format!("{} {} was not run ({})", r.what(), r.id, r.reason);
             let why = limits.waits(&what, at, r.done);
             crate::wake::not_run(hub, &j.row.task, r.trigger, why).await?;
@@ -387,12 +388,12 @@ impl Handling<'_> {
         // The figure can have dropped since the wait began. A request that went
         // out is still settled under its own ID.
         let r = &j.row.reruns[i];
-        if !r.sent && r.done >= Limits::new(&rules(hub).await?, &tuning).tries {
+        if !r.sent && r.done >= Limits::new(&self.reading.rules(hub).await?.rules, &tuning).tries {
             let why = format!(
                 "no try is left after it was asked for again {} times",
                 r.done
             );
-            tell(hub, j, rev, i, &why, &tuning).await?;
+            tell(hub, &self.reading, j, rev, i, &why, &tuning).await?;
             return Ok(None);
         }
         if let Some(at) = again::quiet(&RUN, hub, None).await? {
@@ -450,7 +451,7 @@ impl Handling<'_> {
                     "the {} refused to run it again ({reason})",
                     j.row.reruns[i].unit()
                 );
-                tell(hub, j, rev, i, &why, &tuning).await?;
+                tell(hub, &self.reading, j, rev, i, &why, &tuning).await?;
                 return Ok(None);
             }
         }
@@ -462,13 +463,14 @@ impl Handling<'_> {
 /// Give this work up, and keep the controller's report of it in the row.
 async fn tell(
     hub: &dyn Hub,
+    reading: &Reading,
     j: &mut Journal,
     rev: &mut Revision,
     i: usize,
     why: &str,
     tuning: &Tuning,
 ) -> Result<()> {
-    let to = control(&rules(hub).await?, "controller");
+    let to = control(&reading.rules(hub).await?.rules, "controller");
     let report = j.row.reruns[i].give_up(why, to, tuning);
     if !report.told(hub).await? {
         j.row.reports.push(report);

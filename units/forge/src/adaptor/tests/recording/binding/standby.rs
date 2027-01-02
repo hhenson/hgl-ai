@@ -11,6 +11,7 @@ struct Rig {
     clock: hgl_ai_kit::ScriptedClock,
     state: Arc<StdMutex<Forge>>,
     ingress: Arc<Ingress>,
+    dir: tempfile::TempDir,
     /// What an attempt to bind meets. None: the address is free.
     taken: StdMutex<Option<ErrorKind>>,
     tries: watch::Sender<usize>,
@@ -22,21 +23,25 @@ impl Rig {
         let (bus, clock) = MemoryHub::scripted();
         bus.only("req.forge.*", &["operator"]);
         let state = Arc::new(StdMutex::new(Forge::default()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.toml"), "[kit]\nreturn_after_s = 2\n").unwrap();
         Self {
             ingress: start(&bus, &state),
             bus,
             clock,
             state,
+            dir,
             taken: StdMutex::new(Some(ErrorKind::AddrInUse)),
             tries: watch::Sender::new(0),
             stop: Notify::new(),
         }
     }
 
-    fn service(&self, hub: later::LaterHub) -> Service {
-        Service::new(ROLE, "test", Arc::new(hub))
+    fn service(&self, hub: Arc<dyn hgl_ai_kit::Hub>) -> Service {
+        Service::new(ROLE, "test", hub)
             .boot(self.clock.now(), None)
             .started(self.clock.now())
+            .host_file(&self.dir.path().join("host.toml"))
     }
 
     /// The second adaptor, until it has the address.
@@ -48,7 +53,7 @@ impl Rig {
                 None => Ok("bound"),
             }
         };
-        let service = self.service(later::LaterHub::standby(self.ingress.clone()));
+        let service = self.service(self.ingress.hub.clone());
         let stop = std::pin::pin!(self.stop.notified());
         crate::adaptor::standby::bound(&self.ingress, service, bind, stop).await
     }
@@ -74,11 +79,11 @@ impl Rig {
         }
     }
 
-    /// Its own check in the answer to a health request.
+    /// Its own catch-up check in the answer to a health request.
     async fn standby(&self) -> Value {
         let health = self.ask("req.forge.health").await;
         let checks = health["value"]["checks"].as_array().unwrap();
-        let mut own = checks.iter().filter(|c| c["name"] == "standby");
+        let mut own = checks.iter().filter(|c| c["name"] == "standby-read");
         own.next().unwrap().clone()
     }
 
@@ -94,10 +99,10 @@ async fn it_is_healthy_beside_the_first_one_and_begins_once_the_address_is_free(
         // The first try, and the one after what it reads first.
         rig.tried(2).await;
         assert_eq!(rig.standby().await["level"], "ok");
-        // Another request is not its own yet. It gives it back, and answers it later.
+        // The kit gives another request back, and the adaptor answers it once it serves.
         let read = async { rig.ask(live::REQUEST).await };
         let given_back = async {
-            let back = Ev::Nak(std::time::Duration::from_secs(1));
+            let back = Ev::Nak(std::time::Duration::from_secs(2));
             let of = |s: &hgl_ai_kit::hub::memory::Stored| s.subject == live::REQUEST;
             rig.bus
                 .until(|bus| {
@@ -114,10 +119,10 @@ async fn it_is_healthy_beside_the_first_one_and_begins_once_the_address_is_free(
     };
     let serve = async {
         assert_eq!(rig.second().await.unwrap(), Some("bound"));
-        let hub = later::LaterHub::new(rig.ingress.clone());
+        let hub = Arc::new(later::LaterHub::new(rig.ingress.clone()));
         let unit = read::Reader(rig.ingress.clone());
         let running = rig.service(hub).start(unit).await.unwrap();
-        rig.clock.advance(chrono::Duration::seconds(1));
+        rig.clock.advance(chrono::Duration::seconds(2));
         running
     };
     let (answer, running) = tokio::join!(story, serve);
@@ -270,14 +275,27 @@ async fn an_address_that_is_free_or_cannot_be_bound_makes_no_standby() {
 }
 
 #[test]
+fn the_retired_request_return_is_accepted_without_effect() {
+    let retired = toml::from_str::<StandbyFigures>("return_after_s = 17")
+        .unwrap()
+        .valid()
+        .unwrap();
+    assert_eq!(
+        retired,
+        StandbyFigures {
+            return_after_s: Some(17),
+            ..StandbyFigures::default()
+        }
+    );
+}
+
+#[test]
 fn the_figures_have_bounds() {
     let figures = |text: &str| toml::from_str::<StandbyFigures>(text).unwrap().valid();
     assert_eq!(figures("").unwrap(), StandbyFigures::default());
     for wrong in [
         "look_again_ms = 0",
         "look_again_ms = 60001",
-        "return_after_s = 0",
-        "return_after_s = 301",
         "drain_s = 0",
         "drain_s = 61",
     ] {

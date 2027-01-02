@@ -1489,6 +1489,85 @@ async fn abandon_is_preserved_for_a_tag_at_another_commit_or_no_forge_tag() {
     assert_eq!(case.bench.run(COMPILER).await["state"], "abandoned");
 }
 
+/// A damaged `commit` string in an unreadable publishing run cannot establish that the forge tag
+/// is at another commit: when the forge holds the final tag, `abandon` is refused as already
+/// published, while a valid commit hash differing from the tag still allows `abandon`, and an
+/// absent forge tag still allows `abandon`.
+#[tokio::test]
+async fn a_damaged_commit_field_does_not_allow_abandoning_a_tagged_release() {
+    let publishing = |commit: &str, started_at: Value| {
+        json!({
+            "repo": COMPILER,
+            "id": "ask-1",
+            "state": "publishing",
+            "version": V,
+            "commit": commit,
+            "started_at": started_at,
+            "steps": [
+                { "name": "tag", "state": "done", "at": "20261224T060000Z" },
+                { "name": "forge-tag", "state": "open", "at": "20261224T060100Z" },
+            ],
+        })
+    };
+
+    // 1. Publishing run with valid id/version, unfinished `forge-tag`, and damaged `commit`
+    //    while the forge holds the final tag at the real cut: `abandon` must be refused.
+    let case = Case::new().await;
+    case.bench.world.forge_tag_at(COMPILER, V, &case.cut);
+    case.replace_run(publishing("broken", json!("20261224T050000Z")))
+        .await;
+    let Started::No(why) = case
+        .bench
+        .preparer()
+        .act(&abandon_compiler("end-damaged"))
+        .await
+        .unwrap()
+    else {
+        panic!("abandon succeeded on a tagged release with a damaged commit field")
+    };
+    assert!(why.contains("already published"), "{why}");
+    let kept = case
+        .bench
+        .unit()
+        .doc_get(&run::key(COMPILER).unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(
+        (&kept["state"], &kept["commit"]),
+        (&json!("publishing"), &json!("broken"))
+    );
+
+    // 2. Same damaged `commit`, but the forge has no tag: `abandon` is still allowed.
+    let case = Case::new().await;
+    case.replace_run(publishing("broken", json!("20261224T050000Z")))
+        .await;
+    let went = case
+        .bench
+        .preparer()
+        .act(&abandon_compiler("end-no-tag"))
+        .await
+        .unwrap();
+    assert_eq!(went, Started::Yes);
+    assert_eq!(case.bench.run(COMPILER).await["state"], "abandoned");
+
+    // 3. Unreadable publishing run with a valid `commit` hash differing from the forge tag:
+    //    the valid commit establishes that the tag is elsewhere, so `abandon` is still allowed.
+    let case = Case::new().await;
+    let other = case.bench.world.land(COMPILER, "Later (#4)", &[]);
+    case.bench.world.forge_tag_at(COMPILER, V, &other);
+    case.replace_run(publishing(&case.cut, json!(7))).await;
+    let went = case
+        .bench
+        .preparer()
+        .act(&abandon_compiler("end-valid-other"))
+        .await
+        .unwrap();
+    assert_eq!(went, Started::Yes);
+    assert_eq!(case.bench.run(COMPILER).await["state"], "abandoned");
+}
+
 /// A misplaced run document naming another repository fails validation, and a `forge-tag: done`
 /// inside that foreign document must not block recovery of this repository via `abandon` or
 /// `withdraw`.

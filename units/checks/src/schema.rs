@@ -119,6 +119,56 @@ pub(crate) fn referenced_files(path: &str, schema: &Value, visit: &mut impl FnMu
     references(&BTreeMap::new(), path, schema, true, vec![], visit);
 }
 
+/// One step in the path to a `$ref` inside a schema.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RefStep {
+    Property(String),
+    Items,
+    AdditionalProperties,
+    OneOf(usize),
+}
+
+/// Every `$ref` of a schema, with its place in the schema, its target file and its
+/// fragment (without `#`, empty when absent). Values inside `const`, `enum` and `default`
+/// are literals and not visited.
+pub(crate) fn schema_refs(schema: &Value, visit: &mut impl FnMut(&[RefStep], &str, &str)) {
+    fn walk(schema: &Value, at: &mut Vec<RefStep>, visit: &mut impl FnMut(&[RefStep], &str, &str)) {
+        let Some(map) = schema.as_object() else {
+            return;
+        };
+        if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+            let (file, fragment) = r.split_once('#').unwrap_or((r, ""));
+            visit(at, file, fragment);
+        }
+        if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
+            for (i, branch) in branches.iter().enumerate() {
+                at.push(RefStep::OneOf(i));
+                walk(branch, at, visit);
+                at.pop();
+            }
+        }
+        if let Some(props) = map.get("properties").and_then(Value::as_object) {
+            for (name, child) in props {
+                at.push(RefStep::Property(name.clone()));
+                walk(child, at, visit);
+                at.pop();
+            }
+        }
+        if let Some(child) = map.get("items") {
+            at.push(RefStep::Items);
+            walk(child, at, visit);
+            at.pop();
+        }
+        if let Some(child) = map.get("additionalProperties") {
+            at.push(RefStep::AdditionalProperties);
+            walk(child, at, visit);
+            at.pop();
+        }
+    }
+    let mut at = Vec::new();
+    walk(schema, &mut at, visit);
+}
+
 /// Resolve a contract-relative path in the input tree (also used for requests).
 pub(crate) fn target_path(path: &str, relative: &str) -> String {
     if relative.is_empty() {

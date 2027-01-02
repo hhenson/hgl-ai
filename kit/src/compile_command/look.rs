@@ -1,7 +1,7 @@
 //! What the text of a command shows that it runs, through shells and wrappers.
 
 use super::shell::{self, Call, Unreadable};
-use super::{in_set, rows, scripts};
+use super::{Shell, in_set, rows, scripts};
 use std::collections::HashSet;
 
 #[derive(Debug, Default)]
@@ -41,11 +41,11 @@ const WORDS: usize = 4096;
 /// Nothing that is read here makes the text longer, so this bounds each depth too.
 const BYTES: usize = 64 * 1024;
 
-pub(super) fn look(run: &str) -> Result<(Vec<Call>, Seen), Unreadable> {
+pub(super) fn look(run: &str, shell: Shell) -> Result<(Vec<Call>, Seen), Unreadable> {
     if run.len() > BYTES || run.contains([WHOLE, '\0']) {
         return Err(Unreadable);
     }
-    let calls = shell::read(run)?;
+    let calls = shell::read_as(run, shell)?;
     let mut seen = Seen::default();
     for call in &calls {
         seen.call(call, DEPTH)?;
@@ -96,11 +96,15 @@ impl Seen {
     }
 
     fn text(&mut self, text: &str, depth: usize) -> Result<(), Unreadable> {
+        self.text_as(text, depth, Shell::Sh)
+    }
+
+    fn text_as(&mut self, text: &str, depth: usize, shell: Shell) -> Result<(), Unreadable> {
         // The name of a file can hold any command.
         if text.contains(FOUND) {
             return Err(Unreadable);
         }
-        for call in shell::read(text)? {
+        for call in shell::read_as(text, shell)? {
             self.call(&call, depth)?;
         }
         Ok(())
@@ -515,6 +519,7 @@ impl Seen {
     fn shell(&mut self, sort: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
         match sort {
             "eval" => self.text(&arguments.join(" "), depth),
+            "pwsh-eval" => self.text_as(&arguments.join(" "), depth, Shell::PowerShell),
             "cmd" => self.cmd(arguments, depth),
             "watch" => {
                 let options = Options::read(sort, arguments)?;
@@ -557,7 +562,7 @@ impl Seen {
                     self.file(first)?;
                 }
                 if !matches!(name, Some("-f" | "-file")) {
-                    self.text(&rest.join(" "), depth)?;
+                    self.text_as(&rest.join(" "), depth, Shell::PowerShell)?;
                 }
                 Ok(())
             }

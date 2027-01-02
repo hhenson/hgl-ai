@@ -907,6 +907,8 @@ struct SpeedStep {
     status: StepStatus,
     #[serde(default)]
     wall_ms: Option<u64>,
+    #[serde(default)]
+    carried_from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -914,6 +916,8 @@ struct SpeedRun {
     host: String,
     #[serde(default)]
     wall_ms: Option<u64>,
+    #[serde(default)]
+    retry_steps: Option<Value>,
     #[serde(default)]
     steps: Vec<SpeedStep>,
 }
@@ -924,12 +928,16 @@ fn summarize(runs: &[SpeedRun]) -> Option<Stats> {
     let mut hosts = BTreeSet::new();
     for run in runs {
         let mut measured = false;
-        if let Some(ms) = run.wall_ms {
+        let full_run =
+            run.retry_steps.is_none() && run.steps.iter().all(|s| s.carried_from.is_none());
+        if full_run && let Some(ms) = run.wall_ms {
             run_times.push(ms);
             measured = true;
         }
         for step in &run.steps {
-            if let (StepStatus::Pass, Some(ms)) = (step.status, step.wall_ms) {
+            if step.carried_from.is_none()
+                && let (StepStatus::Pass, Some(ms)) = (step.status, step.wall_ms)
+            {
                 by_step.entry(&step.name).or_default().push(ms);
                 measured = true;
             }
@@ -2093,6 +2101,143 @@ mod list_and_speed {
                 }
             })
         );
+    }
+
+    #[tokio::test]
+    async fn speed_ignores_carried_steps_and_partial_retry_run_times() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let speed = async |args: &[&str]| -> Value {
+            let w = words(args);
+            let done = client(&tester, "speed", &w, None).await.unwrap();
+            done.value
+        };
+
+        let full = |id: &'static str| {
+            run_row(
+                Fixture {
+                    id,
+                    repo: "demo",
+                    unit: "demo",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: 65_000,
+                },
+                json!([
+                    {"name": "heavy", "status": "pass", "wall_ms": 60_000},
+                    {"name": "quick", "status": "pass", "wall_ms": 5_000},
+                ]),
+            )
+        };
+        let partial = |id: &'static str, unit: &'static str, host: &'static str, steps: Value| {
+            let mut row = run_row(
+                Fixture {
+                    id,
+                    repo: "demo",
+                    unit,
+                    host,
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: 5_000,
+                },
+                steps,
+            );
+            row["retry_steps"] = json!(["quick"]);
+            row
+        };
+        let rows = [
+            full("20261220-030100-aa0001"),
+            full("20261220-030200-aa0002"),
+            partial(
+                "20261220-030300-aa0003",
+                "demo",
+                "test-b",
+                json!([
+                    {"name": "heavy", "status": "pass", "wall_ms": 0, "carried_from": "20261220-030100-aa0001"},
+                    {"name": "quick", "status": "pass", "wall_ms": 5_000},
+                ]),
+            ),
+            partial(
+                "20261220-030400-aa0004",
+                "demo",
+                "test-b",
+                json!([
+                    {"name": "heavy", "status": "pass", "wall_ms": 0, "carried_from": "20261220-030200-aa0002"},
+                    {"name": "quick", "status": "pass", "wall_ms": 5_000},
+                ]),
+            ),
+            // A unit with only partial retries contributes only its executed steps.
+            partial(
+                "20261220-030500-aa0005",
+                "only-retry",
+                "test-c",
+                json!([
+                    {"name": "heavy", "status": "pass", "wall_ms": 0, "carried_from": "20261220-030100-aa0001"},
+                    {"name": "quick", "status": "pass", "wall_ms": 5_000},
+                ]),
+            ),
+            // A partial retry with no executed step timings contributes nothing.
+            partial(
+                "20261220-030600-aa0006",
+                "all-carried",
+                "test-d",
+                json!([
+                    {"name": "heavy", "status": "pass", "wall_ms": 0, "carried_from": "20261220-030100-aa0001"},
+                ]),
+            ),
+        ];
+        for row in rows {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+
+        let report = speed(&[]).await;
+        assert_eq!(
+            report["demo/demo/linux-x86_64"],
+            json!({
+                "count": 2,
+                "median_ms": 65_000.0,
+                "p90_ms": 65_000,
+                "max_ms": 65_000,
+                "hosts": ["test-a", "test-b"],
+                "steps": {
+                    "heavy": {
+                        "count": 2,
+                        "median_ms": 60_000.0,
+                        "p90_ms": 60_000,
+                        "max_ms": 60_000
+                    },
+                    "quick": {
+                        "count": 4,
+                        "median_ms": 5_000.0,
+                        "p90_ms": 5_000,
+                        "max_ms": 5_000
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            report["demo/only-retry/linux-x86_64"],
+            json!({
+                "count": 0,
+                "median_ms": null,
+                "p90_ms": null,
+                "max_ms": null,
+                "hosts": ["test-c"],
+                "steps": {
+                    "quick": {
+                        "count": 1,
+                        "median_ms": 5_000.0,
+                        "p90_ms": 5_000,
+                        "max_ms": 5_000
+                    }
+                }
+            })
+        );
+        assert!(report.get("demo/all-carried/linux-x86_64").is_none());
     }
 }
 

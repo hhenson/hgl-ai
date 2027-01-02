@@ -239,6 +239,35 @@ impl HubStore {
         }
         format!("{line}\n  Largest streams: {streams}")
     }
+
+    fn is_shortened(&self, names: usize) -> bool {
+        self.streams
+            .iter()
+            .any(|(name, _)| shown(name, usize::MAX).chars().count() > names)
+    }
+}
+
+/// A held train that no urgent row matched, with its command shown whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTrain {
+    pub line: String,
+    pub command: String,
+}
+
+impl HeldTrain {
+    fn of(msg: &Message) -> Self {
+        let body = &msg.body;
+        Self {
+            line: stall::train_held_detail(body),
+            command: body["command"].as_str().unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn show(&self, chars: usize) -> String {
+        let line = shown(&self.line, chars);
+        let command = hgl_ai_kit::redact::redact(&self.command);
+        format!("{line}\n  To go on: {command}")
+    }
 }
 
 /// Everything assembled for one scheduled digest, bounded to fit safely in a hub document.
@@ -253,6 +282,16 @@ pub struct Summary {
     pub hub_stores: Vec<HubStore>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub extra_hub_stores: usize,
+    /// Large buckets that no row made urgent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extra_buckets: usize,
+    /// Held trains that no row made urgent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_trains: Vec<HeldTrain>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extra_held_trains: usize,
     #[serde(default)]
     pub landings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -275,6 +314,10 @@ impl Summary {
             && self.extra_questions == 0
             && self.hub_stores.is_empty()
             && self.extra_hub_stores == 0
+            && self.buckets.is_empty()
+            && self.extra_buckets == 0
+            && self.held_trains.is_empty()
+            && self.extra_held_trains == 0
             && self.landings.is_empty()
             && self.extra_landings == 0
             && self.overrides.is_empty()
@@ -300,6 +343,16 @@ impl Summary {
         if self.hub_stores.len() > listed {
             self.extra_hub_stores += self.hub_stores.len() - listed;
             self.hub_stores.truncate(listed);
+        }
+
+        if self.buckets.len() > listed {
+            self.extra_buckets += self.buckets.len() - listed;
+            self.buckets.truncate(listed);
+        }
+
+        if self.held_trains.len() > listed {
+            self.extra_held_trains += self.held_trains.len() - listed;
+            self.held_trains.truncate(listed);
         }
 
         if self.landings.len() > listed {
@@ -334,6 +387,13 @@ impl Summary {
             for (name, _) in &mut h.streams {
                 *name = shown(name, NAME_CHARS);
             }
+        }
+        for b in &mut self.buckets {
+            *b = shown(b, title_chars);
+        }
+        for t in &mut self.held_trains {
+            t.line = shown(&t.line, title_chars);
+            t.command = hgl_ai_kit::redact::redact(&t.command);
         }
         for line in &mut self.landings {
             *line = shown(line, title_chars);
@@ -1744,7 +1804,7 @@ async fn assemble_item(
                 if let EventStep::Event(m) = step
                     && (hub_store_start != 0 || m.accepted_at().is_none_or(|t| t >= from))
                 {
-                    scan.take(m);
+                    scan.take_hub_store(m);
                 }
                 false
             },
@@ -1784,6 +1844,20 @@ async fn assemble_item(
     };
 
     let hub_stores = filter_hub_stores(hub, &scan.hub_stores).await?;
+    let active_stalls = if scan.buckets.is_empty() && scan.held_trains.is_empty() {
+        BTreeSet::new()
+    } else {
+        match stall::load(hub).await {
+            Ok((ledger, _)) => ledger.active.into_keys().collect(),
+            Err(HubError::Invalid(why)) => {
+                tracing::error!("{why}");
+                BTreeSet::new()
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let buckets = filter_stalls(hub, &scan.buckets, &active_stalls).await?;
+    let held_trains = filter_stalls(hub, &scan.held_trains, &active_stalls).await?;
 
     let mut landings = Vec::new();
     for (event_id, line) in &scan.landings {
@@ -1818,6 +1892,8 @@ async fn assemble_item(
     let mut summary = Summary {
         questions,
         hub_stores,
+        buckets,
+        held_trains,
         landings,
         overrides,
         aside,
@@ -1844,6 +1920,31 @@ async fn has_item(hub: &dyn Hub, event_id: &str) -> hub::Result<bool> {
     Ok(hub.doc_get(&format!("{PREFIX}{event_id}")).await?.is_some())
 }
 
+async fn filter_stalls<T: Clone>(
+    hub: &dyn Hub,
+    entries: &[(String, String, T)],
+    active_stalls: &BTreeSet<String>,
+) -> hub::Result<Vec<T>> {
+    let mut excluded: HashSet<&str> = active_stalls.iter().map(String::as_str).collect();
+    for (event_id, key, _) in entries {
+        if !excluded.contains(key.as_str()) && has_item(hub, event_id).await? {
+            excluded.insert(key.as_str());
+        }
+    }
+    let mut order: Vec<&str> = Vec::new();
+    let mut latest: BTreeMap<&str, &T> = BTreeMap::new();
+    for (_, key, value) in entries {
+        if excluded.contains(key.as_str()) {
+            continue;
+        }
+        if !latest.contains_key(key.as_str()) {
+            order.push(key.as_str());
+        }
+        latest.insert(key.as_str(), value);
+    }
+    Ok(order.into_iter().map(|k| latest[k].clone()).collect())
+}
+
 #[derive(Default)]
 struct Scan {
     seen: HashSet<String>,
@@ -1851,21 +1952,50 @@ struct Scan {
     p2_map: BTreeMap<String, (String, String, String)>,
     /// The event's ID, the name of the record of its crossing, and what is shown.
     hub_stores: Vec<(String, String, HubStore)>,
+    /// The event's ID, its stall key, and its display line.
+    buckets: Vec<(String, String, String)>,
+    /// The event's ID, its stall key, and what is shown.
+    held_trains: Vec<(String, String, HeldTrain)>,
     landings: Vec<(String, String)>,
     overrides: Vec<(String, String, String, bool)>,
 }
 
 impl Scan {
+    fn take_hub_store(&mut self, m: &Message) {
+        if m.env.kind == stall::KIND
+            && m.body["kind"] == stall::HUB_STORE
+            && report::accepts_event(m)
+            && self.seen.insert(m.env.id.clone())
+        {
+            let told = stall::told_name(&m.body);
+            let store = HubStore::of(m);
+            self.hub_stores.push((m.env.id.clone(), told, store));
+        }
+    }
+
     fn take(&mut self, m: &Message) {
         let kind = m.env.kind.as_str();
         if kind == stall::KIND {
-            if m.body["kind"] == stall::HUB_STORE
-                && report::accepts_event(m)
-                && self.seen.insert(m.env.id.clone())
-            {
-                let told = stall::told_name(&m.body);
-                let store = HubStore::of(m);
-                self.hub_stores.push((m.env.id.clone(), told, store));
+            if !report::accepts_event(m) {
+                return;
+            }
+            match m.body["kind"].as_str() {
+                Some(stall::HUB_STORE) if self.seen.insert(m.env.id.clone()) => {
+                    let told = stall::told_name(&m.body);
+                    let store = HubStore::of(m);
+                    self.hub_stores.push((m.env.id.clone(), told, store));
+                }
+                Some(stall::BUCKET) if self.seen.insert(m.env.id.clone()) => {
+                    let key = stall::key(&m.body);
+                    let line = stall::bucket_detail(&m.body);
+                    self.buckets.push((m.env.id.clone(), key, line));
+                }
+                Some(stall::TRAIN_HELD) if self.seen.insert(m.env.id.clone()) => {
+                    let key = stall::key(&m.body);
+                    let held = HeldTrain::of(m);
+                    self.held_trains.push((m.env.id.clone(), key, held));
+                }
+                _ => {}
             }
             return;
         }
@@ -2062,14 +2192,14 @@ struct Limits {
 
 impl Limits {
     fn shrink(&mut self) -> bool {
-        if self.names > LEAST_CHARS {
-            self.names = (self.names / 2).max(LEAST_CHARS);
-        } else if self.chars > LEAST_CHARS {
+        if self.chars > LEAST_CHARS {
             self.chars = (self.chars / 2).max(LEAST_CHARS);
         } else if self.questions > 1 {
             self.questions -= (self.questions / 16).max(1);
         } else if self.listed > 1 {
             self.listed -= (self.listed / 16).max(1);
+        } else if self.names > LEAST_CHARS {
+            self.names = (self.names / 2).max(LEAST_CHARS);
         } else {
             return false;
         }
@@ -2095,6 +2225,10 @@ fn render_counted(summary: &Summary, settings: &Settings) -> (String, Priority, 
         && summary.questions.len() == 1
         && summary.hub_stores.is_empty()
         && summary.extra_hub_stores == 0
+        && summary.buckets.is_empty()
+        && summary.extra_buckets == 0
+        && summary.held_trains.is_empty()
+        && summary.extra_held_trains == 0
         && summary.landings.is_empty()
         && summary.extra_landings == 0
         && summary.overrides.is_empty()
@@ -2134,6 +2268,8 @@ fn render_counted(summary: &Summary, settings: &Settings) -> (String, Priority, 
                     .landings
                     .len()
                     .max(summary.hub_stores.len())
+                    .max(summary.buckets.len())
+                    .max(summary.held_trains.len())
                     .max(summary.overrides.len())
                     .max(summary.aside.len()),
             )
@@ -2163,7 +2299,8 @@ fn render_counted(summary: &Summary, settings: &Settings) -> (String, Priority, 
     } else {
         hub_store_ends
             .into_iter()
-            .take_while(|&end| end <= kept_bytes)
+            .zip(&summary.hub_stores)
+            .take_while(|&(end, store)| end <= kept_bytes && !store.is_shortened(limits.names))
             .count()
     };
     (text, priority, link, shown_hub_stores)
@@ -2201,6 +2338,8 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> (String,
     }
     let total_questions = summary.questions.len() + summary.extra_questions;
     let total_hub_stores = summary.hub_stores.len() + summary.extra_hub_stores;
+    let total_buckets = summary.buckets.len() + summary.extra_buckets;
+    let total_held_trains = summary.held_trains.len() + summary.extra_held_trains;
     let total_landings = summary.landings.len() + summary.extra_landings;
     let listed_overrides: u64 = summary.overrides.iter().map(|o| o.count).sum();
     let total_overrides = listed_overrides + summary.extra_override_count;
@@ -2220,6 +2359,20 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> (String,
             "1 hub store warning".into()
         } else {
             format!("{total_hub_stores} hub store warnings")
+        });
+    }
+    if total_buckets > 0 {
+        parts.push(if total_buckets == 1 {
+            "1 large bucket".into()
+        } else {
+            format!("{total_buckets} large buckets")
+        });
+    }
+    if total_held_trains > 0 {
+        parts.push(if total_held_trains == 1 {
+            "1 held train".into()
+        } else {
+            format!("{total_held_trains} held trains")
         });
     }
     if total_landings > 0 {
@@ -2269,6 +2422,22 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> (String,
             })
             .collect()
     };
+    list(
+        &mut lines,
+        "Large buckets:",
+        &summary.buckets,
+        listed,
+        total_buckets,
+        |b| shown(b, chars),
+    );
+    list(
+        &mut lines,
+        "Held trains:",
+        &summary.held_trains,
+        listed,
+        total_held_trains,
+        |t| t.show(chars),
+    );
     list(
         &mut lines,
         "Landed:",
@@ -3657,5 +3826,56 @@ mod tests {
             overflow_parts: 0,
         };
         assert_eq!(meta.next_hub_store_after(true), Some(2));
+    }
+
+    #[test]
+    fn shortened_hub_store_row_is_not_counted_as_shown() {
+        let mut s = settings();
+        s.console_url = Some(format!("https://console.example/{}", "p".repeat(920)));
+        let wide = "🦀".repeat(100);
+        let long_name = format!("{}end", "s".repeat(252));
+        let summary = Summary {
+            questions: vec![Question {
+                id: "q-00000001".into(),
+                seat: "seat-a".into(),
+                title: wide.clone(),
+            }],
+            buckets: vec![wide.clone()],
+            held_trains: vec![HeldTrain {
+                line: wide.clone(),
+                command: format!("hgl-ai {}", "x".repeat(100)),
+            }],
+            landings: vec![wide.clone()],
+            overrides: vec![OverrideCount {
+                unit: wide.clone(),
+                way: wide.clone(),
+                count: 1,
+                refused: 0,
+            }],
+            aside: vec![Aside {
+                unit: wide.clone(),
+                id: wide.clone(),
+                kind: wide.clone(),
+            }],
+            hub_stores: vec![HubStore {
+                key: "hub_store:file:high".into(),
+                since: "20270102T000000Z".into(),
+                seq: 5,
+                line: "hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left"
+                    .into(),
+                streams: vec![(long_name.clone(), "21.5 GB".into()); 3],
+            }],
+            ..Summary::default()
+        };
+        let (text, _, link, shown) = render_counted(&summary, &s);
+        assert!(text.len() + link.len() <= release::MOST_BYTES);
+        assert!(
+            !text.contains(&long_name),
+            "expected stream name to be shortened alongside huge other sections"
+        );
+        assert_eq!(
+            shown, 0,
+            "shortened hub_store row must not be counted delivered"
+        );
     }
 }

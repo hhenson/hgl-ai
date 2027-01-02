@@ -45,6 +45,10 @@ struct Scripted {
     lost: Cell<bool>,
     /// What was last kept for doctor.
     kept: RefCell<String>,
+    /// Where [`Settings::read`] looks when the test reads `sweep.toml` from disk.
+    settings_root: Option<(PathBuf, u32)>,
+    /// Written to `sweep.toml` after the call with this number completes.
+    rewrite_settings: RefCell<Option<(usize, &'static str)>>,
     start: Option<Instant>,
 }
 
@@ -53,6 +57,14 @@ impl Scripted {
         let at = self.start.unwrap().elapsed();
         self.calls.borrow_mut().push((at, name, purged));
         let calls = self.calls.borrow().len();
+        if let Some((_, text)) = self
+            .rewrite_settings
+            .borrow_mut()
+            .take_if(|(at_call, _)| calls >= *at_call)
+            && let Some((base, _)) = &self.settings_root
+        {
+            crate::refusal::tests::file(&base.join("nats").join(FILE), text, 0o600);
+        }
         if let Some((_, end)) = self.end.borrow_mut().take_if(|(last, _)| calls >= *last) {
             end.send(()).unwrap();
         }
@@ -74,6 +86,9 @@ impl Buckets for &Scripted {
     type Place = u64;
 
     fn settings(&self) -> Result<Settings> {
+        if let Some((base, uid)) = &self.settings_root {
+            return Settings::read(&Managed::new(base, *uid), base);
+        }
         Ok(self.settings.borrow().clone())
     }
 
@@ -553,6 +568,7 @@ fn settings_have_defaults_and_bounds() {
     assert_eq!(of(&toml::to_string(&some).unwrap()).unwrap(), some);
     for bad in [
         "marker_hours = 11",
+        "purges_a_second = 0",
         "purges_a_second = 9",
         "purges_a_second = 1001",
         "pause_seconds = 0",
@@ -561,4 +577,91 @@ fn settings_have_defaults_and_bounds() {
     ] {
         assert!(of(bad).unwrap().validate().is_err(), "{bad}");
     }
+}
+
+/// hgl-ai#8787: `Settings::read` checks the same bounds as profile validation.
+#[test]
+fn settings_read_validates_bounds_and_leave_out() {
+    use crate::refusal::tests::{file, place};
+
+    let (_dir, base, uid) = place();
+    let managed = Managed::new(&base, uid);
+    let nats = base.join("nats");
+    managed.mkdir(&nats).unwrap();
+    let path = nats.join(FILE);
+
+    assert_eq!(
+        Settings::read(&managed, &base).unwrap(),
+        Settings::default()
+    );
+    file(&path, "marker_hours = 48\npurges_a_second = 25\n", 0o600);
+    let valid = Settings::read(&managed, &base).unwrap();
+    assert_eq!((valid.marker_hours, valid.purges_a_second), (48, 25));
+
+    for bad in [
+        "marker_hours = 11\n",
+        "purges_a_second = 0\n",
+        "purges_a_second = 9\n",
+        "purges_a_second = 1001\n",
+        "pause_seconds = 0\n",
+        "pause_seconds = 43201\n",
+        "leave_out = ['missing']\n",
+    ] {
+        file(&path, bad, 0o600);
+        assert!(Settings::read(&managed, &base).is_err(), "{bad}");
+    }
+}
+
+/// hgl-ai#8787: editing the live `sweep.toml` to `purges_a_second = 0` or restarting with it
+/// fails cleanly instead of panicking on a zero allowance.
+#[tokio::test(start_paused = true)]
+async fn zero_purges_a_second_in_live_settings_fails_without_panicking() {
+    use crate::refusal::tests::{file, place};
+
+    async fn run_err(hub: &mut Scripted) -> String {
+        let start = Instant::now();
+        hub.start = Some(start);
+        let clock = Virtual(start);
+        let (_end, asked) = oneshot::channel::<()>();
+        let stop = Box::pin(async { asked.await.unwrap() });
+        let mut service = Service::new(&*hub, &clock, stop, &UNITS, Record::default()).unwrap();
+        service.run().await.unwrap_err().to_string()
+    }
+
+    let (_dir, base, uid) = place();
+    let nats = base.join("nats");
+    Managed::new(&base, uid).mkdir(&nats).unwrap();
+    let path = nats.join(FILE);
+
+    // Valid at start; edited to zero after the first bucket completes so the reread sees it.
+    file(&path, "purges_a_second = 100\n", 0o600);
+    let mut hub = Scripted {
+        settings_root: Some((base.clone(), uid)),
+        rewrite_settings: RefCell::new(Some((2, "purges_a_second = 0\n"))),
+        ..Default::default()
+    };
+    hub.markers
+        .borrow_mut()
+        .extend([("builder", 10), ("coordinator", 10)]);
+    let err = run_err(&mut hub).await;
+    assert!(err.contains("purges_a_second of [sweep] is 0"), "{err}");
+    assert_eq!(hub.names(), ["builder", "pass"]);
+
+    // Restarting against the same file fails cleanly before touching any bucket.
+    let mut restarted = Scripted {
+        settings_root: Some((base, uid)),
+        ..Default::default()
+    };
+    restarted.markers.borrow_mut().insert("builder", 10);
+    let err = run_err(&mut restarted).await;
+    assert!(err.contains("purges_a_second of [sweep] is 0"), "{err}");
+    assert!(restarted.names().is_empty());
+
+    // Even a hub that bypasses `Settings::read` cannot panic the service with zero allowance.
+    let mut direct = Scripted::default();
+    direct.settings.borrow_mut().purges_a_second = 0;
+    direct.markers.borrow_mut().insert("builder", 10);
+    let err = run_err(&mut direct).await;
+    assert!(err.contains("purges_a_second of [sweep] is 0"), "{err}");
+    assert!(direct.names().is_empty());
 }

@@ -741,3 +741,61 @@ async fn cold_and_external_pool_reads_leave_ended_evidence_alone() {
     }
     assert_eq!(costs, [[0, 0], [0, 0]]);
 }
+
+/// Each reading reads `doc.rules.rules` once (beside the one refresh of live
+/// tuning at entry), whatever tasks wait, and a bind that waits ends the
+/// reading so the next pick sees newer rules (#8563).
+#[tokio::test]
+async fn rules_are_read_once_per_reading() {
+    const RULES: &str = "doc.rules.rules";
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 2).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    let mut known = written(&p, 0).await;
+    let second = label(&p, &m, 2, ("hgl-ai", 101)).await;
+    assert_eq!(d.handle(&ctx, &second).await, Handled::Done);
+    known = written(&p, known).await;
+    for n in 2..12 {
+        let queued = label(&p, &m, 1 + n, ("hgl-ai", 100 + n)).await;
+        assert_eq!(d.handle(&ctx, &queued).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [FIRST, 101]);
+
+    // One reading with 10 waiting tasks and no places given: one read for live
+    // tuning plus one read for the reading.
+    let no_room = room_for(&p, 2, 200).await;
+    let (calls, _) = handled(&p, &ctx, &d, &no_room, 0).await;
+    assert_eq!(
+        reads(&calls).get(RULES).copied().unwrap_or(0),
+        2,
+        "{calls:?}"
+    );
+
+    // Ending one task gives one place: the bind ends the reading, so the
+    // message uses two readings (one tuning refresh + two reading reads).
+    let over = end(&m, 201, false);
+    let (calls, _) = handled(&p, &ctx, &d, &over, 1).await;
+    assert_eq!(assigned(&p), [FIRST, 101, 102]);
+    assert_eq!(
+        reads(&calls).get(RULES).copied().unwrap_or(0),
+        3,
+        "{calls:?}"
+    );
+    let _ = written(&p, known).await;
+    assert!(answering.findings().is_empty());
+
+    // A rules change while a bind waits ends the reading, so the next task's
+    // pick sees the lower cap and does not start.
+    let (p, ctx, d, changed) = two_wait(9).await;
+    let lower_cap = async {
+        revise(&p, "rules", RULES, |r| r["tasks_in_hand"] = json!(2)).await;
+    };
+    assert_eq!(
+        answered(&p, &ctx, &d, &changed, lower_cap).await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    assert_eq!(bind_requests(&p).len(), 2);
+}

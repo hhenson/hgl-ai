@@ -95,7 +95,7 @@ async fn an_ask_past_its_time_is_not_asked_again() {
     let a = lane(&hub, "a").await;
     let ask = Effect::Ask {
         request: Draft::new("req.other.work", Value::Null),
-        until: clock.now() + chrono::Duration::hours(1),
+        until: clock.now() + chrono::Duration::minutes(5),
     };
     let id = a.commit(&(), vec![ask]).await.unwrap().remove(0).id;
     {
@@ -148,7 +148,7 @@ fn asks(hub: &MemoryHub) -> usize {
 fn then_ask(clock: &ScriptedClock) -> Vec<Effect> {
     let ask = Effect::Ask {
         request: Draft::new("req.other.work", Value::Null),
-        until: clock.now() + chrono::Duration::hours(1),
+        until: clock.now() + chrono::Duration::minutes(5),
     };
     vec![event(1), ask]
 }

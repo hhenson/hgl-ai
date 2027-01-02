@@ -326,6 +326,8 @@ struct State {
     replies: HashMap<String, KeptReply>,
     /// [`MemoryHub::keep_receipts`].
     receipts: bool,
+    /// [`MemoryHub::reply_age`]; defaults to [`DUPLICATE_WINDOW`].
+    reply_age: Option<Duration>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
     reply_seq: u64,
@@ -461,21 +463,30 @@ impl State {
         stored
     }
 
+    fn reply_window(&self) -> Duration {
+        self.reply_age.unwrap_or(DUPLICATE_WINDOW)
+    }
+
     /// The record that another one of its id, stored at `now`, is a duplicate of.
     fn known(&self, key: &(&'static str, String), now: Time) -> Option<(Place, u64)> {
         let (place, order, at) = self.once.get(key)?;
-        (now < *at + DUPLICATE_WINDOW).then(|| (place.clone(), *order))
+        let window = match key.0 {
+            REQUESTS => self.reply_window(),
+            _ => DUPLICATE_WINDOW,
+        };
+        (now < *at + window).then(|| (place.clone(), *order))
     }
 
     /// With receipts, REPLY ages from the write of the reply, independently of REQ.
     /// Without, neither a request's id nor its reply ends.
     fn live_reply(&mut self, subject: &str, now: Time) -> Option<&KeptReply> {
+        let window = self.reply_window();
         if self.receipts
             && self
                 .replies
                 .get(subject)
                 .and_then(|kept| kept.reply.accepted_at())
-                .is_some_and(|at| now >= at + DUPLICATE_WINDOW)
+                .is_some_and(|at| now >= at + window)
         {
             self.replies.remove(subject);
         }
@@ -790,6 +801,13 @@ impl MemoryHub {
     /// both, and a unit is given a settled request as a new one.
     pub(crate) fn keep_receipts(&self) {
         self.lock().receipts = true;
+    }
+
+    /// How long `REQ` knows a repeated request and `REPLY` keeps a reply when receipts are
+    /// kept (`reply_age_seconds` on an installed hub). Defaults to [`DUPLICATE_WINDOW`].
+    #[cfg(test)]
+    pub(crate) fn reply_age(&self, age: Duration) {
+        self.lock().reply_age = Some(age);
     }
 
     /// Connect as `identity`.

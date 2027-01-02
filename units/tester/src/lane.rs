@@ -2007,7 +2007,6 @@ impl Lane {
                     .for_gate(landing(r))
                     .last(crate::plan::fixed::is(r))
             }),
-            serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             keep_going: crate::plan::fixed::is(r)
                 || r["kind"] == "release"
@@ -2028,7 +2027,9 @@ impl Lane {
         let opts = {
             let mut opts = opts;
             // A fixed main is tested in full, and uses nothing that another run left.
-            opts.reuse = (!crate::plan::fixed::is(r)).then(|| {
+            opts.reuse = Some(if crate::plan::fixed::is(r) {
+                reuse::Store::cold()
+            } else {
                 let age = figures.reuse_seconds;
                 reuse::Store::new(&self.cfg.root, age, &recipe.repo, r, b)
             });
@@ -3223,6 +3224,122 @@ mod piece_tests {
             assert!(why.contains(want), "{why}");
             check_asks(&asked, 2);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn fixed_main_prepare_pack_gives_opted_in_steps_a_cold_reuse_dir() {
+        let Scripted {
+            memory: _memory,
+            builder,
+            h,
+            lane,
+            mut build,
+            mut asks,
+            dir,
+            ..
+        } = Scripted::new().await;
+        let head = "a".repeat(40);
+        let recipe_text = concat!(
+            "repo = 'demo'\n",
+            "unit = 'kit'\n",
+            "[[step]]\n",
+            "name = 'suite'\n",
+            "run = 'tests/check'\n",
+            "env = { CACHE = '${HGL_AI_REUSE_DIR}' }\n",
+        );
+        // Seed the host reuse store before the fixed main run.
+        let seeded_key = "a".repeat(64);
+        let prod_run = json!({"kind": "release", "purpose": "artifact"});
+        let prod_build = json!({
+            "repo": "demo", "purpose": "artifact", "head": head, "base_sha": head
+        });
+        let prod = reuse::Store::new(&lane.cfg.root, 3600, "demo", &prod_run, &prod_build);
+        let seed_dir = dir.path().join("seed");
+        let seed_view = prod.view(seed_dir.clone(), std::time::SystemTime::UNIX_EPOCH);
+        seed_view.seed(&Cancel::default()).unwrap();
+        fs::create_dir(seed_dir.join(&seeded_key)).unwrap();
+        fs::write(seed_dir.join(&seeded_key).join("lib"), b"prior").unwrap();
+        seed_view.finish(true, &Cancel::default());
+
+        build["repo"] = "demo".into();
+        build["unit"] = "kit".into();
+        build["head"] = head.clone().into();
+        build["base_sha"] = head.clone().into();
+        build["steps"] = json!([{
+            "name": "pack",
+            "status": "pass",
+            "artifacts": ["artifacts/pack/tests.toml"]
+        }]);
+        let run = json!({
+            "id": "20261231-193000-bb0001",
+            "repo": "demo",
+            "unit": "kit",
+            "build": BUILD,
+            "host": "test-a",
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "kind": "main",
+            "purpose": "main",
+            "main_head": head,
+            "asked": {
+                "event": {
+                    "body": {
+                        "handoff": {
+                            "run": "20261231-193000-bb0001",
+                            "test_plan": [{"name": "suite", "status": "planned"}]
+                        }
+                    }
+                }
+            }
+        });
+        let serve = async {
+            while let Some(d) = asks.next().await {
+                let d = d.unwrap();
+                let m = d.message.as_ref().unwrap();
+                let value = json!({
+                    "size": recipe_text.len(),
+                    "mode": 0o644,
+                    "data": STANDARD.encode(recipe_text.as_bytes()),
+                });
+                builder
+                    .answer(m, Reply::value(value).body(&m.env.id))
+                    .await
+                    .unwrap();
+                d.ack().await.unwrap();
+            }
+        };
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let cancel = Cancel::default();
+        let out = dir.path().join("run");
+        fs::create_dir_all(&out).unwrap();
+        let prepared = tokio::select! {
+            prepared = lane.prepare_pack(&h, &run, (&build, None), out, &cancel, send) => prepared.unwrap(),
+            () = serve => panic!("builder stream closed"),
+        };
+        let store = prepared
+            .opts
+            .reuse
+            .as_ref()
+            .expect("fixed main must still provide a cold reuse store");
+        // Verify seeding gives a private empty dir without reading, sweeping, or publishing.
+        let attempt_dir = dir.path().join("attempt-reuse");
+        let view = store.view(attempt_dir.clone(), std::time::SystemTime::UNIX_EPOCH);
+        view.seed(&cancel).unwrap();
+        assert!(attempt_dir.is_dir());
+        assert_eq!(fs::read_dir(&attempt_dir).unwrap().count(), 0);
+        let fresh_key = "b".repeat(64);
+        fs::create_dir(attempt_dir.join(&fresh_key)).unwrap();
+        fs::write(attempt_dir.join(&fresh_key).join("lib"), b"main").unwrap();
+        view.finish(true, &cancel);
+        assert!(!attempt_dir.exists());
+        // Pre-existing host entry survives and nothing from the fixed main run was published.
+        let check_dir = dir.path().join("check");
+        let check = prod.view(check_dir.clone(), std::time::SystemTime::UNIX_EPOCH);
+        check.seed(&cancel).unwrap();
+        assert!(check_dir.join(&seeded_key).join("lib").is_file());
+        assert!(!check_dir.join(&fresh_key).exists());
+        check.finish(false, &cancel);
     }
 }
 

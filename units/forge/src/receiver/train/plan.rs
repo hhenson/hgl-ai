@@ -14,7 +14,7 @@ mod reviewed;
 #[cfg(test)]
 pub(super) mod tests;
 
-const BUILD: &str = "file.builder.recipe.v2";
+pub(super) const BUILD: &str = "file.builder.recipe.v2";
 const TESTS: &str = "file.tester.tests.v2";
 const REPOSITORY: &str = "repository";
 
@@ -24,6 +24,27 @@ struct Recipe {
     unit: Option<String>,
     step: Vec<Step>,
     release: Option<Release>,
+    #[serde(default)]
+    source: Vec<Named>,
+    #[serde(default)]
+    git: Vec<Named>,
+    #[serde(default)]
+    resource: Vec<Resource>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Named {
+    name: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct Resource {
+    name: String,
+    mode: String,
+    #[serde(default)]
+    platforms: Vec<String>,
+    #[serde(default)]
+    git: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -136,7 +157,84 @@ impl Recipe {
                 );
             }
         }
+        if schema != TESTS {
+            recipe.validate_needs()?;
+        }
         Ok(recipe)
+    }
+
+    fn validate_needs(&self) -> Result<()> {
+        let mut sources = BTreeSet::new();
+        for src in &self.source {
+            ensure!(
+                sources.insert(src.name.as_str()),
+                "source {} appears twice",
+                src.name
+            );
+        }
+        let mut gits = BTreeSet::new();
+        for dep in &self.git {
+            ensure!(
+                gits.insert(dep.name.as_str()),
+                "git dependency {} appears twice",
+                dep.name
+            );
+        }
+        let mut resources = BTreeSet::new();
+        for res in &self.resource {
+            ensure!(
+                resources.insert((res.name.as_str(), res.mode.as_str()))
+                    && res.git.as_deref().is_none_or(|g| gits.contains(g)),
+                "invalid or duplicate resource {}/{}",
+                res.name,
+                res.mode
+            );
+        }
+        let mut seen = BTreeSet::new();
+        for step in &self.step {
+            let mut step_resources = BTreeSet::new();
+            for text in &step.needs {
+                let (kind, of) = text.split_once(':').unwrap_or(("step", text.as_str()));
+                ensure!(
+                    !of.is_empty(),
+                    "step {} has an invalid need {text}",
+                    step.name
+                );
+                match kind {
+                    "step" => ensure!(
+                        seen.contains(of),
+                        "step {} needs step {of}, which is not before it",
+                        step.name
+                    ),
+                    "source" => ensure!(
+                        sources.contains(of),
+                        "step {} needs source {of}, which is not declared",
+                        step.name
+                    ),
+                    "git" => ensure!(
+                        gits.contains(of),
+                        "step {} needs git {of}, which is not declared",
+                        step.name
+                    ),
+                    "resource" => {
+                        let (name, mode) = of.split_once('/').unwrap_or((of, "plain"));
+                        ensure!(
+                            resources.contains(&(name, mode)) && step_resources.insert(name),
+                            "step {} needs resource {of}, which is not declared or repeated",
+                            step.name
+                        );
+                    }
+                    "sdk" | "tool" => {}
+                    _ => anyhow::bail!("step {} has an invalid need {text}", step.name),
+                }
+            }
+            ensure!(
+                seen.insert(step.name.as_str()),
+                "two steps have the name {}",
+                step.name
+            );
+        }
+        Ok(())
     }
 }
 

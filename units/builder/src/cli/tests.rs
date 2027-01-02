@@ -1651,6 +1651,130 @@ async fn status_names_the_way_out_and_shows_an_artifact_that_nobody_has() {
     );
 }
 
+/// hgl-ai#8800 (3): `way_out` must not advise commands the builder unconditionally refuses
+/// for superseded author `iterate` builds or terminal `purpose == "main"` builds.
+#[tokio::test]
+async fn status_way_out_reflects_superseded_author_and_main_builds() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    hub.rights(&crate::rights(true));
+    let builder = hub.connect("builder.host-a");
+    let op = hub.connect("operator");
+
+    // Superseded author `iterate` build: `again` is unconditionally refused.
+    let author_old = "20261218-163500-4c2a19";
+    let author_new = "20261218-164000-1b0c33";
+    let row = json!({
+        "id": author_old,
+        "host": "host-a",
+        "purpose": "iterate",
+        "status": "not-run",
+        "not_run_cause": "ended",
+        "superseded_by": author_new,
+        "reason": format!("ended: replaced by build {author_new} of a newer head"),
+        "asked": {
+            "request": {
+                "env": {
+                    "role": "implementor",
+                    "sender": "bridge.host-a"
+                },
+                "body": {
+                    "purpose": "iterate"
+                }
+            }
+        }
+    });
+    builder
+        .doc_create(&format!("doc.builder.build.{author_old}"), row)
+        .await
+        .unwrap();
+    let shown = client(&op, "status", &[author_old.into()], None)
+        .await
+        .unwrap();
+    assert!(
+        shown.value.get("way_out").is_none(),
+        "superseded author build must not advise `again`: {}",
+        shown.value
+    );
+    assert!(!shown.text.contains("way_out:"), "{}", shown.text);
+
+    // Superseded landed packaging build: `again` IS still accepted for explicit retries/rolls.
+    let art_old = "20261218-163500-4c2a20";
+    let row = json!({
+        "id": art_old,
+        "host": "host-a",
+        "purpose": "artifact",
+        "landing": 10,
+        "status": "not-run",
+        "superseded_by": author_new,
+        "reason": format!("newer landing in build {author_new}")
+    });
+    builder
+        .doc_create(&format!("doc.builder.build.{art_old}"), row)
+        .await
+        .unwrap();
+    let shown = client(&op, "status", &[art_old.into()], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        shown.value["way_out"],
+        format!("hgl-ai build again {art_old}")
+    );
+
+    // `purpose == "main"` builds: `again` and `override fresh` are unconditionally refused.
+    let settle = format!(
+        "{}{RECORD} --host host-a --reason TEXT",
+        crate::exec::launch::SETTLE
+    );
+    for (n, (status, extra, want)) in [
+        ("not-run", json!({}), Some("ask for a new main batch".to_owned())),
+        (
+            "not-run",
+            json!({"reason": format!("the checkout is not free: `{settle}` (record")}),
+            Some(format!(
+                "make sure that the former command is gone, then {settle}, then ask for a new main batch"
+            )),
+        ),
+        ("not-run", json!({"not_run_cause": "invalid-request"}), None),
+        ("pass", json!({}), Some("ask for a new main batch".to_owned())),
+        ("fail", json!({}), Some("ask for a new main batch".to_owned())),
+        (
+            "queued",
+            json!({}),
+            Some("hgl-ai build override end 20261218-164500-000005 --reason TEXT".to_owned()),
+        ),
+        (
+            "running",
+            json!({}),
+            Some("hgl-ai build override end 20261218-164500-000006 --reason TEXT".to_owned()),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("20261218-164500-00000{n}");
+        let mut row = json!({
+            "id": id,
+            "host": "host-a",
+            "purpose": "main",
+            "status": status
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        builder
+            .doc_create(&format!("doc.builder.build.{id}"), row)
+            .await
+            .unwrap();
+        let shown = client(&op, "status", &[id], None).await.unwrap();
+        assert_eq!(
+            shown.value.get("way_out").and_then(Value::as_str),
+            want.as_deref(),
+            "case {n} ({status}): {}",
+            shown.value
+        );
+    }
+}
+
 #[tokio::test]
 async fn status_offers_guidance_for_windows_builds() {
     let (hub, _) = windows_fleet().await;

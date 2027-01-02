@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reply.v1 body for req.lander.needs. Level: the task's. A part; each example is the body alone. Echo the request id. A done value repeats the rules revision actually used. open has, in policy order, each rule that unknown authors, labels or risk leaves open and then the first that matches, or no rule when none can apply. certain is false where one of those request facts leaves that rule's match uncertain. paths has every path of each rule in policy preference order, with every stage of the path; a forecast has no receipts, so refused is empty and no path is empty. A forecast has no place in a train, so main is the stage's own main and never stacked. Contributors and signers are unknown in a forecast. Invalid policy rows have no valid rule to name: refuse the request. Read only, even on redelivery.",
+  "$ref": "../common/reply.v1.schema.json",
+  "oneOf": [
+    {
+      "properties": {
+        "state": {"const": "refused"},
+        "value": {"enum": []}
+      }
+    },
+    {
+      "required": ["value"],
+      "properties": {
+        "state": {"const": "done"},
+        "value": {
+          "type": "object",
+          "required": ["rules", "open"],
+          "properties": {
+            "rules": {"type": "integer", "minimum": 1},
+            "open": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["rule", "certain", "paths"],
+                "properties": {
+                  "rule": {"$ref": "review-need.v1.schema.json#/properties/rule"},
+                  "certain": {"type": "boolean"},
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {"$ref": "review-need.v1.schema.json"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

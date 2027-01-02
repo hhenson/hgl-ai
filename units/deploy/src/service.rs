@@ -919,6 +919,7 @@ impl Deploy {
                 force: roll.and_then(|r| r.force.clone()),
                 request: asked,
                 proof: fingerprint,
+                blocked: None,
             });
             p.orders = orders;
             if !contracts.is_empty() {

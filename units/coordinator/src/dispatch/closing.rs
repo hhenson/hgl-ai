@@ -816,7 +816,7 @@ impl Handling<'_> {
             rev = j.save(hub, at).await?;
         }
         // What the end owes goes out for any request, also after a cut.
-        Self::publish_review(hub, &j.row).await?;
+        self.publish_review(hub, &j.row).await?;
         let silent = self.close_out(hub, &mut j, &mut rev).await?;
         let end = j.row.closing.end.as_ref().context("no end")?;
         let own = end.word.as_ref();
@@ -831,8 +831,13 @@ impl Handling<'_> {
         if let Some(silent) = silent {
             self.bind_later(hub, task, at, silent.into()).await?;
         }
-        self.route_reviews(hub, at, Look::waiting(), None, None)
-            .await?;
+        let look = Look::waiting().touched(BTreeSet::from([
+            touch::Key::Hand,
+            touch::Key::Cap(task.repo.clone()),
+            touch::item(task),
+            touch::Key::Fold(task.clone()),
+        ]));
+        self.route_reviews(hub, at, look, None, None).await?;
         Box::pin(self.wake_waiting(hub, Some(task), at)).await?;
         Box::pin(self.fill_room(hub, at, false)).await?;
         Ok(Ok(set_aside))
@@ -1108,12 +1113,12 @@ impl Handling<'_> {
             let row = &mut *j.row;
             if !row.work.ended && row.review.active() {
                 let scope = format!("again-{}-{}", started.seq, crate::review::scope(task));
-                let rules = rules(hub).await?;
+                let rules = self.reading.rules(hub).await?;
                 row.review
-                    .refresh(task, trigger, Some(scope), &rules, &self.landing);
+                    .refresh(task, trigger, Some(scope), &rules.rules, &self.landing);
             }
             j.save(hub, rev).await?;
-            Self::publish_review(hub, &j.row).await
+            self.publish_review(hub, &j.row).await
         })
     }
 

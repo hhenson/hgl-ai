@@ -407,6 +407,7 @@ fn what_is_not_certain_refuses() {
 struct Busy {
     start: Instant,
     created: Value,
+    first_seq: u64,
     /// What races the attempt, and its place.
     race: Option<(u64, Value)>,
     /// The document that was written after its bound was read.
@@ -424,6 +425,7 @@ impl Busy {
         Self {
             start,
             created: json!(bounds[0].created),
+            first_seq: 1,
             race: race.map(|wire| (NEWEST, wire)),
             written: None,
         }
@@ -450,7 +452,7 @@ impl Events for Busy {
 
     async fn info(&self) -> Result<Value> {
         Ok(json!({"config":{"name":"EVT"},"created":self.created,
-            "state":{"first_seq":1,"last_seq":self.last()}}))
+            "state":{"first_seq":self.first_seq,"last_seq":self.last()}}))
     }
 
     async fn read(&self, seq: u64) -> Result<(String, Vec<u8>)> {
@@ -620,4 +622,21 @@ async fn a_compile_train_has_the_same_last_check() {
     busy.written = Some("$KV.doc_builder.compile.20261231-120000-ab7606");
     let result = scan(&busy, &bounds, &tasks).await;
     assert_eq!(passed(result), (870, 871));
+    // A compile receipt added to compile_docs is rechecked under locks too.
+    tasks.compile_docs.push(Bound {
+        stream: "KV_doc_builder".into(),
+        subject: "$KV.doc_builder.compile-receipt.compiled-train-14".into(),
+        after: 901,
+        created: bounds[0].created,
+    });
+    let busy = Busy::new(&bounds, None).await;
+    scan(&busy, &bounds, &tasks).await.unwrap();
+    let mut busy = Busy::new(&bounds, None).await;
+    busy.written = Some("$KV.doc_builder.compile-receipt.compiled-train-14");
+    let result = scan(&busy, &bounds, &tasks).await;
+    assert_eq!(passed(result), (901, 902));
+    // Expiry past the cited compile place (4001) refuses even while bound.after (4100) stays covered.
+    let mut busy = Busy::new(&bounds, None).await;
+    busy.first_seq = 4002;
+    assert!(scan(&busy, &bounds, &tasks).await.is_err());
 }

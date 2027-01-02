@@ -102,7 +102,10 @@ fn starts(f: &Fixture, role: &str, mut req: Value) {
     req["ways"] = given["request"]["ways"].take();
     let context = places(role);
     let (r, prompt) = if role == "triage" {
-        f.run_told(&req, &PLAIN, |bridge| rules(bridge, &context))
+        f.run_told(&req, &PLAIN, |bridge| {
+            rules(bridge, &context);
+            super::triage::answer_prepass(bridge);
+        })
     } else {
         f.placed(&req, &context)
     };

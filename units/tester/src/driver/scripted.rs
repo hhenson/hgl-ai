@@ -714,6 +714,7 @@ fn retry_limit_before_launch_appends_reason_and_preserves_first_ranges() {
 
 struct VerifyScript<F, V> {
     platform: Platform,
+    kind: &'static str,
     run: Script<F>,
     verify: V,
 }
@@ -727,7 +728,7 @@ where
         self.platform
     }
     fn kind(&self) -> &'static str {
-        self.run.kind()
+        self.kind
     }
     fn sdk_names(&self) -> Vec<String> {
         self.run.sdk_names()
@@ -768,6 +769,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let verified_calls = AtomicUsize::new(0);
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -805,6 +807,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             std::fs::write(log, pytest).unwrap();
             StepRun {
@@ -831,6 +834,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let calls = AtomicUsize::new(0);
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -861,6 +865,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let calls = AtomicUsize::new(0);
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -1616,6 +1621,7 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
     let core_started = Gate::new();
     let exec = VerifyScript {
         platform: Platform::Macos,
+        kind: "fake",
         run: Script(|step: &StepSpec, _: &Path, _: &Cancel| {
             assert!(!step.limit_slice && !step.track_profile);
             match step.name.as_str() {
@@ -2033,7 +2039,6 @@ fn a_larger_ceiling_is_clamped_before_the_step_starts() {
 fn serial_summary_reports_a_narrower_native_budget() {
     let mut build = Build::new(&[("sdk", &[])]);
     build.recipe.steps[0].jobs = Some(8);
-    build.opts.serial_processors = Some(8);
     build
         .recipe
         .env
@@ -2491,4 +2496,137 @@ fn changed_generator_output_invalidates_read_only_checks() {
     use StepStatus::{Fail, Pass, Skipped};
     assert_eq!(statuses(&result), [Pass, Fail, Skipped, Fail, Pass]);
     assert_eq!(result.steps[4].carried_from.as_deref(), Some("first"));
+}
+
+#[test]
+fn reuse_dir_expands_from_top_level_env_and_omits_when_unset() {
+    let recipe = Recipe::parse(
+        r#"
+repo = "demo"
+
+[env]
+CACHE = "${HGL_AI_REUSE_DIR}"
+
+[[step]]
+name = "inherited"
+run = "tests/check"
+
+[[step]]
+name = "overridden"
+run = "tests/check"
+env = { CACHE = "plain" }
+
+[[step]]
+name = "step-opt-in"
+run = "tests/check"
+env = { CACHE = "plain", OTHER = "$HGL_AI_REUSE_DIR" }
+"#,
+    )
+    .unwrap();
+    let get = |env: &[(String, String)], key: &str| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+
+    // Without a reuse store (e.g. non-Unix), unset HGL_AI_REUSE_DIR entries are omitted
+    // rather than passed literally.
+    let without = Build::from_recipe(recipe.clone());
+    let seen = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        seen.lock().unwrap().insert(
+            spec.name.clone(),
+            (
+                get(&spec.env, "HGL_AI_REUSE_DIR"),
+                get(&spec.env, "CACHE"),
+                get(&spec.env, "OTHER"),
+            ),
+        );
+        pass()
+    });
+    let summary = without.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::Pass);
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen["inherited"], (None, None, None));
+    assert_eq!(seen["overridden"], (None, Some("plain".into()), None));
+    assert_eq!(seen["step-opt-in"], (None, Some("plain".into()), None));
+
+    // With a reuse store on Unix, top-level [env] opts in steps that do not override it.
+    #[cfg(unix)]
+    {
+        let mut with_store = Build::from_recipe(recipe);
+        with_store.opts.reuse = Some(crate::lane::reuse::Store::new(
+            with_store.tmp.path(),
+            60,
+            "demo",
+            &serde_json::json!({"kind": "release", "purpose": "ready"}),
+            &serde_json::json!({"repo": "demo", "purpose": "ready"}),
+        ));
+        let seen = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            seen.lock().unwrap().insert(
+                spec.name.clone(),
+                (
+                    get(&spec.env, "HGL_AI_REUSE_DIR"),
+                    get(&spec.env, "CACHE"),
+                    get(&spec.env, "OTHER"),
+                    spec.reuse.is_some(),
+                ),
+            );
+            pass()
+        });
+        let summary = with_store
+            .run::<1>(&exec, &Cancel::default(), |_| {})
+            .summary;
+        assert_eq!(summary.status, BuildStatus::Pass);
+        let seen = seen.into_inner().unwrap();
+        let (dir, cache, other, has_view) = &seen["inherited"];
+        assert!(dir.as_deref().is_some_and(|p| p.ends_with("/reuse")));
+        assert_eq!(cache, dir);
+        assert_eq!(other, &None);
+        assert!(has_view);
+        assert_eq!(
+            seen["overridden"],
+            (None, Some("plain".into()), None, false)
+        );
+        let (dir, cache, other, has_view) = &seen["step-opt-in"];
+        assert!(dir.as_deref().is_some_and(|p| p.ends_with("/reuse")));
+        assert_eq!(cache.as_deref(), Some("plain"));
+        assert_eq!(other, dir);
+        assert!(has_view);
+    }
+}
+
+#[test]
+fn unpooled_drive_does_not_rerun_serial_job_resolution() {
+    let mut build = Build::new(&[("unresolved", &[]), ("resolved", &[]), ("large", &[])]);
+    build.recipe.steps[0].jobs = None;
+    build.recipe.steps[1].jobs = Some(4);
+    build.recipe.steps[2].jobs = Some(1024);
+    let env_jobs = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let exec = VerifyScript {
+        platform: Platform::current().unwrap_or(Platform::Linux),
+        kind: "local",
+        run: Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            let cargo = spec
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "CARGO_BUILD_JOBS")
+                .map(|(_, v)| v.clone());
+            env_jobs.lock().unwrap().insert(spec.name.clone(), cargo);
+            pass()
+        }),
+        verify: || true,
+    };
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::Pass);
+    assert_eq!(summary.steps[0].jobs, None);
+    assert_eq!(summary.steps[1].jobs, Some(4));
+    assert_eq!(summary.steps[2].jobs, Some(1024));
+    let env_jobs = env_jobs.into_inner().unwrap();
+    assert_eq!(env_jobs["unresolved"], None);
+    assert_eq!(env_jobs["resolved"].as_deref(), Some("4"));
+    assert_eq!(env_jobs["large"].as_deref(), Some("1024"));
 }

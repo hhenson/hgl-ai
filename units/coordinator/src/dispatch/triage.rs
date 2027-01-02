@@ -83,13 +83,13 @@ fn note_id(cause: &str, repo: &str) -> String {
 
 /// The rules as they are now, and when they were written. Before there are any,
 /// no pass starts.
-async fn rules_now(hub: &dyn Hub) -> Result<(Rules, Option<String>)> {
-    Ok(match hub.doc_get(RULES).await? {
-        Some(doc) => {
-            let written = utc_stamp(doc.created);
-            (serde_json::from_value(doc.value)?, Some(written))
-        }
-        None => (Rules::default(), None),
+async fn rules_now(
+    hub: &dyn Hub,
+    reading: &Reading,
+) -> Result<(std::sync::Arc<Rules>, Option<String>)> {
+    Ok(match reading.rules_opt(hub).await? {
+        Some(read) => (read.rules.clone(), Some(utc_stamp(read.doc.created))),
+        None => (std::sync::Arc::new(Rules::default()), None),
     })
 }
 
@@ -419,7 +419,7 @@ impl Handling<'_> {
         m: &Message,
         late: BTreeMap<String, BTreeSet<u64>>,
     ) -> Result<()> {
-        let (rules, _) = rules_now(hub).await?;
+        let (rules, _) = rules_now(hub, &self.reading).await?;
         let repos: BTreeSet<_> = late.keys().chain(&rules.triage.repos).collect();
         for repo in repos {
             let (before, revision) = Passes::read(hub, repo).await?;
@@ -463,7 +463,7 @@ impl Handling<'_> {
 
     /// Start a pass for each repository that the rules name.
     async fn tick(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
-        let (rules, _) = rules_now(hub).await?;
+        let (rules, _) = rules_now(hub, &self.reading).await?;
         let not_after = m.body["not_after"].as_str().and_then(parse_stamp);
         let late = not_after.is_none_or(|at| hub.clock().now() > at);
         if late || m.body["schedule"] != rules.triage.schedule {
@@ -481,7 +481,7 @@ impl Handling<'_> {
     }
 
     async fn issue(&self, hub: &dyn Hub, m: &Message, task: Task, opened: bool) -> Result<()> {
-        let (rules, written) = rules_now(hub).await?;
+        let (rules, written) = rules_now(hub, &self.reading).await?;
         let (mut passes, revision) = Passes::read(hub, &task.repo).await?;
         if passes.covers(m.place.seq) {
             return Ok(());
@@ -556,7 +556,7 @@ impl Handling<'_> {
                 let times = (pass.at.as_str(), end.at.as_str());
                 expected::ended(hub, &before.repo, pass.first(), times, count).await?;
             }
-            let (rules, _) = rules_now(hub).await?;
+            let (rules, _) = rules_now(hub, &self.reading).await?;
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
                 .await?;
         }
@@ -599,7 +599,7 @@ impl Handling<'_> {
         if pass.retry_id() != m.env.id || pass.due().is_none_or(|at| hub.clock().now() < at) {
             return Ok(());
         }
-        let (rules, _) = rules_now(hub).await?;
+        let (rules, _) = rules_now(hub, &self.reading).await?;
         pass.retry_at = None;
         if let Ok(to) = seat(&rules)
             && rules.triage.repos.contains(repo)

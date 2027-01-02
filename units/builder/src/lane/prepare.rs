@@ -30,7 +30,7 @@ pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
 pub(crate) fn add_checks(recipe: &mut Recipe, purpose: &str, main: &str) -> Result<()> {
     let mut steps = Vec::new();
     for check in generated_checks(purpose) {
-        let base = if matches!(check, "change" | "contracts") {
+        let base = if matches!(check, "change" | "contracts" | "units") {
             format!(" --base {main}")
         } else {
             String::new()
@@ -98,6 +98,10 @@ impl Lane {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"checks_proof":1}));
+        }
+        // Older judged passes ran checks-units without --base, against a moving origin/main.
+        if judge && !checks.is_null() {
+            input.as_array_mut().unwrap().push(json!({"units_base":1}));
         }
         Some(hex::encode(Sha256::digest(input.to_string())))
     }
@@ -922,4 +926,46 @@ pub(crate) fn cxx_active(
         && current_recipe
         && without.is_none()
         && only.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_checks_pass_the_prepared_base_to_units() {
+        let base = "a".repeat(40);
+        for (purpose, expect_change) in [
+            ("gate", true),
+            ("ready", true),
+            ("iterate", true),
+            ("custom", true),
+            ("artifact", false),
+            ("release", false),
+        ] {
+            let mut recipe =
+                Recipe::parse("repo = 'hgl-ai'\n[[step]]\nname = 'compile'\nrun = 'cargo build'\n")
+                    .unwrap();
+            add_checks(&mut recipe, purpose, &base).unwrap();
+            let runs: Vec<_> = recipe
+                .steps
+                .iter()
+                .map(|s| (s.name.as_str(), s.run_for(Platform::Linux).unwrap()))
+                .collect();
+            let mut expected = Vec::new();
+            let change_cmd = format!("\"${}\" change --base {base}", driver::known::CHECKS_ENV);
+            let contracts_cmd =
+                format!("\"${}\" contracts --base {base}", driver::known::CHECKS_ENV);
+            let units_cmd = format!("\"${}\" units --base {base}", driver::known::CHECKS_ENV);
+            let literals_cmd = format!("\"${}\" literals", driver::known::CHECKS_ENV);
+            if expect_change {
+                expected.push(("checks-change", change_cmd.as_str()));
+            }
+            expected.push(("checks-contracts", contracts_cmd.as_str()));
+            expected.push(("checks-units", units_cmd.as_str()));
+            expected.push(("checks-literals", literals_cmd.as_str()));
+            expected.push(("compile", "cargo build"));
+            assert_eq!(runs, expected, "{purpose}");
+        }
+    }
 }

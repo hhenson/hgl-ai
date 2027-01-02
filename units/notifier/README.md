@@ -15,8 +15,8 @@ report ("The report") and times the gates ("Gate speed").
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
   `evt.watcher.stall.v6`, `evt.watcher.stall.v9`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
-  `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
-  and `doc.tester.run.v2`.
+  `doc.lander.held.v1`, `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`,
+  `doc.builder.build.v2` and `doc.tester.run.v2`.
 - Commands: `hgl-ai notifier serve`, `health [--json]`, `wakes`, `tasks ID`,
   `override skip|unskip MESSAGE --reason ...`;
   `hgl-ai report post`, `report list`, `report show`.
@@ -75,7 +75,8 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   both limits is two stalls. It is pushed again after `doc.rules.stall_limits.bucket_alert_every`
   (absent: one day), which neither doubles nor is cut to 7 days. Each report is judged by the
   rules of that time. The watcher reports it once in each interval and no event says that it is
-  over, so it counts as over two intervals after its last report, pushed or not.
+  over, so it counts as over two intervals after its last report, pushed or not. A report that
+  no `urgent` row matches goes into the next digest.
 - **The hub's store.** `hub_store` (v9) is keyed by `store` and `level`.
   The title has the store, the level, the share used, the limit, the growth in an hour, the hours left and the three largest streams.
   Each crossing is told once, by its key and `since`, and has no reminder: the watcher reports it once, and no document backs it.
@@ -84,14 +85,21 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   Streams that do not fit in `title_chars` go whole on a second line, as tasks do.
   A crossing that no `urgent` row matches goes into the next digest, with its streams as in a message.
   The record in `doc.notifier.stall-told.<digest>` is written when an urgent item is created or when a digest delivers the warning, so no later report of that crossing is told again.
-  Any crossing omitted from a digest by compaction or size limits gets no record yet (so a later urgent report still goes out at once) and carries forward via `hub_store_after` on `doc.notifier.digest` to the next digest.
+  Any crossing omitted from a digest by compaction or size limits (or whose stream names would have to be cut to fit) gets no record yet (so a later urgent report still goes out at once) and carries forward via `hub_store_after` on `doc.notifier.digest` to the next digest.
 - **A held train.** `train_held` (v9) is keyed by `repo`, `since`, `spent`, `next` and
-  `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
+  `figure`. Its command follows the title whole, on a line of its own. Before reminding on a
+  `watch` tick (or retrying an unsent reminder), `doc.lander.held.<repo>` is read: where it is
+  gone or has another `since`, `spent`, `next` or `figure`, the stall is over and no reminder
+  goes out; otherwise the reminder takes `members` and `command` from the document as it is then.
+  A read that fails ends nothing. A report that no `urgent` row matches goes into the next
+  digest, with no reminder.
 - **Reader checks.** What the schemas of v6 and v9 cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
-  past `not_after`), each tracked stall is verified against its current `doc.state.*` document
-  where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`). If
+  past `not_after`), each tracked stall is verified against its current `doc.state.*` or
+  `doc.lander.held.<repo>` document
+  where one backs it (`doc.state.pr`, `doc.state.seat`, `doc.state.host`, `doc.state.task`,
+  `doc.lander.held`). If
   current state confirms it is still active, it still matches `urgent`, and its repeat wait has
   elapsed, it is pushed again under a deterministic synthetic item id (`stall-<digest>`) with
   its stall key and originating event provenance stored in `stall` (leaving `source` absent so
@@ -162,7 +170,9 @@ change later:
 
 - open `p2` questions (`evt.roles.question` of type `ask`), pruning any withdrawn by their
   seat, answered by `evt.owner.answer`, or no longer `open` in `doc.owner.thread.<id>`;
-- levels of the hub's store (`hub_store` of `evt.watcher.stall`), a line for each crossing, and no other stall;
+- levels of the hub's store (`hub_store` of `evt.watcher.stall`), a line for each crossing,
+  large buckets (`bucket_size`), and held trains (`train_held`, with their command whole), and
+  no other stall;
 - landings (`evt.lander.landed`);
 - overrides (`evt.<unit>.override`), counted by unit and way;
 - currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and

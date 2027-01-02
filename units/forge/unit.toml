@@ -20,6 +20,7 @@ consumes = [
   "evt.lander.landed.v1", "file.lander.landing.v1", "landing-attempt.v1", "landing-attempt.v2",
   "landing-attempt.v4", "landing-attempt.v5", "landing-attempt.v6", "landing-attempt.v7",
   "landing-attempt.v8", "landing-attempt.v9",
+  "doc.builder.compile.v1", "doc.builder.compile-receipt.v1", "file.builder.recipe.v2",
   "file.unit.v1", "file.release.release.v1",
   "receiver-question.v1",
   "evt.owner.decided.v1", "evt.owner.answer.v1", "doc.owner.thread.v1", "doc.rules.v2"

@@ -1,0 +1,10 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "judged": {"through": 0, "rules": 1, "settings": "[github.gate.demo]\n", "main": null},
+  "answer": "lands",
+  "ask": null,
+  "wrote": null,
+  "lines": []
+}

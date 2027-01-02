@@ -1,0 +1,24 @@
+{
+  "rule": "writer-can-review",
+  "path": "only",
+  "stage": "first",
+  "role": "review",
+  "last": true,
+  "accepts": {
+    "who": {},
+    "proof": ["bridge"],
+    "writers_count": true,
+    "wrote": {"known": ["gpt"]},
+    "family_not": [{"by": "authors", "names": {"known": ["gpt"]}}],
+    "seat_not": [],
+    "main": "any",
+    "carry": ["same-patch", "delta"],
+    "after": [],
+    "after_finding": {"known": null},
+    "early": []
+  },
+  "refused": [
+    {"seq": 36, "seat": "worker.review.demo.12", "cause": {"carry": "merge"}},
+    {"seq": 37, "seat": "worker.review.demo.12", "cause": {"family": {"family": "gpt", "by": "authors"}}}
+  ]
+}

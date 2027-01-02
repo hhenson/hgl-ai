@@ -1,6 +1,6 @@
 //! Acquire only the existing implementor tree. The bridge holds the offer
 //! reservation. This path has no turn, launch, round end or message outbox.
-use super::{Checkout, claim_lock, state_dir};
+use super::{Checkout, claim_lock, claim_lock_to_share, state_dir};
 use crate::{
     Env, Git, TaskFile, Trees, child::Stop, job::matches, launch, limits::host_table,
     run_lock::RunLock, triage::shared_clone, work::follow::Offer,
@@ -160,7 +160,7 @@ pub(crate) async fn run(env: &Env, request: &Value) -> Result<Value> {
     let key = task_key(host, &offer)?;
     let place = Place::from_row(&row, &key)?;
     let branch = &place.branch;
-    let claim = Arc::new(claim_lock(env, &key)?);
+    let claim = Arc::new(claim_lock_to_share(env, &key)?);
     let _idle = RunLock::new(env, &key)?.settle().await?;
     place.remember(env, &key, &offer)?;
     // Tree's worker claim requires a turn-shaped token. Reserve a stable one

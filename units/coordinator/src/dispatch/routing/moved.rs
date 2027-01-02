@@ -145,8 +145,10 @@ impl Handling<'_> {
         let Some(class) = j.row.work.class else {
             return Ok(());
         };
-        let rules = self.reading.rules(hub).await?;
-        let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
+        let rules = self.reading.pick_rules(hub).await?;
+        let accounts = self
+            .accounts(hub, rules.rules.clone(), &j.row, &mut s)
+            .await?;
         let pool = accounts.pool(&s);
         // With no room elsewhere the note waits where it is.
         let Ok(mut pick) = pool.recommend(worker, class, Request::Failover, None) else {
@@ -191,7 +193,8 @@ impl Handling<'_> {
         let Some((account, model)) = binding.account.clone().zip(binding.model.clone()) else {
             return Ok(None);
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
+        let rules = &rules.rules;
         let usage = self.reading.usage(hub).await?;
         let now = hub.clock().now();
         let offered = Offered {

@@ -214,6 +214,54 @@ fn a_literal_json_reason_does_not_change_front_diagnostics() {
 }
 
 #[test]
+fn an_inline_host_file_does_not_expose_a_literal_json_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let assert_text = |args: &[OsString]| {
+        let reply = dispatch(root.path(), args, |_| panic!("unknown group ran")).unwrap();
+        assert_eq!(reply.code, 1);
+        assert!(reply.stdout.is_empty());
+        assert!(reply.stderr.contains("missing"));
+    };
+    for args in [
+        [
+            "missing",
+            "--host-file=FILE",
+            "override",
+            "skip",
+            "m-1",
+            "--reason",
+            "--json",
+        ],
+        [
+            "missing",
+            "override",
+            "skip",
+            "m-1",
+            "--host-file=FILE",
+            "--reason",
+            "--json",
+        ],
+    ] {
+        assert_text(&args.map(OsString::from));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let args = [
+            OsString::from("missing"),
+            OsString::from_vec(b"--host-file=a\xffb".to_vec()),
+            OsString::from("override"),
+            OsString::from("skip"),
+            OsString::from("m-1"),
+            OsString::from("--reason"),
+            OsString::from("--json"),
+        ];
+        assert_text(&args);
+    }
+}
+
+#[test]
 fn malformed_manifest_returns_a_help_diagnostic_without_partial_groups() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

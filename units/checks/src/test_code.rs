@@ -1188,6 +1188,29 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     found
 }
 
+/// Production source with test-only files and items blanked, preserving byte offsets.
+pub fn production_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let tests = test_code(files);
+    files
+        .iter()
+        .map(|(path, raw)| {
+            let Some(test) = tests.get(path) else {
+                return (path.clone(), raw.clone());
+            };
+            let mut production = raw.clone().into_bytes();
+            for (at, byte) in test.bytes().enumerate() {
+                if !byte.is_ascii_whitespace() {
+                    production[at] = b' ';
+                }
+            }
+            (
+                path.clone(),
+                String::from_utf8(production).expect("masking keeps UTF-8"),
+            )
+        })
+        .collect()
+}
+
 struct TargetConfig {
     default_features: BTreeSet<String>,
     prod_roots: BTreeSet<String>,

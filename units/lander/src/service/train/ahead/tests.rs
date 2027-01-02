@@ -209,6 +209,17 @@ on=["main","release"]"#;
         plan.tests,
         json!([{"name":"unit"},{"name":"night","trigger_skip":"trigger-mismatch"}])
     );
+    // Built-in `checks = true` cannot combine with recipe-defined `checks-*` steps,
+    // which would duplicate entries in `quick_steps`.
+    let with_checks =
+        format!("{build}\n[[step]]\nname=\"checks-change\"\nrun=\"sh c.sh\"\ncompile=\"check\"\n");
+    assert!(RecipePlan::read(&with_checks, tests, "linux-x86_64", true, false, true).is_err());
+    let without_builtin =
+        RecipePlan::read(&with_checks, tests, "linux-x86_64", true, false, false)?;
+    assert_eq!(
+        without_builtin.quick,
+        vec!["fmt".to_owned(), "checks-change".to_owned()]
+    );
     Ok(())
 }
 
@@ -321,6 +332,7 @@ impl CompileSource for StagedSource {
         _: &TrainGate,
         _: &str,
         _: &str,
+        _: bool,
         _: bool,
     ) -> Result<RecipePlan> {
         Ok(RecipePlan {

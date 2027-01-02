@@ -122,7 +122,9 @@ a search of the threads, which changes nothing.
   (active, shadow, expired and retired), repository limits (`repos`, `queue_priority`,
   `fleet.open_prs`, `fleet.nightly_repos`, `triage.repos`, `start_labels`, `freezes`), and
   fleet/stall limits (`tasks_in_hand`, `fleet` intake/cadence/drains, `triage` settings,
-  `stall_limits`) from `doc.rules.rules`.
+  `stall_limits`) from `doc.rules.rules`, alongside triage's seat status
+  (`doc.state.seat.control.<triage>`) and pass count and cost per day and per pass in UTC
+  (`doc.usage.seat.control.<triage>`).
 - **How you work**, `#ways`: the owner's ways of working (below).
 - **The deputy**, `#deputy`: what it may do and what it costs (below).
 - **Accounts**, `#accounts`: for each account (including one in `doc.coordinator.accounts`
@@ -151,8 +153,10 @@ they ended: the last 24 hours, and the 7 days before.
 **Main tested in full** (hgl-ai#7985): up to which commit, and how many landings ago, is in
 [docs/tested-main.md](docs/tested-main.md).
 
-But for these two the page derives nothing. A row is put in a group by its own fields and in the queue in the order
-of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
+The page also derives the queue's order with its own copy of the `hgl-ai status` rule, judges a
+service or machine silent from the age of its last sign of life, and distinguishes a reported
+block from an open question. A row is put in a group by its own fields. A title is shown as a
+sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
 never shown as a question to a person. A dispatch pause (`state.paused`) keeps

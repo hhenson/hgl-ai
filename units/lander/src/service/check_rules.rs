@@ -21,9 +21,9 @@ enum Mode {
 enum Need {
     Train,
     Flow,
+    /// Built-in checks require `[lander].judge_repository`.
+    Checks,
     Plan(String, String),
-    /// The steps that the built-in checks are there.
-    Checks(String, String),
     /// Each plan of the repository, where none could be read.
     Plans,
 }
@@ -41,6 +41,8 @@ struct Side {
     ahead: Option<bool>,
     /// It asks for the built-in checks too.
     checks: bool,
+    /// This repository is `[lander].judge_repository`.
+    judge: bool,
     /// The group proof is `compile`. `true`: by the service's entry.
     compile: Option<bool>,
     /// The id of a flow row that can land a change there.
@@ -62,6 +64,7 @@ impl Side {
                 Some(entry) => entry["checks"] == true,
                 None => inherited.is_some_and(|entry| entry.checks),
             },
+            judge: host.judge_repository.as_deref() == Some(repo),
             compile: match rule("group_proof") {
                 Some(proof) => (proof == "compile").then_some(false),
                 None => (host.group_proof.get(repo) == Some(&GroupProof::Compile)).then_some(true),
@@ -109,6 +112,12 @@ impl Side {
             if !planned {
                 continue;
             }
+            if mode == Mode::Ahead && self.checks && !self.judge {
+                fault(
+                    Need::Checks,
+                    "with checks requires [lander].judge_repository".into(),
+                );
+            }
             let what = match mode {
                 Mode::Ahead => "compile_ahead entry",
                 Mode::Proof => name,
@@ -133,35 +142,23 @@ impl Side {
                     (_, "") => format!(" ({unit})"),
                     _ => format!(" ({unit} on {platform})"),
                 };
-                let need = |of: fn(String, String) -> Need| of(unit.clone(), platform.clone());
-                let mut needs = vec![(need(Need::Plan), why)];
-                // What makes the whole plan unknown is told once.
-                let unknown = matches!(why, Some(Fault::Unread(_)))
-                    && matches!(faults.checks, Some(Fault::Unread(_)));
-                if mode == Mode::Ahead && self.checks && !unknown {
-                    needs.push((need(Need::Checks), &faults.checks));
-                }
-                for (need, why) in needs {
-                    let why = match why {
-                        None => continue,
-                        Some(Fault::Unread(why)) => {
-                            let unread = Finding::Unread(format!("{what}{named}"), why.clone());
-                            found.insert((mode, need), unread);
-                            continue;
-                        }
-                        Some(Fault::NoSuites) => {
-                            format!("{of}needs a test executable producer in the landed plan")
-                        }
-                        Some(Fault::NoChecks(names)) => {
-                            format!("with checks needs the steps {names} in the landed recipe")
-                        }
-                        Some(Fault::Invalid(why)) => {
-                            format!("{of}needs a valid compile plan in the landed recipe: {why}")
-                        }
-                    };
-                    let why = format!("{start} {why}{named}");
-                    found.insert((mode, need), Finding::Fault(why));
-                }
+                let need = Need::Plan(unit.clone(), platform.clone());
+                let why = match why {
+                    None => continue,
+                    Some(Fault::Unread(why)) => {
+                        let unread = Finding::Unread(format!("{what}{named}"), why.clone());
+                        found.insert((mode, need), unread);
+                        continue;
+                    }
+                    Some(Fault::NoSuites) => {
+                        format!("{of}needs a test executable producer in the landed plan")
+                    }
+                    Some(Fault::Invalid(why)) => {
+                        format!("{of}needs a valid compile plan in the landed recipe: {why}")
+                    }
+                };
+                let why = format!("{start} {why}{named}");
+                found.insert((mode, need), Finding::Fault(why));
             }
         }
         found
