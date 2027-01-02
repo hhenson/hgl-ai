@@ -1872,6 +1872,11 @@ pub struct View {
 }
 
 impl View {
+    /// The EVT place of the newest fact about this change in this view, or 0 if none.
+    pub(crate) fn newest(&self) -> u64 {
+        self.events.iter().map(|m| m.place.seq).max().unwrap_or(0)
+    }
+
     /// Old evidence pages omit storage times. Recover them from the original
     /// EVT record where it is still retained, and verify its stream and body.
     /// Each place is asked for once, whatever the answer: the views of one copy share it.

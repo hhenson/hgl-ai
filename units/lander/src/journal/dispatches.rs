@@ -184,6 +184,52 @@ impl Journal {
         current_evt: impl Fn() -> F,
         read: impl Fn() -> u64,
     ) -> Result<()> {
+        self.dispatch_inner(remote, staged, mark, gate, proof, current_evt, read, None)
+            .await
+    }
+
+    /// [Self::dispatch], writing `judgement` under this lease before `gate.held` publishes
+    /// `evt.lander.status`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dispatch_telling<
+        F: Future<Output = Result<u64>>,
+        M: std::borrow::Borrow<Message>,
+    >(
+        &mut self,
+        remote: &Remotes,
+        staged: Staged,
+        mark: String,
+        gate: &Gate<'_, M>,
+        proof: &Proof,
+        current_evt: impl Fn() -> F,
+        read: impl Fn() -> u64,
+        judgement: Value,
+    ) -> Result<()> {
+        self.dispatch_inner(
+            remote,
+            staged,
+            mark,
+            gate,
+            proof,
+            current_evt,
+            read,
+            Some(judgement),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_inner<F: Future<Output = Result<u64>>, M: std::borrow::Borrow<Message>>(
+        &mut self,
+        remote: &Remotes,
+        staged: Staged,
+        mark: String,
+        gate: &Gate<'_, M>,
+        proof: &Proof,
+        current_evt: impl Fn() -> F,
+        read: impl Fn() -> u64,
+        ready_judgement: Option<Value>,
+    ) -> Result<()> {
         self.sent = Sent::No;
         // Again: the forge was waited for since [Self::proving].
         let primary = self.primary(remote, gate).await?;
@@ -249,7 +295,16 @@ impl Journal {
             .await?;
         ensure!(current == decision, "landing decision changed");
         remote.ready(&record.staged, &record.mark).await?;
-        (gate.held)().await?;
+        let tell = match ready_judgement {
+            Some(judgement) => self
+                .write_judgement(record.ask.pr, judgement)
+                .await?
+                .is_some(),
+            None => true,
+        };
+        if tell {
+            (gate.held)().await?;
+        }
         let hub = self.hub.clone();
         let rules = current
             .before_acceptance(hub.as_ref(), &facts, gate.settings, &owners.next())

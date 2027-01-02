@@ -1,8 +1,6 @@
 //! Count actual calls at the hub and command boundaries of a repository look.
 use super::*;
-use hgl_ai_kit::hub::{
-    Deliveries, Doc, EventStep, Result, Revisions, Seat, SendReceipt, StreamState,
-};
+use hgl_ai_kit::hub::{Doc, EventStep, Result, StreamState};
 use std::{
     cell::RefCell,
     os::unix::process::ExitStatusExt,
@@ -24,7 +22,8 @@ struct Count(
     Arc<tokio::sync::Semaphore>,
     Arc<Notify>,
 );
-super::forward::forward_hub! {
+use super::forward::forward_hub;
+forward_hub! {
     Count,
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         read(format!("fetch {:?}", id));
@@ -330,8 +329,22 @@ async fn measure(n: u64, width: usize, old: u64) -> anyhow::Result<()> {
             round.await?
         };
         assert_eq!(result, (false, None));
-        assert_eq!(lane.told.len(), n as usize);
         let (reads, commands) = CALLS.with(|calls| calls.take());
+        let saved = memory.connect("lander");
+        for pr in 1..=n {
+            let key = crate::queue::judgement_key("demo", pr)?;
+            let doc = saved
+                .doc_get(&key)
+                .await?
+                .with_context(|| format!("missing judgement {key}"))?;
+            assert!(crate::schema::accepts(
+                "doc.lander.judgement.v1",
+                &doc.value
+            ));
+            if i == 2 {
+                assert_eq!(doc.value["lines"][5]["status"], "holds");
+            }
+        }
         // The first look asks once about each old one, and no later look does.
         for place in &places {
             let asked = reads.get(&format!("read_at {place:?}"));
@@ -357,11 +370,6 @@ async fn measure(n: u64, width: usize, old: u64) -> anyhow::Result<()> {
         // So with the pages. A new visit reads those of its own change once more.
         assert!(pages <= (old + 2 * 3 * n) as usize);
         if i == 2 {
-            assert!(
-                lane.told
-                    .values()
-                    .all(|report| report.body()["lines"][5]["status"] == "holds")
-            );
             // Only the live receiver question scales with the queue. The other
             // three commands read main, the staged bases and the queued refs.
             let probes: usize = commands
@@ -375,9 +383,10 @@ async fn measure(n: u64, width: usize, old: u64) -> anyhow::Result<()> {
             // What all need is read no more, and their own evidence once for the look.
             assert_eq!(events, 0);
             assert!(pages <= 3 * n as usize);
+            // One doc.forge.risk and one doc.lander.judgement read per open PR.
             assert!(
                 reads.values().sum::<usize>() - pages
-                    <= 14 + n as usize + (n as usize).div_ceil(width)
+                    <= 14 + 2 * n as usize + (n as usize).div_ceil(width)
             );
             assert_eq!(
                 reads
