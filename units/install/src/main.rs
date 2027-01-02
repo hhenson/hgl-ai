@@ -294,7 +294,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if exe.file_name() == Some(std::ffi::OsStr::new("hgl-v3-seat")) {
-        return further::run().unwrap_or(ExitCode::FAILURE);
+        return further::run();
     }
     cli()
 }

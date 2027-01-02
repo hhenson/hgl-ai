@@ -71,6 +71,29 @@ fn ok(out: &Output) {
     );
 }
 
+// Whatever the home of this login is like, a call with no such runtime is refused.
+#[test]
+fn the_helper_of_a_further_user_says_in_one_line_why_it_refuses() {
+    let dir = OwnedDir::new("helper").unwrap();
+    let helper = dir.path().join("hgl-v3-seat");
+    // By a child: a sibling test's fork could hold a copy that this process writes open.
+    let copied = Command::new("/bin/cp").arg(binary()).arg(&helper).output();
+    ok(&copied.unwrap());
+    let out = Command::new(&helper)
+        .env_clear()
+        .args(["other", "places", "s3cret"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let said = String::from_utf8(out.stderr).unwrap();
+    let why = said.strip_prefix("hgl-v3-seat: refused: ").unwrap();
+    assert!(why.ends_with('\n') && why.lines().count() == 1, "{said}");
+    assert!(
+        why.len() > 1 && !why.contains('/') && !why.contains("s3cret"),
+        "{said}"
+    );
+}
+
 #[test]
 fn git_of_the_v3_user_reads_the_workers_login() {
     let dir = OwnedDir::new("git-login").unwrap();
@@ -1578,17 +1601,26 @@ esac
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && stderr.contains(why), "{stderr}");
     };
-    let before = fs::read(&f.file).unwrap();
+    // A Mac's home has no host file before its first stage.
+    let host_file = || match fs::read(&f.file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("cannot read the host file: {e}"),
+    };
+    let before = host_file();
+    assert_eq!(before.is_none(), cfg!(target_os = "macos"));
     // A manifest that declares nothing, then one that declares these two.
     refused(stage(settings), "unexpected program settings");
+    assert_eq!(host_file(), before);
     write(&manifest, &format!("{bare}settings=['account','usage']\n"));
     refused(
         stage("[program.seat-kimi.settings]\nprogram='/bin/sh'\n"),
         "declares no setting \"program\"",
     );
-    assert_eq!(fs::read(&f.file).unwrap(), before);
+    assert_eq!(host_file(), before);
 
     ok(&stage(settings));
+    assert_ne!(host_file(), before);
     let own = || f.host_tables()["seat-kimi"].clone();
     let staged = own();
     assert_eq!(staged["account"].as_str(), Some("kimi-1"));

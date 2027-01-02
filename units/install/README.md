@@ -358,7 +358,12 @@ the command line.
    `bin/confined-turn`. Only the latter handles `run`. No second bridge.
    For bridge integration (#2684), call `hgl-v3-seat RUNTIME VERB
    --request - --json` for `export`, `accepts`, `import`, `where` and
-   `forget`. Send one compact JSON line on stdin. Append the bundle through
+   `forget`. Where the helper itself refuses a call, it says so in one
+   line on stderr: `hgl-v3-seat: refused: `, the check that failed and its
+   cause, without a path or a value. Doctor has it in the row
+   `<account> shared places`. Sudo and an older copy of the helper give no
+   such line, and the row then has the exit code.
+   Send one compact JSON line on stdin. Append the bundle through
    EOF for import. Export appends the bundle after the adaptor's JSON line
    on stdout. The helper substitutes private paths for `in` and `out`
    and limits each bundle to 256 MiB.
@@ -681,7 +686,8 @@ read_seconds = 30                   # the default limit of that question
 Doctor also has a `<worker> service` row. `inactive` with a
 warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
-worker that runs also reports on its own settings. Its health on the hub is
+worker that runs also reports on its own settings. `state unsure: queue-<job> is refused`
+comes with the check of the queue that failed, and does not name an entry that is in the way. Its health on the hub is
 asked on the hub's host, where the operator's key is.
 
 Once root has moved a service to its own directory (`install mac-pairs`), its row, also of
@@ -866,8 +872,12 @@ keeps its own staged commands.
   rolled last. Until then the login starts the staged program. Doctor warns of that, and a stage may
   still replace it.
 - It makes the checks that are described there, of the health and of the staged cap. For cap it
-  asks the profile `seat` alone. **Cap on macOS does not use `cap.unit_places` yet, so it is
-  expected to refuse each command today.** Name none in `--units` until a cap that does is staged (#7986).
+  asks the profile `seat` alone.
+- Before you name a command in `--units`, stage a cap from a release with #7986: from then on cap
+  uses `cap.unit_places` on macOS too. With an older copy `install pair UNIT` says that the staged
+  cap does not let a confined turn or step start the program, and changes nothing: the login goes
+  on with its staged program, while deploy rolls the one in the place. Stage a newer cap with
+  `replace = true` and run `install pair UNIT` again.
 - The agent has the unit from root's step on, so the place can already have a newer program. Then
   the command names its release, and `--release` with that one accepts it. It never changes the
   program in the place.

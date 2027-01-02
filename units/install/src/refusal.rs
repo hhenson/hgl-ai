@@ -1,11 +1,17 @@
 //! A refusal of a file or a folder: its path, and each condition that it does not meet.
 //! The caller gives the owner as a value. No check in here asks who runs it.
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use hgl_ai_kit::settings::{ConfigError, parse_at};
-use rustix::fs::{FileType, Stat};
+use rustix::{
+    fs::{FileType, Stat},
+    io::Errno,
+};
 use serde::de::DeserializeOwned;
 use std::{
+    error::Error,
+    fmt,
     fs::Metadata,
+    io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -19,6 +25,73 @@ pub struct Root {
     pub kept: PathBuf,
     /// The last folder above a file of root's that is checked.
     pub top: PathBuf,
+}
+
+/// A refusal in two wordings: all of it for the login whose files it is about, and what
+/// another login may read, without a path or a value of a file.
+#[derive(Debug)]
+pub struct Told {
+    full: String,
+    open: String,
+}
+
+impl Told {
+    pub fn new(full: impl Into<String>, open: impl Into<String>) -> Self {
+        let (full, open) = (full.into(), open.into());
+        Self { full, open }
+    }
+
+    /// One that says nothing private.
+    pub fn plain(text: &'static str) -> Self {
+        Self::new(text, text)
+    }
+
+    /// `path`, named as `what`, is refused as `wrong`, which holds no path.
+    pub fn of(what: &str, path: &Path, wrong: &str) -> Self {
+        Self::new(
+            format!("{what} {}: {wrong}", path.display()),
+            format!("{}: {wrong}", what.trim_end_matches(':')),
+        )
+    }
+}
+
+impl fmt::Display for Told {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.full)
+    }
+}
+
+impl Error for Told {}
+
+/// What is said of a cause that has no words for another login.
+pub const UNSAID: &str = "its cause has details that stay with its login";
+
+/// What another login may read of `e`: the words of a [`Told`], or else those of the system.
+/// Any other text can hold a path or a value, and is left out.
+pub fn told(e: &anyhow::Error) -> String {
+    if let Some(told) = e.downcast_ref::<Told>() {
+        return told.open.clone();
+    }
+    let system = |e: &(dyn Error + 'static)| {
+        let code = match e.downcast_ref::<io::Error>() {
+            Some(e) => match e.raw_os_error() {
+                Some(code) => code,
+                // Its own text can be anybody's.
+                None => return Some(e.kind().to_string()),
+            },
+            None => e.downcast_ref::<Errno>()?.raw_os_error(),
+        };
+        Some(io::Error::from_raw_os_error(code).to_string())
+    };
+    e.chain().find_map(system).unwrap_or_else(|| UNSAID.into())
+}
+
+/// The same failure, which for another login begins with `name`, the part that was checked.
+pub fn part<T, E: Into<anyhow::Error>>(name: &str, result: Result<T, E>) -> Result<T> {
+    result.map_err(|e| {
+        let e = e.into();
+        Told::new(format!("{e:#}"), format!("{name}: {}", told(&e))).into()
+    })
 }
 
 /// Collects what is wrong. Each step adds its words if its condition fails.
@@ -158,7 +231,7 @@ impl Found {
     /// Refuse `path`, named as `what`, if anything is wrong.
     pub fn accept(self, what: &str, path: &Path) -> Result<()> {
         if let Some(wrong) = self.wrong() {
-            bail!("{what} {}: {wrong}", path.display());
+            return Err(Told::of(what, path, &wrong).into());
         }
         Ok(())
     }
@@ -220,15 +293,18 @@ pub fn above(path: &Path, top: &Path, uid: u32, what: &str) -> Result<()> {
 /// A home that a service can name: the real absolute path, which a list of paths can hold.
 pub fn real_home(home: &Path, what: &str) -> Result<()> {
     let at = home.display();
-    ensure!(home.is_absolute(), "{what} {at}: it is not absolute");
+    let wrong = |wrong| Told::of(what, home, wrong);
+    ensure!(home.is_absolute(), wrong("it is not absolute"));
     let colon = home.as_os_str().as_encoded_bytes().contains(&b':');
-    ensure!(!colon, "{what} {at}: it has a colon");
+    ensure!(!colon, wrong("it has a colon"));
     let real = home.canonicalize();
     let real = real.with_context(|| format!("{what} {at}: cannot find its real path"))?;
     ensure!(
         real == home,
-        "{what} {at}: its real path is {}",
-        real.display()
+        Told::new(
+            format!("{what} {at}: its real path is {}", real.display()),
+            format!("{what}: its real path is another"),
+        )
     );
     Ok(())
 }
@@ -364,6 +440,46 @@ pub mod tests {
         // A link is neither, wherever it leads.
         std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
         assert!(says(&root.join("link"), |f| f.folder()).contains("not a folder"));
+    }
+
+    #[test]
+    fn another_login_reads_the_check_and_the_cause_but_no_path_or_value() {
+        let (_dir, root, _) = place();
+        let path = root.join("s3cret");
+        file(&path, "", 0o640);
+        let m = path.symlink_metadata().unwrap();
+        let accept = || Found::new(&m).mode(0o600).accept("unsafe file", &path);
+        let open = |result: Result<()>| told(&result.unwrap_err());
+        let mode = "unsafe file: its mode is 0640, not 0600";
+        assert_eq!(open(accept()), mode);
+        // Also below words that hold the path, which stay for the login itself.
+        let said = accept().with_context(|| format!("of {}", path.display()));
+        assert_eq!(open(said), mode);
+        assert_eq!(why(part("key", accept())), why(accept()));
+        assert_eq!(open(part("key", accept())), format!("key: {mode}"));
+
+        let gone = look(&root.join("s3cret-too")).map(drop);
+        let said = open(part("key", gone));
+        assert!(
+            said.starts_with("key: ") && said.ends_with("(os error 2)"),
+            "{said}"
+        );
+        let denied = Err(Errno::ACCESS).context("s3cret");
+        assert!(open(denied).ends_with("(os error 13)"));
+        let own = io::Error::new(io::ErrorKind::TimedOut, "s3cret ran out of time");
+        assert_eq!(open(Err(own.into())), "timed out");
+        assert_eq!(open(Err(anyhow!("s3cret"))), UNSAID);
+
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(
+            open(real_home(&link, "invalid home")),
+            "invalid home: its real path is another"
+        );
+        for home in ["s3cret", "/s3cret:"] {
+            let said = open(real_home(Path::new(home), "invalid home"));
+            assert!(!said.contains("s3cret"), "{said}");
+        }
     }
 
     #[test]

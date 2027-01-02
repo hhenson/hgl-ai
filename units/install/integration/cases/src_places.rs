@@ -3,6 +3,23 @@ mod fixtures {
     use super::*;
     use std::os::unix::fs::MetadataExt as _;
     #[test]
+    fn the_helpers_reason_comes_over_the_real_transport() {
+        use crate::{refusal::tests::why, sys::RealSystem};
+        let asked = |script: &str| {
+            let cmd = Cmd::new("sh").args(["-c", script]).keep_stderr();
+            why(answered(&RealSystem.run(&cmd).unwrap()))
+        };
+        let said =
+            asked("echo 'sudo: s3cret' >&2; echo 'hgl-v3-seat: refused: bin: wrong' >&2; exit 1");
+        assert_eq!(said, "further user cannot share task places: bin: wrong");
+        let said = asked("echo 'sudo: s3cret' >&2; exit 1");
+        assert!(
+            said.ends_with("gave no reason, and ended with exit code 1"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn registry_inherits_group_without_opening_private_homes() -> Result<()> {
         let temp = hgl_ai_kit::testing::hub_process::OwnedDir::new("registry")?;
         let root = temp.path();

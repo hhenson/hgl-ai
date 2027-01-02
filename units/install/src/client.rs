@@ -15,7 +15,7 @@ mod tuning;
 use crate::{
     files,
     managed::Managed,
-    refusal::{Found, Root, look, parsed, real_home, typed},
+    refusal::{Found, Root, Told, look, parsed, real_home, told, typed},
     sys::{Cmd, RealSystem, System, Within, shell_quote},
 };
 use anyhow::{Context, Result, ensure};

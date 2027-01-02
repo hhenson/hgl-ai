@@ -3,10 +3,10 @@
 use crate::{
     client::service_path,
     files,
-    refusal::{Found, above, look},
+    refusal::{Found, Told, UNSAID, above, look, part, told},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{adaptor::binding::account_ok, hub::new_id};
+use hgl_ai_kit::{adaptor::binding::account_ok, hub::new_id, redact};
 use std::{
     ffi::CStr,
     fs::{self, File},
@@ -19,6 +19,33 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
+
+/// What the helper's own line on stderr begins with. Root installed the helper, and it says
+/// this before anything of the target user runs.
+const REFUSED: &str = "hgl-v3-seat: refused: ";
+const MAX_REASON: usize = 300;
+
+/// Whether another login may be shown `why`: a short plain line without a path or a credential.
+fn sayable(why: &str) -> bool {
+    !why.is_empty()
+        && why.len() <= MAX_REASON
+        && why.bytes().all(|b| matches!(b, b' '..=b'~'))
+        && !why.contains(['/', '\\'])
+        && redact::credentials(why) == why
+}
+
+/// The one line that the helper says of its own failure.
+fn refusal(e: &anyhow::Error) -> String {
+    let why = told(e);
+    let why = if sayable(&why) { &why } else { UNSAID };
+    format!("{REFUSED}{why}")
+}
+
+/// The reason in such a line of `stderr`, for the login that called the helper.
+pub(crate) fn heard(stderr: &str) -> Option<&str> {
+    let why = stderr.lines().find_map(|line| line.strip_prefix(REFUSED))?;
+    sayable(why).then_some(why)
+}
 
 fn passwd_home(uid: u32) -> Result<PathBuf> {
     let mut buf = vec![0u8; 65536];
@@ -36,35 +63,39 @@ fn passwd_home(uid: u32) -> Result<PathBuf> {
             ) == 0
                 && found == pwd.as_mut_ptr()
                 && !(*found).pw_dir.is_null(),
-            "no target user"
+            Told::plain("no target user")
         );
         PathBuf::from(std::ffi::OsStr::from_bytes(
             CStr::from_ptr((*found).pw_dir).to_bytes(),
         ))
     };
-    crate::refusal::real_home(&home, "invalid account home")?;
-    above(&home, Path::new("/"), 0, "unprotected home parent")?;
+    let real = crate::refusal::real_home(&home, "invalid account home");
+    part("account home", real)?;
+    let parents = above(&home, Path::new("/"), 0, "unprotected home parent");
+    part("account home", parents)?;
     Ok(home)
 }
 
 pub(crate) fn target(home: &Path, runtime: &str, turn: bool) -> Result<Command> {
     ensure!(
         matches!(runtime, "claude" | "agy" | "kimi" | "codex"),
-        "unsupported runtime"
+        Told::plain("unsupported runtime")
     );
-    let root = files::directory(home, false)?;
-    files::child_dir(&root, &home.join("bin"), false)?;
-    files::read_at(&root, &home.join("host.toml"), 1 << 20)?;
+    let root = part("account home", files::directory(home, false))?;
+    let bin = files::child_dir(&root, &home.join("bin"), false);
+    part("bin", bin)?;
+    let settings = files::read_at(&root, &home.join("host.toml"), 1 << 20);
+    part("host.toml", settings)?;
     let program = if turn {
         "confined-turn".to_string()
     } else {
         format!("seat-{runtime}")
     };
-    let path = home.join("bin").join(program);
-    let m = look(&path)?;
+    let path = home.join("bin").join(&program);
+    let m = part(&program, look(&path))?;
     let found = Found::new(&m).file().owner(root.metadata()?.uid());
     let found = found.exactly(0o700).one_link();
-    found.accept("unsafe executable", &path)?;
+    part(&program, found.accept("unsafe executable", &path))?;
     let mut cmd = Command::new(path);
     cmd.env_clear()
         .current_dir(home)
@@ -93,17 +124,27 @@ impl Drop for Temporary {
     }
 }
 
-pub fn run() -> Result<ExitCode> {
+/// A failure is one line on stderr, which the caller's login may read.
+pub fn run() -> ExitCode {
+    serve().unwrap_or_else(|e| {
+        let _ = writeln!(io::stderr(), "{}", refusal(&e));
+        ExitCode::FAILURE
+    })
+}
+
+fn serve() -> Result<ExitCode> {
     // SAFETY: single-threaded helper before any other work.
     let uid = unsafe {
         libc::umask(0o077);
         libc::geteuid()
     };
-    ensure!(uid != 0, "refuse root");
+    ensure!(uid != 0, Told::plain("it does not run as root"));
     let home = passwd_home(uid)?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let (runtime, words) = words.split_first().context("runtime")?;
+    let (runtime, words) = words
+        .split_first()
+        .context(Told::plain("missing runtime"))?;
     let mut cmd = target(&home, runtime, words.first() == Some(&"run"))?;
     match words {
         ["places", name] => {
@@ -115,14 +156,20 @@ pub fn run() -> Result<ExitCode> {
             crate::places::probe(name)?;
             return Ok(ExitCode::SUCCESS);
         }
-        ["describe", "--json"] | ["run", ..] => return Err(cmd.args(words).exec().into()),
+        ["describe", "--json"] | ["run", ..] => return start(cmd.args(words)),
         ["usage", "--account", name, "--json"] if account_ok(name) => {
-            return Err(cmd.args(words).exec().into());
+            return start(cmd.args(words));
         }
         _ => (),
     }
     let mut input = io::stdin().lock();
-    request(&home, &mut cmd, words, &mut input, &mut io::stdout())
+    let done = request(&home, &mut cmd, words, &mut input, &mut io::stdout());
+    part("request", done)
+}
+
+/// Become `cmd`. It returns only where that fails.
+fn start(cmd: &mut Command) -> Result<ExitCode> {
+    part("start of the program", Err(cmd.exec()))
 }
 
 fn request(
@@ -152,12 +199,12 @@ fn request(
         ] => {
             let mut line = vec![];
             input.take(1 << 20).read_until(b'\n', &mut line)?;
-            ensure!(line.len() < 1 << 20, "request too large");
+            ensure!(line.len() < 1 << 20, Told::plain("it is too large"));
             let value: serde_json::Value = serde_json::from_slice(&line)?;
-            ensure!(value.is_object(), "invalid request");
+            ensure!(value.is_object(), Told::plain("it is no JSON object"));
             value
         }
-        _ => anyhow::bail!("unsupported operation"),
+        _ => anyhow::bail!(Told::plain("unsupported operation")),
     };
     // A session travels over the pipes, never through a caller-chosen
     // path. Only the adaptor sees the private path in its request.
@@ -170,7 +217,7 @@ fn request(
             .open(&bundle)?;
         ensure!(
             io::copy(&mut input.take(limit + 1), &mut file)? <= limit,
-            "oversized import"
+            Told::plain("oversized import")
         );
         payload["in"] = serde_json::json!(bundle);
     } else if words[0] == "export" {
@@ -213,6 +260,75 @@ fn export(bundle: &Path, limit: u64, output: &mut impl Write) -> Result<()> {
 mod tests {
     use super::*;
     use crate::refusal::tests::{chmod, file, place, why};
+
+    #[test]
+    fn the_caller_reads_which_check_failed_and_nothing_private() {
+        let (_dir, home, _) = place();
+        let said = || {
+            let line = refusal(&target(&home, "codex", false).unwrap_err());
+            assert!(!line.contains(&*home.to_string_lossy()), "{line}");
+            let heard = heard(&line).unwrap().to_owned();
+            assert_eq!(line, format!("{REFUSED}{heard}"));
+            heard
+        };
+        let (bin, config) = (home.join("bin"), home.join("host.toml"));
+        let program = bin.join("seat-codex");
+        chmod(&home, 0o750);
+        assert_eq!(
+            said(),
+            "account home: unsafe private folder: its mode is 0750, not 0700"
+        );
+        chmod(&home, 0o700);
+        let gone = said();
+        assert!(
+            gone.starts_with("bin: ") && gone.ends_with("(os error 2)"),
+            "{gone}"
+        );
+        fs::create_dir(&bin).unwrap();
+        chmod(&bin, 0o755);
+        assert_eq!(
+            said(),
+            "bin: unsafe private folder: its mode is 0755, not 0700"
+        );
+        chmod(&bin, 0o700);
+        file(&config, "s3cret", 0o644);
+        assert_eq!(
+            said(),
+            "host.toml: unsafe private file: its mode is 0644, not 0600"
+        );
+        file(&config, "", 0o600);
+        assert_eq!(said(), "host.toml: unsafe private file: it is empty");
+        file(&config, "s3cret", 0o600);
+        assert!(said().starts_with("seat-codex: "));
+        file(&program, "", 0o755);
+        assert_eq!(
+            said(),
+            "seat-codex: unsafe executable: its mode is 0755, not 0700"
+        );
+    }
+
+    #[test]
+    fn only_the_helpers_own_short_plain_line_is_heard() {
+        let line = |why: &str| format!("{REFUSED}{why}");
+        assert_eq!(heard(&line("bin: wrong")), Some("bin: wrong"));
+        assert_eq!(heard(&format!("sudo: x\n{}\ny", line("bin"))), Some("bin"));
+        let long = "x".repeat(MAX_REASON + 1);
+        for why in ["", "in /s3cret", "a\tb", "a\u{1b}[1m", "caf\u{e9}", &long] {
+            assert_eq!(heard(&line(why)), None, "{why:?}");
+            let e = anyhow::Error::new(Told::new("", why));
+            assert_eq!(refusal(&e), line(UNSAID), "{why:?}");
+        }
+        for other in [
+            "",
+            "sudo: a password is required",
+            "x hgl-v3-seat: refused: y",
+        ] {
+            assert_eq!(heard(other), None);
+        }
+        assert_eq!(heard(&line(UNSAID)), Some(UNSAID));
+        // The text of an error that is not made for it stays here.
+        assert_eq!(refusal(&anyhow::anyhow!("s3cret")), line(UNSAID));
+    }
 
     #[test]
     fn a_refused_program_of_a_seat_is_named_with_what_is_wrong() {
