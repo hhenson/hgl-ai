@@ -906,7 +906,7 @@ impl Host {
     }
 
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
-        Self::open_with(home, mac, files::DirectoryLock::acquire)
+        Self::open_with(home, mac, files::DirectoryLock::after_shared)
     }
 
     fn open_with(

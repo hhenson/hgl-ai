@@ -2,6 +2,8 @@
 //! so either can be given any of them: until it is opened, this one answers health alone
 //! and gives the others back. It opens no consumer of events, which would take them from
 //! the other. From the standbys of the bridge, the builder and the tester.
+//!
+//! setting Count return_after_s: 2 | file | rules: fallback for kit.return_after_s
 
 use std::future::Future;
 use std::ops::RangeInclusive;
@@ -15,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::hub::nats::ACK_WAIT;
 use crate::hub::{Deliveries, Result};
-use crate::settings::Count;
+use crate::settings::{Count, Timing};
 use crate::way::Check;
 
 /// Seconds until the hub gives a returned request again, where the host file does not say.
@@ -29,13 +31,13 @@ pub(super) struct Standby {
     open: watch::Receiver<bool>,
     /// It was seen open, and stays so for requests, health and events alike.
     opened: Arc<AtomicBool>,
-    /// `[kit] return_after_s` of the host file.
+    /// `[kit] return_after_s` of the host file, or the rule over it.
     after: Arc<Mutex<Count>>,
 }
 
 impl Standby {
-    pub(super) fn new(open: watch::Receiver<bool>, file: Option<PathBuf>) -> Self {
-        let after = Count::new(file, "return_after_s", DEFAULT, SECONDS);
+    pub(super) fn new(open: watch::Receiver<bool>, file: Option<PathBuf>, timing: Timing) -> Self {
+        let after = Count::new(file, "return_after_s", DEFAULT, SECONDS).with_timing(timing);
         let this = Self {
             open,
             opened: Arc::default(),
@@ -132,6 +134,7 @@ mod tests {
 
     use super::*;
     use crate::hub::memory::{Ev, MemoryHub};
+    use crate::settings::TIMING_RULES;
     use crate::testing::hub_process::OwnedDir;
     use crate::{
         Clock, Ctx, Draft, Handled, Hub, Message, Place, Reply, Running, ScriptedClock, Service,
@@ -160,13 +163,28 @@ mod tests {
         hub: MemoryHub,
         clock: ScriptedClock,
         dir: OwnedDir,
+        /// The service's connection, which its timing rules come over.
+        worker: Arc<dyn Hub>,
+        host: Option<&'static str>,
     }
 
     impl Bench {
         fn new() -> Self {
+            Self::on(None)
+        }
+
+        /// The service runs on `host`, whose timing rules it then follows.
+        fn on(host: Option<&'static str>) -> Self {
             let (hub, clock) = MemoryHub::scripted();
             let dir = OwnedDir::new("kit-standby").unwrap();
-            let bench = Self { hub, clock, dir };
+            let worker = Arc::new(hub.connect("worker"));
+            let bench = Self {
+                hub,
+                clock,
+                dir,
+                worker,
+                host,
+            };
             bench.write("[kit]\nreturn_after_s = 7\n");
             bench
         }
@@ -184,8 +202,8 @@ mod tests {
         }
 
         fn service(&self, open: &watch::Sender<bool>, event: &str) -> Service {
-            let mut service = Service::new("worker", "v1", Arc::new(self.hub.connect("worker")))
-                .boot(self.clock.now(), None)
+            let mut service = Service::new("worker", "v1", self.worker.clone())
+                .boot(self.clock.now(), self.host)
                 .host_file(&self.dir.path().join("host.toml"))
                 .consume(&[event])
                 .standby(open.subscribe());
@@ -314,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn the_events_open_where_another_part_saw_it_open() {
         let open = watch::Sender::new(false);
-        let standby = Standby::new(open.subscribe(), None);
+        let standby = Standby::new(open.subscribe(), None, Timing::default());
         let none = async { Ok(stream::empty().boxed()) };
         let mut events = standby.messages(none);
         assert!(futures::poll!(events.next()).is_pending());
@@ -421,12 +439,42 @@ mod tests {
         running.stop().await.unwrap();
     }
 
+    /// Without the rule it takes the host file's wait, and again once the rule is gone.
+    #[tokio::test]
+    async fn the_wait_of_the_rules_goes_before_the_host_files() {
+        let bench = Bench::on(Some("test-host"));
+        let (rules, timing) = (bench.hub.connect("rules"), bench.worker.kit_timing());
+        let open = watch::Sender::new(false);
+        let running = bench.start(&open).await;
+        let returned = async |id: &str| {
+            let place = bench.ask("req.worker.work", id);
+            bench.hub.until(|h| !h.events(&place).is_empty()).await;
+            bench.hub.events(&place)
+        };
+        let after = |secs| [Ev::Nak(Duration::from_secs(secs))];
+        assert_eq!(returned("before").await, after(7));
+
+        // `stop_for` shows that the rules are in force, also where the wait is not read.
+        let value = json!({"kit": {
+            "return_after_s": {"test-host": 30, "other-host": 40},
+            "stop_for": {"test-host": 20}
+        }});
+        let rev = rules.doc_create(TIMING_RULES, value).await.unwrap();
+        timing.until("stop_for", Some(20)).await;
+        assert_eq!(returned("ruled").await, after(30));
+
+        rules.doc_delete(TIMING_RULES, rev).await.unwrap();
+        timing.until("stop_for", None).await;
+        assert_eq!(returned("removed").await, after(7));
+        running.stop().await.unwrap();
+    }
+
     #[test]
     fn a_bad_wait_keeps_the_last_good_one_and_says_so() {
         let bench = Bench::new();
         let open = watch::Sender::new(false);
         let file = bench.dir.path().join("host.toml");
-        let standby = Standby::new(open.subscribe(), Some(file));
+        let standby = Standby::new(open.subscribe(), Some(file), Timing::default());
         for bad in ["0", "301", "\"7s\""] {
             bench.write(&format!("[kit]\nreturn_after_s = {bad}\n"));
             assert_eq!(standby.after().0, Duration::from_secs(7), "{bad}");

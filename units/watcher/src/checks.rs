@@ -160,7 +160,10 @@ pub fn check_ready_stalled<'a>(
         } else {
             limits.ready_stalled.map(|limit| ("ready_stalled", limit))
         };
-        let gate = open_wait(pr, task, "gate");
+        // State puts a running gate on the pull request even when `task.open_waits` lists
+        // `review` and `queue` without a `gate` entry.
+        let gate = open_wait(pr, task, "gate")
+            .or_else(|| (waits_on == Some("gate")).then_some(&pr["waits"]));
         let review_since = open_wait(pr, task, "review")
             .and_then(|wait| wait["since"].as_str())
             .and_then(parse_stamp);
