@@ -1,0 +1,43 @@
+{
+  "id": "needs-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "state": "done",
+  "value": {
+    "rules": 42,
+    "open": [
+      {
+        "rule": "sensitive",
+        "certain": false,
+        "paths": [
+          [
+            {
+              "rule": "sensitive",
+              "path": "only",
+              "stage": "first",
+              "role": "review",
+              "last": true,
+              "accepts": {
+                "who": {"family": ["gpt", "gemini"]},
+                "proof": ["bridge"],
+                "writers_count": false,
+                "wrote": {"unknown": "the writers are not known"},
+                "family_not": [
+                  {"by": "authors", "names": {"unknown": "the writers are not known"}},
+                  {"by": "signers", "names": {"unknown": "a forecast has no signers"}}
+                ],
+                "seat_not": [
+                  {"by": "contributors", "names": {"unknown": "a forecast has no contributors"}}
+                ],
+                "main": "any",
+                "carry": [],
+                "after": [],
+                "after_finding": {"known": null},
+                "early": []
+              },
+              "refused": []
+            }
+          ]
+        ]
+      }
+    ]
+  }
+}

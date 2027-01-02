@@ -1,0 +1,18 @@
+{
+  "id": "needs-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "state": "done",
+  "value": {
+    "rules": 42,
+    "open": [
+      {
+        "rule": "default",
+        "certain": true,
+        "paths": [
+          [
+            {"rule": "default", "path": "only", "stage": "first", "role": "review", "last": true, "refused": []}
+          ]
+        ]
+      }
+    ]
+  }
+}

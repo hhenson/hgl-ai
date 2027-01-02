@@ -1,0 +1,21 @@
+{
+  "rule": "default",
+  "path": "only",
+  "stage": "first",
+  "role": "review",
+  "last": true,
+  "accepts": {
+    "who": {},
+    "proof": ["trust"],
+    "writers_count": false,
+    "wrote": {"known": []},
+    "family_not": [],
+    "seat_not": [],
+    "main": "any",
+    "carry": [],
+    "after": [],
+    "after_finding": {"known": null},
+    "early": []
+  },
+  "refused": []
+}
