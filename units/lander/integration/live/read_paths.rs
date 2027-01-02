@@ -165,7 +165,7 @@ async fn a_line_added_after_the_gate_holds_for_that_landing_too() -> Result<()> 
         let add = || -> Result<()> {
             let text = std::fs::read_to_string(file)?;
             let line = "[github.gate.demo]\n";
-            let with = text.replace(line, &format!("{line}read_paths=['change']\n"));
+            let with = text.replace(line, &format!("{line}read_paths=['units/demo/change']\n"));
             assert_ne!(with, text);
             Ok(std::fs::write(file, with)?)
         };

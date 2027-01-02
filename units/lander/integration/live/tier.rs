@@ -298,7 +298,7 @@ async fn closing_issues_count_by_the_whole_history() -> Result<()> {
         adaptor::closes(&mut doc, adaptor::subject(FULL, 41, &[]));
         let moved = adaptor::subject("acme/tools", 5, &[]);
         adaptor::closes_moved(&mut doc, (FULL, 17), moved);
-        let scope = ["base", "change"];
+        let scope = ["units/demo/base", "units/demo/change"];
         let tail = async || Ok(events.len() as u64);
         r.remote
             .landing_tier(t, &r.mark, events, file.path(), &scope, (FULL, &doc), tail)
@@ -349,7 +349,7 @@ tiers.3.review_receipt = true
                 &r.mark,
                 slice,
                 file.path(),
-                &["base", "change"],
+                &["units/demo/base", "units/demo/change"],
                 (FULL, &risk(t, slice)),
                 async || Ok(through),
             )
