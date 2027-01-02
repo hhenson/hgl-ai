@@ -254,17 +254,48 @@ impl CompileHub for Reader {
     }
 }
 
+/// Verify the `doc.builder.compile.v1` request/event envelopes and sender/host
+/// pairing shared by cited compile proofs and prior-replay checks.
+fn check_compile_record_envelopes<'a>(
+    doc: &'a Value,
+    event: &'a Value,
+    seq: u64,
+) -> Result<&'a str> {
+    let host = event["body"]["host"]
+        .as_str()
+        .context("missing compile host")?;
+    let request = &doc["request"];
+    for wire in [event, request] {
+        let message = Message::decode(&serde_json::to_vec(wire)?, Place::new(EVENTS, seq))
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            message.env.from_seat().is_none() && message.env.v == 1,
+            "wrong compile envelope"
+        );
+    }
+    ensure!(
+        doc["event"] == *event
+            && request["body"] == event["body"]["job"]
+            && request["env"]["sender"] == "lander"
+            && request["env"]["kind"] == "req.builder.compile"
+            && request["env"]["about"] == event["env"]["about"]
+            && event["env"]["kind"] == EVENT
+            && is_host(host)
+            && event["env"]["sender"] == format!("builder.{host}"),
+        "wrong compile routing"
+    );
+    Ok(host)
+}
+
 /// Indexed compile history backed by SQLite in production or memory in tests.
 trait CompileIndex {
-    /// Extend through `b.after` and return rows relevant to `cited` when the
-    /// index proves continuous coverage across `[min_cited, b.after]`.
+    /// Extend through `b.after` and return `(gap, rows)` relevant to `cited`.
     /// `Ok(None)` asks the caller to scan `[first_seq, b.after]` directly.
     async fn extend_and_query(
         &mut self,
         b: &Bound,
         cited: &[Entry],
-        min_cited: u64,
-    ) -> Result<Option<Vec<Entry>>>;
+    ) -> Result<Option<(u64, Vec<Entry>)>>;
     fn by_identity(&mut self, id: &str, job: &str, stream: &str, after: u64) -> Result<Vec<Entry>>;
 }
 
@@ -279,19 +310,15 @@ impl CompileIndex for SqliteIndex<'_> {
         &mut self,
         b: &Bound,
         cited: &[Entry],
-        min_cited: u64,
-    ) -> Result<Option<Vec<Entry>>> {
+    ) -> Result<Option<(u64, Vec<Entry>)>> {
         let tables = format!("{}{COMPILED}", index::COVERAGE);
         let mut db = Database::at(self.path, &tables, Duration::from_millis(250))?;
         let Ok(gap) = index::extend_checked(self.source, b, &mut db, Entry::row).await else {
             return Ok(None);
         };
-        if gap >= min_cited {
-            return Ok(None);
-        }
         let rows = db.rows(&Entry::query(cited, &b.created.to_rfc3339(), b.after))?;
         self.db = Some(db);
-        Ok(Some(rows))
+        Ok(Some((gap, rows)))
     }
 
     fn by_identity(&mut self, id: &str, job: &str, stream: &str, after: u64) -> Result<Vec<Entry>> {
@@ -404,26 +431,12 @@ async fn verify_prior_replay(
     );
     check_publish_bound(&doc, evt_bound.created, orig_seq).context("superseded compilation")?;
     let event = &doc["event"];
-    let request = &doc["request"];
-    for wire in [event, request] {
-        let message = Message::decode(&serde_json::to_vec(wire)?, Place::new(EVENTS, orig_seq))
-            .map_err(anyhow::Error::msg)
-            .context("superseded compilation")?;
-        ensure!(
-            message.env.from_seat().is_none() && message.env.v == 1,
-            "superseded compilation"
-        );
-    }
+    let record_host =
+        check_compile_record_envelopes(&doc, event, orig_seq).context("superseded compilation")?;
     ensure!(
-        request["body"] == event["body"]["job"]
-            && request["env"]["sender"] == "lander"
-            && request["env"]["kind"] == "req.builder.compile"
-            && request["env"]["about"] == event["env"]["about"]
-            && event["env"]["kind"] == EVENT
-            && event["env"]["id"] == event_id
+        event["env"]["id"] == event_id
             && event["body"]["job"]["id"] == job_id
-            && event["body"]["host"] == host
-            && event["env"]["sender"] == format!("builder.{host}"),
+            && record_host == host,
         "superseded compilation"
     );
     let stored = Message::from_value(event.clone(), Place::new(EVENTS, orig_seq))
@@ -721,9 +734,12 @@ impl Compile {
             .context("missing compile gate")?;
         let before = source.evt_info(evt_bound, min_cited).await?;
         let indexed = if before.intact {
-            match index.extend_and_query(evt_bound, &cited, min_cited).await? {
-                Some(rows) if source.evt_info(evt_bound, min_cited).await?.intact => Some(rows),
-                _ => None,
+            match index.extend_and_query(evt_bound, &cited).await? {
+                Some((gap, rows)) => {
+                    let after = source.evt_info(evt_bound, min_cited).await?;
+                    (after.intact && gap < after.first_seq).then_some(rows)
+                }
+                None => None,
             }
         } else {
             None
@@ -810,30 +826,10 @@ impl Job {
         let last = train.members.last().context("missing train member")?;
         let body = &event["body"];
         let job = &body["job"];
-        let host = body["host"].as_str().context("missing compile host")?;
-        let request = &doc["request"];
         let about = &event["env"]["about"];
-        for wire in [event, request] {
-            let message = Message::decode(
-                &serde_json::to_vec(wire)?,
-                Place::new(EVENTS, self.compiled),
-            )
-            .map_err(anyhow::Error::msg)?;
-            ensure!(
-                message.env.from_seat().is_none() && message.env.v == 1,
-                "wrong compile envelope"
-            );
-        }
+        check_compile_record_envelopes(doc, event, self.compiled)?;
         ensure!(
-            doc["event"] == *event
-                && request["body"] == *job
-                && request["env"]["sender"] == "lander"
-                && request["env"]["kind"] == "req.builder.compile"
-                && request["env"]["about"] == *about
-                && event["env"]["kind"] == EVENT
-                && is_host(host)
-                && event["env"]["sender"] == format!("builder.{host}")
-                && about["repo"] == repo
+            about["repo"] == repo
                 && about["head"] == train.tip
                 && about["pr"] == last.pr
                 && about["issue"] == last.issue.context("missing task")?,
@@ -1179,8 +1175,8 @@ mod tests {
             &mut self,
             b: &Bound,
             cited: &[Entry],
-            min_cited: u64,
-        ) -> Result<Option<Vec<Entry>>> {
+        ) -> Result<Option<(u64, Vec<Entry>)>> {
+            let min_cited = cited.iter().map(|e| e.seq).min().unwrap_or(1);
             let info = self.hub.evt_info(b, min_cited).await?;
             if !info.intact {
                 return Ok(None);
@@ -1210,9 +1206,6 @@ mod tests {
             }
             self.saved = self.saved.max(after);
             self.gap = Some(gap);
-            if gap >= min_cited {
-                return Ok(None);
-            }
             let rows = self
                 .rows
                 .iter()
@@ -1224,7 +1217,7 @@ mod tests {
                 })
                 .cloned()
                 .collect();
-            Ok(Some(rows))
+            Ok(Some((gap, rows)))
         }
 
         fn by_identity(
@@ -1561,6 +1554,30 @@ mod tests {
         assert!(run_verify(&proof, &train, &hub, &mut idx).await.is_err());
     }
 
+    fn older_fail_fixture(doc: &Value, evt_created: DateTime<Utc>) -> (Value, Value) {
+        let mut older_doc = doc.clone();
+        older_doc["request"]["body"]["id"] = json!("20261231-120000-aa0001");
+        older_doc["event"]["env"]["id"] = json!("compiled-train-14-old");
+        older_doc["event"]["body"]["job"]["id"] = json!("20261231-120000-aa0001");
+        older_doc["event"]["body"]["status"] = json!("fail");
+        older_doc["event"]["body"]["reason"] = json!("build failed");
+        older_doc["event"]["body"]
+            .as_object_mut()
+            .unwrap()
+            .remove("proof");
+        older_doc["publish_bound"]["after"] = json!(100);
+        let older_receipt = json!({
+            "status": "proved",
+            "job_id": "20261231-120000-aa0001",
+            "event_id": "compiled-train-14-old",
+            "host": "lab1",
+            "compile_rev": 800,
+            "evt_created": evt_created.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            "seq": 150
+        });
+        (older_doc, older_receipt)
+    }
+
     #[tokio::test]
     async fn replays_and_interior_deletions_follow_interval_rules() {
         // Exact identical replay of cited pass in (C, bound.after] passes.
@@ -1606,17 +1623,7 @@ mod tests {
         // A later compilation on the same pair supersedes unless proved to be an
         // exact replay of an event originally published strictly before C.
         let (train, proof, mut hub, doc, _) = base_fixture();
-        let mut older_doc = doc.clone();
-        older_doc["request"]["body"]["id"] = json!("20261231-120000-aa0001");
-        older_doc["event"]["env"]["id"] = json!("compiled-train-14-old");
-        older_doc["event"]["body"]["job"]["id"] = json!("20261231-120000-aa0001");
-        older_doc["event"]["body"]["status"] = json!("fail");
-        older_doc["event"]["body"]["reason"] = json!("build failed");
-        older_doc["event"]["body"]
-            .as_object_mut()
-            .unwrap()
-            .remove("proof");
-        older_doc["publish_bound"]["after"] = json!(100);
+        let (older_doc, older_receipt) = older_fail_fixture(&doc, hub.evt_created);
         hub.put_evt(4050, EVENT, &older_doc["event"]);
         // Without a receipt, 4050 supersedes 4001.
         let mut idx = MemIndex::new(&hub);
@@ -1630,15 +1637,6 @@ mod tests {
         // With an immutable proved receipt fixing original at 150 < 4001 and
         // matching immutable compile doc, the replay at 4050 is allowed and both
         // its receipt and doc are returned for locked rechecking.
-        let older_receipt = json!({
-            "status": "proved",
-            "job_id": "20261231-120000-aa0001",
-            "event_id": "compiled-train-14-old",
-            "host": "lab1",
-            "compile_rev": 800,
-            "evt_created": hub.evt_created.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-            "seq": 150
-        });
         hub.put_kv(
             "$KV.doc_builder.compile.20261231-120000-aa0001",
             800,
@@ -1701,6 +1699,60 @@ mod tests {
         );
         // Ensure delivery helper stays exercised for scope digest coverage.
         assert_eq!(delivery(5, |_| {}).seq, 5);
+    }
+
+    #[tokio::test]
+    async fn legacy_index_without_gap_tracking_falls_back_to_direct_evt_scan() {
+        // Legacy coverage row (saved = 2000, gap = None) with first_seq = 7 and
+        // cited C = 4001: index::gap_after returns gap = 2000 >= first_seq (7),
+        // even though 2000 < min_cited (4001). Because continuous coverage of
+        // [7, 2000] is unproved, verify_with must fall back to scan_direct so a
+        // retained event at seq 500 (absent from the unverified index) is found.
+        let (train, proof, mut hub, doc, _) = base_fixture();
+        hub.first_seq = 7;
+        hub.put_evt(500, EVENT, &doc["event"]);
+        let mut legacy = MemIndex::new(&hub);
+        legacy.saved = 2000;
+        assert!(
+            run_verify(&proof, &train, &hub, &mut legacy)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("is not its first publication")
+        );
+
+        // Without an earlier duplicate in [first_seq, saved], the direct scan passes.
+        hub.events.remove(&500);
+        let mut legacy = MemIndex::new(&hub);
+        legacy.saved = 2000;
+        run_verify(&proof, &train, &hub, &mut legacy).await.unwrap();
+
+        // A conflicting retained event at seq 500 for an older job replayed at 4050
+        // (absent from the unverified index) must also be caught via scan_direct.
+        let (older_doc, older_receipt) = older_fail_fixture(&doc, hub.evt_created);
+        hub.put_kv(
+            "$KV.doc_builder.compile.20261231-120000-aa0001",
+            800,
+            &older_doc,
+        );
+        hub.put_kv(
+            "$KV.doc_builder.compile-receipt.compiled-train-14-old",
+            801,
+            &older_receipt,
+        );
+        let mut conflict500 = older_doc["event"].clone();
+        conflict500["body"]["reason"] = json!("different failure");
+        hub.put_evt(500, EVENT, &conflict500);
+        hub.put_evt(4050, EVENT, &older_doc["event"]);
+        let mut legacy = MemIndex::new(&hub);
+        legacy.saved = 2000;
+        assert!(
+            run_verify(&proof, &train, &hub, &mut legacy)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("superseded compilation")
+        );
     }
 
     #[test]

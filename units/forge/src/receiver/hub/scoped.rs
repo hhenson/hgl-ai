@@ -428,8 +428,13 @@ pub(in crate::receiver) struct EvtCoverage {
     pub intact: bool,
 }
 
-fn evt_coverage(info: &Value, b: &Bound, min_retained: u64) -> Result<EvtCoverage> {
-    let last_seq = tail(info, std::slice::from_ref(b), b.after, Some(min_retained))?;
+fn evt_coverage(
+    info: &Value,
+    b: &Bound,
+    previous: u64,
+    min_retained: Option<u64>,
+) -> Result<EvtCoverage> {
+    let last_seq = tail(info, std::slice::from_ref(b), previous, min_retained)?;
     let state = &info["state"];
     let first_seq = state["first_seq"].as_u64().context("missing EVT start")?;
     let messages = state["messages"]
@@ -455,27 +460,9 @@ fn evt_coverage(info: &Value, b: &Bound, min_retained: u64) -> Result<EvtCoverag
 /// Check stream identity, bound coverage, and absence of interior deletions,
 /// returning the retained floor (`first_seq.max(1)`).
 fn intact_floor(info: &Value, b: &Bound, previous: u64) -> Result<u64> {
-    let last = tail(info, std::slice::from_ref(b), previous, None)?;
-    let state = &info["state"];
-    let first = state["first_seq"].as_u64().context("missing EVT start")?;
-    let messages = state["messages"]
-        .as_u64()
-        .context("missing EVT message count")?;
-    let deleted = state
-        .get("num_deleted")
-        .map(|v| v.as_u64().context("invalid EVT deleted count"))
-        .transpose()?
-        .unwrap_or(0);
-    let expected = if first > 0 && last >= first {
-        last - first + 1
-    } else {
-        0
-    };
-    ensure!(
-        deleted == 0 && messages == expected,
-        "EVT has deleted sequences"
-    );
-    Ok(first.max(1))
+    let cov = evt_coverage(info, b, previous, None)?;
+    ensure!(cov.intact, "EVT has deleted sequences");
+    Ok(cov.first_seq.max(1))
 }
 
 impl Reader {
@@ -487,7 +474,7 @@ impl Reader {
         min_retained: u64,
     ) -> Result<EvtCoverage> {
         let info = self.info().await?;
-        evt_coverage(&info, b, min_retained)
+        evt_coverage(&info, b, b.after, Some(min_retained))
     }
 
     /// Check the bound, stream identity, and absence of interior deletions,
