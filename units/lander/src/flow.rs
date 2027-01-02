@@ -120,7 +120,12 @@ fn select<'a>(
 
 /// Same destination test as the receiver, before evaluating member conditions.
 pub(crate) fn applies(doc: &Value, repo: &str) -> bool {
-    doc["flow"].as_array().into_iter().flatten().any(|r| {
+    landing_row(doc, repo).is_some()
+}
+
+/// The first row with a `land` step that can apply to this repository.
+pub(crate) fn landing_row<'a>(doc: &'a Value, repo: &str) -> Option<&'a Value> {
+    doc["flow"].as_array().into_iter().flatten().find(|r| {
         r["steps"].get("land").is_some()
             && r.pointer("/when/repo").is_none_or(|patterns| {
                 patterns.as_array().into_iter().flatten().any(|p| {

@@ -914,12 +914,12 @@ impl Host {
     }
 
     pub(crate) fn to_diagnose(home: PathBuf, mac: bool) -> Result<Self> {
-        let lock = files::DirectoryLock::acquire;
+        let lock = files::DirectoryLock::after_shared;
         Self::open_with(home, mac, lock, mac::Queues::Shown)
     }
 
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
-        let lock = files::DirectoryLock::acquire;
+        let lock = files::DirectoryLock::after_shared;
         Self::open_with(home, mac, lock, mac::Queues::Checked)
     }
 

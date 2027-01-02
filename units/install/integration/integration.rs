@@ -94,10 +94,12 @@ fn the_helper_of_a_further_user_says_in_one_line_why_it_refuses() {
     assert!(line.starts_with("hgl-v3-seat: refused "), "{line}");
     assert!(line.ends_with('\n') && line.lines().count() == 1, "{line}");
     assert!(!line.contains('/') && !line.contains("s3cret"), "{line}");
-    assert_eq!(
-        said(b"s3cret\xff"),
+    let expected = if unsafe { libc::geteuid() } == 0 {
+        "hgl-v3-seat: refused call root: the call: root may not make it\n"
+    } else {
         "hgl-v3-seat: refused call encoding: the call: it has a word that is not UTF-8\n"
-    );
+    };
+    assert_eq!(said(b"s3cret\xff"), expected);
 }
 
 /// The faults are there before doctor starts.
@@ -129,6 +131,15 @@ fn doctor_starts_with_a_refused_queue_and_names_it() {
     ok(&run(&f.home, &["install", "stage"], &stage));
     chmod(&queue, 0o750);
     assert_eq!(row(&f.home, "bridge service"), wrong);
+    // A present but invalid queue-scheduler still shows on a staged seat with no scheduler.
+    let scheduler = f.home.join("queue-scheduler");
+    private_dir(&scheduler).unwrap();
+    chmod(&scheduler, 0o750);
+    assert_eq!(
+        row(&f.home, "scheduler queue"),
+        "state unsure: queue-scheduler is refused: unsafe queue: its mode is 0750, not 0700"
+    );
+    fs::remove_dir(&scheduler).unwrap();
     // A command that changes the home is refused as before.
     let out = run(&f.home, &["install", "stage"], &stage);
     let said = String::from_utf8_lossy(&out.stderr);

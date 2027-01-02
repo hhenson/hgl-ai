@@ -1237,12 +1237,33 @@ fn queue_fault(host: &Host, app: &str) -> Option<anyhow::Error> {
     (NEEDED.contains(&app) || !no_queue(host, app)).then_some(e)
 }
 
+/// The queues that [`rows`] checks for this home.
+fn row_apps(role: Role, s: &Settings) -> &'static [&'static str] {
+    if role == Role::Build {
+        &WORKERS
+    } else if role == Role::Seat && s.program.contains_key(SCHEDULER) {
+        &[SCHEDULER]
+    } else {
+        &[]
+    }
+}
+
+/// The services whose queues [`seat_rows`] checks on a seat home.
+const SEAT_ROWS: [&str; 2] = ["bridge", crate::hub::DEPLOY];
+
+/// Whether [`rows`] or [`seat_rows`] inspects the queue of `app` for these settings.
+fn service_checks_queue(host: &Host, s: &Settings, app: &str) -> bool {
+    let listed = row_apps(host.role, s).contains(&app)
+        || (host.role == Role::Seat && SEAT_ROWS.contains(&app));
+    listed && matches!(handed_over(host, app), Ok(false))
+}
+
 /// Doctor's rows of the refused queues where no row of a service says so: each of them if
-/// nothing is staged, and else those whose service has moved to root's directory. Every other
-/// command still refuses a home with such a queue.
-pub(crate) fn refused_queues(host: &Host, staged: bool) -> Vec<Check> {
+/// nothing is staged, and else those that neither [`rows`] nor [`seat_rows`] inspects (an
+/// unstaged scheduler, or a service that has moved to root's directory).
+pub(crate) fn refused_queues(host: &Host, settings: Option<&Settings>) -> Vec<Check> {
     let apps = host.role.queues().iter();
-    let apps = apps.filter(|app| !staged || handed_over(host, app).unwrap_or(true));
+    let apps = apps.filter(|app| settings.is_none_or(|s| !service_checks_queue(host, s, app)));
     apps.filter_map(|app| {
         let e = queue_fault(host, app)?;
         Some(queue_row(format!("{app} queue"), app, &e))
@@ -1273,14 +1294,7 @@ fn tried(name: String) -> Check {
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
-    let apps: &[&str] = if host.role == Role::Build {
-        &WORKERS
-    } else if s.program.contains_key(SCHEDULER) {
-        &[SCHEDULER]
-    } else {
-        &[]
-    };
-    for &app in apps {
+    for &app in row_apps(host.role, s) {
         let worker = WORKERS.contains(&app);
         let name = format!("{app} service");
         match handed_over(host, app) {
@@ -1359,7 +1373,7 @@ fn no_queue(host: &Host, app: &str) -> bool {
 /// (`install mac-pairs`). Before that there is a row only for a job that launchd keeps trying
 /// to start, and for a queue that is refused.
 pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    let services = ["bridge", crate::hub::DEPLOY]
+    let services = SEAT_ROWS
         .into_iter()
         .filter_map(|app| match handed_over(host, app) {
             Ok(false) => {
@@ -1893,6 +1907,8 @@ mod tests {
             };
             let mut s = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
             s.program.insert(app.into(), "0".into());
+            let mut without = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
+            without.program.insert("bridge".into(), "0".into());
             // The fault is there before doctor opens the home.
             let row = || {
                 let host = Host::to_diagnose(home.path.clone(), true).unwrap();
@@ -1900,7 +1916,7 @@ mod tests {
                 if host.role == Role::Seat {
                     out.extend(seat_rows(&mac, &host, &s));
                 }
-                assert!(refused_queues(&host, true).is_empty());
+                assert!(refused_queues(&host, Some(&s)).is_empty());
                 out.into_iter().find(|r| r.name == format!("{app} service"))
             };
             let refused = |cause: &str| {
@@ -1909,10 +1925,19 @@ mod tests {
                 assert!(open.is_err() || !["builder", "tester"].contains(&app));
                 drop(open);
                 let host = Host::to_diagnose(home.path.clone(), true).unwrap();
-                let alone = refused_queues(&host, false);
+                let alone = refused_queues(&host, None);
                 assert_eq!(alone.len(), 1, "{app}");
                 assert_eq!(alone[0].name, format!("{app} queue"));
                 assert_eq!(local(&mac, &host, "me", app).2, Local::Unsure, "{app}");
+                if app == SCHEDULER {
+                    assert!(rows(&mac, &host, &without).is_empty());
+                    assert!(seat_rows(&mac, &host, &without).is_empty());
+                    let fallback = refused_queues(&host, Some(&without));
+                    assert_eq!(fallback.len(), 1);
+                    assert_eq!(fallback[0].name, "scheduler queue");
+                    assert_eq!(fallback[0].level, Level::Fail);
+                    assert_eq!(fallback[0].detail, alone[0].detail);
+                }
                 drop(host);
                 let row = row().unwrap();
                 assert_eq!(row.detail, alone[0].detail);
@@ -1941,12 +1966,22 @@ mod tests {
             fs::create_dir_all(&moved)?;
             chmod(&queue, 0o750);
             let host = Host::to_diagnose(home.path.clone(), true)?;
-            let out = refused_queues(&host, true);
+            let out = refused_queues(&host, Some(&s));
             assert_eq!(out.len(), 1, "{app}");
             assert_eq!(out[0].name, format!("{app} queue"));
             drop(host);
             fs::remove_dir(&moved)?;
             chmod(&queue, 0o700);
+            if app == SCHEDULER {
+                let host = Host::to_diagnose(home.path.clone(), true)?;
+                assert!(refused_queues(&host, Some(&without)).is_empty());
+                drop(host);
+                fs::remove_dir(&queue)?;
+                let host = Host::to_diagnose(home.path.clone(), true)?;
+                assert!(refused_queues(&host, Some(&without)).is_empty());
+                drop(host);
+                assert!(row().unwrap().detail.contains("os error 2"));
+            }
             if app == "bridge" {
                 fs::remove_dir(&queue)?;
                 assert!(home.open().is_err());

@@ -847,7 +847,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut s = match host.checked() {
         // A first stage that was cut off has left no settings.
         Err(e) => {
-            checks.extend(mac::refused_queues(host, false));
+            checks.extend(mac::refused_queues(host, None));
             if checks.is_empty() {
                 return Err(e);
             }
@@ -857,7 +857,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         }
         Ok(s) => s,
     };
-    checks.extend(mac::refused_queues(host, true));
+    checks.extend(mac::refused_queues(host, Some(&s)));
     let connection = if host.role == Role::Hub {
         let connection = connected(host, &s).await;
         if let Ok(connection) = &connection {
@@ -894,6 +894,8 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
                 .iter()
                 .map(|app| crate::console::closed(&system, app, &s.user)),
         );
+        let js = connection.as_ref().ok().map(|connection| &connection.js);
+        checks.extend(crate::sweep::checks(host, js).await);
         if let Some(command) = s.staged_command(host, crate::release::NAME) {
             checks.push(crate::release::command(&system, &apart, &command));
         }

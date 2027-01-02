@@ -689,9 +689,12 @@ warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. `state unsure: queue-<job> is refused`
 comes with the check of the queue that failed, and does not name an entry that is in the way.
-Before the first stage, and once root has moved the service, that is a `<job> queue` row. Every
-command but doctor still refuses a home with such a queue of a worker or the bridge. Its health on the hub is
-asked on the hub's host, where the operator's key is.
+Where no service row checks that job (before the first stage, for an unstaged scheduler, or
+once root has moved the service), that is a `<job> queue` row. Every other command still
+refuses a build home with a refused worker queue, and a seat home whose `queue-bridge`
+directory fails the directory check (missing, link, wrong kind, owner or mode; ordinary opens
+do not inspect its entries). Its health on the hub is asked on the hub's host, where the
+operator's key is.
 
 Once root has moved a service to its own directory (`install mac-pairs`), its row, also of
 the bridge and of deploy's agent in the seat home, says which slot launchd runs. Both at once
@@ -1599,6 +1602,8 @@ More rows name what would stop or harm a task later:
   hub's monitor port (`stream_consumers` of the hub's profile, #5403). Warns if unset in
   the hub's configuration, unlimited, out of sync with the running hub, or if the monitor
   port does not answer.
+- `sweep`, on the hub's host: when deletion markers were last cleaned out of each bucket, see
+  "Document maintenance".
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
@@ -2013,6 +2018,7 @@ added:
 | `memory_mib` or `file_mib` larger | By a reload. `file_mib` is 64 to 4194304 (4 TiB), and at most what the store uses now plus what is free on its disk |
 | `stream_consumers`, larger or smaller | By a reload. A consumer that is there stays |
 | `reply_age_seconds` | At once |
+| `[sweep]` | At once, by its service |
 | A right goes | Refused, and named. Only `install rights` knows which versions still use it |
 | The key of a remote deploy agent goes, by `remove_deploy_agents` | By a reload |
 | Any other key, a unit or a host goes | Refused, and named |
@@ -2048,22 +2054,59 @@ with the others.
 
 ### Document maintenance
 
-Off by default. As the service login on the hub host, run one supervised
-`install maintain --coordinated SECONDS RECORDS UNIT...` in the foreground.
-List only units for which **every** administrator, restore tool and manual
-procedure follows the exclusion below. Leave a unit out if this cannot be
-assured. Stop older tools before enabling it. No unit grants change.
+`install apply` sets up `hgl-v3-sweep.service` on the hub's host and turns it on (#7911). It
+starts with the hub, ends before it, and is started again after any end. Its program is
+`install` of the staged programs: until that is staged it is tried once a minute. A stop waits
+up to 10 minutes for the call under way, which takes seconds on a hub that answers.
 
-For example, `install maintain --coordinated 60 100 builder coordinator`
-examines at most 100 records, waits 60 seconds after completion and moves
-to the next history. Both numbers must be positive. Each unit gets a turn
-for settled stuck deliveries. The coordinator gets another for evidence
-part purge markers. Each scan resumes independently up to its original
-ceiling, then starts again from zero. A busy lock or failure skips the turn
-without advancing it. Restarting begins fresh scans. TERM and INT allow
-the current page to finish.
+Each round goes over the bucket of every unit of the contracts, the one last swept longest ago
+first:
 
-* For a live replacement or restore run `install hold-bucket UNIT` in a
+1. The kit's sweep: each key with an old deletion marker is purged up to that marker, by its
+   exact subject.
+2. The passes `stuck` (settled stuck deliveries) and `evidence` (the coordinator's evidence
+   part markers), each once to its end.
+
+A bucket whose lock another holder has, or that fails, is passed over until the next round.
+It does nothing else with the administrator's key. While another command of install has the hub's
+directory, it waits. Those commands wait up to 30 s for its call to end.
+
+The settings are a table of the hub's profile. `install profile` prints them. `prepare`, then
+`apply`, changes them without a restart, from the next bucket on. A profile without the
+table leaves them as they are, and a figure that the table does not name gets its default:
+
+```toml
+[sweep]
+marker_hours = 24       # the age at which a marker goes, 12 to 8760
+purges_a_second = 100   # over all buckets, 10 to 1000
+pause_seconds = 600     # between two rounds, 1 to 43200
+leave_out = []          # units whose buckets are left alone
+```
+
+One call of the sweep reads at most 100 records, and one of a pass at most 10. Neither reads more
+than the purges of the last second leave of `purges_a_second`, so no second has more than that.
+
+`.local/state/hgl-v3/logs/sweep.log` has a line for each bucket after its first whole turn, the
+passes included, and then once a day: keys, messages, bytes, markers purged by the sweep and
+records purged by each pass. The first also has the keys before, and the records and bytes read
+by the first word of the key, for each such word. A start of the service reads each bucket from
+its beginning, and later rounds read only what is new.
+
+`doctor` says when the sweep last came to the end of each bucket. It warns after a day without
+that, counted from when the service first had the bucket to sweep, and while the service is
+stopped. It also names each lock and guard that is on the hub as it looks, since when, and
+whose it is: a sweep's, or the holder's id. Where the hub does not answer, it says what stopped
+the last turn.
+
+**Turn it off** with `systemctl --user disable --now hgl-v3-sweep.service`, which lets the call
+under way end. Turn it on again with `enable --now`. An `install apply` turns it on too. Stop tools
+from before the sweep first: they do not know its second lock (kit/README.md, "Kit documents").
+
+`install maintain --coordinated SECONDS RECORDS UNIT...` runs the two passes alone, in the
+foreground, for the units named. The service makes it unnecessary.
+
+* For a live replacement or restore the service may stay on: it passes over a
+  bucket that is held. Run `install hold-bucket UNIT` in a
   terminal on the hub host. Give the unit name, for example `coordinator`.
   Check that the locked stream printed (`KV_doc_coordinator` in this example)
   matches the replacement target before starting work in another terminal.
@@ -2071,21 +2114,29 @@ the current page to finish.
   all operations and the restored bucket is verified. Only then type
   `finished UNIT`. Never remove or restore the lock stream with the bucket.
   Apply, clear-reads and maintenance take this same per-unit lock.
-* For a whole-store restore, stop maintenance and all admin writers,
+* For a whole-store restore, turn the sweep off as above, stop all admin writers,
   disable restarts, settle every operation and stop the hub before moving
   any files. Use `install restore` on the hub directory. It locks the
   destination exclusively against live work and refuses to overwrite
   persistent locks. Never swap directories around the locked destination.
   Keep the installation isolated until the restored store and any locks
   brought back with it have been checked.
-* After interruption, never expire or steal `MAINT_doc_UNIT`. Stop and
-  fence all holders and their supervisors, including remote administrators.
+* A sweep that was interrupted is taken over by the next one after 10 minutes. Where a
+  purge may still have been on its way, the lock `MAINT_doc_UNIT` stays. Where it stopped as
+  it released the lock, the guard `MAINT_doc_UNIT=guard` stays too. Sweeps go on, but a
+  replacement and the two passes need both recovered as below. A pass that was interrupted
+  leaves a lock that also holds the sweep up.
+* After any other interruption, never expire or steal `MAINT_doc_UNIT` or its guard. Turn
+  the sweep off as above, then stop and fence all holders and their supervisors, including
+  remote administrators.
   Drain outstanding requests. If completion is uncertain, stop the server
   completely and restart it isolated with only the recovery administrator.
   Verify the bucket and settle any partial replacement under the existing
   lock. Only then use JetStream administration to delete that exact lock
-  stream, confirm deletion and resume work. If any step is uncertain,
-  leave the lock and cleanup disabled.
+  stream and confirm deletion, then the same for `MAINT_doc_UNIT=guard` if it
+  is there. The guard goes last, as it keeps a replacement out until the lock
+  is gone. Then resume work and turn the sweep on. If any step is uncertain,
+  leave the lock and the guard, and cleanup disabled.
 
 ### Records of the builder's reads
 
