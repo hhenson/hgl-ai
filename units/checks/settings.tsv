@@ -642,7 +642,7 @@ console	tuning.turn_minutes	120	service	file	move: service policy #7616	console/
 console	tuning.weekday_days	6	service	file	move: service policy #7616	console/settings:Tuning
 console	url	none	service	file	rights: trusted code or destination	console/settings:Settings
 console	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7616	console/way:WAIT
-coordinator	bind_seconds	required	service	no	move: service policy #7617	coordinator/dispatch:Settings
+coordinator	bind_seconds	required	service	no	rules: fallback for coordinator.bind_seconds	coordinator/dispatch:Settings
 coordinator	blocked.READS	64	constant	no	move: operating limit #7617	coordinator/blocked:READS
 coordinator	caps	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#caps
 coordinator	caps.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#caps.*
@@ -713,9 +713,9 @@ coordinator	flow.*.when.class	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#
 coordinator	flow.*.when.labels	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.when.labels
 coordinator	flow.*.when.repo	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.when.repo
 coordinator	flow.*.when.risk	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#flow.*.when.risk
-coordinator	follow	empty	service	file	move: service policy #7617	coordinator/dispatch:Settings
-coordinator	follow.*.enabled	false	service	file	move: service policy #7617	coordinator/dispatch/follow:Follow
-coordinator	follow.*.interval_seconds	600	service	file	move: service policy #7617	coordinator/dispatch/follow:Follow
+coordinator	follow	empty	service	file	rules: fallback for coordinator.follow	coordinator/dispatch:Settings
+coordinator	follow.*.enabled	false	service	file	rules: fallback for coordinator.follow.*.enabled	coordinator/dispatch/follow:Follow
+coordinator	follow.*.interval_seconds	600	service	file	rules: fallback for coordinator.follow.*.interval_seconds	coordinator/dispatch/follow:Follow
 coordinator	github	required	service	no	rights: reviewed landing requirements	coordinator/tier:LandingSettings
 coordinator	github.gate	required	service	no	rights: reviewed landing requirements	coordinator/tier:Github
 coordinator	github.gate.*.bar	architect	service	no	rights: reviewed landing requirements	coordinator/tier:Gate
@@ -830,39 +830,39 @@ coordinator	triage.repos	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triag
 coordinator	triage.schedule	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#triage.schedule
 coordinator	tuning	type default	service	file	move: service policy #7617	coordinator/dispatch:Settings
 coordinator	tuning	type default	service	file	move: service policy #7617	coordinator/tuning:Own
-coordinator	tuning.account_wait_seconds	1800	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.accounts_look_seconds	5	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.again_request_seconds	70	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.document_reads	64	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.escalation_bytes	1024	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.failed_turn_tries	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.forge_conflicts	0	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.history_reads	64	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.land_ask_seconds	30	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.land_retry_seconds	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.land_valid_seconds	1209600	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.lander_text_bytes	1024	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.not_run_tries	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.not_run_wait_seconds	60	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.override_request_seconds	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.policy_error_bytes	512	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.policy_id_bytes	80	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.ready_linux_weight	1	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.ready_macos_weight	1	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.refill_files	200	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.review_reason_bytes	256	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.review_search_limit	100000	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.review_value_bytes	128	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.round_evidence_bytes	1200	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.seat_failure_threshold	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.seat_repeat_s	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.sendback_evidence_bytes	16384	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.sendback_note_bytes	262144	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.step_reason_bytes	4096	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.step_retry_seconds	300	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.step_tries	3	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.triage_retry_seconds	600	service	file	move: service policy #7617	coordinator/tuning:Tuning
-coordinator	tuning.worker_stop_reminder_seconds	86400	service	file	move: service policy #7617	coordinator/tuning:Tuning
+coordinator	tuning.account_wait_seconds	1800	service	file	rules: fallback for coordinator.account_wait_seconds	coordinator/tuning:Tuning
+coordinator	tuning.accounts_look_seconds	5	service	file	rules: fallback for coordinator.accounts_look_seconds	coordinator/tuning:Tuning
+coordinator	tuning.again_request_seconds	70	service	file	rules: fallback for coordinator.again_request_seconds	coordinator/tuning:Tuning
+coordinator	tuning.document_reads	64	service	file	rules: fallback for coordinator.document_reads	coordinator/tuning:Tuning
+coordinator	tuning.escalation_bytes	1024	service	file	rules: fallback for coordinator.escalation_bytes	coordinator/tuning:Tuning
+coordinator	tuning.failed_turn_tries	3	service	file	rules: fallback for coordinator.failed_turn_tries	coordinator/tuning:Tuning
+coordinator	tuning.forge_conflicts	0	service	file	rules: fallback for coordinator.forge_conflicts	coordinator/tuning:Tuning
+coordinator	tuning.history_reads	64	service	file	rules: fallback for coordinator.history_reads	coordinator/tuning:Tuning
+coordinator	tuning.land_ask_seconds	30	service	file	rules: fallback for coordinator.land_ask_seconds	coordinator/tuning:Tuning
+coordinator	tuning.land_retry_seconds	300	service	file	rules: fallback for coordinator.land_retry_seconds	coordinator/tuning:Tuning
+coordinator	tuning.land_valid_seconds	1209600	service	file	rules: fallback for coordinator.land_valid_seconds	coordinator/tuning:Tuning
+coordinator	tuning.lander_text_bytes	1024	service	file	rules: fallback for coordinator.lander_text_bytes	coordinator/tuning:Tuning
+coordinator	tuning.not_run_tries	3	service	file	rules: fallback for stall_limits.not_run_tries	coordinator/tuning:Tuning
+coordinator	tuning.not_run_wait_seconds	60	service	file	rules: fallback for stall_limits.not_run_wait	coordinator/tuning:Tuning
+coordinator	tuning.override_request_seconds	300	service	file	rules: fallback for coordinator.override_request_seconds	coordinator/tuning:Tuning
+coordinator	tuning.policy_error_bytes	512	service	file	rules: fallback for coordinator.policy_error_bytes	coordinator/tuning:Tuning
+coordinator	tuning.policy_id_bytes	80	service	file	rules: fallback for coordinator.policy_id_bytes	coordinator/tuning:Tuning
+coordinator	tuning.ready_linux_weight	1	service	file	rules: fallback for coordinator.ready_linux_weight	coordinator/tuning:Tuning
+coordinator	tuning.ready_macos_weight	1	service	file	rules: fallback for coordinator.ready_macos_weight	coordinator/tuning:Tuning
+coordinator	tuning.refill_files	200	service	file	rules: fallback for coordinator.refill_files	coordinator/tuning:Tuning
+coordinator	tuning.review_reason_bytes	256	service	file	rules: fallback for coordinator.review_reason_bytes	coordinator/tuning:Tuning
+coordinator	tuning.review_search_limit	100000	service	file	rules: fallback for coordinator.review_search_limit	coordinator/tuning:Tuning
+coordinator	tuning.review_value_bytes	128	service	file	rules: fallback for coordinator.review_value_bytes	coordinator/tuning:Tuning
+coordinator	tuning.round_evidence_bytes	1200	service	file	rules: fallback for coordinator.round_evidence_bytes	coordinator/tuning:Tuning
+coordinator	tuning.seat_failure_threshold	3	service	file	rules: fallback for coordinator.seat_failure_threshold	coordinator/tuning:Tuning
+coordinator	tuning.seat_repeat_s	300	service	file	rules: fallback for coordinator.seat_repeat_s	coordinator/tuning:Tuning
+coordinator	tuning.sendback_evidence_bytes	16384	service	file	rules: fallback for coordinator.sendback_evidence_bytes	coordinator/tuning:Tuning
+coordinator	tuning.sendback_note_bytes	262144	service	file	rules: fallback for coordinator.sendback_note_bytes	coordinator/tuning:Tuning
+coordinator	tuning.step_reason_bytes	4096	service	file	rules: fallback for coordinator.step_reason_bytes	coordinator/tuning:Tuning
+coordinator	tuning.step_retry_seconds	300	service	file	rules: fallback for coordinator.step_retry_seconds	coordinator/tuning:Tuning
+coordinator	tuning.step_tries	3	service	file	rules: fallback for coordinator.step_tries	coordinator/tuning:Tuning
+coordinator	tuning.triage_retry_seconds	600	service	file	rules: fallback for coordinator.triage_retry_seconds	coordinator/tuning:Tuning
+coordinator	tuning.worker_stop_reminder_seconds	86400	service	file	rules: fallback for coordinator.worker_stop_reminder_seconds	coordinator/tuning:Tuning
 coordinator	unrun.LONGEST	31_536_000	constant	no	move: operating limit #7617	coordinator/unrun:LONGEST
 coordinator	usage_dispatch	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#usage_dispatch
 coordinator	usage_dispatch.guards	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#usage_dispatch.guards
@@ -922,39 +922,39 @@ deploy	limits.MISSING_MOST	Duration::from_secs(86_400)	constant	no	move: operati
 deploy	limits.REQUEST_BYTES	192.0	constant	no	rights: input or resource ceiling	deploy/limits:REQUEST_BYTES
 deploy	limits.ROLL_BYTES	1024.0	constant	no	move: operating limit #7618	deploy/limits:ROLL_BYTES
 deploy	limits.SIGNED_BYTES	164.0	constant	no	move: operating limit #7618	deploy/limits:SIGNED_BYTES
-deploy	limits.ask_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.asks	64	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.attempts	8	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.authorisation_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.behind_seconds	3600	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.binary_every_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.command_health_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.dropped	16	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.exit_poll_milliseconds	20	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.fetch_save_seconds	60	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.fetch_tries	3	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.health_every_seconds	2	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.health_restored_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.health_seconds	300	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.helper_seconds	600	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.inspect_every_seconds	5	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.inspect_once_seconds	15	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.inspect_seconds	150	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.interruptions	10	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.landings	2	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.missing_round_seconds	900	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.overrides	64	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.own_end_seconds	120	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.pressure	0.75	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.ready_seconds	120	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.reboot_seconds	30	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.requests	512	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.rest	0.25	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.restarts	16	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.retire	0.375	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.rights_seconds	120	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.signed	1024	service	file	move: service policy #7618	deploy/limits:Limits
-deploy	limits.warn	0.5	service	file	move: service policy #7618	deploy/limits:Limits
+deploy	limits.ask_seconds	30	service	file	rules: fallback for deploy.limits.ask_seconds	deploy/limits:Limits
+deploy	limits.asks	64	service	file	rules: fallback for deploy.limits.asks	deploy/limits:Limits
+deploy	limits.attempts	8	service	file	rules: fallback for deploy.limits.attempts	deploy/limits:Limits
+deploy	limits.authorisation_seconds	30	service	file	rules: fallback for deploy.limits.authorisation_seconds	deploy/limits:Limits
+deploy	limits.behind_seconds	3600	service	file	rules: fallback for deploy.limits.behind_seconds	deploy/limits:Limits
+deploy	limits.binary_every_seconds	30	service	file	rules: fallback for deploy.limits.binary_every_seconds	deploy/limits:Limits
+deploy	limits.command_health_seconds	30	service	file	rules: fallback for deploy.limits.command_health_seconds	deploy/limits:Limits
+deploy	limits.dropped	16	service	file	rules: fallback for deploy.limits.dropped	deploy/limits:Limits
+deploy	limits.exit_poll_milliseconds	20	service	file	rules: fallback for deploy.limits.exit_poll_milliseconds	deploy/limits:Limits
+deploy	limits.fetch_save_seconds	60	service	file	rules: fallback for deploy.limits.fetch_save_seconds	deploy/limits:Limits
+deploy	limits.fetch_tries	3	service	file	rules: fallback for deploy.limits.fetch_tries	deploy/limits:Limits
+deploy	limits.health_every_seconds	2	service	file	rules: fallback for deploy.limits.health_every_seconds	deploy/limits:Limits
+deploy	limits.health_restored_seconds	30	service	file	rules: fallback for deploy.limits.health_restored_seconds	deploy/limits:Limits
+deploy	limits.health_seconds	300	service	file	rules: fallback for deploy.limits.health_seconds	deploy/limits:Limits
+deploy	limits.helper_seconds	600	service	file	rules: fallback for deploy.limits.helper_seconds	deploy/limits:Limits
+deploy	limits.inspect_every_seconds	5	service	file	rules: fallback for deploy.limits.inspect_every_seconds	deploy/limits:Limits
+deploy	limits.inspect_once_seconds	15	service	file	rules: fallback for deploy.limits.inspect_once_seconds	deploy/limits:Limits
+deploy	limits.inspect_seconds	150	service	file	rules: fallback for deploy.limits.inspect_seconds	deploy/limits:Limits
+deploy	limits.interruptions	10	service	file	rules: fallback for deploy.limits.interruptions	deploy/limits:Limits
+deploy	limits.landings	2	service	file	rules: fallback for deploy.limits.landings	deploy/limits:Limits
+deploy	limits.missing_round_seconds	900	service	file	rules: fallback for deploy.limits.missing_round_seconds	deploy/limits:Limits
+deploy	limits.overrides	64	service	file	rules: fallback for deploy.limits.overrides	deploy/limits:Limits
+deploy	limits.own_end_seconds	120	service	file	rules: fallback for deploy.limits.own_end_seconds	deploy/limits:Limits
+deploy	limits.pressure	0.75	service	file	rules: fallback for deploy.limits.pressure	deploy/limits:Limits
+deploy	limits.ready_seconds	120	service	file	rules: fallback for deploy.limits.ready_seconds	deploy/limits:Limits
+deploy	limits.reboot_seconds	30	service	file	rules: fallback for deploy.limits.reboot_seconds	deploy/limits:Limits
+deploy	limits.requests	512	service	file	rules: fallback for deploy.limits.requests	deploy/limits:Limits
+deploy	limits.rest	0.25	service	file	rules: fallback for deploy.limits.rest	deploy/limits:Limits
+deploy	limits.restarts	16	service	file	rules: fallback for deploy.limits.restarts	deploy/limits:Limits
+deploy	limits.retire	0.375	service	file	rules: fallback for deploy.limits.retire	deploy/limits:Limits
+deploy	limits.rights_seconds	120	service	file	rules: fallback for deploy.limits.rights_seconds	deploy/limits:Limits
+deploy	limits.signed	1024	service	file	rules: fallback for deploy.limits.signed	deploy/limits:Limits
+deploy	limits.warn	0.5	service	file	rules: fallback for deploy.limits.warn	deploy/limits:Limits
 deploy	local.LIMIT	128 * 1024	constant	no	move: operating limit #7618	deploy/local:LIMIT
 deploy	mac.PRINTED_BYTES	1024 * 1024	constant	no	move: operating limit #7618	deploy/mac:PRINTED_BYTES
 deploy	mac.PROGRAM_BYTES	512 * 1024 * 1024	constant	no	move: operating limit #7618	deploy/mac:PROGRAM_BYTES
@@ -996,35 +996,35 @@ forge	adaptor/risk.MAX_ASKS	64	constant	no	move: operating limit #7619	forge/ada
 forge	adaptor/risk.ROOM	16 << 10	constant	no	move: operating limit #7619	forge/adaptor/risk:ROOM
 forge	adaptor/risk/memory.LIMIT	MAX_DOC_BYTES - ROOM	constant	no	move: operating limit #7619	forge/adaptor/risk/memory:LIMIT
 forge	api_base	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	comparison	type default	service	file	move: service policy #7619	forge/adaptor:Settings
+forge	comparison	type default	service	file	rules: fallback for forge.comparison	forge/adaptor:Settings
 forge	comparison.TREE_PAGE	1000	constant	no	move: operating limit #7619	forge/comparison:TREE_PAGE
-forge	comparison.max_boundary	64	service	file	move: service policy #7619	forge/comparison:Figures
-forge	comparison.max_bytes	67108864	service	file	move: service policy #7619	forge/comparison:Figures
-forge	comparison.max_page_bytes	8388608	service	file	move: service policy #7619	forge/comparison:Figures
-forge	comparison.max_pages	1000	service	file	move: service policy #7619	forge/comparison:Figures
-forge	decided	type default	service	file	move: service policy #7619	forge/adaptor:Settings
+forge	comparison.max_boundary	64	service	file	rules: fallback for forge.comparison.max_boundary	forge/comparison:Figures
+forge	comparison.max_bytes	67108864	service	file	rules: fallback for forge.comparison.max_bytes	forge/comparison:Figures
+forge	comparison.max_page_bytes	8388608	service	file	rules: fallback for forge.comparison.max_page_bytes	forge/comparison:Figures
+forge	comparison.max_pages	1000	service	file	rules: fallback for forge.comparison.max_pages	forge/comparison:Figures
+forge	decided	type default	service	file	rules: fallback for forge.decided	forge/adaptor:Settings
 forge	decided.console_url	none	service	file	rights: link destination	forge/adaptor/decisions:Figures
-forge	decided.most_quoted	20000	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	decided.quoted	4000	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	decided.retry_s	30	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	decided.short	400	service	file	move: service policy #7619	forge/adaptor/decisions:Figures
-forge	events	required	service	no	move: service policy #7619	forge/adaptor:Settings
-forge	find	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	find.answer_bytes	256 << 10	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.answer_wait_s	30	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.comment_tries	3	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
+forge	decided.most_quoted	20000	service	file	rules: fallback for forge.decided.most_quoted	forge/adaptor/decisions:Figures
+forge	decided.quoted	4000	service	file	rules: fallback for forge.decided.quoted	forge/adaptor/decisions:Figures
+forge	decided.retry_s	30	service	file	rules: fallback for forge.decided.retry_s	forge/adaptor/decisions:Figures
+forge	decided.short	400	service	file	rules: fallback for forge.decided.short	forge/adaptor/decisions:Figures
+forge	events	required	service	no	rules: fallback for forge.events	forge/adaptor:Settings
+forge	find	type default	service	file	rules: fallback for forge.find	forge/adaptor:Settings
+forge	find.answer_bytes	256 << 10	service	file	rules: fallback for forge.find.answer_bytes	forge/adaptor/find/figures:Figures
+forge	find.answer_wait_s	30	service	file	rules: fallback for forge.find.answer_wait_s	forge/adaptor/find/figures:Figures
+forge	find.comment_tries	3	service	file	rules: fallback for forge.find.comment_tries	forge/adaptor/find/figures:Figures
 forge	find.dir	none	service	file	rights: local account or filesystem access	forge/adaptor/find/figures:Figures
-forge	find.every_s	21600	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.hit_chars	1000	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.hits	5	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.pace_ms	1000	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.retry_s	60	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.rows	20	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.side_chars	200	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.skew_s	3600	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.slow_ms	500	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.visibility_looks	3	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
-forge	find.visibility_s	60	service	file	move: service policy #7619	forge/adaptor/find/figures:Figures
+forge	find.every_s	21600	service	file	rules: fallback for forge.find.every_s	forge/adaptor/find/figures:Figures
+forge	find.hit_chars	1000	service	file	rules: fallback for forge.find.hit_chars	forge/adaptor/find/figures:Figures
+forge	find.hits	5	service	file	rules: fallback for forge.find.hits	forge/adaptor/find/figures:Figures
+forge	find.pace_ms	1000	service	file	rules: fallback for forge.find.pace_ms	forge/adaptor/find/figures:Figures
+forge	find.retry_s	60	service	file	rules: fallback for forge.find.retry_s	forge/adaptor/find/figures:Figures
+forge	find.rows	20	service	file	rules: fallback for forge.find.rows	forge/adaptor/find/figures:Figures
+forge	find.side_chars	200	service	file	rules: fallback for forge.find.side_chars	forge/adaptor/find/figures:Figures
+forge	find.skew_s	3600	service	file	rules: fallback for forge.find.skew_s	forge/adaptor/find/figures:Figures
+forge	find.slow_ms	500	service	file	rules: fallback for forge.find.slow_ms	forge/adaptor/find/figures:Figures
+forge	find.visibility_looks	3	service	file	rules: fallback for forge.find.visibility_looks	forge/adaptor/find/figures:Figures
+forge	find.visibility_s	60	service	file	rules: fallback for forge.find.visibility_s	forge/adaptor/find/figures:Figures
 forge	github.gate	required	service	file	rights: repositories served by the adaptor	forge/adaptor/followed:Github
 forge	github.gate.*.bar	none	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
 forge	github.gate.*.followed	false	service	file	receiver: independent push verification	forge/receiver/train/scope:Gate
@@ -1043,29 +1043,29 @@ forge	http.MAX_PAGES	1000	constant	no	move: operating limit #7619	forge/http:MAX
 forge	http.timeout_s	30	service	file	move: service policy #7619	forge/adaptor:HttpFigures
 forge	http/transport.TIMEOUT	Duration::from_secs(TIMEOUT_S as u64)	constant	no	move: operating limit #7619	forge/http/transport:TIMEOUT
 forge	hub	required	service	no	hub: bootstrap address and credential	forge/adaptor:Settings
-forge	landed	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	landed.retry_s	30	service	file	move: service policy #7619	forge/adaptor/landings:Figures
-forge	landed.shown	5	service	file	move: service policy #7619	forge/adaptor/landings:Figures
+forge	landed	type default	service	file	rules: fallback for forge.landed	forge/adaptor:Settings
+forge	landed.retry_s	30	service	file	rules: fallback for forge.landed.retry_s	forge/adaptor/landings:Figures
+forge	landed.shown	5	service	file	rules: fallback for forge.landed.shown	forge/adaptor/landings:Figures
 forge	landing_settings	none	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	lib.MAX_JSON	8 << 20	constant	no	rights: input or resource ceiling	forge/lib:MAX_JSON
 forge	lib.MAX_LIST	64 << 20	constant	no	rights: input or resource ceiling	forge/lib:MAX_LIST
 forge	lib.PAGE_LIMIT	50	constant	no	move: operating limit #7619	forge/lib:PAGE_LIMIT
 forge	main_branch	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	override	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	override	type default	service	file	move: service policy #7619	forge/way#Figures#for_command:Table
-forge	override.answer_wait_s	300	service	file	move: service policy #7619	forge/way:Figures
+forge	override	type default	service	file	rules: fallback for forge.overrides	forge/adaptor:Settings
+forge	override	type default	service	file	rules: fallback for forge.overrides	forge/way#Figures#for_command:Table
+forge	override.answer_wait_s	300	service	file	rules: fallback for forge.overrides.answer_wait_s	forge/way:Figures
 forge	owner	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	read	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	read.every_s	300	service	file	move: service policy #7619	forge/adaptor/pulls:Figures
-forge	read.retry_s	30	service	file	move: service policy #7619	forge/adaptor/pulls:Figures
+forge	read	type default	service	file	rules: fallback for forge.read	forge/adaptor:Settings
+forge	read.every_s	300	service	file	rules: fallback for forge.read.every_s	forge/adaptor/pulls:Figures
+forge	read.retry_s	30	service	file	rules: fallback for forge.read.retry_s	forge/adaptor/pulls:Figures
 forge	ready	empty	service	file	rights: writer authorization scope	forge/adaptor:Settings
 forge	ready.*.repo	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
 forge	ready.*.scope	empty	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
 forge	ready.*.scope.*.label	none	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
 forge	ready.*.scope.*.paths	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Scope
 forge	ready.*.writer_id	required	service	file	rights: writer authorization scope	forge/adaptor/ready/rows:Row
-forge	receipt	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	receipt.retry_s	30	service	file	move: service policy #7619	forge/adaptor/receipts:Figures
+forge	receipt	type default	service	file	rules: fallback for forge.receipt	forge/adaptor:Settings
+forge	receipt.retry_s	30	service	file	rules: fallback for forge.receipt.retry_s	forge/adaptor/receipts:Figures
 forge	receiver.answer_wait	2s	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.check_limit	10s	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.database	required	service	file	receiver: independent push verification	forge/receiver:Config
@@ -1086,33 +1086,32 @@ forge	receiver.repositories	required	service	file	receiver: independent push ver
 forge	receiver.schema	[305]	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.source_wait	2s	service	file	receiver: independent push verification	forge/receiver:Config
 forge	receiver.unit_train_repositories	empty	service	file	receiver: independent push verification	forge/receiver:Config
-forge	refused	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	refused.quoted	300	service	file	move: service policy #7619	forge/adaptor/ready/refusals:Figures
-forge	refused.shown	5	service	file	move: service policy #7619	forge/adaptor/ready/refusals:Figures
-forge	refused.unproved_s	300	service	file	move: service policy #7619	forge/adaptor/ready/refusals:Figures
+forge	refused	type default	service	file	rules: fallback for forge.refused	forge/adaptor:Settings
+forge	refused.quoted	300	service	file	rules: fallback for forge.refused.quoted	forge/adaptor/ready/refusals:Figures
+forge	refused.shown	5	service	file	rules: fallback for forge.refused.shown	forge/adaptor/ready/refusals:Figures
+forge	refused.unproved_s	300	service	file	rules: fallback for forge.refused.unproved_s	forge/adaptor/ready/refusals:Figures
 forge	repositories	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
 forge	review_bot	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	risk	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	risk.asks	64	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.hub_retry_s	1	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.kept_retry_s	30	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.references	64	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.result_bytes	1097728	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
-forge	risk.retry_s	30	service	file	move: service policy #7619	forge/adaptor/risk/figures:Figures
+forge	risk	type default	service	file	rules: fallback for forge.risk	forge/adaptor:Settings
+forge	risk.asks	64	service	file	rules: fallback for forge.risk.asks	forge/adaptor/risk/figures:Figures
+forge	risk.hub_retry_s	1	service	file	rules: fallback for forge.risk.hub_retry_s	forge/adaptor/risk/figures:Figures
+forge	risk.kept_retry_s	30	service	file	rules: fallback for forge.risk.kept_retry_s	forge/adaptor/risk/figures:Figures
+forge	risk.references	64	service	file	rules: fallback for forge.risk.references	forge/adaptor/risk/figures:Figures
+forge	risk.result_bytes	1097728	service	file	rules: fallback for forge.risk.result_bytes	forge/adaptor/risk/figures:Figures
+forge	risk.retry_s	30	service	file	rules: fallback for forge.risk.retry_s	forge/adaptor/risk/figures:Figures
 forge	secret_file	required	service	no	keys: login or signing material	forge/adaptor:Settings
-forge	standby	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	standby.drain_s	10	service	file	move: service policy #7619	forge/adaptor/standby:Figures
-forge	standby.look_again_ms	200	service	file	move: service policy #7619	forge/adaptor/standby:Figures
-forge	standby.return_after_s	1	service	file	move: service policy #7619	forge/adaptor/standby:Figures
-forge	tier	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	tier.retry_s	30	service	file	move: service policy #7619	forge/adaptor/tiers:Figures
+forge	standby	type default	service	file	rules: fallback for forge.standby	forge/adaptor:Settings
+forge	standby.drain_s	10	service	file	rules: fallback for forge.standby.drain_s	forge/adaptor/standby:Figures
+forge	standby.look_again_ms	200	service	file	rules: fallback for forge.standby.look_again_ms	forge/adaptor/standby:Figures
+forge	tier	type default	service	file	rules: fallback for forge.tier	forge/adaptor:Settings
+forge	tier.retry_s	30	service	file	rules: fallback for forge.tier.retry_s	forge/adaptor/tiers:Figures
 forge	token_file	required	service	no	keys: login or signing material	forge/adaptor:Settings
 forge	url	required	service	no	rights: trusted code or destination	forge/adaptor:Settings
-forge	write	type default	service	file	move: service policy #7619	forge/adaptor:Settings
-forge	write.limit_s	300	service	file	move: service policy #7619	forge/adaptor/write:Figures
-forge	write.retry_s	5	service	file	move: service policy #7619	forge/adaptor/write:Figures
-forge	write.settle_s	120	service	file	move: service policy #7619	forge/adaptor/write:Figures
-forge	write.skew_s	600	service	file	move: service policy #7619	forge/adaptor/write:Figures
+forge	write	type default	service	file	rules: fallback for forge.write	forge/adaptor:Settings
+forge	write.limit_s	300	service	file	rules: fallback for forge.write.limit_s	forge/adaptor/write:Figures
+forge	write.retry_s	5	service	file	rules: fallback for forge.write.retry_s	forge/adaptor/write:Figures
+forge	write.settle_s	120	service	file	rules: fallback for forge.write.settle_s	forge/adaptor/write:Figures
+forge	write.skew_s	600	service	file	rules: fallback for forge.write.skew_s	forge/adaptor/write:Figures
 install	client.COMMAND_SECONDS_LEAST	10	constant	no	rights: input or resource ceiling	install/client:COMMAND_SECONDS_LEAST
 install	client.build_home	type default	service	no	rights: administrator provisioning	install/client:Settings
 install	client.build_home.read_seconds	30	service	no	move: installation limits #7620	install/client/build_home:BuildHome
@@ -1337,16 +1336,10 @@ install	stage.worker.user	required	service	no	rights: forge access	install/worke
 install	stage.worker.writes	required	service	no	rights: forge access	install/worker:Worker
 install	sys.TIME_LIMIT	Duration::from_secs(60)	constant	no	move: operating limit #7620	install/sys:TIME_LIMIT
 install	weight.LIMIT	16 * 1024	constant	no	move: operating limit #7620	install/weight:LIMIT
-kit	alive_every	60s	service	file	move: shared timing #7665	kit/service/alive:Every
 kit	hub.credential	required	service	no	hub: bootstrap address and credential	kit/settings:HubSettings
 kit	hub.url	required	service	no	hub: bootstrap address and credential	kit/settings:HubSettings
-kit	job_look_again	1s	service	file	move: shared timing #7665	kit/drain:Every
-kit	pull_for	2s	service	file	move: shared timing #7665	kit/hub/nats:Every
-kit	ready_every	5s	service	file	move: shared timing #7665	kit/service/ready:Every
-kit	scm_start_hint	90s	service	no	move: shared timing #7665	kit/service/scm:hint
-kit	scm_stop_hint	60s	service	no	move: shared timing #7665	kit/service/scm:hint
-kit	silent_after	3	service	file	move: shared timing #7665	kit/service/alive:Count
-kit	stop_for	60s	service	file	move: shared timing #7665	kit/service/stopping:Every
+kit	scm_start_hint	90s	service	no	hub: startup estimate read before hub access	kit/service/scm:hint
+kit	scm_stop_hint	60s	service	no	hub: startup estimate read before hub access	kit/service/scm:hint
 lander	checks	none	service	file	rights: gate executable	lander/settings:Settings
 lander	compile_ahead	empty	service	file	move: landing modes #7597	lander/settings:Settings
 lander	compile_ahead.*.at_once	1	service	file	move: landing modes #7597	lander/settings:CompileAhead
@@ -1478,17 +1471,14 @@ lander	write_scoped	false	service	file	move: landing modes #7597	lander/settings
 lander	write_v5	false	service	file	move: service policy #7621	lander/settings:Settings
 notifier	build_speed.LOOKBACK	Duration::days(1)	constant	no	move: operating limit #7622	notifier/build_speed:LOOKBACK
 notifier	build_speed.PATIENCE	Duration::hours(6)	constant	no	move: operating limit #7622	notifier/build_speed:PATIENCE
-notifier	build_speed.TARGET_MS	15 * 60 * 1_000	constant	no	move: operating limit #7622	notifier/build_speed:TARGET_MS
 notifier	console_url	none	service	file	rights: link destination	notifier/settings:Settings
 notifier	digest.LEAST_CHARS	100	constant	no	move: operating limit #7622	notifier/digest:LEAST_CHARS
 notifier	digest.LINK_BYTES	1000	constant	no	move: operating limit #7622	notifier/digest:LINK_BYTES
-notifier	digest.LISTED	10	constant	no	move: operating limit #7622	notifier/digest:LISTED
 notifier	digest.MAX_UNIT_RETRIES	3	constant	no	move: operating limit #7622	notifier/digest:MAX_UNIT_RETRIES
 notifier	digest.OVERFLOW_PART_BYTES	512 * 1024	constant	no	move: operating limit #7622	notifier/digest:OVERFLOW_PART_BYTES
-notifier	digest.QUESTIONS	8	constant	no	move: operating limit #7622	notifier/digest:QUESTIONS
+notifier	digest.QUESTIONS	8	constant	no	rules: fallback for notifier.digest.questions	notifier/digest:QUESTIONS
 notifier	digest.SUMMARY_BYTES	512 * 1024	constant	no	move: operating limit #7622	notifier/digest:SUMMARY_BYTES
-notifier	gate_speed	empty	service	file	move: service policy #7622	notifier/settings:Settings
-notifier	gate_speed.KEPT	24	constant	no	move: operating limit #7622	notifier/gate_speed:KEPT
+notifier	gate_speed	empty	service	file	rules: fallback for notifier.gate_speed	notifier/settings:Settings
 notifier	gate_speed.RETRY	Duration::seconds(60)	constant	no	move: operating limit #7622	notifier/gate_speed:RETRY
 notifier	hub	common hub table	service	file	hub: command connection	notifier/program:Reader
 notifier	hub	required	service	no	hub: bootstrap address and credential	notifier/program:Settings
@@ -1511,7 +1501,6 @@ notifier	notify/http.REASON_TEXT	200	constant	no	move: operating limit #7622	not
 notifier	notify/secret.MAX	64 << 10	constant	no	move: operating limit #7622	notifier/notify/secret:MAX
 notifier	release.LEAST_CHARS	100	constant	no	move: operating limit #7622	notifier/release:LEAST_CHARS
 notifier	release.LINK_BYTES	1000	constant	no	move: operating limit #7622	notifier/release:LINK_BYTES
-notifier	release.LISTED	10	constant	no	move: operating limit #7622	notifier/release:LISTED
 notifier	release.MOST_BYTES	4000	constant	no	rights: input or resource ceiling	notifier/release:MOST_BYTES
 notifier	report.BODY_BYTES	64 << 10	constant	no	rights: input or resource ceiling	notifier/report:BODY_BYTES
 notifier	report.DECISIONS	50	constant	no	move: operating limit #7622	notifier/report:DECISIONS
@@ -1543,17 +1532,17 @@ notifier	stall.MAX_FIELDS_BYTES	1024	constant	no	rights: input or resource ceili
 notifier	stall.MAX_IDS	64	constant	no	rights: input or resource ceiling	notifier/stall:MAX_IDS
 notifier	stall.MOST_BYTES	MAX_MESSAGE_BYTES	constant	no	rights: input or resource ceiling	notifier/stall:MOST_BYTES
 notifier	tuning	type default	service	file	move: service policy #7622	notifier/settings:Settings
-notifier	tuning.attempt_seconds	10	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.first_start_minutes	60	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.keep_days	30	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.release_headlines	5	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.retry_max_seconds	1800	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.retry_min_seconds	30	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.stall_repeat_max_seconds	28800	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.stall_repeat_min_seconds	3600	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.title_chars	200	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.wake_most_minutes	1440	service	file	move: service policy #7622	notifier/settings:Tuning
-notifier	tuning.wake_row_bytes	1024	service	file	move: service policy #7622	notifier/settings:Tuning
+notifier	tuning.attempt_seconds	10	service	file	rules: fallback for notifier.attempt_seconds	notifier/settings:Tuning
+notifier	tuning.first_start_minutes	60	service	file	rules: fallback for notifier.first_start_minutes	notifier/settings:Tuning
+notifier	tuning.keep_days	30	service	file	rules: fallback for notifier.keep_days	notifier/settings:Tuning
+notifier	tuning.release_headlines	5	service	file	rules: fallback for notifier.release_headlines	notifier/settings:Tuning
+notifier	tuning.retry_max_seconds	1800	service	file	rules: fallback for notifier.retry_max_seconds	notifier/settings:Tuning
+notifier	tuning.retry_min_seconds	30	service	file	rules: fallback for notifier.retry_min_seconds	notifier/settings:Tuning
+notifier	tuning.stall_repeat_max_seconds	28800	service	file	rules: fallback for notifier.stall_repeat_max_seconds	notifier/settings:Tuning
+notifier	tuning.stall_repeat_min_seconds	3600	service	file	rules: fallback for notifier.stall_repeat_min_seconds	notifier/settings:Tuning
+notifier	tuning.title_chars	200	service	file	rules: fallback for notifier.title_chars	notifier/settings:Tuning
+notifier	tuning.wake_most_minutes	1440	service	file	rules: fallback for notifier.wake_most_minutes	notifier/settings:Tuning
+notifier	tuning.wake_row_bytes	1024	service	file	rules: fallback for notifier.wake_row_bytes	notifier/settings:Tuning
 notifier	urgent	seed list	rules	yes	rules: doc.rules.v2	doc.rules.v2#urgent
 notifier	urgent.*	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#urgent.*
 notifier	urgent.*.event	required in row	rules	yes	rules: doc.rules.v2	doc.rules.v2#urgent.*.event
@@ -2118,7 +2107,7 @@ seat-codex	max_prompt	16777216 bytes	service	file	move: prompt byte limit #7635	
 seat-codex	max_prompt_chars	1048576 Unicode scalar values	service	file	move: prompt character limit #7635	seat-codex/codex/mod:Settings
 seat-codex	program	codex on PATH	service	file	rights: trusted code or destination	seat-codex/codex/mod:Settings
 seat-codex	usage_timeout	120s	service	file	move: service policy #7635	seat-codex/codex/mod:Settings
-slack	answer_seconds	15	service	no	move: service policy #7627	slack/settings:Slack
+slack	answer_seconds	15	service	no	rules: fallback for slack.answer_seconds	slack/settings:Slack
 slack	api_base	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	channel	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	console_url	none	service	no	rights: link destination	slack/settings:Slack
@@ -2132,20 +2121,20 @@ slack	handle	required	service	no	rights: workspace identity and recipients	slack
 slack	hub	required	service	no	hub: bootstrap address and credential	slack/settings:remove
 slack	interaction.MAX_OPTION_BUTTONS	100	constant	no	move: operating limit #7627	slack/interaction:MAX_OPTION_BUTTONS
 slack	lib.CLOCK_SKEW	5 * 60	constant	no	move: operating limit #7627	slack/lib:CLOCK_SKEW
-slack	lib.DELIVERY_TIMEOUT	Duration::from_secs(45)	constant	no	move: operating limit #7627	slack/lib:DELIVERY_TIMEOUT
-slack	lib.HEALTHY	Duration::from_secs(60)	constant	no	move: operating limit #7627	slack/lib:HEALTHY
-slack	lib.RETRY_AFTER	30	constant	no	move: operating limit #7627	slack/lib:RETRY_AFTER
-slack	lib.SLACK_TEXT_LIMIT	40_000	constant	no	move: operating limit #7627	slack/lib:SLACK_TEXT_LIMIT
+slack	lib.DELIVERY_TIMEOUT	Duration::from_secs(45)	constant	no	rules: fallback for slack.delivery_timeout	slack/lib:DELIVERY_TIMEOUT
+slack	lib.HEALTHY	Duration::from_secs(60)	constant	no	rules: fallback for slack.healthy	slack/lib:HEALTHY
+slack	lib.RETRY_AFTER	30	constant	no	rules: fallback for slack.retry_after	slack/lib:RETRY_AFTER
+slack	lib.SLACK_TEXT_LIMIT	40_000	constant	no	rules: fallback for slack.text_limit	slack/lib:SLACK_TEXT_LIMIT
 slack	model.QUOTE_MAX	256 << 10	constant	no	move: operating limit #7627	slack/model:QUOTE_MAX
 slack	permalink_origins	empty	service	no	rights: workspace identity and recipients	slack/settings:Slack
-slack	retry.CAP	Duration::from_secs(120)	constant	no	move: operating limit #7627	slack/retry:CAP
+slack	retry.CAP	Duration::from_secs(120)	constant	no	rules: fallback for slack.reconnect_cap	slack/retry:CAP
 slack	secret_dir	host file directory	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	status_channel	none	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	team	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
-slack	timezone	UTC	service	no	move: service policy #7627	slack/settings:Slack
+slack	timezone	UTC	service	no	rules: fallback for slack.timezone	slack/settings:Slack
 slack	user	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
-slack	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7627	slack/way:WAIT
-slack	web.TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7627	slack/web:TIMEOUT
+slack	way.WAIT	Duration::minutes(5)	constant	no	rules: fallback for slack.wait	slack/way:WAIT
+slack	web.TIMEOUT	Duration::from_secs(10)	constant	no	rules: fallback for slack.web_timeout	slack/web:TIMEOUT
 state	days.BYTES	512 * 1024	constant	no	move: operating limit #7628	state/days:BYTES
 state	days.HEAD	1024	constant	no	move: operating limit #7628	state/days:HEAD
 state	days.KEPT_DAYS	14	constant	no	move: operating limit #7628	state/days:KEPT_DAYS
@@ -2168,15 +2157,15 @@ state	usual.KEPT	50	constant	no	move: operating limit #7628	state/usual:KEPT
 state	usual_durations	50	service	no	move: service policy #7628	state/program:Settings
 tester	after_failure	finish-running	service	file	rules: fallback for tester.after_failure	tester/config:Figures
 tester	after_failure_minutes	5	service	file	rules: fallback for tester.after_failure_minutes	tester/config:Figures
-tester	artifact_tries	3	service	file	move: service policy #7629	tester/config:Figures
-tester	artifact_wait_seconds	300	service	file	move: service policy #7629	tester/config:Figures
+tester	artifact_tries	3	service	file	rules: fallback for tester.artifact_tries	tester/config:Figures
+tester	artifact_wait_seconds	300	service	file	rules: fallback for tester.artifact_wait_seconds	tester/config:Figures
 tester	build.MAX_TRAIN_BASE	64	constant	no	rights: input or resource ceiling	tester/build:MAX_TRAIN_BASE
 tester	build.MAX_WORKTREE_SOURCE	1024	constant	no	rights: input or resource ceiling	tester/build:MAX_WORKTREE_SOURCE
-tester	build_artifacts_gib	16	service	file	move: service policy #7629	tester/config:Figures
+tester	build_artifacts_gib	16	service	file	rules: fallback for tester.build_artifacts_gib	tester/config:Figures
 tester	builder_root	none	service	no	rights: local account or filesystem access	tester/lane:Settings
 tester	client/summary.HUB_MESSAGE	300	constant	no	rights: input or resource ceiling	tester/client/summary:HUB_MESSAGE
 tester	config.MAX_AFTER_FAILURE_MINUTES	1440	constant	no	rights: input or resource ceiling	tester/config:MAX_AFTER_FAILURE_MINUTES
-tester	cpu_weight	100	service	file	move: service policy #7629	tester/config:Figures
+tester	cpu_weight	100	service	file	rules: fallback for tester.cpu_weight	tester/config:Figures
 tester	driver.PARSE_LIMIT	256 << 20	constant	no	move: operating limit #7629	tester/driver:PARSE_LIMIT
 tester	driver/admission.MAX_POOL_BYTES	(u32::MAX as u64) << 30	constant	no	rights: input or resource ceiling	tester/driver/admission:MAX_POOL_BYTES
 tester	driver/admission.REACH_WATCH	Duration::from_secs(30 * 60)	constant	no	move: operating limit #7629	tester/driver/admission:REACH_WATCH
@@ -2191,9 +2180,9 @@ tester	exec/diagnostic.PIPED_LOG_BYTES	64 << 20	constant	no	move: operating limi
 tester	exec/launch.GRACE	Duration::from_secs(5)	constant	no	move: operating limit #7629	tester/exec/launch:GRACE
 tester	exec/mod.ARTIFACT_FILES	100	constant	no	rights: input or resource ceiling	tester/exec/mod:ARTIFACT_FILES
 tester	exec/record.RECORD_BYTES	64 << 10	constant	no	rights: input or resource ceiling	tester/exec/record:RECORD_BYTES
-tester	failed_line_bytes	300	service	file	move: service policy #7629	tester/config:Failed
-tester	failed_lines	40	service	file	move: service policy #7629	tester/config:Failed
-tester	failed_tests	10	service	file	move: service policy #7629	tester/config:Failed
+tester	failed_line_bytes	300	service	file	rules: fallback for tester.failed_line_bytes	tester/config:Failed
+tester	failed_lines	40	service	file	rules: fallback for tester.failed_lines	tester/config:Failed
+tester	failed_tests	10	service	file	rules: fallback for tester.failed_tests	tester/config:Failed
 tester	host	required	service	no	rights: local account or filesystem access	tester/lane:Settings
 tester	lane.CHUNK	64 << 10	constant	no	move: operating limit #7629	tester/lane:CHUNK
 tester	lane.KEPT	100	constant	no	move: operating limit #7629	tester/lane:KEPT
@@ -2207,16 +2196,15 @@ tester	log.MAX	64 << 10	constant	no	move: operating limit #7629	tester/log:MAX
 tester	log.MAX_REDACTION_LINE	4 << 20	constant	no	move: operating limit #7629	tester/log:MAX_REDACTION_LINE
 tester	log.MAX_STATUS	4 << 20	constant	no	rights: input or resource ceiling	tester/log:MAX_STATUS
 tester	parse/mod.MAX_MESSAGE	1000	constant	no	rights: input or resource ceiling	tester/parse/mod:MAX_MESSAGE
-tester	peer_grace_seconds	300	service	file	move: service policy #7629	tester/config:Figures
+tester	peer_grace_seconds	300	service	file	rules: fallback for tester.peer_grace_seconds	tester/config:Figures
 tester	peers	empty	service	file	move: service policy #7629	tester/config:Figures
 tester	peers.*.arch	required	service	file	rights: trusted code or destination	tester/config:Peer
 tester	peers.*.platform	required	service	file	rights: trusted code or destination	tester/config:Peer
 tester	procs/macos.MAX_LISTINGS	8	constant	no	rights: input or resource ceiling	tester/procs/macos:MAX_LISTINGS
-tester	program_names	32	service	file	move: service policy #7629	tester/config:Figures
+tester	program_names	32	service	file	rules: fallback for tester.program_names	tester/config:Figures
 tester	program_slots	2	service	file	move: service policy #7629	tester/config:Figures
-tester	progress_per_minute	4	service	file	move: ordinary progress events per minute per run #7629	tester/config:Figures
-tester	progress_wait_seconds	5	service	file	move: service policy #7629	tester/config:Figures
-tester	queue_stall_seconds	180	service	no	move: service policy #7629	tester/lane:Settings
+tester	progress_per_minute	4	service	file	rules: fallback for tester.progress_per_minute	tester/config:Figures
+tester	progress_wait_seconds	5	service	file	rules: fallback for tester.progress_wait_seconds	tester/config:Figures
 tester	reason.BLOCK	8	constant	no	move: operating limit #7629	tester/reason:BLOCK
 tester	reason.FIRST	2	constant	no	move: operating limit #7629	tester/reason:FIRST
 tester	reason.MAX	crate::log::MAX	constant	no	move: operating limit #7629	tester/reason:MAX
@@ -2298,25 +2286,22 @@ tester	resources.step_min_jobs	ignored	service	no	retired: compatibility only	te
 tester	resources.step_peak_margin_mib	256	service	file	rules: fallback for tester.step_peak_margin_mib	tester/config:Builder
 tester	resources.step_peak_margin_percent	10	service	file	rules: fallback for tester.step_peak_margin_percent	tester/config:Builder
 tester	resources.step_peak_runs	10	service	file	rules: fallback for tester.step_peak_runs	tester/config:Builder
-tester	resources.step_poll_ms	1000	service	file	move: no tester polling override #7629	tester/config:Builder
+tester	resources.step_poll_ms	1000	service	file	rules: fallback for tester.step_poll_ms	tester/config:Builder
 tester	resources.step_pool_gib	0	service	file	rules: fallback for tester.step_pool_gib	tester/config:Builder
 tester	resources.step_reserve_gib	Linux min(24 GiB,RAM/4), else RAM/8	service	file	rules: fallback for tester.step_reserve_gib	tester/config:Builder
 tester	resources.step_small_mib	1024	service	file	rules: fallback for tester.step_small_mib	tester/config:Builder
 tester	resources.step_unmeasured_gib	32	service	file	rules: fallback for tester.step_unmeasured_gib	tester/config:Builder
-tester	reuse_seconds	604800	service	no	move: service policy #7629	tester/lane:Settings
 tester	root	required	service	no	rights: local account or filesystem access	tester/lane:Settings
-tester	rules_retry_seconds	30	service	file	move: service policy #7629	tester/config:Figures
+tester	rules_retry_seconds	30	service	file	rules: fallback for tester.rules_retry_seconds	tester/config:Figures
 tester	rustup_home	none	service	file	rights: local account or filesystem access	tester/config:Figures
 tester	scratch	none	service	no	rights: local account or filesystem access	tester/lane:Settings
-tester	scratch_free_gib	2	service	no	move: service policy #7629	tester/lane:Settings
-tester	scratch_memory_gib	0	service	no	move: service policy #7629	tester/lane:Settings
 tester	sdk	empty	service	no	rights: trusted code or destination	tester/lane:Settings
 tester	service.RUN_LIMIT	hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10)	constant	no	move: operating limit #7629	tester/service:RUN_LIMIT
 tester	service/gone.BEATS	3	constant	no	move: operating limit #7629	tester/service/gone:BEATS
 tester	service/request.MAX_READS	16	constant	no	move: operating limit #7629	tester/service/request:MAX_READS
 tester	service/resources.REFRESH	10	constant	no	move: operating limit #7629	tester/service/resources:REFRESH
 tester	standby_return_seconds	2	service	file	move: service policy #7629	tester/config:Figures
-tester	step_artifacts_mib	256	service	file	move: service policy #7629	tester/config:Figures
+tester	step_artifacts_mib	256	service	file	rules: fallback for tester.step_artifacts_mib	tester/config:Figures
 tester	step_env	RUSTUP_HOME	service	file	rights: local account or filesystem access	tester/config:Figures
 tester	store.RECEIPT_LIMIT	512 << 10	constant	no	move: operating limit #7629	tester/store:RECEIPT_LIMIT
 tester	summary.KEEP	200	constant	no	move: operating limit #7629	tester/summary:KEEP
@@ -2391,13 +2376,11 @@ usage	seat.MODEL_CHARS	128	constant	no	move: operating limit #7631	usage/seat:MO
 usage	seat_days	92	service	no	move: service policy #7631	usage/program:Settings
 usage	spent_retry_s	30	service	no	move: delivery and watch retry interval #7631	usage/program:Settings
 usage	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7631	usage/way:WAIT
-watcher	disk.LARGEST	5	constant	no	move: operating limit #7632	watcher/disk:LARGEST
-watcher	heartbeat.REOPEN_AFTER	TimeDelta::seconds(30)	constant	no	move: operating limit #7632	watcher/heartbeat:REOPEN_AFTER
 watcher	hub	common hub table	service	file	hub: command connection	watcher/main:Reader
 watcher	hub	required	service	no	hub: bootstrap address and credential	watcher/main:Settings
 watcher	ledger.DOC_ROOM	MAX_DOC_BYTES - 128	constant	no	rights: input or resource ceiling	watcher/ledger:DOC_ROOM
-watcher	placements	empty	service	file	move: service policy #7632	watcher/main:Reader
-watcher	placements	empty	service	no	move: service policy #7632	watcher/main:Settings
+watcher	placements	empty	service	file	rules: fallback for watcher.placements	watcher/main:Reader
+watcher	placements	empty	service	no	rules: fallback for watcher.placements	watcher/main:Settings
 watcher	stall_limits	seed table	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits
 watcher	stall_limits.backlog_max_age	20m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.backlog_max_age
 watcher	stall_limits.bound_after_task	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bound_after_task
@@ -2435,4 +2418,3 @@ watcher	stall_limits.turns_at_limit	absent	rules	yes	rules: doc.rules.v2	doc.rul
 watcher	stall_limits.turns_at_limit_period	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.turns_at_limit_period
 watcher	stall_limits.unbound_work	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.unbound_work
 watcher	stall_limits.version_drift	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.version_drift
-watcher	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7632	watcher/way:WAIT
