@@ -44,6 +44,25 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     ));
     assert_eq!(ssh.sha256(&checks).unwrap(), hex::encode(sum));
     assert!(ssh.sha256("/missing/checks").is_err());
+    // A failed check of its health: the version is known, and it is not taken into service.
+    let failing = remote.join("failing");
+    let says = json!({"unit":"checks","version":"2","checks":[]});
+    crate::program::executable(&failing, &format!("#!/bin/sh\necho '{says}'\nexit 1\n"));
+    let failing = failing.to_str().unwrap();
+    assert_eq!(ssh.version(failing).as_deref(), Some("2"));
+    assert!(ssh.check_commands(&tree, failing).is_err());
+    // The copy stays as it is while the program is written in place.
+    let source = remote.join("source");
+    let dir = remote.join("copies");
+    let copy = || ssh.copy_program(source.to_str().unwrap(), dir.to_str().unwrap(), "checks");
+    fs::write(&source, "first").unwrap();
+    let sum = copy().unwrap();
+    assert_eq!(sum, ssh.sha256(source.to_str().unwrap()).unwrap());
+    fs::write(&source, "second").unwrap();
+    assert_eq!(fs::read(dir.join("checks")).unwrap(), b"first");
+    assert_ne!(copy().unwrap(), sum);
+    fs::remove_file(&source).unwrap();
+    assert!(copy().is_err());
 
     let id = "20261218-163500-4c2a25";
     let key = "host-a=demo=31=gate";

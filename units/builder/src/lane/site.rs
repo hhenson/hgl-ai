@@ -170,7 +170,8 @@ impl Lane {
         }
     }
 
-    /// What the installed checks program says its version is, if it does.
+    /// What the installed checks program says its version is, if it does. Its exit does not
+    /// matter, here and over SSH: it says so also where a check of its health fails.
     pub(super) fn installed_version(&self) -> Option<String> {
         #[cfg(test)]
         if let Some(script) = &self.cfg.script {

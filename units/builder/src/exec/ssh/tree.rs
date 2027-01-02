@@ -27,21 +27,28 @@ const TREE_CLONE: &str = r#"tree_clone() {
 if tree_clone 2>/dev/null; then set -- "$@" --readable "$common"; fi
 "#;
 
+/// The sum that `sha256sum` printed of its input.
+fn summed(out: &Out) -> Option<String> {
+    let sum = out.stdout.split_whitespace().next()?;
+    (out.ok && sum.len() == 64).then(|| sum.to_owned())
+}
+
 impl ShellExecutor {
-    /// The program's own answer on its health.
-    fn health(&self, path: &str) -> Option<serde_json::Value> {
+    /// Whether the program calls itself healthy, and its own answer on its health, which it
+    /// gives in either case.
+    fn health(&self, path: &str) -> Option<(bool, serde_json::Value)> {
         let path = self.dialect.quote(path);
         let command = match self.dialect {
             Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
             Dialect::Posix => format!("{path} health --json"),
         };
-        let out = self.exec(&command, SHORT).ok().filter(|out| out.ok)?;
-        serde_json::from_str(&out.stdout).ok()
+        let out = self.exec(&command, SHORT).ok()?;
+        Some((out.ok, serde_json::from_str(&out.stdout).ok()?))
     }
 
-    /// What the program says its version is.
+    /// What the program says its version is, also where a check of its health fails.
     pub(crate) fn version(&self, path: &str) -> Option<String> {
-        Some(self.health(path)?["version"].as_str()?.to_owned())
+        Some(self.health(path)?.1["version"].as_str()?.to_owned())
     }
 
     pub(crate) fn check_commands(&self, tree: &str, checks: &str) -> anyhow::Result<()> {
@@ -51,8 +58,8 @@ impl ShellExecutor {
             ("checks", checks),
             ("cap", self.cap.as_str()),
         ] {
-            let healthy = self.health(path).is_some_and(|v| {
-                v["unit"] == unit
+            let healthy = self.health(path).is_some_and(|(ok, v)| {
+                ok && v["unit"] == unit
                     && v["version"].is_string()
                     && serde_json::from_value::<Vec<hgl_ai_kit::Check>>(v["checks"].clone())
                         .is_ok_and(|checks| !hgl_ai_kit::way::any_fail(&checks))
@@ -212,10 +219,25 @@ impl ShellExecutor {
     /// Of a file on the remote.
     pub(crate) fn sha256(&self, path: &str) -> Result<String, HostError> {
         let out = self.exec(&format!("sha256sum < {}", self.dialect.quote(path)), SHORT)?;
-        match out.stdout.split_whitespace().next() {
-            Some(sum) if out.ok && sum.len() == 64 => Ok(sum.to_owned()),
-            _ => Err(HostError::Failed(format!("cannot read {path}"))),
-        }
+        summed(&out).ok_or_else(|| HostError::Failed(format!("cannot read {path}")))
+    }
+    /// Copy the program `from` into `dir` as `name`, both on the remote. Returns the SHA-256
+    /// of the copy.
+    pub(crate) fn copy_program(
+        &self,
+        from: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<String, HostError> {
+        let to = format!("{dir}/{name}");
+        let [source, parent, copy] = [from, dir, &to].map(|path| self.dialect.quote(path));
+        let script = format!(
+            "mkdir -p {parent} && rm -f -- {copy} && cp -- {source} {copy} && sha256sum < {copy}"
+        );
+        let out = self.exec_recorded("checks", &[dir.to_owned()], &script, GIT_TIMEOUT)?;
+        summed(&out).ok_or_else(|| {
+            HostError::Failed(format!("cannot copy {from} to {to}: {}", failure(&out)))
+        })
     }
     pub(crate) fn upload_tree(&self, src: &Path, dest: &str) -> Result<(), HostError> {
         let stopped = self.transfer_stopped();

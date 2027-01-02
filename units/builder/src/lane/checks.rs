@@ -1,16 +1,22 @@
-//! Which `checks` program judges a build of hgl-ai (hgl-ai#4453): that of the main which
-//! the build is on. Not the installed one, which knows the rules of its last update only.
+//! Which `checks` program judges a build of hgl-ai (hgl-ai#4453): the newest one here of the
+//! main which the build is on. That is a landed artifact, or the installed program where its
+//! health names a newer commit of that main (hgl-ai#8350) or no artifact is here. Either way
+//! the build runs a copy of its own, so that an update meanwhile changes no verdict.
 use super::Lane;
 use crate::{
     driver::known::Main,
     exec::{JUDGE_DIR, Workspace},
     unit::HOME,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const UNIT: &str = "checks";
 const PROGRAM: &str = "hgl-ai-checks";
@@ -26,7 +32,7 @@ pub struct Landed {
 
 /// The program of one build.
 pub(super) struct Judge {
-    /// Where the executor has it.
+    /// Where the executor has the copy of this build.
     pub path: String,
     /// What a result depends on.
     pub identity: Value,
@@ -56,6 +62,12 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
+    /// What a result depends on. A pass from before hgl-ai#8601 can be of a program that had
+    /// taken the place of this one, so its identity had another form.
+    fn identity(&self) -> Value {
+        json!({"copied":self})
+    }
+
     /// With its content too: a version can name no commit.
     fn name(&self) -> String {
         let version = self.version.as_deref().unwrap_or("of unknown version");
@@ -145,7 +157,7 @@ impl Lane {
             return Value::Null;
         };
         let landed: Vec<_> = landed.iter().map(|l| (&l.version, &l.build)).collect();
-        json!({"installed":installed,"landed":landed,"skip":self.cfg.checks_skip})
+        json!({"installed":installed.identity(),"landed":landed,"skip":self.cfg.checks_skip})
     }
 
     /// The newest program that `main` holds: one of `landed`, or the installed one where it
@@ -164,34 +176,36 @@ impl Lane {
         let commit = installed.version.as_deref().and_then(stamp);
         let (program, newest) = choose(&versions, landed, commit);
         let outdated = newest.map(String::from);
-        let Some(program @ Landed { version, build }) = program else {
-            return Ok(Judge {
-                path: installed.path.clone(),
-                identity: json!(installed),
-                name: installed.name(),
-                program: None,
-                outdated,
-            });
-        };
         // Beside the scratch of the steps, which can read it there and not write it.
-        let file = self.packed_checks(build);
         let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
         let path = format!("{dir}/{PROGRAM}");
-        if let Some(ssh) = &self.ssh {
-            let packed = file.parent().context("no program directory")?;
-            ssh.upload_tree(packed, &dir)
-                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
-        } else {
+        if self.ssh.is_none() {
             fs::create_dir_all(&dir)?;
-            // A copy that a fork of another thread still has open cannot be started.
             // One that is there can be a link to the packed program, which a copy would empty.
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
-            if fs::hard_link(&file, &path).is_err() {
-                fs::copy(&file, &path)?;
-            }
+        }
+        let Some(program @ Landed { version, build }) = program else {
+            self.copy_installed(installed, &dir, &path)?;
+            return Ok(Judge {
+                path,
+                identity: installed.identity(),
+                name: installed.name(),
+                program: None,
+                outdated,
+            });
+        };
+        let file = self.packed_checks(build);
+        if let Some(ssh) = &self.ssh {
+            let packed = file.parent().context("no program directory")?;
+            ssh.upload_tree(packed, &dir)
+                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
+        } else if fs::hard_link(&file, &path).is_err() {
+            // The link goes first, as a copy that a fork of another thread still has open
+            // cannot be started.
+            fs::copy(&file, &path)?;
         }
         Ok(Judge {
             path,
@@ -200,6 +214,38 @@ impl Lane {
             program: Some(program.clone()),
             outdated,
         })
+    }
+
+    /// Put the program that `installed` tells of at `path` in `dir`, and no other: an update
+    /// can have replaced it since that look. No link, as an update can also write in place.
+    fn copy_installed(&self, installed: &Installed, dir: &str, path: &str) -> Result<()> {
+        // One that could not be read is not there for the steps either, and they say so.
+        let Some(sha256) = &installed.sha256 else {
+            return Ok(());
+        };
+        let from = &installed.path;
+        let copied = if let Some(ssh) = &self.ssh {
+            ssh.copy_program(from, dir, PROGRAM)
+                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?
+        } else {
+            if let Some(launcher) = self.exec.unit_launcher() {
+                // By a child: a copy that a fork of another thread still has open cannot be
+                // started.
+                let mut command = Command::new("cp");
+                command.args(["--", from, path]);
+                let out = launcher.unit_output("checks", &[Path::new(dir)], &mut command)?;
+                ensure!(out.status.success(), "cannot copy {from}");
+            } else {
+                fs::copy(from, path)?;
+            }
+            hex::encode(Sha256::digest(fs::read(path)?))
+        };
+        ensure!(
+            copied == *sha256,
+            "no build by {}: the program at {from} changed meanwhile",
+            installed.name()
+        );
+        Ok(())
     }
 
     /// The commit of `main` that the change starts from, or `None` when `HEAD` has no

@@ -438,8 +438,12 @@ async fn a_quick_recipe_step_alone_has_the_checks_program() {
     .await;
     assert_eq!(row["proof"], "compiled", "{row}");
     assert_eq!(row["planned"], json!(["layers", "compile"]));
-    let checks = site.worker.lane.cfg.checks.display().to_string();
-    assert_eq!(*seen.lock().unwrap(), [Some(checks)]);
+    let seen = seen.lock().unwrap();
+    let [Some(checks)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    // The build's own copy of the installed one.
+    assert!(checks.ends_with("/checks/hgl-ai-checks"), "{checks}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1345,6 +1349,33 @@ async fn a_hanging_health_ends_with_the_gate_that_looks_for_a_ready_result() {
     let gate = gate(&site, FIRST, "demo");
     let look = site.worker.ready_gate(site.h.as_ref(), &gate);
     stops_as_a_writer(&site, &site.script.health, look).await;
+}
+
+/// hgl-ai#8601: what the steps run is what the result names, whatever an update installs
+/// meanwhile. An update between the look at the program and its copy gives no build.
+#[tokio::test(start_paused = true)]
+async fn an_update_of_the_installed_checks_does_not_reach_a_prepared_build() {
+    use crate::driver::known::CHECKS_ENV;
+    let site = kit().await;
+    let lane = &site.worker.lane;
+    let installed = lane.cfg.checks.clone();
+    let gate = gate(&site, FIRST, "demo");
+    let prepare = || lane.prepare(&gate, &[], &Cancel::default());
+    fs::write(&installed, "first").unwrap();
+    let job = prepare().unwrap();
+    fs::write(&installed, "second").unwrap();
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "first");
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    let update = move || fs::write(installed, "third").unwrap();
+    *site.script.health.lock().unwrap() = Some(Box::new(update));
+    let why = prepare().err().expect("a build by another program");
+    assert!(why.to_string().contains("changed meanwhile"), "{why:#}");
+    // The next build has the new one, in the place of the copy before.
+    let job = prepare().unwrap();
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "third");
 }
 
 /// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40. Each member

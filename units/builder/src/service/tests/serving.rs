@@ -55,7 +55,7 @@ impl Site {
         fs::create_dir_all(tests.parent().unwrap()).unwrap();
         fs::write(&tests, "").unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
-            "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":"unused",
+            "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":dir.join("checks"),
             "toolchain":"fixture"
         }))
         .unwrap();

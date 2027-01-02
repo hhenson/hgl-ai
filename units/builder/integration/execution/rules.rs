@@ -294,6 +294,61 @@ async fn a_pass_is_reused_only_while_the_installed_program_says_the_same() {
     assert_eq!(gate["status"], "fail", "{gate}");
 }
 
+/// hgl-ai#8601: a program names its version also where a check of its health fails. This host
+/// and one over SSH then choose the same one.
+#[tokio::test]
+async fn a_failed_health_reply_chooses_the_same_program_here_and_over_ssh() {
+    let mut home = Home::with_old_rules().await;
+    home.land(&[(PROGRAM, "first\n")]);
+    home.built_checks(&id(0), "-").await;
+    let newest = home.land(&[(PROGRAM, "second\n")]);
+    let says = json!({"unit":"checks","version":format!("1 ({newest:.12})"),
+        "checks":[{"name":"store","level":"fail","text":"away"}]});
+    let text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then echo '{says}'; exit 1; fi\n{}",
+        program("-")
+    );
+    install(&home.installed(), &text);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    let judged = |home: &Home| {
+        let job = home.prepare("ready", "demo", &head).unwrap();
+        let main = job.opts.main.as_ref().unwrap();
+        assert_eq!(main.outdated, None, "{}", main.judge);
+        main.judge.clone()
+    };
+    let here = judged(&home);
+    let named = format!("the installed checks 1 ({newest:.12}), sha256 ");
+    assert!(here.starts_with(&named), "{here}");
+    home.over_ssh().await;
+    assert_eq!(judged(&home), here);
+}
+
+/// hgl-ai#8601: an update takes the place of the installed program after its look and before
+/// its copy. No build names the one and runs the other, here and over SSH.
+#[tokio::test]
+async fn an_update_during_the_look_at_the_installed_program_gives_no_build() {
+    let mut home = Home::with_old_rules().await;
+    home.land(&[(PROGRAM, "first\n")]);
+    let installed = home.installed();
+    let next = installed.with_extension("next");
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    for ssh in [false, true] {
+        if ssh {
+            home.over_ssh().await;
+        }
+        install(&next, &program("-"));
+        let text = format!(
+            "#!/bin/sh\n[ \"$1\" != health ] || mv -f '{}' '{}'\n",
+            next.display(),
+            installed.display()
+        );
+        install(&installed, &text);
+        let why = home.prepare("ready", "demo", &head).err().unwrap();
+        assert!(why.to_string().contains("changed meanwhile"), "{why:#}");
+        home.prepare("ready", "demo", &head).unwrap();
+    }
+}
+
 /// Later rules than those of its own main do not judge a tree.
 #[tokio::test]
 async fn a_program_that_main_does_not_hold_judges_nothing() {

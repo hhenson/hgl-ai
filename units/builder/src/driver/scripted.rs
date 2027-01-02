@@ -92,7 +92,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
                     ..Default::default()
                 };
             }
-            return pass();
+            // And this one when the time of the retry is spent by then.
+            return StepRun {
+                limit: log.with_file_name("late").exists().then_some("time"),
+                ..pass()
+            };
         }
         (self.0)(step, log, cancel)
     }
@@ -1752,6 +1756,94 @@ fn the_findings_of_a_retry_are_compared_with_main_too() {
     }
 }
 
+fn one_step(name: &str, run: &str) -> Recipe {
+    let text = format!("repo = 'fixture'\n[[step]]\nname = '{name}'\nrun = '{run}'\n");
+    Recipe::parse(&text).unwrap()
+}
+
+/// hgl-ai#8488: the finding that stands after a retry without an exit is that of the first
+/// attempt, and the limit is the retry's. A limit of the finding's own attempt is one still.
+#[test]
+fn a_retry_at_its_limit_leaves_the_finding_of_an_outdated_program_no_verdict() {
+    let finding = serde_json::json!({"findings":[{"rule":"r","file":"f","message":"m"}]});
+    let report = format!("at tree\n{finding}\nat older\n{{\"findings\":[]}}\n");
+    let layers = "\"$HGL_AI_CHECKS\" layers --root . AGENTS.md";
+    let (fail, not_run) = (StepStatus::Fail, StepStatus::NotRun);
+    for (name, run, outdated, own, status) in [
+        ("checks-units", "checks-units", true, None, not_run),
+        ("layers", layers, true, None, not_run),
+        ("checks-units", "checks-units", false, None, fail),
+        ("layers", layers, false, None, fail),
+        ("checks-units", "checks-units", true, Some("time"), fail),
+        ("layers", layers, true, Some("time"), fail),
+    ] {
+        let mut build = Build::from_recipe(one_step(name, run));
+        build.opts.main = Some(std::sync::Arc::new(super::known::Main {
+            commit: "older".into(),
+            judge: "checks aaaaaaaaaaaa of build x".into(),
+            outdated: outdated.then(|| "b".repeat(40)),
+            ..Default::default()
+        }));
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            std::fs::write(log, &report).unwrap();
+            if step.name.ends_with("@main") {
+                return pass();
+            }
+            match attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => StepRun {
+                    exit: Some(3),
+                    limit: own,
+                    ..Default::default()
+                },
+                _ => StepRun {
+                    limit: Some("time"),
+                    ..Default::default()
+                },
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        let step = &s.steps[0];
+        let case = format!("{name} {outdated} {own:?}");
+        assert_eq!((step.status, step.exit), (status, Some(3)), "{case}");
+        assert_eq!(step.limit.as_deref(), Some("time"), "{case}");
+        assert_eq!(s.status == BuildStatus::NotRun, status == not_run, "{case}");
+        let retried = own.is_none();
+        assert_eq!(attempts.into_inner(), 1 + usize::from(retried), "{case}");
+        let why = step.reason.as_deref().unwrap_or_default();
+        let of_retry = why.contains("the retry reached its time limit");
+        assert_eq!(of_retry, retried, "{case}: {why}");
+        let no_verdict = why.contains("no verdict on the change");
+        assert_eq!(no_verdict, status == not_run, "{case}: {why}");
+    }
+}
+
+/// The same where the check of the tree before the retry reaches the limit.
+#[test]
+fn a_limit_before_the_retry_leaves_the_finding_of_an_outdated_program_no_verdict() {
+    for (outdated, status) in [(true, StepStatus::NotRun), (false, StepStatus::Fail)] {
+        let mut build = Build::new(&[("checks-change", &[])]);
+        build.opts.gate = true;
+        build.opts.main = Some(std::sync::Arc::new(super::known::Main {
+            outdated: outdated.then(|| "b".repeat(40)),
+            ..Default::default()
+        }));
+        let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            std::fs::write(log.with_file_name("late"), "").unwrap();
+            StepRun {
+                exit: Some(3),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        let step = &s.steps[0];
+        assert_eq!((step.status, step.exit), (status, Some(3)), "{outdated}");
+        assert_eq!(step.limit.as_deref(), Some("time"), "{outdated}");
+        let why = step.reason.as_deref().unwrap();
+        assert!(why.contains("retry refused"), "{why}");
+    }
+}
+
 /// hgl-ai#8350: a program that main has passed by gives no verdict on a change. One of main
 /// does, and the log of the step names either.
 #[test]
@@ -1762,8 +1854,12 @@ fn the_findings_of_an_outdated_program_fail_no_change() {
         format!("at {at}\n{}\n", serde_json::json!({"findings":found}))
     };
     let newest = "b".repeat(40);
-    // The step, its exit, whether main has all that it finds, and if the program is outdated.
-    for (name, exit, of_main, outdated, status) in [
+    let layers = "\"$HGL_AI_CHECKS\" layers --root . AGENTS.md";
+    let below = "\"$HGL_AI_CHECKS\" layers --root sub AGENTS.md";
+    let more = "\"$HGL_AI_CHECKS\" literals; exit 3";
+    // The step, or its command where it is one of the recipe, its exit, whether main has all
+    // that it finds, and if the program is outdated.
+    for (run, exit, of_main, outdated, status) in [
         ("checks-units", 3, false, true, StepStatus::NotRun),
         ("checks-units", 3, false, false, StepStatus::Fail),
         ("checks-change", 3, false, true, StepStatus::NotRun),
@@ -1773,8 +1869,17 @@ fn the_findings_of_an_outdated_program_fail_no_change() {
         // It did not judge, or is no built-in check.
         ("checks-units", 1, false, true, StepStatus::Fail),
         ("unit", 3, false, true, StepStatus::Fail),
+        // hgl-ai#8601: a step of the recipe that only runs the program is as good as one.
+        (layers, 3, false, true, StepStatus::NotRun),
+        (layers, 3, false, false, StepStatus::Fail),
+        (layers, 3, true, true, StepStatus::Pass),
+        (layers, 1, false, true, StepStatus::Fail),
+        // No comparison with main, and its finding is the program's all the same.
+        (below, 3, false, true, StepStatus::NotRun),
+        (more, 3, false, true, StepStatus::Fail),
     ] {
-        let mut build = Build::new(&[(name, &[])]);
+        let name = if run.starts_with('"') { "unit" } else { run };
+        let mut build = Build::from_recipe(one_step(name, run));
         build.opts.main = Some(std::sync::Arc::new(super::known::Main {
             commit: "older".into(),
             judge: "checks aaaaaaaaaaaa of build x".into(),
@@ -1793,7 +1898,7 @@ fn the_findings_of_an_outdated_program_fail_no_change() {
         });
         let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
         let step = &s.steps[0];
-        let case = format!("{name} {exit} {of_main} {outdated}");
+        let case = format!("{run} {exit} {of_main} {outdated}");
         assert_eq!(step.status, status, "{case}");
         let why = step.reason.as_deref().unwrap_or_default();
         let named = why.contains("aaaaaaaaaaaa") && why.contains(&newest[..12]);

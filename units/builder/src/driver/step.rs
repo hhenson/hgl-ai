@@ -40,6 +40,9 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The command passed, and an artifact of it was left out. Another run changes nothing.
     pub left_out: bool,
+    /// The `limit` is that of the retry, which left no result: the rest is of the first
+    /// attempt (hgl-ai#8488).
+    pub limit_of_retry: bool,
 }
 
 impl Completion {
@@ -64,7 +67,7 @@ impl Completion {
 
     fn verification_failed(&mut self, check: StepRun) {
         self.unreachable = check.unreachable;
-        self.summary.limit = check.limit.map(String::from);
+        self.retry_limited(check.limit);
         self.summary.status = if check.stopped || check.unreachable {
             StepStatus::Stopped
         } else {
@@ -72,6 +75,12 @@ impl Completion {
         };
         self.summary.reason =
             Some("retry refused: tracked inputs changed or could not be verified".into());
+    }
+
+    /// Keep the `limit` that left the retry without a result beside that of the first attempt.
+    fn retry_limited(&mut self, limit: Option<&str>) {
+        self.summary.limit = limit.map(String::from);
+        self.limit_of_retry = limit.is_some();
     }
 
     /// Add `why` there is no result of a retry to this result of the first attempt.
@@ -409,18 +418,18 @@ impl StepContext<'_> {
         }
     }
 
-    /// Run the step and, where it fails, its retry. What an outdated checks program finds
-    /// ends the step as not run (hgl-ai#8350).
-    pub fn execute(
+    /// Run one command of the step and, where it fails, its retry. What an outdated checks
+    /// program finds ends the step as not run (hgl-ai#8350).
+    fn attempt(
         &self,
         step: &Step,
-        spec: StepSpec,
+        spec: &StepSpec,
         st: StepSummary,
         cancel: &Cancel,
-        retrying: impl FnOnce(),
+        retrying: &mut Option<impl FnOnce()>,
     ) -> Completion {
         let mut done = self.attempts(step, spec, st, cancel, retrying);
-        if let Some(why) = self.outdated(step, &done.summary) {
+        if let Some(why) = self.outdated(step, spec, &done) {
             done.summary.status = StepStatus::NotRun;
             let own = done.summary.reason.take();
             let all: Vec<_> = [Some(why), own].into_iter().flatten().collect();
@@ -437,7 +446,8 @@ impl StepContext<'_> {
         run
     }
 
-    fn attempts(
+    /// Run the step: its command, after the lint that shares its row where there is one.
+    pub fn execute(
         &self,
         step: &Step,
         spec: StepSpec,
@@ -510,9 +520,9 @@ impl StepContext<'_> {
         done
     }
 
-    /// Run one command of the step. A failure takes the step's retry, where `retrying`
+    /// The attempts of one command. A failure takes the step's retry, where `retrying`
     /// still holds it.
-    fn attempt(
+    fn attempts(
         &self,
         step: &Step,
         spec: &StepSpec,
@@ -600,15 +610,17 @@ impl StepContext<'_> {
             if !saved {
                 let _ = std::fs::remove_file(self.log(step));
             }
-            let result = &mut first.summary;
-            result.limit = run.limit.map(String::from);
+            first.retry_limited(run.limit);
             if lost {
                 first.retry_lost(run.error.as_deref());
             } else if stopped {
+                let result = &mut first.summary;
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
                 first.no_retry(&format!("the retry could not start: {error}"));
+            } else if let Some(limit) = run.limit {
+                first.no_retry(&format!("the retry reached its {limit} limit"));
             }
             return first;
         }
@@ -626,6 +638,7 @@ impl StepContext<'_> {
                     parsed: first.parsed,
                     unreachable: run.unreachable,
                     left_out: false,
+                    limit_of_retry: false,
                 };
             }
             for path in &mut failed.artifacts {
@@ -688,6 +701,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 left_out: false,
+                limit_of_retry: false,
             };
         }
         st.exit = r.exit;
@@ -866,6 +880,7 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             left_out,
+            limit_of_retry: false,
         }
     }
 }
