@@ -588,6 +588,9 @@ impl Spent {
 /// copies separately. Never unlink a recipe's files in the checkout.
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
+    /// A file below one of these directories, the first that has it, keeps its directories
+    /// from there. Any other is saved by its name alone, as all are where this is empty.
+    pub below: &'a [String],
     /// What this attempt has saved in `dir` already. It keeps its names.
     pub kept: &'a [PathBuf],
     /// What this attempt has used of its limits.
@@ -726,6 +729,22 @@ fn first(files: &[String]) -> Option<String> {
 }
 
 impl ArtifactTarget<'_> {
+    /// Where the files of the directory `from` are saved.
+    fn place(&self, from: &str) -> PathBuf {
+        let parts = |path: &str| -> Vec<String> {
+            let path = path.replace('\\', "/");
+            let named = path.split('/').filter(|part| !matches!(*part, "" | "."));
+            named.map(str::to_owned).collect()
+        };
+        let from = parts(from);
+        let roots = self.below.iter().filter(|root| !root.is_empty());
+        let rest = roots
+            .filter(|_| !from.iter().any(|part| part == ".."))
+            .find_map(|root| from.strip_prefix(&parts(root)[..]));
+        let mut place = self.dir.to_path_buf();
+        place.extend(rest.into_iter().flatten());
+        place
+    }
     /// How many bytes a file of `size` may take, or why it does not fit.
     fn room(&self, size: u64) -> Result<u64, String> {
         let show = crate::cap::format_size;
@@ -1104,6 +1123,12 @@ pub trait Executor: Send + Sync {
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
+    }
+    /// From now until the cleanup of `ws`, its dependencies and sources are downloaded into
+    /// its own output directory: it reads none that another build's fetch has stored.
+    /// Nothing to do for an executor that shares none.
+    fn keep_apart(&self, _ws: &Workspace) -> Result<(), HostError> {
+        Ok(())
     }
     /// Its `changed` returns when `unsettled` may have changed, where that is told.
     fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
@@ -1672,6 +1697,34 @@ const NOT_REGULAR: &str = "is not a regular file";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_file_keeps_its_directories_from_the_first_root_that_has_it() {
+        let below = ["/job/src/units/demo/.", "/job/build/id", "/job/src"].map(String::from);
+        let place = |below: &[String], from: &str| {
+            let target = ArtifactTarget {
+                dir: Path::new("/saved"),
+                below,
+                kept: &[],
+                spent: &mut Default::default(),
+                seen: &mut Default::default(),
+                limit: 0,
+                again: &mut Tries::new(Default::default()),
+            };
+            target.place(from).display().to_string()
+        };
+        for (from, to) in [
+            ("/job/src/units/demo/./out/bin", "/saved/out/bin"),
+            ("/job/src/units/demo", "/saved"),
+            ("/job/build/id/target/release", "/saved/target/release"),
+            ("/job/src/units/demonstration", "/saved/units/demonstration"),
+            ("/job/tmp/out", "/saved"),
+            ("/job/src/units/demo/../other", "/saved"),
+        ] {
+            assert_eq!(place(&below, from), to, "{from}");
+            assert_eq!(place(&[], from), "/saved");
+        }
+    }
 
     /// A deadline does not wait for a launch under way, and a newer landing's stop does.
     #[tokio::test]

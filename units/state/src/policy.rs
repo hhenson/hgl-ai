@@ -53,6 +53,18 @@ impl Policy {
         let Some(state) = rules.get("state") else {
             return Ok(policy);
         };
+        // Before the contract's check, whose refusal names no key.
+        let within = |key: &str, default, limits: std::ops::RangeInclusive<u64>| {
+            let Some(v) = state.get(key) else {
+                return Ok(default);
+            };
+            let known = v.as_u64().filter(|n| limits.contains(n));
+            let (least, most) = limits.into_inner();
+            known.with_context(|| format!("state.{key} is {v}, and not from {least} to {most}"))
+        };
+        policy.picture_bytes = within("picture_bytes", policy.picture_bytes, 1 << 20..=1 << 40)?;
+        policy.save_events = within("save_events", policy.save_events, 1..=u32::MAX.into())?;
+        policy.save_minutes = within("save_minutes", policy.save_minutes, 0..=24 * 60)?;
         ensure!(
             schema::accepts("doc.rules.v2", &json!({"state":state})),
             "invalid state operating rules"
@@ -79,18 +91,6 @@ impl Policy {
         policy.lag_ms = state["lag_ms"].as_i64().unwrap_or(policy.lag_ms);
         policy.index_reads = count("index_reads", policy.index_reads);
         policy.usual_bytes = count("usual_bytes", policy.usual_bytes);
-        // The contract does not name these yet, so their limits are checked here.
-        let within = |key: &str, default, limits: std::ops::RangeInclusive<u64>| {
-            let Some(v) = state.get(key) else {
-                return Ok(default);
-            };
-            let known = v.as_u64().filter(|n| limits.contains(n));
-            let (least, most) = limits.into_inner();
-            known.with_context(|| format!("state.{key} is {v}, and not from {least} to {most}"))
-        };
-        policy.picture_bytes = within("picture_bytes", policy.picture_bytes, 1 << 20..=1 << 40)?;
-        policy.save_events = within("save_events", policy.save_events, 1..=u32::MAX.into())?;
-        policy.save_minutes = within("save_minutes", policy.save_minutes, 0..=24 * 60)?;
         Ok(policy)
     }
 
@@ -195,7 +195,10 @@ mod tests {
                 let why = read(json!({key: n})).unwrap_err().to_string();
                 assert!(why.contains(key), "{why}");
             }
-            assert!(read(json!({key: "1"})).is_err(), "{key}");
+            for wrong in [json!("1"), json!(1.5), json!(-1), json!(null)] {
+                let why = read(json!({key: wrong})).unwrap_err().to_string();
+                assert!(why.contains(key), "{why}");
+            }
         }
     }
 

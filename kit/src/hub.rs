@@ -25,6 +25,34 @@ use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
 
+tokio::task_local! {
+    // The kit's own watch, which no unit's code can enter. It gets an initial absence
+    // marker where the key is missing, and the hub in memory does not keep its refusal as
+    // a read of the unit. The scope passes through forwarding Hub implementations.
+    pub(crate) static KIT_WATCH: ();
+}
+
+pub(crate) fn watch_initial_absence(
+    name: &str,
+    at: Time,
+    absent: bool,
+    changes: Revisions,
+) -> Revisions {
+    use futures::StreamExt;
+    if absent && KIT_WATCH.try_with(|()| ()).is_ok() {
+        let marker = Doc {
+            name: name.to_owned(),
+            value: Value::Null,
+            revision: Revision(0),
+            created: at,
+        };
+        return futures::stream::once(async { Ok(marker) })
+            .chain(changes)
+            .boxed();
+    }
+    changes
+}
+
 pub mod cred;
 mod load;
 pub use load::one_minute_load;
@@ -1191,7 +1219,9 @@ impl Delivery {
         self.acker.ack().await
     }
 
-    /// Not done: it comes again after `delay`, on the hub's clock.
+    /// Relinquish the delivery and request redelivery after `delay`.
+    /// If JetStream loses the confirmation but answers a probe, this returns
+    /// success with a warning. Expiry may then determine the actual delay.
     pub async fn nak(&self, delay: Duration) -> Result<()> {
         self.acker.nak(delay).await
     }
@@ -1358,6 +1388,11 @@ pub trait Hub: Send + Sync {
 
     /// The host of this per-host identity. A single identity has none.
     fn host(&self) -> Option<&str>;
+
+    #[doc(hidden)]
+    fn kit_timing(&self) -> crate::settings::Timing {
+        crate::settings::Timing::default()
+    }
 
     /// The clock that stamps the envelope and that a request's `until` is read against.
     fn clock(&self) -> Arc<dyn Clock>;
