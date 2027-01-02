@@ -182,6 +182,25 @@ impl Fixture for Nats {
         Place::new(&ack.stream, ack.sequence)
     }
 
+    async fn inject_request_with_id(
+        &self,
+        subject: &str,
+        id: &str,
+        msg_id: &str,
+        bytes: Vec<u8>,
+    ) -> hgl_ai_kit::SendReceipt {
+        let publish = async_nats::jetstream::context::Publish::build()
+            .message_id(msg_id)
+            .payload(bytes.into());
+        let sent = self.hub.admin().send_publish(subject.to_owned(), publish);
+        let ack = sent.await.unwrap().await.unwrap();
+        hgl_ai_kit::SendReceipt {
+            id: id.to_owned(),
+            place: Place::new(&ack.stream, ack.sequence),
+            duplicate: ack.duplicate,
+        }
+    }
+
     async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
         let publish = async_nats::jetstream::context::Publish::build()
             .message_id(&reply.env.id)

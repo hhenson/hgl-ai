@@ -119,6 +119,9 @@ pub const REQUEST_HEADER: &str = "Hgl-Request";
 /// Original REQ sequence on passes and replies, independent of the content binding. An
 /// older program writes none.
 const REQUEST_SEQ: &str = "Hgl-Request-Sequence";
+/// Original REQ acceptance time carried on passes so an untagged legacy reply to the same
+/// original record is preserved even if the pass is stored later. An older program writes none.
+const REQUEST_ACCEPTED_AT: &str = "Hgl-Request-Accepted-At";
 
 /// The request sequence that `headers` give, `None` without the header. One that cannot be
 /// read is an error: only a missing one is an older program's.
@@ -129,6 +132,17 @@ fn request_seq(headers: Option<&async_nats::HeaderMap>) -> Result<Option<u64>, S
     let seq = seq.as_str();
     let read = seq.parse().map(Some);
     read.map_err(|e| format!("{REQUEST_SEQ} {seq:?}: {e}"))
+}
+
+/// The original request acceptance time that `headers` give, `None` without the header.
+fn request_accepted_at(headers: Option<&async_nats::HeaderMap>) -> Result<Option<Time>, String> {
+    let Some(at) = headers.and_then(|h| h.get(REQUEST_ACCEPTED_AT)) else {
+        return Ok(None);
+    };
+    let at = at.as_str();
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|t| Some(t.with_timezone(&chrono::Utc)))
+        .map_err(|e| format!("{REQUEST_ACCEPTED_AT} {at:?}: {e}"))
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1560,8 +1574,9 @@ impl NatsHub {
                     None => Some(0),
                     Some(last) => {
                         let at = stored_place(REPLIES, last.sequence, last.time)?.accepted_at;
+                        let bound = last.headers.get(REQUEST_HEADER).map(|v| v.as_str());
                         match request_seq(Some(&last.headers)) {
-                            Ok(seq) if target.answered_by(seq, at) => return Ok(()),
+                            Ok(seq) if target.answered_by(seq, at, bound) => return Ok(()),
                             // No asker takes one whose sequence cannot be read.
                             _ => Some(last.sequence),
                         }
@@ -2810,6 +2825,7 @@ fn delivery(
         .and_then(|mut m| {
             if m.env.passed {
                 m.env.origin = request_seq(msg.headers.as_ref())?;
+                m.env.origin_accepted_at = request_accepted_at(msg.headers.as_ref())?;
             }
             Ok(m)
         })
@@ -3653,6 +3669,9 @@ impl Hub for NatsHub {
         let key = request.pass_id();
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_SEQ, request.place.seq.to_string().as_str());
+        if let Some(at) = request.accepted_at() {
+            headers.insert(REQUEST_ACCEPTED_AT, at.to_rfc3339().as_str());
+        }
         self.put_with(&msg.env.request_subject(), &key, &msg, Some(headers))
             .await
     }
@@ -6398,6 +6417,16 @@ mod tests {
         for bad in ["", "x", "-1", "18446744073709551616"] {
             h.insert(REQUEST_SEQ, bad);
             assert!(request_seq(Some(&h)).is_err(), "{bad:?}");
+        }
+        assert_eq!(request_accepted_at(None), Ok(None));
+        let mut h = async_nats::HeaderMap::new();
+        assert_eq!(request_accepted_at(Some(&h)), Ok(None));
+        let at = Time::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        h.insert(REQUEST_ACCEPTED_AT, at.to_rfc3339().as_str());
+        assert_eq!(request_accepted_at(Some(&h)), Ok(Some(at)));
+        for bad in ["", "not-a-time", "1700000000"] {
+            h.insert(REQUEST_ACCEPTED_AT, bad);
+            assert!(request_accepted_at(Some(&h)).is_err(), "{bad:?}");
         }
     }
 
