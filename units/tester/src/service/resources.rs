@@ -46,8 +46,6 @@ impl Worker {
     pub(crate) async fn follow_figures(&self, h: Bus) {
         let lane = self.lane.clone();
         let mut file = lane.step_figure_changes();
-        // The first row has it, so an idle pool writes no second one.
-        look_at_memory(&lane).await;
         let mut following = Following::new(self);
         let mut watch = following.open(h.as_ref()).await;
         while following.good.is_null() {
@@ -439,6 +437,11 @@ impl Following {
                 self.refused = json!({"rules_revision":revision,"error":error});
                 self.unknown.clear();
             }
+        }
+        // The first look is by the figures in force. The first row has it, so an idle pool
+        // writes no second one.
+        if self.lane.memory().borrow().is_null() {
+            look_at_memory(&self.lane).await;
         }
         self.show(h).await;
         Ok(())
@@ -1384,17 +1387,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_row_shows_the_memory_of_the_steps_once_it_was_looked_at() {
+    async fn the_row_shows_the_memory_of_the_steps_from_the_first_one_on() {
         let site = Site::new();
         let w = site.start();
         let mut figures = Following::new(&w);
-        figures.take(site.h.as_ref(), None).await.unwrap();
-        assert!(site.row().await.get("memory").is_none());
         assert!(w.lane.memory_check().is_none());
         let looked = w.lane.memory();
-        w.lane.look_at_memory();
+        // The first row has it already.
+        figures.take(site.h.as_ref(), None).await.unwrap();
         assert!(looked.has_changed().unwrap());
-        figures.show(site.h.as_ref()).await;
         let row = site.row().await;
         assert_eq!(row["memory"]["reserved_bytes"], 0);
         assert!(row["memory"]["alarm"].is_null());
@@ -1419,20 +1420,57 @@ mod tests {
         assert!(w.lane.memory().borrow().get("unavailable").is_none());
     }
 
+    /// Two testers of one host. In the earlier one a run has a step that waits.
+    struct Handover {
+        site: Site,
+        earlier: Worker,
+        next: Worker,
+        clocks: [Box<dyn Fn(u64)>; 2],
+        held: Box<dyn std::any::Any>,
+    }
+
+    impl Handover {
+        fn new() -> Self {
+            let site = Site::new();
+            let (mut before, mut after) = (site.lane(), site.lane());
+            let clocks: [Box<dyn Fn(u64)>; 2] = [
+                Box::new(before.script_pool()),
+                Box::new(after.script_pool()),
+            ];
+            let (earlier, next) = (Worker::new(before), Worker::new(after));
+            let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
+            Self {
+                site,
+                earlier,
+                next,
+                clocks,
+                held,
+            }
+        }
+
+        /// The next tester has the work, and the step has waited six minutes.
+        async fn hand_over(&self) {
+            self.earlier.quiesce();
+            self.earlier.hand_over().await;
+            for clock in &self.clocks {
+                clock(360);
+            }
+        }
+
+        async fn shutdown(self) {
+            self.earlier.shutdown().await;
+            self.next.shutdown().await;
+        }
+    }
+
     /// hgl-ai#7288: a run goes on in the earlier tester, which writes the row no more.
     #[tokio::test(start_paused = true)]
     async fn after_a_handover_the_row_has_the_waits_of_the_earlier_tester() {
-        let site = Site::new();
-        let (mut before, mut after) = (site.lane(), site.lane());
-        let clocks = (before.script_pool(), after.script_pool());
-        let (earlier, next) = (Worker::new(before), Worker::new(after));
-        let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
-        earlier.quiesce();
-        earlier.hand_over().await;
+        let mut pair = Handover::new();
+        pair.hand_over().await;
+        let (site, next) = (&pair.site, &pair.next);
         let h = site.h.as_ref();
-        let mut figures = Following::new(&next);
-        clocks.0(360);
-        clocks.1(360);
+        let mut figures = Following::new(next);
         next.lane.look_at_memory();
         figures.take(h, None).await.unwrap();
         let memory = site.row().await["memory"].take();
@@ -1444,14 +1482,38 @@ mod tests {
             "{alarm}"
         );
 
-        drop(held);
+        pair.held = Box::new(());
         next.lane.look_at_memory();
         figures.show(h).await;
         let memory = site.row().await["memory"].take();
         assert_eq!(memory["waiting_steps"], 0);
         assert!(memory["oldest_wait"].is_null() && memory["alarm"].is_null());
-        earlier.shutdown().await;
-        next.shutdown().await;
+        pair.shutdown().await;
+    }
+
+    /// hgl-ai#8603: the first look was before the rules, and its fix named the host file's
+    /// figure beside the one in force.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_alarm_after_a_handover_names_the_figure_in_force() {
+        // With a bad set the last good one is in force.
+        for bad in [false, true] {
+            let pair = Handover::new();
+            let site = &pair.site;
+            site.set(json!({"step_count_percent":{"test-a":50}})).await;
+            if bad {
+                let mut figures = Following::new(&pair.earlier);
+                drop(figures.open(site.h.as_ref()).await.unwrap());
+                site.set(json!({"step_count_percent":{"test-a":0}})).await;
+            }
+            pair.hand_over().await;
+            pair.next.follow_figures(site.h.clone()).await;
+            let row = site.row().await;
+            assert_eq!(row["refused"].is_object(), bad);
+            assert_eq!(row["in_force"]["figures"]["step_count_percent"], 50);
+            let fix = row["memory"]["fix"].as_str().unwrap();
+            assert!(fix.contains("step_count_percent (now 50)"), "{fix}");
+            pair.shutdown().await;
+        }
     }
 
     async fn check_idle_interval(site: &Site, figures: &mut Following) {

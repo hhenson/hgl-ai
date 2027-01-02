@@ -358,6 +358,19 @@ impl Place {
         let name = format!("{}{}", self.reading_prefix(), user.reads_in()?);
         Some(self.reading(&name))
     }
+    /// The tree whose claim answers the reader `user`, for `make` and `free` alike: this one,
+    /// or the reader's `own`. First the one that it has, then the one that another turn of its
+    /// seat has, then `own` where anybody else has it or its claim cannot be read. None: no
+    /// claim stands in its way.
+    pub fn claim_for<'a>(&'a self, own: &'a Self, user: &User) -> Option<&'a Self> {
+        let first = self.owner();
+        match own.owner() {
+            Ok(Some(owner)) if owner == *user => Some(own),
+            _ if matches!(&first, Ok(Some(owner)) if owner.same_seat(user)) => Some(self),
+            Ok(None) => None,
+            _ => Some(own),
+        }
+    }
     /// The readers' trees that stand in the place, in the order of their names.
     pub fn readers(&self) -> Result<Vec<Self>> {
         let names = self.reader_names(&self.root)?;
