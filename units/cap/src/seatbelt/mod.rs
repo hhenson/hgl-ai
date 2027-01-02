@@ -41,6 +41,13 @@ pub enum Mode {
 pub const SINGLE_USER_DIR: &str = "single-user";
 /// Set by roles in every turn: the loopback address of the turn's bridge.
 pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
+/// Kernel-inherited `mach-lookup` markers queried via `sandbox_check` by nested macOS
+/// caps to distinguish an admission-off host (`shares_dir` unset) from an outer cap
+/// holding a share, without files on disk and surviving `env -i`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const ADMISSION_UNSET_MARKER: &str = "org.hgl-ai.cap.admission-unset";
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const ADMISSION_HELD_MARKER: &str = "org.hgl-ai.cap.admission-held";
 
 /// What the rules of a run depend on beside its profile (hgl-ai#5423).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,6 +712,20 @@ impl Launch {
         Ok(())
     }
 
+    /// Record the outer cap's macOS admission state in this Seatbelt profile so nested
+    /// caps can query it via `sandbox_check` even when `HOME` or `HGL_AI_HOST_FILE` is
+    /// hidden and `env -i` strips environment variables.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn mark_admission(&mut self, state: crate::host::SandboxAdmission) {
+        let marker = match state {
+            crate::host::SandboxAdmission::None => return,
+            crate::host::SandboxAdmission::Unset => ADMISSION_UNSET_MARKER,
+            crate::host::SandboxAdmission::Held => ADMISSION_HELD_MARKER,
+        };
+        self.profile
+            .push_str(&format!("(allow mach-lookup (global-name \"{marker}\"))\n"));
+    }
+
     pub fn command(&self, program: impl AsRef<OsStr>) -> io::Result<Command> {
         self.with_launcher(Path::new(EXEC), program.as_ref())
     }
@@ -985,6 +1006,26 @@ mod tests {
                 .contains(&format!("(allow mach-lookup {service})"))
         );
         assert!(!seat.final_rules.contains(service));
+    }
+
+    #[test]
+    fn admission_markers_survive_final_rules_in_every_profile_and_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        for role in [Role::Seat, Role::BuilderStep, Role::Fetch, Role::Source] {
+            for mode in [Mode::MultiUser, Mode::SingleUser] {
+                for (state, marker) in [
+                    (crate::host::SandboxAdmission::Unset, ADMISSION_UNSET_MARKER),
+                    (crate::host::SandboxAdmission::Held, ADMISSION_HELD_MARKER),
+                ] {
+                    let mut run = fixture(tmp.path(), role, mode);
+                    assert!(!run.profile.contains(marker));
+                    run.mark_admission(state);
+                    let rule = format!("(allow mach-lookup (global-name \"{marker}\"))");
+                    assert!(run.profile.contains(&rule), "{rule}");
+                    assert!(!run.final_rules.contains(marker));
+                }
+            }
+        }
     }
 
     #[test]

@@ -60,8 +60,9 @@ Soft warnings are queued in order. A slow stderr reader can delay the result
 after cleanup. While the command runs, limits and signal forwarding continue
 even if stderr blocks or a write fails.
 
-On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
-with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
+On Linux, and on macOS when `[cap] shares_dir` is set, a cap may wait until the host has
+room for it. Where the host refuses it, it ends with status 125 and an error line, and
+nothing ran: [When a cap starts](ADMISSION.md).
 
 All runs of author turns together have one share of the processors, below the builder's.
 `author_cpu_weight` in `[cap]` of the host file sets it, also for runs that have started:
