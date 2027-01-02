@@ -450,31 +450,46 @@ impl Worker {
     /// reads only the records written since the last look, and none one by one. The first look,
     /// and one that cannot go on in the same bucket, reads them all in one stream. A change
     /// copies the map while a caller still has the last one.
-    async fn history_for(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<hgl_ai_kit::HeldDocs> {
-        const WAIT: &str = "the hub answered, but its list of builds changed while it was read; waiting to read it again";
+    async fn history_once(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
+        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+        Ok(held.newest().await?)
+    }
+
+    async fn history_with(
+        &self,
+        h: &dyn Hub,
+        mut row: Option<&mut Row<'_>>,
+        cancel: &Cancel,
+    ) -> Result<hgl_ai_kit::HeldDocs> {
+        const WAIT: &str = "the hub answered, but its list of builds could not be read whole; waiting to read it again";
         loop {
-            let read = async {
-                let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
-                Ok::<_, anyhow::Error>(held.newest().await?)
-            }
-            .await;
+            let read = self.history_once(h);
+            tokio::pin!(read);
+            let read = tokio::select! {
+                () = cancelled(cancel) => bail!("ended"),
+                () = cancelled(&self.fenced) => bail!("successor took over"),
+                result = &mut read => result,
+            };
             match read {
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<HubError>(),
-                        Some(HubError::Unreachable { .. })
-                    ) && error.to_string().contains("no read of it was whole") =>
-                {
-                    tracing::warn!(%error, "build history changed while it was read; waiting to retry");
-                    self.state(h, row, |r| {
-                        deadline::progress(h, r, "read: build history");
-                        r["reason"] = WAIT.into();
-                    })
-                    .await;
-                    self.result_pause(h).await;
+                Err(error) if is_away(&error) => {
+                    tracing::warn!(%error, "build history could not be read whole; waiting to retry");
+                    if let Some(row) = row.as_deref_mut() {
+                        self.state(h, row, |r| {
+                            deadline::progress(h, r, "read: build history");
+                            r["reason"] = WAIT.into();
+                        })
+                        .await;
+                    }
+                    tokio::select! {
+                        () = cancelled(cancel) => bail!("ended"),
+                        () = cancelled(&self.fenced) => bail!("successor took over"),
+                        () = self.result_pause(h) => {}
+                    }
                 }
                 result => {
-                    if result.is_ok() {
+                    if result.is_ok()
+                        && let Some(row) = row.as_deref_mut()
+                    {
                         self.state(h, row, |r| {
                             if r["reason"] == WAIT {
                                 r.as_object_mut().unwrap().remove("reason");
@@ -482,6 +497,8 @@ impl Worker {
                             }
                         })
                         .await;
+                        let id = field(&row.doc.value, "id")?.to_owned();
+                        self.settle_done(h, &id, row).await?;
                     }
                     return result;
                 }
@@ -490,9 +507,19 @@ impl Worker {
     }
 
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
-        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
-        Ok(held.newest().await?)
+        let cancel = self.shutdown.clone();
+        self.history_with(h, None, &cancel).await
     }
+
+    async fn history_for(
+        &self,
+        h: &dyn Hub,
+        row: &mut Row<'_>,
+        cancel: &Cancel,
+    ) -> Result<hgl_ai_kit::HeldDocs> {
+        self.history_with(h, Some(row), cancel).await
+    }
+
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
         self.admin = admin;
         self
