@@ -34,7 +34,7 @@ impl Handling<'_> {
         *j.row = Row::new(&first.task);
         let mut places = j.taken(hub).await?;
         self.reading.slots(hub, &mut places).await?;
-        let rules = serde_json::from_value(doc.value.clone())?;
+        let rules = rules_of(doc)?;
         let accounts = self.accounts(hub, rules, first, &mut places).await?;
         places.tasks.remove(&j.row.task);
         let full = accounts
@@ -647,8 +647,8 @@ impl Handling<'_> {
         Option<crate::events::OfferRevision>,
     )> {
         self.kept.judges(|j| j.picked += 1);
-        let doc = hub.doc_get(RULES).await?.context("no rules document")?;
-        let rules = serde_json::from_value::<Rules>(doc.value)?;
+        let rules = self.reading.rules(hub).await?;
+        let (at, _) = rules.at().context("no rules document")?;
         self.reading
             .restore(
                 hub,
@@ -664,7 +664,7 @@ impl Handling<'_> {
         let revision = |binding: &Binding| {
             let login = allowance::Login::from(binding);
             let change = changes.get(&login).copied().unwrap_or_default();
-            crate::events::OfferRevision(doc.revision, change.seq, change.origin)
+            crate::events::OfferRevision(at, change.seq, change.origin)
         };
         refused.retain(|offer| offer.revision.matches(revision(&offer.binding)));
         let now = hub.clock().now();
@@ -875,7 +875,7 @@ impl Handling<'_> {
             .filter_map(|r| Some((r.task.clone(), r.stopped_for_usage()?.clone())));
         let kept: Vec<_> = kept.collect();
         let doc = hub.doc_get(RULES).await?.context("no rules document")?;
-        let rules: Rules = serde_json::from_value(doc.value.clone())?;
+        let rules = rules_of(&doc)?;
         // What the tasks tried here wait for. It is the whole list, written
         // once at the end: every task that an allowance can help is tried,
         // unless N is full.

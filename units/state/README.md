@@ -249,8 +249,11 @@ on the issue: an older fold did not keep it. A full read fills it in. An edit
 without `about.pr` follows the comment's other events, in either order. So does a
 deletion without it. Until an event names the pull request, such an edit counts as one
 of an issue with that number. That event then folds again from before the edit, as a
-late link does ("Start", below), with the review that it names, and a task that only such edits had made is withdrawn
-(hgl-ai#8180). A deletion that comes before its comment leaves no mark in the thread.
+late link does ("Start", below), with the review that it names, and a task that only such
+edits had made is withdrawn (hgl-ai#8180). A comment and its edits are of the task that
+its review is of, also where the review comes last: state then folds again in the same
+way, so that all their rows are in one timeline (hgl-ai#8419). A deletion that comes
+before its comment leaves no mark in the thread.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -344,9 +347,10 @@ Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
-An `evt.watcher.stall.v6` or `.v8` that breaks one of its contract's reader checks
-is refused. v2 and v4 have none and stay readable for replay. v8 takes v7 by
-reference, so the schema of v7 is at hand too and the same checks hold for it.
+An `evt.watcher.stall.v6` or `.v9` that breaks one of its contract's reader checks
+is refused. v2 and v4 have none and stay readable for replay. v9 stands alone: it has every
+kind of v6, v7 and v8 with the same checks, and State reads neither v7 nor v8, which no unit
+writes.
 
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.
@@ -439,10 +443,12 @@ document. The comparison is due until a picture is saved after it.
 A new pull request can have events before the one that names its task: the forge
 states its reviews before its opening. That late link decides who owned those
 events (hgl-ai#4445). Before the first event of a pull request without a task,
-and before an edit or deletion that is the first event of its comment and names no pull
-request, state keeps a copy of the picture in memory, for the last 8 of them. It shares
-the tasks and documents that do not change. The link then folds again from there:
-the events of that pull request, and whatever came between. The result is that of
+before an edit or deletion that is the first event of its comment and names no pull
+request, and before the first event of a comment whose review is still to come, where
+the pull request has had several tasks (hgl-ai#8419), state keeps a copy of the picture
+in memory, for the last 8 of them. It shares the tasks and documents that do not change.
+The copy for a comment goes once its task is settled. The link then folds again from
+there: the events of that pull request, and whatever came between. The result is that of
 a full fold, and the saved picture stays. If the picture was saved in between, it
 is saved again. With no copy, such as after a restart, the saved picture serves in
 the same way if it is from before those events.
@@ -484,6 +490,8 @@ A full read of the index takes minutes. State does one when
   read everything since, and the saved picture has them already;
 - an event shows that a comment is on a pull request, and no copy is left from before
   the comment's first edit;
+- a review gives a comment that came before it to another task, and no copy is left from
+  before the comment's first event, or a start has both still to fold;
 - a late link of one head moves an event from one task to another, and state
   has not read everything since its start: the old task can have documents
   that only a full read finds;
@@ -542,8 +550,9 @@ next pass reads the document first, and writes only what differs.
 
 State reads the `state` section of `doc.rules.rules` at startup, when it handles
 `evt.rules.changed`, and at the start of each rebuild delivery or beside round.
-Each operation uses one snapshot. Missing keys restore the defaults in
-[settings.tsv](settings.tsv), including any host-file fallback for
+Each operation uses one snapshot. Only the pace of a beside round changes within it, a
+minute after the rules at most, since a first round can be long.
+Missing keys restore the defaults in [settings.tsv](settings.tsv), including any host-file fallback for
 `usual_durations`, `beside_reads_per_second` or `rebuild_attempts`.
 A rejected section leaves the last valid values in effect, or the defaults at
 startup. Service health reports the rejection.
@@ -563,7 +572,12 @@ can make the saved head exceed the hub document limit.
 ### Beside a running state
 
 When two versions that support handoff overlap, the second publishes `up` at once.
-Its `picture` check is OK with `standby: reading`. It answers health, returns
+Its `picture` check is OK with `standby: reading`. In a round it adds how far the step is,
+what is left, the real rate of the last minute and the rule, as
+`412000 of 1540000 events read, 1128000 left, 640.0 a second, 30 min to go at that;
+beside_reads_per_second is 1000`. The fold and the save count on their own. A hub
+that gives nothing for a minute shows as `0.0 a second`. While the index is listed it says that
+in place of a count. It answers health, returns
 other requests and leaves the event consumer to the writer. It folds the history
 beside the writer. Each round adds what came since the previous one.
 
@@ -586,9 +600,31 @@ The service lease lasts two minutes and renews every minute. If the writer dies,
 the standby can take over at expiry.
 
 With no registered standby the writer stops as usual. With one it waits up to
-`handoff_seconds` in `[state]` (1 to 86400, default 7200). If the standby dies or
-misses the deadline, the writer keeps serving. Start a replacement if needed and
-send SIGTERM again. An earlier reply cannot release the writer. A standby told
+`handoff_seconds` in `[state]` (1 to 86400). Without that setting it waits as long as the
+standby gets on, however slow the hub, the fold or the save (hgl-ai#8079). Each minute the
+standby writes into `doc.state.handoff.progress` how far its round is, for the request that
+it has. The writer gives it up after two hours in which that was no further than before:
+
+- Within a round, a later step is further, and so is a higher count in the same step.
+- A later round is further if it has fewer events to read than each one before.
+- The whole history read again, as after a `skip`, is further in each step once its count is
+  past the highest that such a read had there, in the unit of the step: events, or parts of
+  the picture. So what came since counts, and work done again does not. The first change
+  from the later events to the whole history counts as further.
+
+So rounds of later events that never catch up end the wait too. Each `skip`, `unskip` or
+rebuild on a growing history can extend it. It also ends two hours after the stop for a
+standby of a version that writes no progress. The writer folds and saves meanwhile, so a way
+back needs no full read.
+
+**Roll no pair before hgl-ai#8528 is installed on its host.** The service manager must allow
+that wait. Systemd kills the writer 90 seconds after the stop, also with nobody ready, unless
+its service has a longer `TimeoutStopSec`. A pair that `hgl-ai install pair` wrote before has
+none for state. Check on the host first that the writer serves on after a refused handoff,
+and that the standby serves after one that it took.
+
+If the standby dies or misses the deadline, the writer keeps serving. Start a
+replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
 to stop withdraws until the writer accepts its reply. Once accepted it stays
 through the transfer, even if asked to stop. To stop the new writer, send
 a fresh SIGTERM after takeover. `state health` checks the host settings.
@@ -598,9 +634,17 @@ then cuts unfinished work and waits for messages to return to the hub.
 Lease loss ends the drain immediately.
 
 - It reads at most `beside_reads_per_second` entries of the index a second, from 1 to
-  10,000, with a default of 250. The limit holds across rounds.
+  10,000, with a default of 1,000. The limit holds across rounds. At the default 1.54
+  million entries take 26 minutes, and the fold comes after that. A full read with no limit
+  did 1,250 a second with its fold and save, on a copy of the hub with nothing else running
+  (hgl-ai#7968). So 1,000 is no measurement of a live hub. Watch `picture` in the health of
+  the standby at a roll-out. Where its rate stays well below the rule, or the writer falls
+  behind, lower `beside_reads_per_second`: the round in work takes it within a minute.
   Pacing applies to the beside reader's index entries. A part of old events counts as one.
-- It saves after the first round, and then as often as the writer. A start of that fold
+- It saves after the first round, and then as often as the writer. A standby that
+  is cut short in a full read has saved nothing of it. If its fold has no picture from
+  before, the next one reads everything again, until hgl-ai#8076 lets a full read save on
+  its way. A start of that fold
   then reads only the later events. It compares every document with the picture first,
   since another build wrote them. One that differs or is
   missing, and that no later event gives, still makes that start read everything.

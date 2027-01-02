@@ -204,6 +204,9 @@ async fn take_over(
             let reason = single_line(&reason, tuning.escalation_bytes);
             let mut intent = Intent::at_head(head, pr, "park", None, reason);
             intent.waits = e.wait();
+            if intent.waits.is_none() {
+                intent.rule_frees = Some(pool.rule_frees(&worker, class, &e));
+            }
             intent
         }
     })
@@ -993,13 +996,11 @@ impl Handling<'_> {
             } else if let Some(class) = j.row.work.class {
                 take_over(by, &j.row, (&pin.head, pr, class), &pool, fault, &tuning).await?
             } else {
-                Intent::at_head(
-                    &pin.head,
-                    pr,
-                    "park",
-                    None,
-                    "pin correction waits for task labels".into(),
-                )
+                let why = "pin correction waits for task labels".into();
+                Intent {
+                    rule_frees: Some(false),
+                    ..Intent::at_head(&pin.head, pr, "park", None, why)
+                }
             };
             intent.rule = Some(pin::RULE.into());
             if intent.action == "sendback" {

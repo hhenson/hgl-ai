@@ -3576,7 +3576,6 @@ impl Executor for Ssh {
         target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> super::Collected {
-        let dest = target.dir;
         let mut out = super::Collected::default();
         for p in patterns {
             let p = expand_vars(p, env).replace('\\', "/");
@@ -3601,6 +3600,7 @@ impl Executor for Ssh {
             let Some((dir, pat)) = full.rsplit_once('/') else {
                 continue;
             };
+            let dest = &target.place(dir);
             let listed = loop {
                 let why = match self.exec(&self.dialect.list(dir, pat), SHORT) {
                     // Any other code is that of a directory that is not there.

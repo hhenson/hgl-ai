@@ -420,8 +420,9 @@ pub(super) async fn start(
         opts.file.clone(),
         &state.repositories,
         &shown,
+        opts.played_command.clone(),
     );
-    let claims = claims::Claims::new(&opts, &shown, listed);
+    let claims = claims::Claims::new(&bus, &opts, &shown, listed);
     let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
@@ -1078,6 +1079,7 @@ impl Bridge {
         }
         self.reconcile_bound(current && !self.state.stopped, leases)
             .await?;
+        self.claims.ask_holders(&self.bus);
         self.list_unread();
         Ok(())
     }

@@ -249,3 +249,64 @@ fn the_units_of_the_staged_agent_are_known_with_their_programs() {
     assert_eq!(rolled_here(&host, &settings).unwrap(), wanted);
     assert!(way_to_roll("lander").contains("deploy override roll lander@"));
 }
+
+#[test]
+fn a_refused_manifest_or_artifact_is_named_with_what_is_wrong() {
+    use crate::refusal::tests::why;
+    let (version, sha256) = ("a".repeat(40), "b".repeat(64));
+    let policy = Policy {
+        path: "rules/unit.toml".into(),
+        sha256,
+    };
+    let files = BTreeMap::from([("rules/unit.toml".to_owned(), policy)]);
+    let versions = BTreeMap::from([(version.clone(), files)]);
+    assert_eq!(
+        why(manifest_inputs(&versions)),
+        "absolute path required: rules/unit.toml"
+    );
+
+    let dir = OwnedDir::new("archive").unwrap();
+    let host = hub(&dir);
+    let mut settings = Settings::default();
+    let archive = host.base.join(MANIFESTS);
+    private_dir(&archive).unwrap();
+    let version = archive.join(version);
+    private_dir(&version).unwrap();
+    host.check_manifests(&settings).unwrap();
+    fs::set_permissions(&version, fs::Permissions::from_mode(0o770)).unwrap();
+    let said = format!(
+        "unsafe manifest archive entry {at}: unsafe directory {at}: its mode 0770 lets others \
+         write it",
+        at = version.display()
+    );
+    assert_eq!(why(host.check_manifests(&settings)), said);
+    // Doctor shows the cause too.
+    let row = crate::doctor::manifests_row(host.check_manifests(&settings));
+    assert_eq!(row.detail, said);
+
+    let path = host.base.join("services/rules.toml");
+    fs::write(&path, "new").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let pin = |text: &str| Pin {
+        sha: digest(text.as_bytes()),
+        executable: false,
+        next: None,
+    };
+    let key = path.strip_prefix(&host.home).unwrap().to_str().unwrap();
+    settings.files.insert(key.into(), pin("new"));
+    let check = || verify(&host.managed, &host.base, &host.home, &settings);
+    check().unwrap();
+    fs::write(&path, "other").unwrap();
+    assert_eq!(
+        why(check()),
+        format!("staged artifact drift: {}", path.display())
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(
+        why(check()),
+        format!(
+            "unsafe managed file {}: its mode is 0640, not 0600",
+            path.display()
+        )
+    );
+}

@@ -197,10 +197,10 @@ pub(super) fn read_stage(stage: &Path) -> Result<(Stage, String)> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(stage)?;
-    let bytes = files::read_private(file, 65536)?;
-    let stage: Stage = toml::from_str(std::str::from_utf8(&bytes)?)
-        .map_err(|_| anyhow::anyhow!("invalid stage"))?;
+        .open(stage)
+        .with_context(|| format!("cannot open {}", stage.display()))?;
+    let bytes = files::read_private(file, stage, 65536)?;
+    let stage = crate::refusal::parsed(std::str::from_utf8(&bytes)?, "invalid stage", stage)?;
     Ok((stage, digest(&bytes)))
 }
 
@@ -259,6 +259,34 @@ mod tests {
         step_pool_gib = 32
     "#;
     const V2: &str = "[builder]\nconcurrency=3\nstep_memory_gib=40\nsecret='PRIVATE'";
+
+    /// Neither form of the command's failure shows a value of the stage.
+    #[test]
+    fn a_malformed_stage_is_named_with_the_cause() {
+        use crate::refusal::tests::{file, place};
+        let (_dir, root, _) = place();
+        let path = root.join("stage.toml");
+        let at = path.display();
+        for (text, fault) in [
+            (
+                format!("intermittent_hosts = 's3cret'\n{STAGE}"),
+                "a value of the wrong type, in `intermittent_hosts`",
+            ),
+            (
+                "host = 1\nhost = 's3cret'\n".into(),
+                "duplicate key at line 2, column 1",
+            ),
+        ] {
+            file(&path, &text, 0o600);
+            let e = read_stage(&path).err().expect("not refused");
+            let said = format!("invalid stage {at}: {fault}");
+            assert_eq!(crate::failure(&e, false), format!("Error: {said}"));
+            let json: serde_json::Value = serde_json::from_str(&crate::failure(&e, true)).unwrap();
+            assert_eq!(json["error"], said);
+        }
+        file(&path, STAGE, 0o600);
+        read_stage(&path).unwrap();
+    }
 
     #[test]
     fn fixed_shares_include_scratch_once_and_leave_headroom() {

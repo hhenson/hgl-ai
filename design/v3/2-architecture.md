@@ -31,7 +31,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | **V3. Units meet only at contracts.** | A contract is a message, a document, a command or a file, with a schema and examples. No unit links another unit's code. |
 | **V4. Code has one home.** | What one unit needs lives in that unit. What two or more need lives once, in a library that lists its users. A unit or a library builds against the contracts and the libraries that list it, by path in its own tree, and against nothing else of ours. A library owns no fact: no contract, no hub identity, no process, no settings file. |
 | **V5. A contract grows, it does not change.** | Inside a major version a contract only gains optional parts, and a reader ignores what it does not know. A break is a new major version, served beside the old one until the last reader has moved. |
-| **V6. One change, one unit.** | A feature is a list of changes, one for each unit it affects, in dependency order. No change crosses units. |
+| **V6. One change, one unit.** | A feature is a list of changes, one for each unit it affects, in dependency order. No change crosses units. A change of a unit or a library may also add or remove its own name in the list of users of a library that it starts or stops using. |
 | **V7. A unit's gate builds and tests that unit only.** | On the platforms that unit runs on, against the contracts and not against other units' code. |
 | **V8. A unit deploys alone.** | Its version is rolled out and only it restarts. |
 | **V9. Fleet rules are data.** | What the owner adjusts lives in one rules document on the hub and changes by one command. No unit keeps a fleet rule in its code or in a host file. |
@@ -164,6 +164,7 @@ flowchart BT
 That is the whole build-time graph (V4).
 The kit is the library whose list is every unit.
 A library may list another library as a user, and never in a circle.
+The gate of a library follows its users to the end: the library, each user that it lists, and for a listed library its users too.
 
 ## The units
 

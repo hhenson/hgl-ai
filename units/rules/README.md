@@ -119,9 +119,12 @@ Set `lander.figures.FIELD` to an integer within the limits of `doc.rules.v2`, su
 train. It applies to the whole service. The owner and the operator may set it, and null
 removes that figure alone. An unknown field is refused by name.
 
-The key of a `builder` figure is a host name (`build-1`, not `build_1`).
+The key of a `builder` figure is a host name (`build-1`, not `build_1`). Where a
+figure is by host then repository, such as `builder.cargo_incremental`, the second key
+is a repository name.
 Edits and reverts may not add or change another key. A stored one can be
-removed and blocks no other edit.
+removed and blocks no other edit. A write of the whole section removes an invalid
+repository of `builder.test_slots`.
 
 Set `roles.cargo_build_jobs.HOST` for Cargo jobs or
 `roles.rust_test_threads.HOST` for Rust test threads in an implementor's turn.
@@ -143,6 +146,11 @@ be corrected or removed and blocks no other edit, hold expiry or recovery.
 one of them still has cannot be taken out of `repos`. Edits and reverts check a
 list when it changes, and a pair when either of its lists does. A stored document
 that breaks one of these blocks no other edit, hold expiry or recovery.
+
+`stall_limits.hub_store_critical_percent` is above `stall_limits.hub_store_percent`. A
+row that is absent counts with its default, 90 and 70. Edits and reverts check the pair
+when either row changes. A stored pair in another order blocks no other edit, hold
+expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows

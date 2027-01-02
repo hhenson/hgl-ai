@@ -29,7 +29,7 @@ mod order;
 #[allow(unused_imports)]
 use mains::*;
 #[allow(unused_imports)]
-pub(super) use mains::{MainWrite, main_key, newest_main};
+pub(super) use mains::{MainWrite, main_key, newest_main, tips};
 #[allow(unused_imports)]
 pub(super) use offers::review_claim_offers;
 #[allow(unused_imports)]
@@ -207,6 +207,64 @@ enum Slot {
 }
 
 impl Row {
+    /// The pull request whose review is out, and its reviewer, if the route goes by
+    /// nothing but `still::Inputs` and that reviewer's account: nothing else is to be
+    /// sent, and it waits for no time and for no other document.
+    pub(super) fn review_rests(&self) -> Option<(u64, &Worker, &Binding)> {
+        let Routing {
+            group: None,
+            pin: None,
+            review: Some(order),
+            alert: None,
+            last_review: _,
+            signoff,
+            sendback: None,
+            repeated,
+            repeated_in: _,
+            disputes,
+            review_short: None,
+            waiting: None,
+            blocked: None,
+            unbound: None,
+            land: None,
+            read: None,
+            architect_rounds: _,
+            quota: None,
+            pass: None,
+            landed: None,
+            tested: _,
+        } = &*self.routing
+        else {
+            return None;
+        };
+        let out = order.sent
+            && order.intent.action == "review"
+            && signoff.as_ref().is_none_or(|o| o.sent)
+            && repeated.is_empty()
+            && disputes.is_empty();
+        let more = self.work.ended
+            || self.closing.replay.is_some()
+            || self.review.writers.waiting_for().is_some()
+            || self.pending.is_some()
+            || self.deferred.is_some()
+            || self.awaits.is_some()
+            || self.renewal.is_some()
+            || self.short.is_some()
+            || self.followed
+            || !self.questions.is_empty()
+            || !self.waits.settled()
+            || !self.unserved.is_empty()
+            || !self.reports.is_empty()
+            || !self.reruns.is_empty()
+            || !self.unjudged.is_empty()
+            || self.spent.is_some()
+            || self.unbuilt.is_some()
+            || self.unassigned.as_ref().is_some_and(|u| !u.told)
+            || self.stepped.as_ref().is_some_and(step::Stepped::open);
+        let (worker, binding) = order.intent.reviewer.as_ref()?;
+        (out && !more).then_some((order.intent.pr, worker, binding))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn review_offer(
         &self,
@@ -385,6 +443,16 @@ impl Routing {
                 .any(|o| !o.sent || o.intent.missing.is_some())
     }
 
+    /// Whether a rule about places, holds or the pause can change what a sent park
+    /// without a wait says. No end can. One of an earlier version does not say, and is
+    /// looked at once.
+    pub(super) fn waits_for_a_rule(&self) -> bool {
+        self.sendback.as_ref().is_some_and(|o| {
+            let i = &o.intent;
+            i.action == "park" && i.waits.is_none() && i.rule_frees != Some(false)
+        })
+    }
+
     fn slot(&mut self, slot: Slot) -> Option<&mut Order> {
         match slot {
             Slot::Alert => self.alert.as_deref_mut(),
@@ -465,6 +533,7 @@ impl Intent {
             whole: String::new(),
             missing: None,
             waits: None,
+            rule_frees: None,
             reviewer: None,
             needs_effort: None,
             rule: None,
@@ -1057,6 +1126,16 @@ impl Handling<'_> {
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+        self.route_whole(hub, task, trigger).await.map(drop)
+    }
+
+    /// The same. False: something of it is tried again later.
+    pub(super) async fn route_whole(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+    ) -> Result<bool> {
         let routed = async {
             loop {
                 match self.boxed_routed(hub, task, trigger).await {
@@ -1071,11 +1150,16 @@ impl Handling<'_> {
             Ok(later) => later,
             // What was asked is saved. The rest of the route follows once the
             // bind has an outcome.
-            Err(e) => return self.bind_later(hub, task, trigger, e).await,
+            Err(e) => {
+                self.bind_later(hub, task, trigger, e).await?;
+                return Ok(false);
+            }
         };
+        let whole = later.is_none();
         boxed(|| self.settle_wait(hub, task, trigger)).await?;
         crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
-        self.bind_over(hub, task).await
+        self.bind_over(hub, task).await?;
+        Ok(whole)
     }
 
     /// Look whether a question to the owner holds the task now.
@@ -1273,7 +1357,7 @@ impl Handling<'_> {
             rev = j.save(hub, Some(rev)).await?;
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
-        let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
+        let rules = rules_of(&rules_doc)?;
         if held && !passes && rules.flow.is_null() && rules.waivers.is_null() {
             return Ok(ControlFlow::Break(None));
         }
@@ -1935,6 +2019,15 @@ impl Handling<'_> {
                     && order.intent.needs_effort != Some(needs)
                 {
                     order.intent.needs_effort = Some(needs);
+                    rev = j.save(hub, Some(rev)).await?;
+                }
+                // What holds a park can change with no other decision.
+                if slot == Slot::Sendback
+                    && let Some(frees) = want.as_ref().and_then(|i| i.rule_frees)
+                    && let Some(order) = j.row.routing.sendback.as_mut()
+                    && order.intent.rule_frees != Some(frees)
+                {
+                    order.intent.rule_frees = Some(frees);
                     rev = j.save(hub, Some(rev)).await?;
                 }
                 continue;

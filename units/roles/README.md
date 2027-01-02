@@ -33,7 +33,15 @@ The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,
 goes to `tree make` as it came, for a reviewer and a control seat too.
 An account-local task lock covers both commands so a concurrent retry
-cannot release the active turn's claim. Beside it is a second lock that
+cannot release the active turn's claim.
+A turn that only reads has locks of its own in place of the task's (#8157), also where tree gives it the task's tree:
+`HOST=REPO=ISSUE=read-ROLE` for a reviewer, `HOST=REPO=ISSUE=read-topic-NAME` for a control seat's topic.
+So it and the author's turn run at once on one host, and two turns of one seat do not.
+Before `tree make` it puts its turn's ID alone into its claim lock, for the bridge (units/bridge/README.md, `claims.rs`).
+It ends what is left of its own run before it checks that the checkout is as it was, and keeps the tree if it cannot.
+A writer that needs the tree which a reader has waits by tree's claim.
+A reviewer's close takes the task's locks and its own.
+Beside the claim lock is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
@@ -1158,6 +1166,25 @@ rules and the note. The turn has the relay's row of the controller but for
 `req.coordinator.again`, which is refused: there is no escalation. `note send` is refused
 too. The run's last words are the finding, the `summary` of the turn's record. A run that
 ends well without one fails the turn.
+
+## A seat's place
+
+A controller's turn without a topic takes one `note.place.v1` from the coordinator
+(#8585, `src/place.rs`): another standing seat moved to another account, waits for room, or
+has room again. `to` names the controller's seat, and the note's ID is `note-` and that of
+its `event`. Anything else is refused, as is a text over the contract's 1024 characters.
+
+It runs as the turn for a failure of main does, with the same commands. The prompt has
+`skills/place.md`: most such notes need no act, and the turn then ends with one line. A run
+without last words does not fail the turn.
+
+## A note of an unknown kind
+
+A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model and
+takes no tree (#8585, `src/unknown.rs`). The result is `blocked`, and its `why` names the
+kind. The turn has ended, so the bridge settles the note and does not give it again. The
+deputy's is `clean` with the same `why`: after a first turn that is `blocked` and published
+nothing, the bridge would run its note once more.
 
 ## The owner's words to a control seat
 
