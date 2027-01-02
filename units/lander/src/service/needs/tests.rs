@@ -39,6 +39,54 @@ fn review_doc(toml_text: &str) -> Result<Value> {
     Ok(json!({ "review": review }))
 }
 
+fn open_policy() -> Result<Value> {
+    review_doc(
+        r#"
+[[rule]]
+id = "default"
+[[rule.path]]
+id = "only"
+[[rule.path.stage]]
+id = "first"
+reviewer = { family = ["gpt"] }
+proof = ["bridge"]
+main = "current"
+family_not_in = ["authors"]
+"#,
+    )
+}
+
+struct Harness {
+    hub: MemoryHub,
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    own: Arc<hgl_ai_kit::hub::memory::MemoryClient>,
+    _dir: tempfile::TempDir,
+    lander: Arc<Lander>,
+    ctx: Ctx,
+    front: Front,
+}
+
+async fn harness() -> Result<Harness> {
+    let (hub, clock) = MemoryHub::scripted();
+    let own = Arc::new(hub.connect("lander"));
+    let (_dir, live) = live_settings()?;
+    let lander = Lander::open(own.clone(), Box::new(NoSite), live).await?;
+    let ctx = Ctx {
+        unit: "lander".into(),
+        hub: own.clone(),
+    };
+    let front = Front(lander.clone());
+    Ok(Harness {
+        hub,
+        clock,
+        own,
+        _dir,
+        lander,
+        ctx,
+        front,
+    })
+}
+
 /// Write `doc.rules.rules` so that `value` lands at exact revision `target`.
 async fn publish_rules_at(hub: &MemoryHub, target: u64, value: Value) -> Result<Revision> {
     assert!(target >= 1);
@@ -56,76 +104,46 @@ async fn publish_rules_at(hub: &MemoryHub, target: u64, value: Value) -> Result<
     Ok(rev)
 }
 
+impl Harness {
+    async fn ask_readonly(&self, request: &Value) -> Result<(Reply, Value)> {
+        let stored = self.hub.stored().len();
+        let writes = self.hub.writes().len();
+        let msg = message(request)?;
+        let reply = self.front.request(&self.ctx, &msg).await;
+        let body = reply.body(&msg.env.id);
+        assert!(schema::accepts("needs-answer.v1", &body), "{body}");
+        assert_eq!(self.hub.stored().len(), stored);
+        assert_eq!(self.hub.writes().len(), writes);
+        assert!(self.lander.repos.lock().unwrap().is_empty());
+        assert!(self.lander.leases.lock().unwrap().is_empty());
+        Ok((reply, body))
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn contract_examples_match_published_answers_and_write_nothing() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
-    let own = Arc::new(hub.connect("lander"));
-    let (_dir, live) = live_settings()?;
-    let lander = Lander::open(own.clone(), Box::new(NoSite), live).await?;
-    let ctx = Ctx {
-        unit: "lander".into(),
-        hub: own,
-    };
-    let front = Front(lander.clone());
+    let h = harness().await?;
 
     // 1. Retained rules revision 42 unavailable -> exact refused example.
     let unknown_req = fixture!("lander/req.lander.needs.v1.examples/ok/unknown-labels-and-risk");
     assert!(schema::accepts("req.lander.needs.v1", &unknown_req["body"]));
-    let stored_before = hub.stored().len();
-    let writes_before = hub.writes().len();
-    let msg = message(&unknown_req)?;
-    let reply = front.request(&ctx, &msg).await;
+    let (reply, body) = h.ask_readonly(&unknown_req).await?;
     assert_eq!(reply.state, Said::Refused, "{reply:?}");
-    let body = reply.body(&msg.env.id);
-    assert!(schema::accepts("needs-answer.v1", &body), "{body}");
     assert_eq!(body, fixture!("lander/needs-answer.v1.examples/ok/refused"));
-    assert_eq!(hub.stored().len(), stored_before);
-    assert_eq!(hub.writes().len(), writes_before);
 
     // 2. Known facts -> exact open example at revision 42.
-    let open_policy = review_doc(
-        r#"
-[[rule]]
-id = "default"
-[[rule.path]]
-id = "only"
-[[rule.path.stage]]
-id = "first"
-reviewer = { family = ["gpt"] }
-proof = ["bridge"]
-main = "current"
-family_not_in = ["authors"]
-"#,
-    )?;
-    publish_rules_at(&hub, 42, open_policy).await?;
+    publish_rules_at(&h.hub, 42, open_policy()?).await?;
     let forecast_req = fixture!("lander/req.lander.needs.v1.examples/ok/forecast");
     assert!(schema::accepts(
         "req.lander.needs.v1",
         &forecast_req["body"]
     ));
-    let stored_before = hub.stored().len();
-    let writes_before = hub.writes().len();
-    let msg = message(&forecast_req)?;
-    let reply = front.request(&ctx, &msg).await;
+    let (reply, body) = h.ask_readonly(&forecast_req).await?;
     assert_eq!(reply.state, Said::Done, "{reply:?}");
-    let body = reply.body(&msg.env.id);
-    assert!(schema::accepts("needs-answer.v1", &body), "{body}");
     assert_eq!(body, fixture!("lander/needs-answer.v1.examples/ok/open"));
-    assert_eq!(hub.stored().len(), stored_before);
-    assert_eq!(hub.writes().len(), writes_before);
-    assert!(lander.repos.lock().unwrap().is_empty());
-    assert!(lander.leases.lock().unwrap().is_empty());
 
     // 3. Unknown authors, labels and risk -> exact uncertain example at revision 42.
-    let (hub, _) = MemoryHub::scripted();
-    let own = Arc::new(hub.connect("lander"));
-    let (_dir, live) = live_settings()?;
-    let lander = Lander::open(own.clone(), Box::new(NoSite), live).await?;
-    let ctx = Ctx {
-        unit: "lander".into(),
-        hub: own,
-    };
-    let front = Front(lander.clone());
+    let h = harness().await?;
     let uncertain_policy = review_doc(
         r#"
 [[rule]]
@@ -142,38 +160,20 @@ family_not_in = ["authors", "signers"]
 seat_not_in = ["contributors"]
 "#,
     )?;
-    publish_rules_at(&hub, 42, uncertain_policy).await?;
-    let stored_before = hub.stored().len();
-    let writes_before = hub.writes().len();
-    let msg = message(&unknown_req)?;
-    let reply = front.request(&ctx, &msg).await;
+    publish_rules_at(&h.hub, 42, uncertain_policy).await?;
+    let (reply, body) = h.ask_readonly(&unknown_req).await?;
     assert_eq!(reply.state, Said::Done, "{reply:?}");
-    let body = reply.body(&msg.env.id);
-    assert!(schema::accepts("needs-answer.v1", &body), "{body}");
     assert_eq!(
         body,
         fixture!("lander/needs-answer.v1.examples/ok/uncertain")
     );
-    assert_eq!(hub.stored().len(), stored_before);
-    assert_eq!(hub.writes().len(), writes_before);
-    assert!(lander.repos.lock().unwrap().is_empty());
-    assert!(lander.leases.lock().unwrap().is_empty());
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn bad_requests_foreign_senders_invalid_rules_and_stopping_are_refused() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
-    let own = Arc::new(hub.connect("lander"));
-    let (_dir, live) = live_settings()?;
-    let lander = Lander::open(own.clone(), Box::new(NoSite), live).await?;
-    let ctx = Ctx {
-        unit: "lander".into(),
-        hub: own,
-    };
-    let front = Front(lander.clone());
-    let good_policy = review_doc(DEC14)?;
-    publish_rules_at(&hub, 42, good_policy).await?;
+    let h = harness().await?;
+    publish_rules_at(&h.hub, 42, review_doc(DEC14)?).await?;
 
     let valid = fixture!("lander/req.lander.needs.v1.examples/ok/forecast");
     let mut foreign = valid.clone();
@@ -183,8 +183,8 @@ async fn bad_requests_foreign_senders_invalid_rules_and_stopping_are_refused() -
     let mut zero_rules = valid.clone();
     zero_rules["body"]["rules"] = json!(0);
 
-    let stored_before = hub.stored().len();
-    let writes_before = hub.writes().len();
+    let stored_before = h.hub.stored().len();
+    let writes_before = h.hub.writes().len();
     for bad in [
         foreign,
         wrong_version,
@@ -195,21 +195,21 @@ async fn bad_requests_foreign_senders_invalid_rules_and_stopping_are_refused() -
         fixture!("lander/req.lander.needs.v1.examples/bad/risk-unknown"),
     ] {
         let msg = message(&bad)?;
-        let reply = front.request(&ctx, &msg).await;
+        let reply = h.front.request(&h.ctx, &msg).await;
         assert_eq!(reply.state, Said::Refused, "{bad}");
         let body = reply.body(&msg.env.id);
         assert!(schema::accepts("needs-answer.v1", &body), "{body}");
     }
 
     // Invalid policy rows at a retained revision refuse the request.
-    let writer = hub.connect("rules");
+    let writer = h.hub.connect("rules");
     let bad_rev = writer
         .doc_update(PolicyDoc::RULES, json!({ "review": {} }), Revision(42))
         .await?;
     let mut asks_bad = valid.clone();
     asks_bad["body"]["rules"] = json!(bad_rev.0);
     let msg = message(&asks_bad)?;
-    let reply = front.request(&ctx, &msg).await;
+    let reply = h.front.request(&h.ctx, &msg).await;
     assert_eq!(reply.state, Said::Refused, "{reply:?}");
     assert!(
         schema::accepts("needs-answer.v1", &reply.body(&msg.env.id)),
@@ -217,33 +217,25 @@ async fn bad_requests_foreign_senders_invalid_rules_and_stopping_are_refused() -
     );
 
     // Stopping lander refuses without touching the hub.
-    lander.stopping.store(true, Ordering::Relaxed);
+    h.lander.stopping.store(true, Ordering::Relaxed);
     let msg = message(&valid)?;
-    let reply = front.request(&ctx, &msg).await;
+    let reply = h.front.request(&h.ctx, &msg).await;
     assert_eq!(reply.state, Said::Refused);
     assert_eq!(reply.reason.as_deref(), Some("this lander is stopping"));
     assert!(schema::accepts("needs-answer.v1", &reply.body(&msg.env.id)));
 
     // Only the one explicit test update to bad_rev was written.
-    assert_eq!(hub.stored().len(), stored_before);
-    assert_eq!(hub.writes().len(), writes_before + 1);
-    assert!(lander.repos.lock().unwrap().is_empty());
-    assert!(lander.leases.lock().unwrap().is_empty());
+    assert_eq!(h.hub.stored().len(), stored_before);
+    assert_eq!(h.hub.writes().len(), writes_before + 1);
+    assert!(h.lander.repos.lock().unwrap().is_empty());
+    assert!(h.lander.leases.lock().unwrap().is_empty());
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn forecast_uses_requested_revision_handles_uncertainty_and_ignores_train_main() -> Result<()>
 {
-    let (hub, _) = MemoryHub::scripted();
-    let own = Arc::new(hub.connect("lander"));
-    let (_dir, live) = live_settings()?;
-    let lander = Lander::open(own.clone(), Box::new(NoSite), live).await?;
-    let ctx = Ctx {
-        unit: "lander".into(),
-        hub: own,
-    };
-    let front = Front(lander.clone());
+    let h = harness().await?;
 
     let policy_r1 = review_doc(
         r#"
@@ -295,7 +287,7 @@ proof = ["bridge"]
 main = "any"
 "#,
     )?;
-    let writer = hub.connect("rules");
+    let writer = h.hub.connect("rules");
     let r1 = writer.doc_create(PolicyDoc::RULES, policy_r1).await?;
     // Publish a newer revision r2 with a completely different rule that matches nothing.
     let policy_r2 = review_doc(
@@ -315,13 +307,13 @@ main = "any"
 
     let mut req = fixture!("lander/req.lander.needs.v1.examples/ok/unknown-labels-and-risk");
     req["body"]["rules"] = json!(r1.0);
-    let stored_before = hub.stored().len();
-    let writes_before = hub.writes().len();
+    let stored_before = h.hub.stored().len();
+    let writes_before = h.hub.writes().len();
 
     // At r1: `other-repo` is false (skipped), `labelled` is uncertain (labels=null),
     // `risk-unknown-ok` matches certainly (risk accepts "unknown"), `after-match` is not included.
     let msg = message(&req)?;
-    let reply = front.request(&ctx, &msg).await;
+    let reply = h.front.request(&h.ctx, &msg).await;
     assert_eq!(reply.state, Said::Done, "{reply:?}");
     let body = reply.body(&msg.env.id);
     assert!(schema::accepts("needs-answer.v1", &body), "{body}");
@@ -353,13 +345,13 @@ main = "any"
     // At r2: no rule can apply -> open is empty.
     req["body"]["rules"] = json!(r2.0);
     let msg = message(&req)?;
-    let reply = front.request(&ctx, &msg).await;
+    let reply = h.front.request(&h.ctx, &msg).await;
     assert_eq!(reply.state, Said::Done, "{reply:?}");
     let body = reply.body(&msg.env.id);
     assert!(schema::accepts("needs-answer.v1", &body), "{body}");
     assert_eq!(reply.value.unwrap(), json!({"rules": r2.0, "open": []}));
-    assert_eq!(hub.stored().len(), stored_before);
-    assert_eq!(hub.writes().len(), writes_before);
+    assert_eq!(h.hub.stored().len(), stored_before);
+    assert_eq!(h.hub.writes().len(), writes_before);
 
     // Updating past KV history evicts r1 -> refused with matching reason.
     let mut rev = r2;
@@ -368,11 +360,11 @@ main = "any"
             .doc_update(PolicyDoc::RULES, json!({ "review": {} }), rev)
             .await?;
     }
-    let stored_after_updates = hub.stored().len();
-    let writes_after_updates = hub.writes().len();
+    let stored_after_updates = h.hub.stored().len();
+    let writes_after_updates = h.hub.writes().len();
     req["body"]["rules"] = json!(r1.0);
     let msg = message(&req)?;
-    let reply = front.request(&ctx, &msg).await;
+    let reply = h.front.request(&h.ctx, &msg).await;
     assert_eq!(reply.state, Said::Refused);
     assert_eq!(
         reply.reason.as_deref(),
@@ -381,10 +373,10 @@ main = "any"
     assert!(schema::accepts("needs-answer.v1", &reply.body(&msg.env.id)));
 
     // Hub read refusal also returns the unavailable reason without leaking details.
-    hub.reads("lander", &[]);
+    h.hub.reads("lander", &[]);
     req["body"]["rules"] = json!(rev.0);
     let msg = message(&req)?;
-    let reply = front.request(&ctx, &msg).await;
+    let reply = h.front.request(&h.ctx, &msg).await;
     assert_eq!(reply.state, Said::Refused);
     assert_eq!(
         reply.reason.as_deref(),
@@ -392,60 +384,45 @@ main = "any"
     );
     assert!(schema::accepts("needs-answer.v1", &reply.body(&msg.env.id)));
 
-    assert_eq!(hub.stored().len(), stored_after_updates);
-    assert_eq!(hub.writes().len(), writes_after_updates);
+    assert_eq!(h.hub.stored().len(), stored_after_updates);
+    assert_eq!(h.hub.writes().len(), writes_after_updates);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn service_handles_req_lander_needs_read_only_even_on_redelivery() -> Result<()> {
-    let (hub, clock) = MemoryHub::scripted();
-    let own = Arc::new(hub.connect("lander"));
-    let (_dir, live) = live_settings()?;
-    let lander = Lander::open(own.clone(), Box::new(NoSite), live).await?;
-    let policy = review_doc(
-        r#"
-[[rule]]
-id = "default"
-[[rule.path]]
-id = "only"
-[[rule.path.stage]]
-id = "first"
-reviewer = { family = ["gpt"] }
-proof = ["bridge"]
-main = "current"
-family_not_in = ["authors"]
-"#,
-    )?;
-    publish_rules_at(&hub, 42, policy).await?;
+    let h = harness().await?;
+    publish_rules_at(&h.hub, 42, open_policy()?).await?;
 
-    let service = Service::new("lander", "test", own).boot(clock.now(), None);
-    let mut running = lander.start(service).await?;
+    let service = Service::new("lander", "test", h.own).boot(h.clock.now(), None);
+    let mut running = h.lander.start(service).await?;
     // Wait for the startup `evt.lander.up` to be handled before counting writes.
-    let up = hub
+    let up = h
+        .hub
         .stored()
         .into_iter()
         .find(|m| m.subject == "evt.lander.up")
         .context("expected startup up event")?
         .place;
-    hub.until(|m| m.events(&up).contains(&Ev::Ack)).await;
+    h.hub.until(|m| m.events(&up).contains(&Ev::Ack)).await;
 
     let request = fixture!("lander/req.lander.needs.v1.examples/ok/forecast");
     let expected = fixture!("lander/needs-answer.v1.examples/ok/open");
     let reply_subject = request["env"]["reply"].as_str().unwrap().to_owned();
     let bytes = serde_json::to_vec(&request)?;
 
-    let writes_before = hub.writes().len();
+    let writes_before = h.hub.writes().len();
     for _ in 0..2 {
-        let place = hub.inject("req.lander.needs", bytes.clone());
+        let place = h.hub.inject("req.lander.needs", bytes.clone());
         running.wait(|s| s.settled.contains(&place)).await;
-        let reply = hub
+        let reply = h
+            .hub
             .take_reply(&reply_subject)
             .context("expected needs reply")?;
         assert_eq!(reply.body, expected);
     }
     // Read-only in Service: no route, dedup or state document was written on either delivery.
-    assert_eq!(hub.writes().len(), writes_before);
+    assert_eq!(h.hub.writes().len(), writes_before);
     running.stop().await?;
     Ok(())
 }
