@@ -18,8 +18,8 @@ mod tree;
 
 use super::launch::Launcher;
 use super::{
-    Cancel, CargoPaths, Checkout, Executor, FetchInputs, HostError, Out, Prep, Probe, StepRun,
-    StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
+    Cancel, CargoPaths, Checkout, Executor, FetchInputs, HostError, Out, Prep, Probe, RawOut,
+    StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
 struct SourceUse {
@@ -1966,14 +1966,20 @@ pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cance
     }
 }
 
-impl From<std::process::Output> for Out {
+impl From<std::process::Output> for RawOut {
     fn from(o: std::process::Output) -> Self {
         Self {
             ok: o.status.success(),
             code: o.status.code(),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stdout: o.stdout,
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
         }
+    }
+}
+
+impl From<std::process::Output> for Out {
+    fn from(o: std::process::Output) -> Self {
+        RawOut::from(o).into()
     }
 }
 
@@ -2144,10 +2150,14 @@ impl Executor for Local {
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        self.git_bytes(cwd, args).map(Out::from)
+    }
+
+    fn git_bytes(&self, cwd: &str, args: &[&str]) -> Result<RawOut, HostError> {
         let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        self.capture_git(&cmd, None).map(Out::from).map_err(fail)
+        self.capture_git(&cmd, None).map(RawOut::from).map_err(fail)
     }
 
     fn git_input(
