@@ -260,7 +260,7 @@ pub fn check_artifacts_total(steps: &serde_json::Value) -> anyhow::Result<bool> 
 }
 
 fn check_row_artifacts_total(row: &serde_json::Value) -> anyhow::Result<bool> {
-    let Some(total) = row.get("artifacts_total").filter(|v| !v.is_null()) else {
+    let Some(total) = row.get("artifacts_total") else {
         return Ok(false);
     };
     let total = total

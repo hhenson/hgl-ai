@@ -100,11 +100,6 @@ pub(crate) struct Rules {
     pub gate_cpu_weight: u32,
 }
 
-pub(super) fn above(peak: u64, margin: u32, least_margin: u64) -> u64 {
-    let share = peak.saturating_mul(margin.into()).div_ceil(100);
-    peak.saturating_add(share.max(least_margin))
-}
-
 impl Rules {
     /// A pool of `total` with every other figure at its default.
     pub fn of(total: u64) -> Self {
@@ -575,23 +570,12 @@ mod tests {
         assert_eq!((rules.total, rules.reserve), (RAM, 0));
         assert_eq!(rules.backfill, Duration::MAX);
         assert_eq!(
-            (
-                rules.small,
-                rules.passed,
-                above(5, rules.margin, rules.least_margin)
-            ),
-            (0, 0, 5)
+            (rules.small, rules.passed, rules.margin, rules.least_margin),
+            (0, 0, 0, 0)
         );
         assert_eq!(rules.parallel, usize::MAX);
         assert_eq!(rules.artifacts, u64::MAX);
         assert_eq!(rules.artifacts_listed, usize::MAX);
-        // The share of a large peak, and at least the set amount of a small one.
-        let usual = Rules::of(RAM);
-        assert_eq!(above(20 << 30, usual.margin, usual.least_margin), 22 << 30);
-        assert_eq!(
-            above(100 << 20, usual.margin, usual.least_margin),
-            356 << 20
-        );
         let more = Builder {
             step_peak_runs: Some(80),
             ..Default::default()

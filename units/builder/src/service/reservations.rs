@@ -260,16 +260,19 @@ impl Worker {
                 .as_array()
                 .context("missing pack inventory")?;
             let any_cut = crate::build::check_artifacts_total(&inventory["steps"])?;
-            let listed_in_summary: Vec<&str> = steps
+            let step_artifacts: Vec<&str> = steps
+                .iter()
+                .flat_map(|step| step["artifacts"].as_array().into_iter().flatten())
+                .map(|item| item.as_str().context("invalid pack inventory"))
+                .collect::<Result<Vec<_>>>()?;
+            let first_attempt_artifacts: Vec<&str> = steps
                 .iter()
                 .flat_map(|step| {
-                    step["artifacts"].as_array().into_iter().flatten().chain(
-                        step.get("first_attempt")
-                            .and_then(|f| f.get("artifacts"))
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten(),
-                    )
+                    step.get("first_attempt")
+                        .and_then(|f| f.get("artifacts"))
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
                 })
                 .map(|item| item.as_str().context("invalid pack inventory"))
                 .collect::<Result<Vec<_>>>()?;
@@ -300,14 +303,15 @@ impl Worker {
                 Ok(())
             };
             if let Some(paths) = &file_inventory {
-                for item in &listed_in_summary {
+                for item in step_artifacts.iter().chain(&first_attempt_artifacts) {
                     ensure!(paths.contains(*item), "missing pack file {item}");
                 }
                 for item in paths {
                     check_item(item, true)?;
                 }
             } else {
-                for item in &listed_in_summary {
+                // Pre-upgrade builds did not copy `first_attempt.artifacts` into the pack.
+                for item in &step_artifacts {
                     check_item(item, true)?;
                 }
             }
@@ -656,13 +660,20 @@ mod tests {
         std::fs::remove_file(dir.join("@artifacts.txt")).unwrap();
         assert!(worker.verify_pack(&h, &cut).await.is_err());
 
-        // Old uncut record without @artifacts.txt still passes.
+        // Old uncut record without @artifacts.txt still passes, even when a flaky
+        // first attempt listed artifacts that pre-upgrade packs did not copy.
+        std::fs::remove_file(dir.join("check@first/partial")).unwrap();
         let legacy = json!({
             "id": id,
             "steps": [{
                 "name": "pack",
                 "status": "pass",
-                "artifacts": ["artifacts/pack/a.json", "artifacts/pack/tests.toml"]
+                "artifacts": ["artifacts/pack/a.json", "artifacts/pack/tests.toml"],
+                "first_attempt": {
+                    "exit": 1, "reason": null, "wall_ms": 1, "log_bytes": 0,
+                    "errors": 1, "warnings": 0,
+                    "artifacts": ["artifacts/check@first/partial"]
+                }
             }]
         });
         assert!(worker.verify_pack(&h, &legacy).await.is_ok());

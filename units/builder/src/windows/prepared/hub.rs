@@ -335,11 +335,13 @@ fn same_published_steps(local: &Value, published: &Value) -> bool {
         let (Some(lo), Some(po)) = (l.as_object(), p.as_object()) else {
             return false;
         };
-        if l["name"] != p["name"]
-            || l["status"] != p["status"]
-            || l["log"] != p["log"]
-            || l.get("exit") != p.get("exit")
-        {
+        let same_other_fields = lo
+            .iter()
+            .all(|(k, v)| k == "artifacts" || k == "artifacts_total" || po.get(k) == Some(v))
+            && po
+                .iter()
+                .all(|(k, v)| k == "artifacts" || k == "artifacts_total" || lo.get(k) == Some(v));
+        if !same_other_fields {
             return false;
         }
         let (Some(la), Some(pa)) = (
@@ -349,7 +351,7 @@ fn same_published_steps(local: &Value, published: &Value) -> bool {
             return false;
         };
         match po.get("artifacts_total") {
-            None => la == pa,
+            None => lo.get("artifacts_total").is_none() && la == pa,
             Some(total) => {
                 total.as_u64() == Some(la.len() as u64)
                     && pa.len() < la.len()

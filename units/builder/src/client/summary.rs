@@ -250,6 +250,10 @@ mod tests {
         ))
         .unwrap();
         assert!(crate::build::check_artifacts_total(&bad["steps"]).is_err());
+        let null_total = serde_json::json!([
+            {"name": "pack", "status": "pass", "artifacts": ["artifacts/pack/a"], "artifacts_total": null}
+        ]);
+        assert!(crate::build::check_artifacts_total(&null_total).is_err());
     }
 
     /// hgl-ai#8916: a contracts-scale pack (6,746 files) shrinks from ~600 KB to a few KB.
