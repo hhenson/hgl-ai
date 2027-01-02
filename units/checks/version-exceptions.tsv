@@ -1,4 +1,4 @@
 # Ids that may stand in more than two versions across all `unit.toml` (`checks units`,
 # `version-limit`; contracts/README.md, "When a version goes"). Separated by tabs: the id
 # without its version, every version it may have, and the ruling.
-evt.watcher.stall	v2,v4,v6,v9,v10	the rulings on hgl-ai#8414 (q-0b1599e3) and hgl-ai#8972 (q-f28b83f2); v4 and v6 go from this row with hgl-ai#8970, the row itself with hgl-ai#8518
+evt.watcher.stall	v2,v9,v10	the rulings on hgl-ai#8414 (q-0b1599e3) and hgl-ai#8972 (q-f28b83f2); the row goes with hgl-ai#8518

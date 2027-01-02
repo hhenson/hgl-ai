@@ -163,7 +163,7 @@ pub(crate) struct HelperAsk {
 }
 
 pub(crate) enum Fact {
-    Rules,
+    Rules(Vec<String>),
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
@@ -245,7 +245,7 @@ impl Fact {
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::HelperAsked(a) => Some(&a.task),
-            Self::Rules
+            Self::Rules(_)
             | Self::Limited(_)
             | Self::Allowance
             | Self::Reading(_)
@@ -486,7 +486,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && b["revision"].as_u64().is_some_and(|r| r > 0),
                 "invalid rules event"
             );
-            Ok(Fact::Rules)
+            let keys: Vec<String> = serde_json::from_value(b["keys"].clone())?;
+            Ok(Fact::Rules(keys))
         }
         ("evt.lander.status" | "evt.lander.override", 1) => {
             Ok(crate::lander::read(m)?.map_or(Fact::Other, Fact::Lander))

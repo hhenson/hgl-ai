@@ -1,7 +1,7 @@
 use super::*;
 
 impl Row {
-    pub(super) fn new(task: &Task) -> Self {
+    pub(crate) fn new(task: &Task) -> Self {
         Self {
             task: task.clone(),
             work: Work::default(),
@@ -314,5 +314,24 @@ impl Row {
 
     pub(super) fn key(task: &Task) -> String {
         format!("doc.coordinator.task.{}", task.key())
+    }
+
+    /// Pull request number of an open land step for the current visit, if any.
+    pub(crate) fn open_land(&self) -> Option<u64> {
+        let visit = self.review.visit()?;
+        let land = self.routing.land.as_deref()?;
+        (land.open() && land.covers(&visit)).then(|| land.pr())
+    }
+
+    /// EVT place that the task's timeline must fold through before routing.
+    pub(crate) fn awaits_timeline(&self) -> Option<u64> {
+        (self.review.step.is_some() && !self.work.ended)
+            .then(|| self.review.writers.waiting_for())
+            .flatten()
+    }
+
+    /// First sent, unanswered routing order and the seat that owes it.
+    pub(crate) fn unanswered_order(&self) -> Option<(&'static str, String, Seat)> {
+        self.routing_unanswered_order()
     }
 }

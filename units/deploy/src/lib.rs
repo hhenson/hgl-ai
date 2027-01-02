@@ -7,6 +7,7 @@
 
 mod admit;
 pub mod agent;
+pub mod conclusion;
 mod end;
 mod files;
 pub mod flight;
@@ -37,6 +38,7 @@ pub mod upgrade;
 mod ways;
 pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
+pub use conclusion::{HostConclusion, RollState, UnitConclusion};
 pub use held::{Hold, Would};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
@@ -151,6 +153,16 @@ async fn ask_with_id(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<(Strin
 
 // The contracts that this program was built with, and the IDs in `common` that every
 // unit shares.
+fn has_summary_steps(id: &str) -> bool {
+    id == "summary.v1"
+        || id.starts_with("doc.builder.build.")
+        || id.starts_with("evt.builder.built.")
+        || id.starts_with("evt.builder.not_run.")
+        || id.starts_with("doc.tester.run.")
+        || id.starts_with("evt.tester.verdict.")
+        || id.starts_with("evt.tester.not_run.")
+}
+
 pub struct Schemas(std::sync::Mutex<Contracts>, Set<String>);
 impl Schemas {
     pub fn built() -> Result<Self> {
@@ -170,6 +182,9 @@ impl Schemas {
     pub fn check(&self, id: &str, v: &Value) -> Result<()> {
         let errors = self.0.lock().unwrap().check_value(id, v);
         ensure!(errors.is_empty(), "invalid {id}");
+        if has_summary_steps(id) {
+            local::validate_artifacts_total(v)?;
+        }
         Ok(())
     }
     async fn doc(&self, h: &dyn Hub, name: &str, id: &str) -> Result<hgl_ai_kit::Doc> {

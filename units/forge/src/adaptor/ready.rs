@@ -14,6 +14,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
+mod branch;
 mod claims;
 pub(super) mod closing;
 mod life;
@@ -213,6 +214,10 @@ impl Intent {
                 Err(_) => return Err(hub_away()),
             }
         }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.unsent || self.pr.is_some() || self.created.is_some()
     }
 
     fn is_lost(&self) -> bool {
@@ -1105,6 +1110,12 @@ async fn publish(
         let saved = hub.doc_update(&key, json!(intent), *revision).await;
         *revision = saved.map_err(|_| hub_away())?;
     }
+    if let Some((intent, _)) = saved.as_ref()
+        && intent.repository == full
+        && intent.issue == issue
+    {
+        branch::sync(hub, name, ready.base, intent, attempt).await?;
+    }
     let claim = saved.as_ref().map(|(intent, _)| intent);
     let life = worker::check(hub, work, place, claim, attempt).await?;
     let standing = match claim {
@@ -1441,6 +1452,9 @@ async fn publish(
                     return Err(hub_away());
                 }
             };
+            // Best-effort so a transient hub error here never skips `ready.open`
+            // after `unsent` became false; the write after create or startup reconciles it.
+            let _ = branch::sync_once(hub, name, ready.base, &intent).await;
             match ready
                 .open(
                     hub.clock().as_ref(),
@@ -1456,6 +1470,7 @@ async fn publish(
                     // Best-effort: if this save fails or is cut short, `dispatched_at` stays
                     // None so recovery anchors settlement rather than racing an in-flight call.
                     let _ = hub.doc_update(&key, json!(intent), claim).await;
+                    let _ = branch::sync_once(hub, name, ready.base, &intent).await;
                     return Err(retry(
                         "the answer to the creation of the pull request was lost",
                     ));
@@ -1503,6 +1518,7 @@ async fn publish(
                     }
                     intent.restore(hub, &key, claim).await?;
                     ingress.claims.keep(&key, &intent);
+                    branch::sync(hub, name, ready.base, &intent, attempt).await?;
                     return Err(reason);
                 }
             }
@@ -1514,6 +1530,7 @@ async fn publish(
                 .doc_update(&key, json!(intent), claim)
                 .await
                 .map_err(|_| hub_away())?;
+            branch::sync(hub, name, ready.base, &intent, attempt).await?;
             if let Some(held) = held.as_deref_mut() {
                 held.written().await?;
             }
@@ -1670,6 +1687,7 @@ async fn publish(
             .doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| hub_away())?;
+        branch::sync(hub, name, ready.base, &intent, attempt).await?;
     }
     // Where the save failed, the next attempt at the evidence asks the hub.
     binding.saved();
@@ -1734,7 +1752,9 @@ async fn publish(
     if passes {
         intent.pass();
         // If this is lost, the task's next Ready finds that this one was published.
-        let _ = hub.doc_update(&key, json!(intent), revision).await;
+        if hub.doc_update(&key, json!(intent), revision).await.is_ok() {
+            branch::sync(hub, name, ready.base, &intent, attempt).await?;
+        }
     }
     Ok(())
 }

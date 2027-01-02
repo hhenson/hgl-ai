@@ -1276,10 +1276,162 @@ async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
         Some(LINUX)
     );
 }
+/// hgl-ai#8850: when another host has a TEST slot, a 0/missing host is not chosen; when no
+/// eligible host has one (missing key or 0), the build is refused at once and the seat hears it.
+#[tokio::test(start_paused = true)]
+async fn a_zero_or_missing_test_slot_avoids_the_host_or_refuses_at_once() {
+    for (case, set_slots, detail) in [
+        ("missing", json!({}), "is not set in the rules"),
+        ("zero", json!({"test_slots":{"demo":0}}), "is 0"),
+    ] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let b_hub = memory.connect(&format!("builder.{MAC}"));
+        let a_hub = memory.connect(&format!("builder.{LINUX}"));
 
-/// hgl-ai#8806: a manual iterate request addressed to a 0-TEST-slot host via `env.host`
-/// alone is admitted and queued there, just like naming that host in `body.host`. A shared
-/// or kit-passed request is still rejected on the 0-slot host while a peer has slots.
+        // LINUX has missing/0, MAC has 1 -> MAC is chosen, not LINUX.
+        let linux_slots = match set_slots["test_slots"]["demo"].as_u64() {
+            Some(n) => BTreeMap::from([("demo".to_owned(), n as u32)]),
+            None => BTreeMap::new(),
+        };
+        a.worker.slots.resize(4, linux_slots.clone());
+        b.worker
+            .slots
+            .resize(4, BTreeMap::from([("demo".to_owned(), 1)]));
+        owner::replace(
+            &a_hub,
+            &format!("doc.builder.resources.{LINUX}"),
+            json!({"host":LINUX,"owner":0,"in_force":{"figures":{"slots":4},"set":set_slots},"used":0,"waiting":0}),
+        )
+        .await
+        .unwrap();
+        owner::replace(
+            &b_hub,
+            &format!("doc.builder.resources.{MAC}"),
+            json!({"host":MAC,"owner":0,"in_force":{"figures":{"slots":4},"set":{"test_slots":{"demo":1}}},"used":0,"waiting":0}),
+        )
+        .await
+        .unwrap();
+        let mut ask = open(FIRST, &"a".repeat(40));
+        ask.env.seat_parts = Some(
+            serde_json::from_value(json!({"kind":"worker","role":"impl","repo":"demo","issue":12}))
+                .unwrap(),
+        );
+        assert_eq!(
+            a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+            Some(MAC),
+            "{case}: another host has a place"
+        );
+
+        // Both hosts have missing/0 -> LINUX takes the ask and immediately ends it with a note.
+        b.worker.slots.resize(4, linux_slots);
+        owner::replace(
+            &b_hub,
+            &format!("doc.builder.resources.{MAC}"),
+            json!({"host":MAC,"owner":0,"in_force":{"figures":{"slots":4},"set":set_slots},"used":0,"waiting":0}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+            Some(LINUX),
+            "{case}"
+        );
+        a.worker.request(a.h.clone(), &ask).await.unwrap();
+        let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+        let want = format!(
+            "settings fault: no TEST slot on {LINUX} for demo: \
+             builder.test_slots.{LINUX}.demo {detail}"
+        );
+        assert_eq!(row["status"], "not-run", "{case}: {row}");
+        assert_eq!(row["reason"], want, "{case}: {row}");
+        assert!(row["queue_position"].is_null(), "{case}: {row}");
+        assert_eq!(row["note_owed"], true, "{case}: {row}");
+        assert_eq!(row["published"], true, "{case}: {row}");
+        let notes: Vec<_> = memory
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| m.env.kind == "note.build" && m.body["id"] == FIRST)
+            .collect();
+        assert_eq!(notes.len(), 1, "{case}");
+        assert_eq!(notes[0].env.v, 2, "{case}");
+        assert_eq!(notes[0].body["reason"], want, "{case}");
+    }
+}
+
+/// hgl-ai#8850 review finding 3: an unplaced (`placing: {}`) TEST build ends with a settings
+/// fault and notifies the seat once all eligible hosts drop `builder.test_slots` to 0/missing,
+/// while still waiting if a host with a slot merely has its tester down.
+#[tokio::test(start_paused = true)]
+async fn an_unplaced_test_build_ends_with_settings_fault_when_all_hosts_lose_test_slots() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
+    let mut ask = open(FIRST, &"a".repeat(40));
+    ask.env.seat_parts = Some(
+        serde_json::from_value(json!({"kind":"worker","role":"impl","repo":"demo","issue":12}))
+            .unwrap(),
+    );
+    accept(&a, &ask).await.unwrap();
+
+    // LINUX loses slots, MAC still has 1 slot but its tester is momentarily offline ->
+    // place_accepted does NOT falsely end it as a settings fault.
+    slots(&memory, &[&a.worker], &[(LINUX, 0)]).await;
+    let t = memory.connect(&format!("tester.{MAC}"));
+    let alive = format!("doc.tester.alive.{MAC}");
+    let rev = t.doc_get(&alive).await.unwrap().unwrap().revision;
+    t.doc_delete(&alive, rev).await.unwrap();
+    assert!(look(&a, FIRST).await.is_err());
+    assert_eq!(
+        get(a.h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+
+    // Once MAC's test_slots key is also removed (missing), every eligible host has 0/missing ->
+    // place_accepted ends it as not-run with settings fault and sends note.build.v2.
+    let b_hub = memory.connect(&format!("builder.{MAC}"));
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.resources.{MAC}"),
+        json!({"host":MAC,"owner":0,"in_force":{"figures":{"slots":4},"set":{}},"used":0,"waiting":0}),
+    )
+    .await
+    .unwrap();
+    assert!(look(&a, FIRST).await.unwrap());
+    let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+    let want = format!(
+        "settings fault: no TEST slot on any eligible host for demo: \
+         builder.test_slots.{LINUX}.demo (0), builder.test_slots.{MAC}.demo (not set)"
+    );
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], want, "{row}");
+    assert_eq!(row["note_owed"], true, "{row}");
+    assert_eq!(row["published"], true, "{row}");
+    assert!(!is_unplaced(&row), "{row}");
+    let status = crate::render::status(&row);
+    assert!(status.contains("NOT-RUN (settings fault)"), "{status}");
+    assert!(status.contains(&want), "{status}");
+    let notes: Vec<_> = memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.env.kind == "note.build" && m.body["id"] == FIRST)
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].env.v, 2);
+    assert_eq!(notes[0].body["reason"], want);
+}
+
+/// hgl-ai#8806 & hgl-ai#8850: a manual iterate request addressed to a 0-TEST-slot host via
+/// `env.host` alone passes admission and local validation there, just like naming that host in
+/// `body.host`, and then fails at once with the settings fault rather than routing refusal. A
+/// shared or kit-passed request is still rejected at admission on the 0-slot host while a peer
+/// has slots.
 #[tokio::test(start_paused = true)]
 async fn a_manual_iterate_request_addressed_by_env_host_is_admitted_without_test_slots() {
     let (memory, _) = setup();
@@ -1299,33 +1451,41 @@ async fn a_manual_iterate_request_addressed_by_env_host_is_admitted_without_test
         ask.body["steps"] = json!(["lint"]);
         ask
     };
+    let fault = format!(
+        "settings fault: no TEST slot on {LINUX} for demo: builder.test_slots.{LINUX}.demo is 0"
+    );
 
-    // Addressed to A using only `env.host`: both operator and author on A are queued on A.
-    for (id, sender, role) in [
-        (FIRST, "operator", None),
-        (SECOND, "bridge.host-a", Some("implementor")),
+    // Addressed to A using only `env.host`, or naming A in `body.host`: both operator and
+    // author pass admission and local validation on A, then hit the settings fault.
+    for (id, sender, role, in_body) in [
+        (FIRST, "operator", None, false),
+        (SECOND, "bridge.host-a", Some("implementor"), false),
+        (THIRD, "operator", None, true),
     ] {
         let mut ask = manual(id, sender, role);
-        ask.env.host = Some(LINUX.into());
-        a.worker.request(a.h.clone(), &ask).await.unwrap();
-        let row = get(a.h.as_ref(), id).await.unwrap().value;
-        assert_eq!(row["host"], LINUX, "{sender}: {row}");
-        assert_eq!(row["status"], "queued", "{sender}: {row}");
+        if in_body {
+            ask.body["host"] = LINUX.into();
+        } else {
+            ask.env.host = Some(LINUX.into());
+        }
+        let mut row = a
+            .worker
+            .initial(a.h.as_ref(), id, json!({"request": ask.to_json()}));
+        a.worker
+            .admit_request(a.h.as_ref(), &ask, &mut row)
+            .await
+            .unwrap();
+        assert!(pending(&row), "{sender}/{in_body}: {row}");
         a.worker
             .validate_local(a.h.as_ref(), &row["asked"], None, None)
             .await
             .unwrap();
+        let err = a.worker.request(a.h.clone(), &ask).await.unwrap_err();
+        assert_eq!(err.to_string(), fault, "{sender}/{in_body}");
     }
 
-    // Naming A in `body.host` behaves the same.
-    let mut in_body = manual(THIRD, "operator", None);
-    in_body.body["host"] = LINUX.into();
-    a.worker.request(a.h.clone(), &in_body).await.unwrap();
-    let row = get(a.h.as_ref(), THIRD).await.unwrap().value;
-    assert_eq!(row["host"], LINUX, "{row}");
-    assert_eq!(row["status"], "queued", "{row}");
-
-    // A kit-passed copy of an unaddressed request still refuses 0-slot A while B has a slot.
+    // A kit-passed copy of an unaddressed request still refuses 0-slot A at admission
+    // while B has a slot.
     let shared = manual(NEW, "operator", None);
     let mut deliveries = a.h.addressed_requests("builder").await.unwrap();
     b.h.pass(&shared, LINUX).await.unwrap();
@@ -1341,11 +1501,14 @@ async fn a_manual_iterate_request_addressed_by_env_host_is_admitted_without_test
     let mut wrong = a
         .worker
         .initial(a.h.as_ref(), NEW, json!({"request":passed.to_json()}));
+    let err = a
+        .worker
+        .admit_request(a.h.as_ref(), &passed, &mut wrong)
+        .await
+        .unwrap_err();
     assert!(
-        a.worker
-            .admit_request(a.h.as_ref(), &passed, &mut wrong)
-            .await
-            .is_err()
+        err.to_string().contains("builder no longer eligible"),
+        "{err}"
     );
     a.worker.quiesce();
     a.worker.drained().await;

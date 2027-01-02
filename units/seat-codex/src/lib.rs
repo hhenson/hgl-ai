@@ -6,6 +6,5 @@ macro_rules! integration_case {
     () => {};
 }
 
-pub mod cli;
 pub mod codex;
 pub mod commands;

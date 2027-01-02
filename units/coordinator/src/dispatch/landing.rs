@@ -240,11 +240,15 @@ impl Asked {
 }
 
 impl Land {
-    fn open(&self) -> bool {
+    pub(in crate::dispatch) fn open(&self) -> bool {
         matches!(self.state, Standing::Asking | Standing::Queued)
     }
 
-    fn covers(&self, now: &Visit) -> bool {
+    pub(in crate::dispatch) fn pr(&self) -> u64 {
+        self.pr
+    }
+
+    pub(in crate::dispatch) fn covers(&self, now: &Visit) -> bool {
         self.pr == now.pr && self.head == now.head && now.holds(self.visit_at())
     }
 

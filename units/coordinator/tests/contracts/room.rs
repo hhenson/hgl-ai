@@ -1811,3 +1811,67 @@ async fn a_wait_first_seen_with_an_offer_under_way_counts_from_then() {
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0].body["cause"], "progress");
 }
+
+#[tokio::test]
+async fn silent_host_reprobe_updates_sibling_wait_until() {
+    use hgl_ai_kit::{
+        Clock,
+        wait::{Debtor, Then},
+    };
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 3).await;
+    // Save task 66's pending bind on host-a before host-a goes silent.
+    let task_66 = label(&p, &m, 2, ("hgl-ai", 66)).await;
+    p.hub.cut("req.bridge.bind", 0);
+    assert!(matches!(
+        dispatch().handle(&ctx, &task_66).await,
+        Handled::Stuck(_)
+    ));
+
+    // Task 2385 probes silent host-a and records it in BIND (`asked = true`).
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &m, "host-a").await,
+        Handled::Done
+    );
+    // Redeliver task 66: its saved pending bind sees host-a is already silent
+    // (`asked = false`) and joins BIND alongside task 2385.
+    assert_eq!(dispatch().handle(&ctx, &task_66).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+
+    let before_66 = crate::waiting::wait_of(&ctx, "hgl-ai", 66).await.unwrap();
+    assert_eq!(before_66.on, "bind");
+    assert_eq!(before_66.then, Then::Retry);
+    assert_eq!(
+        before_66.owed_by,
+        Debtor::Unit {
+            name: "bridge".into(),
+            host: Some("host-a".into()),
+        }
+    );
+
+    // Advance past the initial retry deadline and re-probe while host-a stays silent.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &due, "host-a").await,
+        Handled::Done
+    );
+    assert_tasks_covered(&ctx).await;
+
+    for issue in [FIRST, 66] {
+        let w = crate::waiting::wait_of(&ctx, "hgl-ai", issue)
+            .await
+            .unwrap();
+        assert_eq!(w.on, "bind");
+        assert_eq!(w.then, Then::Retry);
+        assert!(
+            w.until > p.clock.now(),
+            "task {issue} until {} <= now {}",
+            w.until,
+            p.clock.now()
+        );
+    }
+    let after_66 = crate::waiting::wait_of(&ctx, "hgl-ai", 66).await.unwrap();
+    assert!(after_66.until > before_66.until);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}

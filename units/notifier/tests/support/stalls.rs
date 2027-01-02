@@ -230,7 +230,7 @@ impl Fleet {
 #[tokio::test]
 async fn reader_stopped_examples_name_the_wait_and_group_replays() {
     let example = |name| {
-        let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
+        let path = format!("watcher/evt.watcher.stall.v9.examples/ok/{name}.json");
         serde_json::from_str::<Value>(&CONTRACTS[&path]).unwrap()
     };
     let full = example("reader-stopped");
@@ -290,7 +290,7 @@ async fn non_urgent_partial_reader_wait_preserves_the_identified_readers_backoff
 
 async fn reader_wait_after_quiet_cycle(narrow_urgency: bool) {
     let example = |name| {
-        let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
+        let path = format!("watcher/evt.watcher.stall.v9.examples/ok/{name}.json");
         serde_json::from_str::<Value>(&CONTRACTS[&path]).unwrap()
     };
     let full = example("reader-stopped");
@@ -3100,20 +3100,6 @@ async fn an_instead_hold_blocks_tick_reminders_until_the_hold_ends() {
     );
 }
 
-fn v6_example(name: &str) -> Value {
-    let path = format!("watcher/evt.watcher.stall.v6.examples/ok/{name}.json");
-    serde_json::from_str(&CONTRACTS[&path]).unwrap()
-}
-
-/// Every `ok` example of v6 is taken, and every `bad` and `reader-bad` one is refused.
-#[tokio::test]
-async fn the_v6_stall_examples_are_taken_or_refused() {
-    let fleet = Fleet::new(&[]).await;
-    let mut up = fleet.start().await;
-    let groups = play_stall_examples(&fleet, &mut up, "v6").await;
-    assert_eq!(groups, ["bad", "ok", "reader-bad"]);
-}
-
 /// Every `ok` example of v9 is taken, and every `bad` and `reader-bad` one is refused.
 #[tokio::test]
 async fn the_v9_stall_examples_are_taken_or_refused() {
@@ -3123,12 +3109,21 @@ async fn the_v9_stall_examples_are_taken_or_refused() {
     assert_eq!(groups, ["bad", "ok", "reader-bad"]);
 }
 
-/// No unit writes v7 or v8, and they are not read as another version.
+/// Every `ok` example of v10 is taken, and every `bad` and `reader-bad` one is refused.
 #[tokio::test]
-async fn a_stall_of_v7_or_v8_is_refused() {
+async fn the_v10_stall_examples_are_taken_or_refused() {
     let fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    for version in [7, 8] {
+    let groups = play_stall_examples(&fleet, &mut up, "v10").await;
+    assert_eq!(groups, ["bad", "ok", "reader-bad"]);
+}
+
+/// Only v2, v9 and v10 are read; other versions are refused rather than read as another version.
+#[tokio::test]
+async fn a_stall_of_an_unsupported_version_is_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    for version in [4, 6, 7, 8] {
         let id = format!("of-v{version}");
         let mut event = v9_example("disk", &id);
         event["env"]["v"] = json!(version);
@@ -3136,6 +3131,229 @@ async fn a_stall_of_v7_or_v8_is_refused() {
         let outcome = handled(&mut up, &id).await;
         assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
     }
+}
+
+fn v10_example(name: &str, id: &str) -> Value {
+    let mut event = example("watcher/evt.watcher.stall.v10", name);
+    event["env"]["id"] = json!(id);
+    event
+}
+
+#[tokio::test]
+async fn wait_overdue_v10_uses_event_key_and_formats_causes() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    for (name, id, expected_title, expected_key) in [
+        (
+            "wait-overdue-late",
+            "wo-late",
+            "stall: demo#12 waits for the lander to admit its pull request. (owed by lander on host-a, due 20270102T110000Z)\nTo go on: hgl-ai land override merge demo#40 --reason TEXT",
+            "wait:coordinator:task.demo.12",
+        ),
+        (
+            "wait-overdue-message-operator",
+            "wo-msg",
+            "stall: The lander cannot finish message evt-0022-7c1e and holds what comes after it. (owed by operator, since 20270101T090000Z)\nTo go on: hgl-ai land override skip evt-0022-7c1e --reason TEXT",
+            "wait:lander:message.evt-0022-7c1e",
+        ),
+        (
+            "wait-overdue-old",
+            "wo-old",
+            "stall: demo#40 waiting on review (owed by review-demo#12, since 20270101T100000Z)",
+            "wait:coordinator:pull.demo.40",
+        ),
+        (
+            "wait-overdue-unknown-on",
+            "wo-pass",
+            "stall: pass demo waiting on answer (owed by owner, due 20270102T110000Z)",
+            "wait:coordinator:pass.demo",
+        ),
+        (
+            "wait-overdue-unnamed",
+            "wo-unnamed",
+            "stall: demo#15 (coordinator) has no wait record since 20270102T113000Z",
+            "wait:coordinator:task.demo.15",
+        ),
+    ] {
+        fleet.inject_stall(&v10_example(name, id));
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(sent.title, expected_title, "{name}");
+        let (ledger, _) = stall::load(&fleet.notifier()).await.unwrap();
+        assert!(ledger.active.contains_key(expected_key), "{name}");
+    }
+
+    // A repeat with another event id and the same v10 `key` is deduplicated.
+    let replay = v10_example("wait-overdue-late", "wo-late-repeat");
+    fleet.inject_stall(&replay);
+    assert_eq!(handled(&mut up, "wo-late-repeat").await, Handled::Done);
+    assert_eq!(fleet.item("wo-late-repeat").await, None);
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // Another v10 stall kind also keys by its own event `key`.
+    let mut disk = v10_example("disk", "v10-disk-1");
+    disk["body"]["key"] = json!("disk:custom:host-a");
+    fleet.inject_stall(&disk);
+    assert_eq!(handled(&mut up, "v10-disk-1").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+    let (ledger, _) = stall::load(&fleet.notifier()).await.unwrap();
+    assert!(ledger.active.contains_key("disk:custom:host-a"));
+
+    // Whitespace/control-only `way` is omitted rather than emitting a trailing `To go on: `.
+    let mut blank_way = v10_example("wait-overdue-late", "wo-blank-way");
+    blank_way["body"]["key"] = json!("wait:coordinator:task.demo.99");
+    blank_way["body"]["item"] = json!({ "task": { "repo": "demo", "issue": 99 } });
+    blank_way["body"]["way"] = json!(" \t\r\n\u{7}");
+    fleet.inject_stall(&blank_way);
+    assert_eq!(handled(&mut up, "wo-blank-way").await, Handled::Done);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert!(!sent.title.contains("To go on:"), "{}", sent.title);
+
+    // Unknown open-list item kind is accepted and formatted as "other".
+    let mut open_item = v10_example("wait-overdue-unnamed", "wo-open-item");
+    open_item["body"]["key"] = json!("wait:coordinator:custom.1");
+    open_item["body"]["item"] = json!({ "custom": { "id": "1" } });
+    fleet.inject_stall(&open_item);
+    assert_eq!(handled(&mut up, "wo-open-item").await, Handled::Done);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "stall: other (coordinator) has no wait record since 20270102T113000Z"
+    );
+
+    // Additional wait_overdue reader checks: mismatched item key, invalid key_token on a known
+    // item kind, empty owed_by, bad timestamps.
+    let mut bad_item_key = v10_example("wait-overdue-late", "wo-bad-item-key");
+    bad_item_key["body"]["key"] = json!("wait:coordinator:task.demo.99");
+    let mut bad_token = v10_example("wait-overdue-message-operator", "wo-bad-token");
+    bad_token["body"]["item"] = json!({ "message": { "id": "_".repeat(120) } });
+    let mut bad_owed = v10_example("wait-overdue-late", "wo-bad-owed");
+    bad_owed["body"]["owed_by"] = json!({});
+    let mut bad_since = v10_example("wait-overdue-unnamed", "wo-bad-since");
+    bad_since["body"]["since"] = json!("20271399T000000Z");
+    let mut bad_until = v10_example("wait-overdue-late", "wo-bad-until");
+    bad_until["body"]["until"] = json!("20271399T000000Z");
+    for (id, event) in [
+        ("wo-bad-item-key", bad_item_key),
+        ("wo-bad-token", bad_token),
+        ("wo-bad-owed", bad_owed),
+        ("wo-bad-since", bad_since),
+        ("wo-bad-until", bad_until),
+    ] {
+        fleet.inject_stall(&event);
+        let outcome = handled(&mut up, id).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
+    }
+}
+
+/// Under v10 keys, `disk` (`disk:<host>`) shares one key across `low` and `critical`, and
+/// `ready_stalled` (`ready-stalled:<repo>#<pr>:<head>:<on>`) shares one key across distinct
+/// `since` waits. Escalating disk level or reopening `ready_stalled` with a new `since` inside
+/// backoff must push immediately, update `StateTarget`, and stay active across `watch` ticks.
+#[tokio::test]
+async fn v10_disk_escalation_and_ready_stalled_reopen_push_and_stay_active() {
+    let mut fleet = Fleet::new(&[]).await;
+    fleet
+        .set_state_doc("doc.state.host.host-a", host_doc("host-a", 31, 20))
+        .await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "landing", "since": "20261218T203000Z" })),
+            ),
+        )
+        .await;
+    let mut up = fleet.start().await;
+
+    // Initial v10 `disk` (`low`, key `disk:host-a`) and `ready_stalled` push immediately.
+    let disk_low = v10_example("disk", "v10-disk-low");
+    fleet.inject_stall(&disk_low);
+    assert_eq!(handled(&mut up, "v10-disk-low").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: host-a disk low (31 GB free, min 20 GB)"
+    );
+
+    let ready_1 = v10_example("ready-stalled-landing", "v10-ready-1");
+    fleet.inject_stall(&ready_1);
+    assert_eq!(handled(&mut up, "v10-ready-1").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+
+    // Within backoff (5 min later), host-a escalates to `critical` under the same `disk:host-a`
+    // key, and the PR re-opens landing with a newer `since` under the same `ready-stalled:...` key.
+    fleet.after(300);
+    fleet
+        .set_state_doc("doc.state.host.host-a", host_doc("host-a", 12, 20))
+        .await;
+    let mut disk_crit = disk_low.clone();
+    disk_crit["env"]["id"] = json!("v10-disk-crit");
+    disk_crit["body"]["level"] = json!("critical");
+    disk_crit["body"]["free_gb"] = json!(12);
+    fleet.inject_stall(&disk_crit);
+    assert_eq!(handled(&mut up, "v10-disk-crit").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: host-a disk critical (12 GB free, min 20 GB)"
+    );
+
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "landing", "since": "20261218T210000Z" })),
+            ),
+        )
+        .await;
+    let mut ready_2 = ready_1.clone();
+    ready_2["env"]["id"] = json!("v10-ready-2");
+    ready_2["body"]["since"] = json!("20261218T210000Z");
+    fleet.inject_stall(&ready_2);
+    assert_eq!(handled(&mut up, "v10-ready-2").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T210000Z"
+    );
+
+    // Next watch tick still inside backoff verifies live state and keeps BOTH stalls active
+    // rather than resolving them against stale `low` / old `since` targets.
+    fleet.after(300);
+    fleet.stall_tick("v10-tick-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "v10-tick-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    let (ledger, _) = stall::load(&fleet.notifier()).await.unwrap();
+    assert!(ledger.active.contains_key("disk:host-a"));
+    assert!(ledger.active.contains_key(
+        "ready-stalled:hgl-ai#2410:1f0d3c4b5a69788796a5b4c3d2e1f00112233445:landing"
+    ));
+
+    // Once backoff elapses, the watch tick reminds for the escalated `critical` disk and newer
+    // `ready_stalled` wait.
+    fleet.after(3600);
+    fleet.stall_tick("v10-tick-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "v10-tick-2").await, Handled::Done);
+    let mut reminders = vec![
+        fleet.attempts.recv().await.unwrap().title,
+        fleet.attempts.recv().await.unwrap().title,
+    ];
+    reminders.sort();
+    assert_eq!(
+        reminders,
+        [
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T210000Z",
+            "stall still open: host-a disk critical (12 GB free, min 20 GB)",
+        ]
+    );
 }
 
 fn v9_example(name: &str, id: &str) -> Value {
@@ -3610,21 +3828,8 @@ async fn a_held_train_reminds_from_doc_lander_held_with_fresh_members_and_comman
     assert!(fleet.attempts.try_recv().is_err());
 }
 
-/// The checks are of v6: v4 lets a further field of a disk stall be anything.
 #[tokio::test]
-async fn a_v4_disk_stall_is_not_held_to_the_checks_of_v6() {
-    let path =
-        "watcher/evt.watcher.stall.v6.examples/reader-bad/disk-over-budget-within-budget.json";
-    let mut event: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
-    event["env"]["v"] = json!(4);
-    let fleet = Fleet::new(&[]).await;
-    let mut up = fleet.start().await;
-    fleet.inject_stall(&event);
-    assert_eq!(handled(&mut up, "stall-disk-host-a-2").await, Handled::Done);
-}
-
-#[tokio::test]
-async fn the_new_kinds_of_v6_say_what_they_are_about() {
+async fn the_stall_kinds_say_what_they_are_about() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
     for (name, title) in [
@@ -3642,7 +3847,7 @@ async fn the_new_kinds_of_v6_say_what_they_are_about() {
              (number reached 20261231T104500Z): demo#12, demo#15",
         ),
     ] {
-        fleet.inject_stall(&v6_example(name));
+        fleet.inject_stall(&example("watcher/evt.watcher.stall.v9", name));
         assert_eq!(fleet.attempts.recv().await.unwrap().title, title);
     }
 }
@@ -3652,7 +3857,10 @@ async fn the_new_kinds_of_v6_say_what_they_are_about() {
 async fn turns_at_the_limit_without_tasks_name_none() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
-    fleet.inject_stall(&v6_example("turns-at-limit-without-tasks"));
+    fleet.inject_stall(&example(
+        "watcher/evt.watcher.stall.v9",
+        "turns-at-limit-without-tasks",
+    ));
     let title = fleet.attempts.recv().await.unwrap().title;
     assert!(
         title.ends_with("(number reached 20261231T104500Z)"),
@@ -3666,7 +3874,7 @@ async fn turns_at_the_limit_without_tasks_name_none() {
 async fn turns_at_the_limit_are_told_once_for_each_host_and_crossing() {
     let mut fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    let first = v6_example("turns-at-limit");
+    let first = example("watcher/evt.watcher.stall.v9", "turns-at-limit");
     let id = first["env"]["id"].as_str().unwrap();
     fleet.inject_stall(&first);
     assert_eq!(handled(&mut up, id).await, Handled::Done);
@@ -3724,7 +3932,7 @@ async fn turns_at_the_limit_that_were_not_urgent_can_be_told_later() {
     let mut fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
     let rules = fleet.bus.connect("rules");
-    let mut event = v6_example("turns-at-limit");
+    let mut event = example("watcher/evt.watcher.stall.v9", "turns-at-limit");
     for (id, kind) in [("quiet", "disk"), ("told", "turns_at_limit")] {
         let row = json!({ "event": stall::KIND, "when": { "kind": [kind] } });
         let now = rules.doc_get(RULES).await.unwrap().unwrap();
@@ -3745,7 +3953,7 @@ async fn turns_at_the_limit_that_were_not_urgent_can_be_told_later() {
 async fn a_crossing_stays_told_after_many_others_until_its_record_is_old() {
     let mut fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    let mut event = v6_example("turns-at-limit");
+    let mut event = example("watcher/evt.watcher.stall.v9", "turns-at-limit");
     event["body"]["since"] = json!("20261218T000000Z");
     let first = event["body"]["turn"].clone();
     for n in 0..300 {
@@ -3782,7 +3990,7 @@ async fn a_replay_that_is_read_after_a_long_stop_is_not_told() {
     for (comes, starts, kept) in [(14, 27, 1), (15, 28, 1), (28, 30, 0), (60, 60, 0)] {
         let mut fleet = Fleet::new(&[]).await;
         let mut up = fleet.start().await;
-        let mut event = v6_example("turns-at-limit");
+        let mut event = example("watcher/evt.watcher.stall.v9", "turns-at-limit");
         event["env"]["id"] = json!("first");
         event["body"]["since"] = json!("20261218T000000Z");
         fleet.inject_stall(&event);
@@ -3869,7 +4077,7 @@ async fn a_crossing_at_a_turn_that_counts_again_is_told_once() {
 async fn turns_at_the_limit_since_no_time_are_refused() {
     let fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    let mut event = v6_example("turns-at-limit");
+    let mut event = example("watcher/evt.watcher.stall.v9", "turns-at-limit");
     event["env"]["id"] = json!("no-time");
     event["body"]["since"] = json!("20261399T000000Z");
     fleet.inject_stall(&event);
@@ -3880,7 +4088,7 @@ async fn turns_at_the_limit_since_no_time_are_refused() {
 /// `turns-at-limit` with `count` tasks of the longest repository names, and how each is shown.
 pub fn with_long_tasks(count: usize) -> (Value, Vec<String>) {
     let repo = |n: usize| format!("{n:03}{}", "r".repeat(97));
-    let mut event = v6_example("turns-at-limit");
+    let mut event = example("watcher/evt.watcher.stall.v9", "turns-at-limit");
     event["env"]["id"] = json!(format!("tasks-{count}"));
     event["body"]["turn"] = json!(format!("20261231T084500Z-tasks-{count}"));
     let task = |n| json!({ "repo": repo(n), "issue": 7 });

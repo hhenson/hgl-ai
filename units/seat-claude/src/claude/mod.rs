@@ -6,9 +6,7 @@
 
 pub mod auth;
 pub mod capture;
-pub mod child;
 pub mod command;
-pub mod kept;
 pub mod keychain;
 pub mod login;
 pub mod parser;
@@ -24,6 +22,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use hgl_ai_kit::adaptor::child;
+use hgl_ai_kit::adaptor::frame::NotInstalled;
+use hgl_ai_kit::adaptor::kept;
 use hgl_ai_kit::adaptor::login::Logins;
 use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
 
@@ -410,8 +411,8 @@ impl Config {
         let mut kept = kept::Kept::default();
         kept.set_positive(USAGE, s.usage_timeout.as_ref(), USAGE_TIMEOUT);
         kept.set_positive(LOGIN, s.login_timeout.as_ref(), login::TIMEOUT);
-        kept.set(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
-        kept.set(DRAIN, s.drain_timeout.as_ref(), default.drain);
+        kept.set_positive(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
+        kept.set_positive(DRAIN, s.drain_timeout.as_ref(), default.drain);
         kept
     }
 
@@ -486,48 +487,35 @@ impl Config {
     }
 }
 
-/// Why there is no version: the CLI is not installed (`not-installed`), or another
-/// failure, which has no code of the contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoVersion {
-    pub not_installed: bool,
-    pub why: String,
-}
-
-impl NoVersion {
-    fn other(why: impl Into<String>) -> Self {
-        NoVersion {
-            not_installed: false,
-            why: why.into(),
-        }
-    }
-}
-
 /// The most of `claude --version`'s output read.
 const MAX_VERSION_OUTPUT: usize = 4096;
 
 /// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`).
-pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
+pub async fn version(cfg: &Config) -> Result<String, NotInstalled> {
     use child::Failure;
+    let other = |why: String| NotInstalled {
+        not_installed: false,
+        why,
+    };
     let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
-        .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
+        .map_err(|e| other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
-    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout(), cfg.cleanup())
+    let out = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout(), cfg.cleanup())
         .await
         .map_err(|e| match e {
-            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NotInstalled {
                 not_installed: true,
                 why: "the CLI is not installed".into(),
             },
-            Failure::Start(e) => NoVersion::other(format!("could not start the CLI: {e}")),
-            Failure::Read(e) => NoVersion::other(format!("reading the CLI's version: {e}")),
-            Failure::Wait(e) => NoVersion::other(format!("waiting for the CLI: {e}")),
-            Failure::TooLarge => NoVersion::other("the CLI gave no version"),
-            Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
+            Failure::Start(e) => other(format!("could not start the CLI: {e}")),
+            Failure::Read(e) => other(format!("reading the CLI's version: {e}")),
+            Failure::Wait(e) => other(format!("waiting for the CLI: {e}")),
+            Failure::TooLarge => other("the CLI gave no version".into()),
+            Failure::TimedOut => other("the CLI's version was not given in time".into()),
         })?;
-    version_of(&String::from_utf8_lossy(&bytes))
-        .filter(|_| ok)
-        .ok_or_else(|| NoVersion::other("the CLI gave no version"))
+    version_of(&String::from_utf8_lossy(&out.stdout))
+        .filter(|_| out.ok)
+        .ok_or_else(|| other("the CLI gave no version".into()))
 }
 
 /// The version in `claude --version`'s text: its first word, which begins with a digit

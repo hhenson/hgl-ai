@@ -125,6 +125,8 @@ pub struct Job {
     /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
     #[serde(rename = "override")]
     pub ready: Option<Override>,
+    /// A wrong-branch Ready for the service to mend without a model (cmd.roles.turn.v5, hgl-ai#8803).
+    pub mend: Option<crate::mend::Request>,
     /// The bridge-selected Ready rule at the start of this turn.
     pub flow: Option<Value>,
     pub thread: Option<Value>,
@@ -204,7 +206,7 @@ pub fn check_handoff(h: &Value) -> Result<()> {
 }
 
 /// Whether `row` is a row of the rules' `flow`, as `evt.roles.ready.v1` has it in `rule`.
-fn flow(row: &Value) -> bool {
+pub(crate) fn flow(row: &Value) -> bool {
     let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
     text(&row["id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
         && row["rev"].is_u64()
@@ -336,7 +338,10 @@ impl Job {
         ensure!(v.get("flow").is_none_or(flow), "invalid flow");
         if let Some(o) = &j.ready {
             ensure!(
-                j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
+                j.role == "implementor"
+                    && j.notes.is_none()
+                    && j.owed.is_none()
+                    && j.mend.is_none(),
                 "an override is an implementor's turn of its own"
             );
             ensure!(
@@ -347,6 +352,16 @@ impl Job {
                     && crate::check_head(&o.head).is_ok(),
                 "expected a `ready` override of this task"
             );
+        }
+        if let Some(mend) = &j.mend {
+            ensure!(
+                j.role == "implementor"
+                    && j.notes.is_none()
+                    && j.owed.is_none()
+                    && j.ready.is_none(),
+                "a mend is an implementor's turn of its own"
+            );
+            mend.check_schema()?;
         }
         if let Some(owed) = &j.owed {
             ensure!(
@@ -503,8 +518,8 @@ impl Job {
             );
         } else {
             ensure!(
-                j.owed.is_some() || j.ready.is_some(),
-                "no note, owed round end or override"
+                j.owed.is_some() || j.ready.is_some() || j.mend.is_some(),
+                "no note, owed round end, override or mend"
             );
         }
         Ok(j)
@@ -1103,6 +1118,37 @@ mod tests {
             let mut bad = v.clone();
             bad["life"] = life.clone();
             assert!(Job::parse(&bad).is_err(), "{life}");
+        }
+    }
+
+    #[test]
+    fn a_mend_request_comes_alone_for_an_implementor() {
+        for name in [
+            "mend-wrong-branch-ready",
+            "mend-work-does-not-contain-branch",
+        ] {
+            let v =
+                contract(&format!("roles/cmd.roles.turn.v5.examples/ok/{name}.json"))["request"]
+                    .take();
+            assert!(Job::parse(&v).unwrap().mend.is_some(), "{name}");
+        }
+        for name in ["mend-with-notes", "mend-without-refusal"] {
+            let v =
+                contract(&format!("roles/cmd.roles.turn.v5.examples/bad/{name}.json"))["request"]
+                    .take();
+            assert!(Job::parse(&v).is_err(), "{name}");
+        }
+        let v =
+            contract("roles/cmd.roles.turn.v5.examples/ok/mend-wrong-branch-ready.json")["request"]
+                .take();
+        for (key, value) in [
+            ("owed", json!({"turn":"evt-1"})),
+            ("override", example("ready-override")["override"].clone()),
+            ("probe", json!({"expect":"n-1"})),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(Job::parse(&bad).is_err(), "{key}");
         }
     }
 

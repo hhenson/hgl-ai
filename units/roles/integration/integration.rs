@@ -44,6 +44,8 @@ mod lines;
 mod main_failure;
 #[path = "main_moved/mod.rs"]
 mod main_moved;
+#[path = "mend/mod.rs"]
+mod mend;
 #[path = "overridden/mod.rs"]
 mod overridden;
 #[path = "passed/mod.rs"]
@@ -204,7 +206,9 @@ impl Fixture {
                 r#"
 case "$1" in
 tree)
-    if [ -L bin/tree ]; then
+    if [ "$2" = set-branch ] && [ -f set-branch-answer ]; then
+        cat set-branch-answer; exit 1
+    elif [ -L bin/tree ]; then
         if [ "$2" = make ]; then cp "$4" tree-request; fi
         export GIT_CONFIG_GLOBAL="$PWD/gitconfig" GIT_CONFIG_NOSYSTEM=1
         exec bin/tree "$@"
@@ -429,7 +433,12 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
             record["control"] = json!({"out":lines,"in":[]});
         }
         let mut contracts = Contracts::built().unwrap();
-        let errors = contracts.check("cmd.roles.turn.v3", &record);
+        let schema = if req.get("mend").is_some() {
+            "cmd.roles.turn.v5"
+        } else {
+            "cmd.roles.turn.v3"
+        };
+        let errors = contracts.check(schema, &record);
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
             let kind = msg["kind"].as_str().unwrap();
