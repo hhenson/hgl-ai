@@ -307,26 +307,37 @@ mod tests {
     async fn a_change_is_written_at_once_and_an_idle_host_writes_each_beat() {
         let site = Site::new();
         let w = site.worker(1);
-        w.follow_figures(site.h.clone()).await;
-        let first = site.until(|_| true).await;
+        // Polled by hand: paused time moves only where this test advances it.
+        let follow = Offers::new(&w).follow(site.h.clone());
+        tokio::pin!(follow);
+        assert!(futures::poll!(&mut follow).is_pending());
+        let first = site.offer().await;
         assert_eq!((first.places, first.used), (1, 0));
-        let started = Instant::now();
         let turn = w.enters(&run(1, "release", "ready"), false);
         turn.acquire(&Cancel::default()).await.unwrap();
-        site.until(|o| o.used == 1).await;
-        assert!(started.elapsed() < EVERY);
+        assert!(futures::poll!(&mut follow).is_pending());
+        let changed = site.offer().await;
+        assert_eq!((changed.at, changed.used), (first.at, 1));
 
+        // Nothing changes, so nothing is written before the beat.
+        let second = std::time::Duration::from_secs(1);
         site.clock.advance(chrono::Duration::seconds(30));
-        let now = site.clock.now();
-        let beat = site.until(|o| o.at == now).await;
-        assert!(started.elapsed() >= EVERY);
-        assert_eq!(beat.used, 1);
+        tokio::time::advance(EVERY - second).await;
+        assert!(futures::poll!(&mut follow).is_pending());
+        assert_eq!(site.offer().await.at, changed.at);
+        tokio::time::advance(second).await;
+        assert!(futures::poll!(&mut follow).is_pending());
+        let beat = site.offer().await;
+        assert_eq!((beat.at, beat.used), (site.clock.now(), 1));
 
-        // A write that the hub refuses is made again.
+        // A write that the hub refuses is made again at the next beat.
         site.memory.cut(&Kind::Test.doc_name(HOST), 0);
         drop(turn);
-        site.until(|o| o.used == 0).await;
-        w.shutdown().await;
+        assert!(futures::poll!(&mut follow).is_pending());
+        assert_eq!(site.offer().await.used, 1);
+        tokio::time::advance(EVERY).await;
+        assert!(futures::poll!(&mut follow).is_pending());
+        assert_eq!(site.offer().await.used, 0);
     }
 
     #[tokio::test(start_paused = true)]
