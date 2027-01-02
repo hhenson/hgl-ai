@@ -158,13 +158,18 @@ fn hours(row: &Row) -> chrono::Duration {
     chrono::Duration::hours(row.max_age_hours.into())
 }
 
-/// Whether `kept` was made by what the row says now.
-fn of_row(kept: &Value, row: &Row) -> bool {
-    let with = kept["with"].as_array().cloned().unwrap_or_default();
-    kept["unit"] == row.unit
-        && kept["step"] == row.step
-        && kept["file"] == row.file
+/// Whether `built` (`kept`) has the four build fields of `row`.
+fn of_row(built: &Value, row: &Row) -> bool {
+    let with = built["with"].as_array().cloned().unwrap_or_default();
+    built["unit"] == row.unit
+        && built["step"] == row.step
+        && built["file"] == row.file
         && with == row.with
+}
+
+/// Whether `saved` (`failed.row`) still matches `row`, including its effective age.
+fn of_failed_row(saved: &Value, row: &Row) -> bool {
+    of_row(saved, row) && saved["max_age_hours"] == row.max_age_hours
 }
 
 #[derive(Debug, PartialEq)]
@@ -200,7 +205,10 @@ fn next(
     if trying["host"] != host && stamp(&trying["until"]).is_some_and(|until| now < until) {
         return Next::Rest;
     }
-    if doc["failed"]["main_sha"] == tip && !again {
+    let failed = &doc["failed"];
+    // One without its row is of an older builder.
+    let corrected = failed["row"].is_object() && !of_failed_row(&failed["row"], row);
+    if failed["main_sha"] == tip && !again && !corrected {
         return Next::Rest;
     }
     Next::Build
@@ -410,9 +418,9 @@ impl Worker {
         let now = h.clock().now();
         let host = self.lane.cfg.host.clone();
         let of_repo = docs.iter().filter(|((of, _), _)| of == repo);
-        for ((_, name), doc) in of_repo.clone() {
-            if !rows.iter().any(|row| row.name == *name) {
-                self.forget_program(h, doc.clone(), now).await?;
+        for (program, doc) in of_repo.clone() {
+            if !rows.iter().any(|row| row.name == program.1) {
+                self.forget_program(h, program, doc.clone(), now).await?;
             }
         }
         self.programs
@@ -489,16 +497,31 @@ impl Worker {
 
     /// The row of `doc` is gone: so is its program. A build that runs keeps its claim, and
     /// finds no row when it ends.
-    async fn forget_program(&self, h: &dyn Hub, mut doc: Doc, now: Time) -> Result<()> {
+    async fn forget_program(
+        &self,
+        h: &dyn Hub,
+        program: &Program,
+        mut doc: Doc,
+        now: Time,
+    ) -> Result<()> {
+        // The look's rules can be older than `doc`, which another builder may have written for
+        // a row added since. These are newer, and a later write fails the revision below.
+        let rules = h.doc_get(RULES).await?;
+        let gone = match rows(rules.as_ref()).remove(&program.0) {
+            Some(Ok(rows)) => !rows.iter().any(|row| row.name == program.1),
+            Some(Err(_)) => false,
+            None => true,
+        };
+        if !gone {
+            // The watch of the rules asks for the next look.
+            return Ok(());
+        }
         let v = &mut doc.value;
         let changed = remove(v, "kept") | remove(v, "failed");
         let trying = &v["trying"];
-        let program = json!([v["repo"], v["name"]]);
         let runs = if trying["host"] == self.lane.cfg.host {
             let building = self.programs.building.lock().unwrap();
-            building
-                .as_ref()
-                .is_some_and(|(of, ..)| json!(of) == program)
+            building.as_ref().is_some_and(|(of, ..)| of == program)
         } else {
             stamp(&trying["until"]).is_some_and(|until| now < until)
         };
@@ -690,7 +713,8 @@ impl Worker {
             return Ok(false);
         }
         let (repo, name) = &program;
-        let id = crate::build::new_build_id();
+        let clock = h.clock();
+        let id = crate::build::build_id_at(clock.now());
         // In the line it stands as the operator's build of main: after every other one.
         let r = json!({"id":id,"repo":repo,"unit":due.row.unit,"purpose":"main"});
         let cancel = Cancel::default();
@@ -708,9 +732,13 @@ impl Worker {
         let platform = self.lane.platform();
         let of = program_key(repo, &platform, name)?;
         let doc = format!("{PROGRAMS}{of}");
-        let (row, clock) = (&due.row, h.clock());
+        let row = &due.row;
         let host = self.lane.cfg.host.as_str();
-        let seen = self.see_main(repo, Vec::new(), Vec::new()).await?;
+        let seen = self.see_main(repo, Vec::new(), vec![row.clone()]).await?;
+        if !seen.elsewhere.is_empty() {
+            // Main has left this platform out since the look.
+            return Ok(true);
+        }
         let seen_at = clock.now();
         let limit = match self.lane.cfg.waits.get().build_limit {
             Duration::ZERO => LIMIT,
@@ -937,6 +965,8 @@ impl Worker {
                     let reason = Some(reason).filter(|r| !r.trim().is_empty());
                     d.value["failed"] = json!({"main_sha":trying["main_sha"],
                         "host":trying["host"],"at":utc_stamp(h.clock().now()),
+                        "row":{"unit":row.unit,"step":row.step,"file":row.file,
+                            "with":row.with,"max_age_hours":row.max_age_hours},
                         "reason":reason.as_deref().unwrap_or("the build failed")});
                 }
                 looks.fetch_or(!same, SeqCst);

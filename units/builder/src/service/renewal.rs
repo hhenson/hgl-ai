@@ -285,7 +285,7 @@ impl Worker {
             {
                 bail!(superseded::reason(&by));
             }
-            self.stamp(h.as_ref(), &mut r).await?;
+            self.stamp_asked(h.as_ref(), m, &mut r).await?;
         }
         if known {
             // Submitted again as it is.

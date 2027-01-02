@@ -21,6 +21,9 @@ struct Main {
     /// The commits of main, the tip last.
     commits: Mutex<Vec<String>>,
     built: Mutex<Vec<String>>,
+    ids: Mutex<Vec<String>>,
+    /// Its recipe has every step for other platforms alone.
+    elsewhere: AtomicBool,
     fails: Mutex<Option<&'static str>>,
     /// The next build tells the one and waits for the other.
     hold: Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>,
@@ -46,9 +49,10 @@ impl Main {
 }
 
 impl Maker for Main {
-    fn look(&self, repo: &str, commits: &[String], _: &[Row]) -> Result<Seen> {
+    fn look(&self, repo: &str, commits: &[String], rows: &[Row]) -> Result<Seen> {
         ensure!(repo != BROKEN, "no such repository");
         let main = self.commits.lock().unwrap();
+        let elsewhere = rows.iter().filter(|_| self.elsewhere.load(SeqCst));
         let behind = |c: &String| {
             let at = main.iter().position(|m| m == c)?;
             Some((c.clone(), (main.len() - 1 - at) as u64))
@@ -56,7 +60,9 @@ impl Maker for Main {
         Ok(Seen {
             tip: main.last().context("no main")?.clone(),
             landed: commits.iter().filter_map(behind).collect(),
-            elsewhere: Default::default(),
+            elsewhere: elsewhere
+                .map(|row| (row.unit.clone(), row.step.clone()))
+                .collect(),
         })
     }
 
@@ -64,6 +70,7 @@ impl Maker for Main {
         self.built.lock().unwrap().push(ask.main_sha.clone());
         let stopped = self.stopped.clone();
         let _hook = cancel.hook(move || stopped.notify_one());
+        self.ids.lock().unwrap().push(ask.id.clone());
         let hold = self.hold.lock().unwrap().take();
         if let Some((started, resume)) = hold {
             let _ = started.send(());
@@ -269,6 +276,21 @@ fn what_is_due_follows_main_the_row_the_bytes_and_the_age() {
     failed["failed"] = json!({"main_sha":tip});
     assert_eq!(decide(&failed, true, false), Next::Rest);
     assert_eq!(decide(&failed, true, true), Next::Build);
+    // `kept` keeps its four-field comparison even when `max_age_hours` changes, while
+    // `failed.row` compares the effective age too.
+    let mut short = row.clone();
+    short.max_age_hours = 1;
+    assert_eq!(
+        next(("host-a", now), &short, &own, &tip, true, false),
+        Next::Renew
+    );
+    failed["failed"]["row"] = json!({"unit":"demo","step":"build","file":"out/democ",
+        "with":[],"max_age_hours":72});
+    assert_eq!(decide(&failed, true, false), Next::Rest);
+    assert_eq!(
+        next(("host-a", now), &short, &failed, &tip, true, false),
+        Next::Build
+    );
     for (host, until, due) in [
         (PEER, "20270103T000001Z", Next::Rest),
         (PEER, "20270103T000000Z", Next::Build),
@@ -877,4 +899,100 @@ async fn a_look_follows_a_build_whose_last_write_lost_its_answer() {
         }
         follow.abort();
     }
+}
+
+/// Another builder made the program after this one had read the rules without its row.
+#[tokio::test(start_paused = true)]
+async fn a_look_by_older_rules_leaves_a_program_whose_row_is_back() {
+    use crate::service::Faulty;
+    let mut site = Site::new().await;
+    site.look().await;
+    site.set(json!({})).await;
+    let (slow, reached, resume) = Faulty::before_get(&site.h, site.name());
+    let mut looks = Looks::default();
+    let publish = async {
+        reached.await.unwrap();
+        site.set(json!({DEMO:[rule()]})).await;
+        site.write(|doc| doc["kept"]["host"] = PEER.into()).await;
+        let made = site.doc().await;
+        resume.send(()).unwrap();
+        made
+    };
+    let look = site.worker.look_at_programs(slow.as_ref(), &mut looks);
+    let (made, looked) = tokio::join!(publish, look);
+    looked.unwrap();
+    assert!(made.is_some());
+    assert_eq!(site.doc().await, made);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_left_the_platform_during_the_wait_is_skipped() {
+    let mut site = Site::new().await;
+    site.worker
+        .look_at_programs(site.h.as_ref(), &mut site.looks)
+        .await
+        .unwrap();
+    let due = site.worker.programs.due.lock().unwrap().pop_front();
+    let (program, due) = due.unwrap();
+    site.main.elsewhere.store(true, SeqCst);
+    *site.main.fails.lock().unwrap() = Some("no step build for this platform");
+    site.worker
+        .make_program(&site.h, program, due)
+        .await
+        .unwrap();
+    assert_eq!(site.doc().await, None);
+    assert!(site.main.built().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_corrected_while_the_builder_was_down_is_built_at_the_failed_tip() {
+    let mut site = Site::new().await;
+    let mut hourly = rule();
+    hourly["max_age_hours"] = 1.into();
+    site.set(json!({DEMO:[hourly]})).await;
+    *site.main.fails.lock().unwrap() = Some("no step build for this platform");
+    site.look().await;
+    let doc = site.doc().await.unwrap();
+    check(&doc);
+    assert_eq!(doc["failed"]["row"]["max_age_hours"], 1);
+    // A start knows no former row, and is no reason to try the same one again.
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 1);
+
+    // Changing only `max_age_hours` while down retries at the same tip on restart.
+    let mut explicit = rule();
+    explicit["max_age_hours"] = 72.into();
+    site.set(json!({DEMO:[explicit]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 2);
+    assert_eq!(
+        site.doc().await.unwrap()["failed"]["row"]["max_age_hours"],
+        72
+    );
+    // The default age is also 72, so omitting it is the same effective age.
+    site.set(json!({DEMO:[rule()]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 2);
+
+    *site.main.fails.lock().unwrap() = None;
+    let mut row = rule();
+    row["step"] = "compile".into();
+    site.set(json!({DEMO:[row]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    let doc = site.doc().await.unwrap();
+    assert_eq!(doc["kept"]["step"], "compile", "{doc}");
+    assert!(doc["failed"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_id_of_a_build_has_the_time_of_the_hubs_clock() {
+    let mut site = Site::new().await;
+    site.look().await;
+    let ids = site.main.ids.lock().unwrap().clone();
+    crate::build::check_build_id(&ids[0]).unwrap();
+    assert!(ids[0].starts_with("20261218-000000-"), "{ids:?}");
 }

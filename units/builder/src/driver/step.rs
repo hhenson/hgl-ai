@@ -40,6 +40,9 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The command passed, and an artifact of it was left out. Another run changes nothing.
     pub left_out: bool,
+    /// The `limit` is that of the retry, which left no result: the rest is of the first
+    /// attempt (hgl-ai#8488).
+    pub limit_of_retry: bool,
 }
 
 impl Completion {
@@ -64,14 +67,23 @@ impl Completion {
 
     fn verification_failed(&mut self, check: StepRun) {
         self.unreachable = check.unreachable;
-        self.summary.limit = check.limit.map(String::from);
+        self.retry_limited(check.limit);
         self.summary.status = if check.stopped || check.unreachable {
             StepStatus::Stopped
         } else {
             StepStatus::Fail
         };
-        self.summary.reason =
-            Some("retry refused: tracked inputs changed or could not be verified".into());
+        let why = match check.limit {
+            Some(limit) => format!("retry refused: verification reached its {limit} limit"),
+            None => "retry refused: tracked inputs changed or could not be verified".into(),
+        };
+        self.summary.reason = Some(why);
+    }
+
+    /// Keep the `limit` that left the retry without a result beside that of the first attempt.
+    fn retry_limited(&mut self, limit: Option<&str>) {
+        self.summary.limit = limit.map(String::from);
+        self.limit_of_retry = limit.is_some();
     }
 
     /// Add `why` there is no result of a retry to this result of the first attempt.
@@ -409,18 +421,18 @@ impl StepContext<'_> {
         }
     }
 
-    /// Run the step and, where it fails, its retry. What an outdated checks program finds
-    /// ends the step as not run (hgl-ai#8350).
-    pub fn execute(
+    /// Run one command of the step and, where it fails, its retry. What an outdated checks
+    /// program finds ends the step as not run (hgl-ai#8350).
+    fn attempt(
         &self,
         step: &Step,
-        spec: StepSpec,
+        spec: &StepSpec,
         st: StepSummary,
         cancel: &Cancel,
-        retrying: impl FnOnce(),
+        retrying: &mut Option<impl FnOnce()>,
     ) -> Completion {
         let mut done = self.attempts(step, spec, st, cancel, retrying);
-        if let Some(why) = self.outdated(step, &done.summary) {
+        if let Some(why) = self.outdated(step, spec, &done) {
             done.summary.status = StepStatus::NotRun;
             let own = done.summary.reason.take();
             let all: Vec<_> = [Some(why), own].into_iter().flatten().collect();
@@ -437,7 +449,8 @@ impl StepContext<'_> {
         run
     }
 
-    fn attempts(
+    /// Run the step: its command, after the lint that shares its row where there is one.
+    pub fn execute(
         &self,
         step: &Step,
         spec: StepSpec,
@@ -510,9 +523,9 @@ impl StepContext<'_> {
         done
     }
 
-    /// Run one command of the step. A failure takes the step's retry, where `retrying`
+    /// The attempts of one command. A failure takes the step's retry, where `retrying`
     /// still holds it.
-    fn attempt(
+    fn attempts(
         &self,
         step: &Step,
         spec: &StepSpec,
@@ -600,15 +613,17 @@ impl StepContext<'_> {
             if !saved {
                 let _ = std::fs::remove_file(self.log(step));
             }
-            let result = &mut first.summary;
-            result.limit = run.limit.map(String::from);
+            first.retry_limited(run.limit);
             if lost {
                 first.retry_lost(run.error.as_deref());
             } else if stopped {
+                let result = &mut first.summary;
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
                 first.no_retry(&format!("the retry could not start: {error}"));
+            } else if let Some(limit) = run.limit {
+                first.no_retry(&format!("the retry reached its {limit} limit"));
             }
             return first;
         }
@@ -626,6 +641,7 @@ impl StepContext<'_> {
                     parsed: first.parsed,
                     unreachable: run.unreachable,
                     left_out: false,
+                    limit_of_retry: false,
                 };
             }
             for path in &mut failed.artifacts {
@@ -671,7 +687,6 @@ impl StepContext<'_> {
     ) -> Completion {
         let exec = self.exec;
         let ws = self.ws;
-        let log_dir = &self.opts.log_dir;
         let log = self.log(step);
         st.start_offset_ms = r
             .launched
@@ -688,6 +703,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 left_out: false,
+                limit_of_retry: false,
             };
         }
         st.exit = r.exit;
@@ -730,77 +746,15 @@ impl StepContext<'_> {
             _ => None,
         };
         // Artifacts, then the parse (which may read XML reports among them).
-        let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut left_out = false;
-        if !step.artifacts.is_empty() {
-            let dest = log_dir.join("artifacts").join(&step.name);
-            let below = match self.opts.artifact_paths {
-                true => vec![
-                    format!("{}/{}", ws.src, step.cwd),
-                    ws.build.clone(),
-                    ws.src.clone(),
-                ],
-                false => Vec::new(),
-            };
-            let mut spent = crate::exec::Spent::default();
-            let mut all = crate::exec::Collected::default();
-            let limit = self.opts.artifact_limit.get();
-            let mut tries = crate::exec::Tries::new(self.opts.waits.clone());
-            let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
-                let target = crate::exec::ArtifactTarget {
-                    dir: &dest,
-                    below: &below,
-                    kept,
-                    spent: &mut spent,
-                    seen,
-                    limit,
-                    again: &mut tries,
-                };
-                let got = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
-                all.also(got.left_out, got.lost);
-                let named = got.files.into_iter().map(|p| {
-                    let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
-                    (rel, p)
-                });
-                named.collect::<Vec<_>>()
-            };
-            // What this attempt wrote. Only that can hold its test results.
-            let earlier = versions.clone();
-            let mut kept = Vec::new();
-            for (rel, p) in collect(versions, &[]) {
-                if rel.ends_with(".xml") {
-                    reports.push((rel.clone(), read_log(&p)));
-                }
-                st.artifacts.push(rel);
-                kept.push(p);
-            }
-            // What the first attempt wrote and a retry left as it was is still
-            // the step's artifact, for the pack. A new file of its name goes first.
-            if !earlier.is_empty() {
-                let mut written = versions.difference(&earlier).cloned().collect();
-                let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
-                st.artifacts.extend(left);
-            }
-            // The next unit to need the file could not tell why it is not there. A step
-            // that has failed says so too, beside its own reason.
-            let (why, fault) = (all.why(), all.fault());
-            if (why.is_some() || fault.is_some())
-                && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
-            {
-                if st.status == StepStatus::Pass {
-                    left_out = why.is_some();
-                    // A fault of the host alone is no verdict on the change.
-                    st.status = if left_out {
-                        StepStatus::Fail
-                    } else {
-                        StepStatus::NotRun
-                    };
-                }
-                let own = st.reason.take();
-                let all = [own, why, fault.map(|fault| fault.0)];
-                st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
-            }
-        }
+        let (reports, left_out) = collect_artifacts(
+            exec,
+            ws,
+            (step, &spec.env),
+            self.opts,
+            cancel,
+            versions,
+            &mut st,
+        );
         let bytes = read_log(&log);
         if step.parser == crate::ParserKind::Cargo && st.status == StepStatus::Pass {
             st.cargo_pack_empty = std::fs::metadata(&log)
@@ -866,6 +820,92 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             left_out,
+            limit_of_retry: false,
         }
     }
+}
+
+pub(crate) fn collect_artifacts(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    (step, env): (&Step, &[(String, String)]),
+    opts: &Options,
+    cancel: &Cancel,
+    versions: &mut BTreeSet<(PathBuf, String)>,
+    st: &mut StepSummary,
+) -> (Vec<(String, Vec<u8>)>, bool) {
+    let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut left_out = false;
+    if step.artifacts.is_empty() {
+        return (reports, left_out);
+    }
+    let log_dir = &opts.log_dir;
+    let dest = log_dir.join("artifacts").join(&step.name);
+    let below = match opts.artifact_paths {
+        true => vec![
+            format!("{}/{}", ws.src, step.cwd),
+            ws.build.clone(),
+            ws.src.clone(),
+        ],
+        false => Vec::new(),
+    };
+    let mut spent = crate::exec::Spent::default();
+    let mut all = crate::exec::Collected::default();
+    let limit = opts.artifact_limit.get();
+    let mut tries = crate::exec::Tries::new(opts.waits.clone());
+    let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
+        let target = crate::exec::ArtifactTarget {
+            dir: &dest,
+            below: &below,
+            kept,
+            spent: &mut spent,
+            seen,
+            limit,
+            again: &mut tries,
+        };
+        let got = exec.collect(ws, &step.cwd, &step.artifacts, env, target, cancel);
+        all.also(got.left_out, got.lost);
+        let named = got.files.into_iter().map(|p| {
+            let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
+            (rel, p)
+        });
+        named.collect::<Vec<_>>()
+    };
+    // What this attempt wrote. Only that can hold its test results.
+    let earlier = versions.clone();
+    let mut kept = Vec::new();
+    for (rel, p) in collect(versions, &[]) {
+        if rel.ends_with(".xml") {
+            reports.push((rel.clone(), read_log(&p)));
+        }
+        st.artifacts.push(rel);
+        kept.push(p);
+    }
+    // What the first attempt wrote and a retry left as it was is still
+    // the step's artifact, for the pack. A new file of its name goes first.
+    if !earlier.is_empty() {
+        let mut written = versions.difference(&earlier).cloned().collect();
+        let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
+        st.artifacts.extend(left);
+    }
+    // The next unit to need the file could not tell why it is not there. A step
+    // that has failed says so too, beside its own reason.
+    let (why, fault) = (all.why(), all.fault());
+    if (why.is_some() || fault.is_some())
+        && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+    {
+        if st.status == StepStatus::Pass {
+            left_out = why.is_some();
+            // A fault of the host alone is no verdict on the change.
+            st.status = if left_out {
+                StepStatus::Fail
+            } else {
+                StepStatus::NotRun
+            };
+        }
+        let own = st.reason.take();
+        let all = [own, why, fault.map(|fault| fault.0)];
+        st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
+    }
+    (reports, left_out)
 }

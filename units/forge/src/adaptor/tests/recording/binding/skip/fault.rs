@@ -2,8 +2,8 @@
 //! document, one transient failure for each selected read, or a write whose
 //! answer is lost.
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox, Place,
-    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, EventStep, Hub, HubError, KeyPart, Message, NoteInbox,
+    Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::{
@@ -93,6 +93,10 @@ impl Hub for FailReads {
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
+    }
+
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_once(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -222,5 +226,9 @@ impl Hub for FailReads {
             }
         }
         self.hub.doc_keys(prefix).await
+    }
+
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
     }
 }

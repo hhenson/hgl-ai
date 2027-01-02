@@ -49,6 +49,10 @@ impl Bare {
         Ok((bare, idle))
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.cwd
+    }
+
     /// Ask the bridge for leave to act. Some: the result of a turn that may not.
     pub async fn refused(
         &self,

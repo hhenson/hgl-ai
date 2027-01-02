@@ -196,7 +196,8 @@ pub fn parse(words: &[&str]) -> Result<Order> {
         }
     }
     let wait = match wait {
-        // The first look at a repository copies it.
+        // External reads run beside the messages and settle on the kit's retry interval (30s by
+        // default), and the first look at a repository copies it.
         None if *way == BASE => Duration::minutes(15),
         None => Duration::minutes(5),
         Some(given) => duration(given).map_err(usage)?,
@@ -271,17 +272,26 @@ pub async fn send(hub: &dyn Hub, order: &Order) -> Result<Done> {
              before counts"
         )
         .unwrap();
-        // The reply has no room for it, and the record is written before the reply is.
-        let name = format!("doc.release.override.{id}");
-        let doc = hub.doc_get(&name).await.ok().flatten();
-        match doc.and_then(|doc| serde_json::from_value::<Record>(doc.value).ok()) {
-            Some(record) => {
-                for old in &record.changed.set_aside {
-                    writeln!(text, "Set aside: {old}. That issue can be closed").unwrap();
+        let aside = match reply.set_aside() {
+            Some(aside) => Some(aside),
+            None => {
+                // An older reply has no list, and its record is written before the reply is.
+                let name = format!("doc.release.override.{id}");
+                let doc = hub.doc_get(&name).await.ok().flatten();
+                match doc.and_then(|doc| serde_json::from_value::<Record>(doc.value).ok()) {
+                    Some(record) => Some(record.changed.set_aside),
+                    None => {
+                        writeln!(text, "The old issues are in {name}, which was not read").unwrap();
+                        None
+                    }
                 }
-                value["set_aside"] = json!(record.changed.set_aside);
             }
-            None => writeln!(text, "The old issues are in {name}, which was not read").unwrap(),
+        };
+        if let Some(aside) = aside {
+            for old in &aside {
+                writeln!(text, "Set aside: {old}. That issue can be closed").unwrap();
+            }
+            value["set_aside"] = json!(aside);
         }
     }
     Ok(Done::new(value, text))

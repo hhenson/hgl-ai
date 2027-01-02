@@ -58,6 +58,15 @@ pub fn min_period(doc: &Value) -> i64 {
 }
 
 pub fn check_fields(shape: &Value, value: &Value, path: &str) -> Result<()> {
+    if let Some(alternatives) = shape["oneOf"].as_array()
+        && alternatives.iter().any(|alternative| {
+            (alternative.get("properties").is_some()
+                || alternative.get("additionalProperties").is_some())
+                && check_fields(alternative, value, path).is_ok()
+        })
+    {
+        return Ok(());
+    }
     for (key, child) in map(value) {
         let field = shape["properties"]
             .get(key)

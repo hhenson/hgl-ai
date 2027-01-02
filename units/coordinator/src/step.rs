@@ -334,8 +334,12 @@ pub async fn send(hub: &dyn Hub, mut asked: Asked, tuning: &Tuning) -> Result<Do
     }
     let again = if answer.repeated { " before" } else { "" };
     let mut said = format!("done{again} {id}\n");
-    // The kit's answer has no value. Its record is written before the answer.
-    match set_aside(hub, &id).await {
+    // Only an older kit's answer needs its record read.
+    let found = match answer.set_aside() {
+        Some(found) => Ok(found),
+        None => set_aside(hub, &id).await,
+    };
+    match found {
         Ok(found) => {
             for what in &found {
                 // The service has masked and escaped it.
