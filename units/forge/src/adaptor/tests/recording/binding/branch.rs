@@ -2,7 +2,7 @@
 //! `doc.forge.binding.*` claims and reconciled at startup (hgl-ai#8866).
 use super::life::{LATER, later, next_pull, reopen};
 use super::refused::events as refusal_events;
-use super::taken::ready;
+use super::taken::{bind_pin, ready, sent_by};
 use super::*;
 
 fn check_schema(doc: &Value) {
@@ -550,10 +550,115 @@ async fn wrong_branch_refusal_ensures_branch_document_stands_before_event() {
     let refused = refusal_events(&bus);
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].body["cause"], "branch");
-    // Rollout order in evt.forge.refused.v1: `expected_branch` and `to: "worker"` wait
-    // until tree, state, bridge, roles and coordinator support wrong-branch mends.
-    assert_eq!(refused[0].body["to"], "operator");
-    assert!(refused[0].body.get("expected_branch").is_none());
+    // The worker's bridge mends it from this event and the document.
+    assert_eq!(refused[0].body["to"], "worker");
+    assert_eq!(refused[0].body["expected_branch"], BRANCH);
+    assert_eq!(
+        refused[0].body["line"],
+        format!(
+            "the task's branch is {BRANCH}, not {LATER}: the service will mend the clean copy and send the Ready again"
+        )
+    );
+}
+
+/// A mend cannot put these right, and the coordinator hands a refusal with
+/// `expected_branch` to nobody.
+#[tokio::test(start_paused = true)]
+async fn any_other_branch_refusal_names_no_expected_branch_and_goes_to_the_operator() {
+    for (case, reason) in [
+        ("main", "is the main branch"),
+        ("another task's", "push the work there"),
+        ("other pull request", "push the work there"),
+        ("other main branch", "push the work there"),
+        ("pin updater", "push the work there"),
+        ("v2 authors", "push the work there"),
+        ("closed", "#40 of branch tasks/demo-12 is closed"),
+        ("ended life", "is still open from before"),
+    ] {
+        let (bus, state, ingress) = super::transitions::opened().await;
+        let hub = ingress.hub.as_ref();
+        let mut msg = ready(&ingress, "wrong", 12, LATER, "host-a");
+        match case {
+            "main" => msg.body["branch"] = json!("main"),
+            "another task's" => {
+                let claim = json!({
+                    "repository": "Owner/demo",
+                    "issue": 13,
+                    "branch": LATER,
+                    "base": "main",
+                    "writer_id": 7,
+                    "marker": "m13",
+                    "unsent": false,
+                    "pr": 41
+                });
+                let key = binding_key_of("demo", 13);
+                hub.doc_create(&key, claim).await.unwrap();
+                ready::load(&ingress).await.unwrap();
+            }
+            "other pull request" => msg.env.about.as_mut().unwrap().pr = Some(39),
+            "other main branch" => {
+                let key = binding_key_of("demo", 12);
+                let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+                doc.value["base"] = json!("trunk");
+                hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+            }
+            "pin updater" => {
+                bind_pin(&bus).await;
+                msg = sent_by(&ingress, "wrong", "pin-updater", "pin");
+                msg.body["branch"] = json!(LATER);
+            }
+            "v2 authors" => {
+                msg.body["ready_authors"] = json!({
+                    "task": {"repo": "demo", "issue": 12},
+                    "families": ["claude"]
+                });
+            }
+            "closed" => {
+                {
+                    let mut f = state.lock().unwrap();
+                    f.open_items = json!([]);
+                    f.timeline = json!([{"id":82,"type":"close","created_at":DATE}]);
+                    f.pulls[1]["state"] = json!("closed");
+                    f.pulls[1]["closed_at"] = json!(DATE);
+                }
+                assert!(ingress.reconcile().await.unwrap().is_empty());
+            }
+            _ => {
+                reopen(&bus, "host-b").await;
+                msg = later(&ingress, "wrong", LATER, "host-b");
+            }
+        }
+        let outcome = ready::handle(&ingress, hub, &msg).await;
+        assert!(
+            matches!(&outcome, Handled::Refused(why) if why.contains(reason)),
+            "{case}: {outcome:?}"
+        );
+        let refused = refusal_events(&bus);
+        assert_eq!(refused.len(), 1, "{case}");
+        let body = &refused[0].body;
+        assert_eq!(body["cause"], "branch", "{case}");
+        assert_eq!(body["to"], "operator", "{case}");
+        assert!(body.get("expected_branch").is_none(), "{case}");
+    }
+}
+
+/// The saved refusal is published whole by a later attempt.
+#[tokio::test(start_paused = true)]
+async fn a_mendable_refusal_keeps_its_expected_branch_over_a_restart() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    let wrong = ready(&ingress, "wrong", 12, LATER, "host-a");
+    bus.cut("evt.forge.refused", 0);
+    let outcome = ready::handle(&ingress, ingress.hub.as_ref(), &wrong).await;
+    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert!(refusal_events(&bus).is_empty());
+
+    let restarted = start(&bus, &state);
+    let outcome = ready::handle(&restarted, restarted.hub.as_ref(), &wrong).await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    let refused = refusal_events(&bus);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body["to"], "worker");
+    assert_eq!(refused[0].body["expected_branch"], BRANCH);
 }
 
 #[tokio::test(start_paused = true)]

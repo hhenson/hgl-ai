@@ -39,6 +39,9 @@ pub(super) enum To {
 pub(in crate::adaptor) struct Refusal {
     cause: Cause,
     to: To,
+    /// The task's claimed branch, only where the worker's bridge can mend the Ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_branch: Option<String>,
     pub line: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
@@ -61,6 +64,7 @@ impl Refusal {
         Self {
             cause,
             to,
+            expected_branch: None,
             line: clean(&line),
             paths: Vec::new(),
             both: false,
@@ -82,6 +86,12 @@ impl Refusal {
     pub(super) fn to(mut self, to: To) -> Self {
         self.to = to;
         self
+    }
+
+    /// To the worker, whose bridge mends the Ready onto `branch` without a model turn.
+    pub(super) fn expecting(mut self, branch: &str) -> Self {
+        self.expected_branch = Some(branch.to_owned());
+        self.to(To::Worker)
     }
 
     /// To the worker, and to the operator too.
