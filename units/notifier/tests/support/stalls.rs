@@ -1073,22 +1073,21 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
     assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "dropped");
     assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
 
-    // Once `hgl-ai.99` is readable again, tick 3 un-defers `rem_2410` and pushes #2410's
-    // due active reminder cleanly.
+    // Once `hgl-ai.99` is readable again, tick 3 un-defers `rem_2410` and coalesces it
+    // with #2410's due active repeat into a single delivery (no duplicate item created).
     invalid.lock().unwrap().remove("doc.state.task.hgl-ai.99");
     fleet.after(300);
     fleet.stall_tick("tick-uncertain-3", "watch", 3, 300).await;
-    for _ in 0..2 {
-        let recovered = fleet.attempts.recv().await.unwrap();
-        assert_eq!(
-            recovered.title,
-            "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-        );
-    }
+    let recovered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        recovered.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
     assert_eq!(handled(&mut up, "tick-uncertain-3").await, Handled::Done);
     fleet.settled(&rem_2410, "sent", "").await;
+    assert!(fleet.attempts.try_recv().is_err());
     let rem_2410_due = stall::reminder_id("tick-uncertain-3", &key_2410);
-    fleet.settled(&rem_2410_due, "sent", "").await;
+    assert!(fleet.item(&rem_2410_due).await.is_none());
 
     // Retries becoming due BETWEEN ticks during a fault: link #2410 to healthy #42, enqueue
     // two retries due in 60s while both #42 and #43 are healthy, then corrupt #43 BEFORE
