@@ -456,8 +456,15 @@ impl Tree {
             "remove" if crate::retire::RemoveAsk::read(args).is_some() || legacy_remove(args) => {
                 None
             }
-            "set-branch" if args.len() == 2 => None,
-            "reopen" if matches!(args, [_, "--reason", _]) => None,
+            "set-branch"
+                if (args.len() == 2 && !args[0].starts_with("--") && ctx.request.is_none())
+                    || (args.is_empty() && ctx.request.is_some()) =>
+            {
+                None
+            }
+            "reopen" if crate::reopen::ReopenAsk::read(args).is_some() && ctx.request.is_none() => {
+                None
+            }
             "override" if Ask::read(args).is_some() => None,
             _ => return Err(usage().into()),
         };
@@ -475,8 +482,12 @@ impl Tree {
             }
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
-            ("set-branch", [key, branch]) => trees.change_branch(key, branch),
-            ("reopen", [key, _, reason]) => trees.reopen(key, reason),
+            ("set-branch", [key, branch]) => trees.change_branch(key, branch, None),
+            ("set-branch", []) => trees.change_branch_request(request),
+            ("reopen", args) => {
+                let ask = crate::reopen::ReopenAsk::read(args).ok_or_else(usage)?;
+                trees.reopen_asked(&ask)
+            }
             ("override", args) => trees.release(&Ask::read(args).ok_or_else(usage)?),
             ("remove", args) => {
                 if let Some(ask) = crate::retire::RemoveAsk::read(args) {
@@ -517,7 +528,9 @@ impl Tree {
                 }
                 let mut value = match e {
                     TreeError::Gone(_, receipt) => *receipt,
-                    TreeError::InUse(_, holder) if *cmd == "free" => json!({"holder": *holder}),
+                    TreeError::InUse(_, holder) if matches!(*cmd, "free" | "set-branch") => {
+                        json!({"holder": *holder})
+                    }
                     _ => json!({}),
                 };
                 value["code"] = code.into();
@@ -1963,7 +1976,33 @@ impl Trees {
         Ok(json!({"key":key,"freed":freed}))
     }
 
-    fn change_branch(&self, key: &str, branch: &str) -> Result<Value> {
+    pub(crate) fn change_branch_request(&self, request: &Value) -> Result<Value> {
+        let obj = request
+            .as_object()
+            .ok_or_else(|| TreeError::Invalid("invalid set-branch request".into()))?;
+        let key = obj
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TreeError::Invalid("missing key".into()))?;
+        let branch = obj
+            .get("branch")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TreeError::Invalid("missing branch".into()))?;
+        let user = match obj.get("user") {
+            Some(v) => Some(User::read(v)?),
+            None => None,
+        };
+        self.change_branch(key, branch, user.as_ref())
+    }
+
+    pub(crate) fn change_branch(
+        &self,
+        key: &str,
+        branch: &str,
+        user: Option<&User>,
+    ) -> Result<Value> {
+        crate::check_branch(branch)
+            .map_err(|_| TreeError::Invalid("invalid branch name".into()))?;
         let (dir, lock, place) = if key.contains('=') {
             let p = Place::parse(self, key)?;
             if p.suffix.is_some() || p.task.is_none() {
@@ -1979,7 +2018,7 @@ impl Trees {
             let held = self.inspect_lock(&row.dir)?;
             (row.dir, held, None)
         };
-        let changed = self.change_branch_at(&dir, key, branch, place.as_ref());
+        let changed = self.change_branch_at(&dir, key, branch, place.as_ref(), user);
         drop(lock);
         match &place {
             Some(p) => self.past(p, changed),
@@ -1993,9 +2032,10 @@ impl Trees {
         key: &str,
         branch: &str,
         place: Option<&Place>,
+        user: Option<&User>,
     ) -> Result<Value> {
         if let Some(p) = place {
-            p.check_user(None)?;
+            p.check_user(user)?;
         }
         let mut file = read_task(dir)?;
         if self.record(dir, &file, 0).key() != key {
@@ -2236,8 +2276,17 @@ mod tests {
         err.downcast_ref::<WithValue>().unwrap().value.clone()
     }
 
-    #[test]
-    fn free_in_use_names_the_holder_without_redaction() {
+    struct SecretTreeHost {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        host: PathBuf,
+        work: PathBuf,
+        repo: String,
+        key: String,
+        dir: PathBuf,
+    }
+
+    fn secret_tree_host() -> SecretTreeHost {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let host = host_file(&root);
@@ -2246,17 +2295,64 @@ mod tests {
         let key = format!("host-a={repo}=12");
         let dir = work.join(format!(".tasks/{repo}#12/{repo}#12"));
         std::fs::create_dir_all(&dir).unwrap();
+        SecretTreeHost {
+            _temp: temp,
+            root,
+            host,
+            work,
+            repo,
+            key,
+            dir,
+        }
+    }
 
-        let holder = json!({
+    fn worker_turn(role: &str, repo: &str, turn: &str) -> Value {
+        json!({
             "kind": "turn",
-            "seat": {
-                "kind": "worker",
-                "role": "impl",
-                "repo": repo,
-                "issue": 12
-            },
-            "turn": format!("20261219T090000Z-host-a-impl-{repo}-12-1-1")
-        });
+            "seat": {"kind": "worker", "role": role, "repo": repo, "issue": 12},
+            "turn": turn,
+        })
+    }
+
+    fn hold_place_lock(root: &Path, work: &Path, key: &str) -> std::fs::File {
+        let remote = Remote {
+            clone_url: format!("{}/{{repo}}.git", root.display()),
+            branch_prefix: String::new(),
+        };
+        let layout = Layout::new(work.to_path_buf()).unwrap();
+        let trees = Trees::with(layout, "host-a", &remote, Git::default());
+        let place = Place::parse(&trees, key).unwrap();
+        let lock_path = lock::FileLock::try_turn(work, &place.root)
+            .unwrap()
+            .unwrap()
+            .path()
+            .to_owned();
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        lock_file
+    }
+
+    #[test]
+    fn free_in_use_names_the_holder_without_redaction() {
+        let SecretTreeHost {
+            _temp,
+            root,
+            host,
+            work,
+            repo,
+            key,
+            dir,
+        } = secret_tree_host();
+
+        let holder = worker_turn(
+            "impl",
+            &repo,
+            &format!("20261219T090000Z-host-a-impl-{repo}-12-1-1"),
+        );
         std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
 
         let caller = json!({"kind": "build", "build": "20261219-085000-4c2a19"});
@@ -2330,24 +2426,7 @@ mod tests {
         }
 
         // When the place lock itself is held, tree does not state a holder.
-        let remote = Remote {
-            clone_url: format!("{}/{{repo}}.git", root.display()),
-            branch_prefix: String::new(),
-        };
-        let layout = Layout::new(work.clone()).unwrap();
-        let trees = Trees::with(layout, "host-a", &remote, Git::default());
-        let place = Place::parse(&trees, "host-a=demo=12").unwrap();
-        let lock_path = lock::FileLock::try_turn(&work, &place.root)
-            .unwrap()
-            .unwrap()
-            .path()
-            .to_owned();
-        let lock_file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        lock_file.try_lock().unwrap();
+        let lock_file = hold_place_lock(&root, &work, "host-a=demo=12");
         let locked = run_err(
             &host,
             &["tree", "free"],
@@ -4337,5 +4416,141 @@ mod tests {
         assert!(!detail.contains("(stale)"), "{detail}");
         let fix = locks["fix"].as_str().unwrap();
         assert!(fix.contains("verify"), "{fix}");
+    }
+
+    #[test]
+    fn set_branch_in_use_names_the_holder_without_redaction() {
+        let t = secret_tree_host();
+
+        let holder = worker_turn(
+            "review",
+            &t.repo,
+            &format!("20270102T101400Z-host-a-review-{}-12-1-1", t.repo),
+        );
+        std::fs::write(t.dir.join("user.json"), holder.to_string()).unwrap();
+
+        let other_turn = worker_turn(
+            "impl",
+            &t.repo,
+            &format!("20270102T101500Z-host-a-impl-{}-12-1-2", t.repo),
+        );
+
+        // Direct CLI form and request form (with omitted or different user) all return `in-use` + `holder`.
+        for (args, req) in [
+            (
+                &["tree", "set-branch", t.key.as_str(), "v3/q12-task"][..],
+                None,
+            ),
+            (
+                &["tree", "set-branch"][..],
+                Some(json!({"key": t.key, "branch": "v3/q12-task"})),
+            ),
+            (
+                &["tree", "set-branch"][..],
+                Some(json!({"key": t.key, "branch": "v3/q12-task", "user": other_turn})),
+            ),
+        ] {
+            let refused = run_err(&t.host, args, req);
+            assert_eq!(refused["code"], "in-use", "{args:?}: {refused}");
+            assert_eq!(refused["holder"], holder, "{args:?}: {refused}");
+            let error = refused["error"].as_str().unwrap();
+            assert!(!error.contains(&t.repo), "{error}");
+            assert!(error.contains("[redacted]"), "{error}");
+        }
+
+        // When the place lock itself is held, tree does not state a holder.
+        let lock_file = hold_place_lock(&t.root, &t.work, &t.key);
+        let locked = run_err(
+            &t.host,
+            &["tree", "set-branch"],
+            Some(json!({"key": t.key, "branch": "v3/q12-task", "user": holder})),
+        );
+        assert_eq!(locked["code"], "in-use");
+        assert!(locked.get("holder").is_none(), "{locked}");
+        drop(lock_file);
+    }
+
+    #[test]
+    fn set_branch_and_reopen_validate_cli_and_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let host = host_file(&root);
+
+        // Usage errors (exit 2) for set-branch and reopen.
+        for (args, request) in [
+            (&["tree", "set-branch"][..], None),
+            (&["tree", "set-branch", "host-a=demo=12"][..], None),
+            (
+                &["tree", "set-branch", "host-a=demo=12", "v3/q12-task"][..],
+                Some(json!({"key": "host-a=demo=12", "branch": "v3/q12-task"})),
+            ),
+            (
+                &["tree", "set-branch", "--unknown", "v3/q12-task"][..],
+                None,
+            ),
+            (
+                &["tree", "reopen", "host-a=demo=12", "--reason", "again"][..],
+                Some(json!({})),
+            ),
+            (
+                &[
+                    "tree",
+                    "reopen",
+                    "host-a=demo=12",
+                    "--branch",
+                    "v3/q12-task",
+                ][..],
+                None,
+            ),
+        ] {
+            let ctx = Ctx {
+                host_file: Some(host.clone()),
+                json: true,
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                request,
+                ..Ctx::default()
+            };
+            let err = Tree.run(&ctx).unwrap_err();
+            assert!(err.is::<Usage>(), "{args:?}: expected Usage, got {err:?}");
+        }
+
+        // Request-file bad-request cases for set-branch.
+        for bad_req in [
+            Value::Null,
+            json!({"branch": "v3/q12-task"}),
+            json!({"key": "host-a=demo=12"}),
+            json!({"key": "host-a=demo=12", "branch": ""}),
+            json!({"key": "host-a=demo=12", "branch": "-bad"}),
+            json!({"key": "host-a=demo=12", "branch": "v3/q12-task", "user": null}),
+            json!({
+                "key": "host-a=demo=12",
+                "branch": "v3/q12-task",
+                "user": {
+                    "kind": "turn",
+                    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}
+                }
+            }),
+        ] {
+            let refused = run_err(&host, &["tree", "set-branch"], Some(bad_req.clone()));
+            assert_eq!(refused["code"], "bad-request", "{bad_req}: {refused}");
+        }
+
+        // Invalid --branch on reopen returns bad-request before checking removed state.
+        for bad_branch in ["", "-bad", "a..b", "HEAD"] {
+            let refused = run_err(
+                &host,
+                &[
+                    "tree",
+                    "reopen",
+                    "host-a=demo=12",
+                    "--reason",
+                    "again",
+                    "--branch",
+                    bad_branch,
+                ],
+                None,
+            );
+            assert_eq!(refused["code"], "bad-request", "{bad_branch:?}: {refused}");
+        }
     }
 }
