@@ -3,7 +3,6 @@ unit = "checks"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_checks"
 parser = "cargo"
 time = "10m"

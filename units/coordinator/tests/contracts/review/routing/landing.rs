@@ -406,7 +406,13 @@ async fn a_lost_reply_is_settled_by_the_landers_own_record() {
         let state = row::saved(&ctx).await["routing"]["land"]["state"].clone();
         match case {
             "refused" => assert!(state["Refused"].is_object()),
-            "dropped" => assert_eq!(state, "Dropped"),
+            "dropped" => {
+                assert_eq!(state, "Dropped");
+                let wait = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+                assert_eq!(wait.on, "new-head");
+                let way = format!("hgl-ai land override merge demo#34 {HEAD} --reason TEXT");
+                assert_eq!(wait.way, Some(way));
+            }
             _ => assert_eq!(state, "Queued"),
         }
         assert!(answering.findings().is_empty());

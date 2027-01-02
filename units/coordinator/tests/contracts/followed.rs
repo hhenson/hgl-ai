@@ -28,6 +28,9 @@ async fn a_followed_repository_starts_no_task_and_a_served_one_does() {
     let answering = p.answer_requests(&unit).await;
     assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
     assert!(p.hub.stored().is_empty());
+    let wait = crate::waiting::wait_of(&ctx, "hgl-ai", 2385).await.unwrap();
+    assert_eq!(wait.on, "followed");
+    assert_eq!(wait.owed_by, hgl_ai_kit::wait::Debtor::Owner);
 
     let served = label(&p, &m, 2, ("demo", 66)).await;
     assert_eq!(follows().handle(&ctx, &served).await, Handled::Done);

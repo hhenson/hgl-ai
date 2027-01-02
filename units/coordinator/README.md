@@ -233,6 +233,7 @@ override merge REPO#PR HEAD`.
 | The forge's word on an issue or a pull request was lost, or a landing waits for it | `hgl-ai forge override read REPO N` |
 | The pull request merged and the lander never records it | `step closed`, once the issue is closed |
 | The task's document in state is behind or wrong | `hgl-ai state override rebuild KEY` |
+| The rules name no controller seat, or two, so an escalation reaches nobody | `hgl-ai rules set seat JSON`, with the role `controller` at exactly one seat. The health check `controller-seat` fails until then |
 | A seat document cannot be read | none here: it is the bridge's. It holds its own task alone, and `seat-documents` names it |
 | The issue was opened again and the bridge does not clear the earlier worker | none here: the bridge clears it |
 | A standing role has to stay at one place, or waits at the one that it is pinned to | `hgl-ai coordinator override pin-seat SEAT`, or `release-seat SEAT --at REVISION` |

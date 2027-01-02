@@ -3,7 +3,6 @@ unit = "deploy"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tar -xf artifacts/compile/deploy-tests.tar && cd units/deploy && tests/unit && tests/agent && tests/contracts"
 needs = ["tool:tar"]
 time = "10m"
