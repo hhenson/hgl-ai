@@ -16,9 +16,13 @@ SYSTEM=/usr/bin:/bin:/usr/sbin:/sbin
 platform=$(uname -s)
 if [ "$platform" = Darwin ] && [ "${HGL_MAC_ENV:-}" != clean ]; then
     exec /usr/bin/env -i HOME="$HOME" HGL_MAC_ENV=clean PATH="$SYSTEM" \
-        MAC_AGY_LOGIN="${MAC_AGY_LOGIN:-}" MAC_CODEX_LOGIN="${MAC_CODEX_LOGIN:-}" JOBS="${JOBS:-4}" \
-        START_SECONDS="${START_SECONDS:-60}" STOP_SECONDS="${STOP_SECONDS:-120}" \
-        STABLE_SECONDS="${STABLE_SECONDS:-15}" RETRY_SECONDS="${RETRY_SECONDS:-1}" \
+        ${MAC_AGY_LOGIN:+"MAC_AGY_LOGIN=$MAC_AGY_LOGIN"} \
+        ${MAC_CODEX_LOGIN:+"MAC_CODEX_LOGIN=$MAC_CODEX_LOGIN"} \
+        ${JOBS:+"JOBS=$JOBS"} \
+        ${START_SECONDS:+"START_SECONDS=$START_SECONDS"} \
+        ${STOP_SECONDS:+"STOP_SECONDS=$STOP_SECONDS"} \
+        ${STABLE_SECONDS:+"STABLE_SECONDS=$STABLE_SECONDS"} \
+        ${RETRY_SECONDS:+"RETRY_SECONDS=$RETRY_SECONDS"} \
         /bin/sh "$here/$me" "$@"
 fi
 ACCOUNT_KIND= ACCOUNT_LOGIN= local_seat=false from_seat=false
@@ -38,14 +42,35 @@ else
         *) usage ;;
     esac
 fi
-agy=${MAC_AGY_LOGIN:-agy-mac192}
-codex=${MAC_CODEX_LOGIN:-codex-h-hn-mac192}
 valid() {
     case $1 in ''|[!a-z0-9]*|*[!a-z0-9_-]*) no "invalid login or host name" ;; esac
     [ ${#1} -le 32 ] || no "name too long"
 }
-valid "$agy"; valid "$codex"
-[ "$agy" != "$codex" ] || no "choose distinct logins"
+# Source a settings file while keeping non-empty environment overrides (and
+# explicit empty values for ACCOUNT_PEER and ACCOUNT_ROLE).
+source_under_env() {
+    _hgl_file=$1; shift
+    _hgl_vars=$*
+    for _hgl_v in $_hgl_vars; do
+        case $_hgl_v in
+        ACCOUNT_PEER|ACCOUNT_ROLE)
+            eval "if [ \"\${$_hgl_v+set}\" = set ]; then _hgl_save_$_hgl_v=\$$_hgl_v _hgl_had_$_hgl_v=1; else _hgl_had_$_hgl_v=0; fi" ;;
+        *)
+            eval "if [ -n \"\${$_hgl_v:-}\" ]; then _hgl_save_$_hgl_v=\$$_hgl_v _hgl_had_$_hgl_v=1; else _hgl_had_$_hgl_v=0; fi" ;;
+        esac
+    done
+    . "$_hgl_file"
+    for _hgl_v in $_hgl_vars; do
+        eval "if [ \"\$_hgl_had_$_hgl_v\" = 1 ]; then $_hgl_v=\$_hgl_save_$_hgl_v; fi"
+    done
+}
+mac_logins() {
+    agy=${MAC_AGY_LOGIN:-}
+    codex=${MAC_CODEX_LOGIN:-}
+    [ -z "$agy" ] || valid "$agy"
+    [ -z "$codex" ] || valid "$codex"
+    [ -z "$agy" ] || [ -z "$codex" ] || [ "$agy" != "$codex" ] || no "choose distinct logins"
+}
 # Program/runtime, family, bucket scope, sign-in, login root, version flag,
 # version prefix, weekly and optional five-hour stops, required in a Mac set.
 catalog() {
@@ -64,24 +89,32 @@ $row
 EOF
 }
 select_login() {
-    if [ -n "$ACCOUNT_KIND" ]; then lookup "$ACCOUNT_KIND"
-    else case $1 in "$agy") lookup agy ;; "$codex") lookup codex ;; *) lookup "$1" ;; esac; fi
+    if [ -n "$ACCOUNT_KIND" ]; then
+        lookup "$ACCOUNT_KIND"
+    else
+        [ -n "${1:-}" ] || usage
+        if [ -n "$agy" ] && [ "$1" = "$agy" ]; then lookup agy
+        elif [ -n "$codex" ] && [ "$1" = "$codex" ]; then lookup codex
+        else lookup "$1"
+        fi
+    fi
     login=$ACCOUNT_LOGIN
     workers= peer= print= model= only_role= marker=$here/placed-$kind
-    # Deployment defaults apply to the named logins only.
-    case "$kind:$login" in
-    agy:|agy:"$agy")
-        login=$agy peer=${AGY_LOGIN:-agy-linux192} marker=$here/placed
+    # Configured defaults apply to the named logins only.
+    if [ "$kind" = agy ] && { [ -z "$login" ] || { [ -n "$agy" ] && [ "$login" = "$agy" ]; }; }; then
+        [ -n "$agy" ] || no "set MAC_AGY_LOGIN"
+        login=$agy peer=${AGY_LOGIN:-} marker=$here/placed
         only_role=review
-        workers=${MAC_AGY_WORKERS:-2} print=${MAC_AGY_PRINT:-906e1adabbc4}
-        week=${MAC_AGY_WEEK:-$week} short=${MAC_AGY_5H:-$short} model=${AGY_MODEL:-} ;;
-    agy:"${AGY_LOGIN:-agy-linux192}")
-        print=${AGY_PRINT:-93d5398435b7} workers=${AGY_WORKERS:-} short=${AGY_5H:-90} ;;
-    codex:|codex:"$codex")
-        login=$codex peer=${CODEX_LOGIN:-codex-h-hn}
-        workers=${MAC_CODEX_WORKERS:-2} print=${MAC_CODEX_PRINT:-${CODEX_PRINT:-ed531c3480fa}}
-        week=${MAC_CODEX_WEEK:-$week} short=${MAC_CODEX_5H:-$short} ;;
-    esac
+        workers=${MAC_AGY_WORKERS:-2} print=${MAC_AGY_PRINT:-}
+        week=${MAC_AGY_WEEK:-$week} short=${MAC_AGY_5H:-$short} model=${AGY_MODEL:-}
+    elif [ "$kind" = agy ] && [ -n "${AGY_LOGIN:-}" ] && [ "$login" = "$AGY_LOGIN" ]; then
+        print=${AGY_PRINT:-} workers=${AGY_WORKERS:-} short=${AGY_5H:-90}
+    elif [ "$kind" = codex ] && { [ -z "$login" ] || { [ -n "$codex" ] && [ "$login" = "$codex" ]; }; }; then
+        [ -n "$codex" ] || no "set MAC_CODEX_LOGIN"
+        login=$codex peer=${CODEX_LOGIN:-}
+        workers=${MAC_CODEX_WORKERS:-2} print=${MAC_CODEX_PRINT:-${CODEX_PRINT:-}}
+        week=${MAC_CODEX_WEEK:-$week} short=${MAC_CODEX_5H:-$short}
+    fi
     if [ -n "${ACCOUNT_KIND:-}" ]; then
         login=$ACCOUNT_LOGIN
         peer=${ACCOUNT_PEER-$peer}
@@ -97,9 +130,8 @@ select_login() {
     cli=$HOME/.local/bin/$kind
 }
 if [ -n "${ACCOUNT_KIND:-}" ]; then
+    lookup "$ACCOUNT_KIND"
     valid "$ACCOUNT_LOGIN"
-    select_login "$ACCOUNT_KIND"
-    [ "$kind" = "$ACCOUNT_KIND" ] || usage
 fi
 sha() {
     if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
@@ -180,11 +212,23 @@ unregister() (
 )
 
 if [ "$platform" != Darwin ]; then
-    . "$here/lib.sh"
-    target_host=${MAC_HOST:-mac192}
+    source_under_env "$here/lib.sh" \
+        MAC_HOST MAC_AGY_LOGIN MAC_CODEX_LOGIN AGY_LOGIN CODEX_LOGIN \
+        MAC_AGY_PRINT MAC_CODEX_PRINT AGY_PRINT CODEX_PRINT \
+        MAC_AGY_WORKERS MAC_CODEX_WORKERS AGY_WORKERS \
+        MAC_AGY_WEEK MAC_AGY_5H AGY_5H MAC_CODEX_WEEK MAC_CODEX_5H AGY_MODEL \
+        ACCOUNT_HOST ACCOUNT_PEER ACCOUNT_ROLE ACCOUNT_PRINT ACCOUNT_WORKERS \
+        ACCOUNT_WEEK ACCOUNT_5H ACCOUNT_PROGRAM \
+        WAIT_MINUTES SETTLE_SECONDS WAIT_SECONDS RETRY_SECONDS MAX_AGE_SECONDS
+    mac_logins
     if [ -n "${ACCOUNT_KIND:-}" ]; then
+        select_login "$ACCOUNT_KIND"
+        [ "$kind" = "$ACCOUNT_KIND" ] || usage
         target_host=${ACCOUNT_HOST:-$HOST}
         case $step in check|rules|back|away|set) set -- "$kind" ;; esac
+    else
+        target_host=${MAC_HOST:-}
+        [ -n "$target_host" ] || no "set MAC_HOST"
     fi
     valid "$target_host"
     why="AI workers on the Mac (hgl-ai#5285)"
@@ -345,7 +389,13 @@ if [ "$platform" != Darwin ]; then
         rules)
             rm -f "$file"
             if $local_seat; then signed || no "sign in first"; release; fi
-            [ -n "$print" ] || no "specify ACCOUNT_PRINT"
+            if [ -z "$print" ]; then
+                if [ -n "${ACCOUNT_KIND:-}" ]; then no "specify ACCOUNT_PRINT"
+                elif [ "$kind" = agy ]; then no "set MAC_AGY_PRINT"
+                elif [ "$kind" = codex ]; then no "set MAC_CODEX_PRINT"
+                else no "specify ACCOUNT_PRINT"
+                fi
+            fi
             [ "$login" != "$peer" ] || no "specify another account with ACCOUNT_PEER"
             snapshot
             if $from_seat; then
@@ -479,9 +529,17 @@ if [ "$platform" != Darwin ]; then
 fi
 
 # Build and seat homes use only the bootstrap PATH and the kit's own settings.
-. "$here/mac.values"
+source_under_env "$here/mac.values" \
+    MAC_AGY_LOGIN MAC_CODEX_LOGIN \
+    JOBS START_SECONDS STOP_SECONDS STABLE_SECONDS RETRY_SECONDS
+: "${JOBS:=4}" "${START_SECONDS:=60}" "${STOP_SECONDS:=120}" "${STABLE_SECONDS:=15}" "${RETRY_SECONDS:=1}"
 : "${HOST:?}" "${ENDPOINT:?}" "${CLONE_URL:?}" "${PARENT:?}"
 valid "$HOST"
+mac_logins
+if [ -n "${ACCOUNT_KIND:-}" ]; then
+    select_login "$ACCOUNT_KIND"
+    [ "$kind" = "$ACCOUNT_KIND" ] || usage
+fi
 export COPYFILE_DISABLE=1
 shared='cap tree checks install'
 required=$(catalog | awk '$10=="yes" {print "seat-" $1}')
@@ -753,7 +811,7 @@ add)
             no "bridge differs. Hold, stop, then add"
     fi
     idle
-    if [ ! -f "$marker" ]; then
+    if [ ! -f "$marker" ] && { [ "$kind" != agy ] || [ ! -f "$here/placed" ]; }; then
         [ ! -e "$cli" ] && [ ! -L "$cli" ] || no "unmanaged $cli"
         [ -f "$here/$kind-cli" ] || no "first put $kind"
         mkdir -p "$bin"
