@@ -1439,6 +1439,19 @@ fn new_and_legacy_names_coexist_and_unknown_future_versions_count_at_full_limit(
         let _ok = lab.never().admit_now(20 * G, silent).unwrap();
     }
 
+    // Malformed v2 shares and leading-zero version tags fail closed instead of falling back.
+    for bad in [
+        format!("v2/run/{:x}/bad", 40 * G),
+        format!("in/v2/run/{:x}/bad/99/0", 40 * G),
+        format!("v02/run/{:x}/extra", 40 * G),
+        format!("v03/run/{:x}/extra", 40 * G),
+    ] {
+        assert!(
+            super::entry::entries(vec![bad.clone()]).is_err(),
+            "accepted malformed share {bad:?}"
+        );
+    }
+
     // Legacy v1 running share in the same host counts against total for new caps.
     for kind in BACKENDS {
         let lab = Lab::new(kind);

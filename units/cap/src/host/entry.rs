@@ -119,16 +119,19 @@ impl Entry {
         })
     }
 
-    /// Parse an unknown future version (`v<N>/{run|wait}/{limit_hex}/...`, `N >= 2`) whose
-    /// limit is readable as a share counted at its whole limit.
+    /// Parse an unknown future version (`v<N>/{run|wait}/{limit_hex}/...`, `N >= 3` without
+    /// leading zeros) whose limit is readable as a share counted at its whole limit.
     fn parse_unknown_version(name: &str) -> Option<Entry> {
         let mut parts = name.split('/');
         let version = parts.next()?.strip_prefix('v')?;
-        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        if version.is_empty()
+            || version.starts_with('0')
+            || !version.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let ver: u32 = version.parse().ok()?;
-        if ver < 2 {
+        if ver < 3 {
             return None;
         }
         let running = parse_state(parts.next()?)?;
