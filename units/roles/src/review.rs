@@ -872,6 +872,8 @@ fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfil
         "--ignore-submodules=none",
         "--submodule=short",
         "--binary",
+        // A new version of a contract repeats the one before it. Shown as a copy, it is its changes.
+        "--find-copies-harder",
     ];
     let mut argv: Vec<_> = args.into_iter().map(std::ffi::OsStr::new).collect();
     if merge_base {
