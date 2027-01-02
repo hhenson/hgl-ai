@@ -61,7 +61,7 @@ pub mod way;
 pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
-pub use contract::{Contract, Refused};
+pub use contract::{Contract, Open, Refused};
 pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{

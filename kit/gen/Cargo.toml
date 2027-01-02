@@ -1,0 +1,15 @@
+[package]
+name = "hgl-ai-kit-gen"
+description = "Generates typed Rust contract readers from schemas under contracts/ for a unit's unit.toml"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Floats read back as written, matching hgl-ai-kit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints.clippy]
+large_futures = "deny"
