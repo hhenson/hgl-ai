@@ -309,7 +309,7 @@ async fn a_start_gives_its_sign_and_takes_requests_while_its_first_list_runs() {
     };
     assert_eq!(
         waits,
-        "waits until host-a has looked at its checkouts (queue order: ready)"
+        "waits until host-a has looked at its checkouts (queue order: ready) (first by age at 20261218T010000Z)"
     );
 
     list.send(()).unwrap();

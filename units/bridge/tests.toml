@@ -3,7 +3,6 @@ unit = "bridge"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tar -xf artifacts/compile/bridge-tests.tar && cd units/bridge && tests/lib"
 parser = "cargo"
 needs = ["tool:tar"]

@@ -4,45 +4,78 @@ use super::*;
 impl Held {
     /// The rule that gives the build `n` its turn, and when its age puts it first.
     pub(super) fn rule(&self, n: u64, now: Time) -> (String, Option<Time>) {
+        let order = self.order(Some(now));
+        let running = self.running_asks();
+        let mut own = None;
+        let mut waiting = Vec::new();
+        let mut ahead_counts = BTreeMap::new();
+        for (number, what) in order {
+            if !matches!(what, For::Slot | For::Tree(_)) {
+                continue;
+            }
+            let Some(entry) = self.line.get(&number) else {
+                continue;
+            };
+            let asked = self.asked(entry, number.to_string());
+            if number == n {
+                own = Some(asked.clone());
+            } else if own.is_none() {
+                *ahead_counts.entry(asked.class()).or_insert(0usize) += 1;
+            }
+            waiting.push(asked);
+        }
+        let Some(own) = own else {
+            return (String::new(), None);
+        };
         let (rank, Ask::Build(_, build, _)) = &self.line[&n] else {
             return (String::new(), None);
         };
         if rank::is_main(rank) {
             return ("after foreground builds".into(), None);
         }
-        let gate = self.is_gate(rank, build);
-        let deadline = self.ranks.deadline(rank);
-        if deadline.is_some_and(|at| now >= at) {
-            return (
-                format!(
-                    "waited {} min or more, oldest first",
-                    self.ranks.wait_minutes()
-                ),
-                None,
-            );
-        }
-        let mut rule = if self.ranks.gates_only() {
+        if self.ranks.gates_only() {
+            let gate = self.is_gate(rank, build);
             if !gate {
                 return ("arrival after gates".into(), None);
             }
-            "gates first".to_owned()
-        } else {
-            let class = if gate { "gate" } else { &rank.class };
-            let label = if rank.priority { ", priority" } else { "" };
-            format!("{class}{label}")
-        };
-        if gate {
             let running = self.running_gates();
-            let running = running.get(build.repo.as_str()).copied().unwrap_or(0);
-            let tie = match self.ranks.gates_only() {
-                true => "arrival",
-                false => "time asked",
-            };
-            rule.push_str(&format!(
-                ", fewer running gates first ({running} in repo), then {tie}"
-            ));
+            let count = running.get(build.repo.as_str()).copied().unwrap_or(0);
+            return (
+                format!("gates first, fewer running gates first ({count} in repo), then arrival"),
+                None,
+            );
         }
-        (rule, deadline)
+        let said = self.ranks.said(&own, &waiting, &running, now);
+        let mut rule = said.rule;
+        let mut details = Vec::new();
+        if !ahead_counts.is_empty() {
+            let mut emitted = BTreeSet::new();
+            let classes = self.ranks.order().iter().copied().chain([
+                fleet::Class::Gate,
+                fleet::Class::Ready,
+                fleet::Class::Iterate,
+                fleet::Class::Artifact,
+                fleet::Class::Other,
+            ]);
+            let ahead = classes
+                .filter(|class| emitted.insert(*class))
+                .filter_map(|class| {
+                    ahead_counts
+                        .get(&class)
+                        .map(|count| format!("{class} {count}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            details.push(format!("ahead: {ahead}"));
+        }
+        if let Some(at) = said.first_at {
+            details.push(format!("first by age at {}", utc_stamp(at)));
+        }
+        if !details.is_empty() {
+            rule.push_str(") (");
+            rule.push_str(&details.join("; "));
+        }
+        (rule, said.first_at)
     }
 }
 

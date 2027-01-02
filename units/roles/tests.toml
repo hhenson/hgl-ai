@@ -3,7 +3,6 @@ unit = "roles"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_roles"
 parser = "cargo"
 time = "10m"

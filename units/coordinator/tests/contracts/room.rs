@@ -1075,6 +1075,24 @@ async fn the_health_check_names_a_bad_document_of_no_task() {
     assert!(detail.contains(key), "{detail}");
 }
 
+/// An escalation goes to the one controller. With none or two it reaches nobody.
+#[tokio::test]
+async fn the_health_check_fails_without_exactly_one_controller_seat() {
+    use hgl_ai_kit::Level;
+    let (p, _, ctx, _) = setup().await;
+    let seat = |name: &str| json!({"name":name,"role":"controller","account":"claude-a","model":"claude-opus-5-5"});
+    for (seats, want) in [
+        (vec![], Level::Fail),
+        (vec![seat("controller")], Level::Ok),
+        (vec![seat("controller"), seat("second")], Level::Fail),
+    ] {
+        revise(&p, "rules", "doc.rules.rules", |r| r["seat"] = json!(seats)).await;
+        let checks = dispatch().checks(&ctx).await;
+        let check = checks.iter().find(|c| c.name == "controller-seat").unwrap();
+        assert_eq!(check.level, want, "{}", check.detail);
+    }
+}
+
 /// A seat's document that keeps a refused end, which only v3 can.
 #[tokio::test]
 async fn a_seat_document_with_a_refused_end_is_read() {

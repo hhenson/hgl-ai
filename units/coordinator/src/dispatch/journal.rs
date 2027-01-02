@@ -334,14 +334,55 @@ impl Row {
         self.routing_unanswered_order()
     }
 
+    /// First sent escalation that has a recipient, and that seat.
+    pub(crate) fn escalated(&self) -> Option<(String, Seat)> {
+        self.routing_escalated()
+    }
+
+    /// Who wrote this head by the turns: a control seat's topic or a pin worker. In any
+    /// other case it is the implementor's, as it is while one is bound.
+    pub(crate) fn author(&self, head: &str) -> Seat {
+        let author = self.review.writers.unassigned_author(head);
+        author.unwrap_or_else(|_| self.task.worker("impl").seat())
+    }
+
+    pub(crate) async fn implementor_bound(&self, hub: &dyn Hub) -> Result<bool> {
+        let bound = self.bound_now(hub, &self.task.worker("impl")).await?;
+        Ok(bound.is_some())
+    }
+
     /// First sent review/sendback park order waiting on room or allowance.
     pub(crate) fn parked_order(&self) -> Option<(&'static str, String)> {
         self.routing_parked()
     }
 
-    /// Pull request number of a refused land step waiting for `main` to move, if any.
-    pub(crate) fn main_wait(&self) -> Option<u64> {
+    /// Pull request number of a refused land step waiting for `main` to move, if any, and
+    /// whether `step land` can renew it. It cannot while a member of its group stands.
+    pub(crate) fn main_wait(&self) -> Option<(u64, bool)> {
         let visit = self.review.visit()?;
-        self.routing.land_waits_for_main_move(&visit)
+        let pr = self.routing.land_waits_for_main_move(&visit)?;
+        Some((pr, self.routing.group_wait(Some(&visit)).is_none()))
+    }
+
+    /// The pull request and head of a land step that no event of the lander moves on.
+    pub(crate) fn land_dead_end(&self) -> Option<(u64, String, DeadEnd)> {
+        let visit = self.review.visit()?;
+        let end = self.routing.land_dead_end(&visit)?;
+        Some((visit.pr, visit.head, end))
+    }
+
+    /// A pull request that merged while the lander has no landing of it on record.
+    pub(crate) fn unrecorded_merge(&self) -> Option<u64> {
+        self.review.unrecorded().first().copied()
+    }
+
+    /// Whether the settings only followed its repository at its last route.
+    pub(crate) fn followed(&self) -> bool {
+        self.followed
+    }
+
+    /// Whether an escalation in force has no recipient.
+    pub(crate) fn unheard_escalation(&self) -> bool {
+        self.routing_unheard()
     }
 }

@@ -282,7 +282,12 @@ impl Worker {
                 "run id already used"
             );
             let slot = self.program_slots.acquire().await?;
-            let mut place = self.enter_run(&id, field(&build, "repo")?, false);
+            let ask = offer::Ask {
+                class: hgl_ai_kit::fleet::Class::Other,
+                at: m.env.time,
+            };
+            let repo = field(&build, "repo")?;
+            let mut place = self.enter_run_checking(&id, repo, false, false, false, ask);
             place.ordinary_only();
             self.take_place(h.clock().as_ref(), &place, &cancel).await?;
             let Some(current) = self.kept(h, m, &cancel).await? else {

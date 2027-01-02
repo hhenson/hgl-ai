@@ -84,6 +84,20 @@ async fn longer_wait(p: &Player, seq: u64) -> Message {
     event
 }
 
+/// No try is left: the record names the author and the operator's command.
+async fn dead_end(ctx: &Ctx, author: Value) {
+    let wait = crate::waiting::wait_of(ctx, "demo", 12).await.unwrap();
+    assert_eq!(wait.on, "new-head", "{}", wait.says);
+    let author = serde_json::from_value(author).unwrap();
+    assert_eq!(wait.owed_by, hgl_ai_kit::wait::Debtor::Seat(author));
+    let way = "hgl-ai coordinator override step demo#12 land --reason TEXT";
+    assert_eq!(wait.way.as_deref(), Some(way));
+}
+
+fn implementor_seat() -> Value {
+    json!({"kind":"worker","role":"impl","repo":"demo","issue":12})
+}
+
 fn controller_note(p: &Player) -> Message {
     let notes = all(p, "note.escalate");
     assert_eq!(notes.len(), 1);
@@ -122,6 +136,7 @@ async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
     ends(&p, &ctx, 48).await;
     assert_eq!((told(&p).len(), asked(&p).len()), (1, 4));
     let note = controller_note(&p);
+    dead_end(&ctx, implementor_seat()).await;
     let revised = longer_wait(&p, 49).await;
     p.clock.advance(seconds(86_400));
     // Each delivery opens a fresh dispatch over the saved pool.
@@ -149,6 +164,65 @@ async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
     p.clock.advance(seconds(86_400));
     give(&ctx, &changed(53)).await;
     assert_eq!((told(&p).len(), asked(&p).len()), (1, 5));
+    dead_end(&ctx, implementor_seat()).await;
+    keeps_contracts(&mut p, &unit);
+}
+
+/// A control seat's own task has no implementor, so its topic owes the new head. Once
+/// an implementor is bound, the change is that one's.
+#[tokio::test]
+async fn a_dead_end_is_owed_by_the_seat_that_wrote_the_change() {
+    let topic = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    for bound in [false, true] {
+        let (p, _unit, ctx, _) = setup_candidate(14, true, false, Some(MAIN), None).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            carries(r);
+            let seats = r["seat"].as_array_mut().unwrap();
+            seats.push(json!({"name":"designer","role":"designer",
+                "account":"codex-b","model":"gpt-6.2-sol"}));
+        })
+        .await;
+        let _answering = p.answer_requests(&UNIT).await;
+        let mut w = writer(7);
+        w.body["family"] = json!("gpt");
+        w.body["seat"] = topic.clone();
+        w.body["role"] = json!("designer");
+        give(&ctx, &w).await;
+        give(&ctx, &ready(8, HEAD, Some(40))).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        queue(&p, asked(&p).first()).await;
+        if bound {
+            implementor(&p, 12).await;
+        }
+        used_up(&p, &ctx).await;
+        let author = if bound {
+            implementor_seat()
+        } else {
+            topic.clone()
+        };
+        dead_end(&ctx, author).await;
+    }
+}
+
+/// With no controller the operator owes a seat first. With one, the dead end shows.
+#[tokio::test]
+async fn a_dead_end_that_nobody_was_told_of_waits_for_a_controller_seat() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    last_try(&p, &ctx).await;
+    let mut seats = json!(null);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        seats = r["seat"].clone();
+        let all = r["seat"].as_array_mut().unwrap();
+        all.retain(|s| s["role"] != "controller");
+    })
+    .await;
+    ends(&p, &ctx, 48).await;
+    let wait = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(wait.on, "controller-seat");
+    assert_eq!(wait.owed_by, hgl_ai_kit::wait::Debtor::Operator);
+    revise(&p, "rules", "doc.rules.rules", |r| r["seat"] = seats).await;
+    give(&ctx, &changed(49)).await;
+    dead_end(&ctx, implementor_seat()).await;
     keeps_contracts(&mut p, &unit);
 }
 

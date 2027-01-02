@@ -582,6 +582,7 @@ mod in_force;
 mod kept;
 mod line;
 mod nightly;
+mod offer;
 mod programs;
 mod progress;
 mod publish;
@@ -1808,6 +1809,7 @@ impl Worker {
             crate::lane::landing(r),
             check_ready,
             plan::fixed::is(r),
+            offer::Ask::of(r, h.clock().now()),
         );
         let checked = if check_ready {
             // A queued Ready needs this artifact for execution anyway. Keep its

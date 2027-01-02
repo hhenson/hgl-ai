@@ -4,10 +4,14 @@ use super::*;
 pub(super) mod policy;
 use crate::{
     lane::gates::Gate,
-    rank::{self, Order, Place},
+    rank::{self, Order},
 };
 use futures::future::{MaybeDone, maybe_done};
-use hgl_ai_kit::{clock::Time, rank::Rank};
+use hgl_ai_kit::{
+    clock::Time,
+    fleet::{self, Asked},
+    rank::Rank,
+};
 use std::pin::{Pin, pin};
 use std::sync::Weak;
 use tokio::sync::watch;
@@ -142,7 +146,7 @@ mod tests {
             let (ready_at, ready_for, ready_rule, ready_deadline) = ready.position(&held, now);
             assert_eq!(
                 (ready_at, ready_for, ready_rule.as_str()),
-                (1, For::Slot, "ready")
+                (1, For::Slot, "ready) (first by age at 20261218T180100Z")
             );
             assert!(ready_deadline.is_some());
             let (main_at, main_for, main_rule, main_deadline) = main.position(&held, now);
@@ -199,7 +203,11 @@ mod tests {
             let (gate_at, gate_for, gate_rule, _) = queued_gate.position(&held, now);
             assert_eq!(
                 (it_at, it_for, it_rule.as_str()),
-                (1, For::Tree("holder".into()), "iterate")
+                (
+                    1,
+                    For::Tree("holder".into()),
+                    "iterate) (first by age at 20261218T173500Z"
+                )
             );
             assert_eq!(gate_at, 2);
             assert_eq!(gate_for, For::Tree("holder".into()));
@@ -252,7 +260,7 @@ mod tests {
             for (asker, expected) in [(&earlier, 1), (&later, 2)] {
                 let (position, _, rule, _) = asker.position(&places.0.borrow(), now);
                 assert_eq!(position, expected, "{purpose}");
-                assert_eq!(rule.ends_with(", then time asked"), purpose == "gate");
+                assert_eq!(rule.contains(", then time asked"), purpose == "gate");
             }
             assert!(later.take().is_none(), "{purpose}");
             drop(earlier.take().unwrap());
@@ -313,20 +321,7 @@ fn valid_offer_id(id: &str) -> bool {
 }
 
 fn offer_class(rank: &Rank, is_gate: bool) -> hgl_ai_kit::fleet::Class {
-    use hgl_ai_kit::fleet::Class;
-    if rank::is_main(rank) {
-        return Class::Other;
-    }
-    if is_gate {
-        return Class::Gate;
-    }
-    match rank.class.as_str() {
-        "gate" => Class::Gate,
-        "ready" => Class::Ready,
-        "iterate" => Class::Iterate,
-        "artifact" | "release" => Class::Artifact,
-        _ => Class::Other,
-    }
+    rank::class_of(rank, is_gate)
 }
 
 /// Positive numbers identify task checkouts. Zero serializes one landed
@@ -492,31 +487,48 @@ impl Held {
         counts
     }
 
-    fn place(
-        &self,
-        (rank, ask): &(Rank, Ask),
-        gates: &BTreeMap<&str, usize>,
-        now: Option<Time>,
-    ) -> Place {
-        let (joined, running) = match ask {
-            Ask::Build(_, build, _) => (
-                self.attached.contains_key(&build.id),
-                gates.get(build.repo.as_str()).copied().unwrap_or(0),
-            ),
-            _ => (false, 0),
+    fn asked(&self, entry: &(Rank, Ask), id: String) -> Asked {
+        let (rank, ask) = entry;
+        let (repo, joined) = match ask {
+            Ask::Build(_, build, _) => (build.repo.as_str(), self.attached.contains_key(&build.id)),
+            _ => ("", false),
         };
-        self.ranks.place(rank, joined, running, now)
+        rank::asked(id, rank, repo, joined)
+    }
+
+    fn running_asks(&self) -> Vec<Asked> {
+        self.running
+            .iter()
+            .map(|(grant, (rank, build))| {
+                rank::asked(
+                    grant.to_string(),
+                    rank,
+                    &build.repo,
+                    self.is_gate(rank, build),
+                )
+            })
+            .collect()
+    }
+
+    fn place(&self, entry: &(Rank, Ask), running: &[Asked], now: Option<Time>) -> rank::Place {
+        let (rank, ask) = entry;
+        let (repo, joined) = match ask {
+            Ask::Build(_, build, _) => (build.repo.as_str(), self.attached.contains_key(&build.id)),
+            _ => ("", false),
+        };
+        self.ranks
+            .place(String::new(), rank, repo, joined, running, now)
     }
 
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
     pub(super) fn order(&self, now: Option<Time>) -> Vec<(u64, For)> {
         // Recount on each grant. Stable sorting keeps arrival order on ties.
-        let gates = self.running_gates();
+        let running = self.running_asks();
         let line = |keep: &dyn Fn(&Ask) -> bool| {
             let kept = self.line.iter().filter(|(_, (_, ask))| keep(ask));
             let mut kept: Vec<_> = kept.collect();
-            kept.sort_by_cached_key(|(_, entry)| self.place(entry, &gates, now));
+            kept.sort_by_cached_key(|(_, entry)| self.place(entry, &running, now));
             kept
         };
         let after_activation = |n: u64, ask: &Ask| {
@@ -572,7 +584,7 @@ impl Held {
                 waits.push(tree);
                 same.entry(tree)
                     .or_default()
-                    .push((*n, self.place(entry, &BTreeMap::new(), now)));
+                    .push((*n, self.place(entry, &[], now)));
             }
         }
         let mut same: BTreeMap<_, _> = same

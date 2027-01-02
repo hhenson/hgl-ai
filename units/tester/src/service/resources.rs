@@ -72,6 +72,7 @@ impl Worker {
         let refresh = refresh_progress_rate(self.lane.clone());
         let memory = follow_memory(self.lane.clone());
         let repair = repair_pool(self.lane.clone());
+        let offers = offer::Offers::new(self).follow(h.clone());
         let task = tokio::spawn(async move {
             tokio::join!(
                 wake,
@@ -79,6 +80,7 @@ impl Worker {
                 refresh,
                 memory,
                 repair,
+                offers,
                 following.run(h, watch)
             );
         });

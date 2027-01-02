@@ -1066,6 +1066,12 @@ was refused of the rules and why, and the names there that this version does not
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
 change all the same. `health` shows the figures too, and whether the host file is refused.
 
+`doc.tester.offer.<host>` (`offer.v1`) is what the host offers for tests: its machine, the SDKs of
+`[tester.sdk]` that are there, its places and the running gates of each repository, and the runs
+that wait for a place alone. The tester writes it with each change of its line and every 30
+seconds. It takes no work in a drain, while it waits for an earlier tester's runs, and while a
+lost command may still run. Nothing reads it yet.
+
 ### Steps that wait for memory that is only reserved
 
 Each minute the tester looks at the pool (hgl-ai#8091). `hgl-ai test resources [HOST]` shows:

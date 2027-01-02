@@ -1053,6 +1053,9 @@ split the change. The reviewer checks its own limits with the actual prompt.
 
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.
+With verdict `findings` the prompt asks for `worst`, the severity of the worst
+finding that stands: `P1`, `P2` or `P3` (#9085). Without it the receipt goes out
+as it is and counts as `P1`. In a clean receipt the role drops it.
 It returns the event only after a successful run and a final checkout check.
 The bridge publishes it. The forge does not post it yet (#3767). No task
 round end runs.

@@ -9,7 +9,7 @@ provides = [
   "evt.tester.verdict.v1", "evt.tester.verdict.v2", "evt.tester.not_run.v1",
   "evt.tester.run.v2", "evt.tester.verdict.v3", "evt.tester.not_run.v2",
   "doc.tester.run.v3", "doc.tester.run.v1", "doc.tester.run.v2",
-  "doc.tester.resources.v1", "file.tester.tests.v1", "file.tester.tests.v2", "file.tester.tests.v3", "run-log.v1", "note.test.v1",
+  "doc.tester.resources.v1", "doc.tester.offer.v1", "file.tester.tests.v1", "file.tester.tests.v2", "file.tester.tests.v3", "run-log.v1", "note.test.v1",
 ]
 consumes = [
   "doc.bridge.load.v1",
