@@ -161,23 +161,20 @@ pub(crate) fn tenths(bytes: u64, up: bool) -> String {
 /// What a running share holds, and the growth it may still need (moved from builder's
 /// `Hold` of hgl-ai#2904 / #3008).
 ///
-/// The total expects growth as far as the expectation exceeds the most the run has held
-/// so far (`most`). Available memory expects regrowth up to the whole expectation from
-/// what it holds now (`held`), since a run past one peak can reach another while a
-/// competing run runs. Each pays the part [`Growth::held`] gives. Before a share has
-/// published a reading (`held == 0 && most == 0`), it gets no credit: both total and
-/// available memory pay its expectation whole.
+/// A running share counts what it holds now (`held`). The total expects growth as far as
+/// the expectation exceeds the most the run has held so far (`most`). Available memory
+/// expects regrowth up to the whole expectation from what it holds now (`held`), since a
+/// run past one peak can reach another while a competing run runs. Each pays the part
+/// [`Growth::held`] gives. Legacy v1 and unknown future shares parse with
+/// `expect = held = most = limit`, so they count at their whole limit with zero growth.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Hold {
-    /// Charged against the host total: held bytes, or the whole expectation before the
-    /// first sample.
+    /// Counted against the host total: what the share holds now (`held`).
     pub charged: u64,
-    /// Growth the total still expects (`expect - most`, 0 before the first sample).
+    /// Growth the total still expects (`expect - max(most, held)`).
     pub growth: u64,
-    /// Growth available memory still expects (`expect - held`, 0 before the first sample).
+    /// Growth available memory still expects (`expect - held`).
     pub regrowth: u64,
-    /// Charged whole against available memory before the first sample (`expect`, else 0).
-    pub unsampled: u64,
 }
 
 impl Hold {
@@ -186,20 +183,11 @@ impl Hold {
     }
 
     pub(super) fn new(expect: u64, held: u64, most: u64) -> Self {
-        if held == 0 && most == 0 {
-            return Self {
-                charged: expect,
-                growth: 0,
-                regrowth: 0,
-                unsampled: expect,
-            };
-        }
         let reached = most.max(held);
         Self {
             charged: held,
             growth: expect.saturating_sub(reached),
             regrowth: expect.saturating_sub(held),
-            unsampled: 0,
         }
     }
 }
@@ -230,29 +218,23 @@ impl Growth {
 /// Aggregated `count = "held"` figures across all currently running shares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HeldSummary {
-    /// Sum of [`Hold::charged`] across running shares (live held + unsampled expectations).
+    /// Sum of [`Hold::charged`] across running shares.
     pub charged: u64,
     /// Held-back remaining growth (`Growth::held`) against the host total.
     pub growth: u64,
     /// Total counted against `effective_total`: `charged + growth`.
     pub counted: u64,
-    /// Held-back regrowth (`Growth::held`) against available memory.
+    /// Held-back regrowth (`Growth::held`) deducted from `available - reserve`.
     pub regrowth: u64,
-    /// Sum of [`Hold::unsampled`] across running shares.
-    pub unsampled: u64,
-    /// Total deducted from `available - reserve`: `unsampled + regrowth`.
-    pub available_holdback: u64,
 }
 
 pub(super) fn held_summary(running: &[Entry], settings: &Settings) -> HeldSummary {
     let mut charged = 0u64;
-    let mut unsampled = 0u64;
     let mut growth = Growth::default();
     let mut regrowth = Growth::default();
     for entry in running {
         let hold = Hold::from_entry(entry);
         charged = charged.saturating_add(hold.charged);
-        unsampled = unsampled.saturating_add(hold.unsampled);
         growth.add(hold.growth);
         regrowth.add(hold.regrowth);
     }
@@ -263,8 +245,6 @@ pub(super) fn held_summary(running: &[Entry], settings: &Settings) -> HeldSummar
         growth: growth_held,
         counted: charged.saturating_add(growth_held),
         regrowth: regrowth_held,
-        unsampled,
-        available_holdback: unsampled.saturating_add(regrowth_held),
     }
 }
 
@@ -401,7 +381,7 @@ pub(super) fn within_total(
             Ok(TotalCheck {
                 counted: summary.counted,
                 total: ceiling,
-                holdback: summary.available_holdback,
+                holdback: summary.regrowth,
                 running_empty,
             })
         }

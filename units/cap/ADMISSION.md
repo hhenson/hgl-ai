@@ -15,12 +15,11 @@ Two counting rules are available under `[cap] count`:
   `reserve_gib` plus `start_percent` of its size, rounded up to a byte. Waiting caps start
   oldest first, holding later ones back for `block_for`.
 - **`count = "held"`**: a run has a limit (`SIZE`) and an expectation (`--expect`, else
-  `count_percent` of `SIZE`, capped at `SIZE`). Each running cap counts what it holds now
-  (or its full expectation before its first sample), plus `growth_percent` of all running
-  caps' remaining growth and at least `growth_largest_percent` of the largest single
-  remaining growth. A cap starts when that count plus its expectation is at most
-  `min(total_gib, RAM - reserve_gib)`, and available memory less `reserve_gib` less
-  held-back regrowth (and unsampled expectations) is at least its expectation. Alone on
+  `count_percent` of `SIZE`, capped at `SIZE`). Each running cap counts what it holds now,
+  plus `growth_percent` of all running caps' remaining growth and at least
+  `growth_largest_percent` of the largest single remaining growth. A cap starts when that
+  count plus its expectation is at most `min(total_gib, RAM - reserve_gib)`, and available
+  memory less `reserve_gib` less held-back regrowth is at least its expectation. Alone on
   the host (no running caps), a cap starts with `alone_percent` of its expectation
   available beyond `reserve_gib`, and ends 125 after `alone_wait` without that. Order is
   lower `--rank` first, then oldest, holding later ones back for `block_for`; runs

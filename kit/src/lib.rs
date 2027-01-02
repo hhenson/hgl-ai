@@ -34,6 +34,7 @@ pub mod journal;
 pub mod kept_gate;
 pub mod landing;
 pub mod lease;
+pub mod live;
 pub mod log;
 pub mod login_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -76,6 +77,7 @@ pub use journal::{Cause, Effect, Lane, Sent};
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,
 };
+pub use live::{Live, Settings};
 pub use service::{Cost, Ctx, Handled, Running, Service, Status, Unit, Worked};
 pub use way::{
     Alive, Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, Sign, State, Taken,

@@ -118,7 +118,7 @@ impl SharesProbe {
             held_total: summary.held_total,
             available,
             reserve: summary.reserve,
-            available_holdback: summary.held.available_holdback,
+            available_holdback: summary.held.regrowth,
         }
     }
 }
@@ -188,7 +188,7 @@ pub fn check_shares(probe: &SharesProbe) -> Check {
         } => Check::fail(
             "shares",
             reason.clone(),
-            "inspect active cap shares; an unreadable share blocks host admission",
+            "restore host cap share access and inspect active shares; admission fails closed otherwise",
         ),
         SharesProbe::Error {
             reason,
@@ -219,7 +219,7 @@ fn probe_shares(host_file: Option<&Path>) -> SharesProbe {
         Err(e) => {
             return SharesProbe::Error {
                 reason: format!("cannot read /proc/net/unix: {e}"),
-                blocks_admission: false,
+                blocks_admission: !host::confined(),
             };
         }
     };
@@ -244,15 +244,22 @@ fn probe_shares(host_file: Option<&Path>) -> SharesProbe {
                 reserve: settings.reserve,
             };
         }
-        host::SharesDir::Denied(reason) | host::SharesDir::Invalid(reason) => {
+        host::SharesDir::Denied(reason) => {
             return SharesProbe::Error {
                 reason,
-                blocks_admission: false,
+                blocks_admission: !host::confined(),
+            };
+        }
+        host::SharesDir::Invalid(reason) => {
+            return SharesProbe::Error {
+                reason,
+                blocks_admission: true,
             };
         }
         host::SharesDir::Set(dir) => dir,
     };
-    probe_shares_in(&dir, &settings, host::host_ram().ok(), available)
+    let confined = host::confined_in(&dir);
+    probe_shares_in(&dir, &settings, host::host_ram().ok(), available, confined)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -271,13 +278,14 @@ fn probe_shares_in(
     settings: &host::Settings,
     ram: Option<u64>,
     available: Option<u64>,
+    confined: bool,
 ) -> SharesProbe {
     let names = match host::read_shares_in(dir) {
         Ok(names) => names,
         Err(e) => {
             return SharesProbe::Error {
                 reason: format!("cannot read shares in {}: {e}", display_path(dir)),
-                blocks_admission: false,
+                blocks_admission: !confined,
             };
         }
     };
@@ -1722,7 +1730,7 @@ mod tests {
         let stale = dir.path().join("run%2f1%2f1%2f0%2f1.lock");
         std::fs::write(&stale, b"").unwrap();
 
-        let probed = probe_shares_in(dir.path(), &settings, Some(100 * G), Some(70 * G));
+        let probed = probe_shares_in(dir.path(), &settings, Some(100 * G), Some(70 * G), false);
         assert!(stale.exists(), "health probe must stay read-only");
         let check = check_shares(&probed);
         assert_eq!(check.level, Level::Ok);
@@ -1742,6 +1750,48 @@ mod tests {
             check.detail
         );
         drop(share);
+
+        // Missing or non-directory shares_dir fails closed when unconfined, and warns only when confined.
+        let missing_dir = dir.path().join("missing-shares");
+        let missing_unconfined = check_shares(&probe_shares_in(
+            &missing_dir,
+            &settings,
+            Some(100 * G),
+            Some(70 * G),
+            false,
+        ));
+        assert_eq!(missing_unconfined.level, Level::Fail);
+        let missing_confined = check_shares(&probe_shares_in(
+            &missing_dir,
+            &settings,
+            Some(100 * G),
+            Some(70 * G),
+            true,
+        ));
+        assert_eq!(missing_confined.level, Level::Warn);
+
+        let not_a_dir = dir.path().join("regular-file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let file_unconfined = check_shares(&probe_shares_in(
+            &not_a_dir,
+            &settings,
+            Some(100 * G),
+            Some(70 * G),
+            false,
+        ));
+        assert_eq!(file_unconfined.level, Level::Fail);
+
+        // Non-regular `.lock` entry inside shares_dir fails admission when unconfined.
+        let bad_entry_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(bad_entry_dir.path().join("bad.lock")).unwrap();
+        let bad_entry = check_shares(&probe_shares_in(
+            bad_entry_dir.path(),
+            &settings,
+            Some(100 * G),
+            Some(70 * G),
+            false,
+        ));
+        assert_eq!(bad_entry.level, Level::Fail);
 
         let checks = evaluate_with_shares(
             Check::ok("settings", "defaults"),

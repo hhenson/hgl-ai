@@ -1627,27 +1627,27 @@ fn v3_admit_ask_emits_structured_wait_notices_and_distinguishes_refusal_from_err
 
 /// Moved from builder (`units/builder/src/driver/capacity.rs`): a running share holds
 /// its current memory, expects growth up to its expectation beyond its peak (`most`),
-/// expects regrowth from what it holds now for available memory, and before its first
-/// sample (`held == 0 && most == 0`) gets no credit.
+/// and expects regrowth from what it holds now for available memory.
 #[test]
 fn a_share_holds_its_residency_and_expects_the_rest_of_its_expectation() {
     let parts = |expect, held, most| {
         let h = Hold::new(expect, held, most);
-        (h.charged, h.growth, h.regrowth, h.unsampled)
+        (h.charged, h.growth, h.regrowth)
     };
-    // Not sampled yet (held == 0 && most == 0): full expectation against both total & available.
-    assert_eq!(parts(12, 0, 0), (12, 0, 0, 12));
+    // Newly started or holding below held_step_mib (held == 0 && most == 0):
+    // holds 0 and expects growth/regrowth up to expect (governed by Growth::held).
+    assert_eq!(parts(12, 0, 0), (0, 12, 12));
     // Rising: holds 5, expects 7 more for both total and available.
-    assert_eq!(parts(12, 5, 5), (5, 7, 7, 0));
+    assert_eq!(parts(12, 5, 5), (5, 7, 7));
     // Reached 11 of its 12 and fell back to 3: total expects 1 more,
     // available memory still expects regrowth of 9 up to 12.
-    assert_eq!(parts(12, 3, 11), (3, 1, 9, 0));
-    // Reached 11 and fell back to 0: still sampled (most > 0), holds 0, expects 1 / 12.
-    assert_eq!(parts(12, 0, 11), (0, 1, 12, 0));
+    assert_eq!(parts(12, 3, 11), (3, 1, 9));
+    // Reached 11 and fell back to 0: holds 0, expects 1 / 12.
+    assert_eq!(parts(12, 0, 11), (0, 1, 12));
     // Above its expectation (rule 7): counts what it holds, and no growth.
-    assert_eq!(parts(12, 14, 14), (14, 0, 0, 0));
+    assert_eq!(parts(12, 14, 14), (14, 0, 0));
     // Peaked above its expectation (14) and fell back to 3: total expects 0, available 9.
-    assert_eq!(parts(12, 3, 14), (3, 0, 9, 0));
+    assert_eq!(parts(12, 3, 14), (3, 0, 9));
     // Legacy v1 and unknown future version shares have expect == held == most == limit.
     let legacy = Entry::parse("run/20/7/0/100").unwrap();
     assert_eq!(
@@ -1656,7 +1656,6 @@ fn a_share_holds_its_residency_and_expects_the_rest_of_its_expectation() {
             charged: 20,
             growth: 0,
             regrowth: 0,
-            unsampled: 0,
         }
     );
 }
@@ -1705,8 +1704,8 @@ fn held_mode_counts_held_plus_growth_and_deducts_regrowth_from_available() {
             time: None,
         };
 
-        // 1. Unsampled shares (held=0, most=0) hold their full expectation against both
-        // total and available so a concurrent burst cannot overcommit before first sample.
+        // 1. Shares holding below held_step_mib (held=0, most=0) count 0 held plus
+        // Growth::held of their remaining growth (max(25% sum, 100% largest)).
         let mut s1 = held_host()
             .admit_ask(ask(60, 30), |_| panic!("waited"))
             .unwrap()
@@ -1715,18 +1714,41 @@ fn held_mode_counts_held_plus_growth_and_deducts_regrowth_from_available() {
             .admit_ask(ask(60, 30), |_| panic!("waited"))
             .unwrap()
             .0;
-        // 30G + 30G unsampled = 60G counted out of 70G: 11G does not fit, 10G does.
-        assert!(held_host().admit_ask_now(ask(40, 11), |_| ()).is_err());
-        // Available is 90G, reserve 20G, unsampled holdback 60G -> 10G free for new.
+        // Two shares at held=0, expect=30G: growth sum = 60G (25% = 15G), largest = 30G ->
+        // counted = 0 + 30G = 30G (out of 70G: 40G fits, 41G does not).
+        assert!(held_host().admit_ask_now(ask(50, 41), |_| ()).is_err());
+        // Available check with reserve 20G and 30G regrowth holdback: needs 20 + 30 + expect.
         lab.available.set(89 * G);
-        let err = held_host().admit_ask_now(ask(40, 10), |_| ()).unwrap_err();
+        let err = held_host().admit_ask_now(ask(50, 40), |_| ()).unwrap_err();
         assert!(
             matches!(&err, AdmitError::Refused { why, .. } if why.contains("held-back growth")),
             "{err:?}"
         );
         lab.available.set(90 * G);
+        // Crossing held_step_mib (0 -> 64M) causes no downward jump in counted or holdback.
+        let before_step = held_summary(&held_host().entries().unwrap(), &HELD_SETTINGS);
+        assert_eq!(
+            (
+                before_step.charged,
+                before_step.growth,
+                before_step.counted,
+                before_step.regrowth
+            ),
+            (0, 30 * G, 30 * G, 30 * G)
+        );
+        s1.holds(64 * MIB, 64 * MIB).unwrap();
+        let after_step = held_summary(&held_host().entries().unwrap(), &HELD_SETTINGS);
+        assert_eq!(
+            (
+                after_step.charged,
+                after_step.growth,
+                after_step.counted,
+                after_step.regrowth
+            ),
+            (64 * MIB, 30 * G, 30 * G + 64 * MIB, 30 * G)
+        );
 
-        // 2. Once sampled, running shares count held + growth_held (max(25% sum, 100% largest)).
+        // 2. As running shares hold more, total counts held + growth_held.
         // s1 holds 5G of 30G (growth 25G); s2 holds 10G of 30G (growth 20G).
         // Total growth sum = 45G -> 25% = 11.25G; largest = 25G -> 100% = 25G -> growth_held = 25G.
         // Counted = 5 + 10 + 25 = 40G (out of 70G), so 30G fits!
@@ -1750,16 +1772,13 @@ fn held_mode_counts_held_plus_growth_and_deducts_regrowth_from_available() {
         let entries = held_host().entries().unwrap();
         let summary = held_summary(&entries, &HELD_SETTINGS);
         assert_eq!(
-            (summary.charged, summary.growth, summary.counted),
-            (24 * G, 20 * G, 44 * G)
-        );
-        assert_eq!(
             (
-                summary.regrowth,
-                summary.unsampled,
-                summary.available_holdback
+                summary.charged,
+                summary.growth,
+                summary.counted,
+                summary.regrowth
             ),
-            (26 * G, 0, 26 * G)
+            (24 * G, 20 * G, 44 * G, 26 * G)
         );
 
         // With available = 70G: 70 - 20 reserve - 26 regrowth = 24G -> 25G waits on available, 24G fits!
@@ -2218,7 +2237,8 @@ fn shares_summary_computes_size_and_held_sums_side_by_side() {
             n: 0,
             since: 100,
         },
-        // Running unsampled share: limit 50G, expect 12G, held 0, most 0 -> charged 12G, unsampled 12G.
+        // Running share below held_step_mib: limit 50G, expect 12G, held 0, most 0 ->
+        // charged 0, growth 12G, regrowth 12G.
         Entry {
             running: true,
             rank: 20,
@@ -2251,7 +2271,8 @@ fn shares_summary_computes_size_and_held_sums_side_by_side() {
         (summary.size_counted, summary.size_total),
         (40 * G, 400 * G)
     );
-    // held sum: charged = 6 + 12 = 18G, growth = 10G -> counted = 28G out of min(400G, 100-20=80G).
+    // held sum: charged = 6G + 0 = 6G, growth = max(25%*(10+12)=5.5G, 12G) = 12G ->
+    // counted = 18G out of min(400G, 100-20=80G).
     assert_eq!(
         (
             summary.held.charged,
@@ -2259,8 +2280,8 @@ fn shares_summary_computes_size_and_held_sums_side_by_side() {
             summary.held.counted,
             summary.held_total
         ),
-        (18 * G, 10 * G, 28 * G, 80 * G)
+        (6 * G, 12 * G, 18 * G, 80 * G)
     );
-    // available holdback: unsampled 12G + regrowth 14G = 26G.
-    assert_eq!(summary.held.available_holdback, 26 * G);
+    // available holdback (regrowth): max(25%*(14+12)=6.5G, 14G) = 14G.
+    assert_eq!(summary.held.regrowth, 14 * G);
 }

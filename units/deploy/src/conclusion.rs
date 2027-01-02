@@ -23,6 +23,18 @@ pub enum RollState {
     Blocked,
 }
 
+impl RollState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Rolled => "rolled",
+            Self::Rolling => "rolling",
+            Self::Waiting => "waiting",
+            Self::Stalled => "stalled",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConclusion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +64,12 @@ pub struct UnitConclusion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
     pub hosts: Map<String, HostConclusion>,
+}
+
+impl hgl_ai_kit::contract::Contract for UnitConclusion {
+    const ID: &'static str = "doc.deploy.unit.v1";
+    const KIND: &'static str = "doc.deploy.unit";
+    const V: u32 = 1;
 }
 
 /// The document key of a unit's rollout conclusion (`doc.deploy.unit.<unit>`).

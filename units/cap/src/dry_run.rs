@@ -158,7 +158,7 @@ fn admission_from_inputs(
             let total = host_ram.map_or(settings.total, |ram| settings.effective_total(ram));
             let needed = settings.reserve.saturating_add(expected);
             let fit_note = if expected > total {
-                let (c, t) = (format_size(expected), format_size(total));
+                let (c, t) = (host::tenths(expected, true), host::tenths(total, false));
                 Some(format!("expectation exceeds host cap total ({c} > {t})"))
             } else {
                 settings_note
@@ -1171,8 +1171,27 @@ mod tests {
                 .detail
                 .as_deref()
                 .unwrap_or_default()
-                .contains("expectation exceeds host cap total"),
+                .contains("expectation exceeds host cap total (50G > 44G)"),
             "{held_big:?}"
+        );
+
+        // Fractional host RAM (e.g. 62.7 GiB -> 42.7 GiB effective total) never displays a
+        // shortfall as equal rounded sizes like "(43G > 43G)".
+        let gib = 1u64 << 30;
+        let held_frac = admission_from_inputs(
+            64 * gib,
+            Some(42 * gib + (8 * gib) / 10),
+            Some(&file),
+            Ok(PreviewNested::Outside),
+            Some(62 * gib + (7 * gib).div_ceil(10)),
+        );
+        assert!(
+            held_frac
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("expectation exceeds host cap total (42.8G > 42.7G)"),
+            "{held_frac:?}"
         );
 
         // Unsliced nested cap describes immediate check and possible refusal.
