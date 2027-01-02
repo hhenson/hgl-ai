@@ -931,6 +931,11 @@ impl Handling<'_> {
         let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
         };
+        let main_waiters = if look.each() {
+            BTreeSet::new()
+        } else {
+            self.reading.selected(&look.main_keys())
+        };
         let rules = self.reading.rules(hub).await?;
         let rules = &rules.rules;
         let reads = self.tuning.get().history_reads;
@@ -949,7 +954,7 @@ impl Handling<'_> {
                     step.is_some_and(|step| step.choice.is_ok())
                 }
             };
-            if !look.covers(row) && !(look.waiting && due()) {
+            if !look.covers(row) && !main_waiters.contains(&row.task) && !(look.waiting && due()) {
                 continue;
             }
             let mut review = row.review.clone();

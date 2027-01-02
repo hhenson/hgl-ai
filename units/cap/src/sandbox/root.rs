@@ -27,6 +27,22 @@ impl Root {
         Ok(Self { path, dir, ids })
     }
 
+    /// Open `dir` without following any symlink at any component, and pin its identity.
+    pub fn open_strict(dir: &Path) -> io::Result<Self> {
+        let dir_file = super::agy::directory(dir)?;
+        // Seatbelt matches the name the volume holds, not the caller's spelling.
+        #[cfg(target_os = "macos")]
+        let path = named(&dir_file)?;
+        #[cfg(not(target_os = "macos"))]
+        let path = normalize(dir);
+        let ids = chain(&dir_file)?;
+        Ok(Self {
+            path,
+            dir: dir_file,
+            ids,
+        })
+    }
+
     /// The same open directory once more.
     #[cfg(target_os = "linux")]
     pub fn again(&self) -> io::Result<Self> {

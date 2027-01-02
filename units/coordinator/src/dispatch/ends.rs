@@ -58,6 +58,14 @@ impl Look {
         self
     }
 
+    pub(super) fn main_keys(&self) -> BTreeSet<super::touch::Key> {
+        self.mains
+            .iter()
+            .cloned()
+            .map(super::touch::Key::Main)
+            .collect()
+    }
+
     pub(super) fn and(mut self, other: Self) -> Self {
         self.all |= other.all;
         self.waiting |= other.waiting;
@@ -137,12 +145,13 @@ impl Handling<'_> {
             return Ok(());
         }
         let look = self.owed().await;
-        let mains: BTreeSet<_> = look.mains.iter().cloned().map(touch::Key::Main).collect();
-        if !mains.is_empty() {
-            boxed(|| self.route_waiters(hub, at, &mains, None, None)).await?;
-        }
         if look.waiting || look.each() {
             boxed(|| self.route_reviews(hub, at, look, None, None)).await?;
+        } else {
+            let mains = look.main_keys();
+            if !mains.is_empty() {
+                boxed(|| self.route_waiters(hub, at, &mains, None, None)).await?;
+            }
         }
         boxed(|| self.fill_room(hub, at, false)).await?;
         self.looked().await;

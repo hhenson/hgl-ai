@@ -671,6 +671,27 @@ impl ArtifactLimit {
     }
 }
 
+/// How many artifact paths each step lists in hub records, `step_artifacts_listed` (hgl-ai#8916).
+/// `usize::MAX` means no cut.
+#[derive(Clone, Debug)]
+pub struct ArtifactsListed(Arc<std::sync::atomic::AtomicUsize>);
+impl Default for ArtifactsListed {
+    fn default() -> Self {
+        Self::of(crate::build::DEFAULT_ARTIFACTS_LISTED)
+    }
+}
+impl ArtifactsListed {
+    pub fn of(limit: usize) -> Self {
+        Self(Arc::new(limit.into()))
+    }
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(&self, limit: usize) {
+        self.0.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What [`Executor::collect`] made of the files that match.
 #[derive(Debug, Default)]
 pub struct Collected {

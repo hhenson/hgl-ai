@@ -24,6 +24,8 @@ builder	builder.source.*.depth	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#bui
 builder	builder.source.*.entries	200000	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source.*.entries
 builder	builder.source_cache_bytes	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source_cache_bytes
 builder	builder.source_cache_bytes.*	8 << 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source_cache_bytes.*
+builder	builder.step_artifacts_listed	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_artifacts_listed
+builder	builder.step_artifacts_listed.*	20 (0 means no cut)	rules	yes	rules: by host	doc.rules.v2#builder.step_artifacts_listed.*
 builder	builder.waits	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits
 builder	builder.waits.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*
 builder	builder.waits.*.absent_for	45 * 60s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.absent_for

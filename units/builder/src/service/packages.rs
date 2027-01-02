@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct ArtifactPack {
     pub(super) summary: Summary,
+    pub(super) inventory: Option<Arc<std::collections::HashSet<String>>>,
     pub(super) compiled: bool,
     pub(super) renew_after: tokio::sync::Mutex<Option<hgl_ai_kit::Time>>,
 }
@@ -199,9 +200,19 @@ impl Worker {
             d.value["status"] == "pass" && leader.value["removed"] != true,
             "no artifacts"
         );
+        let compiled = leader.value["proof"] == "compiled";
+        let summary: Summary = serde_json::from_value(leader.value)?;
+        let root = self.lane.cfg.root.clone();
+        let owner_id = summary.id.clone();
+        let inventory = tokio::task::spawn_blocking(move || {
+            crate::log::read_artifact_inventory(&root, &owner_id)
+        })
+        .await??
+        .map(Arc::new);
         let pack = Arc::new(ArtifactPack {
-            compiled: leader.value["proof"] == "compiled",
-            summary: serde_json::from_value(leader.value)?,
+            compiled,
+            summary,
+            inventory,
             renew_after: Default::default(),
         });
         self.packs
@@ -244,9 +255,10 @@ impl Worker {
                 .and_then(|script| script.artifact_read.lock().unwrap().take());
             let transfer = (pack.compiled && bytes.is_some()).then(|| pack.clone());
             let (value, _reader) = tokio::task::spawn_blocking(move || {
-                let value = crate::log::artifact(
+                let value = crate::log::artifact_with_inventory(
                     &root,
                     &pack.summary,
+                    pack.inventory.as_deref(),
                     &step,
                     bytes.as_deref(),
                     local,

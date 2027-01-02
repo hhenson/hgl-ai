@@ -135,7 +135,7 @@ fn fold<'a>(items: impl Iterator<Item = &'a (String, Found)>) -> Vec<Diag> {
     out
 }
 
-pub use crate::client::summary::{bounded, portable};
+pub use crate::client::summary::{bounded, bounded_with, portable, portable_with};
 
 /// The overall status from the steps: a failure wins, then a missing need, then a stop.
 pub fn overall(steps: &[StepSummary]) -> BuildStatus {

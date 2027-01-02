@@ -653,21 +653,28 @@ impl Handling<'_> {
             if closing.is_some() {
                 let look = Look::all().touched(touched);
                 boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
+            } else if began {
+                touched.insert(touch::Key::Hand);
+                let mut look = Look::waiting();
+                if let Some(repo) = repo {
+                    if moved {
+                        look = look.moved_main(repo);
+                    } else {
+                        touched.remove(&touch::Key::Main(repo.to_owned()));
+                    }
+                }
+                let past = task.as_ref();
+                boxed(|| self.route_reviews(hub, m.place.seq, look.touched(touched), past, None))
+                    .await?;
             } else {
                 let mut keys = BTreeSet::new();
-                if let Some(repo) = repo.filter(|_| moved || !began) {
+                if let Some(repo) = repo {
                     keys.insert(touch::Key::Main(repo.to_owned()));
                 }
                 if let Some(own) = own {
                     keys.insert(touch::Key::Fold(own.clone()));
                 }
-                let past = task.as_ref().filter(|_| began);
-                boxed(|| self.route_waiters(hub, m.place.seq, &keys, past, own)).await?;
-                if began {
-                    touched.insert(touch::Key::Hand);
-                    let look = Look::waiting().touched(touched);
-                    boxed(|| self.route_reviews(hub, m.place.seq, look, past, None)).await?;
-                }
+                boxed(|| self.route_waiters(hub, m.place.seq, &keys, None, own)).await?;
             }
             if let Some(write) = main {
                 write.reviewed(hub).await?;

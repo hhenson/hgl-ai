@@ -66,13 +66,16 @@ impl SeatConfig {
         // the local model of a legacy row that names none; that model, too,
         // is the rules' or the row takes no work.
         let known = |model: &str| rules["models"][model]["family"].as_str();
-        let local = row["family"].as_str().unwrap_or(match runtime.as_str() {
-            Some("codex") => "gpt",
-            Some("agy") => "gemini",
-            Some("claude") => "claude",
-            Some("kimi") => "kimi",
-            _ => anyhow::bail!("unknown runtime"),
-        });
+        let vendor_family = runtime
+            .as_str()
+            .and_then(|name| {
+                kit::adaptor::frame::vendors()
+                    .iter()
+                    .find(|vendor| vendor.runtime == name)
+            })
+            .map(|vendor| vendor.family.as_str())
+            .context("unknown runtime")?;
+        let local = row["family"].as_str().unwrap_or(vendor_family);
         let model = row["model"]
             .as_str()
             .or_else(|| {
@@ -426,15 +429,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_control_row_takes_only_a_model_the_rules_give_a_family() {
-        let opts = Options {
+    fn test_opts(models: BTreeMap<String, BTreeMap<String, String>>) -> Options {
+        Options {
             host: "one".into(),
             roles: "roles".into(),
             data_dir: "data".into(),
             staged: None,
             tree: None,
-            models: [("gpt".into(), [("high".into(), "model-b".into())].into())].into(),
+            models,
             adaptors: Default::default(),
             tuning: Default::default(),
             hub: None,
@@ -444,7 +446,12 @@ mod tests {
             played_tree: None,
             played_command: None,
             played_user: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_control_row_takes_only_a_model_the_rules_give_a_family() {
+        let opts = test_opts([("gpt".into(), [("high".into(), "model-b".into())].into())].into());
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});
         let row = |extra: Value| {
@@ -478,5 +485,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cfg.binding["model"], "model-b");
+    }
+
+    #[test]
+    fn a_control_row_reads_each_vendors_family_from_the_table() {
+        for vendor in kit::adaptor::frame::vendors() {
+            let model = format!("model-{}", vendor.runtime);
+            let opts = test_opts(
+                [(
+                    vendor.family.clone(),
+                    [("high".into(), model.clone())].into(),
+                )]
+                .into(),
+            );
+            let rules = json!({
+                "accounts": {"login": {"host": "one", "runtime": vendor.runtime}},
+                "models": {model.clone(): {"family": vendor.family}},
+            });
+            let row =
+                json!({"name": "desk", "role": "designer", "account": "login", "tier": "high"});
+            let cfg = SeatConfig::resolve(&row, &rules, &opts, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cfg.binding["model"], model);
+            assert_eq!(cfg.binding["family"], vendor.family);
+        }
+        let opts = test_opts([("gpt".into(), [("high".into(), "model-a".into())].into())].into());
+        let rules = json!({
+            "accounts": {"login": {"host": "one", "runtime": "unknown"}},
+            "models": {"model-a": {"family": "gpt"}},
+        });
+        let row = json!({
+            "name": "desk",
+            "role": "designer",
+            "account": "login",
+            "family": "gpt",
+            "tier": "high",
+        });
+        let error = SeatConfig::resolve(&row, &rules, &opts, None)
+            .err()
+            .expect("unknown runtime must fail");
+        assert!(
+            format!("{error:#}").contains("unknown runtime"),
+            "{error:#}"
+        );
     }
 }
