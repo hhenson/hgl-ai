@@ -476,6 +476,20 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A class stands once in `hosts.order`, which the schema cannot hold (hgl-ai#8599). As
+/// with [`repositories`], the list is checked when it changes.
+fn class_order(doc: &Value, old: &Value) -> Result<()> {
+    let order = &doc["hosts"]["order"];
+    let mut seen = BTreeSet::new();
+    for class in rows(order)
+        .map(text)
+        .filter(|_| *order != old["hosts"]["order"])
+    {
+        ensure!(seen.insert(class), "hosts.order names {class} twice");
+    }
+    Ok(())
+}
+
 /// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
     crate::flow::check(doc)?;
@@ -657,6 +671,7 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
+    class_order(doc, old)?;
     no_new_fault("deputy", deputy_faults, doc, old)?;
     standing::check(doc, old)?;
     turn_programs::check(doc, old)?;
