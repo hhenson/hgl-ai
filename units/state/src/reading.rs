@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::Duration;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, NoteInbox, Place,
-    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, KeyPart, Message, NoteInbox,
+    Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -649,6 +649,9 @@ impl Hub for Gated {
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_once(request, body).await
+    }
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
@@ -704,6 +707,9 @@ impl Hub for Gated {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
     }
 }
 
@@ -874,5 +880,45 @@ mod tests {
         );
         assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
         running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gated_forwards_doc_keys_from_and_answer_once() {
+        let (bus, _) = MemoryHub::scripted();
+        let part = KeyPart {
+            names: vec!["doc.state.event.00000000000000000002".into()],
+            next: Some("doc.state.event.00000000000000000003".into()),
+        };
+        let spy = crate::forward::ForwardSpy::new(Arc::new(bus.connect("state")), part.clone());
+        let (gated, _gate) = gate(spy.clone(), Projector::default(), false);
+
+        let got = gated
+            .doc_keys_from(
+                "doc.state.event.",
+                Some("doc.state.event.00000000000000000002"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, part);
+        assert_eq!(
+            spy.key_calls(),
+            vec![(
+                "doc.state.event.".into(),
+                Some("doc.state.event.00000000000000000002".into())
+            )]
+        );
+
+        let id = "req-1";
+        let first = hgl_ai_kit::Reply::value(json!("first")).body(id);
+        let second = hgl_ai_kit::Reply::value(json!("second")).body(id);
+        crate::forward::assert_answer_once_keeps_first(
+            &bus,
+            gated.as_ref(),
+            Draft::new("req.state.ping", json!({})).id(id),
+            first,
+            second,
+        )
+        .await;
+        assert_eq!(spy.answer_once_calls(), 2);
     }
 }
