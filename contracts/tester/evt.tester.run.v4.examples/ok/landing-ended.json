@@ -1,10 +1,10 @@
 {
   "env": {
     "kind": "evt.tester.run",
-    "v": 3,
+    "v": 4,
     "sender": "tester.test-a",
-    "id": "landed-tests-started",
-    "time": "20261231T211100Z"
+    "id": "landed-tests-ended",
+    "time": "20261231T211200Z"
   },
   "body": {
     "purpose": "main",
@@ -18,7 +18,12 @@
     "run": "20261231-211000-dd0001",
     "build": "20261231-210000-cc0001",
     "ask": "merged-4f1d2c3b4a5968778695a4b3",
-    "event": "started",
-    "by": "builder"
+    "event": "ended",
+    "passed": true,
+    "counts": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    }
   }
 }
