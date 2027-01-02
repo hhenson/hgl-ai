@@ -785,11 +785,14 @@ impl Checkout {
         head: &str,
         wanted: &crate::run_build::Wanted,
     ) -> Result<Option<Value>> {
-        let kept = work::read_work(&self.dir)?.build;
+        let rec = work::read_work(&self.dir)?;
+        let (commit, at) =
+            crate::run_build::commit_of(&self.trees, wanted, head, rec.main.as_deref())?;
         let id = note_send::new_build_id();
         let target =
-            |choice: &Choice, named: Named| choice.trial_at(&self.trees, head, j.repo(), named);
-        let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
+            |choice: &Choice, named: Named| choice.trial_at(&self.trees, &commit, j.repo(), named);
+        let of = (commit.as_str(), at);
+        let made = crate::run_build::request(j, rec.build.as_ref(), wanted, of, id, target)?;
         let Some((message, asked)) = made else {
             return Ok(None);
         };
@@ -926,7 +929,7 @@ fn sole_order(j: &Job) -> Result<String> {
 }
 
 /// Keep the author's words for the Readys at `head`. Gives the formatter's diagnostics there
-/// and the text with them.
+/// and the text with them and with the results of `run-build --at`.
 fn keep_words(
     rec: &mut WorkRecord,
     j: &Job,
@@ -939,6 +942,7 @@ fn keep_words(
         text.push_str("\n\nTurn-end formatter diagnostics\n");
         text.push_str(errors);
     }
+    text.push_str(&crate::run_build::shown(&rec.shown, head));
     rec.ready = Some((head.to_owned(), text.clone()));
     rec.ready_order = j.order();
     rec.headline = Some((head.to_owned(), said.headline));
@@ -1738,6 +1742,7 @@ async fn run_held(
     }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
+        crate::run_build::show(j, rec.build.as_ref(), &mut rec.shown);
         crate::run_build::hear(j, &mut rec.build);
         // A later Ready build of that head failed, so the pass is no longer its result.
         let failed = |pass: &mut Pass| j.items().iter().any(|i| failed_ready(i, &pass.head));

@@ -30,6 +30,8 @@
 //! of a durable that has several, nor the subject behind a sequence, so of the events it
 //! gives a unit the stream, and this client refuses the subjects that the hub's marks on
 //! the key ([`READ_MARK`]) do not name.
+//!
+//! setting Every pull_for: 2s | file | rules: fallback for kit.pull_for
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;

@@ -11,13 +11,14 @@ tokio::task_local! {
 }
 
 pub(crate) const RULES: &str = "doc.rules.rules";
-const LIMITS: [(&str, u64, u64); 6] = [
+const LIMITS: [(&str, u64, u64); 7] = [
     ("alive_every", 1, 600),
     ("silent_after", 2, 100),
     ("ready_every", 1, 60),
     ("stop_for", 1, 3600),
     ("job_look_again", 1, 60),
     ("pull_for", 1, 30),
+    ("return_after_s", 1, 300),
 ];
 
 /// Shared by a service and the durable readers of its hub connection.
@@ -40,6 +41,14 @@ impl Timing {
 
     pub(crate) fn refusal(&self) -> Option<String> {
         self.state.borrow().refusal.clone()
+    }
+
+    /// Waits until the rules give `key` this value, or none.
+    #[cfg(test)]
+    pub(crate) async fn until(&self, key: &str, value: Option<u64>) {
+        let mut updates = self.state.subscribe();
+        let given = |state: &Snapshot| state.values.get(key).copied() == value;
+        updates.wait_for(given).await.unwrap();
     }
 
     fn apply(&self, host: &str, value: Option<&Value>) {
@@ -217,12 +226,13 @@ mod tests {
                 "ready_every": {"test-host": 2},
                 "stop_for": {"test-host": 30},
                 "job_look_again": {"test-host": 3},
-                "pull_for": {"test-host": 5}
+                "pull_for": {"test-host": 5},
+                "return_after_s": {"test-host": 30}
             }
         });
         let rev = rules.doc_create(RULES, overrides.clone()).await.unwrap();
         updates.changed().await.unwrap();
-        let expected = [10, 4, 2, 30, 3, 5];
+        let expected = [10, 4, 2, 30, 3, 5, 30];
         assert_eq!(LIMITS.map(|(key, ..)| timing.value(key).unwrap()), expected);
         assert_eq!(running.stop_seconds(), 30);
         std::fs::write(&file, "[kit]\nstop_for = \"0s\"\n").unwrap();
@@ -256,7 +266,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(running.stop_seconds(), 20);
-        assert_eq!(LIMITS.map(|(key, ..)| timing.value(key)), [None; 6]);
+        assert_eq!(LIMITS.map(|(key, ..)| timing.value(key)), [None; 7]);
 
         rules.doc_delete(RULES, recreated).await.unwrap();
         updates

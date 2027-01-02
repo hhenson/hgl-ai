@@ -1159,12 +1159,15 @@ impl std::fmt::Display for PushRefused {
 impl std::error::Error for PushRefused {}
 
 impl Proving {
-    pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
+    pub async fn wait<M: std::borrow::Borrow<Message>>(&self, gate: &Gate<'_, M>) -> Result<Proof> {
         gate.prove(self.hub.as_ref(), &self.ask, self.until, false)
             .await
     }
 
-    pub(crate) async fn train(&self, gate: &Gate<'_>) -> Result<Proof> {
+    pub(crate) async fn train<M: std::borrow::Borrow<Message>>(
+        &self,
+        gate: &Gate<'_, M>,
+    ) -> Result<Proof> {
         gate.prove(self.hub.as_ref(), &self.ask, self.until, true)
             .await
     }
