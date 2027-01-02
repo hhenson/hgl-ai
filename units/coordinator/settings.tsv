@@ -31,5 +31,6 @@ coordinator	coordinator.step_reason_bytes	4096	rules	yes	rules: doc.rules.v2	doc
 coordinator	coordinator.step_retry_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.step_retry_seconds
 coordinator	coordinator.step_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.step_tries
 coordinator	coordinator.triage_retry_seconds	600	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.triage_retry_seconds
+coordinator	coordinator.wait_look_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.wait_look_seconds
 coordinator	coordinator.worker_stop_reminder_seconds	86400	rules	yes	rules: doc.rules.v2	doc.rules.v2#coordinator.worker_stop_reminder_seconds
 coordinator	tuning.contract_rounds	4	service	file	move: service policy #7678	coordinator/tuning:Tuning

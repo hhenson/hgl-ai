@@ -1061,7 +1061,10 @@ async fn a_busy_turn_is_tried_again_after_a_wait_and_the_last_one_is_told() {
         }
         rerun::after(&p, &ctx, 1, true).await;
         assert_eq!((notes(&p).len(), told(&p).len()), (n + 1, 0));
-        let wake = decisions(&p, "again").pop().unwrap();
+        let wake = decisions(&p, "again")
+            .into_iter()
+            .rfind(|m| m.body["rule"] == "run-again")
+            .unwrap();
         assert!(reason(&wake).contains("turn"), "{}", reason(&wake));
         let step = decisions(&p, "assign").pop().unwrap();
         assert_eq!(step.body["rule"], "failed-turn-again");

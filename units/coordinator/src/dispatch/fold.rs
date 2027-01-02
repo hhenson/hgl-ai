@@ -692,6 +692,9 @@ impl Handling<'_> {
         let Some(task) = task else {
             return Ok(Handled::Done);
         };
+        if matches!(&fact, Fact::WaitAgain(_)) && again::held(&BIND, hub).await?.contains(&task) {
+            return Ok(Handled::Done);
+        }
         let seat = match &fact {
             Fact::Bound(_, seat) => Some(seat.clone()),
             _ => None,
@@ -880,7 +883,7 @@ impl Handling<'_> {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.scope.is_some());
-            let woken = matches!(fact, Fact::Wake(_) | Fact::Cleared(_))
+            let woken = matches!(fact, Fact::Wake(_) | Fact::WaitAgain(_) | Fact::Cleared(_))
                 && journal.row.closing.replayed != trigger;
             // The bind of a repeated request is not the event's own either.
             let resent = journal.row.pending.as_ref();
@@ -909,6 +912,7 @@ impl Handling<'_> {
                 Fact::Reopened(_) => issue.open(at),
                 _ => false,
             };
+            let wait_again = matches!(fact, Fact::WaitAgain(_));
             match fact {
                 Fact::Bound(_, seat) => self.late(hub, &mut journal, &mut rev, seat).await?,
                 Fact::Seat(w) => self.late(hub, &mut journal, &mut rev, w.seat()).await?,
@@ -943,6 +947,9 @@ impl Handling<'_> {
                 self.reopen(hub, &mut journal, &mut rev, trigger).await?;
             } else {
                 self.close_out(hub, &mut journal, &mut rev).await?;
+                if wait_again {
+                    crate::waiting::sync(hub, &self.reading, &journal.row).await?;
+                }
             }
             return Ok(Handled::Done);
         }
@@ -988,6 +995,8 @@ impl Handling<'_> {
         }
         let row = &mut *journal.row;
         let previous_class = row.work.class;
+        let before_parked = row.parked;
+        let wait_again = matches!(fact, Fact::WaitAgain(_));
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome
         // under an old trigger if the rules have changed in the meantime.
@@ -1226,6 +1235,14 @@ impl Handling<'_> {
                 woken = row.awaits.is_some() && row.pending.is_none();
                 woken
             }
+            // A `Retry` wait record's `until` arrived (waiting/due.rs). Recheck
+            // admission if the task still waits to start, and refresh/route below.
+            Fact::WaitAgain(_) => {
+                changed = true;
+                woken = (row.awaits.is_some() || (row.wants_room && !row.begun()))
+                    && row.pending.is_none();
+                woken
+            }
             // An implementor that was still to be cleared when the issue was
             // opened again can be bound now.
             Fact::Cleared(w) => {
@@ -1257,6 +1274,22 @@ impl Handling<'_> {
             attempt = Box::pin(self.admit(hub, &mut journal, (at, woken), previous_class))
                 .await?
                 .is_some();
+            // A wait-again look that hits the exact same admission refusal
+            // publishes no second park decision; `journal.save` below advances
+            // the wait record's `until` and `tries`.
+            if wait_again
+                && journal.row.closing.replayed != trigger
+                && let Some(refusal) = journal
+                    .row
+                    .pending
+                    .as_ref()
+                    .and_then(|step| step.choice.as_ref().err())
+                && refusal.word().is_some()
+                && refusal.word() == before_parked
+            {
+                journal.row.repo_full = refusal.cause == Some(crate::Cause::RepoFull);
+                journal.row.pending = None;
+            }
         }
         let row = &mut *journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {

@@ -307,6 +307,45 @@ impl Row {
         None
     }
 
+    /// First sent review/sendback park order waiting on room or allowance.
+    pub(super) fn routing_parked(&self) -> Option<(&'static str, String)> {
+        let for_landed = |order: &Order| {
+            self.routing
+                .landed
+                .as_ref()
+                .is_some_and(|l| order.intent.pr == l.pr && order.intent.head == l.head)
+        };
+        for order in [self.routing.sendback.as_ref(), self.routing.review.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if order.sent
+                && order.intent.action == "park"
+                && (for_landed(order) || self.visits(order))
+            {
+                match order.intent.waits {
+                    Some(For::Room) => {
+                        return Some((
+                            "room",
+                            format!("Waiting for a slot to review PR #{}.", order.intent.pr),
+                        ));
+                    }
+                    Some(For::Allowance) => {
+                        return Some((
+                            "allowance",
+                            format!(
+                                "Waiting for an account allowance to review PR #{}.",
+                                order.intent.pr
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     /// The pull request whose review is out, and its reviewer, if the route goes by
     /// nothing but `still::Inputs` and that reviewer's account: nothing else is to be
     /// sent, and it waits for no time and for no other document.
@@ -349,7 +388,6 @@ impl Row {
             || self.pending.is_some()
             || self.deferred.is_some()
             || self.awaits.is_some()
-            || self.renewal.is_some()
             || self.short.is_some()
             || self.followed
             || !self.questions.is_empty()

@@ -51,7 +51,7 @@ async fn a_lander_minimum_raises_the_candidate_after_the_landing_ask() {
             host: None,
         }
     );
-    assert_eq!(waits[0].then, hgl_ai_kit::wait::Then::Alarm);
+    assert_eq!(waits[0].then, hgl_ai_kit::wait::Then::Retry);
 
     let mut raised = status(9, MAIN);
     raised.body["minimum_tier"] = json!(3);
