@@ -181,14 +181,11 @@ fn html_block_tag(text: &str) -> bool {
             || tail.starts_with("/>"))
 }
 
-/// Whether `text` is a lone open or close HTML tag (CommonMark HTML block type 7).
+/// Whether `text` is a lone open or close HTML tag (CommonMark 0.31.2 §§4.6, 6.6).
 fn html_block_lone_tag(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+    let Some(rest) = text.strip_prefix('<') else {
         return false;
     };
-    if rest.contains(['<', '>']) {
-        return false;
-    }
     let close = rest.starts_with('/');
     let rest = rest.strip_prefix('/').unwrap_or(rest);
     let end = rest
@@ -198,19 +195,27 @@ fn html_block_lone_tag(text: &str) -> bool {
     if end == 0 || !rest.as_bytes()[0].is_ascii_alphabetic() {
         return false;
     }
+    if !close
+        && matches!(
+            rest[..end].to_ascii_lowercase().as_str(),
+            "pre" | "script" | "style" | "textarea"
+        )
+    {
+        return false;
+    }
     let tail = &rest[end..];
     if close {
-        tail.trim().is_empty()
+        tail.trim_start_matches([' ', '\t']) == ">"
     } else {
         html_attrs(tail)
     }
 }
 
-/// Whether `s` is valid CommonMark open-tag attributes before `>`.
+/// Whether `s` is valid CommonMark open-tag attributes ending with the closing `>` alone.
 fn html_attrs(mut s: &str) -> bool {
     loop {
         let trimmed = s.trim_start_matches([' ', '\t']);
-        if trimmed.is_empty() || trimmed == "/" {
+        if trimmed == ">" || trimmed == "/>" {
             return true;
         }
         if trimmed.len() == s.len() {
@@ -253,28 +258,96 @@ fn html_attrs(mut s: &str) -> bool {
     }
 }
 
-/// Whether `text` is a single-line link reference definition (`[label]: url`).
+/// Parses a CommonMark link destination (§6.3) from the start of `s`, returning the remainder.
+fn link_dest(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'<') {
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
+                b'<' => return None,
+                b'>' => return Some(&s[i + 1..]),
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    let mut i = 0;
+    let mut parens = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b <= 0x20 || b == 0x7f => break,
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
+            b'(' => {
+                parens += 1;
+                if parens > 32 {
+                    return None;
+                }
+                i += 1;
+            }
+            b')' => {
+                parens = parens.checked_sub(1)?;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (i > 0 && parens == 0).then_some(&s[i..])
+}
+
+/// Whether `s` is a valid CommonMark link title (§6.3) alone, with no trailing text.
+fn link_title(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let (open, close) = match bytes.first() {
+        Some(&b'"') => (b'"', b'"'),
+        Some(&b'\'') => (b'\'', b'\''),
+        Some(&b'(') => (b'(', b')'),
+        _ => return false,
+    };
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
+            b if b == close => return i + 1 == bytes.len(),
+            b if open == b'(' && b == b'(' => return false,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Whether `text` is a single-line CommonMark link reference definition (§§4.7, 6.3).
 fn link_def(text: &str) -> bool {
     let Some(rest) = text.strip_prefix('[') else {
         return false;
     };
-    let Some((label, after)) = rest.split_once("]:") else {
-        return false;
-    };
-    if label.trim().is_empty() || label.contains(['[', ']']) {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
+            b'[' => return false,
+            b']' => break,
+            _ => i += 1,
+        }
+    }
+    let label = &rest[..i];
+    if label.trim().is_empty() || label.chars().count() > 999 {
         return false;
     }
-    let after = after.trim();
-    let Some(dest) = after.split_whitespace().next() else {
+    let Some(after) = rest[i..].strip_prefix("]:") else {
         return false;
     };
-    let tail = after[dest.len()..].trim();
-    tail.is_empty()
-        || (tail.len() >= 2
-            && matches!(
-                (tail.as_bytes().first(), tail.as_bytes().last()),
-                (Some(b'"'), Some(b'"')) | (Some(b'\''), Some(b'\'')) | (Some(b'('), Some(b')'))
-            ))
+    let after = after.trim_start_matches([' ', '\t']);
+    let Some(tail) = link_dest(after) else {
+        return false;
+    };
+    if tail.is_empty() {
+        return true;
+    }
+    let title = tail.trim_start_matches([' ', '\t']);
+    title.len() < tail.len() && link_title(title)
 }
 
 /// Whether `text` is a thematic break, such as `- - -`, and no list item.
