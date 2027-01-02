@@ -222,9 +222,8 @@ list or map is `empty`, and defaults of several branches are `varies`.
   `type default` uses the member defaults. Constant expressions use Rust units.
 * `move` names the unit issue for an outstanding policy. The shared contract
   is #7611. `rules` on a service row names its live override. For example,
-  `tester.after_failure` overrides the file. Only the builder has a rule for
-  `step_poll_ms`. Keep keys, hub bootstrap, receiver checks and grants of
-  rights outside the rules writer's control.
+  `tester.after_failure` overrides the file. Keep keys, hub bootstrap, receiver
+  checks and grants of rights outside the rules writer's control.
 
 `checks units --rule service-setting` uses the same reader walk and validation.
 Give each new field or key a reason (`move`, `rights`, `keys`, `hub`, `receiver`,
