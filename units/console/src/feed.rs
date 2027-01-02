@@ -200,7 +200,7 @@ const SOURCES: [Source; 20] = [
         "doc.notifier.wakes.v1",
         &["days", "most_minutes"],
     ),
-    // The turns of each day. The page shows the deputy's, whose name is in the rules.
+    // The turns of each day. The page shows the deputy's (named in the rules) and triage's.
     all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(
         "doc.usage.account.",

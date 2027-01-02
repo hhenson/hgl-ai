@@ -16,8 +16,10 @@ const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 const CARDS = "doc.owner.acts";
 const SEAT = "doc.usage.seat.control.";
+const CONTROL_SEAT = "doc.state.seat.control.";
 const WORKER = "doc.state.seat.worker.";
 export const COUNTS = "doc.notifier.wakes";
+export const SEAT_USAGE = "doc.usage.seat.";
 
 /** The documents under a prefix, each with the rest of its name. */
 export const under = (docs, prefix) =>
@@ -771,24 +773,45 @@ function did(row) {
   return `${some(row.cards, "card")}${parts.length ? `: ${parts.join(", ")}` : ""}`;
 }
 
-/** What some rows of `days` cost. A row without a model ran none, so it lacks nothing. */
-function cost(rows, locale) {
+/** Sum money, tokens and unknown counts across `days` rows of a seat. */
+function costParts(rows) {
   const ran = rows.filter((r) => r.model);
   const known = ran.map((r) => r.cost).filter(Boolean);
   const sums = {};
-  for (const c of known) if (c.currency) sums[c.currency] = (sums[c.currency] ?? 0) + c.cost;
-  const money = Object.entries(sums).map(([currency, n]) => moneyOf(n, currency));
-  const part = ran.some((r) => r.unknown || r.cost?.cost === undefined);
-  const sum = (field) => known.reduce((n, c) => n + c[field], 0);
+  for (const c of known) {
+    if (Number.isFinite(c.cost) && c.currency) sums[c.currency] = (sums[c.currency] ?? 0) + c.cost;
+  }
+  const part = ran.some((r) => r.unknown || !Number.isFinite(r.cost?.cost) || !r.cost?.currency);
+  const input = known.reduce((n, c) => n + (c.input_tokens ?? 0), 0);
+  const output = known.reduce((n, c) => n + (c.output_tokens ?? 0), 0);
   const unread = ran.reduce((n, r) => n + (r.unknown ?? 0), 0);
+  return { ran: ran.length, known: known.length, sums: Object.entries(sums), part, input, output, unread };
+}
+
+/** What some rows of `days` cost. A row without a model ran none, so it lacks nothing. */
+function cost(rows, locale, one = "turn", many = `${one}s`) {
+  const { ran, known, sums, part, input, output, unread } = costParts(rows);
+  const money = sums.map(([currency, n]) => moneyOf(n, currency));
   return {
-    says: money.length ? `${part ? "at least " : ""}${money.join(" and ")}` : ran.length ? "not stated" : "none",
-    tokens: [known.length && tokensOf(sum("input_tokens"), sum("output_tokens"), locale), unread && `${some(unread, "turn")} without a full figure`].filter(Boolean).join(", "),
+    says: money.length ? `${part ? "at least " : ""}${money.join(" and ")}` : ran ? "not stated" : "none",
+    tokens: [known && tokensOf(input, output, locale), unread && `${some(unread, one, many)} without a full figure`].filter(Boolean).join(", "),
+  };
+}
+
+/** Average cost and tokens per pass across `rows`. */
+function perPass(rows, passes, locale) {
+  if (!passes) return { says: "none", tokens: "" };
+  const { ran, known, sums, part, input, output, unread } = costParts(rows);
+  const money = sums.map(([currency, n]) => moneyOf(n / passes, currency));
+  return {
+    says: money.length ? `${part ? "at least " : ""}${money.join(" and ")}` : ran ? "not stated" : "none",
+    tokens: known ? `${unread ? "at least " : ""}${tokensOf(Math.round(input / passes), Math.round(output / passes), locale)}` : "",
   };
 }
 
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
 export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+const untoken = (key) => key.replace(/_([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 
 /** The longest that notifier gathers events or has one wait, in minutes, whatever the rules say:
  *  its setting, as its record states it. */
@@ -2101,4 +2124,59 @@ export function rules(docs, now = Date.now()) {
   }
 
   return { schedules, screen, repos, limits, counts };
+}
+
+const SEAT_STATES = {
+  idle: { says: "Idle", mark: "" },
+  busy: { says: "Running a pass", mark: "work" },
+  waiting: { says: "Waiting", mark: "warn" },
+  held: { says: "Held", mark: "warn" },
+  stopped: { says: "Stopped", mark: "bad" },
+  limited: { says: "Limited", mark: "warn" },
+  off: { says: "Off", mark: "" },
+};
+
+/**
+ * Triage's control seat status and its passes and cost (per day and per pass, newest day first)
+ * from `doc.state.seat.control.<triage>` and `doc.usage.seat.control.<triage>`.
+ */
+export function triage(docs, locale = []) {
+  const safe = docs && typeof docs === "object" ? docs : {};
+  const seats = under(safe, CONTROL_SEAT)
+    .filter(([, doc]) => doc && typeof doc === "object" && doc.role === "triage")
+    .sort(([a], [b]) => text(a, b))
+    .map(([key, doc]) => ({
+      key,
+      name: redact(untoken(key)),
+      state: typeof doc.state === "string" ? doc.state : "",
+      says: SEAT_STATES[doc.state]?.says ?? (typeof doc.state === "string" && doc.state ? redact(doc.state) : "Unknown"),
+      mark: SEAT_STATES[doc.state]?.mark ?? "",
+      since: doc.turn?.started_at ?? null,
+      lastEnded: doc.activity?.last_turn_ended_at ?? null,
+      heldReason: typeof doc.held?.reason === "string" ? redact(doc.held.reason) : "",
+    }));
+  const keys = seats.length
+    ? seats.map((s) => s.key)
+    : under(safe, SEAT)
+      .filter(([key, doc]) => {
+        const role = safe[CONTROL_SEAT + key]?.role;
+        if (role && role !== "triage") return false;
+        return key === "triage" || (Array.isArray(doc?.days) && doc.days.some((r) => r?.for === "triage"));
+      })
+      .map(([key]) => key)
+      .sort(text);
+  const rows = keys.flatMap((key) =>
+    (Array.isArray(safe[SEAT + key]?.days) ? safe[SEAT + key].days : [])
+      .filter((r) => r && typeof r.day === "string" && r.day && typeof r.turns === "number" && r.turns > 0));
+  const turns = (someRows) => someRows.reduce((n, r) => n + r.turns, 0);
+  const days = [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
+    const its = rows.filter((r) => r.day === day);
+    const passes = turns(its);
+    return { day, passes, cost: cost(its, locale, "pass", "passes"), perPass: perPass(its, passes, locale) };
+  });
+  const totalPasses = turns(rows);
+  const total = totalPasses
+    ? { passes: totalPasses, cost: cost(rows, locale, "pass", "passes"), perPass: perPass(rows, totalPasses, locale) }
+    : null;
+  return { keys, seats, days, total };
 }
