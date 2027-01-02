@@ -22,7 +22,6 @@ use hgl_ai_kit::{
     Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp, whole_second_up},
     hub::{Revision, is_id, new_id},
-    key_token,
     way::{Check, Level},
 };
 use serde::{Deserialize, Serialize};
@@ -104,16 +103,29 @@ pub const IDLE: &str = "run-";
 type StartRetries = BTreeMap<(String, &'static str), (String, Time)>;
 
 /// Durable record of an operator `prepare` request (`doc.release.started.ID`), written as `open`
-/// before replacing `doc.release.run.REPO` and settled before any later run overwrites that run.
-/// Terminal outcomes (`done`, `refused`) are immutable.
+/// with the target revision of `doc.release.run.REPO` immediately before writing that run.
+/// `settle_started` settles the replaced run's own record to `done` by direct lookup before
+/// overwriting `doc.release.run.REPO`; any competing `open` attempt only settles as overtaken
+/// once `doc.release.run.REPO` has moved past the revision it could write. Terminal outcomes
+/// (`done`, `refused`) are immutable.
 const STARTED_PREFIX: &str = "doc.release.started.";
-/// Per-repository index of currently open `doc.release.started.ID` attempts, keeping settlement
-/// O(1) without scanning historical records.
-const STARTING_PREFIX: &str = "doc.release.starting.";
+/// Maximum window an `open` attempt for an absent run (`at == None`) may take to issue
+/// `doc_create`, strictly shorter than the kit's 30-second redelivery interval so recovery after
+/// an interrupted first-run write settles on the next redelivery without colliding with a live
+/// writer.
+const OPEN_LEASE: Duration = Duration::seconds(15);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct StartedRecord {
     repo: String,
+    /// Revision of `doc.release.run.REPO` that an `open` attempt may create (`None`) or update
+    /// (`Some(rev)`). Omitted on settled terminal records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<Revision>,
+    /// Deadline after which an `open` attempt for an absent run (`at == None`) may no longer
+    /// issue `doc_create` and recovery may settle a definitive refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<Time>,
     came: StartedCame,
 }
 
@@ -126,10 +138,14 @@ enum StartedCame {
     Refused(String),
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct Starting {
-    #[serde(default)]
-    open: Vec<String>,
+enum StartedState {
+    Absent,
+    Decided(Started),
+    Open {
+        doc_rev: Revision,
+        at: Option<Revision>,
+        until: Option<Time>,
+    },
 }
 
 /// Raw run id stored in a run document, including ids with the `unread-` prefix (which
@@ -214,38 +230,29 @@ impl StartWish {
     }
 }
 
-fn starting_key(repo: &str) -> Result<String> {
-    let repo = key_token(repo).map_err(anyhow::Error::msg)?;
-    Ok(format!("{STARTING_PREFIX}{repo}"))
-}
-
-async fn read_starting(hub: &dyn Hub, key: &str) -> Result<(Starting, Option<Revision>)> {
-    let Some(doc) = hub.doc_get(key).await? else {
-        return Ok((Starting::default(), None));
+/// Before replacing `earlier`, settle `earlier`'s own request record to `done` by direct
+/// lookup so `doc.release.started.ID` does not stay `open` after `earlier` is overwritten.
+/// Competing `open` attempts for other ids are never marked refused here; they settle as
+/// overtaken only once `doc.release.run.REPO` moves past the revision they could write.
+async fn settle_started(hub: &dyn Hub, repo: &str, earlier: &run::Doc) -> Result<()> {
+    let Some(earlier_id) = stored_run_id(&earlier.value) else {
+        return Ok(());
     };
-    let starting = serde_json::from_value(doc.value).unwrap_or_else(|_| {
-        tracing::warn!(%key, "it cannot be read, so nothing in it counts");
-        Starting::default()
-    });
-    Ok((starting, Some(doc.revision)))
-}
-
-async fn edit_starting(
-    hub: &dyn Hub,
-    repo: &str,
-    mut edit: impl FnMut(&mut Vec<String>) -> bool,
-) -> Result<()> {
-    let key = starting_key(repo)?;
+    let key = format!("{STARTED_PREFIX}{earlier_id}");
     loop {
-        let (mut starting, revision) = read_starting(hub, &key).await?;
-        if !edit(&mut starting.open) {
+        let Some(held) = hub.doc_get(&key).await? else {
+            return Ok(());
+        };
+        let Ok(mut rec) = serde_json::from_value::<StartedRecord>(held.value) else {
+            return Ok(());
+        };
+        if rec.repo != repo || rec.came != StartedCame::Open {
             return Ok(());
         }
-        let written = match revision {
-            None => hub.doc_create(&key, json!(starting)).await,
-            Some(revision) => hub.doc_update(&key, json!(starting), revision).await,
-        };
-        match written {
+        rec.at = None;
+        rec.until = None;
+        rec.came = StartedCame::Done;
+        match hub.doc_update(&key, json!(rec), held.revision).await {
             Ok(_) => return Ok(()),
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -253,123 +260,110 @@ async fn edit_starting(
     }
 }
 
-/// Settle `earlier`'s own request (by direct lookup) and any other unresolved `open` attempts
-/// tracked in `doc.release.starting.REPO` before a new run takes over `doc.release.run.REPO`.
-/// `current_id` is excluded so a retried attempt never settles itself as overtaken.
-async fn settle_started(
-    hub: &dyn Hub,
-    repo: &str,
-    earlier: Option<&run::Doc>,
-    current_id: &str,
-) -> Result<()> {
-    let earlier_id = earlier.and_then(|doc| stored_run_id(&doc.value));
-    let key = starting_key(repo)?;
-    let (starting, _) = read_starting(hub, &key).await?;
-    let mut candidates: BTreeSet<String> = starting.open.into_iter().collect();
-    if let Some(id) = earlier_id {
-        candidates.insert(id.to_owned());
-    }
-    candidates.remove(current_id);
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    for req_id in &candidates {
-        let rec_key = format!("{STARTED_PREFIX}{req_id}");
-        loop {
-            let Some(held) = hub.doc_get(&rec_key).await? else {
-                break;
-            };
-            let Ok(mut rec) = serde_json::from_value::<StartedRecord>(held.value) else {
-                break;
-            };
-            if rec.repo != repo || rec.came != StartedCame::Open {
-                break;
-            }
-            rec.came = if earlier_id == Some(req_id.as_str()) {
-                StartedCame::Done
-            } else {
-                StartedCame::Refused(line(&format!(
-                    "the run of {repo} was overtaken before this request started it"
-                )))
-            };
-            match hub.doc_update(&rec_key, json!(rec), held.revision).await {
-                Ok(_) => break,
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
+/// Inspect `doc.release.started.ID`, promoting an `open` record to `done` when
+/// `doc.release.run.REPO` holds `id`, and settling an `open` record as overtaken once
+/// `doc.release.run.REPO` has moved past the revision `at` that the attempt could write.
+async fn inspect_started(hub: &dyn Hub, repo: &str, id: &str) -> Result<StartedState> {
+    let key = format!("{STARTED_PREFIX}{id}");
+    loop {
+        let Some(doc) = hub.doc_get(&key).await? else {
+            return Ok(StartedState::Absent);
+        };
+        let Ok(rec) = serde_json::from_value::<StartedRecord>(doc.value) else {
+            return Ok(StartedState::Decided(Started::No(format!(
+                "{key}, what this request was for, cannot be read"
+            ))));
+        };
+        match rec.came {
+            StartedCame::Done => return Ok(StartedState::Decided(Started::Yes)),
+            StartedCame::Refused(why) => return Ok(StartedState::Decided(Started::No(why))),
+            StartedCame::Open => {
+                let current = run::of(hub, repo).await?;
+                if current
+                    .as_ref()
+                    .and_then(|run_doc| stored_run_id(&run_doc.value))
+                    == Some(id)
+                {
+                    let won = record_started_done(hub, id, repo).await?;
+                    return Ok(StartedState::Decided(won));
+                }
+                let current_rev = current.as_ref().map(|run_doc| run_doc.revision);
+                if current_rev != rec.at {
+                    let why = line(&format!(
+                        "the run of {repo} was overtaken before this request started it"
+                    ));
+                    let value = json!(StartedRecord {
+                        repo: repo.to_owned(),
+                        at: None,
+                        until: None,
+                        came: StartedCame::Refused(why.clone()),
+                    });
+                    match hub.doc_update(&key, value, doc.revision).await {
+                        Ok(_) => return Ok(StartedState::Decided(Started::No(why))),
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                return Ok(StartedState::Open {
+                    doc_rev: doc.revision,
+                    at: rec.at,
+                    until: rec.until,
+                });
             }
         }
     }
-    edit_starting(hub, repo, |open| {
-        let before = open.len();
-        open.retain(|id| !candidates.contains(id));
-        open.len() != before
-    })
-    .await
 }
 
-/// Mark `doc.release.started.ID` as `open` before writing `doc.release.run.REPO`, recording `id`
-/// in `doc.release.starting.REPO` first so no `open` record can be orphaned. Never reopens an
-/// immutable terminal outcome (`done` or `refused`), returning the winning outcome instead.
-async fn record_started_open(hub: &dyn Hub, id: &str, repo: &str) -> Result<Option<Started>> {
+/// Mark `doc.release.started.ID` as `open` for `at` immediately before writing
+/// `doc.release.run.REPO`. Never reopens an immutable terminal outcome (`done` or `refused`),
+/// returning the winning outcome instead. Returns the open-lease deadline when `at` is `None`.
+async fn record_started_open(
+    hub: &dyn Hub,
+    id: &str,
+    repo: &str,
+    at: Option<Revision>,
+) -> Result<Result<Option<Time>, Started>> {
     let key = format!("{STARTED_PREFIX}{id}");
-    let mut tracked = false;
     loop {
-        match hub.doc_get(&key).await? {
-            None => {
-                if !tracked {
-                    edit_starting(hub, repo, |open| {
-                        if open.iter().any(|existing| existing == id) {
-                            return false;
-                        }
-                        open.push(id.to_owned());
-                        true
-                    })
-                    .await?;
-                    tracked = true;
-                }
+        match inspect_started(hub, repo, id).await? {
+            StartedState::Decided(started) => return Ok(Err(started)),
+            StartedState::Absent => {
+                let until = at.is_none().then(|| hub.clock().now() + OPEN_LEASE);
                 let value = json!(StartedRecord {
                     repo: repo.to_owned(),
+                    at,
+                    until,
                     came: StartedCame::Open,
                 });
                 match hub.doc_create(&key, value).await {
-                    Ok(_) => return Ok(None),
+                    Ok(_) => return Ok(Ok(until)),
                     Err(HubError::Conflict { .. }) => {}
                     Err(e) => return Err(e.into()),
                 }
             }
-            Some(doc) => {
-                let decided = match serde_json::from_value::<StartedRecord>(doc.value) {
-                    Err(_) => Some(Started::No(format!(
-                        "{key}, what this request was for, cannot be read"
-                    ))),
-                    Ok(rec) => match rec.came {
-                        StartedCame::Done => Some(Started::Yes),
-                        StartedCame::Refused(why) => Some(Started::No(why)),
-                        StartedCame::Open => None,
-                    },
-                };
-                if let Some(decided) = decided {
-                    if tracked {
-                        let _ = edit_starting(hub, repo, |open| {
-                            let before = open.len();
-                            open.retain(|existing| existing != id);
-                            open.len() != before
-                        })
-                        .await;
-                    }
-                    return Ok(Some(decided));
+            StartedState::Open {
+                doc_rev,
+                at: existing_at,
+                until: existing_until,
+            } => {
+                let now = hub.clock().now();
+                let fresh = existing_at == at
+                    && (at.is_some() || existing_until.is_some_and(|until| now < until));
+                if fresh {
+                    return Ok(Ok(existing_until));
                 }
-                if !tracked {
-                    edit_starting(hub, repo, |open| {
-                        if open.iter().any(|existing| existing == id) {
-                            return false;
-                        }
-                        open.push(id.to_owned());
-                        true
-                    })
-                    .await?;
+                let until = at.is_none().then(|| now + OPEN_LEASE);
+                let value = json!(StartedRecord {
+                    repo: repo.to_owned(),
+                    at,
+                    until,
+                    came: StartedCame::Open,
+                });
+                match hub.doc_update(&key, value, doc_rev).await {
+                    Ok(_) => return Ok(Ok(until)),
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
                 }
-                return Ok(None);
             }
         }
     }
@@ -378,61 +372,19 @@ async fn record_started_open(hub: &dyn Hub, id: &str, repo: &str) -> Result<Opti
 /// Persist `done` for `id`, preserving any existing immutable terminal decision on conflict.
 async fn record_started_done(hub: &dyn Hub, id: &str, repo: &str) -> Result<Started> {
     let key = format!("{STARTED_PREFIX}{id}");
-    let won = loop {
+    loop {
         let value = json!(StartedRecord {
             repo: repo.to_owned(),
+            at: None,
+            until: None,
             came: StartedCame::Done,
         });
         match hub.doc_get(&key).await? {
             None => match hub.doc_create(&key, value).await {
-                Ok(_) => break Started::Yes,
+                Ok(_) => return Ok(Started::Yes),
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             },
-            Some(doc) => {
-                let Ok(rec) = serde_json::from_value::<StartedRecord>(doc.value) else {
-                    break Started::No(format!("{key}, what this request was for, cannot be read"));
-                };
-                match rec.came {
-                    StartedCame::Done => break Started::Yes,
-                    StartedCame::Refused(why) => break Started::No(why),
-                    StartedCame::Open => match hub.doc_update(&key, value, doc.revision).await {
-                        Ok(_) => break Started::Yes,
-                        Err(HubError::Conflict { .. }) => {}
-                        Err(e) => return Err(e.into()),
-                    },
-                }
-            }
-        }
-    };
-    let _ = edit_starting(hub, repo, |open| {
-        let before = open.len();
-        open.retain(|existing| existing != id);
-        open.len() != before
-    })
-    .await;
-    Ok(won)
-}
-
-/// Persist a refusal for `id` if no decision or open write exists yet; returns the winning durable
-/// decision on conflict. Refuses to overwrite an in-flight `open` attempt (promoting it to `done`
-/// if the run is already stored, or returning a conflict so the caller defers until it settles).
-async fn record_started_refusal(hub: &dyn Hub, id: &str, repo: &str, why: &str) -> Result<Started> {
-    let key = format!("{STARTED_PREFIX}{id}");
-    let why = line(why);
-    loop {
-        match hub.doc_get(&key).await? {
-            None => {
-                let value = json!(StartedRecord {
-                    repo: repo.to_owned(),
-                    came: StartedCame::Refused(why.clone()),
-                });
-                match hub.doc_create(&key, value).await {
-                    Ok(_) => return Ok(Started::No(why)),
-                    Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
             Some(doc) => {
                 let Ok(rec) = serde_json::from_value::<StartedRecord>(doc.value) else {
                     return Ok(Started::No(format!(
@@ -441,19 +393,77 @@ async fn record_started_refusal(hub: &dyn Hub, id: &str, repo: &str, why: &str) 
                 };
                 match rec.came {
                     StartedCame::Done => return Ok(Started::Yes),
-                    StartedCame::Refused(existing) => return Ok(Started::No(existing)),
-                    StartedCame::Open => {
-                        if let Some(run_doc) = run::of(hub, repo).await?
-                            && stored_run_id(&run_doc.value) == Some(id)
-                        {
-                            return record_started_done(hub, id, repo).await;
+                    StartedCame::Refused(why) => return Ok(Started::No(why)),
+                    StartedCame::Open => match hub.doc_update(&key, value, doc.revision).await {
+                        Ok(_) => return Ok(Started::Yes),
+                        Err(HubError::Conflict { .. }) => {}
+                        Err(e) => return Err(e.into()),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Persist a refusal for `id`, returning any existing immutable decision on conflict. Before
+/// settling an unresolved `open` record as refused, establishes that the interrupted write cannot
+/// commit: bumps `doc.release.run.REPO` at `at` when it exists so any paused `doc_update(at)`
+/// fails with `Conflict`, or waits until the short `open` lease expires when `doc.release.run.REPO`
+/// is still absent.
+async fn record_started_refusal(hub: &dyn Hub, id: &str, repo: &str, why: &str) -> Result<Started> {
+    let key = format!("{STARTED_PREFIX}{id}");
+    let why = line(why);
+    loop {
+        match inspect_started(hub, repo, id).await? {
+            StartedState::Decided(started) => return Ok(started),
+            StartedState::Absent => {
+                let value = json!(StartedRecord {
+                    repo: repo.to_owned(),
+                    at: None,
+                    until: None,
+                    came: StartedCame::Refused(why.clone()),
+                });
+                match hub.doc_create(&key, value).await {
+                    Ok(_) => return Ok(Started::No(why)),
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            StartedState::Open { doc_rev, at, until } => {
+                match at {
+                    Some(rev) => {
+                        let Some(current) = run::of(hub, repo).await? else {
+                            continue;
+                        };
+                        if current.revision != rev || stored_run_id(&current.value) == Some(id) {
+                            continue;
                         }
-                        return Err(HubError::Conflict {
-                            key,
-                            expected: doc.revision.0,
+                        match hub.doc_update(&run::key(repo)?, current.value, rev).await {
+                            Ok(_) => {}
+                            Err(HubError::Conflict { .. }) => continue,
+                            Err(e) => return Err(e.into()),
                         }
-                        .into());
                     }
+                    None => {
+                        if until.is_some_and(|until| hub.clock().now() < until) {
+                            return Err(HubError::Conflict {
+                                key,
+                                expected: doc_rev.0,
+                            }
+                            .into());
+                        }
+                    }
+                }
+                let value = json!(StartedRecord {
+                    repo: repo.to_owned(),
+                    at: None,
+                    until: None,
+                    came: StartedCame::Refused(why.clone()),
+                });
+                match hub.doc_update(&key, value, doc_rev).await {
+                    Ok(_) => return Ok(Started::No(why)),
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -737,28 +747,9 @@ impl Preparer {
     /// Look up any already-decided outcome for an operator `prepare` request `id` on the hub,
     /// without reading the forge or GitHub.
     pub async fn started_decided(&self, repo: &str, id: &str) -> Result<Option<Started>> {
-        let hub = self.hub.as_ref();
-        let key = format!("{STARTED_PREFIX}{id}");
-        let Some(doc) = hub.doc_get(&key).await? else {
-            return Ok(None);
-        };
-        let Ok(rec) = serde_json::from_value::<StartedRecord>(doc.value) else {
-            return Ok(Some(Started::No(format!(
-                "{key}, what this request was for, cannot be read"
-            ))));
-        };
-        match rec.came {
-            StartedCame::Done => Ok(Some(Started::Yes)),
-            StartedCame::Refused(why) => Ok(Some(Started::No(why))),
-            StartedCame::Open => {
-                if let Some(run_doc) = run::of(hub, repo).await?
-                    && stored_run_id(&run_doc.value) == Some(id)
-                {
-                    let won = record_started_done(hub, id, repo).await?;
-                    return Ok(Some(won));
-                }
-                Ok(None)
-            }
+        match inspect_started(self.hub.as_ref(), repo, id).await? {
+            StartedState::Decided(started) => Ok(Some(started)),
+            StartedState::Absent | StartedState::Open { .. } => Ok(None),
         }
     }
 
@@ -1024,16 +1015,33 @@ impl Preparer {
                     self.flush_withdraw(run).await?;
                 }
                 past::settle(self.hub.as_ref(), repo, earlier).await?;
-            }
-            settle_started(self.hub.as_ref(), repo, earlier.as_ref(), id).await?;
-            if record_started
-                && let Some(decided) = record_started_open(self.hub.as_ref(), id, repo).await?
-            {
-                return Ok(StartOutcome::Started(decided));
+                settle_started(self.hub.as_ref(), repo, earlier).await?;
             }
             // The earlier run is over. What it left that cannot be read would stop this one too.
             waits::clear(self.hub.as_ref(), repo).await?;
             heard::clear(self.hub.as_ref(), repo).await?;
+            let open_until = if record_started {
+                match record_started_open(
+                    self.hub.as_ref(),
+                    id,
+                    repo,
+                    earlier.as_ref().map(|d| d.revision),
+                )
+                .await?
+                {
+                    Ok(until) => until,
+                    Err(decided) => return Ok(StartOutcome::Started(decided)),
+                }
+            } else {
+                None
+            };
+            if open_until.is_some_and(|until| self.now() >= until) {
+                return Err(HubError::Conflict {
+                    key: format!("{STARTED_PREFIX}{id}"),
+                    expected: 0,
+                }
+                .into());
+            }
             match &earlier {
                 None => self.hub.doc_create(&key, doc).await?,
                 Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,

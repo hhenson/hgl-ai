@@ -31,6 +31,14 @@ pub const RELEASE: &str = "release";
 /// The targets that no directory under `units/` has the name of.
 const RESERVED: [&str; 3] = [REPOSITORY, KIT, CONTRACTS];
 
+/// The quick steps of a kept compilation that are no steps of a recipe.
+pub(crate) const BUILT_IN_CHECKS: [&str; 4] = [
+    "checks-change",
+    "checks-contracts",
+    "checks-units",
+    "checks-literals",
+];
+
 /// Whether this is a directory under `units/`, which alone can be deployed.
 pub fn is_unit(target: &str) -> bool {
     !RESERVED.contains(&target)
@@ -74,6 +82,35 @@ pub fn tests_file_at(repo: &str, unit: &str, main: &str, merge: &str) -> String 
         KIT | CONTRACTS => format!("{main}:units/builder/plans/{repo}/{unit}/tests.toml"),
         unit => format!("{merge}:units/{unit}/tests.toml"),
     }
+}
+
+/// The directory of a target's build recipe on `main`, which is the root for
+/// [REPOSITORY]. `own`: `main` has the unit. Another has a reviewed plan, as an area has.
+pub(crate) fn recipe_dir(repo: &str, unit: &str, own: bool) -> String {
+    match unit {
+        REPOSITORY => String::new(),
+        unit if own => format!("units/{unit}/"),
+        unit => format!("units/builder/plans/{repo}/{unit}/"),
+    }
+}
+
+/// The system and the processor of a platform, as the steps of a recipe name them.
+pub(crate) fn host(platform: &str) -> Result<(&str, &str)> {
+    let (os, arch) = platform.split_once('-').context("invalid gate platform")?;
+    Ok((os, if arch == "arm64" { "aarch64" } else { arch }))
+}
+
+/// The command of a recipe's step on this host. `None`: it does not run there.
+pub(crate) fn command<'a>(step: &'a Value, os: &str, cpu: &str) -> Option<&'a str> {
+    let listed = |key: &str, here: &str| {
+        let names = step[key].as_array();
+        names.is_none_or(|names| names.iter().any(|name| name == here))
+    };
+    let run = &step["run"];
+    let command = [run, &run[os], &run["default"]]
+        .into_iter()
+        .find_map(Value::as_str);
+    command.filter(|_| listed("platforms", os) && listed("arch", cpu))
 }
 
 /// The paths that a change of this target can have (`tier::check_scope`).

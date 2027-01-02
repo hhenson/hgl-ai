@@ -17,6 +17,7 @@ use std::{collections::BTreeSet, sync::Mutex};
 mod ahead;
 mod attempt;
 mod byhand;
+mod check_rules;
 mod follow;
 mod loss;
 mod matrix;

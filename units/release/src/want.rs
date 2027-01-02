@@ -161,51 +161,34 @@ mod tests {
         let hub = bus.connect("release");
         let now = hub.clock().now();
         let until = now + Duration::hours(1);
+        let record = |id: &str, from: &str, at: Time| {
+            set_after(
+                &hub,
+                "hgl-compiler",
+                After {
+                    id: id.into(),
+                    from: from.into(),
+                    at,
+                    until,
+                },
+            )
+        };
 
         // Pending newer publication from the previous source repository.
-        set_after(
-            &hub,
-            "hgl-compiler",
-            After {
-                id: "old-pub".into(),
-                from: "old-source".into(),
-                at: now + Duration::minutes(10),
-                until,
-            },
-        )
-        .await
-        .unwrap();
+        record("old-pub", "old-source", now + Duration::minutes(10))
+            .await
+            .unwrap();
 
         // A delayed event from a different source replaces the stale wish from the old source.
-        set_after(
-            &hub,
-            "hgl-compiler",
-            After {
-                id: "new-pub".into(),
-                from: "hgraph".into(),
-                at: now,
-                until,
-            },
-        )
-        .await
-        .unwrap();
+        record("new-pub", "hgraph", now).await.unwrap();
         let saved = read(&hub, "hgl-compiler").await.unwrap().after.unwrap();
         assert_eq!(saved.id, "new-pub");
         assert_eq!(saved.from, "hgraph");
 
         // An older event from the same source does not overwrite the newer one.
-        set_after(
-            &hub,
-            "hgl-compiler",
-            After {
-                id: "earlier-same".into(),
-                from: "hgraph".into(),
-                at: now - Duration::minutes(5),
-                until,
-            },
-        )
-        .await
-        .unwrap();
+        record("earlier-same", "hgraph", now - Duration::minutes(5))
+            .await
+            .unwrap();
         let saved = read(&hub, "hgl-compiler").await.unwrap().after.unwrap();
         assert_eq!(saved.id, "new-pub");
     }
