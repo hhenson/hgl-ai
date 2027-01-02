@@ -1544,8 +1544,8 @@ impl<U: Unit> Runner<U> {
 
     /// Claim before acting or forwarding. Even the chosen host may get the
     /// original again after a pass. Only its addressed copy may then answer.
-    /// One that only reads (`read_only`) has no claim: the hub stores its pass once for
-    /// its kind and id, and an original given again may be answered too.
+    /// A read-only request has no claim. Within the duplicate window the hub stores
+    /// one pass per original request record. A redelivered original may also be answered.
     ///
     /// A host that went down before it took its copy would leave the request unanswered,
     /// and to ask again under the id stores nothing new at the hub. So the original is
@@ -2901,6 +2901,11 @@ impl Hub for Fence {
         self.write(&request.env.kind)?.answer(request, body).await
     }
 
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.open(&request.env.kind)?;
+        self.hub.answer_once(request, body).await
+    }
+
     async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
         self.write(&request.env.kind)?
             .answer_if_empty(request, body)
@@ -3087,6 +3092,10 @@ impl Hub for Fence {
         self.call().doc_keys(prefix).await
     }
 
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
+    }
+
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         self.call().doc_list(prefix, reads).await
     }
@@ -3175,7 +3184,7 @@ mod tests {
         let request = delivery.message.as_ref().unwrap();
         let target = request.reply_target().unwrap();
         let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
-        fence.answer_if_empty(request, body("first")).await.unwrap();
+        fence.answer_once(request, body("first")).await.unwrap();
         fence
             .answer_if_empty(request, body("ignored"))
             .await
@@ -3190,6 +3199,7 @@ mod tests {
 
         fence.close();
         for refused in [
+            fence.answer_once(request, body("closed")).await,
             fence.answer_if_empty(request, body("closed")).await,
             fence.replace_reply(&target, body("closed")).await,
         ] {
