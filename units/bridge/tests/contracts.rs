@@ -20,6 +20,8 @@ kit::command_player_test!();
 #[path = "contracts/bounds.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod bounds;
+#[path = "contracts/mend.rs"]
+mod mend;
 #[path = "contracts/outage.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod outage;
@@ -391,10 +393,15 @@ async fn service() {
     report.findings.retain(|found| found != by_place);
     // The kit looks at the service's own reader alone. Each control seat reads the ticks by a
     // reader of its own, from the first note that waits for one (tests/contracts/gather.rs).
-    let own = "bridge consumes evt.scheduler.tick.v1 but reads no subject of it";
-    let found = report.findings.len();
-    report.findings.retain(|finding| finding != own);
-    assert_eq!(report.findings.len() + 1, found);
+    // The seat loop reads wrong-branch Ready refusals directly on its own durable reader.
+    for own in [
+        "bridge consumes evt.scheduler.tick.v1 but reads no subject of it",
+        "bridge consumes evt.forge.refused.v1 but reads no subject of it",
+    ] {
+        let found = report.findings.len();
+        report.findings.retain(|finding| finding != own);
+        assert_eq!(report.findings.len() + 1, found, "{own}");
+    }
     // The seat here is a designer's, and a wake is for the deputy alone: each is refused.
     let wakes = contracts().join("roles/note.wake.v1.examples/ok");
     let found = report.findings.len();

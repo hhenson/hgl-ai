@@ -1166,6 +1166,7 @@ impl SeatRt {
             id: job.id.clone(),
             job: job.id.clone(),
             delivery: Some(ours.remove(0)),
+            mend: None,
             more: ours,
             topic: None,
             claims: None,
