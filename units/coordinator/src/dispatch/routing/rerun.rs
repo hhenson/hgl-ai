@@ -395,7 +395,7 @@ impl Handling<'_> {
             tell(hub, j, rev, i, &why, &tuning).await?;
             return Ok(None);
         }
-        if let Some(at) = again::quiet(&RUN, hub).await? {
+        if let Some(at) = again::quiet(&RUN, hub, None).await? {
             return Ok(Some(Later::Held(at)));
         }
         if self.held_now(hub, j, rev, trigger).await? {

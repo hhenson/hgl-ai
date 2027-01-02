@@ -1442,7 +1442,7 @@ impl Handling<'_> {
         if let Some(fault) = land.fault.as_ref().filter(|f| f.due > clock.now()) {
             return Ok(Asked::Later(fault.later()));
         }
-        if let Some(at) = crate::again::quiet(&crate::again::LAND, hub).await? {
+        if let Some(at) = crate::again::quiet(&crate::again::LAND, hub, Some(&task.repo)).await? {
             return Ok(Asked::Later(Later::Held(at)));
         }
         if !j.fresh() {

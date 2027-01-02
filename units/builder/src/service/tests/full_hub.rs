@@ -371,7 +371,7 @@ async fn a_queued_build_is_ended_once_the_hub_says_who_owns_the_lane() {
         .await
         .unwrap();
     let away = Faulty::at(&h, "get", owner, Fault::Away, 1);
-    let ended = with_time(&clock, worker.end(away.as_ref(), FIRST)).await;
+    let ended = with_time(&clock, worker.end(away.as_ref(), FIRST, None)).await;
     let ended = ended.unwrap().value;
     assert_eq!(ended["not_run_cause"], "ended", "{ended}");
     assert!(worker.active.lock().unwrap().is_empty());
