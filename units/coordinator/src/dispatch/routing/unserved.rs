@@ -536,13 +536,6 @@ impl Handling<'_> {
                 return Ok(None);
             }
         }
-        let worker = task.worker("impl");
-        let bound = r.worker
-            && j.taken(hub)
-                .await?
-                .workers
-                .get(&worker)
-                .is_some_and(|h| !h.cleared && h.current.is_some());
         // A new Ready at the same head that fails the same way would go back
         // and forth for good.
         let old = j.row.refused_ready.take().filter(|old| old.head == r.head);
@@ -553,6 +546,28 @@ impl Handling<'_> {
                 (causes, Some(Vec::new()), Vec::new())
             }
         };
+        // A wrong-branch refusal with `expected_branch` is mended by the
+        // worker's bridge without a model turn or a hand-back (#8868).
+        if r.expected_branch.is_some() {
+            j.row.refused_ready = Some(RefusedReady {
+                at: at.seq,
+                origin: at.origin,
+                to_worker: false,
+                head: r.head.clone(),
+                cause: r.cause.clone(),
+                causes,
+                escalated,
+                settled,
+            });
+            return Ok(None);
+        }
+        let worker = task.worker("impl");
+        let bound = r.worker
+            && j.taken(hub)
+                .await?
+                .workers
+                .get(&worker)
+                .is_some_and(|h| !h.cleared && h.current.is_some());
         let again = r.worker && causes.contains(&r.cause);
         let to_worker = bound && !again;
         let to = if to_worker {
