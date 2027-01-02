@@ -26,6 +26,8 @@ The same rules watch supplies these figures. See `builder resources --json`.
 | `builder.cxx_history_rows.<host>` | Host file or 1024 commits per local C++ cache seed lookup page. |
 | `builder.cargo_incremental.<host>.<repo>` | `false`. Applies to the next build ([Trials for Rust](cache.md#trials-for-rust)). |
 | `builder.rust_seed_gib.<host>.<repo>` | 0, which is off. From 0 to 4096. Applies to the next build. |
+| `builder.author_steps.<host>.<repo>` | Each step that main runs. The steps that an author may name with `manual`. Applies as a build is accepted ([TEST builds](shares.md)). |
+| `builder.author_step_slots.<host>.<repo>` | `test_slots` alone. How many builds with such steps run at a time. Zero holds new starts. |
 | `builder.source.<host>` | Local source traversal limits. Rules can lower the ceilings of 200,000 entries, 4 GiB expanded and 32 path components. The builder refuses larger values. Cached trees also have to meet the limits. |
 
 Peer identities, LAN addresses, SSH and executable paths remain in local
@@ -53,7 +55,7 @@ checks and the compressed archive size ceiling.
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 | `absent_for` | `45m` | 0 s to 7 days | how long another builder may be away, counted from the end of its last sign of life, before this one takes over its builds ([Placement](placement.md#placement)); 0: never |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
-| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
+| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full; also between two reads of the list of builds for a start, after the hub did not give it whole |
 | `artifact_cache` | 16 | positive integer | recent build inventories kept for artifact requests |
 | `reply_refusals` | 5 | positive integer | refusals before giving up on freeing a reply, excluding outages |
 | `reply_sweep_floor` | 1000 | positive integer | minimum sweep threshold for taken pieces |

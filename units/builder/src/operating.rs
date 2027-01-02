@@ -7,7 +7,7 @@ use std::{
 
 use crate::exec::source::{LIMITS, Limits};
 
-pub(crate) const NAMES: [&str; 8] = [
+pub(crate) const NAMES: [&str; 10] = [
     "waits",
     "peer_slots",
     "probe_ms",
@@ -15,6 +15,8 @@ pub(crate) const NAMES: [&str; 8] = [
     "cxx_history_rows",
     "cargo_incremental",
     "rust_seed_gib",
+    "author_steps",
+    "author_step_slots",
     SOURCE,
 ];
 pub(crate) const SOURCE: &str = "source";
@@ -32,6 +34,9 @@ pub(crate) struct Rules {
     /// Two trials by repository (hgl-ai#8244). One that is absent is off.
     pub cargo_incremental: BTreeMap<String, bool>,
     pub rust_seed_gib: BTreeMap<String, u32>,
+    /// The steps that an implementor may name, by repository. Without an entry: each that
+    /// main runs (hgl-ai#7868).
+    pub author_steps: BTreeMap<String, Vec<String>>,
     pub source: Option<Limits>,
 }
 
@@ -92,6 +97,11 @@ impl Rules {
                 })?,
             None => BTreeMap::new(),
         };
+        let author_steps = match for_host("author_steps")? {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| "builder.author_steps needs a list of steps by repository")?,
+            None => BTreeMap::new(),
+        };
         let source = if let Some(value) = for_host(SOURCE)? {
             let fields = value
                 .as_object()
@@ -122,6 +132,7 @@ impl Rules {
                 .map(|n| n as u16),
             cargo_incremental,
             rust_seed_gib,
+            author_steps,
             source,
         };
         Ok((
