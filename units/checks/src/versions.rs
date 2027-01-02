@@ -1,8 +1,8 @@
 //! "When a version goes" (`contracts/README.md`), against the base: what each `unit.toml`
 //! named before the change and what it names after it. Debt of the base passes.
 //!
-//! - `version-limit`: the change raises the versions of an id named across all `unit.toml`
-//!   above two. What an id may have beyond that is a row of `version-exceptions.tsv`.
+//! - `version-limit`: the change adds a version of an id while all `unit.toml` together
+//!   name more than two. What an id may have beyond that is a row of `version-exceptions.tsv`.
 //! - `reader-behind`: a unit provides a newer version of an id in place of one that a
 //!   reader names, and the reader names none that the unit still provides.
 
@@ -39,8 +39,20 @@ struct Manifest {
 /// What every `unit.toml` of one tree names, by unit.
 pub(crate) struct Manifests {
     units: BTreeMap<String, Manifest>,
-    /// Each one that does not parse: `unit-toml` reports it.
+    /// Each tracked `unit.toml` that cannot be read or has malformed contract lists:
+    /// `unit-toml` reports it.
     unreadable: Vec<String>,
+}
+
+fn id_list(doc: &toml::Table, key: &str) -> Option<BTreeSet<String>> {
+    let Some(value) = doc.get(key) else {
+        return Some(BTreeSet::new());
+    };
+    let items = value.as_array()?;
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 impl Manifests {
@@ -56,21 +68,20 @@ impl Manifests {
                 continue;
             };
             let Some(text) = tree.read(&path)? else {
+                unreadable.push(path);
                 continue;
             };
             let Ok(doc) = text.parse::<toml::Table>() else {
                 unreadable.push(path);
                 continue;
             };
-            let list = |key: &str| -> BTreeSet<String> {
-                let items = doc.get(key).and_then(toml::Value::as_array);
-                let ids = items.into_iter().flatten().filter_map(toml::Value::as_str);
-                ids.map(str::to_owned).collect()
+            let (Some(provides), Some(consumes)) =
+                (id_list(&doc, "provides"), id_list(&doc, "consumes"))
+            else {
+                unreadable.push(path);
+                continue;
             };
-            let manifest = Manifest {
-                provides: list("provides"),
-                consumes: list("consumes"),
-            };
+            let manifest = Manifest { provides, consumes };
             units.insert(unit.to_owned(), manifest);
         }
         Ok(Self { units, unreadable })
@@ -118,7 +129,12 @@ fn exceptions(text: &str, out: &mut Report) -> BTreeMap<String, BTreeSet<u32>> {
         };
         let parsed: Option<Vec<u32>> = listed
             .split(',')
-            .map(|v| v.strip_prefix('v')?.parse().ok())
+            .map(|v| {
+                v.strip_prefix('v')
+                    .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))?
+                    .parse()
+                    .ok()
+            })
             .collect();
         let Some(parsed) = parsed else {
             refuse(format!(
@@ -162,7 +178,7 @@ pub(crate) fn check(input: &Input, out: &mut Report) -> Result<()> {
     // A list that is missing on one side would look like a change of its versions.
     if let Some(path) = was.unreadable.iter().chain(&now.unreadable).next() {
         out.note(format!(
-            "units: {path} does not parse, so the versions that each unit.toml names were not compared"
+            "units: {path} cannot be read, so the versions that each unit.toml names were not compared"
         ));
         return Ok(());
     }
@@ -181,12 +197,13 @@ fn limit(
     let none = BTreeSet::new();
     for (family, after) in now.named() {
         let before = before.get(family).unwrap_or(&none);
-        if after.len() <= LIMIT.max(before.len())
+        let added: BTreeSet<u32> = after.difference(before).copied().collect();
+        if after.len() <= LIMIT
+            || added.is_empty()
             || allowed.get(family).is_some_and(|row| after.is_subset(row))
         {
             continue;
         }
-        let added: BTreeSet<u32> = after.difference(before).copied().collect();
         for (unit, manifest) in &now.units {
             let ids = manifest.provides.iter().chain(&manifest.consumes);
             let own = versions(ids.map(String::as_str)).remove(family);
@@ -321,12 +338,23 @@ mod tests {
     }
 
     #[test]
-    fn versions_beyond_the_limit_in_the_base_pass_until_there_are_more() {
+    fn versions_beyond_the_limit_in_the_base_pass_until_a_new_version_is_named() {
         let ids = ["evt.a.x.v1", "evt.a.x.v2", "evt.a.x.v3", "evt.a.x.v4"];
-        let named = |n: usize| tree(&[("a", &ids[..n], &[]), ("b", &[], &ids[..1])]);
-        assert_eq!(found(named(3), named(3)), []);
-        assert_eq!(found(named(4), named(3)), []);
-        assert_eq!(found(named(3), named(4)), [at("version-limit", "a")]);
+        let named = |slice: &[&str]| tree(&[("a", slice, &[]), ("b", &[], &ids[..1])]);
+        assert_eq!(found(named(&ids[..3]), named(&ids[..3])), []);
+        assert_eq!(found(named(&ids), named(&ids[..3])), []);
+        assert_eq!(
+            found(named(&ids[..3]), named(&ids)),
+            [at("version-limit", "a")]
+        );
+        // Swapping an old version for a new one while staying above two is refused too.
+        let swapped = tree(&[("a", &["evt.a.x.v2", "evt.a.x.v3", "evt.a.x.v4"], &[])]);
+        assert_eq!(found(named(&ids[..3]), swapped), [at("version-limit", "a")]);
+        let shrunk_swap = tree(&[("a", &["evt.a.x.v2", "evt.a.x.v3", "evt.a.x.v5"], &[])]);
+        assert_eq!(found(named(&ids), shrunk_swap), [at("version-limit", "a")]);
+        // Dropping down to two versions passes even with a new version.
+        let in_line = tree(&[("a", &["evt.a.x.v2", "evt.a.x.v4"], &[])]);
+        assert_eq!(found(named(&ids[..3]), in_line), []);
     }
 
     #[test]
@@ -339,8 +367,17 @@ mod tests {
         let five = with_row(named(5), row);
         assert_eq!(found(named(4), five), [at("version-limit", "w")]);
         let eighth = [STALL[0], STALL[1], STALL[2], STALL[5]];
-        let eighth = with_row(tree(&[("w", &eighth, &[])]), row);
-        assert_eq!(found(named(3), eighth), [at("version-limit", "w")]);
+        let eighth_tree = tree(&[("w", &eighth, &[])]);
+        assert_eq!(
+            found(named(3), with_row(eighth_tree.clone(), row)),
+            [at("version-limit", "w")]
+        );
+        // Swapping v8 for v9 on an already-four-version base checks the exception row:
+        // v9 is in the row and passes; v10 is not and is refused even at the same count.
+        assert_eq!(found(eighth_tree.clone(), with_row(named(4), row)), []);
+        let tenth = [STALL[0], STALL[1], STALL[2], STALL[4]];
+        let tenth_tree = with_row(tree(&[("w", &tenth, &[])]), row);
+        assert_eq!(found(eighth_tree, tenth_tree), [at("version-limit", "w")]);
         let other = with_row(named(4), "evt.w.other\tv2,v4,v6,v9\thgl-ai#8414");
         assert_eq!(found(named(3), other), [at("version-limit", "w")]);
     }
@@ -352,6 +389,7 @@ mod tests {
             "evt.w.stall\tv2,v4,v6,v9",
             "evt.w.stall\tv2,v4,v6,v9\t ",
             "evt.w.stall\t2,4,6,9\twhy",
+            "evt.w.stall\tv+2,v4,v6,v9\twhy",
             "evt.w.stall\t\twhy",
             "evt.w.stall\tv2,v4\twhy",
             "evt.w.stall\tv2,v4,v4\twhy",
@@ -404,15 +442,55 @@ mod tests {
     }
 
     #[test]
-    fn versions_are_not_compared_with_a_manifest_that_does_not_parse() {
+    fn versions_are_not_compared_with_an_unreadable_or_malformed_manifest() {
         let base = tree(&[("a", &["evt.a.x.v1"], &[]), ("b", &[], &["evt.a.x.v1"])]);
         let head = tree(&[("a", &["evt.a.x.v2"], &[]), ("b", &[], &["evt.a.x.v1"])]);
-        for broken_base in [true, false] {
-            let (mut base, mut head) = (base.clone(), head.clone());
-            let side = if broken_base { &mut base } else { &mut head };
-            side.0.insert("units/c/unit.toml".into(), "name = [".into());
-            assert_eq!(found(base, head), []);
+        for bad in [
+            "name = [",
+            "name = \"c\"\nconsumes = \"evt.a.x.v1\"\n",
+            "name = \"c\"\nprovides = [\"evt.a.x.v1\", 2]\n",
+        ] {
+            for broken_base in [true, false] {
+                let (mut base, mut head) = (base.clone(), head.clone());
+                let side = if broken_base { &mut base } else { &mut head };
+                side.0.insert("units/c/unit.toml".into(), bad.into());
+                assert_eq!(found(base, head), [], "{bad:?}, broken_base={broken_base}");
+            }
         }
+        // A tracked manifest whose read returns None (e.g. deleted on disk) skips comparison.
+        struct UnstagedDelete {
+            inner: Mem,
+            missing: &'static str,
+        }
+        impl Source for UnstagedDelete {
+            fn path_bytes(&self) -> Result<Vec<Vec<u8>>> {
+                self.inner.path_bytes()
+            }
+            fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+                if path == self.missing {
+                    return Ok(None);
+                }
+                self.inner.read_bytes(path)
+            }
+            fn exists(&self, path: &str) -> Result<bool> {
+                if path == self.missing {
+                    return Ok(false);
+                }
+                self.inner.exists(path)
+            }
+        }
+        let missing = UnstagedDelete {
+            inner: head,
+            missing: "units/b/unit.toml",
+        };
+        let input = Input {
+            head: Box::new(missing),
+            base: Some(Box::new(base)),
+            git: None,
+        };
+        let mut out = Report::new("units");
+        check(&input, &mut out).unwrap();
+        assert_eq!(out.findings(), []);
     }
 
     #[test]

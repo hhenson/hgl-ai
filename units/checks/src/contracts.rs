@@ -637,7 +637,7 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
     // A reference to another version of the schema's own id, unless the base has it.
     for (&path, schema) in &head_schemas {
         let old = before.get(path);
-        if was.contains(path) && old.is_none_or(|old| old == schema) {
+        if was.contains(path) && (!touched.contains(path) || old == Some(schema)) {
             continue;
         }
         let kept = old.map(|old| own_versions(path, old)).unwrap_or_default();
@@ -900,6 +900,11 @@ mod tests {
             // A schema of the base gains none.
             let plain = [v1.clone(), v2.clone(), version(3, "")];
             assert_eq!(found(&plain, &head), [third.as_str()], "{target}");
+            // Replacing non-JSON text (malformed JSON or a non-JSON link target) at base
+            // with a schema that refers to another version of its own id is also refused.
+            let mut malformed = plain;
+            malformed[2][0].1 = "{".into();
+            assert_eq!(found(&malformed, &head), [third.as_str()], "{target}");
         }
         // Itself, and another id that only starts alike.
         for target in ["#/properties/id", "evt.demo.done-late.v2.schema.json"] {

@@ -60,9 +60,9 @@ Three rules hold "When a version goes" (`contracts/README.md`) against the base,
 base already has passes:
 - `own-version` (`contracts`): a new schema has no `$ref` to another version of its own id,
   and an old one gains none. A reference through a third file is not followed.
-- `version-limit` (`units`): a change does not raise the versions of an id named across all
-  `unit.toml` above two. `version-exceptions.tsv` has the exceptions: an id and every version
-  it may stand in, and no other.
+- `version-limit` (`units`): a change adds no version of an id while all `unit.toml`
+  together name more than two. `version-exceptions.tsv` has the exceptions: an id and
+  every version it may stand in, and no other.
 - `reader-behind` (`units`): a unit that provides a newer version in place of `v<N>` waits
   until each unit that consumes `v<N>` also consumes a version that it still provides. Whether
   those readers are installed is Deploy's to ask.

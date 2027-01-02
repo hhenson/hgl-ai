@@ -868,9 +868,10 @@ A release that selects nothing settles without a slot after the tester verifies
 the packed recipe with the usual artifact retries. A Ready without an explicit
 plan checks for train-only steps after reuse lookup, while its queue entry leaves
 places available to other runs. Runnable work carries the verified recipe into
-pack preparation while the builder record still matches. Landing-group runs take eligible places before
-Ready, author and nightly runs. Within the gate queue,
-repositories with fewer active gate runs go first, then the oldest run.
+pack preparation while the builder record still matches.
+
+[Hosts, places and order](../../design/v3/hosts.md#order) has the order in which waiting
+runs take places, and [what holds until it is built](../../design/v3/hosts.md#until-it-is-built).
 
 `short_slots` (default 1) adds places beside `slots` for runs that usually
 take at most `short_minutes` (default 6). The ordinary place count is independent
@@ -917,11 +918,10 @@ The console and `hgl-ai test resources`
 show slots, slots in use, waiting, CPUs per step and load. JSON includes
 overrides. Waiting steps pick up the change. Running steps keep their count through completion. Without
 a pool, the tester resolves counts when it prepares the recipe.
-Gate runs take the next free place before ordinary runs. Their ready steps
-also go first within each pool. During handover ordinary steps in a new
-pool wait while an earlier live pool has a queued step. Gates can start
-as soon as memory is free. Both pools count running reservations under
-the pool lock. A custom selection from a gate build remains ordinary.
+Within each pool, steps of gate runs that are ready to start go before
+ordinary steps. During handover ordinary steps in a new pool wait while an
+earlier live pool has a queued step. Gates can start as soon as
+memory is free. Both pools count running reservations under the pool lock. A custom selection from a gate build remains ordinary.
 If a write of a pool's record fails, its tester tries again each second to the end
 of its last run. While the count of reserved bytes cannot be read, no other pool on
 the host starts a step, gates included.
