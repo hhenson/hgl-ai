@@ -383,16 +383,17 @@ pub(crate) async fn failed_step(
 
 /// A bind that has no answer from this host, with the text for the health
 /// check. With `asked`, one was just sent: each other bind that waits for the
-/// host then waits as long, so that one ask at a time finds out.
+/// host then waits as long, so that one ask at a time finds out. Returns each
+/// task whose entry changed.
 pub(crate) async fn unanswered(
     hub: &dyn Hub,
     task: &Task,
     trigger: u64,
     at: Time,
     (host, reason, asked): (&str, &str, bool),
-) -> Result<bool> {
+) -> Result<Vec<Task>> {
     let now = hub.clock().now();
-    update(&BIND, hub, |asks| {
+    update_changed(&BIND, hub, |asks| {
         let on_host = |a: &&mut Ask| a.host.as_deref() == Some(host);
         let mut at = at;
         if asked {
@@ -431,10 +432,10 @@ pub(crate) async fn unread(
 
 /// A listed bind has its outcome. Its entry stays for one wake, which offers
 /// the room to the tasks that were refused for the host. The others that wait
-/// for the host are due as well.
-pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<bool> {
+/// for the host are due as well. Returns each task whose entry changed.
+pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<Vec<Task>> {
     let now = hub.clock().now();
-    update(&BIND, hub, |asks| {
+    update_changed(&BIND, hub, |asks| {
         let Some(own) = asks.asks.iter_mut().find(|a| a.task == *task) else {
             return;
         };
@@ -576,7 +577,8 @@ pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<boo
 }
 
 /// Keep the last error of an open step after its initial tries.
-pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String>) -> Result<()> {
+/// Returns `true` if the retry list document changed.
+pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String>) -> Result<bool> {
     update(&STEP, hub, |asks| {
         if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
             ask.unanswered = reason.is_none();
@@ -584,10 +586,36 @@ pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String
         }
     })
     .await
-    .map(|_| ())
+}
+
+fn changed_tasks(before: &Asks, after: &Asks) -> Vec<Task> {
+    let mut tasks = BTreeSet::new();
+    for a in &after.asks {
+        if before.asks.iter().find(|b| b.task == a.task) != Some(a) {
+            tasks.insert(a.task.clone());
+        }
+    }
+    for b in &before.asks {
+        if !after.asks.iter().any(|a| a.task == b.task) {
+            tasks.insert(b.task.clone());
+        }
+    }
+    tasks.into_iter().collect()
 }
 
 async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<bool> {
+    Ok(update_with(list, hub, edit).await?.0)
+}
+
+async fn update_changed(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<Vec<Task>> {
+    Ok(update_with(list, hub, edit).await?.1)
+}
+
+async fn update_with(
+    list: &List,
+    hub: &dyn Hub,
+    edit: impl Fn(&mut Asks),
+) -> Result<(bool, Vec<Task>)> {
     loop {
         let (before, revision) = Asks::read(list, hub).await?;
         let mut asks = Asks {
@@ -596,8 +624,9 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
         };
         edit(&mut asks);
         if asks == before {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
+        let changed = changed_tasks(&before, &asks);
         let now = hub.clock().now();
         asks.quiet.retain(|_, until| *until > now);
         let value = serde_json::to_value(&asks)?;
@@ -606,7 +635,7 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
             None => hub.doc_create(list.doc, value).await,
         };
         match written {
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok((true, changed)),
             // Another writer moved the list: read it again.
             Err(HubError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),

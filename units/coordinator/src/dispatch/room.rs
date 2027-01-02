@@ -298,20 +298,16 @@ impl Handling<'_> {
             return Err(e);
         };
         let at = self.step_due(hub);
-        if again::unanswered(hub, task, trigger, at, (host, why, *asked)).await? {
-            self.sync_wait(hub, task).await?;
-        }
-        Ok(())
+        let affected = again::unanswered(hub, task, trigger, at, (host, why, *asked)).await?;
+        self.sync_waits(hub, &affected).await
     }
 
     /// The task waits for no bridge now, unless a bind of it is still open. Its
     /// entry is due at once: `bind_again` takes it off and offers the room.
     pub(super) async fn bind_over(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
-        if again::lists(&BIND, hub, task).await?
-            && !Row::newest(hub, task).await?.binds()
-            && again::over(hub, task).await?
-        {
-            self.sync_wait(hub, task).await?;
+        if again::lists(&BIND, hub, task).await? && !Row::newest(hub, task).await?.binds() {
+            let affected = again::over(hub, task).await?;
+            self.sync_waits(hub, &affected).await?;
         }
         Ok(())
     }

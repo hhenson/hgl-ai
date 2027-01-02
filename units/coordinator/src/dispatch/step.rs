@@ -490,8 +490,14 @@ impl Handling<'_> {
         let mut last = error.to_string();
         let reason =
             (!error.is::<Unanswered>()).then(|| single_line(&last, tuning.step_reason_bytes));
-        if let Err(e) = again::step_error(hub, task, reason).await {
-            last = format!("{last}; {e}");
+        match again::step_error(hub, task, reason).await {
+            Ok(true) => {
+                if let Err(e) = self.sync_wait(hub, task).await {
+                    last = format!("{last}; {e}");
+                }
+            }
+            Ok(false) => (),
+            Err(e) => last = format!("{last}; {e}"),
         }
         let Task { repo, issue } = task;
         format!(

@@ -250,10 +250,16 @@ impl Row {
                 seat.clone(),
             ));
         }
+        let for_landed = |order: &Order| {
+            self.routing
+                .landed
+                .as_ref()
+                .is_some_and(|l| order.intent.pr == l.pr && order.intent.head == l.head)
+        };
         if let Some(order) = &self.routing.review
             && order.sent
             && order.intent.action == "review"
-            && (self.routing.landed.is_some() || self.visits(order))
+            && (for_landed(order) || self.visits(order))
             && let Some(seat) = &order.intent.recipient
             && !self.order_answered(order, seat)
         {
@@ -287,7 +293,7 @@ impl Row {
         {
             if order.sent
                 && order.intent.action == "escalate"
-                && (order.intent.pr == 0 || self.visits(order))
+                && (order.intent.pr == 0 || for_landed(order) || self.visits(order))
                 && let Some(seat) = &order.intent.recipient
             {
                 let says = if order.intent.pr > 0 {

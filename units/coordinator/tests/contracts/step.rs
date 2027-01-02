@@ -1249,3 +1249,59 @@ async fn a_failed_assignment_note_on_the_timer_is_not_an_unanswered_bind() {
         "{detail}"
     );
 }
+
+#[tokio::test]
+async fn no_outcome_updates_step_wait_immediately() {
+    use hgl_ai_kit::{
+        Clock,
+        wait::{Debtor, Then},
+    };
+    // Unanswered binds -> `no_outcome` sets `unanswered = true` and syncs `owed_by = bridge`.
+    let (p, _unit, ctx) = unanswered().await;
+    assert_tasks_covered(&ctx).await;
+    let w = crate::waiting::wait_of(&ctx, "hgl-ai", 66).await.unwrap();
+    assert_eq!(w.on, "step");
+    assert_eq!(w.then, Then::Retry);
+    assert_eq!(
+        w.owed_by,
+        Debtor::Unit {
+            name: "bridge".into(),
+            host: None,
+        }
+    );
+    assert!(w.until > p.clock.now());
+
+    // Non-unanswered failure -> `no_outcome` sets `reason` and syncs `says` + `owed_by = coordinator`.
+    let (p, unit, ctx, _) = full().await;
+    let _answering = p.answer_requests(&unit).await;
+    struct DeliveryFailure;
+    #[async_trait::async_trait]
+    impl Notes for DeliveryFailure {
+        async fn send(&self, _: &dyn Hub, _: &hgl_ai_kit::Seat, _: Draft) -> anyhow::Result<u64> {
+            anyhow::bail!("note delivery failed during step")
+        }
+    }
+    let mut d = dispatch();
+    d.notes = Arc::new(DeliveryFailure);
+    let ask = request("ov-fail", 66, assign());
+    let ov: Override = serde_json::from_value(ask.body.clone()).unwrap();
+    let why = refusal(d.way(&ctx, &ask, &ov).await);
+    assert!(why.contains("no outcome after 3 tries"), "{why}");
+    assert_tasks_covered(&ctx).await;
+    let w = crate::waiting::wait_of(&ctx, "hgl-ai", 66).await.unwrap();
+    assert_eq!(w.on, "step");
+    assert_eq!(w.then, Then::Retry);
+    assert_eq!(
+        w.owed_by,
+        Debtor::Unit {
+            name: "coordinator".into(),
+            host: None,
+        }
+    );
+    assert!(
+        w.says.contains("note delivery failed during step"),
+        "{}",
+        w.says
+    );
+    assert!(w.until > p.clock.now());
+}

@@ -248,7 +248,7 @@ impl Land {
         self.pr
     }
 
-    fn covers(&self, now: &Visit) -> bool {
+    pub(in crate::dispatch) fn covers(&self, now: &Visit) -> bool {
         self.pr == now.pr && self.head == now.head && now.holds(self.visit_at())
     }
 

@@ -223,15 +223,26 @@ impl<'a> Handling<'a> {
     /// Refresh `doc.coordinator.wait` for a task whose retry list changed without a
     /// subsequent `Journal::save`.
     pub(super) async fn sync_wait(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        self.sync_waits(hub, std::slice::from_ref(task)).await
+    }
+
+    /// Refresh `doc.coordinator.wait` for multiple tasks after a retry list change,
+    /// invalidating the cached retry lists once for the whole batch.
+    pub(super) async fn sync_waits(&self, hub: &dyn Hub, tasks: &[Task]) -> Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
         self.reading.invalidate_retries();
-        let row = match beside::<Journal>(hub, KEY).await? {
-            Some(journal) if journal.row.task == *task => Some(journal.row),
-            _ => beside::<Archive>(hub, &Row::key(task))
-                .await?
-                .map(|archive| archive.row),
-        };
-        if let Some(row) = row {
-            crate::waiting::sync(hub, &self.reading, &row).await?;
+        for task in tasks {
+            let row = match beside::<Journal>(hub, KEY).await? {
+                Some(journal) if journal.row.task == *task => Some(journal.row),
+                _ => beside::<Archive>(hub, &Row::key(task))
+                    .await?
+                    .map(|archive| archive.row),
+            };
+            if let Some(row) = row {
+                crate::waiting::sync(hub, &self.reading, &row).await?;
+            }
         }
         Ok(())
     }

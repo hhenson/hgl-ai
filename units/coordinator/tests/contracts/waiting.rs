@@ -6,7 +6,7 @@ use hgl_ai_kit::{
     wait::{self, Debtor, Item, Then, Wait},
 };
 
-async fn wait_of(ctx: &Ctx, repo: &str, issue: u64) -> Option<Wait> {
+pub(crate) async fn wait_of(ctx: &Ctx, repo: &str, issue: u64) -> Option<Wait> {
     let target = Item::Task {
         repo: repo.into(),
         issue,
