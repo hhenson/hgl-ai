@@ -185,7 +185,7 @@ pub fn build(c: Context<'_>) -> String {
     if j.resume().is_some() {
         new_comments(j, c.given, c.limits, &mut s);
     }
-    context_with(j, c.limits, c.elsewhere, &mut s);
+    context_with(j, c.limits, (c.elsewhere, c.build), &mut s);
     s
 }
 
@@ -1417,11 +1417,17 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
 }
 
 fn context(j: &Job, limits: &Limits, s: &mut String) {
-    context_with(j, limits, &BTreeMap::new(), s);
+    context_with(j, limits, (&BTreeMap::new(), None), s);
 }
 
-/// `elsewhere` has a line for the results of Readys, by the note's place.
-fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: &mut String) {
+/// `elsewhere` has a line for the results of Readys, by the note's place, and `asked` is the
+/// author's own build.
+fn context_with(
+    j: &Job,
+    limits: &Limits,
+    (elsewhere, asked): (&BTreeMap<u64, String>, Option<&crate::run_build::Asked>),
+    s: &mut String,
+) {
     if let Some(mode) = &j.mode {
         let _ = writeln!(s, "State mode is {mode}.");
     }
@@ -1465,7 +1471,9 @@ fn context_with(j: &Job, limits: &Limits, elsewhere: &BTreeMap<u64, String>, s: 
         );
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
-            let _ = writeln!(s, "{}", crate::note_send::work_result(item));
+            let earlier = asked.and_then(|asked| asked.result_at(item));
+            let result = earlier.unwrap_or_else(|| crate::note_send::work_result(item));
+            let _ = writeln!(s, "{result}");
             if item.note["body"]["status"] == "not-run" {
                 let why = item.note["body"]["reason"].as_str().unwrap_or("not stated");
                 let _ = writeln!(

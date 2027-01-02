@@ -13,6 +13,7 @@ use crate::{
     managed::Managed,
     plan::{HUB, Manager, Paths, owned_dir},
     refusal::{Found, above, look},
+    sweep::ROLE as SWEEP,
 };
 
 pub struct Host<'a> {
@@ -225,7 +226,13 @@ impl crate::plan::Manager for Host<'_> {
                 "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,MainPID,\
                  UnitFileState,Id",
             ])?;
-            let (running, busy) = manager(&state, &path, &paths.managed, role == HUB, installed)?;
+            // A hub from before the sweep has its rights changed without it.
+            let there = installed && role != SWEEP;
+            let (running, busy) = manager(&state, &path, &paths.managed, role == HUB, there)?;
+            if role == SWEEP {
+                // It waits while an apply has the hub, and nobody needs it.
+                continue;
+            }
             if role == HUB {
                 pid = running;
             } else if busy
@@ -490,6 +497,7 @@ mod tests {
             remove_hosts: vec![],
             deploy_agents: vec![],
             remove_deploy_agents: vec![],
+            sweep: None,
         }
     }
 

@@ -98,6 +98,9 @@ pub struct Job {
     /// of the rules has it. Not set where that failed.
     #[serde(skip)]
     pub places: std::cell::OnceCell<bool>,
+    /// The same of the builder of this host alone.
+    #[serde(skip)]
+    pub own_places: std::cell::OnceCell<bool>,
     /// Whether the author has Cargo directories, by the first look of the turn: its prompt, its
     /// sandbox and `run-build` have to agree.
     #[serde(skip)]

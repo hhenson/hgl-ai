@@ -590,9 +590,24 @@ impl Default for CompileAhead {
     }
 }
 
+/// What a group of a repository needs before it lands, where no rule says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum GroupProof {
+    Full,
+    Compile,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// Read only by the check of landing rules. Each group has its full gate (#7597).
+    #[serde(default)]
+    pub(crate) group_proof: BTreeMap<String, GroupProof>,
+    /// Repository for which the builder generates the built-in `checks-*` steps itself.
+    /// setting: none | file | receiver: must match the builder's judge repository
+    #[serde(default)]
+    pub(crate) judge_repository: Option<String>,
     #[serde(default)]
     pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
@@ -662,6 +677,20 @@ impl Settings {
                 .keys()
                 .all(|r| hgl_ai_kit::hub::is_repo(r)),
             "invalid name in recipe_wait"
+        );
+        ensure!(
+            settings
+                .group_proof
+                .keys()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in group_proof"
+        );
+        ensure!(
+            settings
+                .judge_repository
+                .as_deref()
+                .is_none_or(hgl_ai_kit::hub::is_repo),
+            "invalid name in judge_repository"
         );
         ensure!(
             settings
@@ -791,11 +820,19 @@ impl Live {
         self.snapshot(None)
     }
 
+    /// The service's own settings in force without the rules, which are its defaults, and
+    /// those with the rules. Both are of one reading of the file.
+    pub(crate) fn captured(&self) -> (Settings, Settings) {
+        let state = self.refreshed();
+        (state.host.clone(), state.effective.clone())
+    }
+
     pub(crate) fn for_repo(&self, repo: &str) -> Settings {
         self.snapshot(Some(repo))
     }
 
-    fn snapshot(&self, repo: Option<&str>) -> Settings {
+    /// The state after another look at the file.
+    fn refreshed(&self) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.state.lock().expect("settings");
         match Settings::read(&self.path).and_then(|host| {
             if host != state.host {
@@ -814,6 +851,11 @@ impl Live {
                 state.file_error = Some(why);
             }
         }
+        state
+    }
+
+    fn snapshot(&self, repo: Option<&str>) -> Settings {
+        let state = self.refreshed();
         let mut settings = state.effective.clone();
         if let Some(repo) = repo {
             state.rules.apply_repo(&mut settings, repo);
@@ -853,6 +895,15 @@ impl Live {
             settings.recipe_wait,
             settings.compile_ahead
         );
+        let line = if settings.group_proof.is_empty() {
+            line
+        } else {
+            format!("{line}, group_proof {:?}", settings.group_proof)
+        };
+        let line = match &settings.judge_repository {
+            None => line,
+            Some(repo) => format!("{line}, judge_repository {repo}"),
+        };
         let line = if settings.wait_labels.is_empty() {
             line
         } else {
@@ -1610,5 +1661,23 @@ mod tests {
             let got = w.next_open(t).map(hgl_ai_kit::clock::utc_stamp);
             assert_eq!(got.as_deref(), expected_next, "{hours} at {now}");
         }
+    }
+
+    #[test]
+    fn judge_repository_is_validated_and_live() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |more: &str| std::fs::write(file.path(), format!("{FILE}{more}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().judge_repository, None);
+        assert!(!live.shown().0.contains("judge_repository"));
+        write("judge_repository='demo'\n")?;
+        assert_eq!(live.current().judge_repository.as_deref(), Some("demo"));
+        assert!(live.shown().0.contains("judge_repository demo"));
+        assert!(live.shown().1.is_none());
+        write("judge_repository='bad/repo'\n")?;
+        assert_eq!(live.current().judge_repository.as_deref(), Some("demo"));
+        assert!(live.shown().1.unwrap().contains("judge_repository"));
+        Ok(())
     }
 }
