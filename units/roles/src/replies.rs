@@ -538,11 +538,14 @@ mod tests {
         assert!(check(&seat, Some(&asked), &note, Some(&wait)).is_err());
     }
 
+    /// hgl-ai#8629, hgl-ai#8667: a peer ends the build of a builder that is gone.
     #[test]
     fn a_result_comes_from_its_service_on_the_host_that_it_states() {
-        for (name, unit, other) in [
-            ("matched-release-linux", "tester", "builder"),
-            ("matched-build-failure", "builder", "tester"),
+        for (name, unit, other, any_host) in [
+            ("matched-release-linux", "tester", "builder", false),
+            ("matched-build-failure", "builder", "tester", false),
+            ("not-run-iterate-build", "builder", "tester", true),
+            ("not-run-iterate-tests", "tester", "builder", false),
         ] {
             let (seat, asked, note, wait) = request(name);
             let host = note["body"]["host"].as_str().unwrap().to_owned();
@@ -550,13 +553,17 @@ mod tests {
             for (per_host, sender, good) in [
                 (false, unit.to_owned(), true),
                 (false, own.clone(), false),
+                (false, format!("{unit}.host-z"), false),
                 (true, own.clone(), true),
                 (true, unit.to_owned(), false),
-                (true, format!("{unit}.host-z"), false),
+                (true, format!("{unit}.host-z"), any_host),
                 (true, format!("{own}.x"), false),
+                (true, format!("{unit}.host-z.x"), false),
                 (true, format!("{unit}."), false),
                 (true, format!("{unit}x.{host}"), false),
                 (true, format!("{other}.{host}"), false),
+                (true, format!("{other}.host-z"), false),
+                (true, "bridge.host-z".to_owned(), false),
                 (false, other.to_owned(), false),
                 (false, format!("bridge.{host}"), false),
             ] {
@@ -565,42 +572,7 @@ mod tests {
                 for wait in [Some(&wait), None] {
                     let layout = identities(per_host);
                     let got = check_in(&layout, &seat, Some(&asked), &note, wait);
-                    assert_eq!(got.is_ok(), good, "{per_host} {sender}: {got:?}");
-                }
-            }
-        }
-    }
-
-    /// hgl-ai#8629, hgl-ai#8667: a peer ends the build of a builder that is gone.
-    #[test]
-    fn any_builder_tells_that_a_build_did_not_run() {
-        for (name, unit, other, good) in [
-            ("not-run-iterate-build", "builder", "tester", true),
-            ("not-run-iterate-tests", "tester", "builder", false),
-            ("matched-build-failure", "builder", "tester", false),
-            ("matched-release-linux", "tester", "builder", false),
-        ] {
-            let (seat, asked, mut note, wait) = request(name);
-            for (per_host, sender, good) in [
-                (true, format!("{unit}.host-z"), good),
-                (true, unit.to_owned(), false),
-                (true, format!("{unit}."), false),
-                (true, format!("{unit}.host-z.x"), false),
-                (true, format!("{other}.host-z"), false),
-                (true, "bridge.host-z".to_owned(), false),
-                (false, format!("{unit}.host-z"), false),
-                (false, unit.to_owned(), true),
-            ] {
-                note["env"]["sender"] = json!(sender);
-                for wait in [Some(&wait), None] {
-                    let layout = identities(per_host);
-                    let got = check_in(&layout, &seat, Some(&asked), &note, wait);
-                    assert_eq!(
-                        got.is_ok(),
-                        good,
-                        "{name} {per_host} {sender} matched={}: {got:?}",
-                        wait.is_some()
-                    );
+                    assert_eq!(got.is_ok(), good, "{name} {per_host} {sender}: {got:?}");
                 }
             }
         }
