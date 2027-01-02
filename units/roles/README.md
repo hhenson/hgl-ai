@@ -1182,12 +1182,13 @@ without last words does not fail the turn.
 ## A note of an unknown kind
 
 A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model
-(#8585, `src/unknown.rs`). Without an owed round end it takes no tree; with `owed` it runs
-the owed round end alone first (#8712) and, where that succeeds, returns `blocked` with
-`owed_end` and `handoff` (where the owed round end fails, its failure stands). The `why`
-names the kind. The turn has ended, so the bridge settles the note and does not give it
-again. The deputy's is `clean` with the same `why`: after a first turn that is `blocked`
-and published nothing, the bridge would run its note once more.
+(#8585, `src/unknown.rs`). Without an owed round end it takes no tree and returns `blocked`,
+with a `why` that names the kind. With `owed` it runs the owed round end alone first
+(#8712): where that succeeds, it returns `blocked` with that `why`, `owed_end` and
+`handoff`; where the owed round end fails, that failure stands as-is. In either case the
+turn has ended, so the bridge settles the note and does not give it again. The deputy's is
+`clean` with the same `why`: after a first turn that is `blocked` and published nothing,
+the bridge would run its note once more.
 
 ## The owner's words to a control seat
 
