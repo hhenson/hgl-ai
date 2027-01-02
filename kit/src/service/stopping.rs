@@ -1,6 +1,8 @@
 //! SIGTERM, by which a service manager asks a service to stop, and how long the running
 //! unit of work then has (hgl-ai#4869). [`Running::join`](super::Running::join)
 //! listens for SIGTERM while the service runs.
+//!
+//! setting Every stop_for: 60s | file | rules: fallback for kit.stop_for
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};

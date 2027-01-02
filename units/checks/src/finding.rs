@@ -26,6 +26,7 @@ pub fn rules(command: &str) -> Option<&'static [&'static str]> {
             "level",
             "example-changed",
             "version-in-use",
+            "own-version",
         ],
         "units" => &[
             "unit-toml",
@@ -40,6 +41,8 @@ pub fn rules(command: &str) -> Option<&'static [&'static str]> {
             "release-workflow",
             "script",
             "service-setting",
+            "version-limit",
+            "reader-behind",
         ],
         "literals" => &["deployment-literal"],
         "layers" => &[

@@ -56,13 +56,14 @@ pub async fn manual(home: &Path, unit: &str) -> Result<()> {
     lock.finish().await
 }
 
-struct Pass<'a> {
+pub struct Pass<'a> {
     unit: &'a str,
     history: History,
-    cursor: Option<Cursor>,
+    /// None before a pass begins and once it has come to its end.
+    pub cursor: Option<Cursor>,
 }
 
-fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
+pub fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
     ensure!(
         !units.is_empty(),
         "name the units with coordinated replacement"
@@ -88,7 +89,19 @@ fn passes<'a>(units: &[&'a str]) -> Result<Vec<Pass<'a>>> {
 }
 
 impl Pass<'_> {
-    async fn page(&mut self, js: &Context, limit: NonZeroUsize) -> Result<u64> {
+    #[cfg(test)]
+    pub fn unit(&self) -> &str {
+        self.unit
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self.history {
+            History::Stuck => "stuck",
+            History::Evidence => "evidence",
+        }
+    }
+
+    pub async fn page(&mut self, js: &Context, limit: NonZeroUsize) -> Result<u64> {
         let lock = BucketMaintenance::acquire(js, self.unit).await?;
         let history = if matches!(self.history, History::Evidence) {
             History::Evidence
@@ -120,10 +133,7 @@ pub async fn run(
     loop {
         for pass in &mut work {
             let unit = pass.unit;
-            let kind = match pass.history {
-                History::Stuck => "stuck",
-                History::Evidence => "evidence",
-            };
+            let kind = pass.kind();
             match pass.tick(home, limit).await {
                 Ok(n) => println!("{unit} {kind}: purged {n}"),
                 Err(e) => eprintln!("{unit} {kind}: maintenance failed: {e:#}"),

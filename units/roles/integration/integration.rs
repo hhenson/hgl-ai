@@ -50,6 +50,8 @@ mod overridden;
 mod passed;
 #[path = "pin/mod.rs"]
 mod pin;
+#[path = "place/mod.rs"]
+mod place;
 #[path = "platform/mod.rs"]
 mod platform;
 #[path = "prepared/mod.rs"]

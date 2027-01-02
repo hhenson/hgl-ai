@@ -10,7 +10,8 @@
 //! of the unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`,
-//! `lock-source`, `lock-lag`, `script`, `service-setting` and `unit-read`. v2 has no code for the first three,
+//! `lock-source`, `lock-lag`, `script`, `service-setting`, `unit-read`, and against a base
+//! `version-limit` and `reader-behind` (`crate::versions`). v2 has no code for the first three,
 //! `release-list`, `lock-lag` and `unit-read`: they are new and small. `recipe` and `tests`
 //! are `crate::recipe`, copied from v2's `Recipe`; `lock-source` is `crate::locks`, moved
 //! from v2's `v3-locks`; `script` is `crate::scripts`, from v2's `structure`.
@@ -43,10 +44,14 @@ const UNIT_SCHEMA: &str = "contracts/common/file.unit.v1.schema.json";
 const UNIT_READS: &str = "units/checks/unit-reads.tsv";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
-    let options = Options::parse(ctx, false)?;
-    check(&Input::read(ctx, &options, false)?)?
-        .only(&options.rules)
-        .finish()
+    let options = Options::parse(ctx, true)?;
+    // Most rules need no base, and a checkout may have none (a shallow one, or one without
+    // `main`). A base that the caller names has to be there.
+    let input = match Input::read(ctx, &options, options.base.is_none()) {
+        Err(_) if options.base.is_none() => Input::read(ctx, &options, false)?,
+        read => read?,
+    };
+    check(&input)?.only(&options.rules).finish()
 }
 
 /// `contracts/<dir>/<id>.schema.json`: the id and the directory.
@@ -5916,6 +5921,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let head = input.head.as_ref();
     let paths = head.paths()?;
     let mut out = Report::new("units");
+    crate::versions::check(input, &mut out)?;
     crate::tiers::check(head, &paths, &mut out)?;
     crate::settings::check(head, &paths, &mut out)?;
     crate::release_workflow::check(head, &paths, &mut out)?;
