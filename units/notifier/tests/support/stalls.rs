@@ -902,6 +902,28 @@ impl test_hub::Hooks for InvalidDocHooks {
     }
 }
 
+fn gate_task_doc(issue: u64, pr: u64, head: &str) -> Value {
+    let mut t = task_doc(issue, false);
+    t["pr"] = json!({ "number": pr, "head": head });
+    t["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
+    assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
+    t
+}
+
+fn pr_review_doc(pr: u64, head: &str, linked_issue: Option<u64>) -> Value {
+    let mut p = pr_doc(
+        "hgl-ai",
+        pr,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    if let Some(issue) = linked_issue {
+        p["task"] = json!({ "repo": "hgl-ai", "issue": issue });
+    }
+    assert!(schema::accepts("doc.state.pr.v1", &p), "{p}");
+    p
+}
+
 /// A failed or schema-invalid `doc.state.task.*` read scopes uncertainty to affected PRs
 /// (preserving active alarms and deferring active pushes, overdue restart retries, and
 /// retries becoming due between ticks) without aborting ticks or blocking healthy targets.
@@ -921,44 +943,24 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
 
     // Unlinked PR #2410 with a matching task #42 plus an unreadable unrelated task #99 in
     // the same repo, alongside linked PR #2411 pointing directly to healthy task #43.
-    let make_gate_task = |issue: u64, pr: u64| {
-        let mut t = task_doc(issue, false);
-        t["pr"] = json!({ "number": pr, "head": head });
-        t["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
-        assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
-        t
-    };
     fleet
-        .set_state_doc(
-            "doc.state.pr.hgl-ai.2410",
-            pr_doc(
-                "hgl-ai",
-                2410,
-                head,
-                Some(json!({ "on": "review", "since": "20261218T190000Z" })),
-            ),
-        )
+        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_review_doc(2410, head, None))
         .await;
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.42", make_gate_task(42, 2410))
+        .set_state_doc("doc.state.task.hgl-ai.42", gate_task_doc(42, 2410, head))
         .await;
     fleet
         .set_state_doc("doc.state.task.hgl-ai.99", task_doc(99, false))
         .await;
 
-    let mut pr_linked = pr_doc(
-        "hgl-ai",
-        2411,
-        head,
-        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
-    );
-    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 43 });
-    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
     fleet
-        .set_state_doc("doc.state.pr.hgl-ai.2411", pr_linked)
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2411",
+            pr_review_doc(2411, head, Some(43)),
+        )
         .await;
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.43", make_gate_task(43, 2411))
+        .set_state_doc("doc.state.task.hgl-ai.43", gate_task_doc(43, 2411, head))
         .await;
 
     let mut up = fleet.start_with(hub(&fleet)).await;
@@ -4086,23 +4088,14 @@ async fn legacy_reminder_without_target_stays_deferred_while_linked_task_is_unre
         ))
     };
 
-    let mut pr_linked = pr_doc(
-        "hgl-ai",
-        2410,
-        head,
-        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
-    );
-    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
-    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
-    let mut task_gate = task_doc(42, false);
-    task_gate["pr"] = json!({ "number": 2410, "head": head });
-    task_gate["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
-    assert!(schema::accepts("doc.state.task.v1", &task_gate));
     fleet
-        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_linked)
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_review_doc(2410, head, Some(42)),
+        )
         .await;
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.42", task_gate)
+        .set_state_doc("doc.state.task.hgl-ai.42", gate_task_doc(42, 2410, head))
         .await;
 
     let mut up = fleet.start_with(hub(&fleet)).await;
@@ -4349,190 +4342,32 @@ async fn sender_refreshes_disk_reminder_detail_before_retry_without_intervening_
 
 type PagedCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
-/// Hub wrapper whose full `doc_keys` fails on a configured prefix (simulating exceeding the
+/// Fault hooks whose full `doc_keys` fails on a configured prefix (simulating exceeding the
 /// hub key listing budget) while `doc_keys_from` serves that prefix in 1-key pages.
-struct PagedTaskHub {
-    inner: Arc<dyn Hub>,
-    paged_prefix: String,
-    paged_calls: PagedCalls,
+struct PagedHooks {
+    prefix: String,
+    calls: PagedCalls,
 }
 
-#[async_trait]
-impl Hub for PagedTaskHub {
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn host(&self) -> Option<&str> {
-        self.inner.host()
-    }
-    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
-        self.inner.clock()
-    }
-    async fn publish(&self, event: Draft) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.publish(event).await
-    }
-    async fn send_note(
-        &self,
-        seat: &str,
-        note: Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.send_note(seat, note).await
-    }
-    async fn send_note_to(
-        &self,
-        seat: &hgl_ai_kit::Seat,
-        note: Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.send_note_to(seat, note).await
-    }
-    async fn request(
-        &self,
-        request: Draft,
-        until: hgl_ai_kit::Time,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
-        self.inner.request(request, until).await
-    }
-    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-        self.inner.requests(unit).await
-    }
-    async fn pass(
-        &self,
-        request: &hgl_ai_kit::Message,
-        host: &str,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.inner.pass(request, host).await
-    }
-    async fn answer(
-        &self,
-        request: &hgl_ai_kit::Message,
-        body: Value,
-    ) -> hgl_ai_kit::hub::Result<()> {
-        self.inner.answer(request, body).await
-    }
-    async fn answer_once(
-        &self,
-        request: &hgl_ai_kit::Message,
-        body: Value,
-    ) -> hgl_ai_kit::hub::Result<()> {
-        self.inner.answer_once(request, body).await
-    }
-    async fn consume(
-        &self,
-        durable: &str,
-        filters: &[String],
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-        self.inner.consume(durable, filters).await
-    }
-    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
-        self.inner.fetch(id).await
-    }
-    async fn read_at(
-        &self,
-        place: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
-        self.inner.read_at(place).await
-    }
-    async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
-        self.inner.events_tail().await
-    }
-    async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
-        self.inner.stream_state(of).await
-    }
-    async fn event_next(
-        &self,
-        filters: &[String],
-        after: &hgl_ai_kit::Place,
-        through: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
-        self.inner.event_next(filters, after, through).await
-    }
-    async fn event_batch(
-        &self,
-        filters: &[String],
-        after: &hgl_ai_kit::Place,
-        through: &hgl_ai_kit::Place,
-        limit: std::num::NonZeroUsize,
-    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::EventStep>> {
-        self.inner.event_batch(filters, after, through, limit).await
-    }
-    async fn settled(
-        &self,
-        identity: &str,
-        durable: &str,
-        place: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<bool> {
-        self.inner.settled(identity, durable, place).await
-    }
-    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-        self.inner.doc_get(name).await
-    }
-    async fn doc_get_at(
-        &self,
-        name: &str,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-        self.inner.doc_get_at(name, revision).await
-    }
-    async fn doc_create(
-        &self,
-        name: &str,
-        value: Value,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.inner.doc_create(name, value).await
-    }
-    async fn doc_update(
-        &self,
-        name: &str,
-        value: Value,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.inner.doc_update(name, value, revision).await
-    }
-    async fn doc_delete(
-        &self,
-        name: &str,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<()> {
-        self.inner.doc_delete(name, revision).await
-    }
-    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
-        self.inner.doc_watch(name).await
-    }
-    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
-        self.inner.doc_watch_all(prefix).await
-    }
-    async fn doc_hold(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Held> {
-        self.inner.doc_hold(prefix).await
-    }
-    async fn doc_hold_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::HeldKeys> {
-        self.inner.doc_hold_keys(prefix).await
-    }
-    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
-        if prefix == self.paged_prefix {
+impl test_hub::Hooks for PagedHooks {
+    fn before_doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<()> {
+        if prefix == self.prefix {
             return Err(hgl_ai_kit::HubError::Invalid(
                 "key listing exceeded budget".into(),
             ));
         }
-        self.inner.doc_keys(prefix).await
+        Ok(())
     }
-    async fn doc_keys_from(
-        &self,
-        prefix: &str,
-        from: Option<&str>,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::KeyPart> {
-        if prefix == self.paged_prefix {
-            self.paged_calls
+
+    fn doc_keys_page_size(&self, prefix: &str, from: Option<&str>) -> Option<usize> {
+        if prefix == self.prefix {
+            self.calls
                 .lock()
                 .unwrap()
                 .push((prefix.to_owned(), from.map(str::to_owned)));
-            let mut all = self.inner.doc_keys(prefix).await?;
-            all.sort();
-            all.retain(|k| from.is_none_or(|f| k.as_str() >= f));
-            let next = all.get(1).cloned();
-            let names = all.into_iter().take(1).collect();
-            return Ok(hgl_ai_kit::KeyPart { names, next });
+            return Some(1);
         }
-        self.inner.doc_keys_from(prefix, from).await
+        None
     }
 }
 
@@ -4543,34 +4378,24 @@ async fn unlinked_pr_lookup_pages_task_keys_when_full_listing_exceeds_budget() {
     let mut fleet = Fleet::new(&[]).await;
     let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
     let paged_calls = Arc::new(Mutex::new(Vec::new()));
-    let paged_hub: Arc<dyn Hub> = Arc::new(PagedTaskHub {
-        inner: Arc::new(fleet.notifier()),
-        paged_prefix: "doc.state.task.hgl-ai.".into(),
-        paged_calls: paged_calls.clone(),
-    });
+    let paged_hub: Arc<dyn Hub> = Arc::new(test_hub::FaultHub::wrap(
+        Arc::new(fleet.notifier()),
+        PagedHooks {
+            prefix: "doc.state.task.hgl-ai.".into(),
+            calls: paged_calls.clone(),
+        },
+    ));
 
     // Unlinked PR #2410 (no `pr.task` field) with 3 healthy tasks in the repo; task #42 on
     // page 2 holds the open gate wait.
-    let mut task_42 = task_doc(42, false);
-    task_42["pr"] = json!({ "number": 2410, "head": head });
-    task_42["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
-    assert!(schema::accepts("doc.state.task.v1", &task_42));
     fleet
-        .set_state_doc(
-            "doc.state.pr.hgl-ai.2410",
-            pr_doc(
-                "hgl-ai",
-                2410,
-                head,
-                Some(json!({ "on": "review", "since": "20261218T190000Z" })),
-            ),
-        )
+        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_review_doc(2410, head, None))
         .await;
     fleet
         .set_state_doc("doc.state.task.hgl-ai.10", task_doc(10, false))
         .await;
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.42", task_42)
+        .set_state_doc("doc.state.task.hgl-ai.42", gate_task_doc(42, 2410, head))
         .await;
     fleet
         .set_state_doc("doc.state.task.hgl-ai.99", task_doc(99, false))
@@ -4664,11 +4489,13 @@ async fn fault_hub_forwards_answer_once_and_doc_keys_from() {
         .await
         .unwrap();
     let paged_calls = Arc::new(Mutex::new(Vec::new()));
-    let paged_inner: Arc<dyn Hub> = Arc::new(PagedTaskHub {
-        inner: client,
-        paged_prefix: "doc.state.task.hgl-ai.".into(),
-        paged_calls: paged_calls.clone(),
-    });
+    let paged_inner: Arc<dyn Hub> = Arc::new(test_hub::FaultHub::wrap(
+        client,
+        PagedHooks {
+            prefix: "doc.state.task.hgl-ai.".into(),
+            calls: paged_calls.clone(),
+        },
+    ));
     let wrapped_paged = test_hub::FaultHub::wrap(paged_inner, NoopHooks);
     let part = wrapped_paged
         .doc_keys_from("doc.state.task.hgl-ai.", None)
