@@ -590,6 +590,7 @@ async fn a_changed_figure_holds_from_the_next_beat_and_a_bad_one_does_not() {
     std::fs::write(&file, text("close_again_s=3600")).unwrap();
     let mut read = Options::load_from(&file).unwrap();
     read.tree = w.h.opts.tree.clone();
+    read.played_tree = w.h.opts.played_tree.clone();
     let running = w.start_as(read).await;
     w.bind("impl", 1).await;
     let busy = json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});

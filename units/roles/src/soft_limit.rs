@@ -7,6 +7,7 @@ use crate::{
     job::Job,
     prepared::{Answer, Bridge},
 };
+use hgl_ai_kit::clock::host_monotonic;
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use serde_json::{Value, json};
 use std::os::fd::BorrowedFd;
@@ -33,7 +34,7 @@ pub struct Sample {
 impl Sample {
     pub fn now() -> Self {
         let at = Instant::now();
-        let clock = monotonic();
+        let clock = host_monotonic();
         Self { at, clock }
     }
 
@@ -67,24 +68,6 @@ impl Passed {
             hard: hard.filter(|_| own),
         })
     }
-}
-
-/// The clock of cap's `hard_at_ms` (cmd.cap.run.v2), as `units/cap/src/lib.rs` reads it.
-fn monotonic() -> Option<Duration> {
-    #[cfg(target_os = "macos")]
-    let clock = libc::CLOCK_UPTIME_RAW;
-    #[cfg(not(target_os = "macos"))]
-    let clock = libc::CLOCK_MONOTONIC;
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` is writable, and the clock is one of the host's.
-    if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
-        return None;
-    }
-    let (secs, nanos) = (now.tv_sec.try_into().ok()?, now.tv_nsec.try_into().ok()?);
-    Some(Duration::new(secs, nanos))
 }
 
 /// An end that stopped the model's run.
