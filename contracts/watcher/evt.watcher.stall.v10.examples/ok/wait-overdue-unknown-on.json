@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "stall-wait-overdue-unknown-on",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270102T120000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "demo"
+    }
+  },
+  "body": {
+    "kind": "wait_overdue",
+    "key": "wait:coordinator:pass.demo",
+    "unit": "coordinator",
+    "item": {
+      "pass": {
+        "repo": "demo"
+      }
+    },
+    "cause": "late",
+    "on": "answer",
+    "owed_by": {
+      "owner": {}
+    },
+    "since": "20270102T090000Z",
+    "until": "20270102T110000Z"
+  }
+}

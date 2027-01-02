@@ -270,6 +270,13 @@ impl Out {
 }
 
 impl Unsent {
+    pub(super) fn handed_lane(&self) -> Option<&str> {
+        match &self.to {
+            To::Hand { lane, .. } => Some(lane),
+            _ => None,
+        }
+    }
+
     /// Send it from the lane `key` of `unit`, in its `epoch`.
     pub(super) async fn send(
         &self,

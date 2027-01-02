@@ -25,6 +25,8 @@ pub mod failure_log;
 #[cfg(unix)]
 pub mod files;
 mod glob;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod host_memory;
 pub mod hub;
 pub mod journal;
 pub mod kept_gate;
@@ -34,6 +36,7 @@ pub mod log;
 pub mod login_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod nofile;
+pub mod peaks;
 pub mod powershell;
 pub mod rank;
 pub mod ready;
@@ -58,7 +61,7 @@ pub mod way;
 pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
-pub use contract::{Contract, Refused};
+pub use contract::{Contract, Open, Refused};
 pub use glob::glob;
 pub use hub::HeldKeys;
 pub use hub::{
@@ -67,6 +70,7 @@ pub use hub::{
     Place, ReaderState, Revision, Revisions, Seat, SeatKind, SendReceipt, StartBack, StreamState,
     UnreadDoc, key_token, read_key_token,
 };
+pub use journal::{Cause, Effect, Lane, Sent};
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,
 };

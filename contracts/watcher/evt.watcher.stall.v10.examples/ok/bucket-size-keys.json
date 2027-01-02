@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "stall-bucket-size-5f0c92ab71de",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270101T080005Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "bucket_size",
+    "unit": "forge",
+    "keys": 283566,
+    "messages": 301244,
+    "bytes": 2147483648,
+    "since": "20270101T080000Z",
+    "limit": {
+      "name": "bucket_keys",
+      "keys": 150000
+    },
+    "key": "bucket-size:forge:bucket_keys"
+  }
+}

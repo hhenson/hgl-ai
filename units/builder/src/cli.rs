@@ -300,7 +300,7 @@ pub(crate) async fn serve(
     } else {
         tracing::info!("standby: another builder has builder.lock");
     }
-    let (open, live) = tokio::sync::watch::channel(false);
+    let (open, live) = tokio::sync::watch::channel(serving);
     let unit = standby::Late::new(serving);
     let host_file = waits
         .file()
@@ -313,9 +313,11 @@ pub(crate) async fn serve(
             .standby(live.clone())
             .start(unit.clone())
     };
-    // Health is answered during startup too, before the lane ends what was left
-    // (hgl-ai#5257). Other requests are returned and no event is taken until it finishes.
-    let mut running = Some(start().await?);
+    // A standby starts its service at once so it sends `up`, answers health with `standby`,
+    // and returns other requests until startup finishes. An ordinary start already holds
+    // `builder.lock` and starts its service once `unit.begin` is ready, so it never reports
+    // `standby` in health (tree's checkout list already runs in the background, hgl-ai#6569).
+    let mut running = if serving { None } else { Some(start().await?) };
     // Nothing of the lane is touched without the lock, not even its connection.
     let clock = h.clock();
     let begun = {
@@ -375,29 +377,40 @@ pub(crate) async fn serve(
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.
         resources = Some(worker.follow_resources(h.clone()).await);
-        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
-        tokio::pin!(requests);
+        let started_early = running.is_some();
         let starting = worker.start_with_restored_waits(h.clone());
         tokio::pin!(starting);
-        let mut requests_ended = None;
-        let ownership = loop {
-            tokio::select! {
-                ownership = &mut starting => break owning.insert(ownership?),
-                ended = &mut requests, if requests_ended.is_none() => {
-                    // Keep `builder.lock` until outstanding startup work finishes.
-                    worker.close();
-                    requests_ended = Some(ended);
+        let ownership = if started_early {
+            let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+            tokio::pin!(requests);
+            let mut requests_ended = None;
+            let ownership = loop {
+                tokio::select! {
+                    ownership = &mut starting => break owning.insert(ownership?),
+                    ended = &mut requests, if requests_ended.is_none() => {
+                        // Keep `builder.lock` until outstanding startup work finishes.
+                        worker.close();
+                        requests_ended = Some(ended);
+                    }
                 }
+            };
+            if let Some(ended) = requests_ended {
+                return ended;
             }
+            ownership
+        } else {
+            owning.insert(starting.await?)
         };
-        if let Some(ended) = requests_ended {
-            return ended;
-        }
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
             open.send_replace(true);
+            if !started_early {
+                running = Some(start().await?);
+            }
             worker.admit();
         }
+        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+        tokio::pin!(requests);
         let mut control = h.doc_watch(&key).await?;
         loop {
             tokio::select! {
