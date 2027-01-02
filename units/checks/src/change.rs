@@ -1,10 +1,10 @@
-//! The `change` command: the change touches one unit, or the kit, or the contracts, or
-//! none of the three (rule 1 of `units/README.md`). A batch (`batch.rs`) may touch more
-//! where each of its members alone keeps the rule.
+//! The `change` command: the change touches one unit, or one library, or the kit, or the
+//! contracts, or none of the four (rule 1 of `units/README.md`). A batch (`batch.rs`) may
+//! touch more where each of its members alone keeps the rule.
 //!
 //! From v2: `crates/ci/src/select.rs` (`usable`, `owner`), split: a changed path to its
-//! one owner is the core here, and the owners are a unit, the kit, the contracts and the
-//! rest in place of a package. The path comparison with the base is `diff.rs` (v2's
+//! one owner is the core here, and the owners are a unit, a library, the kit, the contracts
+//! and the rest in place of a package. The path comparison with the base is `diff.rs` (v2's
 //! `structure` step). `metadata`, `load`, `scan_reads` and `choose` are the test runner's
 //! and are not carried, nor is the changed-path list of a driver (`changed_from`): the
 //! change is what the trees say, and no environment replaces it. The rule is
@@ -74,34 +74,117 @@ pub(crate) fn is_lib_toml(path: &str) -> bool {
         .is_some_and(|lib| !lib.is_empty() && !lib.contains('/'))
 }
 
+/// Extract TOML `#` comments (outside string literals) from `text`, preserving order.
+fn toml_comments(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut comments = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    i += 3;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                            i += 3;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'\'' => {
+                if bytes.get(i..i + 3) == Some(b"'''") {
+                    i += 3;
+                    while i < bytes.len() {
+                        if bytes.get(i..i + 3) == Some(b"'''") {
+                            i += 3;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'#' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                comments.push(text[start..i].trim_end_matches('\r'));
+            }
+            _ => i += 1,
+        }
+    }
+    comments
+}
+
 /// Whether editing `before` to `after` on a `lib.toml` only adds or removes `user` in `users`
-/// and changes nothing else in the manifest (hgl-ai#8559, #8564).
+/// and changes nothing else in the file, including comments and text outside `users`
+/// (hgl-ai#8559, #8564).
 fn users_only_change(before: &str, after: &str, user: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct LibUsers {
+        users: toml::Spanned<Vec<String>>,
+    }
     let (Ok(mut before_doc), Ok(mut after_doc)) =
         (before.parse::<toml::Table>(), after.parse::<toml::Table>())
     else {
         return false;
     };
-    let (Some(before_users), Some(after_users)) =
-        (before_doc.remove("users"), after_doc.remove("users"))
-    else {
-        return false;
-    };
-    if before_doc != after_doc {
+    if before_doc.remove("users").is_none()
+        || after_doc.remove("users").is_none()
+        || before_doc != after_doc
+    {
         return false;
     }
-    fn strings(v: &toml::Value) -> Option<Vec<&str>> {
-        v.as_array()?
-            .iter()
-            .map(toml::Value::as_str)
-            .collect::<Option<Vec<_>>>()
-    }
-    let (Some(before_users), Some(after_users)) = (strings(&before_users), strings(&after_users))
-    else {
+    let (Ok(before_spanned), Ok(after_spanned)) = (
+        toml::from_str::<LibUsers>(before),
+        toml::from_str::<LibUsers>(after),
+    ) else {
         return false;
     };
-    let before_count = before_users.iter().filter(|&&u| u == user).count();
-    let after_count = after_users.iter().filter(|&&u| u == user).count();
+    let (b_span, a_span) = (before_spanned.users.span(), after_spanned.users.span());
+    if before.get(..b_span.start) != after.get(..a_span.start)
+        || before.get(b_span.end..) != after.get(a_span.end..)
+    {
+        return false;
+    }
+    let (Some(b_slice), Some(a_slice)) = (before.get(b_span), after.get(a_span)) else {
+        return false;
+    };
+    if toml_comments(b_slice) != toml_comments(a_slice) {
+        return false;
+    }
+    let (before_users, after_users) = (
+        before_spanned.users.into_inner(),
+        after_spanned.users.into_inner(),
+    );
+    let before_count = before_users.iter().filter(|u| u.as_str() == user).count();
+    let after_count = after_users.iter().filter(|u| u.as_str() == user).count();
     let added = before_count == 0 && after_count == 1;
     let removed = before_count >= 1 && after_count == 0;
     if !added && !removed {
@@ -109,9 +192,8 @@ fn users_only_change(before: &str, after: &str, user: &str) -> bool {
     }
     before_users
         .iter()
-        .copied()
-        .filter(|&u| u != user)
-        .eq(after_users.iter().copied().filter(|&u| u != user))
+        .filter(|u| u.as_str() != user)
+        .eq(after_users.iter().filter(|u| u.as_str() != user))
 }
 
 /// Third exception to `one-area` (hgl-ai#8559, #8564): a change of a unit or a library may
@@ -143,6 +225,7 @@ fn users_only_allowed(
             if paths.as_slice() != [lib_toml.as_str()]
                 || !diff.modified.contains(lib_toml.as_str())
                 || diff.irregular.contains(lib_toml.as_str())
+                || diff.mode_changed.contains(lib_toml.as_str())
             {
                 ok = false;
                 break;
@@ -752,6 +835,66 @@ mod tests {
         assert_eq!(rules(&check(&lib_ok).unwrap()), []);
 
         // Disallowed edits to provider lib.toml are refused.
+        let commented_before = format!("# provider note\n{before}");
+        let commented_after = format!("# provider note\n{after}");
+        let ok_commented = input(
+            &[
+                ("units/builder/Cargo.toml", "a"),
+                (recipe, commented_before.as_str()),
+            ],
+            &[
+                ("units/builder/Cargo.toml", "b"),
+                (recipe, commented_after.as_str()),
+            ],
+        );
+        assert_eq!(rules(&check(&ok_commented).unwrap()), []);
+
+        let dropped_comment = after.clone();
+        let rewritten_comment = format!("# edited note\n{after}");
+        let inside_before = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    # keep\n    \"tester\",\n]\n";
+        let inside_ok = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    # keep\n    \"builder\",\n    \"tester\",\n]\n";
+        let inside_dropped = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\n    \"builder\",\n    \"tester\",\n]\n";
+        assert_eq!(
+            rules(
+                &check(&input(
+                    &[("units/builder/Cargo.toml", "a"), (recipe, inside_before)],
+                    &[("units/builder/Cargo.toml", "b"), (recipe, inside_ok)],
+                ))
+                .unwrap()
+            ),
+            []
+        );
+        assert_eq!(
+            rules(
+                &check(&input(
+                    &[("units/builder/Cargo.toml", "a"), (recipe, inside_before)],
+                    &[("units/builder/Cargo.toml", "b"), (recipe, inside_dropped)],
+                ))
+                .unwrap()
+            ),
+            [("one-area", "units/builder/Cargo.toml")]
+        );
+        for (label, bad_after) in [
+            ("dropped comment", dropped_comment),
+            ("rewritten comment", rewritten_comment),
+        ] {
+            let bad = input(
+                &[
+                    ("units/builder/Cargo.toml", "a"),
+                    (recipe, commented_before.as_str()),
+                ],
+                &[
+                    ("units/builder/Cargo.toml", "b"),
+                    (recipe, bad_after.as_str()),
+                ],
+            );
+            assert_eq!(
+                rules(&check(&bad).unwrap()),
+                [("one-area", "units/builder/Cargo.toml")],
+                "{label}"
+            );
+        }
+
         let wrong_user = lib_toml("recipe", "\"tester\", \"other\"");
         let changed_job = after.replace("Shared recipe.", "Changed.");
         let dropped_other = lib_toml("recipe", "\"builder\"");

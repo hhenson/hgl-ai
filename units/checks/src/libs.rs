@@ -4,13 +4,13 @@
 //! - `lib-toml`: each library has a tracked `lib.toml` matching `file.lib.v1`, named after
 //!   its directory, neither a reserved target name nor a unit's name, listing neither itself
 //!   nor any user twice.
-//! - `library`: each listed user exists under `units/` or `libs/`, library users form no
-//!   cycle, every listed user's `Cargo.toml` depends on the library by path, every path
-//!   dependency on a library is listed in that library's `lib.toml`, and a library depends
-//!   by path only on libraries that list it (never on `kit`, a unit, or outside the tree).
+//! - `library`: each library has a tracked `Cargo.toml`, each listed user exists under
+//!   `units/` or `libs/`, library users form no cycle, every listed user's `Cargo.toml`
+//!   depends on the library by path, every path dependency on a library is listed in that
+//!   library's `lib.toml`, and a unit or library depends by path only on what V4 permits.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     path::Path,
 };
 
@@ -42,6 +42,17 @@ pub(crate) struct LibToml {
     pub users: Vec<String>,
 }
 
+/// Path entries extracted from a `Cargo.toml`.
+pub(crate) struct ManifestPaths {
+    /// Active dependency path entries (direct `path = ...` and inherited `workspace = true`).
+    pub deps: Vec<String>,
+    /// Override or workspace-level path entries (`[patch]`, `[replace]`, `[workspace.dependencies]`).
+    /// Checked in the forward direction, but not counted as active dependency edges.
+    pub overrides: Vec<String>,
+    /// Non-dependency paths (`[package]`, `[lib]`, `[[bin]]`, `[[test]]`, `[workspace].members`).
+    pub other: Vec<String>,
+}
+
 /// The library directories under `libs/` that have tracked files.
 pub(crate) fn names(paths: &[String]) -> BTreeSet<&str> {
     paths
@@ -50,10 +61,9 @@ pub(crate) fn names(paths: &[String]) -> BTreeSet<&str> {
         .collect()
 }
 
-/// The lock files of libraries that have a tracked `Cargo.toml`.
-pub(crate) fn locks_of(libs: &BTreeSet<&str>, tracked: &BTreeSet<&str>) -> Vec<String> {
+/// The lock file required for every library under `libs/`.
+pub(crate) fn locks_of(libs: &BTreeSet<&str>) -> Vec<String> {
     libs.iter()
-        .filter(|lib| tracked.contains(format!("libs/{lib}/Cargo.toml").as_str()))
         .map(|lib| format!("libs/{lib}/Cargo.lock"))
         .collect()
 }
@@ -148,17 +158,60 @@ fn parse_lib_toml(
     })
 }
 
-/// Extract `(dep_paths, other_paths)` from a parsed `Cargo.toml`.
-pub(crate) fn manifest_paths(doc: &toml::Table) -> (Vec<String>, Vec<String>) {
-    let mut deps = Vec::new();
-    let collect_deps = |table: &toml::Table, out: &mut Vec<String>| {
+/// Extract active dependency paths, override/workspace paths, and other paths from `Cargo.toml`.
+pub(crate) fn manifest_paths(doc: &toml::Table) -> ManifestPaths {
+    let mut ws_deps: BTreeMap<&str, String> = BTreeMap::new();
+    let mut overrides = Vec::new();
+    let collect_table_paths = |table: &toml::Table, out: &mut Vec<String>| {
         for dep in table.values().filter_map(toml::Value::as_table) {
             if let Some(p) = dep.get("path").and_then(toml::Value::as_str) {
                 out.push(p.to_owned());
             }
         }
     };
-    for key in DEP_TABLES.into_iter().chain(["replace"]) {
+    if let Some(ws) = doc.get("workspace").and_then(toml::Value::as_table)
+        && let Some(table) = ws.get("dependencies").and_then(toml::Value::as_table)
+    {
+        for (name, dep) in table {
+            if let Some(p) = dep
+                .as_table()
+                .and_then(|t| t.get("path"))
+                .and_then(toml::Value::as_str)
+            {
+                ws_deps.insert(name.as_str(), p.to_owned());
+                overrides.push(p.to_owned());
+            }
+        }
+    }
+    if let Some(table) = doc.get("replace").and_then(toml::Value::as_table) {
+        collect_table_paths(table, &mut overrides);
+    }
+    if let Some(patches) = doc.get("patch").and_then(toml::Value::as_table) {
+        for patch in patches.values().filter_map(toml::Value::as_table) {
+            collect_table_paths(patch, &mut overrides);
+        }
+    }
+
+    let mut deps = Vec::new();
+    let collect_deps = |table: &toml::Table, out: &mut Vec<String>| {
+        for (name, dep) in table {
+            let Some(dep) = dep.as_table() else {
+                continue;
+            };
+            if let Some(p) = dep.get("path").and_then(toml::Value::as_str) {
+                out.push(p.to_owned());
+            } else if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                let ws_name = dep
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(name.as_str());
+                if let Some(p) = ws_deps.get(ws_name) {
+                    out.push(p.clone());
+                }
+            }
+        }
+    };
+    for key in DEP_TABLES {
         if let Some(table) = doc.get(key).and_then(toml::Value::as_table) {
             collect_deps(table, &mut deps);
         }
@@ -171,16 +224,6 @@ pub(crate) fn manifest_paths(doc: &toml::Table) -> (Vec<String>, Vec<String>) {
                 }
             }
         }
-    }
-    if let Some(patches) = doc.get("patch").and_then(toml::Value::as_table) {
-        for patch in patches.values().filter_map(toml::Value::as_table) {
-            collect_deps(patch, &mut deps);
-        }
-    }
-    if let Some(ws) = doc.get("workspace").and_then(toml::Value::as_table)
-        && let Some(table) = ws.get("dependencies").and_then(toml::Value::as_table)
-    {
-        collect_deps(table, &mut deps);
     }
 
     let mut other = Vec::new();
@@ -212,7 +255,11 @@ pub(crate) fn manifest_paths(doc: &toml::Table) -> (Vec<String>, Vec<String>) {
             other.push(member.to_owned());
         }
     }
-    (deps, other)
+    ManifestPaths {
+        deps,
+        overrides,
+        other,
+    }
 }
 
 /// Shortest directed cycle from `start` back to `start` in `graph`, if any.
@@ -226,7 +273,8 @@ fn cycle_from<'a>(
         if next == start {
             return Some(vec![start, start]);
         }
-        if parent.insert(next, start).is_none() {
+        if let Entry::Vacant(slot) = parent.entry(next) {
+            slot.insert(start);
             queue.push_back(next);
         }
     }
@@ -243,7 +291,8 @@ fn cycle_from<'a>(
                 cycle.reverse();
                 return Some(cycle);
             }
-            if parent.insert(next, node).is_none() {
+            if let Entry::Vacant(slot) = parent.entry(next) {
+                slot.insert(node);
                 queue.push_back(next);
             }
         }
@@ -251,8 +300,8 @@ fn cycle_from<'a>(
     None
 }
 
-/// Validate a resolved `libs/...` path dependency from a unit or library manifest and record
-/// the target library name in `deps`.
+/// Validate a resolved `libs/...` path dependency from a unit or library manifest and optionally
+/// record an active dependency edge in `deps`.
 fn check_lib_dep(
     manifest: &str,
     caller: &str,
@@ -260,7 +309,7 @@ fn check_lib_dep(
     raw: &str,
     parts: &[String],
     known: (&BTreeSet<&str>, &BTreeMap<&str, LibToml>),
-    out: (&mut BTreeSet<String>, &mut Report),
+    out: (Option<&mut BTreeSet<String>>, &mut Report),
 ) {
     let (libs, parsed) = known;
     let (deps, report) = out;
@@ -289,7 +338,9 @@ fn check_lib_dep(
             format!("path dependency {raw:?} points inside libs/{target} rather than its root"),
         ));
     }
-    deps.insert(target.to_owned());
+    if let Some(deps) = deps {
+        deps.insert(target.to_owned());
+    }
     if !libs.contains(target) {
         report.push(Finding::new(
             "library",
@@ -306,6 +357,68 @@ fn check_lib_dep(
                 "depends on library {target:?} ({raw:?}), which does not list {caller:?} in libs/{target}/lib.toml"
             ),
         ));
+    }
+}
+
+/// Read and parse a tracked `Cargo.toml`, reporting unreadable or invalid manifests as `library`.
+fn read_manifest(head: &dyn Source, path: &str, out: &mut Report) -> Result<Option<toml::Table>> {
+    let Some(text) = head.read(path)? else {
+        out.push(Finding::new(
+            "library",
+            path,
+            "tracked by git and not on the disk",
+        ));
+        return Ok(None);
+    };
+    match text.parse::<toml::Table>() {
+        Ok(doc) => Ok(Some(doc)),
+        Err(e) => {
+            out.push(Finding::new(
+                "library",
+                path,
+                format!("does not parse: {}", e.message()),
+            ));
+            Ok(None)
+        }
+    }
+}
+
+/// Validate a dependency or override path entry from a unit or library manifest under V4.
+fn check_dep_entry(
+    manifest: &str,
+    caller: &str,
+    is_lib: bool,
+    dir: &[&str; 2],
+    raw: &str,
+    known: (&BTreeSet<&str>, &BTreeMap<&str, LibToml>),
+    out: (Option<&mut BTreeSet<String>>, &mut Report),
+) {
+    let (deps, report) = out;
+    let Some(parts) = resolve_repo_path(dir, raw, true) else {
+        report.push(Finding::new(
+            "library",
+            manifest,
+            format!("path dependency {raw:?} leaves the repository"),
+        ));
+        return;
+    };
+    match parts.first().map(String::as_str) {
+        Some("libs") => check_lib_dep(manifest, caller, is_lib, raw, &parts, known, (deps, report)),
+        Some("kit") if !is_lib && parts.len() == 1 => {}
+        Some("units") if !is_lib && parts.get(1).map(String::as_str) == Some(caller) => {}
+        _ => {
+            let allowed = if is_lib {
+                "a library that lists it"
+            } else {
+                "kit or a library that lists it"
+            };
+            let who = if is_lib { "a library" } else { "a unit" };
+            report.push(Finding::new(
+                "library",
+                manifest,
+                format!("{who} may depend by path only on {allowed}, not {raw:?}"),
+            ));
+        }
     }
 }
 
@@ -339,11 +452,15 @@ pub(crate) fn check<'a>(
 
     // `kit` sits below units and never depends on a library.
     if tracked.contains("kit/Cargo.toml")
-        && let Some(text) = head.read("kit/Cargo.toml")?
-        && let Ok(doc) = text.parse::<toml::Table>()
+        && let Some(doc) = read_manifest(head, "kit/Cargo.toml", out)?
     {
-        let (deps, other) = manifest_paths(&doc);
-        for raw in deps.into_iter().chain(other) {
+        let paths = manifest_paths(&doc);
+        for raw in paths
+            .deps
+            .into_iter()
+            .chain(paths.overrides)
+            .chain(paths.other)
+        {
             if let Some(parts) = resolve_repo_path(&["kit"], &raw, true)
                 && parts.first().map(String::as_str) == Some("libs")
             {
@@ -364,73 +481,38 @@ pub(crate) fn check<'a>(
         for &pkg in names {
             let path = format!("{kind}/{pkg}/Cargo.toml");
             if !tracked.contains(path.as_str()) {
+                if is_lib {
+                    out.push(Finding::new("library", &path, "Cargo.toml is missing"));
+                }
                 continue;
             }
-            let Some(text) = head.read(&path)? else {
+            let Some(doc) = read_manifest(head, &path, out)? else {
                 continue;
             };
-            let doc: toml::Table = match text.parse() {
-                Ok(doc) => doc,
-                Err(e) => {
-                    if is_lib {
-                        out.push(Finding::new(
-                            "library",
-                            &path,
-                            format!("does not parse: {}", e.message()),
-                        ));
-                    }
-                    continue;
-                }
-            };
-            let (deps, other) = manifest_paths(&doc);
+            let paths = manifest_paths(&doc);
             let dir = [kind, pkg];
             let dep_set = if is_lib {
                 lib_deps.entry(pkg).or_default()
             } else {
                 unit_deps.entry(pkg).or_default()
             };
-            for raw in deps {
-                let Some(parts) = resolve_repo_path(&dir, &raw, true) else {
-                    out.push(Finding::new(
-                        "library",
-                        &path,
-                        format!("path dependency {raw:?} leaves the repository"),
-                    ));
-                    continue;
-                };
-                match parts.first().map(String::as_str) {
-                    Some("libs") => {
-                        check_lib_dep(
-                            &path,
-                            pkg,
-                            is_lib,
-                            &raw,
-                            &parts,
-                            (libs, &parsed),
-                            (dep_set, out),
-                        );
-                    }
-                    Some("kit") if !is_lib && parts.len() == 1 => {}
-                    // Unit self-paths and cross-unit reads (judged by `unit-read`).
-                    Some("units") if !is_lib => {}
-                    _ => {
-                        let allowed = if is_lib {
-                            "a library that lists it"
-                        } else {
-                            "kit or a library that lists it"
-                        };
-                        let who = if is_lib { "a library" } else { "a unit" };
-                        out.push(Finding::new(
-                            "library",
-                            &path,
-                            format!("{who} may depend by path only on {allowed}, not {raw:?}"),
-                        ));
-                    }
-                }
+            for raw in &paths.deps {
+                check_dep_entry(
+                    &path,
+                    pkg,
+                    is_lib,
+                    &dir,
+                    raw,
+                    (libs, &parsed),
+                    (Some(dep_set), out),
+                );
             }
-            for raw in other {
+            for raw in &paths.overrides {
+                check_dep_entry(&path, pkg, is_lib, &dir, raw, (libs, &parsed), (None, out));
+            }
+            for raw in &paths.other {
                 if is_lib {
-                    let allowed = resolve_repo_path(&dir, &raw, true).is_some_and(|parts| {
+                    let allowed = resolve_repo_path(&dir, raw, true).is_some_and(|parts| {
                         (parts.first().map(String::as_str) == Some("libs")
                             && parts.get(1).map(String::as_str) == Some(pkg))
                             || parts.first().map(String::as_str) == Some("contracts")
@@ -442,7 +524,7 @@ pub(crate) fn check<'a>(
                             format!("a library manifest may not read {raw:?}"),
                         ));
                     }
-                } else if let Some(parts) = resolve_repo_path(&dir, &raw, true)
+                } else if let Some(parts) = resolve_repo_path(&dir, raw, true)
                     && parts.first().map(String::as_str) == Some("libs")
                 {
                     out.push(Finding::new(

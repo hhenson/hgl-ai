@@ -273,6 +273,121 @@ fn library_rejects_cycles_in_users() {
         ]
     );
     assert!(report.findings()[0].message.contains("cycle"));
+
+    // Overlapping sub-cycle (a -> b, b -> c,d, c -> b, d -> a) must terminate and report.
+    let mut overlap = lib_files(
+        "a",
+        "\"b\"",
+        "[package]\n[workspace]\n[dependencies]\nd = { path = \"../../libs/d\" }\n",
+    );
+    overlap.extend(lib_files(
+        "b",
+        "\"c\", \"d\"",
+        "[package]\n[workspace]\n[dependencies]\na = { path = \"../../libs/a\" }\nc = { path = \"../../libs/c\" }\n",
+    ));
+    overlap.extend(lib_files(
+        "c",
+        "\"b\"",
+        "[package]\n[workspace]\n[dependencies]\nb = { path = \"../../libs/b\" }\n",
+    ));
+    overlap.extend(lib_files(
+        "d",
+        "\"a\"",
+        "[package]\n[workspace]\n[dependencies]\nb = { path = \"../../libs/b\" }\n",
+    ));
+    let report = check(overlap);
+    let cycle_files: Vec<_> = report
+        .findings()
+        .iter()
+        .filter(|f| f.rule == "library" && f.message.contains("cycle"))
+        .map(|f| f.file.as_str())
+        .collect();
+    assert_eq!(
+        cycle_files,
+        [
+            "libs/a/lib.toml",
+            "libs/b/lib.toml",
+            "libs/c/lib.toml",
+            "libs/d/lib.toml",
+        ]
+    );
+}
+
+#[test]
+fn library_requires_manifest_and_lock_and_rejects_invalid_caller_manifests() {
+    // Missing Cargo.toml and Cargo.lock on a library with valid lib.toml/recipe/tests.
+    let mut files = lib_files("recipe", "", "[package]\n[workspace]\n");
+    files.retain(|(p, _)| p != "libs/recipe/Cargo.toml" && p != "libs/recipe/Cargo.lock");
+    let report = check(files);
+    assert_eq!(
+        findings(&report),
+        [
+            ("library", "libs/recipe/Cargo.toml", false),
+            ("lock-source", "libs/recipe/Cargo.lock", false),
+        ]
+    );
+
+    // Invalid Cargo.toml in kit, unit, and library all report `library`.
+    let mut files = lib_files("recipe", "", "[package\n");
+    files.extend(unit_files("builder", "[package\n"));
+    files.push(("kit/Cargo.toml".into(), "[package\n".into()));
+    files.push(("kit/Cargo.lock".into(), lock(&[("serde", "1.0.200")])));
+    let report = check(files);
+    assert_eq!(
+        findings(&report),
+        [
+            ("library", "kit/Cargo.toml", false),
+            ("library", "units/builder/Cargo.toml", false),
+            ("library", "libs/recipe/Cargo.toml", false),
+        ]
+    );
+}
+
+#[test]
+fn patch_and_unused_workspace_deps_do_not_satisfy_users_while_inherited_deps_do() {
+    // `[patch.crates-io]` alone does not satisfy a `lib.toml` user entry.
+    let mut files = lib_files("recipe", "\"builder\"", "[package]\n[workspace]\n");
+    files.extend(unit_files(
+        "builder",
+        "[package]\n[workspace]\n[patch.crates-io]\nr = { path = \"../../libs/recipe\" }\n",
+    ));
+    let report = check(files);
+    assert_eq!(
+        findings(&report),
+        [("library", "libs/recipe/lib.toml", false)]
+    );
+
+    // Unused `[workspace.dependencies]` entry alone does not satisfy a `lib.toml` user entry.
+    let mut files = lib_files("recipe", "\"builder\"", "[package]\n[workspace]\n");
+    files.extend(unit_files(
+        "builder",
+        "[package]\n[workspace.dependencies]\nr = { path = \"../../libs/recipe\" }\n",
+    ));
+    let report = check(files);
+    assert_eq!(
+        findings(&report),
+        [("library", "libs/recipe/lib.toml", false)]
+    );
+
+    // Inheriting `[workspace.dependencies]` via `workspace = true` satisfies both directions.
+    let mut files = lib_files("recipe", "\"builder\"", "[package]\n[workspace]\n");
+    files.extend(unit_files(
+        "builder",
+        "[package]\n[workspace.dependencies]\nr = { path = \"../../libs/recipe\" }\n[dependencies]\nr = { workspace = true }\n",
+    ));
+    assert_eq!(findings(&check(files)), []);
+
+    // Unlisted library in `[patch.crates-io]` is still refused on the forward check.
+    let mut files = lib_files("recipe", "", "[package]\n[workspace]\n");
+    files.extend(unit_files(
+        "builder",
+        "[package]\n[workspace]\n[patch.crates-io]\nr = { path = \"../../libs/recipe\" }\n",
+    ));
+    let report = check(files);
+    assert_eq!(
+        findings(&report),
+        [("library", "units/builder/Cargo.toml", false)]
+    );
 }
 
 #[test]

@@ -1477,4 +1477,24 @@ fn a_batch_member_may_update_only_its_own_entry_in_a_providers_lib_toml() {
     repo.git(&["checkout", "-q", "-B", "change", "main"]);
     repo.merge_member(23);
     assert_output(repo.check("change", &["--base", "main"]), 3, &["one-area"]);
+
+    // Changing the executable bit on provider lib.toml is refused for ordinary changes and batches.
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.write("units/tree/src/lib.rs", "d\n");
+    repo.write("libs/recipe/lib.toml", after);
+    repo.stage();
+    repo.git(&["update-index", "--chmod=+x", "libs/recipe/lib.toml"]);
+    repo.git(&["commit", "-qm", "chmod"]);
+    assert_output(repo.check("change", &["--base", "main"]), 3, &["one-area"]);
+
+    let chmod_head = repo.rev("HEAD");
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "-qm",
+        &format!("Batch: merge #24 at {chmod_head}"),
+        &chmod_head,
+    ]);
+    assert_output(repo.check("change", &["--base", "main"]), 3, &["one-area"]);
 }

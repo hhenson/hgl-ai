@@ -1137,9 +1137,13 @@ fn cargo_manifest_paths(text: &str) -> Vec<String> {
     let Ok(doc) = text.parse::<toml::Table>() else {
         return Vec::new();
     };
-    let (mut deps, other) = crate::libs::manifest_paths(&doc);
-    deps.extend(other);
-    deps
+    let paths = crate::libs::manifest_paths(&doc);
+    paths
+        .deps
+        .into_iter()
+        .chain(paths.overrides)
+        .chain(paths.other)
+        .collect()
 }
 
 fn closing_delimiter(open: u8) -> u8 {
@@ -6194,7 +6198,7 @@ pub fn check(input: &Input) -> Result<Report> {
     if tracked.contains("kit/Cargo.toml") {
         locks_of.push("kit/Cargo.lock".into());
     }
-    locks_of.extend(crate::libs::locks_of(&libs, &tracked));
+    locks_of.extend(crate::libs::locks_of(&libs));
     for &unit in &units {
         if tracked.contains(format!("units/{unit}/Cargo.toml").as_str()) {
             locks_of.push(format!("units/{unit}/Cargo.lock"));
@@ -7547,7 +7551,10 @@ mod tests {
         ] {
             let mut mem = with_unit_reads(None);
             set(&mut mem, file, body);
-            let found = findings(mem);
+            let found: Vec<_> = findings(mem)
+                .into_iter()
+                .filter(|f| f.0 == "unit-read")
+                .collect();
             assert_eq!(found.len(), 1, "{file}: {body} -> {found:?}");
             assert_eq!(found[0].0, "unit-read", "{found:?}");
             assert_eq!(found[0].1, file, "{found:?}");
@@ -7645,9 +7652,11 @@ mod tests {
         ] {
             let mut mem = with_unit_reads(None);
             set(&mut mem, file, body);
-            let found = findings(mem);
+            let found: Vec<_> = findings(mem)
+                .into_iter()
+                .filter(|f| f.0 == "unit-read")
+                .collect();
             assert_eq!(found.len(), 1, "{file}: {found:?}");
-            assert_eq!(found[0].0, "unit-read", "{found:?}");
             assert_eq!(found[0].1, file, "{found:?}");
             assert!(found[0].2.contains(needle), "{found:?}");
         }
@@ -7708,9 +7717,19 @@ mod tests {
         set(
             &mut declared,
             "units/tree/Cargo.toml",
+            "[package]\n[[test]]\nname = \"x\"\npath = \"../cap/tests/x.rs\"\n",
+        );
+        assert_eq!(judged(declared.clone()), []);
+        // A declared file read still does not permit a Cargo dependency on another unit (V4).
+        set(
+            &mut declared,
+            "units/tree/Cargo.toml",
             "[package]\n[build_dependencies]\ncap = { path = \"../cap\" }\n",
         );
-        assert_eq!(judged(declared), []);
+        assert_eq!(
+            judged(declared),
+            [("library", "units/tree/Cargo.toml".into())]
+        );
     }
 
     #[test]

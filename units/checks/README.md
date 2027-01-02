@@ -75,7 +75,7 @@ judges the rest. A base that is named and not found is exit 1.
 with, and its `name` to its directory. A new field of the schema needs no code here.
 
 `lib-toml` holds each `libs/<name>/lib.toml` to the schema of `file.lib.v1` that the program was built with, and checks its reader rules (`name` equals the directory, is no reserved target name and collides with no unit, and `users` lists neither the library itself nor any name twice).
-Each library also keeps a `recipe.toml`, a `tests.toml`, and (when it has a `Cargo.toml`) a `Cargo.lock`, judged by the same `recipe`, `tests`, `lock-source` and `lock-lag` rules as a unit.
+Each library also keeps a `Cargo.toml`, a `Cargo.lock`, a `recipe.toml` and a `tests.toml`, judged by the same `recipe`, `tests`, `lock-source` and `lock-lag` rules as a unit.
 
 `library` holds each `libs/<name>/lib.toml`'s `users` list and the manifests equal (V4, hgl-ai#8458): every listed user exists under `units/` or `libs/` and depends on `libs/<name>` by path in its `Cargo.toml`, every path dependency on a library is listed in that library's `lib.toml`, library `users` form no cycle, `kit` depends on no library, and a library depends by path only on libraries that list it.
 
@@ -172,7 +172,7 @@ A change to `kit/Cargo.toml` or
 `kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
 is a regular file before and after, and
 nothing else changes.
-A change of a unit or a library may also add or remove its own name in `users` of one or more `libs/<name>/lib.toml` files (regular files before and after), and touch nothing else in those libraries (hgl-ai#8559, hgl-ai#8564).
+A change of a unit or a library may also add or remove its own name in `users` of one or more `libs/<name>/lib.toml` files (regular files before and after, keeping mode, comments and all other text unchanged), and touch nothing else in those libraries (hgl-ai#8559, hgl-ai#8564).
 No other change crosses areas, also not one that adds this unit's
 manifest.
 The pin of a submodule is a path of its area, also where `.gitmodules` says to ignore it.
@@ -420,9 +420,10 @@ holds every area of the diff, a rename by both its paths and a deletion by its o
 
 | Exit | `areas` | Run |
 | --- | --- | --- |
-| 0 | one of `kit`, `contracts` or a served `units/<unit>` | that target |
+| 0 | one of `kit`, `contracts`, a served `units/<unit>` or a served `libs/<lib>` | that target; a library gates its users transitively once hgl-ai#8459 has landed |
+| 0 | a served `units/<unit>` or `libs/<lib>` and one or more served `libs/<provider>` (own-name edit in `lib.toml`) | the user and each touched library, following each library's users transitively (hgl-ai#8559, hgl-ai#8564, hgl-ai#8459) |
 | 0 | `kit` and one or more served `units/<unit>` | `kit`: its dependencies with those units' locks |
-| 0 | none, any with `other`, or a unit that is not served | nothing |
+| 0 | none, any with `other`, or a unit or library that is not served | nothing |
 | 1, 3 or another | whatever it holds | nothing |
 
 - *Served* is the caller's own policy, read from trusted main. A unit that the change
