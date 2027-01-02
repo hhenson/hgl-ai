@@ -711,3 +711,198 @@ fn a_revert_cannot_change_settings_that_need_a_lander_answer() {
         assert!(err.to_string().contains("active lander"), "{field}: {err}");
     }
 }
+
+#[tokio::test]
+async fn compile_ahead_can_be_stopped_without_the_lander() {
+    let entry = json!({
+        "at_once":1,"length":1,"keep_seconds":60,"timeout_seconds":60,"checks":true
+    });
+    let other_entry = json!({
+        "at_once":2,"length":4,"keep_seconds":120,"timeout_seconds":300,"checks":false
+    });
+
+    // Clearing what was never set adds no section. Setting explicit "off" from an empty
+    // section works without the lander, for operator and tapped owner alone.
+    let (_, ctx) = fixture();
+    let key = "lander.compile_ahead.demo";
+    let base = ok(&ctx, &set("base", "tasks_in_hand", json!(2))).await;
+    let absent = ok(&ctx, &set("absent", key, Value::Null)).await;
+    assert_eq!(absent["state"], "unchanged");
+    assert!(current(&ctx).await.get("lander").is_none());
+
+    refuse(&ctx, &controller(set("controller", key, json!("off")))).await;
+    let untapped = message(
+        "owner",
+        "untapped",
+        json!({"key":key,"value":"off","by":"owner","reason":"stop"}),
+    );
+    refuse(&ctx, &untapped).await;
+
+    ok(&ctx, &set("stop-demo", key, json!("off"))).await;
+    assert_eq!(
+        current(&ctx).await["lander"]["compile_ahead"]["demo"],
+        "off"
+    );
+    ok(
+        &ctx,
+        &tapped(set("stop-dotted", "lander.compile_ahead.a.b", json!("off"))),
+    )
+    .await;
+    assert_eq!(
+        current(&ctx).await["lander"]["compile_ahead"],
+        json!({"demo":"off","a.b":"off"})
+    );
+
+    // Removing explicit "off" exposes the service default, so it needs the lander.
+    for m in [
+        set("clear-off", key, Value::Null),
+        revert("revert-to-empty", &base["revision"]),
+    ] {
+        let reply = Rules.request(&ctx, &m).await;
+        assert_eq!(reply.state, State::Refused);
+        let reason = reply.reason.unwrap();
+        assert!(reason.contains("active lander"), "{reason}");
+    }
+    // Setting an enabled entry needs the lander; malformed values and bad keys are refused.
+    let mut extra = entry.clone();
+    extra["extra"] = json!(true);
+    for (id, k, value, why) in [
+        ("enable", key, entry.clone(), "active lander"),
+        ("extra", key, extra, "unknown field"),
+        ("partial", key, json!({"at_once":2}), "compile_ahead"),
+        ("invalid", key, json!("on"), "compile_ahead"),
+        (
+            "bad-repo",
+            "lander.compile_ahead.a=b",
+            json!("off"),
+            "invalid repository in lander.compile_ahead",
+        ),
+        (
+            "whole-map",
+            "lander.compile_ahead",
+            json!({"demo":"off"}),
+            "use lander.batch.REPO",
+        ),
+    ] {
+        let reply = Rules.request(&ctx, &set(id, k, value)).await;
+        assert_eq!(reply.state, State::Refused, "{id}");
+        let reason = reply.reason.unwrap();
+        assert!(reason.contains(why), "{id}: {reason}");
+    }
+
+    // Reverting only demo's compile_ahead from enabled to explicit "off" succeeds with no
+    // lander running, keeping other guarded entries intact.
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let rev_off_doc = json!({"lander":{
+        "train_repositories":{"demo":true,"other":true},
+        "compile_ahead":{"demo":"off","other":other_entry},
+        "group_proof":{"demo":"full"}
+    }});
+    let rev_on_doc = json!({"lander":{
+        "train_repositories":{"demo":true,"other":true},
+        "compile_ahead":{"demo":entry,"other":other_entry},
+        "group_proof":{"demo":"full"}
+    }});
+    let rev_off = h.doc_create(RULES, rev_off_doc.clone()).await.unwrap();
+    let rev_on = h
+        .doc_update(RULES, rev_on_doc.clone(), rev_off)
+        .await
+        .unwrap();
+    ok(&ctx, &revert("revert-off", &json!(rev_off))).await;
+    assert_eq!(current(&ctx).await, rev_off_doc);
+
+    // Reverting back to enabled is still refused without the lander.
+    let reply = Rules
+        .request(&ctx, &revert("revert-on", &json!(rev_on)))
+        .await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("active lander"));
+
+    // Stopping via individual key and whole-section replacement from an enabled entry both work.
+    let (_, ctx) = fixture();
+    ctx.hub.doc_create(RULES, rev_on_doc.clone()).await.unwrap();
+    ok(&ctx, &set("key-stop", key, json!("off"))).await;
+    assert_eq!(current(&ctx).await, rev_off_doc);
+
+    let (_, ctx) = fixture();
+    ctx.hub.doc_create(RULES, rev_on_doc.clone()).await.unwrap();
+    ok(
+        &ctx,
+        &set("section-stop", "lander", rev_off_doc["lander"].clone()),
+    )
+    .await;
+    assert_eq!(current(&ctx).await, rev_off_doc);
+
+    // Stopping compile_ahead stays writable even over a stored train/group_proof fault.
+    let (_, ctx) = fixture();
+    let broken = json!({"lander":{
+        "train_repositories":{"demo":false},
+        "compile_ahead":{"demo":entry},
+        "group_proof":{"demo":"compile"}
+    }});
+    ctx.hub.doc_create(RULES, broken).await.unwrap();
+    ok(&ctx, &set("stop-during-fault", key, json!("off"))).await;
+    assert_eq!(
+        current(&ctx).await["lander"]["compile_ahead"]["demo"],
+        "off"
+    );
+
+    // Mixed edits remain refused: dropping another repo or changing train_repositories/group_proof.
+    let (_, ctx) = fixture();
+    ctx.hub.doc_create(RULES, rev_on_doc.clone()).await.unwrap();
+    for (id, value) in [
+        (
+            "drop-other",
+            json!({
+                "train_repositories":{"demo":true,"other":true},
+                "compile_ahead":{"demo":"off"},
+                "group_proof":{"demo":"full"}
+            }),
+        ),
+        (
+            "mix-train",
+            json!({
+                "train_repositories":{"demo":false,"other":true},
+                "compile_ahead":{"demo":"off","other":other_entry},
+                "group_proof":{"demo":"full"}
+            }),
+        ),
+        (
+            "mix-proof",
+            json!({
+                "train_repositories":{"demo":true,"other":true},
+                "compile_ahead":{"demo":"off","other":other_entry},
+                "group_proof":{"demo":"compile"}
+            }),
+        ),
+    ] {
+        let reply = Rules.request(&ctx, &set(id, "lander", value)).await;
+        assert_eq!(reply.state, State::Refused, "{id}");
+        assert!(reply.reason.unwrap().contains("active lander"), "{id}");
+    }
+
+    // A revert that stops compile_ahead AND widens flow still asks the active lander.
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let mut wider_off = rev_off_doc;
+    wider_off["flow"] = wide();
+    let rev_wider = h.doc_create(RULES, wider_off).await.unwrap();
+    h.doc_update(RULES, rev_on_doc, rev_wider).await.unwrap();
+    let conflict = Reply::value(json!({
+        "scope":["demo","hgl-a"],
+        "repositories":[
+            result("demo", "resolved", "stopped"),
+            result("hgl-a", "introduced", "conflict")
+        ]
+    }));
+    let (refused, _) = checked(
+        &bus,
+        &ctx,
+        &revert("mixed-flow", &json!(rev_wider)),
+        conflict,
+    )
+    .await;
+    assert_eq!(refused.state, State::Refused);
+    assert!(refused.reason.unwrap().contains("for hgl-a: conflict"));
+}
