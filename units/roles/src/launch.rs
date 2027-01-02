@@ -101,11 +101,11 @@ pub async fn request(
     answered(cmd, program, words, stop).await
 }
 
-/// `hgl-ai tree list --json`: the row of each tree of this host.
+/// `hgl-ai tree list --no-size --json`: the row of each tree of this host.
 pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
     let words = ["tree", "list"];
     let mut cmd = command(env, "hgl-ai")?;
-    cmd.args(words).arg("--json");
+    cmd.args(words).args(["--no-size", "--json"]);
     answered(cmd, "hgl-ai", &words, stop).await
 }
 
@@ -907,6 +907,22 @@ pub async fn run_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_authors_kimi_prompt_uses_the_adaptors_limit() {
+        let host = crate::limits::HostFile::new();
+        let mut v = crate::job::example("assign");
+        v["binding"]["runtime"] = json!("kimi");
+        let job = Job::parse(&v).unwrap();
+        check_prompt_size(&host.env, &job, &"x".repeat(100 * 1024)).unwrap();
+        let why = check_prompt_size(&host.env, &job, &"x".repeat(100 * 1024 + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("too large for kimi") && why.contains("102400 bytes"),
+            "{why}"
+        );
+    }
 
     #[test]
     fn only_a_lost_make_reply_requires_release_after_failure() {

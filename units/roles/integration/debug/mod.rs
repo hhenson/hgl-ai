@@ -356,6 +356,10 @@ fn what_a_killed_turn_left_is_pushed_by_the_owed_round_end() {
         }
         let r = f.turn(&owed_alone());
         assert_eq!(r["outcome"], "clean", "{refused:?}: {r}");
+        if refused.is_some() {
+            let calls = fs::read_to_string(f.root.join("tree-lists")).unwrap();
+            assert_eq!(calls, "tree list --no-size --json\n");
+        }
         let head = f.tried();
         assert_ne!(head, f.head());
         let mut paid = f.paid(&head);
