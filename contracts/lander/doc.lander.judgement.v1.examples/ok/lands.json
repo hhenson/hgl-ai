@@ -1,0 +1,26 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "issue": 12,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "serial": 7,
+  "judged": {
+    "through": 101,
+    "rules": 17,
+    "settings": "[github.gate.demo]\nowner_bar = false\n",
+    "main": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "answer": "lands",
+  "ask": {"request": "land-40-3", "place": 1, "of": 2},
+  "wrote": null,
+  "lines": [
+    {"name": "pull request", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "receipt", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "sign-off", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "findings", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "gate", "status": "holds", "needed": {"join": false, "land": true}, "record": "linux-x86_64 pass 20270102-090000-a1b2c3", "needs": []},
+    {"name": "merges", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "holds", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "batch", "status": "holds", "needed": {"join": true, "land": false}, "record": "land singly", "needs": []}
+  ]
+}

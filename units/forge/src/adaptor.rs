@@ -423,8 +423,7 @@ impl Receiver {
         stop: impl Future<Output = ()>,
     ) -> anyhow::Result<()> {
         let mut stop = std::pin::pin!(stop);
-        let hub = Arc::new(later::LaterHub::standby(ingress.clone()));
-        let standby = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub);
+        let standby = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone());
         let bind = async || TcpListener::bind(address).await;
         let bound = standby::bound(&ingress, standby, bind, stop.as_mut()).await?;
         let Some(listener) = bound else {
