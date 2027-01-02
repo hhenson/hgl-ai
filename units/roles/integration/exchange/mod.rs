@@ -20,21 +20,16 @@ fn copy(from: &Path, to: &Path) {
 #[test]
 fn a_turn_hands_in_after_the_staged_program_was_exchanged() {
     let f = Fixture::new();
-    // An install of the real front and of roles, which the fixture's `hgl-ai` hands over to.
-    let install = f.root.join("install");
-    let staged = install.join("units/roles/bin/hgl-ai-roles");
-    copy(&built("cli", "hgl-ai"), &install.join("bin/hgl-ai"));
+    // The fixture's `hgl-ai` starts the client that the turn names, as the front does
+    // (hgl-ai#8575), and the staged one where none is named.
+    let staged = f.root.join("staged/hgl-ai-roles");
     copy(&program(), &staged);
-    fs::write(
-        install.join("units/roles/unit.toml"),
-        include_str!("../../unit.toml"),
-    )
-    .unwrap();
     let front = f.root.join("bin/hgl-ai");
     let text = fs::read_to_string(&front).unwrap();
-    let real = text.replace(r#"exec roles "$@""#, r#"exec install/bin/hgl-ai "$@""#);
-    assert_ne!(real, text);
-    fs::write(&front, real).unwrap();
+    let client = r#"exec "${HGL_AI_ROLES_CLIENT:-staged/hgl-ai-roles}" "$@""#;
+    let named = text.replace(r#"exec roles "$@""#, client);
+    assert_ne!(named, text);
+    fs::write(&front, named).unwrap();
     script(&f.root.join("later"), LATER);
     script(
         &f.root.join("bin/seat-claude"),
@@ -42,7 +37,7 @@ fn a_turn_hands_in_after_the_staged_program_was_exchanged() {
 if [ "$1" = where ]; then exec location/program "$@"; fi
 cat >prompt
 echo change >>"$9/file"
-staged=install/units/roles/bin/hgl-ai-roles
+staged=staged/hgl-ai-roles
 mv later $staged
 if $staged direct >refused; then exit 1; fi
 echo "$HGL_AI_ROLES_CLIENT" >client

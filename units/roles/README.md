@@ -753,17 +753,18 @@ serves a turn goes on with the program it was started from, and the commands in 
 from that program too. Before all else roles opens its own file. macOS has that by its path
 alone: where another program took the place since the start, roles starts that one in its
 stead. For the run it copies the file into a directory of the turn in `TMPDIR`, which the run
-can read and not write, and names the copy in `HGL_AI_ROLES_CLIENT`. `hgl-ai` starts that for
-the groups of this unit (units/cli/README.md). The directory goes when the run ends. A role
+can read and not write, and names the copy in `HGL_AI_ROLES_CLIENT`. The front, `hgl-ai` of
+unit `cli`, starts that for the groups of this unit. The directory goes when the run ends. A role
 that is killed leaves it, as it does its other temporary files. The next turn has the new
 program.
 
-Where the copy cannot be made or started, as with a `TMPDIR` mounted `noexec`, or `hgl-ai` is
-from before this, the turn has the staged client. A command of a later program then reaches
-the earlier one. The endpoint takes a request with members that it does not know if those that
-it needs are there, and leaves the others out of account.
+Where the copy cannot be made or started, as with a `TMPDIR` mounted `noexec`, or the front
+does not know that name yet, the turn has the staged client. A command of a later program then
+reaches the earlier one. The endpoint takes a request with members that it does not know if
+those that it needs are there, and leaves the others out of account.
 
-So stage the `cli` with this first. A turn that began with a roles from before this is not
+So a turn is left alone only once the front on the host starts the named client. Stage such a
+`cli` before the next exchange of roles. A turn that began with a roles from before this is not
 helped: exchange that one while no turn runs.
 
 ## Proposing an issue

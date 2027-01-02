@@ -8,7 +8,6 @@ mod support;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -31,10 +30,7 @@ fn binary() -> PathBuf {
 
 fn cli(root: &Path) -> Command {
     let mut command = Command::new(binary());
-    command
-        .env("HGL_AI_ROOT", root)
-        .env_remove("HGL_AI_CONFIG")
-        .env_remove("HGL_AI_ROLES_CLIENT");
+    command.env("HGL_AI_ROOT", root).env_remove("HGL_AI_CONFIG");
     command
 }
 
@@ -80,42 +76,6 @@ fn managed_worker_dispatch_preserves_the_seat_wrapper() {
         output.stderr,
         b"Only status and log are available on this seat\n"
     );
-}
-
-#[test]
-fn a_turn_s_client_serves_its_unit_and_only_a_failed_start_falls_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    script(&install(root, "roles", &["note"]), "echo installed");
-    script(&install(root, "forge", &["issues"]), "echo forge");
-    let client = root.join("client");
-    script(&client, r#"echo "client $*"; exit 7"#);
-    let run = |args: &[&str]| {
-        let mut command = cli(root);
-        let output = command.env("HGL_AI_ROLES_CLIENT", &client).args(args);
-        let output = output.output().unwrap();
-        let text = |bytes| String::from_utf8(bytes).unwrap();
-        (
-            output.status.code(),
-            text(output.stdout),
-            text(output.stderr),
-        )
-    };
-    // As the front reads the words, also after a `--`. The client's failure is its own.
-    for args in [&["--json", "note", "send"][..], &["--", "note", "send"]] {
-        let said = format!("client {}\n", args.join(" "));
-        assert_eq!(run(args), (Some(7), said, "".into()));
-    }
-    assert_eq!(run(&["issues"]), (Some(0), "forge\n".into(), "".into()));
-    let falls_back = || {
-        let (code, out, err) = run(&["note"]);
-        assert_eq!((code, out.as_str()), (Some(0), "installed\n"));
-        assert!(err.contains("cannot run the serving roles client"), "{err}");
-    };
-    fs::set_permissions(&client, fs::Permissions::from_mode(0o600)).unwrap();
-    falls_back();
-    fs::remove_file(&client).unwrap();
-    falls_back();
 }
 
 #[test]
