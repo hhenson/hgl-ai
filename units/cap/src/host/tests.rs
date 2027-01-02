@@ -1661,9 +1661,10 @@ fn a_share_holds_its_residency_and_expects_the_rest_of_its_expectation() {
     );
 }
 
-/// Moved from builder (`units/builder/src/driver/capacity.rs`): running shares hold back
-/// `growth_percent` of total remaining growth and at least `growth_largest_percent` of
-/// the largest single growth.
+// Moved from builder (`units/builder/src/driver/capacity.rs`): running shares hold back
+// `growth_percent` of total remaining growth and at least `growth_largest_percent` of
+// the largest single growth.
+// new-copy: exception: ported Growth test from builder::driver::capacity before builder drops its pool (C4)
 #[test]
 fn running_shares_hold_back_a_share_of_their_growth_and_at_least_the_largest() {
     let held = |steps: &[u64], percent| {

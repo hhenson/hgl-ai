@@ -150,19 +150,20 @@ fn cap_health_reports_match_health_v1_schema() {
          census_retries = 5\n",
     )
     .unwrap();
+    let ready_linux = || SandboxProbe::Linux {
+        arch: "x86_64",
+        landlock_abi: Ok(6),
+        seccomp_arch: true,
+        seccomp_status: Some((2, Some(1))),
+        seccomp_install: SyscallProbe::ReachedKernel,
+        sockets_kernel: Ok(()),
+        sockets_listener: SyscallProbe::ReachedKernel,
+        sockets_unix: Ok(()),
+    };
     let valid_linux = report(&evaluate(
         check_settings(Some(&host_file)),
         MethodProbe::ScopeUnconfirmed,
-        SandboxProbe::Linux {
-            arch: "x86_64",
-            landlock_abi: Ok(6),
-            seccomp_arch: true,
-            seccomp_status: Some((2, Some(1))),
-            seccomp_install: SyscallProbe::ReachedKernel,
-            sockets_kernel: Ok(()),
-            sockets_listener: SyscallProbe::ReachedKernel,
-            sockets_unix: Ok(()),
-        },
+        ready_linux(),
     ));
     let errors = contracts.check("health.v1", &valid_linux);
     assert!(errors.is_empty(), "{errors:?}: {valid_linux}");
@@ -212,16 +213,7 @@ fn cap_health_reports_match_health_v1_schema() {
     let linux_profile = report(&evaluate_for_profile(
         check_settings(Some(&host_file)),
         MethodProbe::ScopeUnconfirmed,
-        SandboxProbe::Linux {
-            arch: "x86_64",
-            landlock_abi: Ok(6),
-            seccomp_arch: true,
-            seccomp_status: Some((2, Some(1))),
-            seccomp_install: SyscallProbe::ReachedKernel,
-            sockets_kernel: Ok(()),
-            sockets_listener: SyscallProbe::ReachedKernel,
-            sockets_unix: Ok(()),
-        },
+        ready_linux(),
         Some(Profile::Source),
     ));
     let errors = contracts.check("health.v1", &linux_profile);
@@ -260,16 +252,7 @@ fn cap_health_reports_match_health_v1_schema() {
     let with_shares = report(&evaluate_with_shares(
         check_settings(Some(&host_file)),
         MethodProbe::ScopeUnconfirmed,
-        SandboxProbe::Linux {
-            arch: "x86_64",
-            landlock_abi: Ok(6),
-            seccomp_arch: true,
-            seccomp_status: Some((2, Some(1))),
-            seccomp_install: SyscallProbe::ReachedKernel,
-            sockets_kernel: Ok(()),
-            sockets_listener: SyscallProbe::ReachedKernel,
-            sockets_unix: Ok(()),
-        },
+        ready_linux(),
         SharesProbe::Active {
             count: "size",
             running: 1,
