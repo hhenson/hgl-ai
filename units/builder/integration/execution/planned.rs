@@ -141,8 +141,17 @@ impl Executor for FailGit {
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
         self.inner.settle(dir)
     }
+    fn settle_for(&self, dir: Option<&str>, key: Option<&str>) -> Result<(), HostError> {
+        self.inner.settle_for(dir, key)
+    }
     fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
         self.inner.settle_outside(others)
+    }
+    fn settle_outside_for(&self, others: &[String], key: Option<&str>) -> Result<(), HostError> {
+        self.inner.settle_outside_for(others, key)
+    }
+    fn has_kept(&self, nonce: &str) -> bool {
+        self.inner.has_kept(nonce)
     }
     fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
         self.inner.clean_all(keep)

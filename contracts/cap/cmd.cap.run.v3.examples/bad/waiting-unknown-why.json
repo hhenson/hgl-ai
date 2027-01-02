@@ -1,0 +1,30 @@
+{
+  "args": [
+    "8G",
+    "--",
+    "make"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "waiting",
+      "why": "disk",
+      "ask": 4294967296,
+      "counted": 0,
+      "total": 429496729600,
+      "available": 68719476736,
+      "ahead": 0,
+      "waited_ms": 1000
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "admitted": true,
+    "waited_ms": 1500,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}
