@@ -1,5 +1,7 @@
 //! A note of a kind that roles does not know (hgl-ai#8585). No turn can act on it. It ends
 //! with that reason in its result and not as a crash, and the bridge settles the note.
+//! The bridge runs a note of the deputy once more after any end but `clean`, so there it is
+//! `clean` with the reason.
 use crate::redact::single_line;
 use serde_json::{Value, json};
 
@@ -19,7 +21,9 @@ pub fn result(request: &Value) -> Option<Value> {
         .filter_map(|n| n["note"]["env"]["kind"].as_str());
     let kind = kinds.find(|kind| !known(kind))?;
     let why = format!("roles does not know a note of the kind {kind}: nothing was done for it");
-    Some(json!({"outcome":"blocked","why":single_line(&why, 512),"messages":[]}))
+    let deputy = request["role"] == crate::deputy::ROLE;
+    let outcome = if deputy { "clean" } else { "blocked" };
+    Some(json!({"outcome":outcome,"why":single_line(&why, 512),"messages":[]}))
 }
 
 #[cfg(test)]
@@ -39,7 +43,14 @@ mod tests {
         let mut controller = with_kind("note.new-thing");
         controller["role"] = json!("controller");
         controller["seat"] = json!({"kind":"control","name":"controller"});
-        for request in [with_kind("note.new-thing"), controller] {
+        let mut deputy = controller.clone();
+        deputy["role"] = json!("deputy");
+        deputy["seat"]["name"] = json!("deputy");
+        for (request, outcome) in [
+            (with_kind("note.new-thing"), "blocked"),
+            (controller, "blocked"),
+            (deputy, "clean"),
+        ] {
             let ctx = Ctx {
                 host_file: None,
                 json: true,
@@ -48,7 +59,7 @@ mod tests {
                 env: Default::default(),
             };
             let result = Roles::default().run(&ctx).unwrap().value;
-            assert_eq!(result["outcome"], "blocked", "{result}");
+            assert_eq!(result["outcome"], outcome, "{result}");
             let why = result["why"].as_str().unwrap();
             assert!(why.contains("note.new-thing"), "{why}");
             assert_eq!(result["messages"], json!([]));

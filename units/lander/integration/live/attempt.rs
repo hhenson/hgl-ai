@@ -10,7 +10,7 @@ pub(super) fn counted(hub: &MemoryHub) -> Vec<Value> {
     counted.unwrap_or_default().into_iter().map(of).collect()
 }
 
-async fn health(fleet: &Fleet, name: &str) -> Result<Value> {
+pub(super) async fn health(fleet: &Fleet, name: &str) -> Result<Value> {
     let health = Draft::new("req.lander.health", json!({}));
     let until = fleet.clock.now() + seconds(300);
     let answer = fleet.hub("operator").request(health, until).await?;

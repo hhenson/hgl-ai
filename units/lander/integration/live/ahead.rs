@@ -1276,7 +1276,11 @@ mod train {
         assert_eq!(members.iter().map(|m| m.pr).collect::<Vec<_>>(), [35, 37]);
         assert_eq!(members[0].main, main);
         assert_eq!(members[1].main, members[0].merge);
-        assert_eq!(std::fs::read_to_string(questions)?, "35\n37\n");
+        // The two are asked side by side, so either can come first.
+        let asked = std::fs::read_to_string(questions)?;
+        let mut asked: Vec<_> = asked.lines().collect();
+        asked.sort_unstable();
+        assert_eq!(asked, ["35", "37"]);
         let refusals = stated(&run.hub, REFUSED);
         assert_eq!(refusals.len(), 3);
         for (event, pr) in refusals.iter().zip([34, 36, 38]) {

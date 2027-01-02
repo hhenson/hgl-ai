@@ -40,7 +40,7 @@ pub struct Work {
     pub prior: BTreeMap<String, u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct History {
     pub last_number: u64,
     pub(crate) written: BTreeMap<u64, Binding>,
@@ -155,7 +155,7 @@ pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
 
 /// The entries of this task's workers, which lie together. Each task in hand asks for
 /// its own, so a walk over all of them costs the square of what is open (#8273).
-fn of_task<'a, T>(
+pub(crate) fn of_task<'a, T>(
     all: &'a BTreeMap<Worker, T>,
     task: &'a Task,
 ) -> impl Iterator<Item = (&'a Worker, &'a T)> {
@@ -197,6 +197,27 @@ impl Snapshot {
         let workers = one.workers.iter().filter(|(w, _)| w.task == *task);
         self.workers
             .extend(workers.map(|(w, h)| (w.clone(), h.clone())));
+    }
+
+    /// The labels of this task and its workers alone: all that its review's claims go
+    /// by of a snapshot.
+    pub(crate) fn alone(&self, task: &Task) -> Self {
+        let labels = self.labels.get_key_value(task);
+        let workers = of_task(&self.workers, task);
+        Self {
+            labels: labels
+                .map(|(t, l)| (t.clone(), l.clone()))
+                .into_iter()
+                .collect(),
+            workers: workers.map(|(w, h)| (w.clone(), h.clone())).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether [`Self::alone`] gives this.
+    pub(crate) fn is_alone(&self, task: &Task, one: &Self) -> bool {
+        self.labels.get(task) == one.labels.get(task)
+            && of_task(&self.workers, task).eq(&one.workers)
     }
 
     fn hold(
@@ -333,7 +354,8 @@ impl Snapshot {
     /// A worker of an earlier lifetime holds nothing of this one. Its bridge
     /// may not have cleared it yet. `again`: this is not the task's first.
     pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>, again: bool) {
-        for (w, h) in self.workers.iter_mut().filter(|(w, _)| w.task == *task) {
+        let own = self.workers.range_mut(task.worker("")..);
+        for (w, h) in own.take_while(|(w, _)| w.task == *task) {
             h.again = again;
             if !h.cleared
                 && prior
