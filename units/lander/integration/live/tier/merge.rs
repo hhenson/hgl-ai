@@ -37,37 +37,65 @@ async fn leaf(ws: &GitWorkspace, file: &str, content: &str) -> Result<String> {
     Ok(tree.trim().to_owned())
 }
 
-async fn sibling(r: &Rig, rename: bool) -> Result<Staged> {
+#[derive(Clone, Copy)]
+enum Sibling {
+    Unrelated,
+    ToContracts,
+    WithinDemo,
+}
+
+async fn subtree(ws: &GitWorkspace, name: &str, child: &str) -> Result<String> {
+    let tree = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("040000 tree {child}\t{name}\n").as_bytes()),
+        )
+        .await?;
+    Ok(tree.trim().to_owned())
+}
+
+async fn sibling(r: &Rig, how: Sibling) -> Result<Staged> {
     let ws = &r.primary;
     let original = leaf(ws, "base.rs", "1\n2\n3\n4\n5\n6\n7\n8\n9\n").await?;
     let edited = leaf(ws, "base.rs", "1\n2\n3\n4\n5\n6\n7\n8\nchanged\n").await?;
-    let base = directory(ws, &r.staged.main, "units", &original).await?;
-    let head = directory(ws, &base, "units", &edited).await?;
-    let main = if rename {
-        directory(ws, &base, "contracts", &original).await?
-    } else {
-        let extra = leaf(ws, "other.rs", "unrelated\n").await?;
-        let tree = ws
-            .run_checked(
-                &["mktree"],
-                None,
-                Some(
-                    format!("040000 tree {extra}\tcontracts\n040000 tree {original}\tunits\n")
+    let demo_original = subtree(ws, "demo", &original).await?;
+    let demo_edited = subtree(ws, "demo", &edited).await?;
+    let base = directory(ws, &r.staged.main, "units", &demo_original).await?;
+    let head = directory(ws, &base, "units", &demo_edited).await?;
+    let main = match how {
+        Sibling::ToContracts => directory(ws, &base, "contracts", &original).await?,
+        Sibling::WithinDemo => {
+            let moved = subtree(ws, "moved", &original).await?;
+            let demo_moved = subtree(ws, "demo", &moved).await?;
+            directory(ws, &base, "units", &demo_moved).await?
+        }
+        Sibling::Unrelated => {
+            let extra = leaf(ws, "other.rs", "unrelated\n").await?;
+            let tree = ws
+                .run_checked(
+                    &["mktree"],
+                    None,
+                    Some(
+                        format!(
+                            "040000 tree {extra}\tcontracts\n040000 tree {demo_original}\tunits\n"
+                        )
                         .as_bytes(),
-                ),
+                    ),
+                )
+                .await?;
+            ws.commit_tree(
+                tree.trim(),
+                &[&base],
+                "unrelated addition",
+                &CommitIdentity {
+                    name: "test".into(),
+                    email: "test@example.invalid".into(),
+                },
+                Time::UNIX_EPOCH,
             )
-            .await?;
-        ws.commit_tree(
-            tree.trim(),
-            &[&base],
-            "unrelated addition",
-            &CommitIdentity {
-                name: "test".into(),
-                email: "test@example.invalid".into(),
-            },
-            Time::UNIX_EPOCH,
-        )
-        .await?
+            .await?
+        }
     };
     ws.run_checked(&["update-ref", MAIN, &main], None, None)
         .await?;
@@ -86,13 +114,13 @@ async fn sibling(r: &Rig, rename: bool) -> Result<Staged> {
             )
             .await
     };
-    assert_eq!(diff(&base, &head).await?, "M\tunits/base.rs\n");
+    assert_eq!(diff(&base, &head).await?, "M\tunits/demo/base.rs\n");
     assert_eq!(
         diff(&main, &stage.merge).await?,
-        if rename {
-            "M\tcontracts/base.rs\n"
-        } else {
-            "M\tunits/base.rs\n"
+        match how {
+            Sibling::ToContracts => "M\tcontracts/base.rs\n",
+            Sibling::WithinDemo => "M\tunits/demo/moved/base.rs\n",
+            Sibling::Unrelated => "M\tunits/demo/base.rs\n",
         }
     );
     Ok(stage)
@@ -108,7 +136,7 @@ async fn assess(r: &Rig, stage: &Staged, scope: &[&str], label: &str) -> Result<
     };
     let mut log = events(target);
     log[1].body["names"] = json!([label]);
-    log[2].body["files"] = json!(["units/base.rs"]);
+    log[2].body["files"] = json!(["units/demo/base.rs"]);
     log[3].body["unresolved"] = json!(0);
     let file = tempfile::NamedTempFile::new()?;
     fs::write(
@@ -140,7 +168,7 @@ tiers.3.review_receipt = true
 #[tokio::test]
 async fn main_renames_the_edited_file_across_the_assignment_boundary() -> Result<()> {
     let r = Rig::new().await?;
-    let stage = sibling(&r, true).await?;
+    let stage = sibling(&r, Sibling::ToContracts).await?;
     for scope in [["units/"], ["contracts/"]] {
         assert!(
             assess(&r, &stage, &scope, "tier-2")
@@ -172,7 +200,7 @@ async fn main_renames_the_edited_file_across_the_assignment_boundary() -> Result
 #[tokio::test]
 async fn unrelated_main_paths_do_not_raise_the_tier_or_expand_scope() -> Result<()> {
     let r = Rig::new().await?;
-    let stage = sibling(&r, false).await?;
+    let stage = sibling(&r, Sibling::Unrelated).await?;
     assert_eq!(
         assess(&r, &stage, &["units/"], "tier-2").await?,
         Assessment {
@@ -187,7 +215,7 @@ async fn unrelated_main_paths_do_not_raise_the_tier_or_expand_scope() -> Result<
 #[tokio::test]
 async fn an_unproved_mirror_merge_cannot_supply_landing_paths() -> Result<()> {
     let r = Rig::new().await?;
-    let stage = sibling(&r, false).await?;
+    let stage = sibling(&r, Sibling::Unrelated).await?;
     let ws = &r.remote.ws;
     let reference = "refs/landing/34";
     let mut previous = stage.merge.clone();
@@ -235,7 +263,7 @@ async fn an_unproved_mirror_merge_cannot_supply_landing_paths() -> Result<()> {
 #[tokio::test]
 async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Result<()> {
     let mut r = Rig::new().await?;
-    r.staged = sibling(&r, false).await?;
+    r.staged = sibling(&r, Sibling::Unrelated).await?;
     let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
     assert!(r.remote.ws.is_ancestor(&base, &r.staged.main).await?);
     let (hub, _) = MemoryHub::scripted();
@@ -246,7 +274,7 @@ async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Resu
     let h = Arc::new(hub.connect("lander"));
     let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    peers.events[2].body["files"] = json!(["units/demo/base.rs"]);
     let mut start = Message::decode(
         include_bytes!(
             "../../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"
@@ -301,7 +329,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
     for (delta, own) in [(false, false), (true, false), (true, true)] {
         let mut r = Rig::new().await?;
         let outside = r.staged.head.clone();
-        r.staged = sibling(&r, false).await?;
+        r.staged = sibling(&r, Sibling::Unrelated).await?;
         let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
         assert_ne!(base, r.staged.main);
         assert!(r.remote.ws.commit_exists(&outside).await?);
@@ -320,7 +348,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
         let h = Arc::new(hub.connect("lander"));
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-        peers.events[2].body["files"] = json!(["units/base.rs"]);
+        peers.events[2].body["files"] = json!(["units/demo/base.rs"]);
         let (index, field) = if delta {
             (5, "review_base")
         } else {
@@ -384,7 +412,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
 async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<()> {
     let mut r = Rig::new().await?;
     let outside = r.staged.head.clone();
-    r.staged = sibling(&r, false).await?;
+    r.staged = sibling(&r, Sibling::Unrelated).await?;
     let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
     let (hub, _) = MemoryHub::scripted();
     let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
@@ -396,7 +424,7 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
     let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
 
-    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    peers.events[2].body["files"] = json!(["units/demo/base.rs"]);
     peers.events[4].body["start_head"] = json!(base);
     let reviewed = |m: &mut Message, main: &str| {
         m.body["main"] = json!(main);
@@ -509,7 +537,7 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
 async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() -> Result<()> {
     let mut r = Rig::new().await?;
     let outside = r.staged.head.clone();
-    r.staged = sibling(&r, false).await?;
+    r.staged = sibling(&r, Sibling::Unrelated).await?;
     let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
     let (hub, _) = MemoryHub::scripted();
     let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
@@ -523,7 +551,7 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
     let h = Arc::new(hub.connect("lander"));
     let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    peers.events[2].body["files"] = json!(["units/demo/base.rs"]);
     // The writer starts at the staged main, so nothing else proves `base`.
 
     let clean = peers.events[5].clone();
@@ -606,7 +634,15 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
         let middle = matches!(case, MiddleAnswers | CurrentAnswers);
         let exact_final = matches!(case, CurrentAnswers);
         let mut r = Rig::new().await?;
-        let old = sibling(&r, rename).await?;
+        let old = sibling(
+            &r,
+            if rename {
+                Sibling::WithinDemo
+            } else {
+                Sibling::Unrelated
+            },
+        )
+        .await?;
         let ws = &r.primary;
         let base = ws.parents_of(&old.head).await?.remove(0);
         let author = CommitIdentity {
@@ -665,16 +701,16 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
         for i in [1, 2, 3, 5] {
             peers.events[i].env.about.as_mut().unwrap().head = Some(old.head.clone());
         }
-        peers.events[2].body["files"] = json!(["units/base.rs"]);
+        peers.events[2].body["files"] = json!(["units/demo/base.rs"]);
         peers.events[4].body["start_head"] = json!(base);
         peers.events[4].body["end_head"] = json!(old.head);
         peers.events[5].body["head"] = json!(old.head);
         peers.events[5].body["main"] = json!(old.main);
         peers.events[5].body["receipt_checkout"]["main"] = json!(old.main);
         let file = if rename {
-            "contracts/base.rs"
+            "units/demo/moved/base.rs"
         } else {
-            "units/base.rs"
+            "units/demo/base.rs"
         };
         for (i, sha) in pushed.iter().enumerate() {
             let mut ready = Message::decode(

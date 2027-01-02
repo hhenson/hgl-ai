@@ -370,7 +370,8 @@ async fn a_gate_is_asked_for_again_once_one_of_its_inputs_can_differ() -> Result
         ("demo", "units/checks/src/a", true),
         ("demo", "units/demo/src/b", true),
         ("demo", "units/builder/plans/hgl-ai/demo/tests.toml", true),
-        ("install", "units/rules/unit.toml", true),
+        // No hardcoded cross-unit reads remain (hgl-ai#8459).
+        ("install", "units/rules/unit.toml", false),
         ("demo", "units/rules/unit.toml", false),
         ("demo", "units/next/src/b", false),
         ("demo", "docs/a", false),

@@ -101,7 +101,7 @@ async fn a_waiver_removes_nothing_but_the_receipt() -> Result<()> {
                 "no receipt left"
             }
             "unknown" => {
-                rows = rows.replace("[]", "['change']");
+                rows = rows.replace("[]", "['units/demo/change']");
                 "no receipt left"
             }
             "finding" => {
