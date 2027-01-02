@@ -2772,6 +2772,9 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 if let Some(reason) = rec["reason"].as_str().filter(|s| !s.is_empty()) {
                     push_unique(&mut reasons, reason.to_owned());
                 }
+                if let Some(waits) = rec["takeover"]["shown"].as_str() {
+                    push_unique(&mut reasons, waits.to_owned());
+                }
                 if let Some(pending) = rec["pending"].as_str().filter(|s| !s.is_empty()) {
                     push_unique(&mut reasons, format!("pending notify {pending}"));
                 }
