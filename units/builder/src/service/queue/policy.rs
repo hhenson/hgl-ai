@@ -8,6 +8,7 @@ impl Held {
         let running = self.running_asks();
         let mut own = None;
         let mut waiting = Vec::new();
+        let mut ahead_counts = BTreeMap::new();
         for (number, what) in order {
             if !matches!(what, For::Slot | For::Tree(_)) {
                 continue;
@@ -18,6 +19,8 @@ impl Held {
             let asked = self.asked(entry, number.to_string());
             if number == n {
                 own = Some(asked.clone());
+            } else if own.is_none() {
+                *ahead_counts.entry(asked.class()).or_insert(0usize) += 1;
             }
             waiting.push(asked);
         }
@@ -42,14 +45,25 @@ impl Held {
                 None,
             );
         }
-        let said = fleet::rank::said(&own, &waiting, &running, &self.ranks, now);
+        let said = self.ranks.said(&own, &waiting, &running, now);
         let mut rule = said.rule;
         let mut details = Vec::new();
-        if !said.ahead.is_empty() {
-            let ahead = said
-                .ahead
-                .iter()
-                .map(|(class, count)| format!("{class} {count}"))
+        if !ahead_counts.is_empty() {
+            let mut emitted = BTreeSet::new();
+            let classes = self.ranks.order().iter().copied().chain([
+                fleet::Class::Gate,
+                fleet::Class::Ready,
+                fleet::Class::Iterate,
+                fleet::Class::Artifact,
+                fleet::Class::Other,
+            ]);
+            let ahead = classes
+                .filter(|class| emitted.insert(*class))
+                .filter_map(|class| {
+                    ahead_counts
+                        .get(&class)
+                        .map(|count| format!("{class} {count}"))
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             details.push(format!("ahead: {ahead}"));

@@ -51,22 +51,29 @@ pub(crate) fn is_gate(rank: &Rank) -> bool {
 /// One build or running ask in the form the fleet's pure ranking functions take. A missing
 /// time sorts last among equals and never ages, as the old optional build-record time did.
 pub(crate) fn asked(id: impl Into<String>, rank: &Rank, repo: &str, joined: bool) -> Asked {
-    let class = if joined || is_gate(rank) {
-        Class::Gate
-    } else {
-        match rank.class.as_str() {
-            "ready" => Class::Ready,
-            "iterate" => Class::Iterate,
-            "artifact" | "release" => Class::Artifact,
-            _ => Class::Other,
-        }
-    };
+    let class = class_of(rank, joined);
     Asked {
         id: id.into(),
         class: Open::Known(class),
-        priority: rank.priority,
+        priority: rank.priority && !is_main(rank),
         repo: Some(repo.to_owned()),
         asked_at: rank.asked.unwrap_or(Time::MAX_UTC),
+    }
+}
+
+/// The class shared by queue ranking and the published offer line.
+pub(crate) fn class_of(rank: &Rank, joined: bool) -> Class {
+    if is_main(rank) {
+        return Class::Other;
+    }
+    if joined || is_gate(rank) {
+        return Class::Gate;
+    }
+    match rank.class.as_str() {
+        "ready" => Class::Ready,
+        "iterate" => Class::Iterate,
+        "artifact" | "release" => Class::Artifact,
+        _ => Class::Other,
     }
 }
 
@@ -89,6 +96,7 @@ pub(crate) struct Place {
 pub(crate) struct Order {
     hosts: Hosts,
     gates_only: bool,
+    aged_zero: bool,
 }
 
 impl std::ops::Deref for Order {
@@ -110,6 +118,7 @@ impl Order {
             return Hosts::read(rules).map(|hosts| Self {
                 hosts,
                 gates_only: false,
+                aged_zero: false,
             });
         }
         let mut effective = json!({"hosts": {
@@ -136,12 +145,48 @@ impl Order {
                 effective["hosts"]["order"] = json!(order);
             }
         }
+        if let Some(hosts) = section.get("queue_wait_minutes") {
+            let hosts = hosts
+                .as_object()
+                .ok_or_else(|| "queue_wait_minutes needs a table by host".to_owned())?;
+            if let Some(value) = hosts.get(host) {
+                let minutes: u32 = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("queue_wait_minutes: {e}"))?;
+                effective["hosts"]["aged_minutes"] = json!(minutes.max(1));
+            }
+        }
+        let aged_zero = section
+            .get("queue_wait_minutes")
+            .and_then(|hosts| hosts.get(host))
+            .is_some_and(|minutes| minutes == 0);
         let hosts = Hosts::read(&effective)?;
-        Ok(Self { hosts, gates_only })
+        Ok(Self {
+            hosts,
+            gates_only,
+            aged_zero,
+        })
     }
 
     pub fn gates_only(&self) -> bool {
         self.gates_only
+    }
+
+    fn rank_time(&self, now: Option<Time>) -> Time {
+        if self.aged_zero {
+            Time::MAX_UTC
+        } else {
+            now.unwrap_or(Time::MIN_UTC)
+        }
+    }
+
+    pub fn said(&self, a: &Asked, waiting: &[Asked], running: &[Asked], now: Time) -> fleet::Said {
+        let mut said =
+            fleet::rank::said(a, waiting, running, &self.hosts, self.rank_time(Some(now)));
+        if self.aged_zero {
+            said.rule = "waited 0 min or more, oldest first".into();
+            said.first_at = (a.asked_at != Time::MAX_UTC).then_some(a.asked_at);
+        }
+        said
     }
 
     pub fn place(
@@ -175,7 +220,7 @@ impl Order {
             };
         }
         let asked = asked(id, rank, repo, gate);
-        let now = now.filter(|_| !main).unwrap_or(Time::MIN_UTC);
+        let now = self.rank_time(now.filter(|_| !main));
         Place {
             main,
             key: PlaceKey::Fleet(fleet::rank::rank(&asked, running, &self.hosts, now)),
@@ -205,6 +250,7 @@ mod tests {
             &[Class::Gate, Class::Ready, Class::Iterate, Class::Artifact]
         );
         assert_eq!(order.aged(), std::time::Duration::from_secs(20 * 60));
+        assert!(!order.aged_zero);
     }
 
     #[test]
@@ -219,6 +265,46 @@ mod tests {
         }
         let empty = Order::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
         assert!(empty.order().is_empty() && empty.gates_only());
+    }
+
+    #[test]
+    fn legacy_wait_minutes_are_per_host_and_zero_ages_immediately() {
+        let section = json!({"queue_wait_minutes":{"a":0,"b":5}});
+        let zero = Order::read(&section, "a").unwrap();
+        assert!(zero.aged_zero);
+        let five = Order::read(&section, "b").unwrap();
+        assert_eq!(five.aged(), std::time::Duration::from_secs(5 * 60));
+        assert!(!five.aged_zero);
+        assert_eq!(
+            Order::read(&section, "c").unwrap().aged(),
+            std::time::Duration::from_secs(60 * 60)
+        );
+
+        let rank = Rank {
+            asked: Some(at() - chrono::Duration::days(1)),
+            ..of("ready")
+        };
+        let asked = asked("old", &rank, "demo", false);
+        let said = zero.said(&asked, std::slice::from_ref(&asked), &[], at());
+        assert_eq!(said.first_at, rank.asked);
+        assert_eq!(said.rule, "waited 0 min or more, oldest first");
+
+        for bad in [
+            json!({"queue_wait_minutes": 1}),
+            json!({"queue_wait_minutes": {"a": -1}}),
+            json!({"queue_wait_minutes": {"a": "5"}}),
+        ] {
+            assert!(Order::read(&bad, "a").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fixed_main_never_uses_task_priority() {
+        let rank = Rank {
+            priority: true,
+            ..of("main")
+        };
+        assert!(!asked("main", &rank, "demo", false).priority);
     }
 
     #[test]

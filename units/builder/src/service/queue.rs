@@ -146,11 +146,7 @@ mod tests {
             let (ready_at, ready_for, ready_rule, ready_deadline) = ready.position(&held, now);
             assert_eq!(
                 (ready_at, ready_for, ready_rule.as_str()),
-                (
-                    1,
-                    For::Slot,
-                    "ready) (ahead: other 1; first by age at 20261218T180100Z"
-                )
+                (1, For::Slot, "ready) (first by age at 20261218T180100Z")
             );
             assert!(ready_deadline.is_some());
             let (main_at, main_for, main_rule, main_deadline) = main.position(&held, now);
@@ -325,20 +321,7 @@ fn valid_offer_id(id: &str) -> bool {
 }
 
 fn offer_class(rank: &Rank, is_gate: bool) -> hgl_ai_kit::fleet::Class {
-    use hgl_ai_kit::fleet::Class;
-    if rank::is_main(rank) {
-        return Class::Other;
-    }
-    if is_gate {
-        return Class::Gate;
-    }
-    match rank.class.as_str() {
-        "gate" => Class::Gate,
-        "ready" => Class::Ready,
-        "iterate" => Class::Iterate,
-        "artifact" | "release" => Class::Artifact,
-        _ => Class::Other,
-    }
+    rank::class_of(rank, is_gate)
 }
 
 /// Positive numbers identify task checkouts. Zero serializes one landed

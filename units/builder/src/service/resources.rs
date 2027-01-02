@@ -196,8 +196,16 @@ impl Following {
             Some(_) => {}
         }
         let (figures, pool_bytes) = now;
+        let hosts = if error.is_none() {
+            rules
+                .get("hosts")
+                .map(|hosts| json!({"hosts": hosts}))
+                .unwrap_or(Value::Null)
+        } else {
+            self.good["hosts"].clone()
+        };
         let before = &self.good["figures"];
-        if *before != figures || self.good["set"] != set {
+        if *before != figures || self.good["set"] != set || self.good["hosts"] != hosts {
             for (name, value) in figures.as_object().into_iter().flatten() {
                 if !before.is_null() && before[name] != *value {
                     tracing::info!(revision, "{name}: {} -> {value}", before[name]);
@@ -217,10 +225,7 @@ impl Following {
         if let Some(last) = &restored {
             self.good["hosts"] = last["hosts"].clone();
         } else if error.is_none() {
-            self.good["hosts"] = rules
-                .get("hosts")
-                .map(|hosts| json!({"hosts": hosts}))
-                .unwrap_or(Value::Null);
+            self.good["hosts"] = hosts;
         }
         self.unknown = applied.unwrap_or_default();
         self.show(h).await;
@@ -383,6 +388,26 @@ impl Following {
             (applied, (active, pool_bytes))
         })
         .await?)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosts_only_rule_changes_update_the_revision_in_force() {
+    let root = tempfile::tempdir().unwrap();
+    let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let h: Bus = Arc::new(memory.connect("builder"));
+    let following_worker = super::tests::worker(root.path()).await;
+    let mut following = Following::new(following_worker);
+    for (revision, class) in [(1, "gate"), (2, "iterate")] {
+        let doc = Doc {
+            name: RULES.into(),
+            value: json!({"builder":{},"hosts":{"order":[class]}}),
+            revision: Revision(revision),
+            created: h.clock().now(),
+        };
+        following.take(h.as_ref(), Some(&doc)).await.unwrap();
+        assert_eq!(following.good["rules_revision"], revision);
+        assert_eq!(following.good["hosts"]["hosts"]["order"], json!([class]));
     }
 }
 

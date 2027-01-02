@@ -74,7 +74,6 @@ impl Handling<'_> {
             || row.begun()
             || row.work.ended
             || row.awaits.is_some()
-            || row.renewal.is_some()
             || row.deferred.is_some()
             || (renews && row.short.is_some())
             || !row.refused_offers.is_empty()
