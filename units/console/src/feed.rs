@@ -45,7 +45,7 @@ pub struct Source {
     fields: &'static [&'static str],
     /// The fields that no page is given, wherever they stand in the document.
     without: &'static [&'static str],
-    /// A build or a run is held until it has ended: the hub keeps every record.
+    /// A build or a run: live work and the last few finished on each host.
     until_ended: bool,
 }
 
@@ -82,7 +82,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 19] = [
+const SOURCES: [Source; 20] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -153,6 +153,7 @@ const SOURCES: [Source; 19] = [
             "status",
             "reason",
             "started_at",
+            "ended_at",
             "steps",
             "total_steps",
             "queue_position",
@@ -177,6 +178,7 @@ const SOURCES: [Source; 19] = [
             "status",
             "reason",
             "started_at",
+            "ended_at",
             "steps",
             "total_steps",
             "queue_position",
@@ -218,6 +220,7 @@ const SOURCES: [Source; 19] = [
             "replaced_by",
         ],
     ),
+    all("doc.usage.host.", "doc.usage.host.v1", &["host"]),
     all(
         "doc.builder.resources.",
         "doc.builder.resources.v1",
@@ -253,11 +256,6 @@ impl Source {
     /// The document as the page has it. `Ok(None)`: it is no longer there.
     pub fn read(&self, mut value: Value) -> Result<Option<Value>, String> {
         if value.is_null() || value["withdrawn"] == true {
-            return Ok(None);
-        }
-        // Before its contract is looked at: there are far more of these than of the others.
-        let live = ["queued", "paused", "running"];
-        if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
         let contract = self.contract_of(&value);
@@ -432,6 +430,8 @@ pub(crate) fn mask(v: &mut Value) {
     }
 }
 
+const RECENT_ACTIVITY: usize = 5;
+
 struct Entry {
     value: Value,
     summary: Option<Value>,
@@ -540,6 +540,43 @@ impl State {
         }
         self.changes.push_back((at, name));
         self.trim();
+    }
+
+    fn trim_activity(&mut self, at: u64, source: &Source, current: &str) {
+        if !source.until_ended {
+            return;
+        }
+        let Some(host) = self
+            .docs
+            .get(current)
+            .and_then(|entry| entry.value["host"].as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let live = ["queued", "paused", "running"];
+        let mut ended: Vec<_> = self
+            .docs
+            .iter()
+            .filter(|(name, entry)| {
+                source.holds(name)
+                    && entry.value["host"] == host
+                    && entry.value["status"]
+                        .as_str()
+                        .is_some_and(|status| !live.contains(&status))
+            })
+            .map(|(name, entry)| {
+                (
+                    entry.value["ended_at"].as_str().unwrap_or("").to_owned(),
+                    name.clone(),
+                )
+            })
+            .collect();
+        ended.sort();
+        let excess = ended.len().saturating_sub(RECENT_ACTIVITY);
+        for (_, name) in ended.into_iter().take(excess) {
+            self.record(at, name, None);
+        }
     }
 
     /// Whether every build and every run is read.
@@ -741,7 +778,7 @@ impl Feed {
             state.mains.put(&doc.name, &doc.value, accepts)
         };
         self.change(|state, at| main(state) && state.find_tested(at));
-        // Also of one that is over, which `read` leaves unlooked at.
+        // First-test selection reads terminal records too, apart from the page's field selection.
         let accepted = |value: &Value| schema::accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
         let console = (doc.name == RULES).then(|| doc.value["console"].clone());
@@ -780,12 +817,13 @@ impl Feed {
                 Err(_) => None,
             };
             // Nothing that a page was told of has changed: it does not hear of a comment
-            // on an issue, or of a build that was over before.
+            // on an issue, or of fields that the page does not show.
             let told = state.docs.get(&doc.name).map(|e| &e.value);
             if told == value.as_ref().map(|e| &e.value) {
                 return refused || found || settings_changed;
             }
-            state.record(at, doc.name, value);
+            state.record(at, doc.name.clone(), value);
+            state.trim_activity(at, source, &doc.name);
             true
         });
     }
@@ -1309,7 +1347,45 @@ mod tests {
     }
 
     #[test]
-    fn ended_builds_leave_only_a_change_for_existing_readers() {
+    fn machine_activity_keeps_the_last_five_finished_builds() {
+        let feed = Feed::default();
+        let live = Live::default();
+        let source = sources().find(|s| s.of == first::BUILD).unwrap();
+        let inputs: BTreeMap<String, String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
+                .unwrap();
+        let example = &inputs["builder/doc.builder.build.v2.examples/ok/ready-test-plan.json"];
+        let put = |n: usize| {
+            let id = format!("20261223-090000-{n:06}");
+            let mut value: Value = serde_json::from_str(example).unwrap();
+            value["id"] = json!(id);
+            value["ended_at"] = json!(format!("20261223T{n:02}0000Z"));
+            feed.put(
+                &source,
+                Doc {
+                    name: format!("{}{id}", source.of),
+                    value,
+                    revision: hgl_ai_kit::Revision(1),
+                    created: Time::UNIX_EPOCH,
+                },
+                &live,
+            );
+        };
+        for n in [0, 6, 1, 5, 2, 4, 3] {
+            put(n);
+        }
+        put(7);
+        let names: Vec<_> = feed.state().docs.keys().cloned().collect();
+        assert_eq!(
+            names,
+            (3..=7)
+                .map(|n| format!("{}20261223-090000-{n:06}", source.of))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ended_builds_stay_for_existing_readers() {
         let feed = Feed::default();
         let live = Live::default();
         let source = sources().find(|s| s.of == first::BUILD).unwrap();
@@ -1318,6 +1394,7 @@ mod tests {
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
                 .unwrap();
         let running = &inputs["builder/doc.builder.build.v2.examples/ok/running-handed-off.json"];
+        let ended = &inputs["builder/doc.builder.build.v2.examples/ok/ready-test-plan.json"];
         let name = format!("{}one", source.of);
         let put = |value| {
             feed.put(
@@ -1334,9 +1411,9 @@ mod tests {
         put(serde_json::from_str(running).unwrap());
         let (at, all) = feed.since(0, now);
         assert!(all["docs"][&name].is_object());
-        put(json!({"status":"done"}));
-        assert_eq!(feed.since(at, now).1["docs"].get(&name), Some(&Value::Null));
-        assert!(feed.state().docs.is_empty());
+        put(serde_json::from_str(ended).unwrap());
+        assert_eq!(feed.since(at, now).1["docs"][&name]["status"], "pass");
+        assert_eq!(feed.state().docs.len(), 1);
 
         // Only the latest name fits. A reader that missed the deletion starts over.
         feed.state().shown.tuning.feed_changes = 1;

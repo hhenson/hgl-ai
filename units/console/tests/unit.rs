@@ -618,7 +618,7 @@ async fn a_task_has_its_reviews_and_no_comment() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_build_is_held_until_it_has_ended() {
+async fn a_build_stays_for_machine_activity_after_it_has_ended() {
     let page = Page::new();
     let builder = page.hub.connect("builder");
     let running = example("builder/doc.builder.build.v2.examples/ok/running-handed-off.json");
@@ -629,7 +629,6 @@ async fn a_build_is_held_until_it_has_ended() {
         let name = format!("doc.builder.build.old-{n}");
         builder.doc_create(&name, ended.clone()).await.unwrap();
     }
-    // What is over is not read, so it is not named as bad.
     let bad = json!({ "status": "pass" });
     let old = "doc.builder.build.old-bad";
     builder.doc_create(old, bad).await.unwrap();
@@ -642,15 +641,27 @@ async fn a_build_is_held_until_it_has_ended() {
         reader.until(followed).await;
         let mut new = reader.reader();
         let all = new.until(followed).await;
-        assert_eq!(all["status"]["refused"], json!([odd]));
+        assert_eq!(all["status"]["refused"], json!([odd, old]));
         let docs = all["docs"].as_object().unwrap();
-        assert_eq!(docs.keys().collect::<Vec<_>>(), [live]);
+        assert_eq!(
+            docs.keys().collect::<Vec<_>>(),
+            [
+                live,
+                "doc.builder.build.old-0",
+                "doc.builder.build.old-1",
+                "doc.builder.build.old-2"
+            ]
+        );
         assert_eq!(docs[live]["steps"], running["steps"]);
         assert!(docs[live].get("handoff").is_none());
+        assert_eq!(
+            docs["doc.builder.build.old-0"]["ended_at"],
+            ended["ended_at"]
+        );
 
-        builder.doc_update(live, ended, at).await.unwrap();
-        let update = new.until(|u| u["docs"].is_object()).await;
-        assert_eq!(update["docs"], json!({ live: null }));
+        builder.doc_update(live, ended.clone(), at).await.unwrap();
+        let update = new.until(|u| u["docs"][live]["status"] == "pass").await;
+        assert_eq!(update["docs"][live]["ended_at"], ended["ended_at"]);
     })
     .await;
 }
@@ -710,8 +721,9 @@ async fn the_page_is_told_which_first_tests_failed() {
         let update = reader.until(|u| u.get("first_tests").is_some()).await;
         let both = json!([first(30, false), first(1, true)]);
         assert_eq!(update["first_tests"], both);
-        // The run itself is over, and a new page has the first tests too.
-        assert_eq!(update["docs"], json!({ "doc.tester.run.1": null }));
+        // The run itself stays for its machine's activity, and a new page has the first tests too.
+        assert_eq!(update["docs"]["doc.tester.run.1"]["status"], "fail");
+        assert_eq!(update["docs"]["doc.tester.run.1"]["ended_at"], ended(1));
         reader.from = 0;
         assert_eq!(reader.until(|_| true).await["first_tests"], both);
     })
