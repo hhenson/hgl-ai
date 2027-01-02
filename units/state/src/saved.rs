@@ -228,6 +228,7 @@ pub(super) async fn resume(
         if found.is_ok() || revision_of(hub, &head).await? == Some(at) {
             return Ok(found);
         }
+        reading.anew();
     }
 }
 
@@ -360,10 +361,11 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
     .buffer_unordered(reading.policy.index_reads)
     .boxed();
     let mut texts = BTreeMap::new();
+    reading.restoring();
+    reading
+        .step("parts of the saved picture read", 0, total)
+        .await;
     while let Some(read) = reads.next().await {
-        reading
-            .step("parts of the saved picture read", texts.len(), total)
-            .await;
         let (part, _, Some(doc)) = read? else {
             return Ok(None);
         };
@@ -374,6 +376,9 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
             return Ok(None);
         };
         texts.insert(part, piece);
+        reading
+            .step("parts of the saved picture read", texts.len(), total)
+            .await;
     }
     // A damaged picture falls back to the index.
     let mut picture = join(&head.sections, &texts)

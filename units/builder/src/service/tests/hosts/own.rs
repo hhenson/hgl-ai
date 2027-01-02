@@ -25,16 +25,34 @@ fn open(id: &str, head: &str) -> Message {
 /// The TEST slots for the repository that are in force, by host. Each of `workers` has its own.
 async fn slots(memory: &MemoryHub, workers: &[&Worker], hosts: &[(&str, u32)]) {
     for (host, n) in hosts {
-        let h = memory.connect(&format!("builder.{host}"));
-        let name = format!("doc.builder.resources.{host}");
-        let shown = h.doc_get(&name).await.unwrap();
-        let mut shown = shown.map_or(json!({"host":host,"owner":0}), |d| d.value);
-        shown["in_force"]["set"] = json!({"test_slots":{"demo":n}});
-        owner::replace(&h, &name, shown).await.unwrap();
-        for worker in workers.iter().filter(|w| w.lane.cfg.host == *host) {
-            let tests = BTreeMap::from([("demo".to_owned(), *n)]);
-            worker.slots.resize(worker.slots.limit(), tests);
-        }
+        limits(memory, workers, host, &json!({"test_slots":n})).await;
+    }
+}
+
+/// Put the limits `set` in force for the repository at `host`, as its builder tells it. Each of
+/// `workers` has its own.
+pub(super) async fn limits(memory: &MemoryHub, workers: &[&Worker], host: &str, set: &Value) {
+    let h = memory.connect(&format!("builder.{host}"));
+    let name = format!("doc.builder.resources.{host}");
+    let shown = h.doc_get(&name).await.unwrap();
+    let mut shown = shown.map_or(json!({"host":host,"owner":0}), |d| d.value);
+    let (mut told, mut section) = (json!({}), json!({}));
+    for (figure, value) in set.as_object().unwrap() {
+        told[figure] = json!({"demo":value});
+        section[figure] = json!({host:{"demo":value}});
+    }
+    shown["in_force"]["set"] = told;
+    owner::replace(&h, &name, shown).await.unwrap();
+    for worker in workers.iter().filter(|w| w.lane.cfg.host == host) {
+        let of = |figure: &str| {
+            let n = set[figure].as_u64().map(|n| ("demo".to_owned(), n as u32));
+            n.into_iter().collect()
+        };
+        let ranks = rank::Order::default();
+        let (tests, named) = (of("test_slots"), of("author_step_slots"));
+        (worker.slots).configure(worker.slots.limit(), tests, named, ranks);
+        let (rules, _) = crate::operating::Rules::parse(&section, host).unwrap();
+        worker.lane.operating.set(rules);
     }
 }
 
@@ -298,6 +316,83 @@ async fn a_host_counts_by_its_test_slots() {
     for pair in candidates(&ready).await {
         assert_eq!(pair["build"], json!({"slots":4,"used":0,"waiting":0}));
     }
+}
+
+/// hgl-ai#8509: the limits of each host for the steps that an author names.
+#[tokio::test(start_paused = true)]
+async fn a_host_counts_by_what_an_author_may_name_there() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 2), (MAC, 2)]).await;
+    let h = a.h.as_ref();
+    let mut ask = open(FIRST, &"a".repeat(40));
+    ask.body["worktree_trigger"] = "manual".into();
+    let mut plain = ask.clone();
+    plain.body["worktree_trigger"] = Value::Null;
+    let mac = async |name: &str, value: Value| {
+        let doc = format!("doc.builder.resources.{MAC}");
+        let hub = memory.connect(&format!("builder.{MAC}"));
+        let mut shown = hub.doc_get(&doc).await.unwrap().unwrap().value;
+        shown["in_force"]["set"][name] = json!({"demo":value});
+        owner::replace(&hub, &doc, shown).await.unwrap();
+    };
+    let both = [LINUX, MAC];
+    let found = async |ask: &Message| pairs(&a, ask, For::Ask).await;
+    assert_eq!(found(&ask).await, both);
+
+    mac("author_step_slots", json!(0)).await;
+    assert_eq!(found(&ask).await, [LINUX]);
+    assert_eq!(found(&plain).await, both);
+    mac("author_step_slots", json!(1)).await;
+    assert_eq!(found(&ask).await, both);
+
+    mac("author_steps", json!(["fmt"])).await;
+    assert_eq!(found(&ask).await, [LINUX]);
+    assert_eq!(found(&plain).await, both);
+    // One that allows it counts also where it is draining or starts none now: the ask waits.
+    a.control("draining").await;
+    assert_eq!(found(&ask).await, [LINUX]);
+    a.control("active").await;
+    let slots = |n| {
+        let (tests, named) = ([("demo".into(), 2)], [("demo".into(), n)]);
+        let ranks = rank::Order::default();
+        let limit = a.worker.slots.limit();
+        (a.worker.slots).configure(limit, tests.into(), named.into(), ranks);
+    };
+    slots(0);
+    assert_eq!(found(&ask).await, [LINUX]);
+    // A draining one that starts it comes before an active one that does not.
+    mac("author_steps", Value::Null).await;
+    let control = async |state: &str| {
+        let hub = memory.connect(&format!("builder.{MAC}"));
+        let name = format!("doc.builder.control.{MAC}");
+        owner::replace(&hub, &name, json!({"state":state}))
+            .await
+            .unwrap();
+    };
+    control("draining").await;
+    assert_eq!(found(&ask).await, [MAC]);
+    control("active").await;
+    // With none that starts it, an accepted build still gets a host.
+    mac("author_step_slots", json!(0)).await;
+    assert_eq!(found(&ask).await, both);
+    mac("author_step_slots", json!(1)).await;
+    assert_eq!(found(&ask).await, [MAC]);
+    slots(2);
+    mac("author_steps", json!(["fmt"])).await;
+    // No host allows it: the ask is refused, and no record is made.
+    let section = json!({"author_steps":{LINUX:{"demo":[]}}});
+    let (rules, _) = crate::operating::Rules::parse(&section, LINUX).unwrap();
+    a.worker.lane.operating.set(rules);
+    let refused = a.worker.accept_ready(h, &ask, None).await;
+    let why = refused.err().unwrap().to_string();
+    assert!(why.contains("may not name step lint"), "{why}");
+    assert!(h.doc_get(&key(FIRST)).await.unwrap().is_none());
+    // What was accepted before a change of the rules still gets a host.
+    assert_eq!(found(&ask).await, both);
 }
 
 #[tokio::test(start_paused = true)]

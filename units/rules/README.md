@@ -310,9 +310,10 @@ one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 
-The first document sends the owner v2's urgent events, and four that v3 adds: the
+The first document sends the owner v2's urgent events, and six that v3 adds: the
 coordinator's escalations, a roll-back, a report of the forge's receiver (#2400,
-#3329) and a release run or GitHub sync that stopped until a person acts (#4748). A hub
+#3329), a release run or GitHub sync that stopped until a person acts (#4748), the
+critical level of the hub's store (#8416) and a bucket past its limit (#8131). A hub
 that has a document keeps its own rows. `rules set urgent` replaces the whole list, so
 send every row.
 
