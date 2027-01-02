@@ -7,5 +7,4 @@ macro_rules! integration_case {
 }
 
 pub mod agy;
-pub mod cli;
 pub mod commands;
