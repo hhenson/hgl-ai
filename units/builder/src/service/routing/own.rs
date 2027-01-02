@@ -111,6 +111,11 @@ pub(super) fn barred(request: &Value, allowed: &Value, host: &str) -> Option<Str
 }
 
 impl Tests {
+    pub(super) fn total(&self, host: &str) -> u64 {
+        let (used, waiting) = self.0.get(host).copied().unwrap_or_default();
+        used + waiting
+    }
+
     /// `build`, the counts of all places of `host`, or those of its TEST `slots` where these
     /// are the fuller ones.
     pub(super) fn tighter(&self, host: &str, slots: u64, build: Value) -> Value {
@@ -124,9 +129,15 @@ impl Tests {
 }
 
 impl Worker {
-    /// The pending TEST builds of `repo`. With `named` only those whose steps an author named.
-    pub(super) async fn tests(&self, h: &dyn Hub, repo: &str, named: bool) -> Result<Tests> {
-        let history = self.history(h).await?;
+    /// The pending TEST builds of `repo` in `history`. With `named` only those whose steps an
+    /// author named.
+    pub(super) async fn tests_in(
+        &self,
+        h: &dyn Hub,
+        history: &hgl_ai_kit::HeldDocs,
+        repo: &str,
+        named: bool,
+    ) -> Result<Tests> {
         let mut hosts = BTreeMap::<_, (u64, u64)>::new();
         for r in history.values().map(|d| &d.value) {
             if !pending(r) || queue::test_repo(r) != Some(repo) {
@@ -139,7 +150,7 @@ impl Worker {
                 continue;
             };
             // Its host may not have stopped it yet.
-            if superseded::superseded_in(h, &history, r).await?.is_some() {
+            if superseded::superseded_in(h, history, r).await?.is_some() {
                 continue;
             }
             let (used, waiting) = hosts.entry(host.to_owned()).or_default();
@@ -149,6 +160,11 @@ impl Worker {
             }
         }
         Ok(Tests(hosts))
+    }
+
+    /// The pending TEST builds of `repo`. With `named` only those whose steps an author named.
+    pub(super) async fn tests(&self, h: &dyn Hub, repo: &str, named: bool) -> Result<Tests> {
+        self.tests_in(h, &self.history(h).await?, repo, named).await
     }
 
     /// What limits the builds of `repo` at `host`, by the start `owner` of its builder. The
