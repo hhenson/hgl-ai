@@ -226,7 +226,7 @@ impl Lander {
         gate: &TrainGate,
         ask: &LandAsk,
         stack: &str,
-        cfg: CompileAhead,
+        (cfg, judge): (CompileAhead, bool),
         only: Option<usize>,
     ) -> Result<Vec<Job>> {
         let head = &gate.tip().merge;
@@ -247,7 +247,7 @@ impl Lander {
                 continue;
             }
             let recipe = remote
-                .recipe(&ask.repo, gate, &unit, &platform, cfg.checks)
+                .recipe(&ask.repo, gate, &unit, &platform, cfg.checks, judge)
                 .await?;
             let now = self.now();
             let until = now + seconds(cfg.keep_seconds);
@@ -367,6 +367,7 @@ pub(super) trait CompileSource {
         unit: &str,
         platform: &str,
         checks: bool,
+        judge: bool,
     ) -> Result<RecipePlan>;
     async fn verify(&self, main: &str, rows: &[crate::ahead::Position]) -> Result<()>;
 }
@@ -387,8 +388,9 @@ impl CompileSource for Remotes {
         unit: &str,
         platform: &str,
         checks: bool,
+        judge: bool,
     ) -> Result<RecipePlan> {
-        RecipePlan::load(&self.ws, repo, gate, unit, platform, checks).await
+        RecipePlan::load(&self.ws, repo, gate, unit, platform, checks, judge).await
     }
     async fn verify(&self, main: &str, rows: &[crate::ahead::Position]) -> Result<()> {
         ensure!(
@@ -557,6 +559,7 @@ impl Lander {
             .context("missing stack member")?
             .repo
             .clone();
+        let judge = s.judge_repository.as_deref() == Some(repo.as_str());
         let mut end = members.len();
         for (adjacent, m) in members.iter().enumerate() {
             if m.recipe_wait.is_some()
@@ -624,7 +627,7 @@ impl Lander {
                     continue;
                 }
                 row.jobs = self
-                    .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, None)
+                    .prepare_jobs(remote, &prefix, ask, &row.stack, (cfg, judge), None)
                     .await?;
                 if charged && !later {
                     extra += row.jobs.len();
@@ -798,7 +801,7 @@ impl Lander {
                     continue;
                 }
                 let recipe = remote
-                    .recipe(&repo, gate, &unit, &platform, cfg.checks)
+                    .recipe(&repo, gate, &unit, &platform, cfg.checks, judge)
                     .await?;
                 let Some(d) = self
                     .hub
@@ -1011,7 +1014,7 @@ impl Lander {
             }
             let (prefix, ask) = work_at(j, &members, gate, later, i)?;
             let mut replacement = self
-                .prepare_jobs(remote, &prefix, ask, &row.stack, cfg, Some(k))
+                .prepare_jobs(remote, &prefix, ask, &row.stack, (cfg, judge), Some(k))
                 .await?
                 .pop()
                 .context("missing retry target")?;

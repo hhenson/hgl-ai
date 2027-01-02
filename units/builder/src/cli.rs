@@ -1106,22 +1106,23 @@ async fn way_out(
                 }
             }));
         }
-        "pass" | "fail" | "not-run" if windows_owner => "ask for a new build".into(),
         // The same ask is at fault again.
         "not-run" if row["not_run_cause"] == "invalid-request" => return Ok(None),
-        "not-run" => {
-            let again = format!("hgl-ai build again {id}");
-            // Its checkout was not free, and the reason names the command for that.
-            let mut parts = row["reason"].as_str().unwrap_or_default().split('`');
-            match parts.find(|part| part.starts_with(crate::exec::launch::SETTLE)) {
-                Some(settle) => {
-                    format!(
-                        "make sure that the former command is gone, then {settle}, then {again}"
-                    )
-                }
-                None => again,
+        // A newer head's build took its place, so `again` is refused.
+        "not-run" if crate::service::by_author(row) && row["superseded_by"].is_string() => {
+            return Ok(None);
+        }
+        // `again` and `override fresh` are refused for main batches.
+        "pass" | "fail" | "not-run" if row["purpose"] == "main" => {
+            let next = "ask for a new main batch".to_owned();
+            if status == "not-run" {
+                with_settle(row, next)
+            } else {
+                next
             }
         }
+        "pass" | "fail" | "not-run" if windows_owner => "ask for a new build".into(),
+        "not-run" => with_settle(row, format!("hgl-ai build again {id}")),
         "pass" | "fail" => match is_replaced(h, row).await? {
             true => format!("hgl-ai build again {id}"),
             false => format!("{over} fresh {id} --reason TEXT"),
@@ -1129,6 +1130,16 @@ async fn way_out(
         _ => return Ok(None),
     };
     Ok(Some((way, None)))
+}
+/// Prefix `next` with checkout settlement guidance when the reason names a held command.
+fn with_settle(row: &Value, next: String) -> String {
+    let mut parts = row["reason"].as_str().unwrap_or_default().split('`');
+    match parts.find(|part| part.starts_with(crate::exec::launch::SETTLE)) {
+        Some(settle) => {
+            format!("make sure that the former command is gone, then {settle}, then {next}")
+        }
+        None => next,
+    }
 }
 /// The ID of a new override to `host`. It says where the request goes, as nothing else does
 /// before a builder takes it: one asked again must go there too.
