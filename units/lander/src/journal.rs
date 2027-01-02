@@ -1173,6 +1173,28 @@ impl Proving {
     }
 }
 
+/// Result of [Journal::write_judgement]: the judgement document's current `serial` and hub
+/// `revision`, and whether a new revision was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgementWrite {
+    pub serial: u64,
+    pub revision: Revision,
+    pub changed: bool,
+}
+
+fn told_value(written: JudgementWrite) -> Value {
+    json!({
+        "revision": written.revision.0,
+        "serial": written.serial,
+    })
+}
+
+fn parse_told(value: &Value) -> Option<(Revision, u64)> {
+    let rev = value.get("revision").and_then(Value::as_u64)?;
+    let serial = value.get("serial").and_then(Value::as_u64)?;
+    (rev >= 1 && serial >= 1).then_some((Revision(rev), serial))
+}
+
 /// The active entry, a pending withdrawal and the attempt share the same
 /// lease revision. A takeover fences even a delayed write from an old holder.
 pub struct Journal {
@@ -1190,6 +1212,8 @@ pub struct Journal {
     compact_batch: usize,
     /// Which documents beside the queue were rebuilt.
     mended: Arc<Mended>,
+    /// Judgement revisions known to have had `evt.lander.status` published.
+    told: std::sync::Mutex<BTreeMap<u64, (Revision, u64)>>,
 }
 
 /// Why the dispatch document cannot be read, at this revision of it.
@@ -1280,6 +1304,7 @@ impl Journal {
             compact_batch: defaults.dispatch_compact_batch,
             owes: true,
             mended: Default::default(),
+            told: Default::default(),
         };
         let ready = async {
             journal.mend_owed().await?;
@@ -2058,13 +2083,14 @@ impl Journal {
 
     /// Write `doc.lander.judgement.<repo>.<pr>` under this repository's lease by
     /// put-if-revision, only where it differs from the saved document (apart from
-    /// `serial`). Returns `Ok(Some(serial))` when a new revision was written, or
-    /// `Ok(None)` when the saved document already says the same.
+    /// `serial`). Returns the document's current `serial` and hub `revision`, with
+    /// `changed = true` when a new revision was written and `changed = false` when
+    /// the saved document already says the same.
     ///
     /// Read the saved judgement *before* confirming the private lease: if a newer
     /// holder took over and moved the revision, either `confirm` or `doc_update`
     /// fails and never overwrites it.
-    pub async fn write_judgement(&self, pr: u64, mut doc: Value) -> Result<Option<u64>> {
+    pub async fn write_judgement(&self, pr: u64, mut doc: Value) -> Result<JudgementWrite> {
         ensure!(pr > 0, "invalid pull request");
         ensure!(
             doc.get("repo").and_then(Value::as_str) == Some(self.repo.as_str())
@@ -2084,7 +2110,11 @@ impl Journal {
                 Some(s) if s >= 1 => {
                     doc["serial"] = json!(s);
                     if old.value == doc {
-                        return Ok(None);
+                        return Ok(JudgementWrite {
+                            serial: s,
+                            revision: old.revision,
+                            changed: false,
+                        });
                     }
                     s.checked_add(1).context("judgement serial overflow")?
                 }
@@ -2093,10 +2123,8 @@ impl Journal {
         };
         self.confirm().await?;
         doc["serial"] = json!(serial);
-        match previous {
-            None => {
-                self.hub.doc_create(&key, doc).await?;
-            }
+        let revision = match previous {
+            None => self.hub.doc_create(&key, doc).await?,
             Some(old) => {
                 if old
                     .value
@@ -2104,14 +2132,97 @@ impl Journal {
                     .and_then(Value::as_u64)
                     .is_none_or(|s| s == 0)
                 {
-                    self.mend(&old, Some(doc), "written anew from the current judgement")
+                    unread::mend_replace(
+                        self.hub.as_ref(),
+                        &self.mended,
+                        &old,
+                        doc,
+                        "written anew from the current judgement",
+                    )
+                    .await?
+                } else {
+                    self.hub.doc_update(&key, doc, old.revision).await?
+                }
+            }
+        };
+        Ok(JudgementWrite {
+            serial,
+            revision,
+            changed: true,
+        })
+    }
+
+    /// Whether `evt.lander.status` is already known to have been published for `written`.
+    /// When `written` is unchanged and not yet marked told, confirms the repository lease
+    /// before answering `Ok(false)` so an expired holder does not publish stale statuses.
+    pub async fn judgement_told(&self, pr: u64, written: JudgementWrite) -> Result<bool> {
+        ensure!(pr > 0, "invalid pull request");
+        if written.changed {
+            return Ok(false);
+        }
+        let target = (written.revision, written.serial);
+        if self.told.lock().expect("told").get(&pr) == Some(&target) {
+            return Ok(true);
+        }
+        let key = queue::told_key(&self.repo, pr)?;
+        let saved = match self.hub.doc_get(&key).await {
+            Ok(Some(doc)) => parse_told(&doc.value),
+            Ok(None) | Err(HubError::Invalid(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some((old_rev, old_serial)) = saved {
+            if (old_rev, old_serial) == target {
+                self.told.lock().expect("told").insert(pr, target);
+                return Ok(true);
+            }
+            if old_rev > written.revision {
+                self.confirm().await?;
+                self.told
+                    .lock()
+                    .expect("told")
+                    .insert(pr, (old_rev, old_serial));
+                return Ok(true);
+            }
+        }
+        self.confirm().await?;
+        Ok(false)
+    }
+
+    /// Record in `doc.lander.told.<repo>.<pr>` under this repository's lease that
+    /// `evt.lander.status` was published for `written`. Never moves the marker backward
+    /// past a newer judgement revision.
+    pub async fn mark_judgement_told(&self, pr: u64, written: JudgementWrite) -> Result<()> {
+        ensure!(pr > 0, "invalid pull request");
+        let target = (written.revision, written.serial);
+        let key = queue::told_key(&self.repo, pr)?;
+        let previous = self.hub.doc_get(&key).await?;
+        if let Some(old) = &previous
+            && let Some((old_rev, old_serial)) = parse_told(&old.value)
+            && (old_rev > written.revision || (old_rev, old_serial) == target)
+        {
+            self.told
+                .lock()
+                .expect("told")
+                .insert(pr, (old_rev, old_serial));
+            return Ok(());
+        }
+        self.confirm().await?;
+        let value = told_value(written);
+        match previous {
+            None => {
+                self.hub.doc_create(&key, value).await?;
+            }
+            Some(old) => {
+                if parse_told(&old.value).is_none() {
+                    self.mend(&old, Some(value), "written anew after publishing status")
                         .await?;
                 } else {
-                    self.hub.doc_update(&key, doc, old.revision).await?;
+                    self.hub.doc_update(&key, value, old.revision).await?;
                 }
             }
         }
-        Ok(Some(serial))
+        self.told.lock().expect("told").insert(pr, target);
+        Ok(())
     }
 }
 
@@ -2125,6 +2236,7 @@ mod judgement_write_tests {
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const KEY: &str = "doc.lander.judgement.demo.40";
+    const TOLD: &str = "doc.lander.told.demo.40";
 
     fn sample(through: u64, note: Option<&str>) -> Value {
         let mut st = Standing::default();
@@ -2154,8 +2266,10 @@ mod judgement_write_tests {
         let j1 = Journal::acquire(client.clone(), "demo", "h1", ttl).await?;
 
         let first = sample(10, Some("waiting for review"));
-        assert_eq!(j1.write_judgement(40, first.clone()).await?, Some(1));
-        assert_eq!(j1.write_judgement(40, first.clone()).await?, None);
+        let w1 = j1.write_judgement(40, first.clone()).await?;
+        assert!(w1.changed && w1.serial == 1);
+        let same1 = j1.write_judgement(40, first.clone()).await?;
+        assert!(!same1.changed && same1.serial == 1 && same1.revision == w1.revision);
         assert_eq!(
             hub.writes().iter().filter(|w| w.name == KEY).count(),
             1,
@@ -2164,17 +2278,21 @@ mod judgement_write_tests {
 
         // Even with the same answer and lines, a newer `through` writes serial 2.
         let newer = sample(11, Some("waiting for review"));
-        assert_eq!(j1.write_judgement(40, newer.clone()).await?, Some(2));
-        assert_eq!(j1.write_judgement(40, newer.clone()).await?, None);
+        let w2 = j1.write_judgement(40, newer.clone()).await?;
+        assert!(w2.changed && w2.serial == 2 && w2.revision > w1.revision);
+        let same2 = j1.write_judgement(40, newer.clone()).await?;
+        assert!(!same2.changed && same2.serial == 2 && same2.revision == w2.revision);
         assert_eq!(hub.writes().iter().filter(|w| w.name == KEY).count(), 2);
 
         // Restart: new holder reads the saved document, skips an identical write,
         // and continues the serial on the next change.
         j1.release().await?;
         let j2 = Journal::acquire(client.clone(), "demo", "h2", ttl).await?;
-        assert_eq!(j2.write_judgement(40, newer.clone()).await?, None);
+        let same_after = j2.write_judgement(40, newer.clone()).await?;
+        assert!(!same_after.changed && same_after.serial == 2);
         let lands = sample(12, None);
-        assert_eq!(j2.write_judgement(40, lands.clone()).await?, Some(3));
+        let w3 = j2.write_judgement(40, lands.clone()).await?;
+        assert!(w3.changed && w3.serial == 3);
         let saved = client.doc_get(KEY).await?.expect("saved judgement");
         assert_eq!(saved.value["serial"], 3);
         assert_eq!(saved.value["answer"], "lands");
@@ -2202,7 +2320,8 @@ mod judgement_write_tests {
         clock.advance(ttl);
         let j4 = Journal::acquire(client.clone(), "demo", "h4", ttl).await?;
         let current_doc = sample(15, None);
-        assert_eq!(j4.write_judgement(40, current_doc).await?, Some(4));
+        let w4 = j4.write_judgement(40, current_doc).await?;
+        assert!(w4.changed && w4.serial == 4);
         gate.open();
         let err = delayed.await.unwrap_err();
         assert!(matches!(
@@ -2224,9 +2343,11 @@ mod judgement_write_tests {
         client.doc_create(KEY, json!({"broken": true})).await?;
         let j = Journal::acquire(client.clone(), "demo", "h1", ttl).await?;
         let doc = sample(10, Some("waiting"));
-        assert_eq!(j.write_judgement(40, doc).await?, Some(1));
+        let w = j.write_judgement(40, doc).await?;
+        assert!(w.changed && w.serial == 1);
         let saved = client.doc_get(KEY).await?.expect("mended");
         assert_eq!(saved.value["serial"], 1);
+        assert_eq!(saved.revision, w.revision);
         assert!(crate::schema::accepts(
             "doc.lander.judgement.v1",
             &saved.value
@@ -2234,6 +2355,66 @@ mod judgement_write_tests {
         let kept = client.doc_keys("doc.lander.unread.").await?;
         assert_eq!(kept.len(), 1);
         j.release().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn told_marker_survives_restart_fences_expired_holder_and_mends_corruption() -> Result<()>
+    {
+        let (hub, clock) = MemoryHub::scripted();
+        let ttl = crate::settings::seconds(60);
+        let client = Arc::new(hub.connect("lander"));
+        client.doc_create(TOLD, json!({"broken": true})).await?;
+        let j1 = Journal::acquire(client.clone(), "demo", "h1", ttl).await?;
+
+        let first = sample(10, Some("waiting"));
+        let w1 = j1.write_judgement(40, first.clone()).await?;
+        let same1 = j1.write_judgement(40, first.clone()).await?;
+        // Corrupt told marker is treated as untold and mended on mark_judgement_told.
+        assert!(!j1.judgement_told(40, same1).await?);
+        j1.mark_judgement_told(40, w1).await?;
+        assert!(j1.judgement_told(40, same1).await?);
+        assert_eq!(client.doc_keys("doc.lander.unread.told.").await?.len(), 1);
+
+        // Fresh holder sees the persisted told marker and never moves it backward.
+        j1.release().await?;
+        let j2 = Journal::acquire(client.clone(), "demo", "h2", ttl).await?;
+        let same_after = j2.write_judgement(40, first).await?;
+        assert!(j2.judgement_told(40, same_after).await?);
+
+        let second = sample(11, None);
+        let w2 = j2.write_judgement(40, second.clone()).await?;
+        let same2 = j2.write_judgement(40, second).await?;
+        assert!(!j2.judgement_told(40, same2).await?);
+        j2.mark_judgement_told(40, w2).await?;
+        // Marking an older revision is a no-op and keeps the newer marker.
+        j2.mark_judgement_told(40, w1).await?;
+        let saved = client.doc_get(TOLD).await?.expect("saved told");
+        assert_eq!(saved.value["revision"], w2.revision.0);
+        assert_eq!(saved.value["serial"], 2);
+
+        // Expired holder is fenced on both judgement_told (when untold) and mark_judgement_told.
+        clock.advance(ttl);
+        let j3 = Journal::acquire(client.clone(), "demo", "h3", ttl).await?;
+        let third = sample(12, Some("next"));
+        let w3 = j3.write_judgement(40, third.clone()).await?;
+        let same3 = j3.write_judgement(40, third).await?;
+        assert!(
+            j2.judgement_told(40, same3)
+                .await
+                .unwrap_err()
+                .is::<LeaseError>()
+        );
+        assert!(
+            j2.mark_judgement_told(40, w3)
+                .await
+                .unwrap_err()
+                .is::<LeaseError>()
+        );
+        assert!(!j3.judgement_told(40, same3).await?);
+        j3.mark_judgement_told(40, w3).await?;
+        assert!(j3.judgement_told(40, same3).await?);
+        j3.release().await?;
         Ok(())
     }
 }

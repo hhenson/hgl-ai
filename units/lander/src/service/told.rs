@@ -43,22 +43,23 @@ impl Lander {
         Ok(())
     }
 
-    /// Write the judgement document under this held journal's lease, and only on a
-    /// new revision publish `evt.lander.status`.
+    /// Write the judgement document under this held journal's lease, and publish
+    /// `evt.lander.status` when a new revision was written or the current revision's
+    /// status was not yet published.
     pub(super) async fn publish_with(
         &self,
         journal: &Journal,
         ask: &LandAsk,
         report: &Report,
     ) -> Result<bool> {
-        if journal
+        let written = journal
             .write_judgement(ask.pr, report.judgement.clone())
-            .await?
-            .is_none()
-        {
+            .await?;
+        if journal.judgement_told(ask.pr, written).await? {
             return Ok(false);
         }
         self.publish_status(ask, &report.body).await?;
+        journal.mark_judgement_told(ask.pr, written).await?;
         Ok(true)
     }
 
@@ -71,7 +72,7 @@ impl Lander {
         report: Report,
         require_open: bool,
     ) -> Result<Option<bool>> {
-        let wrote = {
+        let pending = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
             if require_open && !journal.queue().asks().contains(ask) {
@@ -80,8 +81,12 @@ impl Lander {
             if let Some(lane) = lane {
                 lane.note_stale(&ask.request, ask.pr, report.stale);
             }
-            match journal.write_judgement(ask.pr, report.judgement).await {
-                Ok(wrote) => wrote.is_some(),
+            let check = async {
+                let written = journal.write_judgement(ask.pr, report.judgement).await?;
+                Ok((!journal.judgement_told(ask.pr, written).await?).then_some(written))
+            };
+            match check.await {
+                Ok(pending) => pending,
                 Err(e) => {
                     if lease_lost(&e) {
                         self.let_go(&ask.repo, &mut slot).await;
@@ -90,14 +95,25 @@ impl Lander {
                 }
             }
         };
-        if wrote {
-            self.publish_status(ask, &report.body).await?;
+        let Some(written) = pending else {
+            return Ok(Some(false));
+        };
+        self.publish_status(ask, &report.body).await?;
+        let mut slot = r.slot.lock().await;
+        if let Some(journal) = slot.journal.as_ref()
+            && let Err(e) = journal.mark_judgement_told(ask.pr, written).await
+        {
+            if lease_lost(&e) {
+                self.let_go(&ask.repo, &mut slot).await;
+            }
+            return Err(e);
         }
-        Ok(Some(wrote))
+        Ok(Some(true))
     }
 
     /// Write `doc.lander.judgement.<repo>.<pr>` under the repository lease and, only
-    /// when a new revision was written, publish `evt.lander.status`.
+    /// when a new revision was written or its status was not yet published, publish
+    /// `evt.lander.status`.
     pub(super) async fn tell(
         &self,
         lane: &mut Lane,
@@ -143,7 +159,7 @@ impl Lander {
             return Ok(false);
         }
         match journal.write_judgement(pr, judgement).await {
-            Ok(wrote) => Ok(wrote.is_some()),
+            Ok(written) => Ok(written.changed),
             Err(e) => {
                 if lease_lost(&e) {
                     self.let_go(repo, &mut slot).await;
