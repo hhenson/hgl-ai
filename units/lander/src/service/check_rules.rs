@@ -354,8 +354,9 @@ fn targets(file: &Value, repo: &str) -> Result<(Targets, Plans)> {
                 let why = redact(&format!("{e:#}"));
                 let faults = Faults::default().unread(&why);
                 unknown.insert((unit.clone(), String::new()), faults);
-                let listed = serde_json::from_value(rows[unit]["verdicts"].clone());
-                targets.extend(listed.ok().map(|listed: Vec<_>| (unit.clone(), listed)));
+                let listed = serde_json::from_value::<Vec<String>>(rows[unit]["verdicts"].clone());
+                let listed = listed.ok().filter(|listed| !listed.is_empty());
+                targets.extend(listed.map(|listed| (unit.clone(), listed)));
             }
         }
     }

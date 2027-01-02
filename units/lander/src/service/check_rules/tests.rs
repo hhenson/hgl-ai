@@ -206,11 +206,15 @@ fn a_target_with_unknown_platforms_hides_no_fault_of_another() -> Result<()> {
         "one":{"verdicts":["linux-x86_64"]},
         "two":{"verdicts":["linux-x86_64"],"left_out":["macos-arm64"]},
     }}}}});
-    let (targets, unknown) = targets(&file, "demo")?;
+    let (found, unknown) = targets(&file, "demo")?;
     assert_eq!(
-        targets,
+        found,
         ["one", "two"].map(|unit| (unit.to_owned(), vec!["linux-x86_64".to_owned()]))
     );
+    let empty = json!({"github":{"gate":{"demo":{"units":{"one":{"verdicts":[]}}}}}});
+    let (found, empty_unknown) = targets(&empty, "demo")?;
+    assert!(found.is_empty());
+    assert!(empty_unknown.contains_key(&("one".to_owned(), String::new())));
     // `one` has a good plan. The omission hides no fault of the other platform of `two`.
     let kept = Some(Fault::NoSuites);
     let key = |unit: &str| (unit.to_owned(), "linux-x86_64".to_owned());
