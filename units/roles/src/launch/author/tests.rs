@@ -59,6 +59,33 @@ impl Place {
 }
 
 #[test]
+fn cap_command_uses_the_kit_client_for_limit_and_time() {
+    let p = Place::new();
+    let cmd = p.plan("implementor").unwrap();
+    let cmd = cmd.as_std();
+    assert_eq!(cmd.get_program(), "hgl-ai");
+    let args: Vec<_> = cmd
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .take_while(|arg| *arg != "--")
+        .collect();
+    assert_eq!(
+        &args[..7],
+        [
+            "cap",
+            &format!("{}B", 16u64 << 30),
+            "--time",
+            &format!("{}s", crate::soft_limit::HARD_SECS),
+            "--soft-time",
+            &format!("{}m", crate::soft_limit::SOFT_MINS),
+            "--profile",
+        ]
+    );
+    assert_eq!(args[7], "implementor");
+    assert!(!args.contains(&"--expect") && !args.contains(&"--rank"));
+}
+
+#[test]
 fn cap_grants_readable_access_to_the_spilled_prompt_history_dir() {
     let p = Place::new();
     let job = Job::parse(&example("assign")).unwrap();
