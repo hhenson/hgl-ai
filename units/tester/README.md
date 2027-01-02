@@ -1075,8 +1075,10 @@ The waits are those of all testers on the host, so a run that goes on in the out
 handover still counts. Each writes its longest waits beside its ledger as they change.
 Where another tester's waits cannot be read, the look fails.
 
-`holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
-`GROWTH` are `-` there while steps run.
+`holders` has the ten largest reservations. A step whose processes could not be read, such as one
+that has just started or one of a tester whose details are torn, has no use and no growth there, and
+`IN USE` and `GROWTH` are then `-`. Admission counts its whole reservation. macOS gives no use for any
+step.
 
 An alarm is raised when memory alone has held a step up for longer than
 `step_memory_wait_minutes` while steps hold memory and the host is not under memory pressure. Time
@@ -1095,6 +1097,8 @@ The alarm names the steps that hold the reservations and the settings that can h
   pool, both have to change.
 - `step_count_percent` for measured steps that hold the memory. Running steps keep their grants, so
   the alarm says that it is for steps that start later.
+- Where none of these helps, fewer `slots`. With one slot the alarm says that the step can start once
+  running steps end and enough memory is free.
 
 It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the warning `step memory`
 of `health`, and once in the log. No notification is sent for it yet. If a look fails, the last

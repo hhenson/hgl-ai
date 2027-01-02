@@ -13,7 +13,7 @@ report ("The report") and times the gates ("Gate speed").
 - Consumes `evt.coordinator.decision.v2`, `evt.coordinator.place.v1`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
-  `evt.watcher.stall.v6`, `evt.watcher.stall.v8`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
+  `evt.watcher.stall.v6`, `evt.watcher.stall.v9`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
   and `doc.tester.run.v2`.
@@ -71,14 +71,23 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   `title_chars` go whole on a second line, which leaves room for the deputy's message. The rest is
   counted, and `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes
   is left out.
-- **Large buckets.** `bucket_size` (v8) is keyed by the unit and `limit.name`, so a bucket past
+- **Large buckets.** `bucket_size` (v9) is keyed by the unit and `limit.name`, so a bucket past
   both limits is two stalls. It is pushed again after `doc.rules.stall_limits.bucket_alert_every`
   (absent: one day), which neither doubles nor is cut to 7 days. Each report is judged by the
   rules of that time. The watcher reports it once in each interval and no event says that it is
   over, so it counts as over two intervals after its last report, pushed or not.
-- **A held train.** `train_held` (in v8, from v7) is keyed by `repo`, `since`, `spent`, `next` and
+- **The hub's store.** `hub_store` (v9) is keyed by `store` and `level`.
+  The title has the store, the level, the share used, the limit, the growth in an hour, the hours left and the three largest streams.
+  Each crossing is told once, by its key and `since`, and has no reminder: the watcher reports it once, and no document backs it.
+  It has a record in `doc.notifier.stall-told.<digest>` as `turns_at_limit` has, without tasks, for the same 28 days.
+  However late its event comes, it is told: one that waited in the watcher's outbox is the only alarm.
+  Streams that do not fit in `title_chars` go whole on a second line, as tasks do.
+  A crossing that no `urgent` row matches goes into the next digest, with its streams as in a message.
+  The record in `doc.notifier.stall-told.<digest>` is written when an urgent item is created or when a digest delivers the warning, so no later report of that crossing is told again.
+  Any crossing omitted from a digest by compaction or size limits gets no record yet (so a later urgent report still goes out at once) and carries forward via `hub_store_after` on `doc.notifier.digest` to the next digest.
+- **A held train.** `train_held` (v9) is keyed by `repo`, `since`, `spent`, `next` and
   `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
-- **Reader checks.** What the schemas of v6 and v8 cannot say is checked here, and an event that breaks it
+- **Reader checks.** What the schemas of v6 and v9 cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
   past `not_after`), each tracked stall is verified against its current `doc.state.*` document
@@ -105,7 +114,7 @@ A hub that already has a rules document keeps its own rows. `hgl-ai rules set ur
 The health check `urgent` lists the events of the rows, and those that this version does not
 read.
 
-A title is one line, but for the tasks of `turns_at_limit`. It is bounded, with known secrets
+A title is one line, but for the tasks of `turns_at_limit`, the streams of `hub_store` and the command of `train_held`. It is bounded, with known secrets
 and home paths masked, since it leaves the fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
 
@@ -153,6 +162,7 @@ change later:
 
 - open `p2` questions (`evt.roles.question` of type `ask`), pruning any withdrawn by their
   seat, answered by `evt.owner.answer`, or no longer `open` in `doc.owner.thread.<id>`;
+- levels of the hub's store (`hub_store` of `evt.watcher.stall`), a line for each crossing, and no other stall;
 - landings (`evt.lander.landed`);
 - overrides (`evt.<unit>.override`), counted by unit and way;
 - currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and

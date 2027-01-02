@@ -3938,7 +3938,7 @@ async fn releasing_a_gate_fails_when_the_command_does_not_start() {
 /// What the bridge of a test logs, for the reason where a wait of [`within`] ends too late.
 #[cfg(feature = "integration")]
 #[derive(Clone, Default)]
-struct Log(std::sync::Arc<LogText>);
+pub(super) struct Log(std::sync::Arc<LogText>);
 
 #[cfg(feature = "integration")]
 #[derive(Default)]
@@ -3950,7 +3950,17 @@ struct LogText {
 #[cfg(feature = "integration")]
 impl Log {
     /// Take what this thread logs until the guard goes.
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+    ///
+    /// Another test's thread has the global subscriber, so that a log line it reaches first is
+    /// not switched off for this one.
+    pub(super) fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        static OTHERS: std::sync::Once = std::sync::Once::new();
+        OTHERS.call_once(|| {
+            let silent = tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(silent);
+        });
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -3958,6 +3968,12 @@ impl Log {
             .with_writer(move || writer.clone())
             .finish();
         (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// What was logged since the last call.
+    pub(super) fn take(&self) -> String {
+        let said = std::mem::take(&mut *self.0.said.lock().unwrap());
+        String::from_utf8(said).unwrap()
     }
 }
 

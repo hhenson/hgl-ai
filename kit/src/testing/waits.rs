@@ -191,28 +191,44 @@ fn real(
 }
 
 /// Ends the test program, for a test that its panic does not end. `place` is asked as it ends.
-/// It tells on standard output where standard error does not take it in time.
+/// It tells on standard output where standard error fails or does not take it in time.
 fn exit(place: impl FnOnce() -> String + Send + 'static) -> impl FnOnce() + Send + 'static {
     move || {
         let why = format!("the test did not end, so its program exits: {}", place());
         let again = why.clone();
-        if !within(WORDS, move || drop(writeln!(std::io::stderr(), "{why}"))) {
-            within(WORDS, move || drop(writeln!(std::io::stdout(), "{again}")));
-        }
+        tell(
+            WORDS,
+            move || writeln!(std::io::stderr(), "{why}"),
+            move || writeln!(std::io::stdout(), "{again}"),
+        );
         std::process::exit(FAILED);
     }
 }
 
-/// Does `work` on a thread of its own, and goes on without it after `limit`: then `false`.
-fn within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
-    let (done, over) = mpsc::channel::<()>();
-    // Where no thread can start, the work is dropped and the wait ends at once.
-    drop(std::thread::Builder::new().spawn(move || {
-        let _done = done;
-        work();
-    }));
+/// Tries `first`, and `second` where `first` fails or does not end within `limit`.
+fn tell(
+    limit: Duration,
+    first: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    second: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    if !within(limit, first) {
+        within(limit, second);
+    }
+}
+
+/// Does `work` on a thread of its own: `true` only where it starts and succeeds within `limit`.
+fn within(limit: Duration, work: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> bool {
+    let (done, over) = mpsc::channel();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = done.send(work().is_ok());
+        })
+        .is_err()
+    {
+        return false;
+    }
     // test-sleeps: exception: hang guard around output that may block (hgl-ai#8576)
-    over.recv_timeout(limit) != Err(mpsc::RecvTimeoutError::Timeout)
+    over.recv_timeout(limit) == Ok(true)
 }
 
 /// The test harness names the thread of a test after it.
@@ -425,10 +441,41 @@ mod tests {
         let done = within(Duration::ZERO, move || {
             let _written = written;
             held_by(&released);
+            Ok(())
         });
         assert!(!done);
         assert_eq!(output.try_recv(), Err(mpsc::TryRecvError::Empty));
         drop(release);
+    }
+
+    #[test]
+    fn a_failed_output_falls_back_to_the_second() {
+        let (fell_back, second) = mpsc::channel();
+        tell(
+            HANG,
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            },
+            move || {
+                fell_back.send(()).unwrap();
+                Ok(())
+            },
+        );
+        second.try_recv().expect("the second output ran");
+
+        let (extra, none) = mpsc::channel();
+        tell(
+            HANG,
+            || Ok(()),
+            move || {
+                extra.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(none.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[tokio::test(start_paused = true)]

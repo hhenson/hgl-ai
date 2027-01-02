@@ -575,7 +575,7 @@ impl TurnHandler<'_> {
         if let Some(why) = j.silent() {
             anyhow::bail!(why);
         }
-        ensure!(!j.escalated() && !j.main_failed(), crate::escalate::NO_NOTE);
+        ensure!(!j.escalated() && !j.reported(), crate::escalate::NO_NOTE);
         let no_note = if crate::said::closed(j) {
             crate::said::NO_NOTE_CLOSED
         } else {
@@ -870,6 +870,11 @@ fn result_line(text: &mut String, label: &str, reply: &Value, record: &Value) {
 
 /// The admitted build or test result as it is shown to the author and the reviewer.
 pub(crate) fn work_result(item: &Item) -> String {
+    work_result_at(item, "at this head")
+}
+
+/// The same for work that is `place`, such as "at this head".
+pub(crate) fn work_result_at(item: &Item, place: &str) -> String {
     let body = &item.note["body"];
     let test = item.note["env"]["kind"] == "note.test";
     let result = item.matched.as_ref().map_or(&Value::Null, |m| &m["result"]);
@@ -893,7 +898,7 @@ pub(crate) fn work_result(item: &Item) -> String {
         .or_else(|| work["head"].as_str())
         .unwrap_or("unknown");
     let mut text = format!(
-        "{subject} {status} at this head ({}).\n\n",
+        "{subject} {status} {place} ({}).\n\n",
         single_line(head, 64)
     );
     // A test run states the tree and the base of the build that it tested.
