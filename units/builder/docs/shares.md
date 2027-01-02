@@ -104,12 +104,9 @@ One that is overdue ends so even if a place is free by then or comes free in tha
 
 Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
-The bridge takes the note only from the host that the record names.
-So a builder that ends the build of another one puts its own host in the record.
-An end that the other left untold is told by any builder once that one no longer answers.
-The hub keeps the first note of a build (`build-<id>`), and the record names the host that it is from.
-The event goes out before the note: if the first event is from the builder that tells now, the note is its own too, else the hub's receipt tells.
-Where the host changes, the former one is in `away` and `moved`.
+A builder that ends a pending build of another one puts its own host in the record, and the former one stays in `away` and `moved`.
+An end that another builder already wrote and left untold is told by any builder once that one no longer answers, without changing the record's `host`.
+The hub keeps the first note of a build (`build-<id>`), and every copy of the event and note carries the record's `host` so the note's body and the record agree even across crashes of both builders (readers accept `note.build.v2` from any builder whose `body.host` matches the record, #8666 and #8667).
 Of several attempts at one ask the last one's note counts.
 `admitted` tells which that is: how far the hub's events were, and where no event came between two, the place of the request (`req`).
 The author or the operator can ask anew.
