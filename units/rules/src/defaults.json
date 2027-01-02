@@ -71,6 +71,25 @@
     },
     {
       "event": "evt.release.stopped"
+    },
+    {
+      "event": "evt.watcher.stall",
+      "when": {
+        "kind": [
+          "hub_store"
+        ],
+        "level": [
+          "critical"
+        ]
+      }
+    },
+    {
+      "event": "evt.watcher.stall",
+      "when": {
+        "kind": [
+          "bucket_size"
+        ]
+      }
     }
   ],
   "fleet": {
