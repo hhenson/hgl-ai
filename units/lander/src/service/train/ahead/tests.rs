@@ -1057,6 +1057,42 @@ async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
     Ok(())
 }
 
+/// hgl-ai#8630: the sweep of the builder ends the pack alone, and the compile goes on.
+#[tokio::test(start_paused = true)]
+async fn a_compile_that_outlives_its_pack_is_stopped_once_its_head_moved() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, all) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    record_compile(&builder, &j.ahead().rows[1], false).await?;
+    let mut book = j.ahead().clone();
+    let old = &mut book.rows[1].jobs[0];
+    old.until = peer.clock.now();
+    let old = old.clone();
+    j.save_ahead(&book).await?;
+    let key = format!("doc.builder.build.{}", old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["status"] = json!("running");
+    doc.value["reservation_ended"] = json!({"reason":"deadline","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    move_successor(&peer, &mut j, all).await?;
+    peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+
+    let mut figures = peer.settings.figures.clone();
+    figures.ask_seconds = 30;
+    peer.lander.clean_ahead(&mut j, &figures, false).await?;
+    // The pack is gone already, so the stop is all that is left to do.
+    assert!(j.ahead().retired.is_empty() && j.ahead().fences.is_empty());
+    assert!(cancel::is_stopped(peer.lander.hub.as_ref(), old.build()).await?);
+    peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
+    let asked = request_of(&builder, "req.builder.cancel").await?;
+    assert_eq!(asked.body["id"], old.build());
+    assert_eq!(peer.sent("req.builder.release-pack"), 0);
+    Ok(())
+}
+
 /// hgl-ai#8493: a compile that took too long gets a replacement at once. Its builder loses the
 /// request to give the pack back, and a later lander asks for it again.
 #[tokio::test(start_paused = true)]

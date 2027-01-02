@@ -1,92 +1,26 @@
 //! Keep immutable EVT positions and delivery identities in private state.
 //! Only retained originals can supply evidence and are read from the leader.
 use super::*;
-use crate::receiver::facts::Database;
+use crate::receiver::{facts::Database, index};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::fmt::Write;
 use std::time::Duration;
 
-#[derive(Deserialize)]
-struct Position {
-    seq: u64,
-}
+const EVENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS events(stream TEXT, subject TEXT, repo TEXT, pr INTEGER, seq INTEGER, id TEXT, digest TEXT, PRIMARY KEY(stream,subject,repo,pr,seq))";
 
-const TABLES: &str = "CREATE TABLE IF NOT EXISTS coverage(stream TEXT, subject TEXT, seq INTEGER, PRIMARY KEY(stream,subject));
-CREATE TABLE IF NOT EXISTS events(stream TEXT, subject TEXT, repo TEXT, pr INTEGER, seq INTEGER, id TEXT, digest TEXT, PRIMARY KEY(stream,subject,repo,pr,seq))";
-
-async fn range(source: &Reader, b: &Bound, mut start: u64, end: u64) -> Result<String> {
-    let mut sql = String::new();
-    while start <= end {
-        let Some((seq, subject, data)) = source.next_value(b, start).await? else {
-            break;
-        };
-        if seq > end {
-            break;
-        }
-        let msg = Message::decode(&data, Place::new(EVENTS, seq))
-            .ok()
-            .context("invalid Forge envelope")?;
-        ensure!(
-            msg.env.kind == subject && msg.env.sender == "forge",
-            "invalid Forge event at {seq}"
-        );
-        let id = hex::encode(&msg.env.id);
-        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            msg.env.fixed(),
-            msg.body,
-        ))?));
-        let about = msg.env.about.context("missing Forge address")?;
-        let repo = hex::encode(about.repo.context("missing Forge repository")?);
-        let pr = about.pr.context("missing Forge PR")?;
-        writeln!(
-            sql,
-            "INSERT OR IGNORE INTO events VALUES('{}','{}','{repo}',{pr},{seq},'{id}','{digest}');",
-            b.created.to_rfc3339(),
-            subject
-        )?;
-        start = seq.checked_add(1).context("invalid EVT place")?;
-    }
-    Ok(sql)
-}
-
-// The subject is one of the two fixed Forge subjects. Publish each complete
-// retained interval in one transaction. Expiry only advances the lower edge.
-// Concurrent hooks can extend the same interval without regressing its end.
-// A timeout leaves completed chunks.
-async fn extend(source: &Reader, b: &Bound, db: &mut Database) -> Result<()> {
-    let stream = b.created.to_rfc3339();
-    let subject = b.subject.as_str();
-    ensure!(matches!(subject, PR | REVIEW), "unexpected indexed subject");
-    let rows: Vec<Position> = db.rows(&format!(
-        "SELECT seq FROM coverage WHERE stream='{stream}' AND subject='{subject}';"
-    ))?;
-    let saved = rows.first().map_or(0, |p| p.seq);
-    let first = source.coverage(b, saved).await?;
-    let mut after = saved.max(first - 1);
-    while after < b.after {
-        let end = b.after.min(after.saturating_add(2048));
-        // Disjoint searches avoid a round trip per historical event in series.
-        let width = (end - after).div_ceil(64);
-        let batches: Vec<String> = stream::iter((after + 1..=end).step_by(width as usize))
-            .map(|start| range(source, b, start, end.min(start.saturating_add(width - 1))))
-            .buffer_unordered(64)
-            .try_collect()
-            .await?;
-        // A message missed because it aged out while scanning is below
-        // this floor. Never query the index for that lost prefix.
-        let first = source.coverage(b, after).await?;
-        db.text(&format!(
-            "BEGIN IMMEDIATE;
-             {}INSERT INTO coverage VALUES('{stream}','{subject}',{end})
-             ON CONFLICT(stream,subject) DO UPDATE SET seq=max(seq,excluded.seq);
-             COMMIT;",
-            batches.concat()
-        ))?;
-        after = end.max(first - 1);
-    }
-    Ok(())
+fn row(stream: &str, msg: &Message) -> Result<String> {
+    let seq = msg.place.seq;
+    ensure!(msg.env.sender == "forge", "invalid Forge event at {seq}");
+    let about = msg.env.about.as_ref().context("missing Forge address")?;
+    let repo = about.repo.as_ref().context("missing Forge repository")?;
+    let pr = about.pr.context("missing Forge PR")?;
+    Ok(format!(
+        "INSERT OR IGNORE INTO events VALUES('{stream}','{}','{}',{pr},{seq},'{}','{}');",
+        msg.env.kind,
+        hex::encode(repo),
+        hex::encode(&msg.env.id),
+        index::digest(msg)?
+    ))
 }
 
 #[derive(Deserialize)]
@@ -126,7 +60,8 @@ pub(super) async fn snapshots(
     members: &[Value],
     file: &Path,
 ) -> Result<(bool, BTreeMap<u64, Message>)> {
-    let mut db = Database::at(file, TABLES, Duration::from_millis(250))?;
+    let tables = format!("{}{EVENTS_TABLE}", index::COVERAGE);
+    let mut db = Database::at(file, &tables, Duration::from_millis(250))?;
     let pr_bound = bounds
         .iter()
         .find(|b| b.subject == PR)
@@ -135,7 +70,7 @@ pub(super) async fn snapshots(
         .iter()
         .filter(|b| matches!(b.subject.as_str(), PR | REVIEW));
     for b in subjects.clone() {
-        extend(source, b, &mut db).await?;
+        index::extend(source, b, &mut db, row).await?;
     }
     let first = source.coverage(pr_bound, 0).await?;
     let mut events = BTreeMap::new();

@@ -11,6 +11,7 @@ fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
     let steps = recipe["step"].as_array().unwrap();
     let expected = [
         ("unit", "tests/hgl_ai_lander", &[][..]),
+        ("cli", "tests/hgl-ai-lander", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
     ];
     assert_eq!(steps.len(), expected.len());

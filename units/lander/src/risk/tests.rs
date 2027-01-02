@@ -239,7 +239,7 @@ fn a_closing_issue_that_was_sensitive_once_still_counts() {
         stay: Stay::Opened,
         after: 0,
     };
-    let now = Read {
+    let now: Read<'_> = Read {
         events: &[],
         issues: &issues,
         seen: &seen,
@@ -583,7 +583,7 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
         stay: Stay::Opened,
         after: 0,
     };
-    let unread = Read {
+    let unread: Read<'_> = Read {
         events: &[],
         issues: &Issues::new(),
         seen: &seen,
@@ -643,7 +643,7 @@ fn a_moved_issue_needs_the_events_under_both_names() {
     };
     let both = [("demo".to_owned(), 17), ("tools".to_owned(), 5)];
     for one in &both {
-        let now = Read {
+        let now: Read<'_> = Read {
             events: &[],
             issues: &[one.clone()].into(),
             seen: &seen,

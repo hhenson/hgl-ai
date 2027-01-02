@@ -338,7 +338,7 @@ static NO_REPOSITORIES: std::collections::BTreeSet<String> = std::collections::B
 static HOLD_LABELS: std::sync::LazyLock<[String; 2]> =
     std::sync::LazyLock::new(|| ["hold", "freeze"].map(String::from));
 impl Peers {
-    fn gate(&self) -> Gate<'_> {
+    fn gate(&self) -> Gate<'_, Message> {
         *self.given.lock().unwrap() = self.events.clone();
         Gate {
             asked: Ok(&self.asked),
@@ -528,7 +528,7 @@ trait Attempts {
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, Message>,
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()>;
 }
@@ -539,7 +539,7 @@ impl Attempts for Journal {
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, Message>,
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
         let read = gate.events.iter().map(|m| m.place.seq).max().unwrap();

@@ -37,6 +37,7 @@ pub mod powershell;
 pub mod rank;
 pub mod ready;
 pub mod redact;
+pub mod replaced;
 #[cfg(any(feature = "schedule", test))]
 pub mod schedule;
 pub mod service;
