@@ -33,8 +33,8 @@ impl Rig {
         }
     }
 
-    fn service(&self, hub: later::LaterHub) -> Service {
-        Service::new(ROLE, "test", Arc::new(hub))
+    fn service(&self, hub: Arc<dyn hgl_ai_kit::Hub>) -> Service {
+        Service::new(ROLE, "test", hub)
             .boot(self.clock.now(), None)
             .started(self.clock.now())
     }
@@ -48,7 +48,7 @@ impl Rig {
                 None => Ok("bound"),
             }
         };
-        let service = self.service(later::LaterHub::standby(self.ingress.clone()));
+        let service = self.service(self.ingress.hub.clone());
         let stop = std::pin::pin!(self.stop.notified());
         crate::adaptor::standby::bound(&self.ingress, service, bind, stop).await
     }
@@ -74,11 +74,11 @@ impl Rig {
         }
     }
 
-    /// Its own check in the answer to a health request.
+    /// Its own catch-up check in the answer to a health request.
     async fn standby(&self) -> Value {
         let health = self.ask("req.forge.health").await;
         let checks = health["value"]["checks"].as_array().unwrap();
-        let mut own = checks.iter().filter(|c| c["name"] == "standby");
+        let mut own = checks.iter().filter(|c| c["name"] == "standby-read");
         own.next().unwrap().clone()
     }
 
@@ -94,10 +94,10 @@ async fn it_is_healthy_beside_the_first_one_and_begins_once_the_address_is_free(
         // The first try, and the one after what it reads first.
         rig.tried(2).await;
         assert_eq!(rig.standby().await["level"], "ok");
-        // Another request is not its own yet. It gives it back, and answers it later.
+        // The kit gives another request back, and the adaptor answers it once it serves.
         let read = async { rig.ask(live::REQUEST).await };
         let given_back = async {
-            let back = Ev::Nak(std::time::Duration::from_secs(1));
+            let back = Ev::Nak(std::time::Duration::from_secs(2));
             let of = |s: &hgl_ai_kit::hub::memory::Stored| s.subject == live::REQUEST;
             rig.bus
                 .until(|bus| {
@@ -114,10 +114,10 @@ async fn it_is_healthy_beside_the_first_one_and_begins_once_the_address_is_free(
     };
     let serve = async {
         assert_eq!(rig.second().await.unwrap(), Some("bound"));
-        let hub = later::LaterHub::new(rig.ingress.clone());
+        let hub = Arc::new(later::LaterHub::new(rig.ingress.clone()));
         let unit = read::Reader(rig.ingress.clone());
         let running = rig.service(hub).start(unit).await.unwrap();
-        rig.clock.advance(chrono::Duration::seconds(1));
+        rig.clock.advance(chrono::Duration::seconds(2));
         running
     };
     let (answer, running) = tokio::join!(story, serve);
@@ -276,8 +276,6 @@ fn the_figures_have_bounds() {
     for wrong in [
         "look_again_ms = 0",
         "look_again_ms = 60001",
-        "return_after_s = 0",
-        "return_after_s = 301",
         "drain_s = 0",
         "drain_s = 61",
     ] {
