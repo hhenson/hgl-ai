@@ -362,6 +362,59 @@ async fn the_page_has_what_a_control_seat_does_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_page_has_triage_seat_state_and_turns() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let usage = page.hub.connect("usage");
+    let mut seat = example("state/doc.state.seat.v2.examples/ok/v3-deputy.json");
+    seat["role"] = json!("triage");
+    seat["state"] = json!("idle");
+    seat["activity"] = json!({
+        "observed_since": "20261223T100000Z",
+        "last_turn_ended_at": "20261223T150000Z",
+    });
+    let mut turns = example("usage/doc.usage.seat.v1.examples/ok/deputy-days.json");
+    turns["seat"] = json!("triage");
+    turns["last"]["seat"] = json!("triage");
+    turns["last"]["role"] = json!("triage");
+    turns["days"] = json!([{
+        "day": "2026-12-24",
+        "for": "triage",
+        "model": "claude-opus-5-5",
+        "turns": 4,
+        "cost": {
+            "input_tokens": 200_000,
+            "output_tokens": 4_000,
+            "cost": 1.2,
+            "currency": "USD",
+        },
+    }]);
+    let state_key = "doc.state.seat.control.triage";
+    let usage_key = "doc.usage.seat.control.triage";
+    state.doc_create(state_key, seat.clone()).await.unwrap();
+    usage.doc_create(usage_key, turns.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        assert_eq!(
+            whole["docs"],
+            json!({
+                state_key: {
+                    "role": "triage",
+                    "state": "idle",
+                    "activity": seat["activity"],
+                },
+                usage_key: {
+                    "days": turns["days"],
+                },
+            })
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_withdrawn_task_goes_and_a_bad_one_is_named() {
     let page = Page::new();
     let state = page.hub.connect("state");
