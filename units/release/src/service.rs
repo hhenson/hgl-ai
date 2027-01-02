@@ -48,12 +48,12 @@ struct PendingTask<T> {
 type PrepareDone = Result<Started, String>;
 type BaseDone = Result<Result<(), String>, String>;
 
-struct Release {
+pub struct Release {
     preparer: Arc<Preparer>,
     syncer: Arc<Syncer>,
     intake: Arc<Intake>,
     installed: Installed,
-    drives: [tokio::task::JoinHandle<()>; 4],
+    drives: Vec<tokio::task::JoinHandle<()>>,
     /// In-flight `prepare` requests whose forge/GitHub reads run off the serial handler, one per
     /// repository. Completed outcomes are persisted in `doc.release.started.ID`.
     prepares: Mutex<BTreeMap<String, PendingTask<PrepareDone>>>,
@@ -62,6 +62,32 @@ struct Release {
     /// In-flight `override base` requests whose forge/GitHub reads run off the serial handler,
     /// one per repository. Completed outcomes are persisted in `doc.release.base.REPO`.
     bases: Mutex<BTreeMap<String, PendingTask<BaseDone>>>,
+}
+
+impl Release {
+    /// Construct the service's [`Unit`] without starting its background drives.
+    pub fn unit(preparer: Preparer, syncer: Syncer, intake: Intake, installed: Installed) -> Self {
+        let (syncer, intake) = (Arc::new(syncer), Arc::new(intake));
+        let preparer = Arc::new(preparer.beside(syncer.clone()));
+        Self {
+            preparer,
+            syncer,
+            intake,
+            installed,
+            drives: Vec::new(),
+            prepares: Mutex::default(),
+            deferred: Mutex::default(),
+            bases: Mutex::default(),
+        }
+    }
+
+    /// Whether a background `prepare` task is currently registered for `repo`.
+    pub fn has_pending_prepare(&self, repo: &str) -> bool {
+        self.prepares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(repo)
+    }
 }
 
 impl Drop for Release {
@@ -99,13 +125,10 @@ pub fn check(list: &Result<List>) -> Check {
     }
 }
 
-fn prepare_reply(started: Result<Started, String>) -> Reply {
+fn prepare_reply(started: Started) -> Reply {
     match started {
-        Ok(Started::Yes) => Reply::accepted(),
-        Ok(Started::No(why)) => Reply::refused(line(&why)),
-        Err(why) => Reply::refused(format!(
-            "{why}. Ask again, unless `hgl-ai release status` shows the run."
-        )),
+        Started::Yes => Reply::accepted(),
+        Started::No(why) => Reply::refused(line(&why)),
     }
 }
 
@@ -113,7 +136,8 @@ impl Release {
     /// Handle `req.release.run` (`prepare`) without awaiting forge or GitHub reads on the serial
     /// handler. Outcomes are persisted in `doc.release.started.ID`; fast checks settle at once,
     /// while external reads run in a per-repository background task and `answer_or_later` defers
-    /// the delivery until the outcome is ready.
+    /// the delivery until the outcome is ready. Unresolved hub errors defer so redelivery retries
+    /// from the durable state rather than sending a premature refusal.
     async fn prepare_request(&self, msg: &Message, repo: &str, version: Option<&str>) -> Reply {
         if msg.env.reply.is_none() {
             return Reply::refused("prepare needs a reply address");
@@ -132,9 +156,12 @@ impl Release {
                 if prepares.get(repo).is_some_and(|task| task.id == *id) {
                     prepares.remove(repo);
                 }
-                return prepare_reply(Ok(started));
+                return prepare_reply(started);
             }
-            Err(e) => return prepare_reply(Err(line(&format!("{e:#}")))),
+            Err(e) => {
+                tracing::warn!(%id, why = %line(&format!("{e:#}")), "prepare replay check deferred");
+                return defer();
+            }
             Ok(None) => {}
         }
         {
@@ -142,16 +169,18 @@ impl Release {
             if let Some(task) = prepares.get_mut(repo) {
                 if task.id == *id {
                     match task.done.try_recv() {
-                        Ok(result) => {
+                        Ok(Ok(started)) => {
                             prepares.remove(repo);
-                            return prepare_reply(result);
+                            return prepare_reply(started);
+                        }
+                        Ok(Err(why)) => {
+                            prepares.remove(repo);
+                            tracing::warn!(%id, %why, "prepare task deferred on hub error");
                         }
                         Err(TryRecvError::Empty) => return defer(),
                         Err(TryRecvError::Closed) => {
                             prepares.remove(repo);
-                            return Reply::refused(
-                                "the start did not finish. Ask again, unless `hgl-ai release status` shows the run.",
-                            );
+                            tracing::warn!(%id, "prepare task ended without a result");
                         }
                     }
                 } else {
@@ -166,8 +195,11 @@ impl Release {
             }
         }
         match self.preparer.prepare_fast(repo, id).await {
-            Ok(Some(started)) => return prepare_reply(Ok(started)),
-            Err(e) => return prepare_reply(Err(line(&format!("{e:#}")))),
+            Ok(Some(started)) => return prepare_reply(started),
+            Err(e) => {
+                tracing::warn!(%id, why = %line(&format!("{e:#}")), "prepare pre-check deferred");
+                return defer();
+            }
             Ok(None) => {}
         }
         let (tx, rx) = oneshot::channel();
@@ -523,24 +555,13 @@ pub async fn start(
     intake: Intake,
     installed: Installed,
 ) -> hub::Result<Running> {
-    let (syncer, intake) = (Arc::new(syncer), Arc::new(intake));
-    let preparer = Arc::new(preparer.beside(syncer.clone()));
-    let drives = [
-        tokio::spawn(preparer.clone().drive()),
-        tokio::spawn(preparer.clone().drive_starts()),
-        tokio::spawn(syncer.clone().drive()),
-        tokio::spawn(intake.clone().drive()),
+    let mut unit = Release::unit(preparer, syncer, intake, installed);
+    unit.drives = vec![
+        tokio::spawn(unit.preparer.clone().drive()),
+        tokio::spawn(unit.preparer.clone().drive_starts()),
+        tokio::spawn(unit.syncer.clone().drive()),
+        tokio::spawn(unit.intake.clone().drive()),
     ];
-    let unit = Release {
-        preparer,
-        syncer,
-        intake,
-        installed,
-        drives,
-        prepares: Mutex::default(),
-        deferred: Mutex::default(),
-        bases: Mutex::default(),
-    };
     Service::new("release", env!("CARGO_PKG_VERSION"), hub)
         .consume(&[
             "evt.scheduler.tick",

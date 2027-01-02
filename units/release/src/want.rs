@@ -124,15 +124,16 @@ pub async fn set_due(hub: &dyn Hub, repo: &str, due: Due) -> Result<()> {
     .await
 }
 
-/// Record a follow-check wish from `evt.release.published`. A redelivered or older release changes
-/// nothing.
+/// Record a follow-check wish from `evt.release.published`. A redelivered event or an older
+/// publication from the same source repository changes nothing; a wish from a different source
+/// replaces a stale one after a list change.
 pub async fn set_after(hub: &dyn Hub, repo: &str, after: After) -> Result<()> {
     set_slot(
         hub,
         repo,
         |wants| &mut wants.after,
         after,
-        |old, new| old.id == new.id || old.at > new.at,
+        |old, new| old.id == new.id || (old.from == new.from && old.at > new.at),
     )
     .await
 }
@@ -145,4 +146,67 @@ pub async fn clear_due(hub: &dyn Hub, repo: &str, id: &str) -> Result<()> {
 /// Clear the follow-check wish `id`, leaving a newer release in place.
 pub async fn clear_after(hub: &dyn Hub, repo: &str, id: &str) -> Result<()> {
     clear_slot(hub, repo, |wants| &mut wants.after, |old| old.id == id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn set_after_only_compares_age_within_the_same_source() {
+        let (bus, _clock) = MemoryHub::scripted();
+        let hub = bus.connect("release");
+        let now = hub.clock().now();
+        let until = now + Duration::hours(1);
+
+        // Pending newer publication from the previous source repository.
+        set_after(
+            &hub,
+            "hgl-compiler",
+            After {
+                id: "old-pub".into(),
+                from: "old-source".into(),
+                at: now + Duration::minutes(10),
+                until,
+            },
+        )
+        .await
+        .unwrap();
+
+        // A delayed event from a different source replaces the stale wish from the old source.
+        set_after(
+            &hub,
+            "hgl-compiler",
+            After {
+                id: "new-pub".into(),
+                from: "hgraph".into(),
+                at: now,
+                until,
+            },
+        )
+        .await
+        .unwrap();
+        let saved = read(&hub, "hgl-compiler").await.unwrap().after.unwrap();
+        assert_eq!(saved.id, "new-pub");
+        assert_eq!(saved.from, "hgraph");
+
+        // An older event from the same source does not overwrite the newer one.
+        set_after(
+            &hub,
+            "hgl-compiler",
+            After {
+                id: "earlier-same".into(),
+                from: "hgraph".into(),
+                at: now - Duration::minutes(5),
+                until,
+            },
+        )
+        .await
+        .unwrap();
+        let saved = read(&hub, "hgl-compiler").await.unwrap().after.unwrap();
+        assert_eq!(saved.id, "new-pub");
+    }
 }

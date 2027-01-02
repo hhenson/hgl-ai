@@ -444,7 +444,8 @@ repository that `serves` does not name. One that cannot be read stays, and is lo
   beside the messages finishes or drops them after their limit, so a restart loses none. If it
   cannot be read, nothing in it counts and the next wish overwrites it.
 - **`doc.release.started.ID`** holds the outcome of an operator `prepare` request (`open` before
-  `doc.release.run.REPO` is written, then `done` or `refused`), settled before any later run
+  `doc.release.run.REPO` is written, then immutable `done` or `refused`), tracked per repository
+  in `doc.release.starting.REPO` while `open` and settled by direct lookup before any later run
   replaces `doc.release.run.REPO`, so redeliveries and restarts repeat the same reply.
 - **`doc.release.tests.REPO`** has the runs of tests that the tester said have ended, by their
   build, of the newest 64 builds. A pass among them is judged without the other records. Where there
