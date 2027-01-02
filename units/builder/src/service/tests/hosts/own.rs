@@ -466,6 +466,39 @@ async fn an_overdue_retry_leaves_the_answer_to_another_build() {
     }
 }
 
+/// hgl-ai#8629: two retries with no event between them. Each owes its note, and that
+/// of the last one counts, so the records have to tell which that is.
+#[tokio::test(start_paused = true)]
+async fn two_retries_before_the_next_event_have_an_order() {
+    let wait = std::time::Duration::from_secs(1200);
+    let (memory, clock) = setup();
+    let a = with_deadline(&memory, wait).await;
+    let h = a.h.as_ref();
+    let (ask, _) = retried_beside(&a, "not-run").await;
+    let mut ids = Vec::new();
+    for (seq, sender) in [(101, "coordinator"), (102, "operator")] {
+        let mut again = by_coordinator(&ask);
+        again.env.id = format!("again-{sender}");
+        again.env.sender = sender.into();
+        again.place = hgl_ai_kit::Place::new("REQ", seq);
+        ids.push(accept(&a, &again).await.unwrap());
+    }
+    end(&a, &ids[1]).await;
+    clock.advance(chrono::Duration::seconds(1200));
+    assert!(look(&a, &ids[0]).await.unwrap());
+    let mut places = Vec::new();
+    for id in &ids {
+        let row = get(h, id).await.unwrap().value;
+        assert_eq!(row["note_owed"], true, "{row}");
+        assert_eq!(notes(&memory, id), 1);
+        places.push(row["admitted"].clone());
+    }
+    for k in ["evt", "seen"] {
+        assert_eq!(places[0][k], places[1][k], "{k}");
+    }
+    assert_eq!([&places[0]["req"], &places[1]["req"]], [101, 102]);
+}
+
 /// Without the setting the retry is placed, whatever became of the other build.
 #[tokio::test(start_paused = true)]
 async fn without_the_setting_a_retry_is_placed_beside_another_build() {

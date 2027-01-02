@@ -99,6 +99,9 @@ One that is overdue ends so even if a place is free by then or comes free in tha
 
 Such an end is an answer.
 The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
+A builder that ends the build of a retired one sends that note itself, and the record still names the retired host.
+Of several attempts at one ask the last one's note counts.
+`admitted` tells which that is: how far the hub's events were, and where no event came between two, the place of the request (`req`).
 The author or the operator can ask anew.
 No note is owed where a newer ask or another build of the same ask answers the author.
 With the setting on, the coordinator's retry that has no host yet therefore waits for another build of the same ask, and ends silently once that one has a result.

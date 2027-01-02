@@ -96,7 +96,7 @@ impl Worker {
         if !self.place_ready(h, m, &r["asked"]["request"]).await? {
             return Ok(None);
         }
-        self.stamp(h, &mut r).await?;
+        self.stamp_asked(h, m, &mut r).await?;
         if let Some(old) = old {
             if !self.placed_anew(h, old).await? {
                 return Ok(None);

@@ -607,6 +607,27 @@ mod tests {
         path
     }
 
+    /// hgl-ai#8629: the list of settings names each wait that a live rule can change.
+    #[test]
+    fn the_list_of_settings_has_each_live_wait() {
+        let schema = include_str!("../../../contracts/rules/doc.rules.v2.schema.json");
+        let schema: Value = serde_json::from_str(schema).unwrap();
+        let waits = schema
+            .pointer("/properties/builder/properties/waits/additionalProperties/properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        let listed: Vec<Vec<&str>> = include_str!("../settings.tsv")
+            .lines()
+            .map(|line| line.split('\t').collect())
+            .collect();
+        for key in waits.keys() {
+            let name = format!("builder.waits.*.{key}");
+            let row = listed.iter().find(|row| row[1] == name);
+            let row = row.unwrap_or_else(|| panic!("{name} is not listed"));
+            assert_eq!(row[3..5], ["rules", "yes"], "{name}");
+        }
+    }
+
     #[test]
     fn pack_settings_bound_the_lifetime_and_allow_zero_room() {
         let table = "keep_limit='1h'\nkeep_sweep='15s'\ntransfer_idle='3m'\nkept_bytes=0"
