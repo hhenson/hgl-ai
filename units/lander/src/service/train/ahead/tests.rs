@@ -595,7 +595,8 @@ async fn takeover_during_successor_failure_and_release() -> Result<()> {
     let tip = j.ahead().rows[0].jobs[0].clone();
     j.release().await?;
     clock.set(tip.until);
-    assert!(!lander.ended_before_retry(&tip, &settings.figures).await?);
+    let left = lander.left_before_retry(&tip, &settings.figures).await?;
+    assert!(left == Left::Gate);
     let key = format!("doc.builder.build.{}", tip.build());
     let mut doc = builder.doc_get(&key).await?.unwrap();
     let mut admission =
@@ -824,14 +825,18 @@ async fn landing_promotes_only_the_predicted_base_and_takeover_recovers_the_gate
     Ok(())
 }
 
-/// One member on two platforms. Its gate has failed on one, and the figure is spent: nobody goes
-/// back, that is said with the command, and the other run is stopped all the same.
+/// One member on two platforms. Its gate has failed on one. Where the figure is spent nobody goes
+/// back, that is said with the command, and the other run is stopped all the same. Else the search
+/// begins at once, while that run still goes on (hgl-ai#8493).
 #[tokio::test(start_paused = true)]
-async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped() -> Result<()> {
-    for most in [0, 3] {
+async fn a_failed_kept_gate_is_held_at_the_figure_or_searched_and_its_other_run_is_stopped()
+-> Result<()> {
+    for (most, stops) in [(0, true), (3, true), (24, true), (24, false)] {
+        let spent = most.min(3);
         let peer = Peer::open().await?;
         let mut settings = peer.settings.clone();
         settings.figures.red_builds = most;
+        settings.gate.stop_on_failure = stops;
         let mut j = peer.take("one").await?;
         let (_, _, gate) = formation::tests::gated(&["alpha"])?;
         enqueue(&mut j, &gate.members[0], 1, &peer.clock).await?;
@@ -851,7 +856,7 @@ async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped()
         let verdict = end_run(&peer, &jobs[0], "20261218-164510-a70108", "fail").await?;
         end_run(&peer, &jobs[1], "20261218-164510-a70109", "running").await?;
         let book = j.ahead().clone();
-        j.pin_ahead(&book, &gate, most as usize).await?;
+        j.pin_ahead(&book, &gate, spent as usize).await?;
 
         let events = [&proofs[jobs[0].build()], &verdict];
         let mut look = peer.look(&gate, &proofs, &events);
@@ -859,11 +864,20 @@ async fn a_failed_kept_gate_at_the_figure_is_held_and_its_other_run_is_stopped()
         let mut train = Train::default();
         let check = &mut review::Check::default();
         let progress = Box::pin(peer.lander.ahead(&mut j, look, &mut train, check)).await?;
-        assert!(matches!(progress, Progress::Waiting));
-        assert_eq!(train.held, Some(Held::new(most as usize, 1, most)));
-        assert!(train.alarm.unwrap().contains("red_builds"));
         let h = peer.lander.hub.as_ref();
-        assert!(cancel::is_stopped(h, jobs[1].build()).await?);
+        assert_eq!(cancel::is_stopped(h, jobs[1].build()).await?, stops);
+        if most == spent {
+            assert!(matches!(progress, Progress::Waiting));
+            assert_eq!(train.held, Some(Held::new(most as usize, 1, most)));
+            assert!(train.alarm.unwrap().contains("red_builds"));
+        } else if stops {
+            assert!(matches!(progress, Progress::Narrow(_)));
+        } else {
+            assert!(matches!(progress, Progress::Waiting));
+            continue;
+        }
+        let asked = next_request(&peer.memory.connect("tester.test-a"), "tester").await?;
+        assert_eq!(asked.env.kind, "req.tester.cancel");
         assert_eq!(peer.sent("ask.cancel"), 1);
     }
     Ok(())
@@ -985,6 +999,112 @@ async fn passed_front_waiting_for_review_restacks_a_moved_successor() -> Result<
     Ok(())
 }
 
+/// hgl-ai#8493: the host of the old compile never answers, and the clock stands still.
+#[tokio::test(start_paused = true)]
+async fn a_moved_head_is_compiled_while_the_old_host_is_silent() -> Result<()> {
+    for (status, handed, tested) in [
+        ("running", false, false),
+        ("pass", false, false),
+        ("pass", true, false),
+        ("pass", true, true),
+    ] {
+        let peer = Peer::open().await?;
+        let (mut j, all) = staged_pair(&peer).await?;
+        let builder = peer.memory.connect("builder.lab1");
+        record_compile(&builder, &j.ahead().rows[1], false).await?;
+        let mut book = j.ahead().clone();
+        let old = &mut book.rows[1].jobs[0];
+        let key = format!("doc.builder.build.{}", old.build());
+        let mut doc = builder.doc_get(&key).await?.unwrap();
+        doc.value["status"] = json!(status);
+        builder.doc_update(&key, doc.value, doc.revision).await?;
+        old.gate = handed.then(|| Handoff {
+            id: "gate".into(),
+            host: "lab1".into(),
+            body: json!({}),
+        });
+        let old = old.clone();
+        j.save_ahead(&book).await?;
+        let run = "20261218-164510-a70107";
+        if tested {
+            end_run(&peer, &old, run, "running").await?;
+        }
+        move_successor(&peer, &mut j, all).await?;
+        peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+        assert_eq!(j.ahead().rows.len(), 1);
+
+        let mut figures = peer.settings.figures.clone();
+        figures.ask_seconds = 30;
+        peer.lander.clean_ahead(&mut j, &figures, false).await?;
+        // Its pack is still to be given back. Nothing of it can begin any more.
+        assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+        let stopped = cancel::is_stopped(peer.lander.hub.as_ref(), old.build()).await?;
+        assert_eq!(stopped, status == "running" || handed);
+        peer.step(&mut j, true, &BTreeMap::new(), &[]).await?;
+        assert_eq!(peer.sent("req.builder.run"), 3, "{status} {handed}");
+        assert_ne!(j.ahead().rows[1].jobs[0].build(), old.build());
+        if tested {
+            let tester = peer.memory.connect("tester.test-a");
+            let (hub, work) = (&peer.lander.hub, &peer.lander.cancellations);
+            cancel::tests::asked_again_once_back(hub, work, &tester, "tester", run, &peer.clock)
+                .await?;
+        }
+        let all = peer.memory.stored().into_iter();
+        let all = all.filter_map(|m| m.decode().ok());
+        let cancels = all.filter(|m| m.env.kind == "req.tester.cancel").count();
+        assert_eq!(cancels, 2 * usize::from(tested));
+    }
+    Ok(())
+}
+
+/// hgl-ai#8493: a compile that took too long gets a replacement at once. Its builder loses the
+/// request to give the pack back, and a later lander asks for it again.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_compile_is_asked_for_its_pack_until_it_is_given_back() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    let old = j.ahead().rows[0].jobs[0].clone();
+    record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let key = format!("doc.builder.build.{}", old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["status"] = json!("running");
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    j.release().await?;
+    let late = peer.settings.compile_ahead["demo"].timeout_seconds;
+    peer.clock.advance(seconds(late));
+
+    let release = "req.builder.release-pack";
+    let mut j = peer.take("late").await?;
+    peer.step(&mut j, false, &BTreeMap::new(), &[]).await?;
+    assert_ne!(j.ahead().rows[0].jobs[0].build(), old.build());
+    assert_eq!(peer.sent("req.builder.run"), 3);
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+    assert!(j.ahead().fences.is_empty());
+    j.release().await?;
+    // It is lost with the lander that sent it.
+    let lost = request_of(&builder, release).await?;
+
+    let settings = Live::open(peer._files[0].path())?;
+    let next = Lander::open(peer.lander.hub.clone(), Box::new(Hosts), settings).await?;
+    let mut j = peer.take("restarted").await?;
+    let mut figures = peer.settings.figures.clone();
+    figures.ask_seconds = 30;
+    next.clean_ahead(&mut j, &figures, false).await?;
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+    let asked = request_of(&builder, release).await?;
+    assert_ne!(asked.env.id, lost.env.id);
+    assert_eq!(asked.body, lost.body);
+    assert_eq!(asked.body["build"], old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    next.clean_ahead(&mut j, &figures, false).await?;
+    assert!(j.ahead().retired.is_empty());
+    assert_eq!(j.ahead().rows.len(), 2);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn moved_head_fences_only_the_suffix_and_a_conflict_ends_only_its_ask() -> Result<()> {
     let peer = Peer::open().await?;
@@ -1083,6 +1203,56 @@ async fn stopped_test_waits_through_takeover_before_retrying() -> Result<()> {
     Ok(())
 }
 
+async fn next_request(h: &dyn Hub, unit: &str) -> Result<Message> {
+    let delivery = h.requests(unit).await?.next().await.unwrap()?;
+    let m = delivery.message.clone().unwrap();
+    delivery.ack().await?;
+    Ok(m)
+}
+
+/// The next request of this kind to the builder, past those for a compile.
+async fn request_of(builder: &dyn Hub, kind: &str) -> Result<Message> {
+    loop {
+        let asked = next_request(builder, "builder").await?;
+        if asked.env.kind == kind {
+            return Ok(asked);
+        }
+        assert_ne!(asked.env.kind, "req.builder.gate");
+    }
+}
+
+/// hgl-ai#8493: the round goes on, and the reply of the builder wakes the next one.
+#[tokio::test(start_paused = true)]
+async fn a_pack_is_given_back_without_a_wait_for_its_builder() -> Result<()> {
+    let peer = Peer::open().await?;
+    let (mut j, _) = staged_pair(&peer).await?;
+    let builder = peer.memory.connect("builder.lab1");
+    record_compile(&builder, &j.ahead().rows[0], false).await?;
+    let old = j.ahead().rows[0].jobs[0].clone();
+    let mut figures = peer.settings.figures.clone();
+    figures.ask_seconds = 30;
+    let repo = old.body["repo"].as_str().unwrap();
+    let mut news = peer.lander.repo(repo).news.subscribe();
+    // The clock stands still, so a wait for the answer would never end.
+    peer.lander.clean_ahead(&mut j, &figures, true).await?;
+    assert_eq!(j.ahead().retired.as_slice(), std::slice::from_ref(&old));
+
+    let release = "req.builder.release-pack";
+    let asked = request_of(&builder, release).await?;
+    assert_eq!(asked.body["build"], old.build());
+    let key = format!("doc.builder.build.{}", old.build());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["reservation_ended"] = json!({"reason":"release","at":"20261218T164530Z"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    builder
+        .answer(&asked, Reply::done().body(&asked.env.id))
+        .await?;
+    news.changed().await?;
+    peer.lander.clean_ahead(&mut j, &figures, true).await?;
+    assert!(j.ahead().retired.is_empty());
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancellation_marks_a_claim_in_flight_and_uses_the_first_reason() -> Result<()> {
     let peer = Peer::open().await?;
@@ -1100,21 +1270,12 @@ async fn cancellation_marks_a_claim_in_flight_and_uses_the_first_reason() -> Res
     let run = json!({"build":first.build(),"id":"20261218-164510-a70106","host":"test-a"});
     let jobs = [first, second];
     let reason = "ended: the gate failed on macos-arm64";
-    // No tester replies. The durable marks must already cover both builds.
-    assert!(
-        stop_siblings(h, &jobs, &[run], &[], reason, peer.clock.now())
-            .await
-            .is_err()
-    );
+    // No tester replies, and nobody waits for that. The durable marks cover both builds.
+    let by = (&peer.lander.hub, &peer.lander.cancellations);
+    stop_siblings(by, &jobs, &[run], &[], reason, seconds(30)).await?;
     assert!(cancel::is_stopped(h, jobs[1].build()).await?);
-    let sent = peer
-        .memory
-        .stored()
-        .into_iter()
-        .find(|m| m.subject.ends_with("ask.cancel"))
-        .unwrap()
-        .decode()
-        .unwrap();
+    let sent = next_request(&peer.memory.connect("tester.test-a"), "tester").await?;
+    assert_eq!(sent.env.kind, "req.tester.cancel");
     assert_eq!(sent.body["reason"], prior);
     Ok(())
 }

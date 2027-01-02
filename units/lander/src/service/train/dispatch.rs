@@ -161,14 +161,9 @@ impl Lander {
                 if s.gate.stop_on_failure {
                     let why = format!("ended: the gate failed on {}", waits.failures[0].platform);
                     let stop = Some((&*why, seconds(s.figures.ask_seconds)));
-                    let ended = self.cancellations.train_ended(
-                        self.hub.as_ref(),
-                        &repo,
-                        active,
-                        jobs,
-                        answers,
-                        stop,
-                    );
+                    let ended = self
+                        .cancellations
+                        .train_ended(&self.hub, &repo, active, jobs, answers, stop);
                     if let Err(e) = ended.await {
                         let why = crate::redact::redact(&format!("{e:#}"));
                         tracing::warn!(repo, %why, "could not stop the rest of a failed gate");

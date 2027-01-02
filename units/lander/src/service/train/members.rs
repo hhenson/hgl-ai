@@ -233,6 +233,15 @@ impl Train {
             .collect();
     }
 
+    /// Why the gate of before is still there.
+    fn drains(&self) -> Option<String> {
+        let old = self.draining.as_ref()?;
+        Some(match self.rereads.is_empty() {
+            true => format!("waiting for the earlier gate on {old} to finish"),
+            false => format!("the gate on {old} stays while the forge reads labels again"),
+        })
+    }
+
     pub(super) fn describe(&self, pr: u64, judged: &mut Judged) {
         let standing = &mut judged.standing;
         let Some(index) = self.members.iter().position(|m| m.staged.pr == pr) else {
@@ -241,6 +250,12 @@ impl Train {
                 None => "waiting to join the train".to_owned(),
             };
             standing.take::<()>(9, Err(on(9, reason)));
+            // The one whose labels are unread is no member of this look.
+            if self.rereads.contains(&pr)
+                && let Some(why) = self.drains()
+            {
+                standing.replace(5, on(5, why));
+            }
             return;
         };
         if index < self.active && !self.targets.is_empty() {
@@ -255,8 +270,8 @@ impl Train {
             ("next train", self.active, self.members.len())
         };
         let tip = &self.members[end - 1].staged.merge;
-        let mut waits = if let Some(old) = &self.draining {
-            Some(format!("waiting for the earlier gate on {old} to finish"))
+        let mut waits = if let Some(why) = self.drains() {
+            Some(why)
         } else if let Some(why) = &self.isolating {
             Some(why.clone())
         } else if self.active > 0 && standing.needs(5) {

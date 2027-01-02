@@ -153,6 +153,7 @@ the repository's running gate count.
 
 `build status ID` names in `way_out` the command that gets past the build's state.
 
+- `override end --authors HOST` or `--authors REPO#N` ends the queued builds that authors asked for ([Shares](docs/shares.md#no-place-for-an-authors-build)).
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
 - The builds of a builder that is away move to a peer after `waits.absent_for`, where one
