@@ -181,6 +181,15 @@ impl Fixture for Nats {
         Place::new(&ack.stream, ack.sequence)
     }
 
+    async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
+        let publish = async_nats::jetstream::context::Publish::build()
+            .message_id(&reply.env.id)
+            .header("Hgl-Request", binding)
+            .payload(reply.encode().into());
+        let sent = self.hub.admin().send_publish(subject.to_owned(), publish);
+        sent.await.unwrap().await.unwrap();
+    }
+
     async fn remove(&self, place: &Place) {
         let stream = self.hub.admin().get_stream(&place.stream).await.unwrap();
         assert!(stream.delete_message(place.seq).await.unwrap());
@@ -191,6 +200,17 @@ impl Fixture for Nats {
         let old = js.get_stream(stream).await.unwrap();
         js.delete_stream(stream).await.unwrap();
         let config = old.cached_info().config.clone();
+        js.create_stream(config).await.unwrap();
+    }
+
+    async fn expire_requests(&self, _: hgl_ai_kit::Time) {
+        // Recreate REQ after stopping its readers. Keep sequence order
+        // and the replies, but forget duplicate ids without waiting a day.
+        let js = self.hub.admin();
+        let old = js.get_stream("REQ").await.unwrap();
+        let mut config = old.cached_info().config.clone();
+        config.first_sequence = Some(old.cached_info().state.last_sequence + 1);
+        js.delete_stream("REQ").await.unwrap();
         js.create_stream(config).await.unwrap();
     }
 
@@ -261,6 +281,75 @@ async fn observes_state_on_nats() {
 #[tokio::test]
 async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
+}
+
+/// Only a reply or a pass without the request sequence is an older program's. One whose
+/// sequence cannot be read is not taken for it, though its content is bound.
+#[tokio::test]
+async fn a_request_sequence_that_cannot_be_read_is_not_a_missing_one() {
+    let f = Nats::start().await;
+    let js = f.hub.admin();
+    let asker = f.connect("asker").await;
+    let until = || f.clock.now() + chrono::Duration::minutes(1);
+    let unit = f.connect("answerer").await;
+    let mut requests = unit.requests("answerer").await.unwrap();
+    for (id, bad) in [("word", "x"), ("overflow", "18446744073709551616")] {
+        let ask = || Draft::new("req.answerer.add", json!({})).id(id);
+        let none = asker.request(ask(), f.clock.now()).await.unwrap();
+        assert_eq!(none, Answer::NoAnswer { id: id.into() });
+        let given = requests.next().await.unwrap().unwrap();
+        let request = given.message.as_ref().unwrap();
+        // A reply of this unit, with its sequence spoilt on the way.
+        let stale = Reply::value(json!("stale")).body(id);
+        unit.answer(request, stale).await.unwrap();
+        let replies = js.get_stream("REPLY").await.unwrap();
+        let subject = request.env.reply.clone().unwrap();
+        let raw = replies.get_last_raw_message_by_subject(&subject).await;
+        let raw = raw.unwrap();
+        let mut headers = async_nats::HeaderMap::new();
+        let binding = raw.headers.get("Hgl-Request").unwrap().as_str();
+        headers.insert("Hgl-Request", binding);
+        headers.insert("Hgl-Request-Sequence", bad);
+        let sent = js.publish_with_headers(subject, headers, raw.payload);
+        let sent = sent.await.unwrap().await.unwrap();
+        assert!(sent.sequence > raw.sequence && !sent.duplicate);
+
+        // It is no answer to the record, so the unit's takes its place. That an asker
+        // passes over it is tested in `hub::nats`, where the order is fixed.
+        let good = Reply::value(json!("good")).body(id);
+        let serve = unit.answer_once(request, good.clone());
+        let (answer, served) = tokio::join!(asker.request(ask(), until()), serve);
+        served.unwrap();
+        assert!(
+            matches!(&answer, Ok(Answer::Reply(r)) if r.body == good),
+            "{answer:?}"
+        );
+        given.ack().await.unwrap();
+    }
+
+    let router = f.connect("per-host.host-a").await;
+    let host = f.connect("per-host.host-b").await;
+    let mut shared = router.requests("per-host").await.unwrap();
+    let mut copies = host.addressed_requests("per-host").await.unwrap();
+    let ask = Draft::new("req.per-host.work.item", json!({})).id("spoilt-pass");
+    asker.request(ask, f.clock.now()).await.unwrap();
+    let given = shared.next().await.unwrap().unwrap();
+    let sent = router.pass(given.message.as_ref().unwrap(), "host-b").await;
+    let passed = js.get_stream("REQ").await.unwrap();
+    let raw = passed.get_raw_message(sent.unwrap().place.seq).await;
+    let raw = raw.unwrap();
+    let good = copies.next().await.unwrap().unwrap();
+    assert!(good.message.is_ok());
+    good.ack().await.unwrap();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Hgl-Request-Sequence", "x");
+    let sent = js.publish_with_headers(raw.subject.to_string(), headers, raw.payload);
+    assert!(!sent.await.unwrap().await.unwrap().duplicate);
+    let spoilt = copies.next().await.unwrap().unwrap();
+    let why = &spoilt.message.as_ref().unwrap_err().reason;
+    assert!(why.contains("Hgl-Request-Sequence"), "{why}");
+    spoilt.ack().await.unwrap();
+    given.ack().await.unwrap();
 }
 
 #[tokio::test]
@@ -645,6 +734,8 @@ enum Fault {
     CorruptGet,
     /// Answer the request after a batch that ends with the mark with 503.
     NoResponder,
+    /// Create this document before the first delivery with the mark goes on. Nothing is lost.
+    Write(Arc<dyn Hub>, &'static str),
 }
 
 /// Drop a delivery, end its pull early, or corrupt a matching raw GET response.
@@ -705,6 +796,13 @@ async fn line(
                             if seen.swap(true, Ordering::SeqCst) {
                                 retry.notify_one();
                             }
+                            continue;
+                        }
+                        if let Fault::Write(hub, name) = &fault {
+                            if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                                hub.doc_create(name, json!(1)).await.unwrap();
+                            }
+                            to_client.write_all(&frame).await?;
                             continue;
                         }
                         if matches!(fault, Fault::NoResponder) {
@@ -989,10 +1087,10 @@ async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
         .unwrap();
     let prefix = "doc.shelf.list.";
     let keys: Vec<_> = (0..300).map(|i| format!("{prefix}{i:03}")).collect();
-    for key in keys.iter().rev() {
-        hub.doc_create(key, json!("x".repeat(16 << 10)))
-            .await
-            .unwrap();
+    for (i, key) in keys.iter().rev().enumerate() {
+        // The size marks the first that a reader gives.
+        let size = if i == 0 { 1000 } else { 16 << 10 };
+        hub.doc_create(key, json!("x".repeat(size))).await.unwrap();
     }
     let few = "doc.shelf.few.";
     let one = format!("{few}a");
@@ -1001,6 +1099,18 @@ async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
     assert_eq!(hub.key_reads(), (0, 0), "a small place needs no reader");
     assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
     assert_eq!(hub.key_reads(), (keys.len() as u64, 0));
+
+    // Another key of the bucket, written between two pulls, does not disturb the reader, as it
+    // does a list at one sequence (hgl-ai#8598).
+    let write = Fault::Write(f.connect("shelf").await, "doc.shelf.sign");
+    let (url, written) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, write).await;
+    let key = f.hub.credential("shelf");
+    let beside = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(beside.doc_keys(prefix).await.unwrap(), keys);
+    assert!(written.load(Ordering::SeqCst));
+    assert_eq!(beside.key_reads(), (keys.len() as u64, 0), "one reader");
 
     // Room for more names than the 4 MiB of the first batch bring, and not for all.
     let name = format!("doc.{}.{}", "shelf", "list.000").capacity();
@@ -1019,6 +1129,24 @@ async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
     assert_eq!(limited.doc_keys(few).await, over);
     assert_eq!(limited.doc_keys(prefix).await, over);
     assert_eq!(limited.key_reads(), (read, 0));
+    // No part has room for the first name.
+    assert!(matches!(
+        limited.doc_keys_from(prefix, None).await,
+        Err(HubError::Invalid(_))
+    ));
+    // Room for some of the names: they come in parts, each once and in order.
+    let limited = limited.with_key_listing_limit(16 << 10);
+    assert!(limited.doc_keys(prefix).await.is_err());
+    let mut part = limited.doc_keys_from(prefix, None).await.unwrap();
+    let (mut given, mut parts) = (part.names, 1);
+    while let Some(next) = part.next {
+        part = limited.doc_keys_from(prefix, Some(&next)).await.unwrap();
+        given.append(&mut part.names);
+        parts += 1;
+    }
+    assert_eq!(given, keys);
+    assert!(parts > 1);
+    assert_eq!(limited.key_reads().1, 0);
     assert!(
         limited
             .doc_keys("doc.shelf.empty.")
@@ -2574,7 +2702,7 @@ async fn set_full(f: &Nats, stream: &str, full: bool) {
 }
 
 /// A unit whose way `loosen` gives its values, and gives none when it is run again.
-struct Rewrites([serde_json::Value; 2], AtomicBool);
+struct Rewrites([serde_json::Value; 2], Arc<AtomicBool>);
 
 #[async_trait]
 impl hgl_ai_kit::Unit for Rewrites {
@@ -2600,7 +2728,6 @@ async fn an_override_of_any_size_is_recorded_and_answered_again() {
     let f = Nats::start().await;
     let hub = f.connect("aside").await;
     let asker = f.connect("asker").await;
-    let key = f.hub.credential("asker").public_key();
     let text = |n: usize| json!({ "text": "\u{e9}\"".repeat(n) });
     let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
     let mut wide = body.clone();
@@ -2624,34 +2751,29 @@ async fn an_override_of_any_size_is_recorded_and_answered_again() {
         ),
         ("over", [json!(1), json!(2)], &wide, over, false),
     ] {
-        let unit = Rewrites(values.clone(), AtomicBool::new(false));
-        let mut service = hgl_ai_kit::Service::new("aside", "v1", hub.clone())
-            .boot(f.clock.now(), None)
-            .ways(&["loosen"])
-            .start(unit)
-            .await
-            .unwrap();
-        let until = f.clock.now() + chrono::Duration::seconds(30);
-        for (settled, want) in [(1, first.clone()), (2, first.clone().repeated())] {
-            if settled == 2 {
-                // The hub takes no repeat of the ask itself so soon after it.
-                let kind = "req.aside.override";
-                let time = hgl_ai_kit::clock::utc_stamp(f.clock.now());
-                let env = json!({ "id": id, "kind": kind, "v": 1, "time": time,
-                    "sender": "asker", "until": hgl_ai_kit::clock::utc_stamp(until),
-                    "reply": reply_subject("aside", &key, kind, id) });
-                let again = json!({ "env": env, "body": body });
-                f.inject(kind, serde_json::to_vec(&again).unwrap()).await;
-                service.wait(|s| s.settled.len() == settled).await;
+        let ran = Arc::new(AtomicBool::new(false));
+        for want in [first.clone(), first.clone().repeated()] {
+            if want.repeated {
+                // Let the second ask store its own record. Injecting a copy
+                // would leave the asker joined to the first REQ sequence.
+                f.expire_requests(f.clock.now()).await;
             }
+            let unit = Rewrites(values.clone(), ran.clone());
+            let mut service = hgl_ai_kit::Service::new("aside", "v1", hub.clone())
+                .boot(f.clock.now(), None)
+                .ways(&["loosen"])
+                .start(unit)
+                .await
+                .unwrap();
+            let until = f.clock.now() + chrono::Duration::seconds(30);
             let ask = Draft::new("req.aside.override", body.clone()).id(id);
             let Answer::Reply(reply) = asker.request(ask, until).await.unwrap() else {
                 panic!("no reply")
             };
             assert_eq!(Reply::of(&reply.body).unwrap().1, want, "{id}");
-            service.wait(|s| s.settled.len() == settled).await;
+            service.wait(|s| s.settled.len() == 1).await;
+            service.stop().await.unwrap();
         }
-        service.stop().await.unwrap();
         let name = format!("doc.aside.override.{id}");
         let kept = hub.doc_get(&name).await.unwrap().unwrap().value;
         let event = events.get_last_raw_message_by_subject("evt.aside.override");

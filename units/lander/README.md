@@ -102,7 +102,9 @@ the service cancels and joins the tasks before returning.
    A new head confirmed by the receiver stops older gate and Ready work
    even with `gate.stop_on_failure = false`. The lander saves the first
    reason in `doc.lander.cancel.<build>` before sending `req.builder.cancel`
-   and `req.tester.cancel` to the hosts with pending work. A late pass
+   and `req.tester.cancel` to the hosts with pending work. No landing waits for the answer
+   or for the end of that work, as its result is not used (#8493). A host that does not answer
+   is asked again when it gives its next sign of life (`alive.v1`), also by a later lander. A late pass
    cannot start tests. That holds too for a build that the builder is still admitting: `sent` in
    `doc.lander.dispatch` has the ID of each gate build from before its request leaves, also once
    its ask has left, and each without a record is stopped before the new visit is saved (#5798).

@@ -210,6 +210,10 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    /// The members of the gate that is saved: a label that only delays a start is late.
+    started: BTreeSet<String>,
+    /// The tip of a finished gate that stays while the forge reads labels again, and until when.
+    rereads: Option<(String, Time)>,
     batch: Batch,
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
@@ -262,6 +266,8 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            started: BTreeSet::new(),
+            rereads: None,
             batch: Batch::Unavailable,
             flow_destination: false,
             merges: BTreeMap::new(),
@@ -367,6 +373,8 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    /// A platform has passed on top of asks ahead. That alone lets nothing land.
+    begun: bool,
     /// At least one platform failed, even if other platforms still need a result.
     gate_failed: bool,
     /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be
@@ -786,7 +794,7 @@ impl Lander {
             let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
-                let h = self.hub.as_ref();
+                let h = &self.hub;
                 let tip = &record.staged.merge;
                 let sent = journal.sent();
                 let stop = self.cancellations.covered(h, &prefix, tip, sent, wait);
