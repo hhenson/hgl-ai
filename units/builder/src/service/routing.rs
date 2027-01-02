@@ -789,10 +789,21 @@ impl Worker {
         if rows.is_empty() {
             return Ok(Placement::away(&gone, &why));
         }
+        let pinned_delivery = if let Target::Delivery(here, request, delivery) = target {
+            let passed = delivery
+                .filter(|m| m.env.host.is_some())
+                .map(passed_copy)
+                .transpose()?
+                .unwrap_or(false);
+            !passed && request["env"]["host"] == here && ready::pinned(h, request).await?
+        } else {
+            false
+        };
         // Do not trap an iterate build on a host with 0 TEST slots while
         // another eligible host has one (or has not published its new epoch's
-        // figures yet), live or away.
-        if needs_test_slot && !matches!(target, Target::Pair(..)) {
+        // figures yet), live or away. A request addressed to this host by the
+        // caller keeps its destination, as when naming the host in the body.
+        if needs_test_slot && !matches!(target, Target::Pair(..)) && !pinned_delivery {
             // One that refuses the steps of an author hides no other one. A build that moves was
             // accepted before, and nobody refuses it.
             let rooms = match by.author && !matches!(target, Target::Moved(..)) {
@@ -924,18 +935,20 @@ impl Worker {
                     let rooms = rows.iter().map(|row| (row.label.clone(), room(row)));
                     rooms.collect()
                 };
+                let all_used = self.tests_in(h, &history, repo, false).await?;
+                let named_used = if by.author {
+                    Some(self.tests_in(h, &history, repo, true).await?)
+                } else {
+                    None
+                };
                 let rank = |row: &BuilderRecord| {
                     let room = rooms.get(&row.label);
-                    let used = |named: bool| {
-                        let same = saved.iter().filter(|r| {
-                            own::host_of(r) == Some(row.label.as_str())
-                                && queue::test_repo(r) == Some(repo)
-                                && pending(r)
-                                && (!named || request::author_names_steps(&r["asked"]["request"]))
-                        });
-                        same.count() as u64
+                    let free = |r: &Room| {
+                        r.tests > all_used.total(&row.label)
+                            && named_used
+                                .as_ref()
+                                .is_none_or(|used| r.most > used.total(&row.label))
                     };
-                    let free = |r: &Room| r.tests > used(false) && r.most > used(true);
                     (Room::rank(room), room.is_some_and(free))
                 };
                 if let Some(best) = rows.iter().map(rank).max() {
