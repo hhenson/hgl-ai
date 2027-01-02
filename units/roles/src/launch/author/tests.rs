@@ -45,13 +45,22 @@ impl Place {
     }
 
     fn plan_with_reads(&self, job: &Job, reads: &[&std::path::Path]) -> Result<Command> {
+        self.plan_with(job, reads, &[])
+    }
+
+    fn plan_with(
+        &self,
+        job: &Job,
+        reads: &[&std::path::Path],
+        login_files: &[PathBuf],
+    ) -> Result<Command> {
         let root = self.task.parent().unwrap();
         super::super::cap(
             &self.env,
             job,
             &self.task,
             (&self.task.join("src"), reads),
-            &root.join("session"),
+            (&root.join("session"), login_files),
             &root.join("binding"),
             None,
         )
@@ -100,6 +109,58 @@ fn cap_grants_readable_access_to_the_spilled_prompt_history_dir() {
             .any(|w| w[0] == "--readable" && w[1] == hist.as_os_str()),
         "{args:?}"
     );
+}
+
+#[test]
+fn cap_passes_login_files_as_grant_read_and_leaves_empty_unchanged() {
+    let p = Place::new();
+    let files = [
+        PathBuf::from("/srv/agy-a/.gemini/antigravity-cli/antigravity-oauth-token-unified"),
+        PathBuf::from("/srv/agy-a/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"),
+    ];
+    for role in [
+        "implementor",
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "controller",
+    ] {
+        let mut job = Job::parse(&example("assign")).unwrap();
+        job.role = role.into();
+        let without = p.plan_with(&job, &[], &[]).unwrap();
+        let without_args: Vec<_> = without
+            .as_std()
+            .get_args()
+            .map(|a| a.to_os_string())
+            .collect();
+        assert!(
+            !without_args.iter().any(|a| a == "--grant-read"),
+            "{role}: {without_args:?}"
+        );
+
+        let with = p.plan_with(&job, &[], &files).unwrap();
+        let with_args: Vec<_> = with.as_std().get_args().map(|a| a.to_os_string()).collect();
+        let sep = with_args.iter().position(|a| a == "--").unwrap();
+        let before = &with_args[..sep];
+        let grants: Vec<PathBuf> = before
+            .windows(2)
+            .filter(|w| w[0] == "--grant-read")
+            .map(|w| PathBuf::from(&w[1]))
+            .collect();
+        assert_eq!(grants, files, "{role}: {with_args:?}");
+
+        let mut stripped = Vec::new();
+        let mut i = 0;
+        while i < with_args.len() {
+            if i < sep && with_args[i] == "--grant-read" {
+                i += 2;
+            } else {
+                stripped.push(with_args[i].clone());
+                i += 1;
+            }
+        }
+        assert_eq!(stripped, without_args, "{role}");
+    }
 }
 
 #[test]

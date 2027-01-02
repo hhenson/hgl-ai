@@ -4,12 +4,12 @@
 //! context layer to the architect seat and has tree remove the task's place.
 use crate::{
     Env,
-    job::{check_handoff, id, matches, turn_id},
+    job::{Binding, check_handoff, id, matches, turn_id},
     prepared::{self, Answer, Bridge},
     redact::single_line,
     way,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 const CLOSING: [&str; 2] = ["note.landed", "note.closed"];
@@ -102,28 +102,11 @@ impl Closing {
             "expected the worker's own task tree"
         );
         let b = &v["binding"];
-        let fits = if role == "pin-updater" {
-            // A pin worker's binding names a host alone (review 11006, 6):
-            // no login, model or option of a run. A reader ignores a part
-            // it does not know (V5).
-            crate::pin::host_alone(b)
-        } else {
-            text(&b["account"], r"^[a-z0-9][a-z0-9_-]{0,31}$")
-                && text(&b["family"], r"^[a-z][a-z0-9-]{0,22}$")
-                && matches!(
-                    b["runtime"].as_str(),
-                    Some("claude" | "codex" | "agy" | "kimi")
-                )
-                && b["model"]
-                    .as_str()
-                    .is_some_and(|m| (1..=128).contains(&m.chars().count()))
-        };
+        let binding: Binding =
+            serde_json::from_value(b.clone()).context("invalid turn id or binding")?;
         ensure!(
             v["turn_id"].as_str().is_some_and(turn_id)
-                && b["number"].as_u64().is_some_and(|n| n > 0)
-                && b.get("index").is_none_or(Value::is_u64)
-                && text(&b["host"], r"^[a-z0-9][a-z0-9-]{0,31}$")
-                && fits,
+                && binding.check(b, role == "pin-updater", true),
             "invalid turn id or binding"
         );
         ensure!(
@@ -171,11 +154,11 @@ impl Closing {
         }
         Ok(Self {
             turn_id: v["turn_id"].as_str().unwrap().into(),
-            binding: b["number"].as_u64().unwrap(),
+            binding: binding.number,
             role: role.into(),
             repo: repo.into(),
             issue,
-            host: host.into(),
+            host: binding.host,
             handoff,
             unpaid,
             reader: (role == "reviewer").then(|| format!("{host}={repo}={issue}=read-{worker}")),
@@ -842,5 +825,19 @@ mod tests {
         assert_eq!(r["place_removed"], false);
         assert_eq!(r["messages"], json!(c.distil()));
         assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+    }
+
+    #[test]
+    fn closing_binding_uses_the_vendors_table() {
+        for row in hgl_ai_kit::adaptor::frame::vendors() {
+            let mut v = landed();
+            v["binding"]["runtime"] = json!(row.runtime);
+            assert!(Closing::parse(&v).is_ok(), "{}", row.runtime);
+        }
+        for bad in ["", "unknown", "Claude"] {
+            let mut v = landed();
+            v["binding"]["runtime"] = json!(bad);
+            assert!(Closing::parse(&v).is_err(), "{bad}");
+        }
     }
 }
