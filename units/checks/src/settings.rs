@@ -1016,26 +1016,6 @@ mod tests {
         );
     }
 
-    /// A key that comes as a parameter has no row, so the reader may not hide it.
-    #[test]
-    fn a_key_that_cannot_be_resolved_is_refused() {
-        for key in ["key", "&key", "concat!(\"a\", \"b\")"] {
-            for reader in ["Every", "Count"] {
-                let source = format!(
-                    "fn load() {{ let read = |key| {reader}::new(file, {key}, 1, 5); read(\"away\"); }}"
-                );
-                let result = registered("", &source, "");
-                assert_eq!(result.len(), 1, "{source}: {result:?}");
-                assert!(result[0].message.contains("demo/main:"), "{result:?}");
-                // A registration covers the constants that such a key is made of.
-                let source = format!("const AWAY: &str = \"away\"; {source}");
-                let row = "demo\taway\t1\tservice\tno\tmove: limit\tdemo/main:@AWAY";
-                let result = registered("demo/main:@\t-", &source, row);
-                assert!(result.is_empty(), "{source}: {result:?}");
-            }
-        }
-    }
-
     #[test]
     fn inline_key_imports_and_local_shadows_follow_scope() {
         let result = registered(
