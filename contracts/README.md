@@ -22,14 +22,17 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `offer.v1`, `file.unit.v1`,
-`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.lib.v1`, `file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## When a version goes
 
 1. A unit writes one version of each event and document, and accepts at most two of a
    request, command or override. No version is chosen by content.
-2. A new version stands alone: no `$ref` to another version of its own id.
+2. A new version stands alone: no `$ref` to another version of its own id, and it has every
+   way, kind and field still in use of all the versions that it replaces, not of the last one
+   alone. A version with the new way alone keeps the older ones in use for good, since the way
+   then picks the version.
 3. A change-over is four landings, each alone:
    1. Contracts add `v<N+1>`, with its own examples.
    2. Every reader takes `v<N>` and `v<N+1>`.
@@ -42,8 +45,12 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 4. The next contracts change deletes `v<N>`. Across all `unit.toml` an id never has more
    than two versions named.
 
-Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line. One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
+Contracts older than this rule may break 1, 2 and 4. The next version of such an id meets 2
+when it is published, and replaces all the older ones. The units meet 1 and 4 at the end of
+its change-over, when each reader has dropped all of those. Where more than two versions would
+be named on the way there, that id first needs a ruling of its own, stated here.
+
+One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
 `evt.watcher.stall`, and no other id, may stand in four versions, v2, v4, v6 and v9, until
 the hub holds none of the first three. That day is 14 days, the age of the stream `EVT`, after
 the watcher that writes v9 alone is installed. hgl-ai#8518 records the date, deletes the old
@@ -148,7 +155,7 @@ pattern is v2's check of that field.
 
 ## Reserved unit names
 
-No directory under `units/` has one of these names. Where a contract holds a unit,
+No directory under `units/` or `libs/` has one of these names. Where a contract holds a unit,
 each stands for a part of a repository that is not under `units/`:
 
 | Name | What it is |
@@ -194,6 +201,7 @@ common shapes:
 | `alive.v1` | the value of `doc.<unit>.alive.<host>` |
 | `offer.v1` | the value of `doc.builder.offer.<host>`, `doc.tester.offer.<host>` or `doc.bridge.offer.<host>` |
 | `file.unit.v1` | the value: `unit.toml` read as JSON |
+| `file.lib.v1` | the value: `lib.toml` read as JSON |
 | `file.hub.v1` | the value: a `hub.toml` read as JSON |
 | `binding.v1` | the value: a worker's binding, a part |
 | `key-token.v1` | the value: one part of a key, a string |
@@ -1627,10 +1635,14 @@ order below.
 **Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
 version rule. Each step is installed before the next one lands.
 
-1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6, which the
-   hub still holds. They land in this order, so that no fifth version is ever named:
-   1. The notifier (hgl-ai#8415), the only unit that names v8, takes v9 in its place.
-   2. State (hgl-ai#8426) adds v9. It goes there from v6 and names neither v7 nor v8.
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6 for
+   replay of what the hub still holds. State already moved to v2, v4, v6 and v9 in
+   hgl-ai#8426. The notifier still reads v2, v4, v6 and v8 and refuses v9. That leaves five
+   versions across the manifests. To recover within the four-version limit:
+   - Keep State on v2, v4, v6 and v9.
+   - The notifier (hgl-ai#8415) replaces v8 with v9, applies the v9 reader checks and uses
+     the v9 examples for its tests, restoring v2, v4, v6 and v9 across all `unit.toml`.
+   Both v9 readers must be installed before the watcher provides or writes v9 in step 2.
 2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
    its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
    and v6. A kind whose own rollout is not done is not reported yet.
@@ -2189,9 +2201,11 @@ Replace only the full gate proof as follows.
   before `C`. A replay can never become the original: for an expired
   pass at 5 (`doc.builder.compile-receipt.v1.examples/ok/expired-original.json`,
   job `20261231-120000-aa0005`, event `compiled-train-14-pass-5`, host
-  `lab1`, revision 865), a failure at 7 and an identical replay at 9
-  (`landing-attempt.v8.examples/reader-bad/replay-after-failure.json`),
-  citing 9 is refused because the receipt fixes the original at 5. If
+  `lab1`, revision 865), a failure at 7 and an identical replay at 9, a
+  mark citing `compiled: 9` (binding
+  `$KV.doc_builder.compile.20261231-120000-aa0005` at revision 865 and
+  `evt.builder.compiled` `after: 10`) is refused because the receipt
+  fixes the original at 5. If
   the receipt was lost before 5 expired, citing 9 is likewise refused
   either when the receipt is absent or when it is replaced by a matching
   `unproved` receipt for the same job, event `compiled-train-14-pass-5`,

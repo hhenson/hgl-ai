@@ -1,5 +1,6 @@
 use super::*;
 use crate::receiver::train::{Bounds, Member};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const ROWS: &str = r#"
@@ -86,6 +87,7 @@ struct History {
     branch: BTreeMap<String, Names>,
     merged: BTreeMap<String, Names>,
     inventory: BTreeMap<String, Names>,
+    inventory_unavailable: bool,
     manifests: BTreeMap<(String, String), Option<String>>,
 }
 
@@ -123,6 +125,7 @@ impl Source for History {
         })
     }
     fn inventory(&self, at: &str) -> Result<Names> {
+        ensure!(!self.inventory_unavailable, "invalid unit directory");
         Ok(self
             .inventory
             .get(at)
@@ -461,6 +464,93 @@ fn areas_and_new_units_need_the_plans_of_published_main() {
         assert_eq!(
             check(&src).err().unwrap().to_string(),
             "partial reviewed plan"
+        );
+    }
+}
+
+#[test]
+fn a_compile_plan_follows_the_same_recipe_rules_as_the_full_gate() {
+    for (unit, dir) in [
+        ("alpha", "units/alpha"),
+        ("kit", "units/builder/plans/Demo/kit"),
+    ] {
+        let (mut src, train) = history(&["kit/change"]);
+        let key = ("m0".to_owned(), format!("{dir}/recipe.toml"));
+        src.files
+            .insert(("m0".into(), format!("{dir}/tests.toml")), String::new());
+        let mut check = |owner: &str, filter: &str| {
+            let text = format!(
+                "repo='Demo'\n{owner}\n[[step]]\nname='build'\nrun='cargo build --locked'\n[[step]]\nname='more'\nrun='cargo build --release'\n{filter}"
+            );
+            let rev = u64::from_be_bytes(Sha256::digest(&text)[..8].try_into().unwrap()) >> 1;
+            src.files.insert(key.clone(), text);
+            let mut steps = vec![json!({"name":"build","status":"pass"})];
+            if filter.is_empty() {
+                steps.push(json!({"name":"more","status":"pass"}));
+            }
+            let body = json!({"steps":steps,"job":{
+                "unit":unit,"platform":"linux","arch":"x86_64","recipe_rev":rev}});
+            plan::compile::planned(&src, "Demo", &train, &body, false, true)
+                .map_err(|e| e.to_string())
+        };
+        let owner = format!("unit='{unit}'");
+        check(&owner, "").unwrap();
+        for wrong in ["", "unit='other'"] {
+            assert_eq!(check(wrong, "").unwrap_err(), "wrong gate recipe owner");
+        }
+        // The builder leaves out what this trigger does not select, but a
+        // reviewed plan may not say so.
+        let partial = check(&owner, "on=['nightly']");
+        if unit == "kit" {
+            assert_eq!(partial.unwrap_err(), "partial reviewed plan");
+            let paths = check(&owner, "paths=['src/**']");
+            assert_eq!(paths.unwrap_err(), "partial reviewed plan");
+        } else {
+            partial.unwrap();
+        }
+    }
+}
+
+#[test]
+fn compile_plan_skips_inventory_outside_judged_concrete_units() {
+    let (mut src, train) = history(&["docs/change"]);
+    src.inventory_unavailable = true;
+    for (unit, path, judged, ok) in [
+        ("repository", "recipe.toml", false, true),
+        ("repository", "recipe.toml", true, true),
+        (
+            "kit",
+            "units/builder/plans/Demo/kit/recipe.toml",
+            true,
+            true,
+        ),
+        ("alpha", "units/alpha/recipe.toml", false, true),
+        ("alpha", "units/alpha/recipe.toml", true, false),
+    ] {
+        let text = format!(
+            "repo='Demo'\nunit='{unit}'\n[[step]]\nname='build'\nrun='cargo build --locked'"
+        );
+        let rev = u64::from_be_bytes(Sha256::digest(&text)[..8].try_into().unwrap()) >> 1;
+        src.files.insert(("m0".into(), path.into()), text);
+        if unit == "kit" {
+            src.files.insert(
+                (
+                    "m0".into(),
+                    "units/builder/plans/Demo/kit/tests.toml".into(),
+                ),
+                String::new(),
+            );
+        }
+        let body = json!({
+            "steps":[{"name":"build","status":"pass"}],
+            "job":{"unit":unit,"platform":"linux","arch":"x86_64","recipe_rev":rev}
+        });
+        let result = plan::compile::planned(&src, "Demo", &train, &body, false, judged);
+        assert_eq!(
+            result.is_ok(),
+            ok,
+            "{unit} judged={judged}: {:?}",
+            result.err()
         );
     }
 }

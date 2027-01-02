@@ -20,8 +20,8 @@ option is refused, as `--root` and `--base` are.
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use`, `own-version` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
@@ -55,6 +55,21 @@ Against `--base`, dropping an existing `Level:` declaration is refused, and ever
 added task- or worker-state contract (across contract kinds, including schemas that carry
 task/worker state fields or `$ref` state targets, or a new major version of a contract that
 declared `Level:`) must carry a valid one.
+
+Three rules hold "When a version goes" (`contracts/README.md`) against the base, so what the
+base already has passes:
+- `own-version` (`contracts`): a new schema has no `$ref` to another version of its own id,
+  and an old one gains none. A reference through a third file is not followed.
+- `version-limit` (`units`): a change adds no version of an id while all `unit.toml`
+  together name more than two. `version-exceptions.tsv` has the exceptions: an id and
+  every version it may stand in, and no other.
+- `reader-behind` (`units`): a unit that provides a newer version in place of `v<N>` waits
+  until each unit that consumes `v<N>` also consumes a version that it still provides. Whether
+  those readers are installed is Deploy's to ask.
+
+`units` takes its base from `--base REV`, else from the merge base with `origin/main` or
+`main`. Where git finds none, as in a shallow clone, it says that it compared no versions and
+judges the rest. A base that is named and not found is exit 1.
 
 `unit-toml` holds each `unit.toml` to the schema of `file.unit.v1` that the program was built
 with, and its `name` to its directory. A new field of the schema needs no code here.
@@ -414,7 +429,7 @@ holds every area of the diff, a rename by both its paths and a deletion by its o
   exact base, with `--base` that base. For Ready it is the head's tree on its merge base
   with main, for the gate the merge tree on main. The head's own commits may claim a batch
   (below), which may also give `kit` with units. One commit of the caller's claims none.
-- A base that git cannot resolve is exit 1. Only a run with no `--base` looks for
+- A base that git cannot resolve is exit 1. Only a run of `change` with no `--base` looks for
   `origin/main` and then `main`, so a native caller always gives one.
 
 ## Batches
