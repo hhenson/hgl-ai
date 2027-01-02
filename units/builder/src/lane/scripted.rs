@@ -668,13 +668,7 @@ impl Executor for Script {
                 stderr: String::new(),
             });
         }
-        let out = self.answer(src, args)?;
-        Ok(RawOut {
-            ok: out.ok,
-            code: out.code,
-            stdout: out.stdout.into_bytes(),
-            stderr: out.stderr,
-        })
+        Err(HostError::Failed(format!("unexpected raw git {args:?}")))
     }
     fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));

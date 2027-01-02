@@ -933,14 +933,10 @@ pub trait Executor: Send + Sync {
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     /// Run Git on this executor's host, preserving raw stdout bytes.
-    fn git_bytes(&self, cwd: &str, args: &[&str]) -> Result<RawOut, HostError> {
-        let out = self.git(cwd, args)?;
-        Ok(RawOut {
-            ok: out.ok,
-            code: out.code,
-            stdout: out.stdout.into_bytes(),
-            stderr: out.stderr,
-        })
+    fn git_bytes(&self, _cwd: &str, _args: &[&str]) -> Result<RawOut, HostError> {
+        Err(HostError::Failed(
+            "this executor gives Git no raw output".into(),
+        ))
     }
     /// [`Executor::git`] with `lines`, so that one guarded process answers many questions.
     fn git_input(&self, _cwd: &str, _args: &[&str], _lines: Lines<'_>) -> Result<Out, HostError> {
@@ -1832,5 +1828,14 @@ mod tests {
         });
         assert_eq!(n.load(Ordering::SeqCst), 101);
         drop(h);
+    }
+
+    #[test]
+    fn default_git_bytes_refuses_lossy_fallback() {
+        let exec = crate::selection::tests::FakeExec::default();
+        let err = exec
+            .git_bytes(".", &["cat-file", "blob", "HEAD:pack.sh"])
+            .unwrap_err();
+        assert!(matches!(err, HostError::Failed(_)), "{err:?}");
     }
 }

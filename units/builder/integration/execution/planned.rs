@@ -3,7 +3,9 @@ use super::*;
 use crate::exec::{
     ArtifactTarget, BuildRoots, CargoPaths, Checkout, Collected, Executor, HostError,
 };
-use crate::exec::{Lines, Out, Prep, Probe, StepRun, StepSpec, Workspace, launch::Launcher};
+use crate::exec::{
+    Lines, Out, Prep, Probe, RawOut, StepRun, StepSpec, Workspace, launch::Launcher,
+};
 
 const FOURTH: &str = "20261218-163500-4c2a22";
 const FIFTH: &str = "20261218-163500-4c2a23";
@@ -68,6 +70,20 @@ impl Executor for FailGit {
             };
         }
         self.inner.git(cwd, args)
+    }
+    fn git_bytes(&self, cwd: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        if args.contains(&self.on) {
+            return match self.outcome {
+                Some((code, stderr)) => Ok(RawOut {
+                    ok: false,
+                    code: Some(code),
+                    stdout: Vec::new(),
+                    stderr: stderr.into(),
+                }),
+                None => Err(HostError::Failed("git failed".into())),
+            };
+        }
+        self.inner.git_bytes(cwd, args)
     }
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
         self.inner.index_tree(src, repo)

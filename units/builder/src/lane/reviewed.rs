@@ -174,7 +174,10 @@ impl Lane {
 
     /// A file as it is: [`Lane::git`] cuts the end of a text.
     pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.blob_bytes(src, object)?).into_owned())
+        let out = self.exec.git(src, &["cat-file", "blob", object]);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot read {object}");
+        Ok(out.stdout)
     }
 
     /// Return whether the checks depend on a proved train. A Ready build
