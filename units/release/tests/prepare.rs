@@ -1,8 +1,9 @@
 //! Preparing a release on the kit's hub in memory, with a scripted forge and GitHub. Time
 //! is the scripted clock's, and nothing here starts a program.
 use chrono::Duration;
+use futures::StreamExt as _;
 use hgl_ai_kit::{
-    Answer, Draft, Handled, Hub, Reply, Time,
+    Answer, Ctx as ServiceCtx, Draft, Handled, Hub, Reply, Time, Unit as _,
     clock::utc_stamp,
     command::Ctx,
     hub::{HubError, is_head},
@@ -13,6 +14,7 @@ use hgl_ai_release::{
     command::{self, Cmd},
     list::Scheme,
     prepare::Started,
+    service::Release,
     status,
 };
 use serde_json::{Value, json};
@@ -1082,7 +1084,12 @@ async fn the_service_starts_runs_and_takes_them_on() {
     let mut running = bench.start().await;
     let operator = bench.bus.connect("operator");
     let wait = Duration::minutes(5);
-    let done = command::prepare(&operator, "hgl-compiler", None, wait).await;
+    let done = bench
+        .ask_service(
+            &mut running,
+            command::prepare(&operator, "hgl-compiler", None, wait),
+        )
+        .await;
     assert!(done.unwrap().text.contains("a run is prepared"));
     let has = |key: &'static str| {
         move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
@@ -1129,6 +1136,7 @@ async fn the_service_starts_runs_and_takes_them_on() {
         status.handled.iter().all(|h| h.2 == Handled::Done),
         "{status:?}"
     );
+    bench.wait_run_id("hgraph", "tick-b").await;
     assert_eq!(bench.run("hgraph").await["id"], "tick-b");
 
     // What the run is not in the state for is refused by its reason.
@@ -1150,30 +1158,949 @@ async fn the_service_starts_runs_and_takes_them_on() {
     }
 }
 
-/// A tick whose repositories cannot be read is tried again while it counts, and then left.
-#[tokio::test]
-async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
-    let bench = Bench::new();
-    hgraph(&bench, 30);
-    only_hgraph(&bench, "");
-    bench.world.down(Some("no route"));
-    let mut running = bench.start().await;
-    let scheduler = bench.bus.connect("scheduler");
-    let event = tick_event(&bench, "release-prepare", "tick-a");
-    scheduler.publish(event).await.unwrap();
-    let stuck = running.wait(|s| s.stuck.is_some()).await;
-    let (id, why) = stuck.stuck.unwrap();
-    assert!(id == "tick-a" && why.contains("no route"), "{why}");
+async fn request_health(bench: &Bench, operator: &hgl_ai_kit::hub::memory::MemoryClient) -> String {
     let asked = Draft::new("req.release.health", json!({}));
     let until = bench.now() + Duration::minutes(1);
-    let operator = bench.bus.connect("operator");
     let Answer::Reply(m) = operator.request(asked, until).await.unwrap() else {
         panic!("no answer")
     };
-    assert!(m.body.to_string().contains("start-hgraph"), "{}", m.body);
+    m.body.to_string()
+}
+
+/// Start a service with `hgraph` due and its forge fetches held, publish a `release-prepare` tick,
+/// confirm the event finishes immediately while `health` answers during the held fetch, and return
+/// the running service and fetch gate.
+async fn start_held_tick(
+    bench: &Bench,
+    id: &str,
+) -> (hgl_ai_kit::Running, std::sync::Arc<world::Gate>) {
+    hgraph(bench, 30);
+    only_hgraph(bench, "");
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut running = bench.start().await;
+    bench
+        .bus
+        .connect("scheduler")
+        .publish(tick_event(bench, "release-prepare", id))
+        .await
+        .unwrap();
+    let status = running.wait(|s| s.handled.iter().any(|h| h.1 == id)).await;
+    assert!(
+        status
+            .handled
+            .iter()
+            .any(|h| h.1 == id && h.2 == Handled::Done),
+        "{status:?}"
+    );
+    fetches.came().await;
+    let operator = bench.bus.connect("operator");
+    let _ = request_health(bench, &operator).await;
+    (running, fetches)
+}
+
+/// A tick whose repositories cannot be read does not block later events or `health`: it writes
+/// down its wish, is tried beside the messages until `not_after`, and names the failure in
+/// `health`.
+#[tokio::test]
+async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
+    let bench = Bench::new();
+    let (_running, fetches) = start_held_tick(&bench, "tick-a").await;
+    let operator = bench.bus.connect("operator");
+    // Fail the held fetch and advance past `not_after` so the wish is cleared while `health` keeps
+    // `start-hgraph`.
+    bench.world.down(Some("no route"));
+    fetches.open();
     bench.clock.advance(Duration::minutes(10));
-    let done = running.wait(|s| s.handled.iter().any(|h| h.1 == "tick-a"));
-    assert_eq!(done.await.handled[0].2, Handled::Done);
+    bench
+        .bus
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rfind(|w| w.name == "doc.release.want.hgraph")
+                .is_some_and(|w| w.value["due"].is_null())
+        })
+        .await;
+    let body = request_health(&bench, &operator).await;
+    assert!(body.contains("start-hgraph"), "{body}");
+    assert!(body.contains("no route"), "{body}");
+}
+
+/// While a `release-prepare` tick or `evt.release.published` fetches, `health` and commands do not
+/// wait; and a restart finishes a recorded wish that was not completed yet.
+#[tokio::test]
+async fn event_driven_starts_do_not_block_health_and_survive_a_restart() {
+    // 1. `evt.scheduler.tick` (`release-prepare`) held at a fetch while `health` answers.
+    let bench = Bench::new();
+    let (running, fetches) = start_held_tick(&bench, "tick-1").await;
+    // Stop before the fetch completes: the recorded wish stays in `doc.release.want.hgraph`, and
+    // the restarted service finishes it and starts the run.
+    running.stop().await.unwrap();
+    fetches.stay_open();
+    let _running = bench.start().await;
+    bench.wait_run_id("hgraph", "tick-1").await;
+    assert_eq!(bench.run("hgraph").await["id"], "tick-1");
+
+    // 2. `evt.release.published` held at a fetch while `health` answers, then starts follower.
+    let bench = Bench::new();
+    compiler(&bench);
+    let _forge = bench.adaptor(None).await;
+    let fetches = bench.world.hold_fetches("hgl-compiler");
+    let mut running = bench.start().await;
+    let mut published = Draft::new(
+        "evt.release.published",
+        json!({
+            "release_commit": PIN, "fork_commit": PIN, "tree": PIN, "history": "full",
+            "version": "0.9.41", "tag": "0.9.41", "approval": "none",
+        }),
+    )
+    .id("pub-1");
+    published.about = serde_json::from_value(json!({ "repo": "hgraph" })).unwrap();
+    bench
+        .bus
+        .connect("release")
+        .publish(published)
+        .await
+        .unwrap();
+    let status = running
+        .wait(|s| s.handled.iter().any(|h| h.1 == "pub-1"))
+        .await;
+    assert!(
+        status
+            .handled
+            .iter()
+            .any(|h| h.1 == "pub-1" && h.2 == Handled::Done),
+        "{status:?}"
+    );
+    fetches.came().await;
+    let operator = bench.bus.connect("operator");
+    let _ = request_health(&bench, &operator).await;
+    fetches.stay_open();
+    bench.wait_run_id("hgl-compiler", "pub-1").await;
+    assert_eq!(bench.run("hgl-compiler").await["id"], "pub-1");
+
+    // 3. A `release-prepare` tick that fails once is retried beside the messages before `not_after`
+    // and starts the run once the forge recovers.
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    let unit = bench.preparer();
+    let until = bench.now() + Duration::minutes(5);
+    unit.ask_due("tick-retry", until).await.unwrap();
+    bench.world.down(Some("no route"));
+    let retry_at = unit.advance_starts().await.unwrap();
+    assert_eq!(retry_at, bench.now() + Duration::minutes(1));
+    assert!(
+        unit.checks()
+            .iter()
+            .any(|c| c.name == "start-hgraph" && c.detail.contains("no route"))
+    );
+    bench.world.down(None);
+    bench.clock.set(retry_at);
+    assert_eq!(unit.advance_starts().await, None);
+    assert_eq!(bench.run("hgraph").await["id"], "tick-retry");
+    assert!(!unit.checks().iter().any(|c| c.name == "start-hgraph"));
+}
+
+/// A `release-prepare` tick re-evaluates eligibility when `doc.release.run.REPO` changes during
+/// its fetch, so a manual run that started and was withdrawn meanwhile is not bypassed.
+#[tokio::test]
+async fn a_due_tick_rechecks_eligibility_after_a_manual_run_is_withdrawn() {
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    let fetches = bench.world.hold_fetches("hgraph");
+    let unit = bench.preparer();
+    let until = bench.now() + Duration::minutes(5);
+    unit.ask_due("tick-race", until).await.unwrap();
+    let mut tick = Box::pin(unit.advance_starts());
+    tokio::select! {
+        done = &mut tick => panic!("tick finished while fetch held: {done:?}"),
+        () = fetches.came() => {}
+    }
+    // While the tick is fetching, a manual run starts and is withdrawn at `now`.
+    let manual = json!({
+        "repo": "hgraph",
+        "id": "manual-1",
+        "state": "withdrawn",
+        "started_at": utc_stamp(bench.now()),
+        "ended_at": utc_stamp(bench.now()),
+        "version": "0.9.42",
+    });
+    bench.unit().doc_create(RUN, manual).await.unwrap();
+    fetches.stay_open();
+    assert_eq!(tick.await, None);
+    // Re-evaluating eligibility saw the fresh withdrawal within `every_days` and started nothing.
+    assert_eq!(bench.run("hgraph").await["id"], "manual-1");
+    assert_eq!(bench.run("hgraph").await["state"], "withdrawn");
+}
+
+/// Repositories in a `release-prepare` tick are dispatched independently, so one slow fetch past
+/// `not_after` does not prevent another repository from starting.
+#[tokio::test]
+async fn a_slow_fetch_for_one_repository_does_not_expire_another_in_the_same_tick() {
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    let old = bench.world.land(
+        "hgl-ai",
+        "Old (#1)",
+        &[("units/cli/Cargo.toml", "[package]\nversion = \"0.1.0\"\n")],
+    );
+    bench
+        .world
+        .publish("hgl-ai", "v0.1.0", &old, days_ago(&bench, 30));
+    bench.world.land("hgl-ai", "New (#2)", &[]);
+    std::fs::write(
+        bench.file(),
+        "[release.prepare]\nserves = [\"hgl-ai\", \"hgraph\"]\n",
+    )
+    .unwrap();
+    let held = bench.world.hold_fetches("hgl-ai");
+    let _running = bench.start().await;
+    bench
+        .bus
+        .connect("scheduler")
+        .publish(tick_event(&bench, "release-prepare", "tick-both"))
+        .await
+        .unwrap();
+    held.came().await;
+    // `hgraph` starts even while `hgl-ai` is held at its fetch.
+    bench.wait_run_id("hgraph", "tick-both").await;
+    assert_eq!(bench.run("hgraph").await["id"], "tick-both");
+    held.stay_open();
+}
+
+/// A persisted `after` wish carries its source repository: if the release list changes on restart
+/// so the repository no longer follows that source, the wish is cleared without starting a run.
+#[tokio::test]
+async fn an_after_wish_whose_source_changed_in_the_list_is_cleared_without_starting() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let until = bench.now() + Duration::hours(1);
+    bench
+        .preparer()
+        .ask_after("hgraph", "pub-old", bench.now(), until)
+        .await
+        .unwrap();
+    // Restart with a list where `hgl-compiler` is prepared manually rather than after `hgraph`.
+    let manual = r#"
+[[release]]
+repo = "hgl-compiler"
+[release.version]
+scheme = "year.month.count"
+tag = "{version}"
+next = "file"
+sources = [{ kind = "cargo-workspace", path = "Cargo.toml" }]
+[release.trigger]
+kind = "none"
+timeout = "10m"
+"#;
+    let changed = Bench::of(List::parse(manual, "manual").unwrap());
+    let doc = bench
+        .unit()
+        .doc_get("doc.release.want.hgl-compiler")
+        .await
+        .unwrap()
+        .unwrap();
+    changed
+        .unit()
+        .doc_create("doc.release.want.hgl-compiler", doc.value)
+        .await
+        .unwrap();
+    changed.world.land("hgl-compiler", "New (#1)", &[]);
+    assert_eq!(changed.preparer().advance_starts().await, None);
+    assert!(
+        changed
+            .unit()
+            .doc_get("doc.release.run.hgl-compiler")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let want = changed
+        .unit()
+        .doc_get("doc.release.want.hgl-compiler")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(want.value["after"].is_null());
+}
+
+fn preparer_with(
+    bench: &Bench,
+    hub: std::sync::Arc<dyn Hub>,
+    world: &world::World,
+) -> hgl_ai_release::prepare::Preparer {
+    hgl_ai_release::prepare::Preparer::new(
+        hub,
+        bench.list.clone(),
+        std::sync::Arc::new(hgl_ai_release::figures::Live::new(Some(bench.file()))),
+        std::sync::Arc::new(world.clone()),
+        std::sync::Arc::new(world.clone()),
+        hgl_ai_release::revoked::Rules::new(Some(bench.file())),
+    )
+}
+
+fn prepare_draft(id: &str) -> Draft {
+    Draft::new(
+        "req.release.run",
+        json!({ "action": "prepare", "repo": "hgraph" }),
+    )
+    .id(id)
+}
+
+async fn wait_prepare_done(bench: &Bench, repo: &str, id: &str) {
+    bench.wait_run_id(repo, id).await;
+    let key = format!("doc.release.started.{id}");
+    bench
+        .bus
+        .until(move |hub| {
+            hub.writes()
+                .iter()
+                .rfind(|w| w.name == key)
+                .is_some_and(|w| w.value["came"] == "done")
+        })
+        .await;
+}
+
+fn two_preparers_held() -> (
+    Bench,
+    hgl_ai_release::prepare::Preparer,
+    world::World,
+    hgl_ai_release::prepare::Preparer,
+    std::sync::Arc<world::Gate>,
+) {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let good = bench.preparer();
+    let other_world = world::World::default();
+    other_world.land("hgraph", "Old (#1)", &[]);
+    let other = preparer_with(&bench, std::sync::Arc::new(bench.unit()), &other_world);
+    let good_gate = bench.world.hold_fetches("hgraph");
+    (bench, good, other_world, other, good_gate)
+}
+
+/// A hub error reading `doc.release.want.REPO` surfaces alongside any existing `start-REPO`
+/// failure in `health` and clears only itself on recovery.
+#[tokio::test]
+async fn a_hub_error_reading_start_wishes_shows_in_health_and_clears_on_recovery() {
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    // Allow reading runs and bases, but deny `doc.release.want.>`.
+    bench.bus.reads(
+        "other",
+        &["doc.release.run.>".into(), "doc.release.base.>".into()],
+    );
+    bench.bus.grant("other", "doc.release.>");
+    let unit = preparer_with(
+        &bench,
+        std::sync::Arc::new(bench.bus.connect("other")),
+        &bench.world,
+    );
+    // First record a fetch failure so `trouble` is populated.
+    let until = bench.now() + Duration::minutes(10);
+    bench
+        .preparer()
+        .ask_due("tick-both-causes", until)
+        .await
+        .unwrap();
+    bench.world.down(Some("no route"));
+    assert!(!unit.start_due("tick-both-causes").await.is_empty());
+    // Next fail wish reads: both causes appear in the single `start-hgraph` check.
+    let next = unit.advance_starts().await;
+    assert_eq!(next, Some(bench.now() + Duration::minutes(1)));
+    let check = unit
+        .checks()
+        .into_iter()
+        .find(|c| c.name == "start-hgraph")
+        .expect("start-hgraph check");
+    assert!(check.detail.contains("no route"), "{}", check.detail);
+    assert!(
+        check.detail.contains("start wishes could not be read"),
+        "{}",
+        check.detail
+    );
+    assert!(check.detail.contains(status::ALSO), "{}", check.detail);
+    // Restoring wish reads clears only the wish-read failure; the fetch failure stays.
+    bench.bus.reads("other", &["doc.release.>".into()]);
+    let retry_at = unit.advance_starts().await.unwrap();
+    let check = unit
+        .checks()
+        .into_iter()
+        .find(|c| c.name == "start-hgraph")
+        .expect("start-hgraph check");
+    assert!(check.detail.contains("no route"), "{}", check.detail);
+    assert!(
+        !check.detail.contains("start wishes could not be read"),
+        "{}",
+        check.detail
+    );
+    // Once the forge recovers at retry time, the run starts and `start-hgraph` clears.
+    bench.world.down(None);
+    bench.clock.set(retry_at);
+    assert_eq!(unit.advance_starts().await, None);
+    assert_eq!(bench.run("hgraph").await["id"], "tick-both-causes");
+    assert!(!unit.checks().iter().any(|c| c.name == "start-hgraph"));
+}
+
+/// An unreadable own run keeps event-driven start retries and `start-REPO` health until repaired,
+/// while operator `prepare` still refuses with instructions to end the unreadable run.
+#[tokio::test]
+async fn an_unreadable_run_keeps_event_start_retries_and_health_until_repaired() {
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    let rev = bench
+        .unit()
+        .doc_create(
+            RUN,
+            json!({ "repo": "hgraph", "id": "bad-1", "state": "bogus" }),
+        )
+        .await
+        .unwrap();
+    let unit = bench.preparer();
+    let until = bench.now() + Duration::minutes(10);
+    unit.ask_due("tick-unreadable", until).await.unwrap();
+    let retry_at = unit.advance_starts().await.unwrap();
+    assert_eq!(retry_at, bench.now() + Duration::minutes(1));
+    assert!(
+        unit.checks()
+            .iter()
+            .any(|c| c.name == "start-hgraph" && c.detail.contains("cannot be read"))
+    );
+    // The wish was retained for retry rather than dropped.
+    let want = bench
+        .unit()
+        .doc_get("doc.release.want.hgraph")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(want.value["due"]["id"], "tick-unreadable");
+    // Operator `prepare` still gets a refusal rather than an error.
+    let Started::No(why) = unit.start("hgraph", "op-1", None).await.unwrap() else {
+        panic!("operator prepare must refuse an unreadable run");
+    };
+    assert!(why.contains("cannot be read"), "{why}");
+    // Once the unreadable run is replaced with an old withdrawn run, the retry starts it.
+    let fixed = json!({
+        "repo": "hgraph",
+        "id": "bad-1",
+        "state": "withdrawn",
+        "started_at": utc_stamp(days_ago(&bench, 31)),
+        "ended_at": utc_stamp(days_ago(&bench, 31)),
+        "version": "0.9.41",
+    });
+    bench.unit().doc_update(RUN, fixed, rev).await.unwrap();
+    bench.clock.set(retry_at);
+    assert_eq!(unit.advance_starts().await, None);
+    assert_eq!(bench.run("hgraph").await["id"], "tick-unreadable");
+    assert!(!unit.checks().iter().any(|c| c.name == "start-hgraph"));
+}
+
+/// Overlapping deliveries of the same `prepare` request id with different forge read results keep
+/// the first committed terminal decision immutable and never overwrite `done` or reopen `refused`.
+#[tokio::test]
+async fn overlapping_prepare_deliveries_keep_immutable_terminal_decisions() {
+    // 1. Both deliveries start while no record exists. First succeeds and commits `done`;
+    //    second wakes from its held fetch, fails its forge read, and returns `Started::Yes`
+    //    without overwriting `done`.
+    let (bench, good, down_world, bad, good_gate) = two_preparers_held();
+    let bad_gate = down_world.hold_fetches("hgraph");
+    let mut first = Box::pin(good.start_request("hgraph", "dup-done", None));
+    let mut second = Box::pin(bad.start_request("hgraph", "dup-done", None));
+    tokio::select! {
+        done = &mut first => panic!("first finished while held: {done:?}"),
+        () = good_gate.came() => {}
+    }
+    tokio::select! {
+        done = &mut second => panic!("second finished while held: {done:?}"),
+        () = bad_gate.came() => {}
+    }
+    // Fail the second delivery's forge read after `good` commits `done`.
+    down_world.down(Some("no route"));
+    good_gate.stay_open();
+    assert_eq!(first.await.unwrap(), Started::Yes);
+    bad_gate.stay_open();
+    assert_eq!(second.await.unwrap(), Started::Yes);
+    let rec = bench
+        .unit()
+        .doc_get("doc.release.started.dup-done")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.value["came"], "done");
+
+    // 2. Failing delivery commits `refused` while a healthy overlapping delivery is mid-fetch;
+    //    the healthy delivery sees the immutable refusal and writes no run.
+    let (bench, good, down_world, bad, good_gate) = two_preparers_held();
+    down_world.down(Some("no route"));
+    let mut first = Box::pin(good.start_request("hgraph", "dup-refused", None));
+    tokio::select! {
+        done = &mut first => panic!("first finished while held: {done:?}"),
+        () = good_gate.came() => {}
+    }
+    let Started::No(why) = bad
+        .start_request("hgraph", "dup-refused", None)
+        .await
+        .unwrap()
+    else {
+        panic!("down forge must refuse");
+    };
+    assert!(why.contains("no route"), "{why}");
+    good_gate.stay_open();
+    assert_eq!(first.await.unwrap(), Started::No(why.clone()));
+    assert!(bench.unit().doc_get(RUN).await.unwrap().is_none());
+    let rec = bench
+        .unit()
+        .doc_get("doc.release.started.dup-refused")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.value["came"]["refused"], why);
+}
+
+/// Two distinct `prepare` attempts racing during a roll (paused between writing `open` and
+/// creating `doc.release.run.REPO`) never mark each other refused before the run revision
+/// actually changes: whichever wins `doc_create` records `done`, and the loser settles as
+/// overtaken once `doc.release.run.REPO` has moved past the revision it could write.
+#[tokio::test]
+async fn competing_prepare_attempts_paused_before_run_creation_settle_after_revision_changes() {
+    async fn assert_overtaken(unit: &hgl_ai_release::prepare::Preparer, result: Started, id: &str) {
+        let Started::No(why) = result else {
+            panic!("losing attempt {id} must settle as overtaken, got {result:?}");
+        };
+        assert!(why.contains("overtaken"), "{why}");
+        assert_eq!(
+            unit.started_decided("hgraph", id).await.unwrap(),
+            Some(Started::No(why))
+        );
+    }
+
+    async fn run_order(first_wins: bool) {
+        let bench = Bench::new();
+        hgraph(&bench, 1);
+        let a = bench.preparer();
+        let b = bench.preparer();
+        let gate_a = bench.bus.gate("create:doc.release.run.hgraph");
+        let mut run_a = Box::pin(a.start_request("hgraph", "prep-a", None));
+        tokio::select! {
+            done = &mut run_a => panic!("a finished while gated: {done:?}"),
+            () = gate_a.reached() => {}
+        }
+        let gate_b = bench.bus.gate("create:doc.release.run.hgraph");
+        let mut run_b = Box::pin(b.start_request("hgraph", "prep-b", None));
+        tokio::select! {
+            done = &mut run_b => panic!("b finished while gated: {done:?}"),
+            () = gate_b.reached() => {}
+        }
+        // Neither attempt prematurely refused the other while `doc.release.run.hgraph` is absent.
+        let rec_a = bench
+            .unit()
+            .doc_get("doc.release.started.prep-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rec_a.value["came"]["open"].is_object(), "{}", rec_a.value);
+        let winner_id = if first_wins {
+            gate_a.open();
+            assert_eq!(run_a.await.unwrap(), Started::Yes);
+            gate_b.open();
+            assert_overtaken(&b, run_b.await.unwrap(), "prep-b").await;
+            "prep-a"
+        } else {
+            gate_b.open();
+            assert_eq!(run_b.await.unwrap(), Started::Yes);
+            gate_a.open();
+            assert_overtaken(&a, run_a.await.unwrap(), "prep-a").await;
+            "prep-b"
+        };
+        assert_eq!(bench.run("hgraph").await["id"], winner_id);
+        assert_eq!(
+            a.started_decided("hgraph", winner_id).await.unwrap(),
+            Some(Started::Yes)
+        );
+    }
+
+    run_order(true).await;
+    run_order(false).await;
+}
+
+/// Once `doc.release.started.ID` durably commits `open` with the prepared run, both a delayed
+/// `create` in flight and a failed run write (`cut`) complete that committed run on redelivery
+/// even if `serves` is later removed — without bumping `doc.release.run.REPO` or interfering with
+/// other competing prepares.
+#[tokio::test]
+async fn an_open_prepare_durably_completes_across_delayed_or_failed_writes() {
+    // 1. Delayed `create` in flight: A pauses at `create:doc.release.run.hgraph`, clock advances
+    //    30s and `serves` is removed, B receives redelivery of the same id and completes the
+    //    committed run; releasing A converges on `Started::Yes` with `done` in replay.
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let a = bench.preparer();
+    let b = bench.preparer();
+    let gate_a = bench.bus.gate("create:doc.release.run.hgraph");
+    let mut run_a = Box::pin(a.start_request("hgraph", "delayed-create", None));
+    tokio::select! {
+        done = &mut run_a => panic!("a finished while gated: {done:?}"),
+        () = gate_a.reached() => {}
+    }
+    bench.clock.advance(Duration::seconds(30));
+    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    assert_eq!(
+        b.start_request("hgraph", "delayed-create", None)
+            .await
+            .unwrap(),
+        Started::Yes
+    );
+    gate_a.open();
+    assert_eq!(run_a.await.unwrap(), Started::Yes);
+    assert_eq!(bench.run("hgraph").await["id"], "delayed-create");
+    assert_eq!(
+        a.started_decided("hgraph", "delayed-create").await.unwrap(),
+        Some(Started::Yes)
+    );
+
+    // 2. Failed write (`cut` at RUN) on an absent run or an ended run followed by `serves`
+    //    removal: redelivery completes the committed run instead of looping on `Conflict`.
+    for (with_earlier, id) in [(false, "cut-create"), (true, "cut-upd")] {
+        let bench = Bench::new();
+        hgraph(&bench, 1);
+        if with_earlier {
+            bench.prepare("hgraph", "earlier").await;
+            bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+        }
+        let unit = bench.preparer();
+        bench.bus.cut(RUN, 0);
+        assert!(unit.start_request("hgraph", id, None).await.is_err());
+        std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+        assert_eq!(
+            unit.start_request("hgraph", id, None).await.unwrap(),
+            Started::Yes
+        );
+        assert_eq!(bench.run("hgraph").await["id"], id);
+        assert_eq!(
+            unit.started_decided("hgraph", id).await.unwrap(),
+            Some(Started::Yes)
+        );
+    }
+
+    // 3. A failed forge read on another request never bumps an ended run's revision, so a valid
+    //    competing prepare paused at `put:doc.release.run.hgraph` still succeeds.
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    bench.prepare("hgraph", "earlier").await;
+    bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+    let valid = bench.preparer();
+    let down_world = world::World::default();
+    down_world.down(Some("no route"));
+    let failing = preparer_with(&bench, std::sync::Arc::new(bench.unit()), &down_world);
+    let gate = bench.bus.gate("put:doc.release.run.hgraph");
+    let mut run_valid = Box::pin(valid.start_request("hgraph", "prep-valid", None));
+    tokio::select! {
+        done = &mut run_valid => panic!("valid finished while gated: {done:?}"),
+        () = gate.reached() => {}
+    }
+    let Started::No(why) = failing
+        .start_request("hgraph", "prep-fail", None)
+        .await
+        .unwrap()
+    else {
+        panic!("down forge must refuse");
+    };
+    assert!(why.contains("no route"), "{why}");
+    gate.open();
+    assert_eq!(run_valid.await.unwrap(), Started::Yes);
+    assert_eq!(bench.run("hgraph").await["id"], "prep-valid");
+}
+
+/// Replacing a run settles `unread-*` run ids by direct lookup using the raw stored run id, and
+/// any interrupted open attempt settles as overtaken once `doc.release.run.REPO` moves past its
+/// target revision without scanning historical `doc.release.started.*`.
+#[tokio::test]
+async fn settlement_handles_unread_prefix_run_ids_and_orphaned_open_attempts() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let unit = bench.preparer();
+    // 1. An attempt whose run creation fails leaves an `open` record bound to `at = None`.
+    bench.bus.cut(RUN, 0);
+    assert!(
+        unit.start_request("hgraph", "orphan-1", None)
+            .await
+            .is_err()
+    );
+    let rec = bench
+        .unit()
+        .doc_get("doc.release.started.orphan-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rec.value["came"]["open"].is_object(), "{}", rec.value);
+    // 2. A second request with an `unread-` id creates `doc.release.run.hgraph`, while its own
+    //    `done` write is cut so `unread-1` stays `open`. Because `doc.release.run.hgraph` moved
+    //    past `at = None`, `orphan-1` settles as overtaken on lookup.
+    bench.bus.cut("doc.release.started.unread-1", 1);
+    assert_eq!(
+        unit.start_request("hgraph", "unread-1", None)
+            .await
+            .unwrap(),
+        Started::Yes
+    );
+    let Started::No(why) = unit
+        .started_decided("hgraph", "orphan-1")
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("overtaken attempt must settle to refused");
+    };
+    assert!(why.contains("overtaken"), "{why}");
+    let rec = bench
+        .unit()
+        .doc_get("doc.release.started.unread-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rec.value["came"]["open"].is_object(), "{}", rec.value);
+    // 3. Withdraw and replace `unread-1`: settlement recognizes `unread-1` as the stored run id
+    //    and records `done`.
+    bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+    assert_eq!(
+        unit.start_request("hgraph", "prep-next", None)
+            .await
+            .unwrap(),
+        Started::Yes
+    );
+    assert_eq!(
+        unit.started_decided("hgraph", "unread-1").await.unwrap(),
+        Some(Started::Yes)
+    );
+}
+
+/// Transient hub errors in `prepare` (both on redelivery replay lookup while a fetch is in flight
+/// and inside the worker's run write) defer and retry from durable state instead of sending a
+/// final refusal.
+#[tokio::test]
+async fn a_transient_hub_error_on_prepare_defers_instead_of_refusing() {
+    // 1. Replay lookup hub error on redelivery while the first fetch is still in flight.
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    bench.bus.grant("other", "doc.release.>");
+    let other_hub = std::sync::Arc::new(bench.bus.connect("other"));
+    let preparer = preparer_with(&bench, other_hub, &bench.world);
+    let unit = Release::unit(preparer, bench.syncer(), bench.intake(), bench.installed());
+    let release_hub = std::sync::Arc::new(bench.unit());
+    let ctx = ServiceCtx {
+        unit: "release".into(),
+        hub: release_hub.clone(),
+    };
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut deliveries = release_hub.requests("release").await.unwrap();
+    let operator = bench.bus.connect("operator");
+    let mut pending = Box::pin(operator.request(
+        prepare_draft("prep-read-err"),
+        bench.now() + Duration::minutes(5),
+    ));
+    let delivery = tokio::select! {
+        done = &mut pending => panic!("request finished before delivery: {done:?}"),
+        got = deliveries.next() => got.unwrap().unwrap(),
+    };
+    let msg = delivery.message.unwrap();
+    let reply = unit.request(&ctx, &msg).await;
+    assert!(!unit.answer_or_later(&ctx, &msg, reply).await.unwrap());
+    assert!(unit.has_pending_prepare("hgraph"));
+    fetches.came().await;
+    // Limit reads to exclude `doc.release.started.>` during redelivery: must defer rather than
+    // sending a final refusal while the first fetch is still running.
+    bench.bus.reads(
+        "other",
+        &["doc.release.run.>".into(), "doc.release.base.>".into()],
+    );
+    let reply = unit.request(&ctx, &msg).await;
+    assert!(!unit.answer_or_later(&ctx, &msg, reply).await.unwrap());
+    assert!(unit.has_pending_prepare("hgraph"));
+    // Restore reads and release the fetch: next redelivery delivers `accepted` without deferring.
+    bench.bus.reads("other", &["doc.release.>".into()]);
+    fetches.stay_open();
+    wait_prepare_done(&bench, "hgraph", "prep-read-err").await;
+    let reply = unit.request(&ctx, &msg).await;
+    assert_eq!(reply.state, Said::Accepted);
+    assert!(unit.answer_or_later(&ctx, &msg, reply).await.unwrap());
+    let Answer::Reply(m) = pending.await.unwrap() else {
+        panic!("no answer")
+    };
+    assert_eq!(Reply::of(&m.body).unwrap().1.state, Said::Accepted);
+
+    // 2. Worker hub error writing `doc.release.run.hgraph` defers and succeeds on redelivery.
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let mut running = bench.start().await;
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    bench.bus.cut(RUN, 0);
+    let done = bench
+        .ask_service(
+            &mut running,
+            command::prepare(&operator, "hgraph", None, wait),
+        )
+        .await
+        .unwrap();
+    assert!(done.text.contains("a run is prepared"), "{}", done.text);
+    assert_eq!(bench.run("hgraph").await["version"], "0.9.42");
+}
+
+/// A deferred `prepare` outcome is persisted in `doc.release.started.ID`, so even if the created
+/// run is withdrawn and replaced and the service restarts before redelivery, the original request
+/// still receives `accepted` and does not start another run.
+#[tokio::test]
+async fn a_deferred_prepare_outcome_survives_replacement_and_restart() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut running = bench.start().await;
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    let mut pending = Box::pin(operator.request(prepare_draft("prep-persist"), bench.now() + wait));
+    tokio::select! {
+        done = &mut pending => panic!("prepare finished before fetch: {done:?}"),
+        () = fetches.came() => {}
+    }
+    running.wait(|s| !s.deferred.is_empty()).await;
+    fetches.stay_open();
+    wait_prepare_done(&bench, "hgraph", "prep-persist").await;
+    running.stop().await.unwrap();
+    bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+    bench.prepare("hgraph", "replacement").await;
+    let _running = bench.start().await;
+    bench.clock.advance(Duration::seconds(30));
+    let Answer::Reply(m) = pending.await.unwrap() else {
+        panic!("no answer")
+    };
+    let (_, reply) = Reply::of(&m.body).unwrap();
+    assert_eq!(reply.state, Said::Accepted);
+    assert_eq!(bench.run("hgraph").await["id"], "replacement");
+}
+
+/// A `prepare` request without a reply address is refused directly by the handler without
+/// scheduling a background task or blocking a subsequent `prepare`.
+#[tokio::test]
+async fn a_prepare_without_a_reply_address_is_refused() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let (mut env, body) = prepare_draft("no-reply-prep").stamp("operator", &bench.clock);
+    env.until = Some(bench.now() + Duration::minutes(5));
+    let request = hgl_ai_kit::Message {
+        env,
+        body,
+        place: hgl_ai_kit::hub::Place::new("REQ", 0),
+    };
+    // 1. Direct handler check: refuses immediately and registers no pending task.
+    let unit = Release::unit(
+        bench.preparer(),
+        bench.syncer(),
+        bench.intake(),
+        bench.installed(),
+    );
+    let ctx = ServiceCtx {
+        unit: "release".into(),
+        hub: std::sync::Arc::new(bench.unit()),
+    };
+    let reply = unit.request(&ctx, &request).await;
+    assert_eq!(reply.state, Said::Refused);
+    assert_eq!(
+        reply.reason.as_deref(),
+        Some("prepare needs a reply address")
+    );
+    assert!(!unit.has_pending_prepare("hgraph"));
+    assert!(
+        bench
+            .unit()
+            .doc_get("doc.release.started.no-reply-prep")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(bench.unit().doc_get(RUN).await.unwrap().is_none());
+
+    // 2. Through a running service without held fetches: leaves no run and does not block a
+    //    subsequent normal `prepare`.
+    let mut running = bench.start().await;
+    bench.bus.inject("req.release.run", request.encode());
+    running
+        .wait(|s| s.answered.iter().any(|id| id == "no-reply-prep"))
+        .await;
+    let operator = bench.bus.connect("operator");
+    let done = bench
+        .ask_service(
+            &mut running,
+            command::prepare(&operator, "hgraph", None, Duration::minutes(5)),
+        )
+        .await
+        .unwrap();
+    assert!(done.text.contains("a run is prepared"), "{}", done.text);
+    assert_ne!(bench.run("hgraph").await["id"], "no-reply-prep");
+}
+
+/// A `prepare` request whose forge fetch hangs does not block `health` or a second `prepare`,
+/// and still replies `accepted` only once the run is written (or `refused` with the exact reason).
+#[tokio::test]
+async fn a_prepare_request_does_not_block_health_while_fetching() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut running = bench.start().await;
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    let mut first = Box::pin(command::prepare(&operator, "hgraph", None, wait));
+    // Wait until the background task is held in `forge.look` and the delivery was deferred.
+    tokio::select! {
+        done = &mut first => panic!("prepare finished before fetch: {done:?}"),
+        () = fetches.came() => {}
+    }
+    running.wait(|s| !s.deferred.is_empty()).await;
+    // `health` answers immediately while `prepare` is held in its fetch.
+    let _ = request_health(&bench, &operator).await;
+    // A second `prepare` for the same repository waits without starting a second fetch.
+    let mut second = Box::pin(command::prepare(&operator, "hgraph", None, wait));
+    let seen = running.status().deferred.len();
+    tokio::select! {
+        done = &mut second => panic!("second prepare finished before first: {done:?}"),
+        _ = running.wait(|s| s.deferred.len() > seen) => {}
+    }
+    // Release the fetch; once the run is written and the next retry fires, the first replies
+    // `accepted` and the second replies `refused` because a run is now open.
+    fetches.stay_open();
+    bench
+        .bus
+        .until(|hub| hub.writes().iter().any(|w| w.name == RUN))
+        .await;
+    bench.clock.advance(Duration::seconds(30));
+    let done = first.await.unwrap();
+    assert!(done.text.contains("a run is prepared"), "{}", done.text);
+    assert_eq!(bench.run("hgraph").await["version"], "0.9.42");
+    let refused = second.await.unwrap_err().to_string();
+    assert!(
+        refused.starts_with("refused: hgraph has a run that is not over"),
+        "{refused}"
+    );
+
+    // A `prepare` that is refused after reading the forge (e.g. nothing is new) still returns the
+    // exact refusal reason.
+    let bench = Bench::new();
+    let last = bench.world.land("hgraph", "Old (#1)", &[]);
+    bench
+        .world
+        .publish("hgraph", "0.9.41", &last, days_ago(&bench, 1));
+    let mut running = bench.start().await;
+    let operator = bench.bus.connect("operator");
+    let refused = bench
+        .ask_service(
+            &mut running,
+            command::prepare(&operator, "hgraph", None, wait),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refused, "refused: nothing is new in hgraph since 0.9.41");
 }
 
 #[test]

@@ -100,6 +100,31 @@ the repository, an override, the owner's answer to its question and a start do n
 they are done. What is for another repository leaves it alone. An event of an issue gives up no
 look and waits for none (`doc.release.heard.REPO`, below).
 
+Starting a run and `override base` also read the forge and GitHub (a fetch, GitHub's tags, PR
+titles), and do those reads beside the messages rather than inside the message handler
+(hgl-ai#7950). So `health` and other commands or events do not wait for them, and a fetch holds no
+turn on the repository:
+
+- **`evt.scheduler.tick` (`release-prepare`) and `evt.release.published`** write their start wishes
+  to `doc.release.want.REPO` (including the publishing repository for `after` wishes) and return;
+  the start drive runs each repository independently beside the messages, retries failed reads
+  every `retry_every` until the event's limit, keeps any start or wish-read failure in `health`
+  (`start-REPO`), and finishes any wish still within its limit after a restart.
+- **`prepare` (`req.release.run`)** still replies `accepted` only once `doc.release.run.REPO` has
+  the run, or `refused` with the reason, and requires a reply address. Fast checks (release list,
+  `serves`, an open or unreadable run, or a run already started under the same request id) reply at
+  once; when forge or GitHub reads are needed, the reads run beside the messages while the kit
+  redelivers the request on its retry interval (`30s` by default, so `--wait` must allow at least
+  one retry interval; the default is `15m`). The outcome is persisted in `doc.release.started.ID`
+  before `doc.release.run.REPO` is written or replaced, so redeliveries and restarts repeat the
+  same answer even if another run has taken over since.
+- **`override base`** checks `doc.release.base.REPO`, the release list, request order and any open
+  run at once; when forge or GitHub reads are needed, they run beside the messages while
+  `way_or_later` defers the override on the kit's retry interval (`30s` by default, so `--wait`
+  must allow at least one retry interval; the default is `15m`) until the outcome is recorded. Both
+  `prepare` and `override base` serialize their final hub writes under the repository's turn and
+  revalidate `doc.release.run.REPO` and `doc.release.base.REPO` after external reads.
+
 One thing still waits for a look at its own repository, and so does what comes after it: **a command
 from the push of the tag to the forge on,** or from where a look finds it there, to the end of that
 look. The tag says that the release is out, so no command ends the run before that is written down.
@@ -420,6 +445,16 @@ repository that `serves` does not name. One that cannot be read stays, and is lo
   too, over the revision that had nothing to take, and only where what the run waits for has not
   changed since the recheck began, whichever process changed it. So an issue event is either before
   the tag and decided on, or too late for this release.
+- **`doc.release.want.REPO`** holds pending event-driven start wishes (`evt.scheduler.tick` for
+  `release-prepare` and `evt.release.published`, with its source repository) until the start drive
+  beside the messages finishes or drops them after their limit, so a restart loses none. If it
+  cannot be read, nothing in it counts and the next wish overwrites it.
+- **`doc.release.started.ID`** holds the outcome of an operator `prepare` request (`open` with the
+  prepared run and target revision of `doc.release.run.REPO` before that run is written, then
+  immutable `done` or `refused`). Once `open` is written, redeliveries finish committing that
+  prepared run at its target revision until it lands or another run moves `doc.release.run.REPO`
+  past that revision; before a later run replaces `doc.release.run.REPO`, the replaced run's own
+  record is settled to `done` by direct lookup, so redeliveries and restarts repeat the same reply.
 - **`doc.release.tests.REPO`** has the runs of tests that the tester said have ended, by their
   build, of the newest 64 builds. A pass among them is judged without the other records. Where there
   is none, all records of runs are looked through, since a retry that has not ended has no event.
