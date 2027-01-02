@@ -274,6 +274,7 @@ impl Following {
                     let named = slots_by_repo(&section, "author_step_slots", &lane.cfg.host)?;
                     let ranks = rank::Order::read(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
+                    let artifacts_listed = figures::artifacts_listed(&cfg)?;
                     let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
                     operating.peer_slots.retain(|peer, _| lane.cfg.peers.contains_key(peer));
                     lane.cfg.waits.apply_rules(waits, || {
@@ -286,6 +287,7 @@ impl Following {
                         }
                         apply_resource_limit(&lane, figures::resource_store(&cfg));
                         lane.artifact_limit.set(artifacts);
+                        lane.artifacts_listed.set(artifacts_listed);
                         slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, named, ranks);
                         lane.operating.set(operating);
                         Ok(())
@@ -300,8 +302,9 @@ impl Following {
                 }
                 None => {
                     let mib = figures::artifacts_mib(lane.artifact_limit.get());
+                    let listed = figures::artifacts_listed_setting(lane.artifacts_listed.get());
                     let rules = lane.serial_jobs.read().unwrap();
-                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
+                    let mut active = json!({"step_artifacts_mib":mib, "step_artifacts_listed":listed, "step_jobs": rules.jobs, "slots":rules.slots});
                     if !rules.jobs_by_step.is_empty() {
                         active["jobs_by_step"] = json!(&*rules.jobs_by_step);
                     }
@@ -614,4 +617,34 @@ async fn queue_policy_changes_apply_to_the_same_waiters() {
     for i in [0, 2, 1, 3] {
         drop(claims[i].as_mut().await.unwrap());
     }
+}
+
+/// hgl-ai#8916, hgl-ai#8981: `step_artifacts_listed` defaults to 20, applies live,
+/// treats 0 as no cut, and refuses values above its ceiling.
+#[tokio::test(start_paused = true)]
+async fn step_artifacts_listed_changes_live_and_zero_disables_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0}});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let listed = lane.artifacts_listed.clone();
+    let following = Following::new(Worker::new(lane));
+    assert_eq!(listed.get(), crate::build::DEFAULT_ARTIFACTS_LISTED);
+    for (value, expected) in [(5, 5), (0, usize::MAX), (1048576, 1048576)] {
+        let (accepted, (active, _)) = following
+            .apply(json!({"step_artifacts_listed":{"build-a":value}}))
+            .await
+            .unwrap();
+        assert!(accepted.unwrap().is_empty());
+        assert_eq!(active["step_artifacts_listed"], value);
+        assert_eq!(listed.get(), expected);
+    }
+    let (refused, _) = following
+        .apply(json!({"step_artifacts_listed":{"build-a":1048577}}))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    assert_eq!(listed.get(), 1048576);
 }

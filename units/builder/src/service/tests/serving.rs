@@ -4773,3 +4773,245 @@ async fn built_in_checks_units_uses_prepared_base_and_invalidates_unbased_ready_
         assert_eq!(answer.is_some(), answers);
     }
 }
+
+/// hgl-ai#8916, hgl-ai#8918: a build keeps failed-attempt artifacts (`@first/`) in the
+/// pack, writes `artifacts/@artifacts.txt`, bounds `steps[].artifacts` and `first_attempt`
+/// in hub records/events/notes according to `step_artifacts_listed`, serves `@artifacts.txt`
+/// and past-the-cut paths (including `@first/`), verifies packs via `@artifacts.txt`, and
+/// drops `artifacts_total` when pruning area build records.
+#[tokio::test(start_paused = true)]
+async fn pack_keeps_failed_attempt_writes_inventory_and_bounds_hub_records() {
+    let recipe = "[[step]]\nname='check'\nartifacts=['out/*']\nrun='true'\n";
+    let site = Site::with(recipe, |cfg| cfg.step_artifacts_listed = Some(5)).await;
+    site.run(|ws, step, _, _| {
+        let dir = Path::new(&ws.src).join(&step.cwd).join("out");
+        let retry = dir.exists();
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..12 {
+            let tag = if retry { "retry" } else { "first" };
+            fs::write(dir.join(format!("f{i:02}.txt")), format!("{tag}-{i}")).unwrap();
+        }
+        StepRun {
+            exit: Some(i32::from(!retry)),
+            ..Script::pass()
+        }
+    });
+    site.submit(FIRST).await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+
+    // Hub record has bounded lists (5) and true totals (12) on both retry and failed attempt.
+    let check = row["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "check")
+        .unwrap();
+    assert_eq!(check["artifacts"].as_array().unwrap().len(), 5);
+    assert_eq!(check["artifacts_total"], 12);
+    assert_eq!(
+        check["first_attempt"]["artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(check["first_attempt"]["artifacts_total"], 12);
+
+    // Published evt.builder.built carries the same bounded step lists.
+    site.worker.drained().await;
+    let built = site
+        .memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap())
+        .find(|m| m.env.kind == BUILT)
+        .unwrap();
+    let built_check = built.body["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "check")
+        .unwrap();
+    assert_eq!(built_check["artifacts"].as_array().unwrap().len(), 5);
+    assert_eq!(built_check["artifacts_total"], 12);
+
+    // Complete inventory file on disk lists retry, @first, and pack/tests.toml.
+    let inv_path = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(FIRST)
+        .join("@artifacts.txt");
+    let inv_text = fs::read_to_string(&inv_path).unwrap();
+    let lines: BTreeSet<&str> = inv_text.lines().collect();
+    assert!(lines.contains("artifacts/check/f11.txt"), "{inv_text}");
+    assert!(
+        lines.contains("artifacts/check@first/f11.txt"),
+        "{inv_text}"
+    );
+    assert!(lines.contains("artifacts/pack/tests.toml"), "{inv_text}");
+    assert_eq!(lines.len(), 25);
+
+    // req.builder.artifact serves @artifacts.txt, a past-the-cut retry file, and a past-the-cut @first file.
+    let fetch = |step: &str| {
+        let worker = site.worker.clone();
+        let h = site.h.clone();
+        let step = step.to_owned();
+        async move {
+            worker
+                .local_read(
+                    h.as_ref(),
+                    "req.builder.artifact",
+                    &json!({"id": FIRST, "step": step}),
+                    false,
+                )
+                .await
+        }
+    };
+    let decode = |reply: Reply| {
+        STANDARD
+            .decode(reply.value.unwrap()["data"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        decode(fetch(crate::build::ARTIFACT_INVENTORY).await.unwrap()),
+        inv_text.as_bytes()
+    );
+    assert_eq!(
+        decode(fetch("artifacts/check/f11.txt").await.unwrap()),
+        b"retry-11"
+    );
+    assert_eq!(
+        decode(fetch("artifacts/check@first/f11.txt").await.unwrap()),
+        b"first-11"
+    );
+    assert!(fetch("artifacts/check/unlisted.txt").await.is_err());
+
+    // verify_pack succeeds using @artifacts.txt.
+    site.worker
+        .verify_pack(site.h.as_ref(), &row)
+        .await
+        .unwrap();
+
+    // Pruning an area build record drops both `artifacts` and `artifacts_total`.
+    let name = key(FIRST);
+    let mut area = row.clone();
+    area["unit"] = "contracts".into();
+    owner::replace(site.h.as_ref(), &name, area).await.unwrap();
+    site.worker
+        .mark_gone(site.h.as_ref(), FIRST, false)
+        .await
+        .unwrap();
+    let pruned = site.h.doc_get(&name).await.unwrap().unwrap().value;
+    let pruned_check = pruned["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "check")
+        .unwrap();
+    assert!(pruned_check.get("artifacts").is_none());
+    assert!(pruned_check.get("artifacts_total").is_none());
+}
+
+/// hgl-ai#8916 review finding 1: reusing a pre-upgrade uncut build (no `@artifacts.txt`) or
+/// a build produced under a higher `step_artifacts_listed` must preserve the producer's exact
+/// `steps` (`artifacts` and `artifacts_total`) instead of re-cutting them.
+#[tokio::test(start_paused = true)]
+async fn reusing_legacy_or_higher_limit_build_preserves_producer_steps() {
+    use crate::build::{BuildStatus, ReuseKind, Reused, StepStatus, StepSummary, Summary};
+
+    let site = Site::with("[[step]]\nname='check'\nrun='true'\n", |cfg| {
+        cfg.step_artifacts_listed = Some(5);
+    })
+    .await;
+
+    // Case (a): reusing a legacy uncut build (25 artifacts, no artifacts_total, no @artifacts.txt).
+    let legacy_paths: Vec<String> = (0..25)
+        .map(|i| format!("artifacts/pack/f{i:02}.json"))
+        .collect();
+    let mut legacy_summary: Summary = serde_json::from_value(json!({
+        "v": 1, "id": SECOND, "repo": crate::unit::HOME, "host": "host-a",
+        "platform": "linux", "executor": "local", "status": "pass",
+        "started_at": "20270102T100000Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let mut pack_step = StepSummary::new("pack", StepStatus::Pass);
+    pack_step.artifacts = legacy_paths.clone();
+    legacy_summary.steps.push(pack_step);
+    legacy_summary.reused = Some(Reused {
+        from: FIRST.into(),
+        host: "host-a".into(),
+        how: ReuseKind::Pass,
+    });
+
+    let mut running = record(SECOND, "running");
+    running["repo"] = crate::unit::HOME.into();
+    running["unit"] = "demo".into();
+    running["head"] = HEAD.into();
+    running["purpose"] = "gate".into();
+    running["asked"] = json!({"request":{"body":{
+        "id": SECOND, "repo": crate::unit::HOME, "unit": "demo", "head": HEAD, "purpose": "gate"
+    }}});
+    site.h
+        .doc_create(&key(SECOND), running.clone())
+        .await
+        .unwrap();
+    let doc = site.h.doc_get(&key(SECOND)).await.unwrap().unwrap();
+    site.worker
+        .complete(site.h.as_ref(), doc, legacy_summary, &Cancel::default())
+        .await
+        .unwrap();
+    let reused_legacy = site.h.doc_get(&key(SECOND)).await.unwrap().unwrap().value;
+    assert_eq!(reused_legacy["status"], "pass");
+    assert_eq!(reused_legacy["steps"][0]["artifacts"], json!(legacy_paths));
+    assert!(reused_legacy["steps"][0].get("artifacts_total").is_none());
+
+    // Case (b): reusing a build produced under a higher limit (10) after lowering live to 5
+    // keeps producer and follower `steps` equal for `req.builder.gate`.
+    let producer_paths: Vec<String> = (0..10)
+        .map(|i| format!("artifacts/pack/p{i:02}.json"))
+        .collect();
+    let mut producer_summary: Summary = serde_json::from_value(json!({
+        "v": 1, "id": THIRD, "repo": crate::unit::HOME, "host": "host-a",
+        "platform": "linux", "executor": "local", "status": "pass",
+        "started_at": "20270102T100500Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let mut cut_step = StepSummary::new("pack", StepStatus::Pass);
+    cut_step.artifacts = producer_paths.clone();
+    cut_step.artifacts_total = Some(12);
+    producer_summary.status = BuildStatus::Pass;
+    producer_summary.steps.push(cut_step);
+    producer_summary.reused = Some(Reused {
+        from: FIRST.into(),
+        host: "host-a".into(),
+        how: ReuseKind::Pass,
+    });
+
+    let mut running_b = record(THIRD, "running");
+    running_b["repo"] = crate::unit::HOME.into();
+    running_b["unit"] = "demo".into();
+    running_b["head"] = HEAD.into();
+    running_b["purpose"] = "gate".into();
+    running_b["asked"] = json!({"request":{"body":{
+        "id": THIRD, "repo": crate::unit::HOME, "unit": "demo", "head": HEAD, "purpose": "gate"
+    }}});
+    site.h
+        .doc_create(&key(THIRD), running_b.clone())
+        .await
+        .unwrap();
+    let doc_b = site.h.doc_get(&key(THIRD)).await.unwrap().unwrap();
+    // Lower the live setting below the producer's 10 listed paths.
+    site.worker.lane.artifacts_listed.set(5);
+    site.worker
+        .complete(site.h.as_ref(), doc_b, producer_summary, &Cancel::default())
+        .await
+        .unwrap();
+    let reused_cut = site.h.doc_get(&key(THIRD)).await.unwrap().unwrap().value;
+    assert_eq!(reused_cut["status"], "pass");
+    assert_eq!(reused_cut["steps"][0]["artifacts"], json!(producer_paths));
+    assert_eq!(reused_cut["steps"][0]["artifacts_total"], 12);
+}

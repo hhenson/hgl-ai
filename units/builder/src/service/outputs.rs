@@ -193,6 +193,7 @@ impl Worker {
                     for step in d.value["steps"].as_array_mut().into_iter().flatten() {
                         if let Some(step) = step.as_object_mut() {
                             step.remove("artifacts");
+                            step.remove("artifacts_total");
                         }
                     }
                 }

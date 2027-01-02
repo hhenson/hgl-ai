@@ -972,3 +972,37 @@ fn two_artifacts_with_one_path_fail_the_step() {
         b"first"
     );
 }
+
+/// hgl-ai#8918: the builder refuses to keep an artifact whose name has a line break.
+#[test]
+fn collect_refuses_artifact_name_with_line_break() {
+    use crate::exec::Cancel;
+    use std::fs;
+    let f = ArtifactFixture::new();
+    let out = f.job.join("src/out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("good.txt"), "ok").unwrap();
+    if fs::write(out.join("bad\nname.txt"), "nope").is_err() {
+        return;
+    }
+    let patterns = ["out/*.txt".to_owned()];
+    let target = crate::exec::ArtifactTarget {
+        dir: &f.root.path().join("kept"),
+        below: &[],
+        kept: &[],
+        spent: &mut Default::default(),
+        seen: &mut Default::default(),
+        limit: u64::MAX,
+        again: &mut Never,
+    };
+    let got =
+        f.ex.collect(&f.ws, ".", &patterns, &[], target, &Cancel::default());
+    assert_eq!(got.files.len(), 1);
+    assert!(got.files[0].ends_with("good.txt"));
+    assert_eq!(got.left_out.len(), 1, "{:?}", got.left_out);
+    assert!(
+        got.left_out[0].contains("has a line break in its name"),
+        "{:?}",
+        got.left_out
+    );
+}
