@@ -4420,58 +4420,50 @@ mod tests {
 
     #[test]
     fn set_branch_in_use_names_the_holder_without_redaction() {
-        let SecretTreeHost {
-            _temp,
-            root,
-            host,
-            work,
-            repo,
-            key,
-            dir,
-        } = secret_tree_host();
+        let t = secret_tree_host();
 
         let holder = worker_turn(
             "review",
-            &repo,
-            &format!("20270102T101400Z-host-a-review-{repo}-12-1-1"),
+            &t.repo,
+            &format!("20270102T101400Z-host-a-review-{}-12-1-1", t.repo),
         );
-        std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
+        std::fs::write(t.dir.join("user.json"), holder.to_string()).unwrap();
 
         let other_turn = worker_turn(
             "impl",
-            &repo,
-            &format!("20270102T101500Z-host-a-impl-{repo}-12-1-2"),
+            &t.repo,
+            &format!("20270102T101500Z-host-a-impl-{}-12-1-2", t.repo),
         );
 
         // Direct CLI form and request form (with omitted or different user) all return `in-use` + `holder`.
         for (args, req) in [
             (
-                &["tree", "set-branch", key.as_str(), "v3/q12-task"][..],
+                &["tree", "set-branch", t.key.as_str(), "v3/q12-task"][..],
                 None,
             ),
             (
                 &["tree", "set-branch"][..],
-                Some(json!({"key": key, "branch": "v3/q12-task"})),
+                Some(json!({"key": t.key, "branch": "v3/q12-task"})),
             ),
             (
                 &["tree", "set-branch"][..],
-                Some(json!({"key": key, "branch": "v3/q12-task", "user": other_turn})),
+                Some(json!({"key": t.key, "branch": "v3/q12-task", "user": other_turn})),
             ),
         ] {
-            let refused = run_err(&host, args, req);
+            let refused = run_err(&t.host, args, req);
             assert_eq!(refused["code"], "in-use", "{args:?}: {refused}");
             assert_eq!(refused["holder"], holder, "{args:?}: {refused}");
             let error = refused["error"].as_str().unwrap();
-            assert!(!error.contains(&repo), "{error}");
+            assert!(!error.contains(&t.repo), "{error}");
             assert!(error.contains("[redacted]"), "{error}");
         }
 
         // When the place lock itself is held, tree does not state a holder.
-        let lock_file = hold_place_lock(&root, &work, &key);
+        let lock_file = hold_place_lock(&t.root, &t.work, &t.key);
         let locked = run_err(
-            &host,
+            &t.host,
             &["tree", "set-branch"],
-            Some(json!({"key": key, "branch": "v3/q12-task", "user": holder})),
+            Some(json!({"key": t.key, "branch": "v3/q12-task", "user": holder})),
         );
         assert_eq!(locked["code"], "in-use");
         assert!(locked.get("holder").is_none(), "{locked}");
