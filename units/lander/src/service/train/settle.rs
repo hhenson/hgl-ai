@@ -188,7 +188,7 @@ impl Lander {
         if self
             .cancellations
             .train_ended(
-                self.hub.as_ref(),
+                &self.hub,
                 repo,
                 &gate,
                 j.train_jobs(),

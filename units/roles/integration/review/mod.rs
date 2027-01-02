@@ -422,6 +422,138 @@ fn a_busy_or_dirty_or_different_task_is_never_repaired_or_launched() {
     assert!(f.cap.runs().is_empty());
 }
 
+/// The locks that roles keeps, by their stems after the task's key.
+fn lock(f: &Fixture, name: &str) -> fs::File {
+    let dir = f.root.join("state/hgl-ai/roles");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("host-a=demo=12{name}"));
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap()
+}
+
+/// hgl-ai#8157: the author's role and its run have the task's locks meanwhile.
+#[test]
+fn a_review_runs_beside_the_author_s_turn_and_names_its_own() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    let author = [lock(&f, ".lock"), lock(&f, ".run.lock")];
+    for held in &author {
+        held.try_lock().unwrap();
+    }
+    fs::write(
+        f.root
+            .join("state/hgl-ai/roles/host-a=demo=12=read-review.lock"),
+        format!("{}-and-more", req["turn_id"].as_str().unwrap()),
+    )
+    .unwrap();
+    f.review_run(&req, "clean", 0);
+    let named = std::io::read_to_string(lock(&f, "=read-review.lock")).unwrap();
+    assert_eq!(named, req["turn_id"].as_str().unwrap());
+    assert_eq!(std::io::read_to_string(&author[0]).unwrap(), "");
+}
+
+#[test]
+fn two_turns_of_one_reviewer_exclude_each_other() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    let other = lock(&f, "=read-review.lock");
+    other.try_lock().unwrap();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "busy", "{r}");
+    assert!(f.tree.runs().is_empty() && f.cap.runs().is_empty());
+    drop(other);
+    f.review_run(&req, "clean", 0);
+}
+
+/// Its run has the reader's lock and not the task's, and the next turn of the seat ends it.
+#[test]
+fn a_review_s_run_that_outlived_its_role_keeps_the_lock_of_its_seat() {
+    let f = Fixture::reviewer();
+    let mut req = f.review("review", "clean");
+    let before = r#"trap 'kill "$!" || :; echo ended >run-ended; exit 1' TERM
+# Its role's pipes are gone: a word on stderr would kill the shell before its trap.
+exec 2>/dev/null
+(echo up >started; exec cat never) &
+wait"#;
+    fs::write(f.root.join("before"), before).unwrap();
+    let adaptor = f.root.join("bin/seat-claude");
+    let reviewer = fs::read_to_string(&adaptor).unwrap();
+    // In the adaptor's own shell, which cap's group has.
+    fs::write(&adaptor, reviewer.replace("sh before", ". ./before")).unwrap();
+    f.groups();
+    f.killed_in_its_run(f.command(&req));
+    fs::write(&adaptor, reviewer).unwrap();
+    fs::remove_file(f.root.join("before")).unwrap();
+    lock(&f, ".run.lock").try_lock().unwrap();
+    assert!(lock(&f, "=read-review.run.lock").try_lock().is_err());
+    let named = std::io::read_to_string(lock(&f, "=read-review.lock")).unwrap();
+    assert_eq!(named, req["turn_id"].as_str().unwrap());
+
+    req["turn_id"] = json!("20261219T110000Z-host-a-review-demo-12-1-2");
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(f.root.join("run-ended").exists());
+}
+
+/// A review whose run leaves a hidden child, which does `last` when it is told to end. Tree
+/// refuses a free that comes before that.
+#[cfg(target_os = "linux")]
+fn leaves_a_child(last: &str) -> (Fixture, Value) {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    f.groups();
+    let hidden = f.hidden(last);
+    fs::write(f.root.join("child-stays"), "").unwrap();
+    let after = format!("{hidden} work/demo-12/src \"$HIDDEN\" &\ncat started >up");
+    fs::write(f.root.join("after"), after).unwrap();
+    let r = f.turn(&req);
+    assert!(f.root.join("ack").is_file() && f.root.join("run-ended").exists());
+    assert_eq!(f.free.runs().len(), 1, "{r}");
+    (f, r)
+}
+
+/// The next user of the tree does not look at the reader's locks.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_left_of_a_review_s_run_ends_before_the_tree_is_freed() {
+    let (_f, r) = leaves_a_child(":");
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(find(&r, "evt.roles.receipt").is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_edit_that_the_end_of_a_review_s_run_makes_loses_the_receipt() {
+    let (f, r) = leaves_a_child(r#"echo late >"$1/file""#);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["failure"]["why"], "dirty review checkout");
+    assert!(find(&r, "evt.roles.receipt").is_none());
+    assert_eq!(fs::read_to_string(f.src.join("file")).unwrap(), "late\n");
+}
+
+/// Nothing is known of what is left, so the receipt and the tree both stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_review_whose_run_cannot_be_settled_keeps_the_tree_and_sends_no_receipt() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    f.groups();
+    fs::write(f.root.join("child-stays"), "").unwrap();
+    let after = r#"rm "$HIDDEN/cgroup.events" && mkdir "$HIDDEN/cgroup.events""#;
+    fs::write(f.root.join("after"), after).unwrap();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    let why = r["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("the run of this turn may go on"), "{why}");
+    assert!(find(&r, "evt.roles.receipt").is_none());
+    assert!(f.free.runs().is_empty());
+}
+
 #[test]
 fn only_one_checked_receipt_can_leave_a_successful_turn() {
     let f = Fixture::reviewer();

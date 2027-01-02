@@ -1061,6 +1061,66 @@
         }
       }
     },
+    "hosts": {
+      "type": "object",
+      "description": "Added (hgl-ai#8361): how many places each host gives, and what goes first. What a host is and has is its own offer (offer.v1). Every key is live and optional. Where the whole section is absent, `order` is gate, ready, artifact, iterate and `aged_minutes` is 60; every other default is as its key says.",
+      "properties": {
+        "places": {
+          "type": "object",
+          "description": "How many builds, test runs and turns a host works on at once. `by_host` goes before `default`, kind by kind. 0 closes the host to that kind. A kind that neither names has 2 for `build`, 2 for `test` and 6 for `turn`.",
+          "properties": {
+            "default": {
+              "type": "object",
+              "description": "For each host that `by_host` does not name for the kind.",
+              "properties": {
+                "build": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                "test": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                "turn": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+              }
+            },
+            "by_host": {
+              "type": "object",
+              "description": "By host. A kind left out has the default.",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "build": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                  "test": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                  "turn": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+                }
+              }
+            }
+          }
+        },
+        "closed": {
+          "type": "object",
+          "description": "By host: the repositories that it does no work for.",
+          "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"}}
+        },
+        "order": {
+          "type": "array",
+          "description": "The classes of waiting work, the first to start first, each once. A class that is not named comes after those that are. Absent from the section: gate, ready, iterate, artifact.",
+          "items": {"enum": ["gate", "ready", "iterate", "artifact"]}
+        },
+        "aged_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Work that has waited so many minutes goes before every class, the oldest first. Absent from the section: 20."
+        },
+        "author": {
+          "type": "object",
+          "description": "By repository: where an author's work is compiled and tested before Ready: in the author's `turn`, by the `builder`, or `none` of the two. No default: for a repository without a row the section says nothing.",
+          "additionalProperties": {"enum": ["turn", "builder", "none"]}
+        },
+        "claim_wait_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "How many milliseconds a host leaves an automatic test run to each host that is preferred to it, before it claims the run itself. Absent: 1000."
+        }
+      }
+    },
     "builder": {
       "type": "object",
       "description": "Added (owner, 2026-12-22, hgl-ai#3128): the figures of the builder's step admission rules that replace those of a host's own file, by figure and by the host of the builder. One is set by `builder.<figure>.<host>`. Only the owner's channels and the operator set one; the controller reads them (operator, 2026-12-22). 0 switches its rule off, where the range has it. The builder applies a change to waiting steps without a restart, keeps the last good set where one is bad, and shows what is in force.",
@@ -2436,6 +2496,28 @@
           "type": "integer",
           "minimum": 0,
           "description": "v2's [limits] min_free_gb (Limits): decimal GB free under the work root; below it no new tree is made."
+        },
+        "hub_store_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Added (hgl-ai#8414): the share of its limit, in percent, at which the hub's file store or memory store is reported as `high` (hub_store of evt.watcher.stall.v9). Absent: 70. No v2 value."
+        },
+        "hub_store_critical_percent": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 100,
+          "description": "Added (hgl-ai#8414): the share, in percent, at which such a store is reported as `critical`. Above hub_store_percent, with the default for a row that is absent (reader check). Absent: 90. No v2 value."
+        },
+        "hub_store_full_within": {
+          "type": "string",
+          "pattern": "^\\s*0*[0-9]{1,7}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8414): a store that is full in less than this at its present growth is `critical` too, whatever its share. Zero, such as `0s`: the time left is not judged. Absent: 6h. No v2 value."
+        },
+        "hub_store_growth_over": {
+          "type": "string",
+          "pattern": "^\\s*0*[1-9][0-9]{0,6}(s|m|h|d)?\\s*$",
+          "description": "Added (hgl-ai#8414): the time, back from now, over which the growth of a store is measured. More than zero. Absent: 30m. No v2 value."
         },
         "scheduler_stale": {
           "type": "string",
@@ -4192,6 +4274,11 @@
           "type": "object",
           "description": "Seconds for a durable reader's pull. Default 2.",
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 30}
+        },
+        "return_after_s": {
+          "type": "object",
+          "description": "Added (hgl-ai#8489): seconds until the hub gives a request again that a service returned while it stands by. At most the hub's own wait for an acknowledgement. Default 2.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 300}
         }
       }
     },
@@ -4863,7 +4950,7 @@
         "keep_transcripts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}},
         "renew_before": {
           "type": "object",
-          "description": "The adaptor uses the effective bridge.usage_every_s of its host. Require at least that interval plus the effective usage_timeout plus 300 seconds, and at most four hours.",
+          "description": "Seconds by host, at most four hours. The seat-claude adaptor has no rules input: its effective renew_before, usage_every and usage_timeout come from its host file, its defaults and its fallbacks, not from this document. The bridge reads a claude login at least as often as usage_every_s of its own host file says, or usage_min_s there where that is more, whatever the live bridge.usage_every_s is. When seat_claude.renew_before or seat_claude.usage_timeout of a host changes in this document, the rules writer requires renew_before to be more than usage_timeout and 300 seconds together. For this check a missing renew_before counts as 14400 and a missing usage_timeout as 1. It does not compare with bridge.usage_every_s.",
           "additionalProperties": {"type": "integer", "minimum": 302, "maximum": 14400}
         }
       }

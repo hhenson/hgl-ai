@@ -19,6 +19,9 @@ pub struct Builder {
     pub short_minutes: Option<u32>,
     /// Warn a waiting gate after this many seconds when all places are full. 0: off.
     pub short_wait_seconds: Option<u32>,
+    /// Warn when a step waits longer than this many minutes for memory that running steps
+    /// reserve, and the host is not short of memory. 0: off.
+    pub step_memory_wait_minutes: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,

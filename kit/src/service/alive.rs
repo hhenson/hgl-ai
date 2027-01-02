@@ -2,6 +2,9 @@
 //! service writes it as it starts and then every `alive_every`, in a task of its own, so
 //! that a long unit of work does not hold it up. A write that fails is tried at the next
 //! beat and stops nothing.
+//!
+//! setting Every alive_every: 60s | file | rules: fallback for kit.alive_every
+//! setting Count silent_after: 3 | file | rules: fallback for kit.silent_after
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -72,6 +75,7 @@ pub(super) fn start(
     hub: Arc<dyn Hub>,
     file: Option<PathBuf>,
     trouble: Trouble,
+    timing: crate::settings::Timing,
 ) -> Option<Beats> {
     let Some(host) = up.host.clone() else {
         tracing::warn!(%unit, "no sign of life: this host has no name");
@@ -97,8 +101,8 @@ pub(super) fn start(
             every_s: DEFAULT,
             silent_after: Alive::SILENT_AFTER,
         },
-        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST),
-        silent_after: silent_after(file),
+        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST).with_timing(timing.clone()),
+        silent_after: silent_after(file).with_timing(timing),
         last: None,
         trouble,
     };

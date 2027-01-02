@@ -24,7 +24,11 @@ fn example(id: &str, name: &str) -> Value {
     serde_json::from_str(&inputs::CONTRACTS[&file]).unwrap()
 }
 fn msg(mut v: Value, seq: u64) -> Message {
-    v["env"]["id"] = json!(format!("event-{seq}"));
+    // The ID of this decision names its thread.
+    let id = v["env"]["id"].as_str().unwrap_or_default();
+    if !id.starts_with("wait-thread-over-") {
+        v["env"]["id"] = json!(format!("event-{seq}"));
+    }
     Message::decode(&serde_json::to_vec(&v).unwrap(), Place::new("EVT", seq)).unwrap()
 }
 /// Names the saved picture of this build.
@@ -1366,6 +1370,20 @@ fn answer_about(issue: Option<u64>) -> Value {
     if let Some(issue) = issue {
         v["env"]["about"] = json!({"repo":"demo","issue":issue});
     }
+    v
+}
+
+/// The coordinator's word that the owner unit has this thread, which demo's `issue`
+/// waits for, as withdrawn.
+fn thread_over(thread: &str, issue: u64) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "not-acted");
+    v["env"]["id"] = json!(format!(
+        "wait-thread-over-{thread}-0123456789abcdef-{issue:016x}"
+    ));
+    v["env"]["about"] = json!({"repo":"demo","issue":issue});
+    v["body"] = json!({"trigger":0,"rule":"wait-thread-over","action":"again",
+        "state":"not-acted","to":null,"candidates":[],
+        "reason":format!("{thread}, which the task waits for, is withdrawn")});
     v
 }
 
@@ -10051,6 +10069,10 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     // Another task asked it, or the event names none.
     let [elsewhere, nowhere] = [answer_about(Some(99)), answer_about(None)];
     let close = owner_override("close", ask, "done");
+    // The asker withdrew it. The coordinator says so of a task whose `waits_for` names
+    // the question: of another at any time, and of this one only after such a block.
+    let [withdrawn, withdrawn_elsewhere] = [thread_over(ask, 12), thread_over(ask, 99)];
+    let ends = [&answer, &elsewhere, &nowhere, &close, &withdrawn_elsewhere];
     let mut escalate = park();
     escalate["body"]["action"] = json!("escalate");
     escalate["body"]["rule"] = json!("worker-blocked");
@@ -10076,7 +10098,9 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         (asked(json!([thread])), None),
         (blocked_on(json!([thread])), None),
     ] {
-        for end in [&answer, &elsewhere, &nowhere, &close] {
+        let listed = said["body"]["waits_for"].as_array().unwrap();
+        let own = listed.contains(&thread).then_some(&withdrawn);
+        for end in ends.into_iter().chain(own) {
             let mut orders = vec![
                 vec![said.clone(), end.clone()],
                 vec![said.clone(), escalate.clone(), end.clone()],
@@ -10112,7 +10136,7 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
     // The question was over before the report came.
     let mut escalate_late = escalate.clone();
     escalate_late["body"]["trigger"] = json!(3);
-    for end in [&answer, &elsewhere, &nowhere, &close] {
+    for end in ends {
         for said in [
             asked(json!([issue, later])),
             blocked_on(json!([thread, issue, later])),
@@ -10142,6 +10166,58 @@ async fn a_question_that_ends_leaves_what_else_the_block_waits_for() {
         assert_eq!(state["for"], "change", "{state}");
         assert_eq!(state["detail"], "demo#41", "{state}");
     }
+}
+
+/// The owner unit can refuse a withdrawal, so the asker's own ends no wait.
+#[tokio::test]
+async fn a_withdrawn_question_ends_a_wait_only_once_the_owner_unit_has_it_so() {
+    let ask = "q-0123abcd";
+    let issue = json!({"issue":{"repo":"demo","issue":41}});
+    let said = blocked_on(json!([{"thread":ask}, issue]));
+    let mut withdraw = example("evt.roles.question.v1", "withdraw");
+    withdraw["env"]["about"] = json!({"repo":"demo","issue":99,"ask":ask});
+    let mut other_rule = thread_over(ask, 12);
+    other_rule["body"]["rule"] = json!("wait-over");
+    for event in [
+        withdraw.clone(),
+        thread_over("q-1234abcd", 99),
+        thread_over("q-0123abcde", 12),
+        other_rule,
+    ] {
+        let state = last_state(&[said.clone(), event]).await;
+        assert_eq!(state["for"], "owner", "{state}");
+    }
+    // An ID that the coordinator does not make.
+    let (event, task) = ("0123456789abcdef", "000000000000000c");
+    for rest in [
+        String::new(),
+        "-".into(),
+        format!("-{event}"),
+        format!("-{event}-"),
+        format!("-{event}-{}", &task[1..]),
+        format!("-{}-{task}", &event[1..]),
+        format!("-{event}-{task}0"),
+        format!("-{event}-{task}-0"),
+        format!("-{}-{task}", event.to_uppercase()),
+    ] {
+        let mut over = thread_over(ask, 12);
+        over["env"]["id"] = json!(format!("wait-thread-over-{ask}{rest}"));
+        let state = last_state(&[said.clone(), over]).await;
+        assert_eq!(state["for"], "owner", "{rest}: {state}");
+    }
+    // A conversation that is over can be opened again.
+    let talk = "c-0123abcd";
+    let talks = blocked_on(json!([{"thread":talk}, issue]));
+    for events in [
+        [talks.clone(), thread_over(talk, 12)],
+        [thread_over(talk, 99), talks],
+    ] {
+        let state = last_state(&events).await;
+        assert_eq!(state["for"], "owner", "{state}");
+    }
+    let state = last_state(&[said, withdraw, thread_over(ask, 12)]).await;
+    assert_eq!(state["for"], "change", "{state}");
+    assert_eq!(state["detail"], "demo#41", "{state}");
 }
 
 #[tokio::test]
@@ -10858,9 +10934,9 @@ async fn a_reader_stopped_stall_with_zero_waiting_is_refused() {
     assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
 }
 
-/// The examples of `evt.watcher.stall.v6` in the directory `kind`, by file name.
-fn stalls_v6(kind: &str) -> Vec<(&'static str, Value)> {
-    let dir = format!("watcher/evt.watcher.stall.v6.examples/{kind}/");
+/// The examples of version `v` of `evt.watcher.stall` in the directory `kind`, by file name.
+fn stalls(v: u32, kind: &str) -> Vec<(&'static str, Value)> {
+    let dir = format!("watcher/evt.watcher.stall.v{v}.examples/{kind}/");
     let stalls: Vec<_> = inputs::CONTRACTS
         .iter()
         .filter_map(|(file, text)| {
@@ -10868,32 +10944,90 @@ fn stalls_v6(kind: &str) -> Vec<(&'static str, Value)> {
             Some((name, serde_json::from_str(text).unwrap()))
         })
         .collect();
-    assert!(!stalls.is_empty(), "{kind}");
+    assert!(!stalls.is_empty(), "v{v} {kind}");
     stalls
 }
 
-#[tokio::test]
-async fn each_valid_v6_stall_is_recorded_whole() {
-    for (name, stall) in stalls_v6("ok") {
+async fn records_each_valid_stall(v: u32) {
+    for (name, stall) in stalls(v, "ok") {
         let (_, c) = context();
         apply(&Projector::default(), &c, stall.clone(), 1).await;
         let entry = get(&c, "event.00000000000000000001").await;
         assert_eq!(entry["message"]["body"], stall["body"], "{name}");
-        assert_eq!(entry["message"]["env"]["v"], 6, "{name}");
+        assert_eq!(entry["message"]["env"]["v"], v, "{name}");
         assert!(entry.get("pending").is_none(), "{name}");
     }
 }
 
+async fn refuses_each_stall(v: u32, kind: &str) {
+    for (name, stall) in stalls(v, kind) {
+        let (_, c) = context();
+        refuse(&Projector::default(), &c, stall, 1, name).await;
+        let kept = c.hub.doc_keys("doc.state.event.").await.unwrap();
+        assert!(kept.is_empty(), "v{v} {name}: {kept:?}");
+    }
+}
+
+#[tokio::test]
+async fn each_valid_v6_stall_is_recorded_whole() {
+    records_each_valid_stall(6).await;
+}
+
+#[tokio::test]
+async fn each_valid_v9_stall_is_recorded_whole() {
+    records_each_valid_stall(9).await;
+}
+
 #[tokio::test]
 async fn each_v6_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
-    for kind in ["bad", "reader-bad"] {
-        for (name, stall) in stalls_v6(kind) {
-            let (_, c) = context();
-            refuse(&Projector::default(), &c, stall, 1, name).await;
-            let kept = c.hub.doc_keys("doc.state.event.").await.unwrap();
-            assert!(kept.is_empty(), "{name}: {kept:?}");
-        }
+    refuses_each_stall(6, "bad").await;
+    refuses_each_stall(6, "reader-bad").await;
+}
+
+#[tokio::test]
+async fn each_v9_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
+    refuses_each_stall(9, "bad").await;
+    refuses_each_stall(9, "reader-bad").await;
+}
+
+#[tokio::test]
+async fn a_held_train_whose_next_step_takes_no_build_needs_a_figure_of_zero() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut held = example("evt.watcher.stall.v9", "train-held");
+    held["body"]["spent"] = json!(25);
+    held["body"]["figure"] = json!(24);
+    held["body"]["next"] = json!(0);
+    refuse(&p, &c, held.clone(), 1, "no next build").await;
+    held["body"]["next"] = json!(1);
+    apply(&p, &c, held, 2).await;
+}
+
+#[tokio::test]
+async fn a_bucket_one_past_its_limit_is_recorded() {
+    for (name, field, size) in [
+        ("bucket-size-keys", "keys", 150_001_u64),
+        ("bucket-size-gb", "bytes", 40_000_000_001),
+    ] {
+        let (_, c) = context();
+        let mut stall = example("evt.watcher.stall.v9", name);
+        stall["body"][field] = json!(size);
+        // As many messages as keys is the least that a bucket can hold.
+        stall["body"]["messages"] = stall["body"]["keys"].clone();
+        apply(&Projector::default(), &c, stall, 1).await;
     }
+}
+
+#[tokio::test]
+async fn streams_of_a_hub_store_that_hold_the_same_are_in_order() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut stall = example("evt.watcher.stall.v9", "hub-store-file-high");
+    let least = stall["body"]["largest"][2]["bytes"].as_u64().unwrap();
+    stall["body"]["largest"][1]["bytes"] = json!(least);
+    apply(&p, &c, stall.clone(), 1).await;
+    stall["body"]["largest"][2]["bytes"] = json!(least + 1);
+    refuse(&p, &c, stall, 2, "one byte more after a smaller one").await;
 }
 
 #[tokio::test]

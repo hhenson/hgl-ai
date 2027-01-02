@@ -1,5 +1,6 @@
 # unit	name	default	source	live	reason	reader
 lander	figures.not_ready_seconds	900	service	file	move: service policy #7621	lander/settings:Figures
+lander	group_proof	empty	service	file	move: landing modes #7597	lander/settings:Settings
 lander	figures.repository_rounds	4	service	file	move: limit concurrent repository rounds #7621	lander/settings:Figures
 lander	coordinator.review_search_limit	100000	rules	yes	rules: shared review judge budget	doc.rules.v2#coordinator.review_search_limit
 lander	figures.train_reads	4	service	file	move: limit concurrent pull reads per repository #7621	lander/settings:Figures
@@ -60,4 +61,5 @@ lander	lander.wide.*.at_once	1	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander
 lander	lander.wide.*.hours	00:00-24:00	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.wide.*.hours
 lander	lander.write_version_five	absent	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.write_version_five
 lander	lander.write_version_five.*	false	rules	yes	rules: doc.rules.v2	doc.rules.v2#lander.write_version_five.*
+lander	wait_labels	empty	service	file	move: service policy #7621	lander/settings:Settings
 lander	write_v9_repositories	empty	service	file	move: restrict to receiver-authorized repositories #7621	lander/settings:Settings

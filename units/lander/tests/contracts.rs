@@ -11,6 +11,7 @@ fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
     let steps = recipe["step"].as_array().unwrap();
     let expected = [
         ("unit", "tests/hgl_ai_lander", &[][..]),
+        ("cli", "tests/hgl-ai-lander", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
     ];
     assert_eq!(steps.len(), expected.len());
@@ -1925,6 +1926,12 @@ async fn status_says_why_a_train_is_held_until_it_goes_on() -> anyhow::Result<()
     assert_eq!(json!(rows), run["result"]);
     let text = rows[0].to_string();
     assert!(text.ends_with(&format!("To go on: {command}")), "{text}");
+    // One that cannot be read is no train that goes on (hgl-ai#8480).
+    let mut damaged = goes_on.clone();
+    damaged["train_held"] = json!(1);
+    let rev = h.doc_update(key, damaged, rev).await?;
+    let unread = Journal::train_status(&h, Some("demo")).await.unwrap_err();
+    assert!(format!("{unread:#}").contains("train_held"), "{unread:#}");
     h.doc_update(key, goes_on, rev).await?;
     let run: Value = serde_json::from_str(include_str!(
         "../../../contracts/lander/cmd.lander.status.v1.examples/ok/train-goes-on.json"

@@ -106,9 +106,12 @@ export function step(name, reason) {
 
 const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
 
-/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+/**
+ * Whether the wait is a reported block. `state.origin` tells, where it is stated: a report and a
+ * decision can have the same label and text. A row from before that field has only the marker.
+ */
 const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
-  && t.state.detail === "blocked";
+  && (t.state.origin ? t.state.origin === "report" : t.state.detail === "blocked");
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -338,7 +341,8 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
-    detail: blocked ? "" : detail(state),
+    // The bare marker says no more than the step does.
+    detail: blocked && state.detail === "blocked" ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",

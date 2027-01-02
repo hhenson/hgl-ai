@@ -127,6 +127,9 @@ pub struct Options {
     pub rust_seed_gib: Option<u32>,
     /// What [`crate::lane::Lane::seed_rust`] began for this build.
     pub rust_seed: Option<std::sync::Arc<crate::exec::RustSeed>>,
+    /// Save the artifacts of each step with their directories below the step's own, the
+    /// build directory or the checkout, and not by their names alone.
+    pub artifact_paths: bool,
     /// What the artifacts of each step may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
     /// How long their copy is tried again after a fault of the host.

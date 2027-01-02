@@ -1,0 +1,36 @@
+{
+  "hosts": {
+    "places": {
+      "default": {
+        "build": 2,
+        "test": 2,
+        "turn": 6
+      },
+      "by_host": {
+        "host-a": {
+          "build": 4
+        },
+        "host-b": {
+          "test": 0
+        }
+      }
+    },
+    "closed": {
+      "host-b": [
+        "demo.lib"
+      ]
+    },
+    "order": [
+      "gate",
+      "ready",
+      "iterate",
+      "artifact"
+    ],
+    "aged_minutes": 20,
+    "author": {
+      "demo": "turn",
+      "demo.lib": "builder"
+    },
+    "claim_wait_ms": 1000
+  }
+}

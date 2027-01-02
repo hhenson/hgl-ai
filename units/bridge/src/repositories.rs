@@ -130,6 +130,21 @@ trait Forge: Send + Sync {
 
 struct Git;
 
+/// What Git is asked for the repository at `url`.
+fn words(url: &str) -> [&str; 4] {
+    ["ls-remote", "--", url, "refs/heads/main"]
+}
+
+/// What a test plays for Git.
+struct PlayedGit(PlayedCommand);
+
+#[async_trait::async_trait]
+impl Forge for PlayedGit {
+    async fn reads(&self, url: &str) -> bool {
+        (self.0)("git", &json!(words(url))).is_ok_and(|said| !said.is_empty())
+    }
+}
+
 /// Ends a Git that is not waited for any more, with the helper that it started for the
 /// address.
 struct Group(Option<i32>);
@@ -152,7 +167,7 @@ impl Forge for Git {
             let mut command = Command::new("git");
             nofile::keep(&mut command);
             let mut child = command
-                .args(["ls-remote", "--", url, "refs/heads/main"])
+                .args(words(url))
                 .current_dir("/")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
@@ -227,8 +242,13 @@ impl Repositories {
         file: Option<PathBuf>,
         named: &Named,
         tuning: &tuning::Shown,
+        played: Option<PlayedCommand>,
     ) -> Self {
-        Self::of(clock, host, file, named, tuning, Arc::new(Git))
+        let forge: Arc<dyn Forge> = match played {
+            Some(played) => Arc::new(PlayedGit(played)),
+            None => Arc::new(Git),
+        };
+        Self::of(clock, host, file, named, tuning, forge)
     }
 
     fn of(
