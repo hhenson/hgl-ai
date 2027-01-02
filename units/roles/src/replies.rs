@@ -30,7 +30,8 @@ fn service(kind: &str) -> Option<&'static str> {
 }
 
 /// A result comes from its service, and from the host that it states where each host has
-/// an identity of its own.
+/// an identity of its own. That a build did not run is told by any builder, as its own can be
+/// gone. The bridge has the record, which says whether that is so.
 fn sent(layout: &Layout, unit: &str, note: &Value) -> Result<()> {
     let sender = note["env"]["sender"].as_str().unwrap_or_default();
     ensure!(
@@ -42,8 +43,10 @@ fn sent(layout: &Layout, unit: &str, note: &Value) -> Result<()> {
         let host = sender
             .strip_prefix(own.identity.as_deref().unwrap_or_default())
             .and_then(|rest| rest.strip_prefix('.'));
+        let by_any = note["env"]["kind"] == "note.build" && note["env"]["v"] == 2;
         ensure!(
-            host.is_some() && note["body"]["host"].as_str() == host,
+            host.is_some_and(|host| !host.is_empty())
+                && (by_any || note["body"]["host"].as_str() == host),
             "a result of another host than its sender's"
         );
     }
@@ -563,6 +566,41 @@ mod tests {
                     let layout = identities(per_host);
                     let got = check_in(&layout, &seat, Some(&asked), &note, wait);
                     assert_eq!(got.is_ok(), good, "{per_host} {sender}: {got:?}");
+                }
+            }
+        }
+    }
+
+    /// hgl-ai#8629, hgl-ai#8667: a peer ends the build of a builder that is gone.
+    #[test]
+    fn any_builder_tells_that_a_build_did_not_run() {
+        for (name, unit, other, good) in [
+            ("not-run-iterate-build", "builder", "tester", true),
+            ("not-run-iterate-tests", "tester", "builder", false),
+            ("matched-build-failure", "builder", "tester", false),
+            ("matched-release-linux", "tester", "builder", false),
+        ] {
+            let (seat, asked, mut note, wait) = request(name);
+            for (per_host, sender, good) in [
+                (true, format!("{unit}.host-z"), good),
+                (true, unit.to_owned(), false),
+                (true, format!("{unit}."), false),
+                (true, format!("{unit}.host-z.x"), false),
+                (true, format!("{other}.host-z"), false),
+                (true, "bridge.host-z".to_owned(), false),
+                (false, format!("{unit}.host-z"), false),
+                (false, unit.to_owned(), true),
+            ] {
+                note["env"]["sender"] = json!(sender);
+                for wait in [Some(&wait), None] {
+                    let layout = identities(per_host);
+                    let got = check_in(&layout, &seat, Some(&asked), &note, wait);
+                    assert_eq!(
+                        got.is_ok(),
+                        good,
+                        "{name} {per_host} {sender} matched={}: {got:?}",
+                        wait.is_some()
+                    );
                 }
             }
         }
