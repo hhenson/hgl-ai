@@ -23,30 +23,13 @@ use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The adaptor's allocation bound and configuration ceiling, in bytes.
-pub const MAX_PROMPT: usize = 16 << 20;
+pub const MAX_PROMPT: usize = hgl_ai_kit::adaptor::turn::MAX_PROMPT;
 /// Default byte limit for `[seat-agy] max_prompt` (160 KiB, headroom under
 /// `agy` 1.6.7's ~192 KB user-input truncation; #8674, #8727).
 pub const DEFAULT_MAX_PROMPT: usize = 160 << 10;
 
 pub fn read_prompt(stdin: &mut dyn std::io::BufRead, limit: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let mut prompt = Vec::new();
-    stdin
-        .take(MAX_PROMPT as u64 + 1)
-        .read_to_end(&mut prompt)
-        .map_err(|e| format!("reading the prompt: {e}"))?;
-    if prompt.len() > limit {
-        let bound = if prompt.len() > MAX_PROMPT {
-            "at least "
-        } else {
-            ""
-        };
-        return Err(format!(
-            "Agy prompt is {bound}{} bytes, over the max_prompt limit of {limit} bytes",
-            prompt.len()
-        ));
-    }
-    Ok(prompt)
+    hgl_ai_kit::adaptor::turn::read_prompt(stdin, "Agy", limit)
 }
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.

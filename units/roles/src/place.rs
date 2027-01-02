@@ -21,10 +21,9 @@ pub fn check(j: &Job) -> Result<()> {
         j.life.is_none() && j.resume().is_none(),
         "a turn for a seat's place has no task and a new session"
     );
-    let about = &env["about"];
     ensure!(
-        about.get("issue").is_none() && about.get("pr").is_none(),
-        "a note of a seat's place names no task"
+        env.get("about").is_none(),
+        "a note of a seat's place has no `about`"
     );
     let text = body["text"].as_str().unwrap_or_default();
     let seat = body["seat"].as_str().unwrap_or_default();
@@ -118,7 +117,11 @@ mod tests {
             ("/notes/0/note/env/v", json!(2)),
             ("/notes/0/note/env/sender", json!("bridge.host-a")),
             ("/notes/0/note/env/to", json!("other")),
+            ("/notes/0/note/env/about", json!({"repo":"demo"})),
             ("/notes/0/note/env/about", json!({"repo":"demo","issue":12})),
+            ("/notes/0/note/env/about", json!({"pr":12})),
+            ("/notes/0/note/env/about", json!({})),
+            ("/notes/0/note/env/about", Value::Null),
             ("/notes/0/note/body/seat", json!("Two words")),
             ("/notes/0/note/body/event", json!("two words")),
             ("/notes/0/note/body/text", json!("é".repeat(MAX_TEXT + 1))),
