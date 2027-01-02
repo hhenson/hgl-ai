@@ -68,6 +68,8 @@ fn operation(asked: Map<String, Value>) -> Option<(String, Value)> {
     asked.next().is_none().then_some(one)
 }
 
+/// A member that this program does not know is left out of account: the client can be of a later
+/// one (hgl-ai#8575).
 fn given<T: DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|_| NO_REQUEST.into())
 }
@@ -322,6 +324,25 @@ mod tests {
         ] {
             assert_eq!(one(bad), None, "{bad}");
         }
+    }
+    #[test]
+    fn a_request_of_a_later_client_needs_only_the_members_known_here() {
+        let draft = serde_json::json!({"kind":"ready","body":"done","later":null,"more":[1]});
+        assert_eq!(given::<Draft>(draft).unwrap().kind, "ready");
+        let ask = serde_json::json!({"thread":"t","body":{},"later":1});
+        assert_eq!(given::<Words>(ask).unwrap().thread(), Some("t"));
+        let build = serde_json::json!({"tests":["unit"],"times":null,"custom":false,"later":1});
+        let build = given::<run_build::Wanted>(build).unwrap();
+        assert_eq!(build.tests, ["unit"]);
+        let act = serde_json::json!({"thread":"t","sentence":"s","replaces":null,"later":1,
+            "what":{"build":{"id":"b","later":null}}});
+        given::<crate::act::Act>(act).unwrap();
+        let record = serde_json::json!({"repo":"demo","path":"a.md","find":null,
+            "lines":{"start":1,"end":2,"later":true},"later":1});
+        given::<Wanted>(record).unwrap();
+        // One that it needs is still needed.
+        let lacks = given::<Draft>(serde_json::json!({"kind":"ready","text":"done"}));
+        assert_eq!(lacks.err().unwrap(), NO_REQUEST);
     }
     #[test]
     fn only_a_ready_among_the_drafts_waits_for_git() {

@@ -341,7 +341,7 @@ async fn the_tries_of_the_rules_count_and_a_change_needs_no_restart() {
 async fn a_cut_at_each_write_of_a_wait_and_its_end_gives_one_ask() {
     let mut cuts = 0;
     for point in [
-        "doc.coordinator.pool",
+        POOL,
         "doc.coordinator.asks",
         "evt.coordinator.decision",
         "req.lander.land",
@@ -375,7 +375,7 @@ async fn a_cut_at_each_write_of_a_wait_and_its_end_gives_one_ask() {
     assert!(cuts >= 6, "{cuts}");
 }
 
-fn wants(id: &str, pr: u64, head: &str) -> Message {
+pub(super) fn wants(id: &str, pr: u64, head: &str) -> Message {
     let e = json!({
         "env":{"id":id,"kind":"req.coordinator.override","v":2,"time":"20261218T170000Z",
             "sender":"operator","until":"20261218T170500Z"},
@@ -391,7 +391,7 @@ async fn aside(ctx: &Ctx, m: &Message) -> Result<Vec<String>, String> {
         WayOutcome::Refused(why) => Err(why),
     }
 }
-async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+pub(super) async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
     let aside = aside(ctx, m).await?;
     assert!(aside.is_empty(), "{aside:?}");
     Ok(())
@@ -525,7 +525,7 @@ async fn other_landed(ctx: &Ctx, seq: u64) {
 /// next try.
 #[tokio::test]
 async fn a_cut_at_each_write_of_one_more_ask_is_finished_once() {
-    for (point, least) in [("doc.coordinator.pool", 3), ("evt.coordinator.decision", 1)] {
+    for (point, least) in [(POOL, 3), ("evt.coordinator.decision", 1)] {
         let mut cuts = 0;
         for after in 0.. {
             let (mut p, unit, ctx, _a) = gate_failed().await;
@@ -662,7 +662,7 @@ async fn held_gate(first: Option<Message>, pr_at_50: Option<u64>) {
         for m in &events {
             give(&ctx, m).await;
         }
-        let row = standing(&ctx).await;
+        let row = row::saved(&ctx).await;
         assert!(row["routing"]["land"].is_null());
         assert!(row["routing"]["sendback"].is_null());
         assert!(asked(&p).is_empty() && all(&p, "note.sendback").is_empty());
@@ -685,11 +685,11 @@ async fn held_gate(first: Option<Message>, pr_at_50: Option<u64>) {
 #[tokio::test]
 async fn a_step_after_a_failed_gate_is_refused_and_changes_nothing() {
     let (mut p, unit, ctx, _a) = gate_failed().await;
-    let before = standing(&ctx).await["routing"].clone();
+    let before = row::saved(&ctx).await["routing"].clone();
     assert_eq!(before["sendback"]["sent"], true);
     let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
     assert!(why.contains("one more Ready"), "{why}");
-    assert_eq!(standing(&ctx).await["routing"], before);
+    assert_eq!(row::saved(&ctx).await["routing"], before);
     give(&ctx, &changed(45)).await;
     assert_eq!(asked(&p).len(), 1);
     give(&ctx, &again(50)).await;
@@ -805,7 +805,7 @@ async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
     assert!(why.contains("no longer holds"), "{why}");
     assert_eq!(asked(&p).len(), 1);
     assert!(
-        standing(&ctx).await["routing"]["land"]
+        row::saved(&ctx).await["routing"]["land"]
             .get("wanted")
             .is_none()
     );
@@ -834,7 +834,7 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
         p.hub.cut("evt.coordinator.decision", 0);
         let stopped = lands().handle(&ctx, &failed).await;
         assert!(matches!(stopped, Handled::Stuck(_)), "{at}: {stopped:?}");
-        let order = standing(&ctx).await["routing"]["sendback"].clone();
+        let order = row::saved(&ctx).await["routing"]["sendback"].clone();
         assert_eq!(
             (&order["sent"], &order["bind"]),
             (&json!(false), &json!(true))
@@ -850,7 +850,7 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
             let waits = lands().handle(&ctx, &again).await;
             assert!(matches!(waits, Handled::Stuck(_)), "{at}: {waits:?}");
             assert_eq!(asked(&p).len(), 1, "{at}");
-            assert_eq!(standing(&ctx).await["routing"]["sendback"], order, "{at}");
+            assert_eq!(row::saved(&ctx).await["routing"]["sendback"], order, "{at}");
             let bind = binds(&p).pop().unwrap();
             assert_eq!(bind.body["void"], true, "{at}");
             let voided = json!({"seat":bind.body["worker"],"repo":"demo","issue":12,
@@ -865,9 +865,8 @@ async fn an_open_takeover_of_a_failed_pin_is_settled_before_the_next_ask() {
         assert_eq!(asked(&p).len(), 2, "{at}");
         assert_eq!(decisions(&p, "sendback").len(), usize::from(won), "{at}");
         assert_eq!(all(&p, "note.sendback").len(), usize::from(won), "{at}");
-        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        let pool = pool.unwrap().value;
-        assert!(pool["row"]["routing"]["sendback"].is_null(), "{at}");
+        let pool = row::pool(&ctx).await.value;
+        assert!(row::within(&pool)["routing"]["sendback"].is_null(), "{at}");
         let mut kept = pool["reservations"].as_array().into_iter().flatten();
         let kept = kept.any(|r| r[0]["role"] == "impl");
         assert!(!kept, "{at} {}", pool["reservations"]);

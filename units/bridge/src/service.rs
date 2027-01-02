@@ -284,7 +284,14 @@ impl Started {
             let (let_go, service) = tokio::join!(given, running.stop_in_time_unless(link.forced()));
             // While a third bridge still ends its turns, the next one stays a standby.
             if let_go.is_ok() && locks.finishing.is_some() {
-                locks.serving = None;
+                // The next one may be of a version that knows only a seat's own lock file.
+                match documents.locks.leave() {
+                    Ok(()) => locks.serving = None,
+                    Err(error) => tracing::warn!(
+                        "bridge.lock stays until the last turn has ended: a seat's file is not \
+                         taken: {error}"
+                    ),
+                }
             }
             let _ = stops.send(Stop::Alone).await;
             if !ended.await.unwrap_or(false) {
@@ -389,6 +396,9 @@ pub(super) async fn start(
         senders: senders.map_err(kit::HubError::Invalid)?,
         link: Some(link.clone()),
     };
+    if let Some(played) = &opts.played_command {
+        bus.bound.sessions.play(played.clone());
+    }
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
     let drain = Drain::load(&bus, &host, &boot).await?;
@@ -410,8 +420,9 @@ pub(super) async fn start(
         opts.file.clone(),
         &state.repositories,
         &shown,
+        opts.played_command.clone(),
     );
-    let claims = claims::Claims::new(&opts, &shown, listed);
+    let claims = claims::Claims::new(&bus, &opts, &shown, listed);
     let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
@@ -1068,6 +1079,7 @@ impl Bridge {
         }
         self.reconcile_bound(current && !self.state.stopped, leases)
             .await?;
+        self.claims.ask_holders(&self.bus);
         self.list_unread();
         Ok(())
     }
@@ -1476,7 +1488,7 @@ pub(super) mod tests {
         .await?;
         let task = json!({"repo":"demo","issue":40});
         let tree = seat::task_tree(&task, &successor.opts.host).unwrap();
-        let admission = successor.trees().await.admission(&task, &[]);
+        let admission = successor.trees().await.admission(&seat::author(&task), &[]);
         let reservation = Arc::new(lock::alone(data.path(), &tree)?.unwrap());
         let active = started.documents.sessions.register()?;
         let mut closing = active.clone();
@@ -2280,11 +2292,9 @@ pub(super) mod tests {
             .await
             .unwrap();
         lookup.reached().await;
-        assert!(
-            lock::alone(data.path(), &seat::lock(&seat).unwrap())
-                .unwrap()
-                .is_none()
-        );
+        let other = lock::SeatLocks::default();
+        let name = seat::lock(&seat).unwrap();
+        assert!(other.elsewhere(data.path(), &name).unwrap());
         lookup.open();
         rules.open();
         bridge
@@ -2319,6 +2329,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -2421,6 +2433,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2639,6 +2653,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -2876,6 +2892,8 @@ pub(super) mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let clock = p.clock.clone();

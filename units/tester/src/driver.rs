@@ -16,6 +16,8 @@ pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 mod failed;
 pub(crate) mod figures;
+pub(crate) mod fixed;
+pub(crate) mod memory;
 pub(crate) mod peaks;
 mod refused;
 mod resident;
@@ -133,6 +135,8 @@ pub struct Options {
     pub only: Option<Vec<String>>,
     /// The build's own plan of these steps, in place of the run's scope.
     pub plan: Option<Vec<selection::PlanRow>>,
+    /// The handoff's plan of every step of the recipe, for a run of a fixed main.
+    pub(crate) main: Option<Vec<fixed::Row>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
     pub keep_going: bool,
@@ -281,6 +285,9 @@ pub(crate) fn plan<'a>(
     platform: Platform,
     opts: &Options,
 ) -> Result<Plan<'a>, NoPlan> {
+    if let Some(rows) = &opts.main {
+        return fixed::plan(recipe, platform, rows);
+    }
     check_names(recipe, platform, opts)?;
     let steps = recipe
         .plan(platform, opts.only.as_deref())
@@ -398,6 +405,10 @@ pub(crate) fn skipped_step(
     step.selection = plan.selection;
     step.trigger_skip = plan.trigger_skip;
     step.left_for = plan.left_for;
+    if let Some(rows) = &opts.main {
+        let row = rows.iter().find(|row| row.name == name);
+        step.reason = row.and_then(|row| row.reason.clone());
+    }
     if plan.omitted {
         step.reason = Some(
             if opts.without.as_deref() == Some(name) {

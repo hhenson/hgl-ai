@@ -274,8 +274,8 @@ enum Meanwhile {
 async fn a_restart_at_any_write_hands_it_back_once_or_not_at_all() {
     use Meanwhile::*;
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("inbox", 0),
         ("inbox-ack", 0),
         ("evt.coordinator.decision", 0),
@@ -366,14 +366,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(handed(&p).len(), 1, "{case}");
         assert!(all(&p, "note.escalate").is_empty(), "{case}");
-        let saved_unserved = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap()
-            .value["row"]["unserved"]
-            .clone();
+        let saved_unserved = row::saved(&ctx).await["unserved"].clone();
         assert_eq!(saved_unserved.as_array().unwrap().len(), 1, "{case}");
         let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
         closed.env.about.as_mut().unwrap().repo = Some("demo".into());
@@ -445,23 +438,16 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                 }
                 // Simulate the persisted pre-#3677 row where the old service did
                 // not drop `unserved` or record `started_at` on the folded start.
-                revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-                    d["row"]["unserved"] = saved_unserved.clone();
-                    if let Some(one_more) = d["row"]["one_more"].as_object_mut() {
+                row::edit(&p, |row| {
+                    row["unserved"] = saved_unserved.clone();
+                    if let Some(one_more) = row["one_more"].as_object_mut() {
                         one_more.remove("started_at");
                     }
                 })
                 .await;
                 play(&ctx, &m).await;
                 assert!(all(&p, "note.escalate").is_empty(), "{case}");
-                let left = ctx
-                    .hub
-                    .doc_get("doc.coordinator.pool")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .value["row"]["unserved"]
-                    .clone();
+                let left = row::saved(&ctx).await["unserved"].clone();
                 assert!(
                     left.as_array().is_none_or(Vec::is_empty),
                     "{case}: {left:?}"
@@ -655,11 +641,11 @@ async fn two_events_that_wait_or_are_cut_off_give_the_controller_one_note() {
 
 /// Leave the row as a version from before #7358 saved it.
 async fn unkept(p: &Player) {
-    revise(p, "coordinator", "doc.coordinator.pool", |d| {
-        let refused = d["row"]["refused_ready"].as_object_mut().unwrap();
+    row::edit(p, |row| {
+        let refused = row["refused_ready"].as_object_mut().unwrap();
         refused.remove("escalated").unwrap();
         refused.remove("settled");
-        let kept = d["row"].get_mut("unserved").and_then(Value::as_array_mut);
+        let kept = row.get_mut("unserved").and_then(Value::as_array_mut);
         for back in kept.into_iter().flatten() {
             back.as_object_mut().unwrap().remove("cause").unwrap();
         }

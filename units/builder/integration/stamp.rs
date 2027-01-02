@@ -7,6 +7,7 @@
 use futures::StreamExt;
 use hgl_ai_builder::{
     lane::Lane,
+    render,
     service::{Builder, Worker},
 };
 use hgl_ai_kit::{
@@ -94,7 +95,8 @@ impl Rig {
         let hub: Arc<dyn Hub> = player.connect("builder");
         let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
             "tree":tree,"checks":support.join("checks"),
-            "toolchain":"example"}))
+            "toolchain":"example",
+            "judge_repository": (repo == "hgl-ai").then_some("hgl-ai")}))
         .unwrap();
         let worker = Worker::new(Lane::new(cfg).await.unwrap());
         worker.start(hub.clone()).await.unwrap();
@@ -172,7 +174,7 @@ impl Rig {
         self.worker.drained().await;
         let name = format!("doc.builder.build.{}", id.as_str().unwrap());
         let row = self.hub.doc_get(&name).await.unwrap().unwrap().value;
-        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["status"], "pass", "{}", render::status(&row));
         row
     }
 
@@ -184,10 +186,12 @@ impl Rig {
     }
 }
 
-/// Copy the tracked files of this tree that the service is built from.
+/// Copy the tracked files of this tree that the service is built from, with the Rust that
+/// it pins: without the pin the build takes the host's default one, and its Clippy can
+/// refuse what the pinned one allows (hgl-ai#8533).
 fn copy_tree(to: &Path, paths: &[&str]) {
     let from = Path::new("../..").canonicalize().unwrap();
-    let mut args = vec!["ls-files", "-z", "--"];
+    let mut args = vec!["ls-files", "-z", "--", "rust-toolchain.toml"];
     args.extend(paths);
     for file in git(&from, &args).split('\0').filter(|f| !f.is_empty()) {
         let dest = to.join(file);
@@ -339,13 +343,17 @@ async fn the_gate_of_another_repository_still_answers_for_its_artifact() {
 
 /// Build `unit` of this tree by its reviewed plan, and run its suites from the pack alone.
 /// The fixture says only where the crates are, how many jobs run and that nothing is
-/// optimised.
+/// optimised. Nor is there debug information: with it a test program of the kit is larger
+/// than what a step keeps (`step_artifacts_mib`, hgl-ai#8533).
 async fn runs_from_its_pack(test: &str, unit: &'static str) {
     if !with_cap(test) {
         return;
     }
     // Two of these tests at once keep to four jobs.
-    let env = format!("CARGO_BUILD_JOBS=2 CARGO_HOME='{}'", cargo_home().display());
+    let env = format!(
+        "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_HOME='{}'",
+        cargo_home().display()
+    );
     let plan = format!("units/builder/plans/hgl-ai/{unit}");
     let mut rig = Rig::new("hgl-ai", unit, |src| {
         copy_tree(src, &["contracts", "kit", &plan]);

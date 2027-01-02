@@ -537,8 +537,8 @@ async fn the_latest_test_retry_survives_a_delayed_ancestor_and_legacy_row() {
             play(&ctx, &event).await;
         }
         if legacy {
-            revise(&p, "coordinator", "doc.coordinator.pool", |doc| {
-                let row = doc["row"]["reruns"][0].as_object_mut().unwrap();
+            row::edit(&p, |row| {
+                let row = row["reruns"][0].as_object_mut().unwrap();
                 assert_eq!(row.remove("retry_of"), Some(json!(ids[1])));
             })
             .await;
@@ -1078,8 +1078,8 @@ async fn a_ready_of_a_later_evt_takes_back_a_kept_refusal() {
 async fn a_cut_at_any_write_tells_of_a_refused_ready_once() {
     let work = Work { test: false };
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("assign-inbox", 0),
         ("assign-inbox-ack", 0),
         ("evt.coordinator.decision", 0),
@@ -1202,11 +1202,7 @@ async fn a_request_that_is_out_is_settled_after_the_rules_allow_no_try() {
 async fn a_cut_at_each_write_starts_one_new_run() {
     let work = Work { test: true };
     let mut cuts = 0;
-    for point in [
-        "doc.coordinator.pool",
-        "doc.coordinator.reruns",
-        "req.tester.again",
-    ] {
+    for point in [POOL, "doc.coordinator.reruns", "req.tester.again"] {
         for due in [false, true] {
             for n in 0.. {
                 let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
@@ -1433,7 +1429,7 @@ async fn a_replacement_while_saving_the_retry_intent_stops_the_send() {
 }
 
 fn saving_intent(name: &str, pool: &Value) -> bool {
-    name == "doc.coordinator.pool" && pool["row"]["reruns"][0]["sent"] == true
+    name == POOL && row::within(pool)["reruns"][0]["sent"] == true
 }
 
 #[tokio::test]

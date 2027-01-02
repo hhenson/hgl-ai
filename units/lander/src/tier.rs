@@ -39,6 +39,32 @@ pub struct Assessment {
     pub bar: Option<Bar>,
 }
 
+/// A PR label can close this gap. Other errors may prevent the comparison itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shortfall {
+    pub minimum: u8,
+    pub actual: Option<u8>,
+    /// What raised the minimum, from [tier3_causes].
+    pub causes: Vec<String>,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minimum = self.minimum;
+        let said = match self.actual {
+            Some(tier) => format!("PR tier {tier} below minimum {minimum}"),
+            None => format!("missing PR tier (minimum {minimum})"),
+        };
+        // The coordinator's own tier is enough then, and is still to come.
+        if self.actual.is_none() && self.causes.is_empty() {
+            return f.write_str(&said);
+        }
+        f.write_str(&below(said, minimum, &self.causes))
+    }
+}
+
+impl std::error::Error for Shortfall {}
+
 #[derive(Deserialize)]
 struct Tier {
     review_receipt: Option<bool>,
@@ -198,24 +224,14 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let causes = tier3_causes(&risk, files, tier3_paths, labels);
+        let causes = tier3_causes(files, tier3_paths, labels);
         let minimum = if causes.is_empty() { 2 } else { 3 };
-        let tier = highest_tier(pr).with_context(|| {
-            let said = format!("missing PR tier (minimum {minimum})");
-            // The coordinator's own tier is enough then, and is still to come.
-            match causes.is_empty() {
-                true => said,
-                false => below(said, minimum, &causes),
-            }
+        let actual = highest_tier(pr);
+        let tier = actual.filter(|tier| *tier >= minimum).ok_or(Shortfall {
+            minimum,
+            actual,
+            causes,
         })?;
-        ensure!(
-            tier >= minimum,
-            below(
-                format!("PR tier {tier} below minimum {minimum}"),
-                minimum,
-                &causes
-            )
-        );
         let bar = (self.owner_bar
             && (self.bar == Bar::Owner
                 || self.signoff_paths.is_empty()
@@ -237,14 +253,8 @@ impl Gate {
 }
 
 /// Each fact that raises the minimum to 3, and what ends it. With none it is 2.
-fn tier3_causes(
-    risk: &str,
-    files: &BTreeSet<String>,
-    tier3_paths: &[String],
-    labels: &Labels,
-) -> Vec<String> {
+fn tier3_causes(files: &BTreeSet<String>, tier3_paths: &[String], labels: &Labels) -> Vec<String> {
     let mut causes = Vec::new();
-    let task = &labels.task;
     for prefix in tier3_paths {
         let mut under = files.iter().filter(|path| path.starts_with(prefix));
         let Some(path) = under.next() else { continue };
@@ -258,18 +268,17 @@ fn tier3_causes(
             shown(prefix)
         ));
     }
-    if risk == "sensitive" {
-        causes.push(format!(
-            "risk:sensitive on task {task}, until its risk is another"
-        ));
-    }
+    let all = || {
+        [&labels.issue, &labels.pr]
+            .into_iter()
+            .chain(&labels.closing)
+    };
+    causes.extend(all().filter_map(|s| s.sensitive.clone()));
     if highest_tier(&labels.issue.current) == Some(3) {
+        let task = &labels.task;
         causes.push(format!("tier-3 on task {task}, until it is removed"));
     }
-    let all = [&labels.issue, &labels.pr]
-        .into_iter()
-        .chain(&labels.closing);
-    causes.extend(all.filter_map(|s| s.high.clone()));
+    causes.extend(all().filter_map(|s| s.high.clone()));
     causes
 }
 
@@ -452,13 +461,15 @@ impl Remotes {
         let (assessment, _, questions) = self
             .landing_tier_snapshot(t, Some(mark), &labels, settings, scope, Stage::Single)
             .await?;
+        let assessment = assessment?;
         questions?;
         require_current(events, &[], current_evt().await?)?;
         Ok(assessment)
     }
 
     // Dispatch must compare the actual settings used for tier and bar
-    // with those used for disjointness and platform selection.
+    // with those used for disjointness and platform selection. A refusal of the
+    // tier comes with them too.
     pub(crate) async fn landing_tier_snapshot(
         &self,
         t: Target<'_>,
@@ -467,7 +478,7 @@ impl Remotes {
         settings: &Path,
         scope: &[&str],
         stage: Stage<'_>,
-    ) -> Result<(Assessment, String, Result<()>)> {
+    ) -> Result<(Result<Assessment>, String, Result<()>)> {
         ensure!(
             hub::is_repo(t.repo)
                 && t.issue > 0
@@ -483,7 +494,8 @@ impl Remotes {
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
-        let result = gate.assess(&files, labels)?;
+        let result = gate.assess(&files, labels);
+        // A minimum too is only of the comparison that still stands.
         ensure!(
             self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"
@@ -493,16 +505,24 @@ impl Remotes {
 }
 
 /// The last place read. Include redeliveries even though only originals count.
-pub(crate) fn covered(events: &[Message], passed: &Passed) -> Option<u64> {
+pub(crate) fn covered<M: std::borrow::Borrow<Message>>(
+    events: &[M],
+    passed: &Passed,
+) -> Option<u64> {
     events
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|m| m.place.stream == hub::EVENTS)
         .map(|m| m.place.seq)
         .chain(passed.iter().map(|r| *r.end()))
         .max()
 }
 
-pub(crate) fn require_current(events: &[Message], passed: &Passed, position: u64) -> Result<()> {
+pub(crate) fn require_current<M: std::borrow::Borrow<Message>>(
+    events: &[M],
+    passed: &Passed,
+    position: u64,
+) -> Result<()> {
     ensure!(
         covered(events, passed) == Some(position),
         "landing evidence is not current"

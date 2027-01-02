@@ -15,7 +15,7 @@ const ONCE: [&str; 5] = [
     "doc.usage.account.",
 ];
 const TEXTS: &str = "doc.state.thread.";
-const ROWS: &str = "doc.coordinator.task.";
+const ROWS: &str = row::ARCHIVES;
 const FIRST: u64 = 2385;
 const IN_HAND: u64 = 4;
 
@@ -410,7 +410,7 @@ async fn answered(
 
 /// The turn of the second task that waits, once the first was refused.
 fn next_row(name: &str, _: &Value) -> bool {
-    name == "doc.coordinator.task.hgl-ai.66"
+    name == row::archive("hgl-ai", 66)
 }
 
 /// The first is refused, and what was read for it can refuse the second. It
@@ -484,8 +484,8 @@ async fn a_place_that_another_instance_gave_is_not_given_twice() {
     };
     // The first is on record as refused.
     let refused = |name: &str, pool: &Value| {
-        let row = &pool["row"];
-        name == "doc.coordinator.pool" && row["task"]["issue"] == 77 && row["pending"].is_null()
+        let row = row::within(pool);
+        name == POOL && row["task"]["issue"] == 77 && row["pending"].is_null()
     };
     // It has a stack of its own, as another process has.
     let other = async { tokio::spawn(other).await.unwrap() };

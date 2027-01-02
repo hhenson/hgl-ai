@@ -99,7 +99,38 @@ pub struct Proof {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<Integration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Integration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+impl Proof {
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        self.platform == other.platform
+            && self.status == other.status
+            && self.integration.is_some() == other.integration.is_some()
+    }
+
+    fn valid(&self) -> bool {
+        // A build can be in flight before the tester has a run.
+        let passed = self.state == ProofState::Passed;
+        match (&self.status, &self.integration) {
+            (Some(_), Some(_)) => false,
+            (Some(_), None) => self.build.is_none() && self.run.is_none(),
+            (None, Some(row)) => {
+                self.build.is_none() && self.run.is_none() && (!passed || row.run.is_some())
+            }
+            (None, None) => {
+                (self.build.is_some() || self.run.is_none()) && (!passed || self.run.is_some())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -115,6 +146,8 @@ pub enum StepState {
 pub struct Step {
     pub name: String,
     pub state: StepState,
+    #[serde(rename = "override")]
+    pub override_id: Option<String>,
     /// When it came to this state.
     pub at: Option<String>,
     pub tries: Option<u64>,
@@ -202,7 +235,50 @@ impl Run {
             schema::accepts(CONTRACT, &value),
             "it does not match {CONTRACT}"
         );
-        serde_json::from_value(value).with_context(|| format!("it is not a {CONTRACT}"))
+        let run: Self =
+            serde_json::from_value(value).with_context(|| format!("it is not a {CONTRACT}"))?;
+        ensure!(
+            run.override_id.is_none() == run.missing.is_empty(),
+            "missing and override disagree"
+        );
+        if run.state == State::Abandoned {
+            ensure!(
+                run.abandoned
+                    .iter()
+                    .any(|n| Some(&n.version) == run.version.as_ref()),
+                "the abandoned version is not listed"
+            );
+        }
+        if let Some(answer) = &run.answer {
+            ensure!(run.question.is_some(), "the answer has no question");
+            ensure!(
+                !matches!(run.state, State::Publishing | State::Published)
+                    || answer.choice == Choice::Yes,
+                "the answer is not yes"
+            );
+        }
+        for step in &run.steps {
+            if step.state == StepState::SetAside {
+                ensure!(
+                    step.override_id.is_some(),
+                    "a step was set aside without an override"
+                );
+                ensure!(
+                    step.name.starts_with("check-")
+                        || (run.override_id.is_some()
+                            && matches!(
+                                step.name.as_str(),
+                                "proof" | "reviews" | "blockers" | "rehearsal" | "sync"
+                            )),
+                    "a step cannot be set aside here"
+                );
+            }
+        }
+        ensure!(
+            run.proofs.iter().all(Proof::valid),
+            "a proof has inconsistent evidence"
+        );
+        Ok(run)
     }
 
     pub fn step(&self, name: &str) -> Option<&Step> {
@@ -214,6 +290,28 @@ impl Run {
         self.step(name)
             .is_some_and(|s| matches!(s.state, StepState::Done | StepState::SetAside))
     }
+}
+
+/// Whether a raw run document explicitly names another repository than `repo`.
+pub fn is_foreign(repo: &str, value: &Value) -> bool {
+    value["repo"].as_str().is_some_and(|of| of != repo)
+}
+
+/// The state of the `forge-tag` step in a run document of `repo`, if it has begun.
+/// A document naming another repository says nothing of `repo`.
+pub fn forge_tag_step<'a>(repo: &str, value: &'a Value) -> Option<&'a str> {
+    if is_foreign(repo, value) {
+        return None;
+    }
+    let steps = value["steps"].as_array()?;
+    let step = steps.iter().find(|s| s["name"] == "forge-tag")?;
+    Some(step["state"].as_str().unwrap_or_default())
+}
+
+/// Whether the run document of `repo` already records `forge-tag` as `done` (so the release is
+/// already out on the forge and cannot be withdrawn or abandoned).
+pub fn is_tagged_on_forge(repo: &str, value: &Value) -> bool {
+    forge_tag_step(repo, value) == Some("done")
 }
 
 /// Whether the tag of the run can be there, by its document as it is, also where that cannot be

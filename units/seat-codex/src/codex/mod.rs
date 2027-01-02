@@ -190,6 +190,15 @@ impl Kept {
             .filter(|time| self.bad.is_none() && self.last != Some(*time))
     }
 
+    /// Say without a write whether [`Kept::save`] would fail.
+    fn foresee(&mut self, logins: &Logins) {
+        if self.unsaved().is_some()
+            && let Some(why) = kept::obstacle(logins, LAST_KEPT)
+        {
+            self.unsure = Some(format!("keep_transcripts cannot be kept: {why}"));
+        }
+    }
+
     /// Keep a good value, read under the lock of the settings in `root`.
     fn save(&mut self, root: &std::path::Path, _lock: &kept::Lock) {
         use std::io::Write as _;
@@ -334,6 +343,7 @@ impl Config {
         let defaults = Self::resolve_kept(&Settings::default());
         let mut seen = Self::resolve(&Self::read(path)?, ctx)?;
         seen.kept.recall(&seen.logins, defaults.good());
+        seen.keep_transcripts.foresee(&seen.logins);
         Ok(seen)
     }
 

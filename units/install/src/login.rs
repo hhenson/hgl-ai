@@ -439,7 +439,7 @@ pub fn install(
     let staged = (user == settings.user).then_some(runtime);
     // Root sets a login apart first and hands over then: one of the two sees the other.
     let _pending = logins::signing_in(host, user, staged)?;
-    crate::console::no_agent(&host.home, user)?;
+    crate::console::no_agent(&host.root, user)?;
     host.unlock()?;
     if user != settings.user {
         crate::places::check(host, &cmd)?;
@@ -514,7 +514,7 @@ pub fn install(
     let dir = host.base.join("logins");
     if user == settings.user {
         let root = files::directory(&dir, false)?;
-        files::child_dir(&root, account, true)?;
+        files::child_dir(&root, &dir.join(account), true)?;
         let path = dir.join(format!(".request-{}", hgl_ai_kit::hub::new_id()));
         let request = json!({"account":account,"by":by}).to_string();
         host.managed.write(&path, &request, None)?;
@@ -531,7 +531,7 @@ pub fn install(
         );
         host.managed.remove_temp(&path)?;
         result?;
-        files::child_dir(&root, account, false)?;
+        files::child_dir(&root, &dir.join(account), false)?;
     } else {
         interact(cmd.args(["login", account, by]), account, pasted, step)?;
     }
@@ -557,7 +557,7 @@ pub fn root_script(home: &std::path::Path, bridge: &str, user: &str) -> Result<(
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
-    crate::console::no_agent(home, user)?;
+    crate::console::no_agent(&crate::root_of(home), user)?;
     let digest = crate::client::digest(&std::fs::read(std::env::current_exe()?)?);
     report!(
         "{}",

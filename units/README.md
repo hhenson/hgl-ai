@@ -9,7 +9,8 @@ in a README or a comment names v2's code in the history, at the commit that the 
 ```
 contracts/common/       the envelope, a reply, the override shapes, health, up, unit.toml, hub.toml
 contracts/<unit>/       <id>.schema.json, <id>.examples/ok and bad, hub.toml
-kit/                    the kit: a package with its own lock file
+kit/                    the kit: a package with its own lock file, the library of every unit
+libs/<name>/            a library: lib.toml with its users, recipe.toml, tests.toml, its own manifest and lock file
 units/<unit>/           a unit: unit.toml, recipe.toml, tests.toml, its own manifest and lock file
 units/README.md         this file
 recipe.toml, tests.toml the unit `repository`: see "The rest of the repository"
@@ -18,38 +19,56 @@ ci/v3-hub-units.txt     the units that are gated on Linux only
 ci/v3-nightly.sh        the nightly run, with its systemd user service and timer beside it
 ```
 
-The kit and each unit are packages with a `[workspace]` table of their own, and the root
+No library is there yet: see "A new library".
+
+The kit, each library and each unit are packages with a `[workspace]` table of their own, and the root
 has no manifest: a change to a unit builds one directory. `contracts/README.md` gives a contract's id
 and files.
 
 ## The rules
 
-1. **One change, one unit:** one directory under `units/`, or the kit, or the
-   contracts, or the rest of the repository. `checks change` allows two exceptions.
+1. **One change, one unit:** one directory under `units/` or `libs/`, or the kit, or the
+   contracts, or the rest of the repository. There are three exceptions.
+   `checks change` allows the first two, and the third once hgl-ai#8458 has landed.
    - A change to `kit/Cargo.toml` or `kit/Cargo.lock` may also refresh unit lock
      files and touch nothing else.
    - A row of `units/checks/one-area.tsv` names paths that may change together. Its one
      row, of `recipes/`, is v2's and has nothing left to match.
-2. **A unit builds against the kit and the contracts of its own tree,** by path. A
-   change to the kit or contracts gates the kit and every unit: the kit's own tests
+   - A change of a unit or a library may also add or remove its own name in the list of
+     users of `libs/<name>/lib.toml`, for a library that it starts or stops using, and nothing else there.
+     It gates both, and follows the users of each library to the end (rule 2).
+     Example: the library `engine` starts to use the library `recipe`, and adds `engine` to that list in the same change.
+2. **A unit or a library builds against the contracts and the libraries that list it,**
+   by path in its own tree, and against nothing else of ours (V4, `design/v3/2-architecture.md`).
+   The kit is the library whose list is every unit.
+   The gate of a library follows its users to the end: the library, each user that it lists, and for a listed library its users too.
+   So it reaches a unit that uses the library only through another one.
+   A change to the kit or contracts gates the kit and every unit: the kit's own tests
    read `contracts/` too, some of them in its integration tier. After its first task
    the kit's interface only grows, as a contract does.
-3. **A lock file of the kit or of a unit takes its third-party packages from a
+3. **A lock file of the kit, of a library or of a unit takes its third-party packages from a
    registry,** never from Git. `lock-lag` reports a version that is behind the others'.
 4. **Contracts come before units and only grow.** One that proves wrong gets a new
    major version beside it; nothing is deployed, so that costs little.
-5. **Code is moved, never linked, and not written again without a reason.** A unit
-   copies v2's files with their tests, keeps the logic, and changes what its contract
-   needs: what it called directly in another crate becomes a message or a command of
-   that unit's contract. A rewrite is stated in the task with its reason.
+5. **Code has one home.** What one unit needs lives in that unit.
+   What two or more need lives once, in a library that lists its users.
+   A library owns no fact: no contract, no hub identity, no process, no settings file.
+   `checks` holds this with two rules, both to come with hgl-ai#8458: `new-copy` fails every new
+   copy of 10 lines or more, wherever the two places are, and `library` holds the list of
+   users in `lib.toml` and the manifests equal.
+   Code is moved with its tests, and not written again without a reason.
+   A unit takes from v2 only what rule 8 asks for, as files with their tests.
+   It keeps the logic of that part and changes what its contract needs: what it called directly in another crate becomes a message or a command of that unit's contract.
+   The rest of a file, and the tests of that rest, stay behind.
+   A rewrite is stated in the task with its reason.
    A unit's README or a page of it names the v2 commit that it was copied from, so a later fix to v2 can be found and carried over.
 6. **The gate of a change is v3's own builder and tester,** by the `recipe.toml` and the
    `tests.toml` of its area. They run no integration test: the nightly and the release do.
    `ci/v3-hub-units.txt` lists the units that run on the hub host only.
 7. **v3 never uses v2's streams, buckets or identities.**
-8. **What v2 does and a card does not name moves with the code and stays.** v2's
-   behaviour is dropped only where a card's "Never" forbids it or a task's "Not
-   carried" list names it. A record that a unit keeps for itself is a document under
+8. **A unit holds what its card, a contract or a rule asks for.**
+   Nothing stays because it was so before.
+   A record that a unit keeps for itself is a document under
    its own name, `doc.<unit>.…`, and needs a contract only when another unit reads
    it. Where another unit must read or send something that no card names, the
    contract is added and the pull request lists it for the designer's read. A task's
@@ -64,6 +83,20 @@ and files.
 and the kit (`test-sleeps`, `units/checks/README.md`); the rules of `AGENTS.md` on real
 time and real processes in tests hold for v3 by review. v2's counts read `crates/` only.
 
+### A new library
+
+Besides its files, a library needs three things that the operator and the owner set:
+
+- a row in the owner's landing settings, which gives `libs/<name>/` its gate;
+- a scope row, `[[forge.ready.scope]]` in the forge adaptor's settings (`units/forge/README.md`, "Ready"),
+  which allows a task with the library's label to change `libs/<name>/`;
+- that label on the forge.
+
+The tools come first: the contract of `lib.toml` (hgl-ai#8457), `checks` (hgl-ai#8458) and the
+lander's gate (hgl-ai#8459).
+Until then `checks change` takes `libs/` for no area of its own, `new-copy` keeps its advisory tiers
+(`units/checks/README.md`), and review holds the rest of rules 2 and 5.
+
 ## The rest of the repository
 
 In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
@@ -71,6 +104,9 @@ and `contracts/`. The root `recipe.toml` checks test separation, scripts, the co
 `AGENTS.md` and deployment literals. The root `tests.toml` runs the regression
 tests of the separation check. The landing rehearsal belongs to the root
 `integration.toml`.
+The guards run the `checks` program that the builder holds, and `paths` leaves out the
+compile and its tests where nothing changed that they are made from.
+So a change of documents compiles nothing.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
 refuses every other path (hgl-ai#3546, hgl-ai#3591). This tree needs this list, which the
 owner sets:
@@ -80,7 +116,7 @@ owner sets:
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | yes |
 | `recipe.toml`, `tests.toml`, `integration.toml` | yes |
 | `scratch-prototypes/` | yes. Nothing that the farm runs uses it |
-| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`, `packaging/v3-macos/test.sh`) are run by hand |
+| `ci/`, `golive/`, `tooling/`, `packaging/`, `examples/`, `skill/`, `.github/` | yes. No gate runs these scripts: their own tests (`*-test.sh`, `test-*.sh`) are run by hand |
 | `.gitignore`, `LICENSE` | yes |
 | `rust-toolchain.toml` | **never**: its gate is `sh ci/v3-gate.sh`, with and without `--hub`, run by hand, and it lands by the operator's `override merge` |
 

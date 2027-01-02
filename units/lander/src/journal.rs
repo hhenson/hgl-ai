@@ -18,7 +18,7 @@ use crate::{
     unread::{self, Mended},
 };
 use anyhow::{Context, Result, ensure};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use hgl_ai_kit::{
     Doc, Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time,
     fenced_write, hub, lock_acquire, lock_get, lock_take_over,
@@ -554,11 +554,13 @@ pub(crate) use trains::{Admission, Cost, Red, Search, TrainGate, TrainJob, Train
 #[allow(unused_imports)]
 pub use trains::{Held, TrainStatus};
 mod gate;
+#[cfg(test)]
+pub(crate) use gate::unmet_tier;
 mod landed;
 mod renew;
 mod train;
 pub use gate::{Asked, Gate, Work, Works};
-pub(crate) use gate::{Survey, current_visit, platforms};
+pub(crate) use gate::{Survey, current_visit, platforms, require_no_wait, require_unheld};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
@@ -1157,12 +1159,15 @@ impl std::fmt::Display for PushRefused {
 impl std::error::Error for PushRefused {}
 
 impl Proving {
-    pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
+    pub async fn wait<M: std::borrow::Borrow<Message>>(&self, gate: &Gate<'_, M>) -> Result<Proof> {
         gate.prove(self.hub.as_ref(), &self.ask, self.until, false)
             .await
     }
 
-    pub(crate) async fn train(&self, gate: &Gate<'_>) -> Result<Proof> {
+    pub(crate) async fn train<M: std::borrow::Borrow<Message>>(
+        &self,
+        gate: &Gate<'_, M>,
+    ) -> Result<Proof> {
         gate.prove(self.hub.as_ref(), &self.ask, self.until, true)
             .await
     }
@@ -1320,7 +1325,7 @@ impl Journal {
     pub(crate) async fn given_back(hub: &dyn Hub, repo: &str) {
         let watched = async {
             let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
-            // The document as it is now comes first, so no release is missed.
+            // The initial document also catches a lease that is already free.
             let mut writes = hub.doc_watch(&name).await?;
             while let Some(doc) = writes.next().await {
                 doc?;
@@ -1706,13 +1711,18 @@ impl Journal {
         Ok(())
     }
 
-    async fn save(&mut self, mut kept: Kept) -> Result<()> {
-        let value = self.document(&mut kept).await?;
-        let token = self.lease.revision();
-        fenced_write(&mut self.lease, token, value).await?;
-        self.kept = kept;
-        self.published = false;
-        self.publish_queue().await
+    /// Every change of the journal ends here. Its future is large, so it is boxed once
+    /// here and not carried on the stack of each caller.
+    fn save(&mut self, mut kept: Kept) -> BoxFuture<'_, Result<()>> {
+        async move {
+            let value = self.document(&mut kept).await?;
+            let token = self.lease.revision();
+            fenced_write(&mut self.lease, token, value).await?;
+            self.kept = kept;
+            self.published = false;
+            self.publish_queue().await
+        }
+        .boxed()
     }
 
     /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
@@ -1721,36 +1731,43 @@ impl Journal {
     /// revision saves, and a new lease is taken over from this one. The document names a holder
     /// all along, so a lander that waits for a release sees none (hgl-ai#7299). What the hub's
     /// own update reads first, and the way of the write, still come after `allowed`.
-    async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
-        let value = self.document(&mut kept).await?;
-        let name = self.lease.name().to_owned();
-        let record = self.lease.record().clone();
-        let lost = || LeaseError::LeaseLost { name: name.clone() };
-        let token = self.lease.revision();
-        // The revision alone does not show the lease: in a bucket that was made again another
-        // holder's can have the same one.
-        let mut held = self.lease.value().clone();
-        held["_lease"] = json!(record);
-        let doc = self.hub.doc_get(&name).await?;
-        if doc.is_none_or(|doc| doc.revision != token || doc.value != held)
-            || self.hub.clock().now() >= record.until
-        {
-            return Err(lost().into());
+    fn save_if<'a>(
+        &'a mut self,
+        mut kept: Kept,
+        allowed: &'a Allowed<'_>,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move {
+            let value = self.document(&mut kept).await?;
+            let name = self.lease.name().to_owned();
+            let record = self.lease.record().clone();
+            let lost = || LeaseError::LeaseLost { name: name.clone() };
+            let token = self.lease.revision();
+            // The revision alone does not show the lease: in a bucket that was made again another
+            // holder's can have the same one.
+            let mut held = self.lease.value().clone();
+            held["_lease"] = json!(record);
+            let doc = self.hub.doc_get(&name).await?;
+            if doc.is_none_or(|doc| doc.revision != token || doc.value != held)
+                || self.hub.clock().now() >= record.until
+            {
+                return Err(lost().into());
+            }
+            allowed()?;
+            let mut saved = value.clone();
+            saved["_lease"] = json!(record);
+            self.hub.doc_update(&name, saved, token).await?;
+            // After an error here it is saved, and the next request finds its answer.
+            let hub = self.hub.clone();
+            self.lease = lock_take_over(hub, &name, &record.holder, self.ttl, &record).await?;
+            if self.lease.value() != &value {
+                // Another holder came between.
+                return Err(lost().into());
+            }
+            self.kept = kept;
+            self.published = false;
+            self.publish_queue().await
         }
-        allowed()?;
-        let mut saved = value.clone();
-        saved["_lease"] = json!(record);
-        self.hub.doc_update(&name, saved, token).await?;
-        // After an error here it is saved, and the next request finds its answer.
-        let hub = self.hub.clone();
-        self.lease = lock_take_over(hub, &name, &record.holder, self.ttl, &record).await?;
-        if self.lease.value() != &value {
-            // Another holder came between.
-            return Err(lost().into());
-        }
-        self.kept = kept;
-        self.published = false;
-        self.publish_queue().await
+        .boxed()
     }
 
     /// What a save of `kept` writes. What is moved out of it before that holds already.

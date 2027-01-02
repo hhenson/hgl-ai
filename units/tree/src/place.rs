@@ -160,6 +160,10 @@ impl User {
     pub fn review(&self) -> bool {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
+    /// Whether both are turns of one seat: its role or name, and the task that it is of.
+    pub fn same_seat(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Turn { seat, .. }, Self::Turn { seat: its, .. }) if seat == its)
+    }
     /// The end of the name of the tree that this turn reads in, where it has one of its own
     /// (hgl-ai#8146). None: no reader.
     fn reads_in(&self) -> Option<String> {
@@ -354,6 +358,19 @@ impl Place {
         let name = format!("{}{}", self.reading_prefix(), user.reads_in()?);
         Some(self.reading(&name))
     }
+    /// The tree whose claim answers the reader `user`, for `make` and `free` alike: this one,
+    /// or the reader's `own`. First the one that it has, then the one that another turn of its
+    /// seat has, then `own` where anybody else has it or its claim cannot be read. None: no
+    /// claim stands in its way.
+    pub fn claim_for<'a>(&'a self, own: &'a Self, user: &User) -> Option<&'a Self> {
+        let first = self.owner();
+        match own.owner() {
+            Ok(Some(owner)) if owner == *user => Some(own),
+            _ if matches!(&first, Ok(Some(owner)) if owner.same_seat(user)) => Some(self),
+            Ok(None) => None,
+            _ => Some(own),
+        }
+    }
     /// The readers' trees that stand in the place, in the order of their names.
     pub fn readers(&self) -> Result<Vec<Self>> {
         let names = self.reader_names(&self.root)?;
@@ -516,6 +533,17 @@ impl Place {
     /// place lock: what a release that stopped left is settled first.
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
         self.settle_releases()?;
+        self.held_by(expected)
+    }
+
+    /// [`Place::check_user`] for a request that can still be refused: the same errors, and
+    /// what a release that stopped left stays as it is.
+    pub fn look_user(&self, expected: Option<&User>) -> Result<bool> {
+        self.stopped_releases()?;
+        self.held_by(expected)
+    }
+
+    fn held_by(&self, expected: Option<&User>) -> Result<bool> {
         if let Some(owner) = self.owner()? {
             if Some(&owner) != expected {
                 return Err(owner.busy(&self.key));

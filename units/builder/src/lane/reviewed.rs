@@ -5,6 +5,7 @@
 use super::{Lane, Told, checks::Judge};
 use crate::{
     Recipe,
+    driver::known::{FOUND, no_verdict},
     exec::{Cancel, Lines, Workspace},
     recipe::{Run, Step},
     unit::{self, CONTRACTS, KIT, REPOSITORY},
@@ -163,6 +164,14 @@ impl Lane {
         entries.collect()
     }
 
+    /// The raw bytes of a Git blob: [`Lane::git`] cuts the end of a text and decodes UTF-8.
+    pub(super) fn blob_bytes(&self, src: &str, object: &str) -> Result<Vec<u8>> {
+        let out = self.exec.git_bytes(src, &["cat-file", "blob", object]);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot read {object}");
+        Ok(out.stdout)
+    }
+
     /// A file as it is: [`Lane::git`] cuts the end of a text.
     pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
         let out = self.exec.git(src, &["cat-file", "blob", object]);
@@ -176,7 +185,7 @@ impl Lane {
     pub(super) fn check_target(
         &self,
         ws: &Workspace,
-        (unit, purpose): (&str, &str),
+        (repo, unit, purpose): (&str, &str, &str),
         (main, tree): (&str, &str),
         judge: &Judge,
         tip: Option<(&str, Option<u64>)>,
@@ -205,7 +214,7 @@ impl Lane {
                 };
                 let waits = || told("prepare: waits for the group's check");
                 self.gate_targets.get(&question, cancel, waits, || {
-                    let train = self.train_targets(ws, (&base, tip, pr), judge, told)?;
+                    let train = self.train_targets(ws, repo, (&base, tip, pr), judge, told)?;
                     train.map_or_else(&alone, |units| Ok(Targets { units, train: true }))
                 })?
             }
@@ -239,6 +248,14 @@ impl Lane {
             }
         }
         let answers = self.checks_changes(ws, &judge.path, &requests)?;
+        // No target all the same. It is asked for again, and the change is not blamed.
+        if let Some(newest) = &judge.outdated
+            && let Some((_, result)) = answers.iter().find(|(exit, _)| *exit == Some(FOUND))
+        {
+            let found = result["findings"][0]["message"].as_str();
+            let found = found.unwrap_or("no reason given");
+            anyhow::bail!("{}: {found}", no_verdict(&judge.name, newest));
+        }
         let units = answers.iter().map(|(exit, result)| {
             primary(*exit, result)
                 .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))
@@ -294,7 +311,7 @@ impl Lane {
 
     /// Whether `unit` needs a reviewed plan. A unit whose recipe is missing on main is
     /// there all the same, and is no first unit.
-    pub(super) fn planned_by_main(
+    pub(crate) fn planned_by_main(
         &self,
         src: &str,
         repo: &str,
@@ -303,7 +320,7 @@ impl Lane {
     ) -> Result<bool> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         Ok(unit::is_area(unit)
-            || repo == unit::HOME && unit != REPOSITORY && !self.on_main(src, unit, main)?)
+            || self.cfg.is_judge(repo) && unit != REPOSITORY && !self.on_main(src, unit, main)?)
     }
 
     /// The plan that `main` holds for `unit`, once it is one that proves the whole unit.

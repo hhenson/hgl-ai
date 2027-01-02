@@ -1,7 +1,8 @@
 //! A hub that goes away under a control seat (#3021): the seat loop waits up
 //! to its lease deadline, and past it the service ends in the loop's error.
 use super::*;
-use hgl_ai_kit::hub::{self, Acker, Revision, Revisions, Seat, SendReceipt};
+use crate::paging::{PagedOnce, ScriptedRequest};
+use hgl_ai_kit::hub::{self, Acker, KeyPart, Revision, Revisions, Seat, SendReceipt};
 use hgl_ai_kit::{Answer, Deliveries, Delivery, Doc, Hub, HubError, Time};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -155,6 +156,25 @@ impl Away {
             reason: format!("{point}: timed out"),
         })
     }
+
+    async fn list_call<T>(
+        &self,
+        prefix: &str,
+        call: impl Future<Output = hub::Result<T>>,
+    ) -> hub::Result<T> {
+        let builds = prefix == "doc.builder.build.";
+        if builds {
+            self.lists.send_modify(|(begun, _)| *begun += 1);
+            let mut lists = self.lists.subscribe();
+            let n = lists.borrow().0;
+            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
+        }
+        let names = self.call(prefix, &Value::Null, call).await;
+        if builds {
+            self.listed.send_modify(|ended| *ended += 1);
+        }
+        names
+    }
 }
 
 struct AwayAck(Away, String, Box<dyn Acker>);
@@ -216,6 +236,9 @@ impl Hub for Away {
     }
     async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
         self.hub.answer(request, body).await
+    }
+    async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.hub.answer_once(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
         Ok(self.held(self.hub.consume(durable, filters).await?))
@@ -322,20 +345,68 @@ impl Hub for Away {
         self.hub.doc_watch_all(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        let builds = prefix == "doc.builder.build.";
-        if builds {
-            self.lists.send_modify(|(begun, _)| *begun += 1);
-            let mut lists = self.lists.subscribe();
-            let n = lists.borrow().0;
-            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
-        }
-        let names = self.call(prefix, &Value::Null, self.hub.doc_keys(prefix));
-        let names = names.await;
-        if builds {
-            self.listed.send_modify(|ended| *ended += 1);
-        }
-        names
+        self.list_call(prefix, self.hub.doc_keys(prefix)).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> hub::Result<KeyPart> {
+        self.list_call(prefix, self.hub.doc_keys_from(prefix, from))
+            .await
+    }
+}
+
+pub(crate) async fn check_forwarded_once_and_paging(
+    wrap: impl FnOnce(Arc<dyn Hub>) -> Arc<dyn Hub>,
+) {
+    let scripted = ScriptedRequest::new().await;
+    let wrapped = wrap(PagedOnce::new(scripted.inner.clone()));
+    let request = scripted.request();
+    let first = kit::Reply::value(json!("first")).body(&request.env.id);
+    let second = kit::Reply::value(json!("second")).body(&request.env.id);
+    wrapped.answer_once(request, first.clone()).await.unwrap();
+    wrapped.answer_once(request, second).await.unwrap();
+    assert_eq!(
+        scripted.memory.take_reply(&scripted.subject).unwrap().body,
+        first
+    );
+    scripted.delivery.ack().await.unwrap();
+
+    let part = wrapped
+        .doc_keys_from("doc.demo.", Some("doc.demo.b"))
+        .await
+        .unwrap();
+    assert_eq!(
+        part,
+        KeyPart {
+            names: vec!["doc.demo.b".into()],
+            next: Some("doc.demo.next".into()),
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn away_forwards_answer_once_and_doc_keys_from() {
+    let mut captured: Option<Away> = None;
+    check_forwarded_once_and_paging(|inner| {
+        let away = Away::over(inner, false);
+        captured = Some(away.clone());
+        Arc::new(away)
+    })
+    .await;
+    let away = captured.unwrap();
+    away.at(|point, _| point == "doc.demo.");
+    assert!(matches!(
+        away.doc_keys_from("doc.demo.", Some("doc.demo.b")).await,
+        Err(HubError::Unreachable { .. })
+    ));
+    away.back();
+    assert_eq!(
+        away.doc_keys_from("doc.demo.", Some("doc.demo.b"))
+            .await
+            .unwrap(),
+        KeyPart {
+            names: vec!["doc.demo.b".into()],
+            next: Some("doc.demo.next".into()),
+        }
+    );
 }
 
 impl H {
@@ -512,14 +583,11 @@ async fn stop_during_retirement(name: &str, reader: &'static str) {
         stop.send(()).unwrap();
     }
     cutting.await.unwrap();
-    let lock = std::fs::File::open(h.opts.data_dir.join(format!("seats/{name}.lock"))).unwrap();
-    assert!(matches!(
-        lock.try_lock(),
-        Err(std::fs::TryLockError::WouldBlock)
-    ));
+    let free = || workers::handover::seat_free(&h.opts.data_dir, name);
+    assert!(!free());
     gate.apply.notify_one();
     served.await.unwrap().unwrap();
-    lock.try_lock().unwrap();
+    assert!(free());
     assert!(gate.applied.load(std::sync::atomic::Ordering::Relaxed));
     let idle = std::time::Duration::from_secs(600);
     let _rebound = hub

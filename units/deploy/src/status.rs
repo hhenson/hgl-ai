@@ -7,7 +7,16 @@ pub const USAGE: &str =
     "usage: hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting] [--stalled]";
 
 const FLIGHT_HEADERS: &[&str] = &["KIND", "ID", "HOST", "UNIT", "VERSION", "DETAIL"];
-const UNIT_HEADERS: &[&str] = &["HOST", "UNIT", "INSTALLED", "PRIOR", "STATE", "REASON"];
+const UNIT_HEADERS: &[&str] = &[
+    "HOST",
+    "UNIT",
+    "INSTALLED",
+    "PRIOR",
+    "KIT",
+    "KIT-AGE",
+    "STATE",
+    "REASON",
+];
 const WAY_HEADERS: &[&str] = &["UNIT", "COMMAND"];
 const WOULD_HEADERS: &[&str] = &["UNIT", "HOST", "VERSION", "BUILD", "ORDER"];
 const RESTART_HEADERS: &[&str] = &["HOST", "HOLD", "STATE", "COMMAND"];
@@ -17,11 +26,11 @@ fn is_unit(s: &str) -> bool {
     is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn host_name(doc_key: &str) -> &str {
+pub(crate) fn host_name(doc_key: &str) -> &str {
     doc_key.strip_prefix("doc.deploy.host.").unwrap_or(doc_key)
 }
 
-fn short_ver(v: Option<&str>) -> String {
+pub(crate) fn short_ver(v: Option<&str>) -> String {
     match v {
         None | Some("") => "-".into(),
         Some(s) if is_head(s) => s[..12].into(),
@@ -565,6 +574,7 @@ async fn fetch_raw(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
 pub async fn query(h: &dyn Hub, filter: &StatusFilter) -> Result<Value> {
     let mut value = fetch_raw(h, filter).await?;
     apply_filter(&mut value, filter);
+    value["kits"] = kits::installed(h, &value["hosts"]).await;
     Ok(value)
 }
 
@@ -584,6 +594,7 @@ pub async fn query_done(h: &dyn Hub, filter: &StatusFilter) -> Result<Done> {
         show_stalled_faults: filter.stalled,
     };
     apply_filter(&mut value, filter);
+    value["kits"] = kits::installed(h, &value["hosts"]).await;
     let text = render_with_context(&value, Some(&raw));
     Ok(Done::new(value, text))
 }
@@ -2734,6 +2745,12 @@ fn push_unique(reasons: &mut Vec<String>, item: String) {
     }
 }
 
+/// A stalled unit with no record of a host to show.
+fn stalled_row(host: &str, unit: &str, why: &str) -> Vec<String> {
+    let row = [host, unit, "-", "-", "-", "-", "stalled", why];
+    row.map(str::to_owned).to_vec()
+}
+
 fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
     let set = &value["set"];
     let mut rows = Vec::new();
@@ -2754,6 +2771,9 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 let mut reasons = Vec::new();
                 if let Some(reason) = rec["reason"].as_str().filter(|s| !s.is_empty()) {
                     push_unique(&mut reasons, reason.to_owned());
+                }
+                if let Some(waits) = rec["takeover"]["shown"].as_str() {
+                    push_unique(&mut reasons, waits.to_owned());
                 }
                 if let Some(pending) = rec["pending"].as_str().filter(|s| !s.is_empty()) {
                     push_unique(&mut reasons, format!("pending notify {pending}"));
@@ -2812,7 +2832,12 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 } else {
                     reasons.join("; ")
                 };
-                rows.push(row6(host, unit, &installed, &prior, state, &reason));
+                let [kit, age] = match rec["installed"].is_string() {
+                    true => kits::cells(&value["kits"][host][unit]),
+                    false => ["-".into(), "-".into()],
+                };
+                let row = [host, unit, &installed, &prior, &kit, &age, state, &reason];
+                rows.push(row.map(str::to_owned).to_vec());
             }
         }
     }
@@ -2825,12 +2850,12 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
                 if hosts.len() > 1 {
                     let list: Vec<&str> = hosts.iter().map(String::as_str).collect();
                     let detail = format!("ambiguous ({}): {why}", list.join(", "));
-                    rows.push(row6("-", unit, "-", "-", "stalled", &detail));
+                    rows.push(stalled_row("-", unit, &detail));
                     continue;
                 }
                 if !stall_shown.contains(unit) {
                     let host = hosts.iter().next().map_or("-", String::as_str);
-                    rows.push(row6(host, unit, "-", "-", "stalled", why));
+                    rows.push(stalled_row(host, unit, why));
                     continue;
                 }
             }
@@ -2843,7 +2868,7 @@ fn unit_rows(value: &Value, index: &SetIndex) -> Vec<Vec<String>> {
             }
             reasons.push(why.to_owned());
             let detail = reasons.join("; ");
-            rows.push(row6("-", unit, "-", "-", "stalled", &detail));
+            rows.push(stalled_row("-", unit, &detail));
         }
     }
     rows

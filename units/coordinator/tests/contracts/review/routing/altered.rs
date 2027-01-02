@@ -12,7 +12,9 @@ pub(crate) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
     pub fail_revision: bool,
     pub interrupt_after: Option<u64>,
-    pub fail_document: Option<String>,
+    pub fail_document: Option<(String, hgl_ai_kit::HubError)>,
+    // A prefix whose names can be listed once, and not again.
+    pub fail_relist: Option<&'static str>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
@@ -28,6 +30,8 @@ pub(crate) struct Altered {
     pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
+    // The same for single steps over the events.
+    pub steps: Arc<Mutex<(usize, usize)>>,
     // The same for reads of a document.
     pub gets: Arc<Mutex<(usize, usize)>>,
     // Told each time a reader of this document's watch has all there is and
@@ -44,12 +48,14 @@ impl Altered {
             fail_revision: false,
             interrupt_after: None,
             fail_document: None,
+            fail_relist: None,
             race: Mutex::new(None),
             during: Mutex::new(None),
             expired: Default::default(),
             notes_expired: false,
             kept: Mutex::new(None),
             reads: Default::default(),
+            steps: Default::default(),
             gets: Default::default(),
             idle: None,
             calls: Default::default(),
@@ -343,7 +349,18 @@ impl hgl_ai_kit::Hub for Altered {
         if filters.len() > 1 && self.interrupt_after == Some(after.seq) {
             return Err(hgl_ai_kit::HubError::Invalid("interrupted replay".into()));
         }
+        let _begun = begin(&self.steps).await;
         self.hub.event_next(filters, after, through).await
+    }
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+        limit: std::num::NonZeroUsize,
+    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::EventStep>> {
+        self.call("event_batch", &filters.join(","));
+        self.hub.event_batch(filters, after, through, limit).await
     }
     async fn settled(
         &self,
@@ -355,8 +372,8 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get", name);
-        if self.fail_document.as_deref() == Some(name) {
-            return Err(hgl_ai_kit::HubError::Invalid("document read failed".into()));
+        if let Some((_, e)) = self.fail_document.as_ref().filter(|(n, _)| n == name) {
+            return Err(e.clone());
         }
         self.meet(name, &Value::Null).await;
         let _begun = begin(&self.gets).await;
@@ -440,6 +457,12 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+        let again = format!("doc_keys {prefix}");
+        if self.fail_relist == Some(prefix) && self.calls.lock().unwrap().contains(&again) {
+            return Err(hgl_ai_kit::HubError::Invalid(
+                "second listing failed".into(),
+            ));
+        }
         self.call("doc_keys", prefix);
         let keys = self.hub.doc_keys(prefix).await?;
         self.meet(prefix, &Value::Null).await;

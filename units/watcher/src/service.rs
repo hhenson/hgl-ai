@@ -1,5 +1,5 @@
 //! The watcher service: reads `doc.rules.v2`, `doc.scheduler.heartbeat.v1`, and
-//! `doc.state.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
+//! `doc.state.*` and `doc.tester.resources.*` on each tick and publishes `evt.watcher.stall` via its durable ledger.
 //! Turn ends use the same ledger and are evaluated as they arrive.
 
 mod state;
@@ -23,9 +23,10 @@ use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
 use crate::schema;
 use crate::stall::Stall;
+use crate::test_queue;
 use crate::turns;
 
-pub const TICK_KIND: &str = "evt.scheduler.tick";
+pub(crate) const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
 const HOST_V2: &str = "doc.state.host.v2";
 /// State writes either under one key. Neither names its version, and a value can pass both.
@@ -33,6 +34,7 @@ const HOST_CONTRACTS: [&str; 2] = ["doc.state.host.v1", HOST_V2];
 const SEAT_PREFIX: &str = "doc.state.seat.";
 const TASK_PREFIX: &str = "doc.state.task.";
 const PR_PREFIX: &str = "doc.state.pr.";
+const TESTER_PREFIX: &str = "doc.tester.resources.";
 
 /// Schedules whose ticks trigger watcher checks.
 const WATCH_SCHEDULES: [&str; 3] = ["watch", "watcher", "fleet-health"];
@@ -41,14 +43,15 @@ const WATCH_SCHEDULES: [&str; 3] = ["watch", "watcher", "fleet-health"];
 #[derive(Debug, Default)]
 pub struct Picture {
     unknown: state::Unknown,
-    pub rules: Rules,
-    pub heartbeat: Option<Value>,
+    pub(crate) rules: Rules,
+    pub(crate) heartbeat: Option<Value>,
     pub hosts: Vec<Value>,
-    pub seats: Vec<Value>,
-    pub tasks: Vec<Value>,
-    pub prs: Vec<Value>,
-    pub readers: Observations,
-    pub forge_unit: Option<Value>,
+    pub(crate) seats: Vec<Value>,
+    pub(crate) tasks: Vec<Value>,
+    pub(crate) prs: Vec<Value>,
+    pub(crate) testers: Vec<Value>,
+    pub(crate) readers: Observations,
+    pub(crate) forge_unit: Option<Value>,
 }
 
 impl Picture {
@@ -62,7 +65,7 @@ impl Picture {
     /// The trees of each host whose document passes `doc.state.host.v2` and leaves no tree
     /// out, for the largest and the over-budget ones, and a fault for each row that those
     /// lists leave out.
-    pub fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
+    pub(crate) fn tree_sizes(&self) -> (Vec<HostTree>, Vec<String>) {
         let (mut trees, mut faults) = (Vec::new(), Vec::new());
         for host in &self.hosts {
             if disk::lists_every_tree(host) && schema::accepts(HOST_V2, host) {
@@ -113,7 +116,11 @@ async fn read_picture(
 }
 
 /// Evaluate all watcher checks on `picture` at `now`, updating the ledger observations.
-pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Utc>) -> Vec<Stall> {
+pub(crate) fn evaluate_picture(
+    picture: &Picture,
+    ledger: &mut Ledger,
+    now: DateTime<Utc>,
+) -> Vec<Stall> {
     let limits = picture.rules.limits();
     let health_limits = HealthLimits::from(&limits);
     let unknown = &picture.unknown;
@@ -141,6 +148,7 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
         }
     }
     stalls.extend(disk::check_hosts(&picture.hosts, &limits, now));
+    stalls.extend(test_queue::check(&picture.testers, now));
     stalls.extend(check_ready_stalled(
         picture.prs.iter().filter(|pr| unknown.ready_known(pr)),
         &picture.tasks,
@@ -229,7 +237,7 @@ pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError
     check_once_with_placements(hub, &Placements::new()).await
 }
 
-pub async fn check_once_with_placements(
+pub(crate) async fn check_once_with_placements(
     hub: &dyn Hub,
     fallback: &Placements,
 ) -> Result<(Vec<Stall>, Picture), HubError> {
@@ -261,6 +269,8 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         &["doc.state.seat.v2"]
     } else if name.starts_with(HOST_PREFIX) {
         &HOST_CONTRACTS
+    } else if name.starts_with(TESTER_PREFIX) {
+        &["doc.tester.resources.v1"]
     } else if name.starts_with(readers::DEPLOY_PREFIX) {
         &["doc.deploy.host.v1"]
     } else if name.starts_with("doc.state.unit.") {
@@ -337,6 +347,7 @@ impl Watcher {
             force_save,
             |key| {
                 !key.starts_with(turns::PREFIX)
+                    && !test_queue::goes_on(&picture.testers, key)
                     && picture.unknown.reconciles(key)
                     && picture.readers.reconciles(key)
             },
@@ -347,10 +358,6 @@ impl Watcher {
 }
 
 /// The watcher's own health checks, of the service and of `hgl-ai watcher health`.
-pub async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    health_checks_with_placements(hub, Some(&Placements::new())).await
-}
-
 pub async fn health_checks_with_placements(
     hub: &dyn Hub,
     fallback: Option<&Placements>,
@@ -484,9 +491,4 @@ pub async fn start_with_placements(
         .consume(&[TICK_KIND, turns::KIND])
         .start(watcher)
         .await
-}
-
-/// Re-export for unit tests that validate helper functions directly.
-pub fn parse_stamp_str(s: &str) -> Option<DateTime<Utc>> {
-    checks::parse_time(s)
 }

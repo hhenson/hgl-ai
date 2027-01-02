@@ -158,7 +158,29 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             .await
             .unwrap();
     }
+    program(hub, root, c).await;
     Worker::new(lane).with_admin(Arc::new(Played::new()))
+}
+
+/// The program that the pieces of `req.builder.program` are asked of.
+async fn program(hub: &dyn Hub, root: &Path, c: &Contracts) {
+    let (docs, _) = c.examples("doc.builder.program.v1").unwrap();
+    let kept = docs.iter().find(|e| e.file.ends_with("kept.json")).unwrap();
+    let mut doc = kept.value.clone();
+    doc["kept"]["host"] = "host-a".into();
+    let of = "demo.linux-x86_5f64.demo-check";
+    let folder = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(of));
+    let dir = root.join("programs").join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    let size = doc["kept"]["size"].as_u64().unwrap() as usize;
+    fs::write(
+        dir.join(doc["kept"]["digest"].as_str().unwrap()),
+        vec![42; size],
+    )
+    .unwrap();
+    hub.doc_create(&format!("doc.builder.program.{of}"), doc)
+        .await
+        .unwrap();
 }
 
 // The gate task and the operator's idle place are independent.
@@ -170,6 +192,23 @@ impl Played {
     }
 }
 impl Admin for Played {
+    fn main_targets(
+        &self,
+        repo: &str,
+        head: &str,
+        only: Option<&str>,
+    ) -> Result<(String, hgl_ai_builder::request::MainTargets)> {
+        ensure!(
+            repo == "demo" && only.is_none_or(|name| name == "cli"),
+            "unknown main"
+        );
+        Ok((
+            head.into(),
+            ["aarch64", "x86_64"]
+                .map(|arch| ("cli".into(), "linux".into(), arch.into()))
+                .into(),
+        ))
+    }
     fn remove_place(&self, place: &str, _: &str, _: Option<u64>) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();
         ensure!(idle.remove(place), "unknown place");
@@ -186,4 +225,12 @@ impl Admin for Played {
         );
         Ok(())
     }
+}
+
+pub async fn fixed(hub: &dyn Hub, root: &Path) -> Worker {
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
+    hub.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+        .await
+        .unwrap();
+    Worker::new(Lane::for_shell(cfg).await.unwrap()).with_admin(Arc::new(Played::new()))
 }

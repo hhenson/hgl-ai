@@ -186,7 +186,15 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     assert!(examples.manifest().is_file());
     let mut p = Player::new(&roots).unwrap();
     let hub = p.connect("builder");
-    let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"example"})).unwrap();
+    let cfg: crate::lane::Settings = serde_json::from_value(json!({
+        "host": "host-a",
+        "root": root.join("service"),
+        "tree": tree,
+        "checks": checks,
+        "toolchain": "example",
+        "judge_repository": "hgl-ai"
+    }))
+    .unwrap();
     let worker = Worker::new(Lane::new(cfg).await.unwrap());
     let ownership = worker.start(hub.clone()).await.unwrap();
     let service = Builder::service(hub.clone())
@@ -886,7 +894,7 @@ impl LinkedFixture {
         fs::write(root.join("list.json"), "[]").unwrap();
         let checks = Path::new("tests/support/checks").canonicalize().unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(
-            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture","sdk":sdk}),
+            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture","sdk":sdk,"judge_repository":"hgl-ai"}),
         )
         .unwrap();
         let file = root.join("host.toml");
@@ -1674,7 +1682,7 @@ fn resource_cap(test: &str) -> Option<String> {
             Err(e) => panic!("cannot probe the source profile's Unix socketpair: {e}"),
         }
     };
-    writeln!(std::io::stderr(), "not run: {test}: {reason}").unwrap();
+    writeln!(std::io::stderr().lock(), "not run: {test}: {reason}").unwrap();
     None
 }
 

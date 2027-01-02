@@ -26,7 +26,7 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, by the kit's `nofile`; hgl-ai#7576), since it holds a lock file for each worker in hand.
+At its start the bridge raises its own soft limit on open files to what the host allows (`src/nofile.rs`, by the kit's `nofile`; hgl-ai#7576), since each turn that runs has pipes and connections, and each task with such a turn a lock file.
 Its first line on standard error names the limit in force, and says so where the raise failed; the service goes on.
 On macOS that is the kernel's own ceiling where the soft limit is higher.
 Every program that the bridge starts keeps the limit that the bridge was given.
@@ -97,8 +97,24 @@ program, and the tests with the files that they read.
 ## Two bridges of one host
 
 Both have the identity `bridge.HOST`, so the hub does not tell them apart. The lock
-file of a seat does (hgl-ai#4953): `DATA/seats/NAME.lock`, for a topic its control
-seat's.
+of a seat does (hgl-ai#4953), for a topic its control seat's. A worker that waits for a
+build or a review keeps it, since its inbox stays open. So the locks of all seats are
+bytes of one file, `DATA/bridge.seats`, which a bridge opens once (`src/lock.rs`,
+hgl-ai#8045):
+
+| Open lock files of a bridge | before | now |
+|---|---|---|
+| seats: `W` workers and `C` control seats, no turn | `W + C` | 1 |
+| trees: `T` tasks with a turn in the tree, of `U` users | `T` | `2T + U` |
+| trees: workers that wait | 0 | 0 |
+
+Turns of one task share its files, also where a test or debug worker has a tree of its own.
+A user is one reader of the task, or all who write in it.
+[Open files of a worker](#open-files-of-a-worker) says who else has one, and how long.
+A bridge from before that knows a seat by `DATA/seats/NAME.lock` alone. So a bridge looks
+at that file before it takes a seat, and one that leaves takes it for each seat that it
+keeps, before it lets `bridge.lock` go. Where it cannot, it keeps `bridge.lock` until its
+end.
 
 - Without the lock a bridge only reads the seat: it opens no inbox, recovers no turn, and
   writes and publishes nothing for it. It tries again at each beat, and looks then for
@@ -115,7 +131,16 @@ seat's.
   takes the lock that a role needs, so the tree of a task has a lock between the bridges,
   `DATA/seats/HOST=REPO=ISSUE.lock`. A turn has it from its admission until
   its command has ended and its result is handled, and a claim is freed only under it
-  (`claims.rs`). A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
+  (`claims.rs`).
+  The turns and the free share it, also between the bridges, so a turn of one user does not keep the ended claim of another.
+  A follow command, a cleanup and a bridge from before this take it alone: every claim waits for them, and they for the last that shares it.
+  Beside it are, with the same stem:
+  - `.turns.lock`: the bridge that has turns in the tree. The other admits none there.
+  - `=read-ROLE.user.lock`, `=read-topic-NAME.user.lock` or `=write.user.lock`: the user's turns, with their IDs in the file. A free has that of its claim's user.
+  - `.admits.lock`: shared by an admission while it takes these, and had alone by a free that takes the lock which roles keeps for the task. Then no turn is admitted.
+
+  A free takes that lock of roles only once the claim lock of each turn in the tree names that turn: any other turn can still need the task's.
+  A turn that finds it taken is not begun, and its note waits. A topic's close does not take it: one that ends busy runs
   again.
 - A request about a turn or a wait of such a seat goes to the host's own mailbox,
   `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
@@ -126,20 +151,23 @@ seat's.
 
 ### Open files of a worker
 
-- A worker that waits has one open file, its seat lock. Everything here that acts for the seat
-  shares it: also a recovery, a retirement of the reader, a bind and an override.
+- A worker that waits has no open file of its own: its seat lock is a byte of the one file that
+  all seats share. Everything here that acts for the seat shares that lock: also a recovery, a
+  retirement of the reader, a bind and an override. Once the bridge leaves, a seat that it
+  keeps has its own lock file too.
 - The seat lock stays while its inbox is open, a turn or a chore runs, a note is not settled,
-  a write may still land, or a check of the worker is under way (`Bound::loosen`). It closes
+  a write may still land, or a check of the worker is under way (`Bound::loosen`). It goes
   once none of these is left and nobody shares it: as the worker is cleared, moves or is let
   go at the gentle stop, and also as a failed step sets the seat aside with nothing in hand.
   A later beat then takes it again.
 - With no turn it still protects the inbox: this bridge takes the seat's notes and writes its
   document at any moment. Without it a bridge that ends its last turns beside this one could
   take the seat for a `ready` or a `seat renew`, and both would act for it. So a wait does
-  not close it.
-- A turn admitted for a task's tree adds the lock of that tree, from its admission until its
+  not let it go.
+- A turn admitted for a task's tree adds the lock of that tree, `.turns` and its user's, from its admission until its
   result is handled and the result's messages are sent, also between the tries of a start. The
-  other turns there share it. A turn with no such tree has none.
+  other turns there share it. A turn with no such tree has none. To free a claim shares the
+  tree's lock too, until that is done, and has its user's alone, and `.admits` where it needs that.
 - A turn whose command has started adds the socket of its endpoint and its request file, both
   until its result is handled, and two pipes, which close with the command. It also adds the
   connections to the endpoint: one whose request is being answered as the command ends stays
@@ -165,7 +193,8 @@ seat's.
 2. closes every inbox, returns the notes that no turn has, and ends its request service and
    its reports. A request that is under way has `[kit] stop_for`, and then goes back to the
    hub for the next bridge;
-3. lets go of each seat with no turn, and then of `bridge.lock`: the standby serves;
+3. lets go of each seat with no turn, takes the own lock file of each other one, and then
+   lets go of `bridge.lock`: the standby serves;
 4. keeps the lease and the lock of each seat with a turn. It answers the host's mailbox for
    these seats alone, follows their documents and serves the commands of their turns. It
    lets each go once the turn's end is published, and the next bridge takes it at its beat;
@@ -199,7 +228,8 @@ seat's.
 `src/accounts.rs` publishes `evt.bridge.account` for each login of the
 effective login map — `[bridge.logins]` in `host.toml` overlaid with
 `<data_dir>/logins/<account>.toml` (`src/logins.rs`, hgl-ai#5684) — from its
-adaptor's `describe` and `usage --account NAME`. Each per-login file holds a
+adaptor's `describe` and `usage --account NAME`. Each per-login file, which the kit's
+`login_file` decodes for the bridge and install alike, holds a
 `[login]` table (`runtime`, `user`, `login_dir`) or `removed = true` (which
 removes a login that `host.toml` still names), so logins can be added, renewed
 or removed without touching `host.toml` or any other login (`install login`
@@ -393,8 +423,26 @@ has no bridge.
 ## The free room and the trees of the host
 
 `src/host.rs` publishes `evt.bridge.host` at the start and then `host_every_s`
-after each one (#3893). It has a task of its own, with one listing at a time, so a
-slow one delays no turn.
+after each one (#3893). It has a task of its own, with one listing for it at a time,
+so a slow one delays no turn.
+
+No decision of the bridge needs a tree's size: only this event has them, for the
+watcher's disk check. What the bridge itself needs is who has each tree, to free those
+of turns that were cut short. So a start first asks `tree list --local --no-size --json`,
+which walks no tree, and again at each beat of 30 s until a listing was good (#8586).
+The listing with the sizes starts after the first answer, and runs beside any retry. It
+takes minutes on a host with many trees.
+
+Even the quick listing waits for each place that another command of tree has. So until a
+listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
+in the name of a turn that never was frees nothing, and its `in-use` names who is there.
+A turn there that runs no more is freed as one from the listing. A reader can have two
+trees under one key (the task's and its own), so after freeing what the probe named it
+asks again until no ended turn remains (#8711). Where tree does not say,
+the turn waits, the check `claims` warns, and tree is asked again at each beat until it
+says or a listing has told. An answer that comes after the listing counts for nothing.
+Where tree refuses the question itself (`bad-request`), asking again would not help: that
+is logged, and the turn starts with no warning in `claims`.
 
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.
@@ -406,9 +454,10 @@ slow one delays no turn.
   So does an event that the hub did not confirm, under its id and with no new
   listing until it is `host_every_s` old. One that the contract or the hub refuses
   waits for `host_every_s`.
-- A listing has no limit. Health's `host` warns once it takes longer than
-  `host_every_s`, and otherwise shows the last failure and when the hub last took
-  an event.
+- A listing has no limit. Health's `host` warns once one takes longer than
+  `host_every_s`, or fails: each of the two by itself, with its own command. It also
+  shows when the hub last took an event, and when the listing that measured its sizes
+  began.
 - Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
   (`evt.bridge.up`), power and accounts.
 
@@ -420,7 +469,8 @@ It names `host`, the `roles` program and `data_dir` for the local seat lock
 and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
 No host file can set `played`, which answers a test's readings of a login in place
-of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
+of that program, `played_tree`, which answers for `hgl-ai tree`, `played_command`, which answers
+for each other command that the bridge starts, `played_user`, the user that it runs as, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
 `seat_alive_s` (600),
@@ -445,9 +495,16 @@ For a connected bridge, `doc.rules.rules` overlays these figures at
 `bridge.<field>.<host>`. Removing a value restores the current host file value
 or the default above. The bridge checks the combined values, including the
 history cadence and the configured volume count, before replacing its figures.
-`override_wait_s` is read locally by the operator command.
-`note_reader_idle_s` is local as well. Parked readers keep the inactivity
-threshold configured when they were opened.
+The operator command reads `override_wait_s` at each run, for the `host` of
+`[bridge]` in its own host file. Without one, or where the rules cannot be read,
+the file's wait holds. A note reader takes `note_reader_idle_s` when it is opened.
+Parked readers keep the one that they were opened with.
+
+`seat-claude` takes its renewal window from the host file. So a `claude` login is
+read at least as often as the file's `usage_every_s` says (or its `usage_min_s`,
+where that is more). Longer live values hold for other runtimes, and `settings`
+warns where a `claude` login is there. To read those less often, set the file's
+`usage_every_s` and `usage_every` of `[seat-claude]` together.
 
 `bridge.note_readers_per_minute.<host>` overlays the sweep's file limit (50 by
 default). `bridge.repositories_at_once.<host>` limits concurrent repository
@@ -517,7 +574,8 @@ while the bridge still starts ends it in the same way.
 sends a way, to any bridge; a tree's goes to the bridge of its host. `override` alone
 lists them. Without an answer in `override_wait_s` the outcome is not known: ask again
 with the `--id` that the command prints. The command reads that figure at each run from
-its own host's `[bridge.tuning]`. A bad table there gives the default, and the message says why.
+the live rules, or else from its own host's `[bridge.tuning]`. A bad table there gives
+the default, and the message says why.
 
 ```
 hgl-ai bridge override deliver NOTE --at REVISION|none --reason TEXT [--thread ID] [--id ID]
@@ -553,7 +611,8 @@ the command that gets past it.
   `doc.bridge.load.<host>`. A bridge is away after three missed signs (`alive.v1`).
 - A wait names the note here that ends it, where one waits at a seat that takes it, and what
   lets that note go: to end the wait would lose the reply. The reply is proven as at its
-  admission. Where the records do not prove it, the text says so and names `bridge end wait`.
+  admission. Where the records do not prove it, the text says why, with the ids that were compared, and
+  names `bridge end wait`. One view lists the builder's and the tester's records once.
   A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
 - `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
@@ -579,7 +638,8 @@ without its group is one of these.
 | The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; `bridge status`, for the notes that it had taken | `drop` or `move`, by any bridge. A closure whose close has begun: serve the seat again |
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
-| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result; else `bridge end wait` |
+| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result and no note is owed; else `bridge end wait` |
+| A reply that is not proven | `notes` and `bridge status`, with the reason; the log, once for each note and reason | A later look at the records that proves it; else `bridge end wait` for a build or a test, and `helper_report_s` for a helper's report |
 | A wait for a helper's report | `waiting` | It ends by itself after `helper_report_s` |
 | A turn that does not end | `busy` | Its limits in roles, or `bridge end turn` |
 | The tree is busy, or a round end is owed | `waiting`, the turn's `forge_has` | None is needed: it is tried again, the debt each `debt_retry_s` |
@@ -797,6 +857,18 @@ Before publishing Ready, a worker saves the current EVT tail in
 If the place is still open, the bridge handling `--over` takes it with
 `evt.bridge.fence` before replacing the binding. The fence says nothing
 about the turn's start or end. A Ready that won the place stays published.
+After each reservation the bridge reads again the run and the build that the
+Ready names in `tested`. Where one is of another head, was replaced or
+fenced, or has no valid record, the Ready is refused with the reason. So it
+is where the run is no clean release pass of a Ready build that passed, or
+another attempt at it has a result of its own. The same holds for a build that
+is a retry, as where a reply is taken. To find the retries it uses the index of
+the runs and the builds that the replies use. At the end of each try one
+catch-up of the index, with a list where it needs one, shows that no retry is
+missing and that nothing read has changed. Otherwise the bridge reads again.
+It reads at most five times in all for one reservation, then refuses the
+Ready. A replacement after the last read and before the append stays possible,
+so the coordinator checks the run too.
 A worker that loses the place checks ownership again before retrying and
 reports a send failure after eight unsuccessful attempts.
 
@@ -839,6 +911,10 @@ reports a send failure after eight unsuccessful attempts.
   `hgl-ai tree free` for each turn that a document names as its recovery reads it: the
   turn itself, and those whose round end is owed or that a restart ended. The first good
   listing of the trees names the claims that no document does.
+  It names a reader with a tree of its own too, under the task's key (#8167).
+  `evt.bridge.host` has neither these readers nor their paths.
+  Each claim is freed by itself: one that is kept holds back no other of the task.
+  Each turn of a reader that a document names is such a claim.
   A run can outlive its role, so a claim is freed only once nobody holds the locks that
   roles keeps for the task, no process group that roles recorded of a run is there (macOS),
   and on Linux the run’s slice is empty or its launch never started a command. For runs
@@ -846,6 +922,16 @@ reports a send failure after eight unsuccessful attempts.
   unreadable environment keeps the claim unless the process ended, predates the run
   (by its matching boot and start snapshot), or access was denied for another account.
   The claim lock of roles is held while tree is asked.
+  A reader's turn has locks of its own, in the directory of roles' locks and with the same endings
+  (`.lock`, `.run.lock`, `.run.groups`, `.run.RUNID.slice`), as agreed for roles (#8157) and the bridge (#8167):
+  `HOST=REPO=ISSUE=read-ROLE` for a reviewer, and `HOST=REPO=ISSUE=read-topic-NAME` for a topic that reads the tree.
+  Every other turn has the task's locks.
+  These are the ends that tree gives the readers' trees.
+  A reader has them also where it gets the task's tree.
+  Before it asks for the tree, roles writes the turn's ID alone into the reader's claim lock (`.lock`), in place of what is there.
+  Where that lock names the turn, the task's locks say nothing of it, so a writer that goes on does not keep the reader's claim.
+  Where it does not, the turn can be of a roles from before these locks, and the claim waits for the task's locks too.
+  A writer's claim goes by the task's locks alone.
   Nothing starts in the tree until then. Each beat tries again, also after a failure of
   tree, and health (`claims`) names the tree and why. Where tree names another user the
   turn owes no free, and nothing is held for it.
@@ -872,6 +958,8 @@ reports a send failure after eight unsuccessful attempts.
 A control seat's note that names no issue opens no topic, as `note.triage`, which names
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
+So is the turn of a `note.main-failure`, which names a repository and a head (#8024). One
+that comes again is acknowledged by its document's `end`, also once NOTE has dropped the first.
 
 ### The workers' lines
 
@@ -1035,6 +1123,13 @@ The bridge guesses no head.
 
 A turn whose command could not start, as the host has no process or descriptor left or
 the program is not there, ends as `crashed` with that reason in `error`.
+One whose command exits with a failure ends so too. Its `error` is then `roles turn failed:`
+and the `error` of the last line that roles printed, masked, on one line and cut to the 512
+characters of the event; the log says the same. Where roles printed none, the end has no
+`error`. The coordinator counts stated reasons on turns with notes: a reviewer that fails twice
+with the same one is reported and not asked again. An implementor's crash on this path has no
+result and states no `end_head`, so it does not reach that stop even where both start heads
+match.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
@@ -1328,11 +1423,13 @@ shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 ## Replies to asks
 
 `src/replies.rs` decides which reply ends a build, test or helper wait (#2665).
+A simpler way is proposed in [One fact for each ask](docs/ask-facts.md).
 A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
 or the tester's record of the work. A reply that the bridge cannot prove stays
-queued and the wait stays. So does a report that cites an open ask for a helper: it
+queued and the wait stays, and `src/refusals.rs` keeps the reason: fixed words and ids, no
+text of a note or a record. So does a report that cites an open ask for a helper: it
 starts no turn before it is proven or the wait is over, at the latest by `helper_report_s`.
 A report cites the ask in `about.ask` or in its body, and only one that does in both is
 proven. A release pass of a Ready build needs `about.head` too, as roles does.
@@ -1349,7 +1446,7 @@ An ask's row keeps `role`, `expected` (`build`, `release` or `custom`), `for` an
 `of_build`; roles does not see them. A successful build that awaits tests keeps
 its wait. A row from before has none of these and is checked against the saved
 request in the record. An admitting turn keeps `claim` until the wait is
-retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
+retired, and `matched` by note, which `cmd.roles.turn.v3` states. A topic that
 takes the reply to its control seat's own ask retires that row under the
 parent's lock. Such an older wait and the topic's own for the same task each let
 the other's reply pass. Each turn is told of the asks
@@ -1388,6 +1485,19 @@ and none is under way, an `assign` to the worker ends the wait and starts its tu
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. That none is under way is concluded only from records that are known to be
 all, as above. The records are read again just before the note is claimed.
+Not so where the record of the last try has `note_owed` (hgl-ai#7373): the `assign` then
+waits for that note, so that the author gets the reason.
+
+`note.build.v2` and `note.test.v2` say that an implementor's own `iterate` build, or the
+tests planned with it, did not run. Such a note ends that wait and starts the turn, with a
+match that has no `result`. The record has to have ended as `not-run` with the same reason,
+and to be the last try: none is under way, and every other one is known to be earlier. A
+run's `retry_of` names the run before it. Of two builds the later one has the higher
+`admitted`, the place in the hub's events at which the builder accepted it. No revision is
+asked, as a record is written again after its end, and no host's clock. Where the order is
+not known, as between two retries of one run, no note is taken and an `assign` waits if any
+that can be the last has `note_owed`. `bridge end wait` is the way out.
+
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that

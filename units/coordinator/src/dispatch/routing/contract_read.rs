@@ -76,7 +76,7 @@ fn subject(c: &Candidate) -> &'static str {
 
 /// The request in force and what came of it.
 #[derive(Serialize, Deserialize)]
-pub(super) struct Read {
+pub(in crate::dispatch) struct Read {
     order: Order,
     done: Option<Word>,
     objection: Option<Word>,
@@ -93,6 +93,51 @@ pub(super) struct Read {
     /// Older rows used a boolean for the earlier round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+}
+
+/// The refused reads that a person was told of. They stay beside the review's
+/// order, which another can take the place of.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Alerts {
+    /// Those of one turn.
+    told: Vec<Refusal>,
+    /// Whether a label held the task at the last look.
+    held: bool,
+    /// The turn that gives no new alert while the hold lasts.
+    before: Option<String>,
+    /// A hold has ended, so what still stands is told once more.
+    renew: bool,
+}
+
+impl Alerts {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct Refusal {
+    pr: u64,
+    head: String,
+    turn: Option<String>,
+    /// The digest of the whole reason.
+    whole: String,
+}
+
+impl Refusal {
+    fn of(i: &Intent) -> Self {
+        Self {
+            pr: i.pr,
+            head: i.head.clone(),
+            turn: i.cause.clone(),
+            whole: i.whole.clone(),
+        }
+    }
+
+    fn same_turn(&self, other: &Self) -> bool {
+        (self.pr, &self.head, &self.turn) == (other.pr, &other.head, &other.turn)
+    }
 }
 
 fn is_zero(rounds: &usize) -> bool {
@@ -259,13 +304,20 @@ impl Gate {
     }
 
     /// The reason to show a person, if there is one.
-    pub(super) fn reason(&self, c: &Candidate, rules: &Rules, tuning: &Tuning) -> Option<Intent> {
+    pub(super) fn reason(
+        &self,
+        c: &Candidate,
+        rules: &Rules,
+        tuning: &Tuning,
+        turn: Option<&str>,
+    ) -> Option<Intent> {
         let Self::Refused(why) = self else {
             return None;
         };
         let why = why.clone().into();
         let mut intent = Intent::escalate(c, rules, why, tuning.escalation_bytes);
         intent.rule = Some(RULE.into());
+        intent.cause = turn.map(str::to_owned);
         Some(intent)
     }
 }
@@ -360,6 +412,10 @@ impl Read {
 
     pub(super) fn order_mut(&mut self) -> &mut Order {
         &mut self.order
+    }
+
+    pub(super) fn turn(&self) -> Option<(&str, u64)> {
+        self.end.as_ref().map(|end| (end.turn.as_str(), end.seq))
     }
 
     /// Find the EVT of what the designer said and of the turn's end, where an
@@ -514,7 +570,96 @@ impl Row {
     }
 }
 
+impl Intent {
+    /// Whether it tells a person that the designer's read was refused.
+    pub(super) fn refuses_read(&self) -> bool {
+        self.action == "escalate" && self.rule.as_deref() == Some(RULE)
+    }
+}
+
 impl Routing {
+    /// Take up whether a label holds the task. True if that has changed.
+    pub(super) fn see_hold(&mut self, held: bool, trigger: u64) -> bool {
+        let alerts = &mut self.read_alerts;
+        if alerts.held == held {
+            return false;
+        }
+        alerts.held = held;
+        // A turn that ends with this very event is a new one.
+        let turn = self.read.as_ref().and_then(|r| r.turn());
+        alerts.before = turn
+            .filter(|(_, seq)| held && *seq != trigger)
+            .map(|(id, _)| id.to_owned());
+        alerts.renew |= !held;
+        true
+    }
+
+    /// Whether the end of a hold has this refusal told once more.
+    pub(super) fn renews(&self, want: &Intent) -> bool {
+        self.read_alerts.renew && want.refuses_read()
+    }
+
+    /// An order for this refusal takes the slot. Until it is sent nobody was
+    /// told by it. What was told of the turn's other reasons stays.
+    pub(super) fn ordered(&mut self, intent: &Intent) {
+        if intent.refuses_read() {
+            let refusal = Refusal::of(intent);
+            self.read_alerts.told.retain(|old| *old != refusal);
+            self.read_alerts.renew = false;
+        }
+    }
+
+    /// An alert whose note may be out with no checkpoint of it.
+    pub(super) fn unsent_read_alert(&mut self) -> Option<&mut Order> {
+        let order = self.review.as_mut();
+        order.filter(|o| !o.sent && o.intent.refuses_read())
+    }
+
+    /// Put the sent alert of the review's slot on record. True if it was not there.
+    pub(super) fn keep_read_alert(&mut self) -> bool {
+        let order = self.review.as_ref();
+        // Without a controller nobody was told.
+        let Some(order) =
+            order.filter(|o| o.sent && o.intent.refuses_read() && o.intent.recipient.is_some())
+        else {
+            return false;
+        };
+        let mut refusal = Refusal::of(&order.intent);
+        // An earlier version saved no turn. It is the saved one, unless that
+        // ended after the alert.
+        if refusal.turn.is_none()
+            && let Some(read) = &self.read
+            && let Some(end) = &read.end
+            && !end.at().newer(&order.cause())
+        {
+            refusal.turn = Some(end.turn.clone());
+        }
+        let alerts = &mut self.read_alerts;
+        if alerts.told.contains(&refusal) {
+            return false;
+        }
+        if alerts.held {
+            alerts.before.clone_from(&refusal.turn);
+        }
+        alerts.told.retain(|old| old.same_turn(&refusal));
+        alerts.told.push(refusal);
+        true
+    }
+
+    /// Whether this refusal is not to be told now: a person knows of it, or a
+    /// hold keeps it back.
+    pub(super) fn mutes(&self, want: &Intent) -> bool {
+        let alerts = &self.read_alerts;
+        let kept_back = alerts.held && (want.cause.is_none() || want.cause == alerts.before);
+        kept_back || (!alerts.renew && alerts.told.contains(&Refusal::of(want)))
+    }
+
+    /// Whether the order in the review's slot stays while a refusal is muted.
+    pub(super) fn keeps_read_order(&self) -> bool {
+        let order = self.review.as_ref().filter(|o| o.intent.refuses_read());
+        order.is_some_and(|o| o.sent || self.read_alerts.held)
+    }
+
     /// Keep what the designer says of the request in force.
     pub(in crate::dispatch) fn said(&mut self, s: Said, max_bytes: usize) {
         let Some(read) = self.read.as_mut().filter(|r| r.asked(&s)) else {
@@ -610,7 +755,159 @@ impl Routing {
     }
 }
 
+/// Keep the old read until the replacement is out. A refusal of an unpublished
+/// step restores it, so ordinary routing cannot send the refused order.
+#[derive(Serialize, Deserialize)]
+pub(in crate::dispatch) struct Renewal {
+    pub(in crate::dispatch) push: Option<u64>,
+    pub(in crate::dispatch) previous: Box<Read>,
+}
+
 impl Handling<'_> {
+    /// Replace a completed read under the same pool revision as the operator's
+    /// step. The request is on REQ. Its trigger is the EVT tail before the note,
+    /// since the Ready may predate a second push of the same commit.
+    pub(in crate::dispatch) async fn reserve_read(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        rev: Revision,
+        change: (u64, &str),
+        by: &crate::events::AskedBy,
+    ) -> Result<Result<Renewal, String>> {
+        let Some(now) = row.review.visit() else {
+            return Ok(Err(
+                "the task has no open pull request with a known head".into()
+            ));
+        };
+        if (now.pr, now.head.as_str()) != change || row.review.awaits_push() {
+            return Ok(Err(format!(
+                "the change is pull request {} at {} now",
+                now.pr, now.head
+            )));
+        }
+        let doc = hub.doc_get(RULES).await?.context("missing rules")?;
+        let rules: Rules = serde_json::from_value(doc.value)?;
+        let candidate = row
+            .review
+            .current(&row.task, &rules, &self.landing)
+            .and_then(|step| step.choice.ok());
+        let Some(c) = candidate.filter(|c| (c.pr, c.head.as_str()) == change) else {
+            return Ok(Err("no current Ready for this change".into()));
+        };
+        if !c.area.needs_read() {
+            return Ok(Err("this change needs no designer's read".into()));
+        }
+        let to = match reader(row, &c, &rules) {
+            Ok(to) => to,
+            Err(why) => return Ok(Err(why)),
+        };
+        let Some(old) = row.routing.read.as_ref().filter(|r| {
+            r.order.sent
+                && r.order.intent.pr == c.pr
+                && r.order.intent.head == c.head
+                && r.through.is_some()
+                && matches!(
+                    r.holds(&self.landing, subject(&c), &self.tuning.get()),
+                    Ok(true)
+                )
+        }) else {
+            return Ok(Err("no completed designer's read for this change".into()));
+        };
+        let from = self.place_of(hub, hub.events_tail().await?.seq).await?;
+        if now.after.newer(&from) || !now.holds(from) {
+            return Ok(Err("EVT has not reached the present visit".into()));
+        }
+        let ready = row.review.ready_place(&row.task, &rules, &c);
+        let order = request(
+            &row.task,
+            (&c, ready),
+            to,
+            (from, rev, doc.revision),
+            Some(old.order.id.clone()),
+            Some(by.clone()),
+        );
+        let previous = row
+            .routing
+            .read
+            .replace(Box::new(Read::new(order)))
+            .context("missing read")?;
+        Ok(Ok(Renewal {
+            push: now.push,
+            previous,
+        }))
+    }
+
+    /// Send a saved designer order, or finish its decision if the note is out.
+    /// The caller saves the sent flag with the rest of its own transition.
+    async fn publish_read(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        order: &Order,
+        recover_only: bool,
+    ) -> Result<bool> {
+        if recover_only {
+            if !self.record_told(hub, &j.row.task, order).await? {
+                return Ok(false);
+            }
+        } else {
+            self.deliver(
+                hub,
+                j,
+                order,
+                rev,
+                (order.revision, &inputs::Step::Designer),
+                false,
+            )
+            .await?;
+        }
+        j.row
+            .routing
+            .read
+            .as_mut()
+            .context("missing read")?
+            .order
+            .sent = true;
+        Ok(true)
+    }
+
+    /// A lost answer can leave the note or both writes out. Finish those even
+    /// if the head has moved, but never start a turn for a superseded visit.
+    pub(in crate::dispatch) async fn send_read(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        push: Option<u64>,
+    ) -> Result<Handled> {
+        let Some(order) = j.row.routing.untold_read().cloned() else {
+            return Ok(Handled::Done);
+        };
+        if self.publish_read(hub, j, rev, &order, true).await? {
+            return Ok(Handled::Done);
+        }
+        let now = j.row.review.visit();
+        if !j.row.visits(&order)
+            || j.row.review.awaits_push()
+            || now.is_some_and(|v| v.push != push || v.after.newer(&order.cause()))
+        {
+            return Ok(Handled::Refused(
+                "the pull request or its visit has changed".into(),
+            ));
+        }
+        match self.publish_read(hub, j, rev, &order, false).await {
+            Err(e) if e.is::<inputs::Changed>() => {
+                return Ok(Handled::Refused(
+                    "the designer's rules changed, ask again".into(),
+                ));
+            }
+            result => result?,
+        };
+        Ok(Handled::Done)
+    }
+
     /// Finish a request whose note is out, even when its head has gone.
     pub(super) async fn settle_read(
         &self,
@@ -621,10 +918,7 @@ impl Handling<'_> {
         let Some(order) = j.row.routing.untold_read().cloned() else {
             return Ok(());
         };
-        if Box::pin(self.record_told(hub, &j.row.task, &order)).await?
-            && let Some(read) = &mut j.row.routing.read
-        {
-            read.order.sent = true;
+        if Box::pin(self.publish_read(hub, j, rev, &order, true)).await? {
             *rev = j.save(hub, Some(*rev)).await?;
         }
         Ok(())
@@ -672,7 +966,14 @@ impl Handling<'_> {
                     let supersedes = old.filter(|o| o.sent).map(|o| o.id.clone());
                     let ready = j.row.review.ready_place(&j.row.task, rules, c);
                     let from = self.place_of(hub, trigger).await?;
-                    request(&j.row.task, (c, ready), to, (from, *rev, at), supersedes)
+                    request(
+                        &j.row.task,
+                        (c, ready),
+                        to,
+                        (from, *rev, at),
+                        supersedes,
+                        None,
+                    )
                 }
             };
             let earlier = j.row.routing.read.as_ref();
@@ -680,10 +981,7 @@ impl Handling<'_> {
             read.rounds = earlier.map_or(0, |r| r.answered(c.pr));
             j.row.routing.read = Some(Box::new(read));
             *rev = j.save(hub, Some(*rev)).await?;
-            Box::pin(self.deliver(hub, j, &order, rev, (at, &inputs::Step::Designer), false))
-                .await?;
-            let read = j.row.routing.read.as_mut().context("missing read")?;
-            read.order.sent = true;
+            Box::pin(self.publish_read(hub, j, rev, &order, false)).await?;
             *rev = j.save(hub, Some(*rev)).await?;
         }
         let newest = j.row.proofs.last_request();
@@ -708,9 +1006,13 @@ fn request(
     to: Seat,
     (from, pool, rules): (At, Revision, Revision),
     supersedes: Option<String>,
+    by: Option<crate::events::AskedBy>,
 ) -> Order {
     let trigger = from.seq;
-    let id = format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task));
+    let id = match &by {
+        Some(by) => format!("read-{}", by.key()),
+        None => format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task)),
+    };
     let (why, title) = if c.area.contracts {
         (
             "a contract change: the designer reads it before the last review",
@@ -736,7 +1038,7 @@ fn request(
         bind: false,
         sent: false,
         again: None,
-        by: None,
+        by: by.map(Box::new),
     };
     let (repo, issue, what) = (&task.repo, task.issue, subject(c));
     order.intent.text = Some(format!(

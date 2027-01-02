@@ -97,6 +97,18 @@ impl Worker {
             stop = Some(superseded::reason(&by));
             d.value["superseded_by"] = by.into();
         }
+        let mut replaced = None;
+        if stop.is_none() && why == Some("ended") {
+            let by = match self.stopped_for(h, &d.value).await? {
+                Some(by) => Some(by),
+                None => self.replaced_landing(h, &d.value).await?,
+            };
+            if let Some(by) = by {
+                replaced = Some(landing::replaced_reason(&by));
+                d.value["superseded_by"] = by.into();
+            }
+        }
+        let why = replaced.as_deref().or(why);
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
@@ -106,6 +118,12 @@ impl Worker {
                 r.as_object_mut().unwrap().remove("conflict");
                 r["not_run_cause"] = "ended".into();
             }
+        }
+        if stop.is_some() {
+            // Another build answers the author, or none is waited for.
+            d.value.as_object_mut().unwrap().remove("note_owed");
+        } else {
+            self.obey_wish(h, &mut d.value).await?;
         }
         if d.value["status"] != "pass" {
             // Only of a build that passed, and a stop can come after the pass.
@@ -118,6 +136,7 @@ impl Worker {
         }
         // The successor's claim may still be to come, so the revision alone does not do.
         ensure!(!self.fenced.is_cancelled(), "successor took over");
+        fixed::finish(&mut d.value);
         self.store_result(h, &mut d).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
@@ -215,7 +234,18 @@ impl Worker {
     }
 }
 
+/// Tell of the end `r`, unless it owes a note and is another host's: that one's note counts.
 pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
+    if authors::owed_elsewhere(r, &lane.cfg.host) {
+        return Ok(());
+    }
+    tell(h, r, lane).await
+}
+
+/// [`publish`], also of an end that a builder which is gone may have left untold. The hub
+/// keeps the first note, so the record then names the host whose note that is.
+pub(super) async fn tell(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
+    fixed::check_record(r)?;
     if r["published"] == true {
         return Ok(());
     }
@@ -229,20 +259,22 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
     // acknowledgement stalls. The saved snapshot covers an uncertain send.
     let delivery = send_result(h, r, lane, id);
     tokio::pin!(delivery);
-    let sent_progress = tokio::select! {
+    let (sent_progress, noted) = tokio::select! {
         biased;
-        sent = send_final_progress(h, r, id) => {
-            delivery.await?;
-            sent
-        }
-        result = &mut delivery => {
-            result?;
-            false
-        }
+        sent = send_final_progress(h, r, id) => (sent, delivery.await?),
+        result = &mut delivery => (false, result?),
     };
+    let here = &lane.cfg.host;
     loop {
         let mut latest = get(h, id).await?;
-        if latest.value["published"] == true {
+        // Another builder may have taken the record, but the hub has the note of this one.
+        let taken = noted && authors::takes_note(h, &mut latest.value, here);
+        if latest.value["published"] == true && !taken {
+            return Ok(());
+        }
+        let host = &latest.value["host"];
+        if r["note_owed"] == true && *host != *here && *host != r["host"] {
+            // The one that has it now tells.
             return Ok(());
         }
         latest.value["published"] = true.into();
@@ -264,8 +296,38 @@ pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<
     }
 }
 
-async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Result<()> {
+/// Whether the event at `sent` says that the host `here` ended the build.
+async fn told_from(h: &dyn Hub, sent: &hgl_ai_kit::SendReceipt, here: &str) -> Result<bool> {
+    if !sent.duplicate {
+        return Ok(true);
+    }
+    let first = h.read_at(&sent.place).await?;
+    Ok(first.is_some_and(|m| m.body["host"] == here))
+}
+
+/// Take the record of the ended build `id` from the host `from`, before the note.
+async fn claim(h: &dyn Hub, id: &str, from: &Value, here: &str) -> Result<()> {
+    loop {
+        let mut d = get(h, id).await?;
+        if d.value["published"] == true
+            || d.value["host"] != *from
+            || !authors::takes_note(h, &mut d.value, here)
+        {
+            return Ok(());
+        }
+        match h.doc_update(&d.name, d.value, d.revision).await {
+            Err(HubError::Conflict { .. }) => {}
+            written => return Ok(written.map(drop)?),
+        }
+    }
+}
+
+/// Send the event of the end `r` and the note to its asker. `true`: it is an owed note, and
+/// the hub had none yet.
+async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Result<bool> {
+    let here = &lane.cfg.host;
     let mut body = r.clone();
+    let takes = authors::takes_note(h, &mut body, here);
     body.as_object_mut().unwrap().remove("final_progress");
     for k in [
         "gate_plan",
@@ -291,6 +353,7 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "ready_key",
         "ready_main",
         "ready_placement",
+        "author_placement",
         "work_key",
         "checked_base",
         "gate_place",
@@ -308,12 +371,15 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "landing_seq",
         "superseded_by",
         "asked_order",
+        "rank",
+        "note_owed",
         "starting_unit",
         "fingerprint",
         "replaced",
         "replacement",
         "stamp",
         "files",
+        "kit",
         "removed",
         "gone",
     ] {
@@ -336,7 +402,9 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
     };
     // v1 of a result has no parts and no plan. A reader of v1 would take the result for
     // unasked, or a step that the plan left out for one that ran.
-    let v = if judged(r) && r["compile_only"].is_object() {
+    let v = if r["purpose"] == "main" {
+        if judged(r) { 5 } else { 2 }
+    } else if judged(r) && r["compile_only"].is_object() {
         3
     } else if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
         4
@@ -351,7 +419,23 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
     if about != About::default() {
         draft = draft.about(about.clone());
     }
-    h.publish(draft).await?;
+    let sent = h.publish(draft).await?;
+    if r["note_owed"] == true
+        && let Some(seat) = &seat
+    {
+        // The event goes before the note. So where the first event is from here, the former
+        // builder has sent no note, and the record can say whose it is before it is out.
+        // Else only the receipt of the note tells.
+        if takes && told_from(h, &sent, here).await? {
+            claim(h, id, &r["host"], here).await?;
+        }
+        // v2 is the word that no result comes. v1 has one. `state` finds the build by the ID.
+        let note = Draft::new("note.build", body)
+            .v(2)
+            .id(format!("build-{id}"))
+            .about(about);
+        return Ok(!h.send_note_to(seat, note).await?.duplicate);
+    }
     if judged(r)
         && let Some(seat) = seat
         && (r["test"].is_null() || (r["status"] == "fail" && matches!(seat, Seat::Worker { .. })))
@@ -378,5 +462,5 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
             _ => h.send_note_to(&seat, note).await?,
         };
     }
-    Ok(())
+    Ok(false)
 }

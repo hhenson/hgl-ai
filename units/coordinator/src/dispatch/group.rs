@@ -68,6 +68,13 @@ impl Wait {
             .is_some_and(|(events, _)| events.releases(self)))
     }
 
+    pub(super) fn why(&self, task: &Task) -> String {
+        format!(
+            "waits for {}#{}, which is in the landing group",
+            task.repo, self.member.pr
+        )
+    }
+
     pub(super) async fn park(
         &self,
         hub: &dyn Hub,
@@ -75,10 +82,7 @@ impl Wait {
         seconds: usize,
     ) -> Result<again::Later> {
         let id = format!("group-{}-{}", self.at.seq, crate::review::scope(task));
-        let why = format!(
-            "waits for {}#{}, which is in the landing group",
-            task.repo, self.member.pr
-        );
+        let why = self.why(task);
         crate::wake::once(hub, task, id, self.at.seq, "group-conflict", "park", why).await?;
         // Queue replacement need not publish an event.
         Ok(again::Later::Record(
@@ -179,17 +183,48 @@ impl Handling<'_> {
         // Landings route the repository after freeing the member's seats.
         // Other releases must wake every waiter, even on redelivery after
         // a cut between saving the evidence and routing the last task.
-        if m.env.kind != "evt.lander.landed"
-            && let Some((rows, _)) = self.reading.rows(hub).await?
-        {
-            for row in rows {
-                if row.task.repo == *repo
-                    && let Some(w) = &row.routing.group
-                    && w.member.pr == pr
-                    && events.releases(w)
-                {
-                    boxed(|| self.route(hub, &row.task, m.place.seq)).await?;
-                }
+        if m.env.kind != "evt.lander.landed" {
+            self.route_waiters(hub, (repo, pr), &events, m.place.seq)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Route what waited for this member of a landing group, once its end is on record.
+    pub(super) async fn route_released(
+        &self,
+        hub: &dyn Hub,
+        repo: &str,
+        pr: u64,
+        trigger: u64,
+    ) -> Result<()> {
+        let key = Releases::key(repo, pr)?;
+        if let Some((events, _)) = crate::evidence::recover::<Releases>(hub, &key).await? {
+            self.route_waiters(hub, (repo, pr), &events, trigger)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn route_waiters(
+        &self,
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        events: &Releases,
+        trigger: u64,
+    ) -> Result<()> {
+        let Some((rows, _)) = self.reading.rows(hub).await? else {
+            return Ok(());
+        };
+        for row in rows {
+            if row.task.repo == repo
+                && let Some(w) = &row.routing.group
+                && w.member.pr == pr
+                && events.releases(w)
+                // A bind with no answer has its own next try, which sees the release too.
+                && !again::held(&BIND, hub).await?.contains(&row.task)
+            {
+                boxed(|| self.route(hub, &row.task, trigger)).await?;
             }
         }
         Ok(())

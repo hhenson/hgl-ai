@@ -8,7 +8,8 @@ Status: agreed by the owner, 2026-12-18.
 contracts/<unit>/<name>.v1.schema.json     the schema of one contract
 contracts/<unit>/<name>.v1.examples/ok/    messages every reader must accept
 contracts/<unit>/<name>.v1.examples/bad/   messages every reader must refuse
-kit/                                       the kit
+kit/                                       the kit: the library whose list is every unit
+libs/<name>/                               a library: lib.toml lists its users
 units/<unit>/unit.toml                     what the unit is
 units/<unit>/recipe.toml                   how it is built; any platform left out
 units/<unit>/tests.toml                    its release tests, which the tester runs
@@ -42,9 +43,11 @@ spelling is settled with the contracts (hgl-ai#2386).
 
 1. **No workspace sits over the units.** Each unit has its own manifest and lock file. A
    build of one unit reads no other unit's source.
-2. **The kit is a published version.** A unit names the kit by the commit of `main` it was
-   proven at, in its lock file. A change to the kit changes no unit until that unit takes
-   the new commit, in a change of its own.
+2. **The kit and the libraries are read from the same commit,** by path in the unit's own
+   tree (V4). A unit builds against the libraries that list it and no other. The
+   gate of a library follows its users to the end: the library, each user that it lists, and
+   for a listed library its users too. The gate of the kit is the kit and every unit. A gate rolls nothing: a unit that
+   runs takes the change with its own next version (workflow 6).
 3. **Contracts are read from the same commit.** That is safe because a contract only grows
    inside a major version (V5), and `checks` refuses a change to one that does anything
    else. A unit names the major version it uses, such as `builder.built.v1`, and nothing
@@ -67,27 +70,28 @@ for Ready and landing.
    another. A custom build goes to the builder of the build it tests. A gate, release or
    artifact build is of a commit, on a builder of each platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
-   in it, a reviewer reads it in its turn and the builder builds in it, so the code is
-   checked out once. Every turn ends with a commit and a push by the role, so the tree
-   is clean at a pushed head between turns, and the builder builds a commit that the forge
-   holds (the owner, 2026-12-19, hgl-ai#2445). On a host where
-   the task is not worked, the builder's builds of it run in one tree as well. The trees of
-   a repository on a host share their git objects. The owner agreed one tree for each
-   task on a host on 2026-12-18, for the fleet as it runs today. A later deployment on
-   Kubernetes may place trees differently, and that is not designed here.
+   in it and the builder builds in it, so the code is built where it is worked. Every
+   turn ends with a commit and a push by the role, so the tree is clean at a pushed head
+   between turns, and the builder builds a commit that the forge holds (the owner,
+   2026-12-19, hgl-ai#2445). On a host where the task is not worked, the builder's builds
+   of it run in one tree as well. The trees of a repository on a host share their git
+   objects. The owner agreed one tree for each task on a host on 2026-12-18, for the
+   fleet as it runs today. A later deployment on Kubernetes may place trees differently,
+   and that is not designed here.
 3. **The tree keeps its build output.** From one build to the next the compiler builds
    only what changed. The output goes with the tree, when the task lands or closes. So
    does everything else that the task leaves on a host, such as its test output and its
    logs: all of it is in one place, named by the task, and is cleared with the task (the
    owner, 2026-12-19, hgl-ai#2445). The [tree](3-contracts.md#tree) card has the place.
 4. **A tree apart for what must not disturb the tree.** A debug and a test that changes
-   code each have a tree of their own in the task's place, with build output of its
-   own: `<repo>#N-debug` and `<repo>#N-test` (the owner, 2026-12-19). They are cleared
-   with the task. A reviewer needs none: it reads the task's tree, clean at the exact
-   pushed head. A gate's merge has one, `<repo>#N-gate`, on the host where the task is
-   worked, and only when the work of the `ready` build cannot answer the gate. Such a
-   tree starts from the build output of the task's tree. Where the file system can
-   share files, it costs only what it changes.
+   code each have a tree of their own in the task's place, with build output of its own:
+   `<repo>#N-debug` and `<repo>#N-test` (the owner, 2026-12-19). They are cleared with
+   the task. A reviewer has one without build output, at the exact pushed head, where the
+   task's tree is a writer's or in use (hgl-ai#8146). A gate's merge has one,
+   `<repo>#N-gate`, on the host where the task is worked, and only when the work of the
+   `ready` build cannot answer the gate. A tree for a debug, a test or a gate starts from
+   the build output of the task's tree. Where the file system can share files, it costs
+   only what it changes.
 5. **The builder's job is over when the code builds.** It compiles the unit, its test
    programs and its packages, and packs them as the build's artifacts. Checks, format
    and lint can run source scripts, such as a check of generated files. They run no build output.
@@ -199,9 +203,10 @@ the change that adds the record still builds the package.
 
 `checks` runs first, in seconds, before any compile:
 
-- the change touches one unit, or the contracts, or the kit, or documents. This is the one
+- the change touches one unit, or one library, or the contracts, or the kit, or documents. This is the one
   rule of a change: it runs in each build of a task's change, and not in a build of `main`
-  for an artifact or a release;
+  for an artifact or a release. A library is not yet an area of its own there (hgl-ai#8458).
+  The exceptions are in `units/README.md`, rule 1;
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
@@ -223,8 +228,12 @@ the change that adds the record still builds the package.
 ## The change unit
 
 **One change, one unit (V6).** A pull request touches exactly one of: one directory under
-`units/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
-request opens. The rule is strict: a contract change and the unit that provides it are two
+`units/` or `libs/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
+request opens; for `libs/` it does so once hgl-ai#8458 has landed.
+A change of a unit or a library may also add or remove its own name in the list of users of `libs/<name>/lib.toml`, for a library that it starts or stops using, and nothing else there.
+It gates both, and follows the users of each library to the end.
+`units/README.md`, rule 1, has this and the other exceptions.
+Beyond them the rule is strict: a contract change and the unit that provides it are two
 changes (owner, 2026-12-18). Only the operator's override or the owner's own hand can land
 a change that crosses units. It is recorded as that, and each unit that it touches is
 built and proven for itself (workflow 6).
@@ -241,8 +250,8 @@ built and proven for itself (workflow 6).
    still consumes the old one, so a pinned host holds the retirement back. Last, the old
    version's files leave `contracts/`, which `checks` allows when no `unit.toml` names it.
 
-A change to the kit follows the same shape: the kit, then each unit that needs the new
-commit.
+A change to the kit or a library follows the same shape: the kit or the library, then each
+unit that uses what is new.
 
 **The order is tracked on the forge and worked by the coordinator.** The feature is a
 parent issue with its changes listed in order. Each change is an issue that names its unit
@@ -272,12 +281,12 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | --- | --- |
 | Repositories | One repository, hgl-ai. A unit is a directory, not a repository (owner, 2026-12-18). |
 | Workspaces | None over the units. No shared lock file, no shared version. |
-| Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
+| Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit and the libraries have no version: a unit builds with those of its own commit. A contract's major version is in its name. |
 | Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
 | The gate | Finds the unit from the changed paths. Builds it by its build recipe and tests it by its release test recipe, on each platform of its gate. States each result for the head and `main` in hand; uses the work of an earlier build or test run only when all that it reads is the same. |
 | The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build. A landed unit's are kept by version and by build. |
 | The tester | Runs on a build's artifacts and does not need the source. It has resources of its own. Release testing by the unit's recipe. Custom testing on request. |
-| The task's tree | One for a task on a host, for work, for review and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for a debug, for a test that changes code and for a gate's merge. |
+| The task's tree | One for a task on a host, for work and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for each reader where that one is a writer's or in use, for a debug, for a test that changes code and for a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
 | Deploy | Rolls one unit. Needs its release tests passed, and no test of the units together (V11). Keeps the version before, and puts it back when the new one fails its health check. Knows what each installed and kept version consumes. |

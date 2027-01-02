@@ -3,6 +3,7 @@ unit = "bridge"
 
 [[step]]
 name = "unit"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tar -xf artifacts/compile/bridge-tests.tar && cd units/bridge && tests/lib"
 parser = "cargo"
 needs = ["tool:tar"]
@@ -12,5 +13,5 @@ time = "10m"
 name = "contracts"
 run = "cd units/bridge && tests/contracts"
 parser = "cargo"
-needs = ["step:unit", "tool:bash"]
-time = "25m" # 336 tests took 582 s on the Mac on 25 Dec
+needs = ["step:unit"]
+time = "25m" # 108 tests took 80 s on the Mac on 1 Jan

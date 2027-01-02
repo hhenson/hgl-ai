@@ -34,9 +34,9 @@ pub struct TrainStatus {
     pub repo: String,
     pub members: Vec<u64>,
     pub refused_attempts: u64,
-    /// Why it waits for a person under `figures.red_builds`. Only the text has it until
-    /// `cmd.lander.status` describes it (#8013).
-    #[serde(skip)]
+    /// Why it waits for a person under `figures.red_builds`. The JSON of one that does not
+    /// wait has no such field.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
 }
 

@@ -7,6 +7,7 @@ use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
 mod after_failure;
+mod budget;
 mod commands;
 mod failed;
 mod repeats;
@@ -266,6 +267,17 @@ fn pass() -> StepRun {
         exit: Some(0),
         ..Default::default()
     }
+}
+
+/// The result, and the steps that were started.
+fn run<const WIDTH: usize>(build: &Build, cancel: &Cancel) -> (Summary, Vec<String>) {
+    let ran = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        ran.lock().unwrap().push(step.name.clone());
+        pass()
+    });
+    let s = build.run::<WIDTH>(&exec, cancel, |_| {}).summary;
+    (s, ran.into_inner().unwrap())
 }
 
 fn statuses(s: &Summary) -> Vec<StepStatus> {
@@ -1290,6 +1302,24 @@ fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
     assert!(result.steps[0].log.is_none());
 }
 
+#[test]
+fn oversized_explicit_cap_is_refused_before_prerequisites() {
+    let host = super::admission::Host::new(24 << 30, 8, true);
+    let mut build = Build::new(&[("image", &["sdk:missing", "tool:stopped-while-probing"])]);
+    build.recipe.steps[0].memcap_gb = Some(28);
+    build.opts.admission = Some(host.build());
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(statuses(&result), [StepStatus::NotRun]);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some(
+            "step image requests 30064771072 bytes, host step budget is 25769803776 bytes. In tests.toml, lower the `memcap_gb = 28` line for this step"
+        )
+    );
+}
+
 /// hgl-ai#6124: a step names its compiler in `CC` or `CXX` and in no need. A value for all
 /// steps says nothing of one.
 #[test]
@@ -1681,24 +1711,6 @@ fn queued_cancellation_and_reap_return_the_startup_charge() {
 }
 
 #[test]
-fn unfundable_job_names_requested_and_available_bytes() {
-    let host = super::admission::Host::new(16 << 30, 16, false);
-    let mut build = pooled_build(&host, &[("large", 17, None), ("small", 1, None)]);
-    build.opts.keep_going = true;
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        assert_eq!(step.name, "small");
-        pass()
-    });
-    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(statuses(&result), [StepStatus::NotRun, StepStatus::Pass]);
-    let why = result.steps[0].reason.as_deref().unwrap();
-    for gb in [16u64, 17] {
-        assert!(why.contains(&(gb << 30).to_string()));
-    }
-    assert!(result.steps[0].log.is_none());
-}
-
-#[test]
 fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
     for before in [true, false] {
         let host = super::admission::Host::new(2 << 30, 4, false);
@@ -2064,11 +2076,11 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
     );
     build.recipe.steps[1].parallel_safe = false;
     for s in &mut build.recipe.steps {
-        s.memcap_gb = Some(44);
+        s.memcap_gb = Some(2);
         s.jobs = Some(1);
     }
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        assert_eq!(step.mem_bytes, 44 << 30);
+        assert_eq!(step.mem_bytes, 2 << 30);
         pass()
     });
     let summary = build

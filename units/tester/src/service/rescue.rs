@@ -216,6 +216,8 @@ impl Worker {
         let rebuildable = rebuildable_history(h, r).await?;
         let intake = self.intake.lock().await;
         let ended = r["closed"] == true
+            // One that is asked for from here on changes the revision of the write below.
+            || ends::asked(r)
             || r["replaced"].is_object()
             || cancel::reason(h, r).await?.is_some()
             || in_force::why(h, r, &Value::Null).await?.is_some()
@@ -313,7 +315,10 @@ impl Worker {
             } else {
                 line::clear_for_requeue(&mut next);
                 next["status"] = "queued".into();
-                next["steps"] = json!([]);
+                // A fixed main is not run again, so its end tells how far it came.
+                if !plan::fixed::is(&next) {
+                    next["steps"] = json!([]);
+                }
                 next["started_at"] = utc_stamp(now).into();
                 let fields = ["taking", "recipe_rev", "flakes", "total_steps", "usual_ms"];
                 for k in fields {

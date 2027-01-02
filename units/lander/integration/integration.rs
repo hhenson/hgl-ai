@@ -334,10 +334,11 @@ struct Peers {
 }
 static NO_ISSUES: std::sync::LazyLock<hgl_ai_lander::risk::Issues> =
     std::sync::LazyLock::new(Default::default);
+static NO_REPOSITORIES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 static HOLD_LABELS: std::sync::LazyLock<[String; 2]> =
     std::sync::LazyLock::new(|| ["hold", "freeze"].map(String::from));
 impl Peers {
-    fn gate(&self) -> Gate<'_> {
+    fn gate(&self) -> Gate<'_, Message> {
         *self.given.lock().unwrap() = self.events.clone();
         Gate {
             asked: Ok(&self.asked),
@@ -350,7 +351,10 @@ impl Peers {
             risk_wait: chrono::Duration::seconds(30),
             write_v5: false,
             write_scoped: false,
+            write_v9: &NO_REPOSITORIES,
             hold_labels: &|| HOLD_LABELS.to_vec(),
+            wait_labels: &[],
+            started: false,
             limits: Limits::default(),
             unit: "demo",
             rows: None,
@@ -524,7 +528,7 @@ trait Attempts {
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, Message>,
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()>;
 }
@@ -535,7 +539,7 @@ impl Attempts for Journal {
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, Message>,
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
         let read = gate.events.iter().map(|m| m.place.seq).max().unwrap();
@@ -544,7 +548,7 @@ impl Attempts for Journal {
             .await?
             .wait(gate)
             .await?;
-        self.dispatch(remote, staged, mark, gate, &proof, current, || read)
+        self.dispatch(remote, staged, mark, gate, &proof, || current(), || read)
             .await
     }
 }
@@ -989,16 +993,20 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             .await?;
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-        let first = std::cell::Cell::new(true);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let first = AtomicBool::new(true);
         let mut gate = peers.gate();
         // Simulate a changed exclusion on the second check, after saving
         // the attempt. The protected settings reader awaits #2645.
         let revoked = |sender: &str, seq| {
-            change == "revocation" && !first.get() && sender == "bridge.host-a" && seq <= 6
+            change == "revocation"
+                && !first.load(Ordering::Relaxed)
+                && sender == "bridge.host-a"
+                && seq <= 6
         };
         gate.revoked = &revoked;
         let position = async || {
-            if !first.replace(false) {
+            if !first.swap(false, Ordering::Relaxed) {
                 match change {
                     "tail" => return Ok(10),
                     "freeze" => {

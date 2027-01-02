@@ -6,8 +6,8 @@ use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, StepSummary, Summary},
     exec::Cancel,
     lane::{Lane, Prepared, Removal, field, gates::Outcome, task_issue},
+    rank,
     request::{self, asked_body},
-    turn::Turn,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -15,13 +15,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hgl_ai_kit::{
     About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
-    Unit, WayOutcome, clock::utc_stamp, hub::Seat, testing::player::Contracts,
+    Unit, WayOutcome, clock::utc_stamp, hub::Seat, rank::Rank, testing::player::Contracts,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
+mod fixed;
 mod outputs;
 mod packages;
 mod record;
@@ -36,6 +37,7 @@ pub(crate) use packages::release_units;
 #[allow(unused_imports)]
 use packages::*;
 #[allow(unused_imports)]
+pub(crate) use record::documents;
 pub use record::records;
 #[allow(unused_imports)]
 use record::*;
@@ -55,6 +57,7 @@ mod absent;
 mod accepted;
 mod admin;
 pub(crate) mod alive;
+mod authors;
 mod gate;
 mod reservations;
 pub use admin::Admin;
@@ -74,6 +77,7 @@ mod landing;
 pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
+mod programs;
 pub(crate) use crate::waits::follow_waits;
 #[cfg(test)]
 pub(crate) use owner::replace;
@@ -91,6 +95,7 @@ mod stalls;
 pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 mod superseded;
+pub(crate) use superseded::by_author;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -123,7 +128,7 @@ impl Builder {
                 "evt.forge.issue",
                 "evt.forge.pr",
             ])
-            .read_only(&["artifact", "log"])
+            .read_only(&["artifact", "log", "program"])
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
             .ways(&[
@@ -140,6 +145,7 @@ impl Builder {
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
+            "req.builder.run" if m.env.v == 4 => "req.builder.run.v4".into(),
             "req.builder.run" if m.env.v == 3 => "req.builder.run.v3".into(),
             "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
             "req.builder.override" => format!("override.builder.v{}", m.env.v),
@@ -194,6 +200,7 @@ impl Unit for Builder {
                 checks.extend(self.jobs.placement_check());
             }
             checks.extend(self.jobs.left_check());
+            checks.push(self.jobs.authors_check(ctx.hub.clock().now()));
             checks
         }
     }
@@ -219,11 +226,7 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
-        if matches!(
-            m.env.kind.as_str(),
-            "req.builder.artifact" | "req.builder.gate"
-        ) && m.env.reply.is_some()
-        {
+        if deferred_request(m) && m.env.reply.is_some() {
             // Serve through answer(), where a hub fault can leave the delivery unsettled.
             return Reply::accepted();
         }
@@ -238,28 +241,19 @@ impl Unit for Builder {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
-        let reply = if matches!(
-            m.env.kind.as_str(),
-            "req.builder.artifact" | "req.builder.gate"
-        ) && reply.state == hgl_ai_kit::State::Accepted
-        {
+        let reply = if deferred_request(m) && reply.state == hgl_ai_kit::State::Accepted {
             match self.jobs.request(ctx.hub.clone(), m).await {
                 Ok(reply) => reply,
-                Err(error) if is_away(&error) => return Ok(false),
+                Err(error) if is_away(&error) || error.is::<fixed::Verifying>() => {
+                    return Ok(false);
+                }
                 Err(error) => Reply::refused(error.to_string()),
             }
         } else {
             reply
         };
         match self.jobs.replies.answer(&ctx.hub, m, reply).await {
-            Err(HubError::Unreachable { .. })
-                if matches!(
-                    m.env.kind.as_str(),
-                    "req.builder.artifact" | "req.builder.gate"
-                ) =>
-            {
-                Ok(false)
-            }
+            Err(HubError::Unreachable { .. }) if deferred_request(m) => Ok(false),
             result => result.map(|()| true),
         }
     }
@@ -292,6 +286,13 @@ impl Unit for Builder {
     }
 }
 
+fn deferred_request(m: &Message) -> bool {
+    matches!(
+        m.env.kind.as_str(),
+        "req.builder.artifact" | "req.builder.gate" | "req.builder.program"
+    ) || (m.env.kind == "req.builder.run" && m.env.v == 4)
+}
+
 #[derive(PartialEq)]
 enum Creation {
     New,
@@ -305,6 +306,7 @@ pub struct Worker {
     #[cfg(all(test, feature = "integration"))]
     missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
+    verifying: Arc<Mutex<HashMap<String, fixed::Verification>>>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     placement_faults: Arc<Mutex<BTreeMap<&'static str, String>>>,
     retirements: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -313,6 +315,7 @@ pub struct Worker {
     salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
+    authors: authors::Waiting,
     /// From taking the checkout through its verified release, even across
     /// cancellation of the async job and publication of its result.
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
@@ -342,6 +345,8 @@ pub struct Worker {
     cleanup_warnings: Arc<Mutex<[Option<String>; 3]>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
+    /// The programs of landed main that the turns of authors run.
+    programs: Arc<programs::Programs>,
     beside: Arc<beside::Known>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
@@ -390,10 +395,12 @@ impl Worker {
             );
         Self {
             live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
+            programs: Arc::new(programs::Programs::new(lane.clone())),
             beside: Default::default(),
             finished: Default::default(),
             shows: Default::default(),
             admin: lane.clone(),
+            verifying: Default::default(),
             history: Default::default(),
             placement_faults: Default::default(),
             retirements: Default::default(),
@@ -406,6 +413,7 @@ impl Worker {
             missing_input: None,
             active: Default::default(),
             slots: queue::Places::new(slots),
+            authors: Default::default(),
             reserved: Default::default(),
             replies,
             packs: Default::default(),
@@ -450,12 +458,20 @@ impl Worker {
         self.admin = admin;
         self
     }
+    /// The record of a build for what was `asked`. Its `rank` is made here, as if asked now.
+    /// [`renewal::date`] gives it the time of its request or landing, a move keeps the rank,
+    /// and the line adds the priority of the task.
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
         let b = asked_body(&asked);
+        let now = h.clock().now();
+        let rank = Rank {
+            asked: Some(now),
+            ..rank::of(b["purpose"].as_str().unwrap_or_default())
+        };
         let mut r = json!({"v":1,"repo":b["repo"],"id":id,"unit":b["unit"],"purpose":b["purpose"],
             "host":self.lane.cfg.host,"platform":self.lane.exec.platform(),"arch":self.lane.arch,
-            "executor":self.lane.exec.kind(),"builder_job":true,"started_at":utc_stamp(h.clock().now()),
-            "log_dir":"","steps":[],"status":"queued"});
+            "executor":self.lane.exec.kind(),"builder_job":true,"started_at":utc_stamp(now),
+            "rank":rank,"log_dir":"","steps":[],"status":"queued"});
         for k in ["head", "base", "issue", "for", "notify", "requester"] {
             if !b[k].is_null() && b[k] != 0 && b[k] != "" {
                 r[k] = b[k].clone();
@@ -482,6 +498,16 @@ impl Worker {
     async fn stamp(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
         let evt = h.stream_state(landing::EVT).await?;
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
+        Ok(())
+    }
+    /// [`Self::stamp`] of the build that `m` asks for. Two asks can come between the same two
+    /// events, so an author's build, whose last attempt tells the author, also has the place
+    /// of its request.
+    async fn stamp_asked(&self, h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
+        self.stamp(h, r).await?;
+        if superseded::by_author(r) {
+            r["admitted"]["req"] = superseded::asked_at(h, m).await?.into();
+        }
         Ok(())
     }
     /// The successor may already have scanned the queue before a create,
@@ -607,7 +633,8 @@ impl Worker {
             ..Reply::accepted()
         })
     }
-    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    /// `why`: the operator's reason, for a build whose builder is gone.
+    async fn end(&self, h: &dyn Hub, id: &str, why: Option<&str>) -> Result<Doc> {
         let d = get(h, id).await?;
         let d = if unplaced(&d.value) {
             // Maybe the end of an earlier delivery, by any builder that stopped after it.
@@ -624,7 +651,7 @@ impl Worker {
             }
             d
         } else {
-            self.end_of_gone(h, id).await?
+            self.end_of_gone(h, id, why).await?
         };
         check_unjudged(id, &d.value)?;
         Ok(d)
@@ -646,7 +673,7 @@ impl Worker {
             }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
             if accepted::is_unplaced(&d.value) {
-                match self.end_accepted(h, id).await? {
+                match self.end_accepted(h, id, None).await? {
                     Some(ended) => return Ok((ended, false)),
                     None => continue,
                 }
@@ -685,6 +712,9 @@ impl Worker {
                 let asked = json!({"request":m.to_json()});
                 crate::build::check_build_id(id)?;
                 let mut r = self.initial(h.as_ref(), id, asked);
+                if m.env.v == 4 {
+                    self.admit_main(h.as_ref(), m, &mut r).await?;
+                }
                 if h.host().is_some()
                     && let Some(reply) = self.accept_ready(h.as_ref(), m, None).await?
                 {
@@ -694,7 +724,8 @@ impl Worker {
                     return self.submit(h, r).await;
                 }
                 self.check_deadline(h.as_ref(), &r)?;
-                self.stamp(h.as_ref(), &mut r).await?;
+                date(h.as_ref(), m, &mut r);
+                self.stamp_asked(h.as_ref(), m, &mut r).await?;
                 self.note_order(h.as_ref(), m, &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;
@@ -712,8 +743,17 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
+                // Its author has the answer, and asks anew if need be. Before any way to a
+                // new build, also one that has no host yet.
+                ensure!(
+                    m.env.sender != "coordinator" || doc.value["note_owed"] != true,
+                    "{}",
+                    doc.value["reason"].as_str().unwrap_or("ended for good")
+                );
+                ensure!(doc.value["purpose"] != "main", "ask for a new main batch");
                 // The kit gives a request again with a later time where no answer came back.
-                let first = match h.host().is_some() && doc.value["purpose"] == "ready" {
+                let by_room = doc.value["purpose"] == "ready" || superseded::by_author(&doc.value);
+                let first = match h.host().is_some() && by_room {
                     true => Some(as_first_asked(h.as_ref(), m, None).await?),
                     false => None,
                 };
@@ -737,6 +777,10 @@ impl Worker {
             "req.builder.artifact" => match self.replies.taken(h.as_ref(), m) {
                 Some(gone) => Ok(gone),
                 None => self.read(h.as_ref(), m).await,
+            },
+            "req.builder.program" => match self.replies.taken(h.as_ref(), m) {
+                Some(gone) => Ok(gone),
+                None => self.read_program(h.as_ref(), m).await,
             },
             _ => bail!("unknown request"),
         }
@@ -781,8 +825,7 @@ impl Worker {
                         // An ID that is held for another build stays that one's, so another
                         // delivery comes to the same one again.
                         for n in 1.. {
-                            let placed =
-                                self.place_artifact(h.clone(), &id, issue, asked(&id), m.place.seq);
+                            let placed = self.place_artifact(h.clone(), &id, issue, asked(&id), m);
                             match placed.await {
                                 Err(error) if error.is::<IdTaken>() => {
                                     id = next_id(m, &format!("{name}-{platform}-{n}"));
@@ -798,6 +841,7 @@ impl Worker {
                         let mut r = self.initial(h.as_ref(), &id, asked);
                         r["landing"] = issue.into();
                         r["landing_seq"] = m.place.seq.into();
+                        date(h.as_ref(), m, &mut r);
                         // The event service owns retries and must be able to
                         // mark the landing stuck for skip and unskip.
                         let mut created = Creation::New;
@@ -813,6 +857,7 @@ impl Worker {
                     self.retry_landing.notify_one();
                 }
             }
+            self.landed_programs(repo);
         } else if landing::is_end_decision(m) {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
@@ -870,7 +915,10 @@ impl Worker {
                 let unclaimed = way == "end" && h.doc_get(&key(id)).await?.is_none();
                 let ended = match unclaimed {
                     true => self.end_claim(&h, id).await?,
-                    false if way == "end" => self.end_accepted(h.as_ref(), id).await?,
+                    false if way == "end" => {
+                        let reason = field(&m.body, "reason")?;
+                        self.end_accepted(h.as_ref(), id, Some(reason)).await?
+                    }
                     false => None,
                 };
                 if let Some(ended) = ended
@@ -885,7 +933,13 @@ impl Worker {
                 let d = get(h.as_ref(), id).await?;
                 change.before = Some(d.value.clone());
                 if way == "end" {
-                    let ended = self.end(h.as_ref(), id).await?;
+                    let reason = field(&m.body, "reason")?;
+                    let wished = self.wish_end(h.as_ref(), id, reason).await?;
+                    let ended = self.end(h.as_ref(), id, Some(reason)).await;
+                    if wished {
+                        self.end_obeyed(h.as_ref(), id).await;
+                    }
+                    let ended = ended?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {

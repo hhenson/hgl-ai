@@ -13,6 +13,8 @@ impl Lander {
         tip: &Staged,
     ) -> Result<bool> {
         let mut train = Train::default();
+        // The gate of the tip has passed, and it covers them all.
+        lane.started = stack.asks.iter().map(|ask| ask.request.clone()).collect();
         let mut members = Vec::new();
         let mut candidates = Vec::new();
         for ask in stack.asks {
@@ -116,8 +118,8 @@ impl Lander {
             stack: Some(stack.mirror_refs),
         };
         let mark = lane.mark.take().context("no stack mark")?;
-        let land = self.land_train(s, r, remote, mark, work, &candidates, None);
-        Box::pin(land).await?;
+        self.land_train(s, r, remote, mark, work, &candidates, None)
+            .await?;
         Ok(true)
     }
 }

@@ -1,10 +1,7 @@
 //! What the operator does around a first start (hgl-ai#2426): stage a service,
 //! correct it later, and run commands of their own.
 use super::*;
-use crate::{
-    client::{Host, INTERRUPT, Repin, Stage, digest},
-    doctor::ANY_OWNER,
-};
+use crate::client::{Host, INTERRUPT, Repin, Stage, digest};
 use futures::StreamExt;
 use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
@@ -23,7 +20,7 @@ pub(super) struct Beside {
     pub(super) manager: FixtureManager,
 }
 
-fn said(program: &str, arg: &str) -> Result<String> {
+pub(super) fn said(program: &str, arg: &str) -> Result<String> {
     let out = Command::new(program).arg(arg).output()?;
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
@@ -31,9 +28,9 @@ fn said(program: &str, arg: &str) -> Result<String> {
 /// A port that is held for a server until it listens there, and after. The socket never
 /// listens, so Linux lets one that also has SO_REUSEADDR, as every server's here, bind
 /// beside it, and gives the port to nobody who asks for any.
-struct Port(u16, #[allow(dead_code)] tokio::net::TcpSocket);
+pub(super) struct Port(pub(super) u16, #[allow(dead_code)] tokio::net::TcpSocket);
 
-fn port() -> Result<Port> {
+pub(super) fn port() -> Result<Port> {
     let socket = tokio::net::TcpSocket::new_v4().context("port: new_v4")?;
     socket.set_reuseaddr(true).context("port: reuseaddr")?;
     let addr = "127.0.0.1:0".parse()?;
@@ -426,7 +423,8 @@ async fn doctor_shows_the_running_hubs_store_against_the_figures_in_force() -> R
 #[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
 async fn the_pinned_policy_follows_the_file_and_no_stage_replaces_it() -> Result<()> {
     let f = Beside::new().await?;
-    ANY_OWNER.set(true);
+    // This login stands for root, and this folder is the last that is checked.
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700))?;
     let policy = f.dir.path().join("landing.toml");
     let new = format!("{LANDING}[github.gate.demo.units.more]\nverdicts=['linux-x86_64']\n");
     let table = |text: &str| {
@@ -948,7 +946,8 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
 async fn real_services() -> Result<()> {
     let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
     let f = Beside::new().await?;
-    ANY_OWNER.set(true);
+    // This login stands for root, and this folder is the last that is checked.
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700))?;
     copy(Path::new("../../contracts"), &f.base.join("contracts"))?;
     let policy = f.dir.path().join("landing.toml");
     write(&policy, LANDING)?;

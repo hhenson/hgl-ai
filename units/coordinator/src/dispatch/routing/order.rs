@@ -12,11 +12,18 @@ pub(super) struct Intent {
     // Digest of an escalation's reason before its bound, which can change.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) whole: String,
+    // The designer's turn whose end caused a contract-read escalation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cause: Option<String>,
     #[serde(default)]
     pub(super) missing: Option<Missing>,
     // What a park waits for, if that ends with no person's help.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) waits: Option<For>,
+    // Whether a rule about places, holds or the pause can move a park that has no wait.
+    // None in one that an earlier version saved: it is not known there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rule_frees: Option<bool>,
     // The worker this step binds or reuses: a reviewer, or the implementor
     // that takes over a pin update.
     pub(super) reviewer: Option<(Worker, Binding)>,

@@ -149,13 +149,25 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The order whose turn asked for that Ready, until another writer begins. Only this order
+    /// again sends a Ready that waits with its pass, with no model (hgl-ai#8155).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_order: Option<String>,
     /// The last passing Ready run by its head, as the author's later turns are shown it
     /// (hgl-ai#7200). The turn that the pass starts runs no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<(String, String)>,
+    /// The run and the build of that pass, by which a later Ready at its head goes out
+    /// (hgl-ai#8155). A journal from before it has `passed` alone, and that text proves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<crate::note_send::Pass>,
     /// The build that the author last asked for before its work was done (hgl-ai#7356).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::run_build::Asked>,
+    /// The results of earlier commits that the author asked for with `run-build --at`, for the
+    /// text of each later Ready (hgl-ai#8521).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<crate::run_build::Shown>,
     /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
@@ -211,9 +223,27 @@ impl WorkRecord {
         kept.map(|(_, text)| text.as_str())
     }
 
+    /// No Ready waits with a pass any more: one went out, or another takes its place. The
+    /// pass stays for a Ready that an author asks for.
+    pub(crate) fn settle_pass(&mut self) {
+        if let Some(pass) = &mut self.pass {
+            pass.unsent = None;
+        }
+    }
+
+    /// The release pass at `head`, for a Ready of a later turn. Its pull request is the one
+    /// that the task has by now.
+    pub(crate) fn pass(&self, head: &str) -> Option<crate::note_send::Pass> {
+        let mut pass = self.pass.clone().filter(|pass| pass.head == head)?;
+        pass.pr = self.pr.or(pass.pr);
+        Some(pass)
+    }
+
     pub fn activate(&mut self, next: Successor) {
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
+        // Its order comes before the one of a Ready that waits.
+        self.ready_order = None;
     }
 
     /// Settle what became of a `prepared` whose answer never came. The bridge saved it where

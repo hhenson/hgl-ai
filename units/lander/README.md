@@ -6,14 +6,16 @@ the open asks and `override` sends an operator's request.
 refused attempts. With `--json` (`cmd.lander.status.v1`) each row has
 `repo`, `members` in landing order and `refused_attempts`. Rows are sorted
 by repository. Individual gates have no row.
-A train that [`figures.red_builds`](docs/trains-red.md#a-red-train) holds back also says what was spent, what the next step takes and the command that goes on. The JSON lacks that until its contract has it (#8013).
+A train that [`figures.red_builds`](docs/trains-red.md#a-red-train) holds back also says what was spent, what the next step takes and the command that goes on. The JSON has it as `held`, which is absent while the train is not held.
 
 A forge without the receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
 
 ## Service
 
-One loop for each repository of the landing settings, beside the kit's service:
+Each repository has its own Tokio task. Up to `figures.repository_rounds`
+rounds run together. Waiting for news uses no place. When EVT is replaced,
+the service cancels and joins the tasks before returning.
 
 1. **Ask.** `req.lander.land` names repository, PR, head and task. It is saved
    under the repository's lease before the reply. A repeat changes nothing.
@@ -66,6 +68,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    gate that began in an earlier life has begun: it keeps its order, also after a restart, and
    `wide.hours` does not hold the later one. A restart finds the retry that the builder took
    by its record, for each target, and repeats that request.
+   A train reads the head, the open state and the hold of each member once more right before
+   its gate is saved. While it builds, a new head or a close ends it and stops its builds. A
+   hold stops none, and ends it only if it is still there when they have ended
+   ([more](docs/trains.md#a-member-that-changes-7897)).
    Work is replaced when its own record or that of the work it
    reuses says so. The entry and the lease are checked again before a request. A standing pass
    at the same head is used again, on the same `main` or on a later one
@@ -88,7 +94,7 @@ One loop for each repository of the landing settings, beside the kit's service:
    announces the value it just committed and rereads the record afterward.
 
    See `take_over` in [builder](../builder/src/service/absent.rs) and
-   `finish` in [its service](../builder/src/service.rs), and `rescue_one` in
+   `finish` in [its service](../builder/src/service/result.rs), and `rescue_one` in
    [tester](../tester/src/service/rescue.rs) and `conclude` and `complete`
    in [its service](../tester/src/service.rs).
 
@@ -96,7 +102,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    A new head confirmed by the receiver stops older gate and Ready work
    even with `gate.stop_on_failure = false`. The lander saves the first
    reason in `doc.lander.cancel.<build>` before sending `req.builder.cancel`
-   and `req.tester.cancel` to the hosts with pending work. A late pass
+   and `req.tester.cancel` to the hosts with pending work. No landing waits for the answer
+   or for the end of that work, as its result is not used (#8493). A host that does not answer
+   is asked again when it gives its next sign of life (`alive.v1`), also by a later lander. A late pass
    cannot start tests. That holds too for a build that the builder is still admitting: `sent` in
    `doc.lander.dispatch` has the ID of each gate build from before its request leaves, also once
    its ask has left, and each without a record is stopped before the new visit is saved (#5798).
@@ -179,14 +187,17 @@ written index nodes. An uncertain write keeps the nodes the head may name.
 also limits startup index checks when the writer keeps replacing the root.
 After either limit the standby can serve. Health reads the last committed
 snapshot during recovery and warns under `writer_decisions` until the marker
-and recovered facts are saved together. The EVT watch and each new landing
-view retry the upgrade.
+and recovered facts are saved together. The EVT watch retries the upgrade.
 New landings wait for the marker.
 
 To upgrade an existing head while the service runs, use
 `hgl-ai-lander upgrade-decisions --host-file FILE` with the lander's credentials.
 It uses the same bounded recovery and exits with an error if still pending.
 Running it again on a marked head leaves the head unchanged.
+
+One writer publishes a snapshot of the head and recent facts. Readers share
+page and index caches and release the cache locks before hub reads. The
+writer retires old index paths after their readers finish.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. No fact is
@@ -195,7 +206,10 @@ moves them into the index, a tree of `doc.lander.evidence.index.<id>` with at mo
 `figures.evidence_index_rows` rows each (default 256): the page of each fact under
 each subject, and what Forge told of each pull request. Each page has the time when its EVT
 was made. A start reads the head's pages and the whole index, and a judgement the parts of
-the index and the pages with a fact of its change. A place that
+the index and the pages with a fact of its change. Facts that name no pull request and no
+issue concern every change, so the newest stay in memory ([how many](docs/settings.md)). A storage
+time that an old page lacks is asked of EVT once in each run, also where EVT no longer has
+the event. A place that
 was never delivered stays missing until `unskip` delivers it ([below](docs/ways-out.md#a-loss)). An `unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can
 `unskip` deliver one whose envelope the kit cannot read: the kit acknowledges that without
 the lander. The copy also keeps the time when the hub made `EVT`, saved before the first
@@ -230,7 +244,7 @@ of another way, line 8 names none. `drop` stands for
 | --- | --- | --- |
 | Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
 | The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
-| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| The designer's read of a change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | [a fresh request and read](docs/review.md#the-designers-read), or `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
 | The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |
@@ -313,6 +327,7 @@ One subject, one page. A change edits the page of its subject.
 - [Sources in v2](docs/sources.md)
 - [Shared trains](docs/trains.md)
 - [Compiling ahead](docs/trains-compile.md)
+- [Checking landing rules](docs/check-rules.md)
 - [A red train](docs/trains-red.md)
 - <a id="an-attempt-that-holds-up-the-others"></a>[Overrides, attempts and merge events that hold up others](docs/ways-out.md),
   with [an attempt that holds up the others](docs/ways-out.md#an-attempt-that-holds-up-the-others)

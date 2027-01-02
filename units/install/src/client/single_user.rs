@@ -94,10 +94,13 @@ fn exactly(mode: u32, wanted: u32) -> bool {
 }
 
 /// [`files::directory`] and [`files::child_dir`] let the bits above 0777 pass.
-fn private(dir: &File) -> Result<()> {
+fn private(dir: &File, at: &Path) -> Result<()> {
+    let mode = dir.metadata()?.mode();
     ensure!(
-        exactly(dir.metadata()?.mode(), 0o700),
-        "is not a private directory (0700, and no bit above it)"
+        exactly(mode, 0o700),
+        "{} is not a private directory (0700, and no bit above it): its mode is {:04o}",
+        at.display(),
+        mode & 0o7777
     );
     Ok(())
 }
@@ -211,7 +214,7 @@ impl Login {
             self.root.display()
         );
         for name in DIRS {
-            files::child_dir(&root, name, true)?;
+            files::child_dir(&root, &self.root.join(name), true)?;
         }
         drop(root);
         let host = self.open()?;
@@ -240,7 +243,7 @@ impl Login {
             self.root.symlink_metadata().is_ok(),
             "no single-user stack is here yet: run install prepare --single-user"
         );
-        let host = Host::open_with(self.root.clone(), true, lock_as)?;
+        let host = Host::open_with(self.root.clone(), true, lock_as, mac::Queues::Checked)?;
         ensure!(
             host.role == Role::Single,
             "{} is no single-user stack",
@@ -258,17 +261,21 @@ impl Login {
         let name = "single-user stack";
         let fix = "run install prepare --single-user. It changes no directory that is there: \
                    give one of yours the mode 0700";
-        let whole = |dir: Result<File>| dir.and_then(|dir| private(&dir).map(|()| dir));
-        let root = match whole(files::directory(&self.root, false)) {
+        let whole = |dir: Result<File>, at: &Path| {
+            let dir = dir?;
+            private(&dir, at).map(|()| dir)
+        };
+        let root = match whole(files::directory(&self.root, false), &self.root) {
             Ok(root) => root,
             Err(e) => {
-                let why = format!("{}: {e}", self.root.display());
+                let why = format!("{}: {e:#}", self.root.display());
                 return vec![Check::fail(name, why, fix)];
             }
         };
         let bad = DIRS.iter().filter_map(|dir| {
-            let e = whole(files::child_dir(&root, dir, false)).err()?;
-            Some(Check::fail(name, format!("{dir}: {e}"), fix))
+            let at = self.root.join(dir);
+            let e = whole(files::child_dir(&root, &at, false), &at).err()?;
+            Some(Check::fail(name, format!("{dir}: {e:#}"), fix))
         });
         let mut out: Vec<_> = bad.collect();
         if out.is_empty() {
@@ -337,9 +344,10 @@ impl Login {
     /// `create` makes it.
     fn log(&self, app: &str, create: bool) -> Result<()> {
         let root = files::directory(&self.root, false)?;
-        let logs = files::child_dir(&root, "logs", false)?;
-        for (name, dir) in [("the stack", &root), ("logs", &logs)] {
-            private(dir).context(name)?;
+        let logs_at = self.root.join("logs");
+        let logs = files::child_dir(&root, &logs_at, false)?;
+        for (name, dir, at) in [("the stack", &root, &self.root), ("logs", &logs, &logs_at)] {
+            private(dir, at).context(name)?;
         }
         let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC;
         flags |= OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -349,16 +357,23 @@ impl Login {
         let name = format!("{app}.log");
         let m = match openat(&logs, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
             Err(rustix::io::Errno::NOENT) if !create => return Ok(()),
-            Err(_) => None,
-            Ok(file) => Some(File::from(file).metadata()?),
+            Err(e) => Err(e),
+            Ok(file) => Ok(File::from(file).metadata()?),
         };
-        ensure!(
-            m.is_some_and(|m| m.is_file()
-                && m.uid() == self.uid
-                && m.nlink() == 1
-                && exactly(m.mode(), 0o600)),
-            "logs/{name} is not a private file (0600) with one name"
-        );
+        let wrong = match &m {
+            Ok(m) => {
+                let found = Found::new(m).file().owner(self.uid);
+                found.one_link().exactly(0o600).wrong()
+            }
+            Err(e) => Some(format!("cannot open it: {e}")),
+        };
+        if let Some(wrong) = wrong {
+            let at = logs_at.join(&name);
+            anyhow::bail!(
+                "{} is not a private file (0600) with one name: {wrong}",
+                at.display()
+            );
+        }
         Ok(())
     }
 
@@ -704,11 +719,11 @@ impl Login {
         let mut out = vec![Check::warn(
             "single-user Mac",
             "every service has your own UID, and Seatbelt alone holds what they run",
-            "use accounts of their own (packaging/v3-macos) on a shared or unattended Mac",
+            "use accounts of their own (units/install/mac) on a shared or unattended Mac",
         )];
         if let Err(e) = self.alone() {
             let fix = "keep one of the two installations";
-            out.push(Check::fail("other installation", e.to_string(), fix));
+            out.push(Check::fail("other installation", format!("{e:#}"), fix));
         }
         out
     }
@@ -721,7 +736,7 @@ impl Login {
             out.push(row);
             if staged && let Err(e) = self.log(app, false) {
                 let fix = "move it away, then run install stop and install apply --single-user";
-                out.push(Check::fail(format!("{app} log"), e.to_string(), fix));
+                out.push(Check::fail(format!("{app} log"), format!("{e:#}"), fix));
             }
             if runs && WORKERS.contains(&app) {
                 let program = host.base.join("services/bin").join(app);
@@ -747,7 +762,11 @@ impl Login {
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     match Login::of(host) {
         Ok(login) => login.rows(sys, host, s),
-        Err(e) => vec![Check::fail("single-user Mac", e.to_string(), "check HOME")],
+        Err(e) => vec![Check::fail(
+            "single-user Mac",
+            format!("{e:#}"),
+            "check HOME",
+        )],
     }
 }
 
@@ -1288,24 +1307,29 @@ pub(super) mod tests {
         let log = stack.login.root.join("logs/bridge.log");
         let own = stack.login.home.join("notes");
         put(&own, "mine", 0o600)?;
-        let refused = || -> Result<()> {
-            stack.refused(&s, "logs/bridge.log is not a private file");
+        let refused = |wrong: &str| -> Result<()> {
+            let said = format!(
+                "{} is not a private file (0600) with one name: {wrong}",
+                log.display()
+            );
+            stack.refused(&s, &said);
             assert!(stack.agents().is_empty());
             let rows = rows_at(&stack, &s)?;
             let row = rows.iter().find(|row| row.name == "bridge log");
-            assert_eq!(row.context("no row")?.level, Level::Fail);
+            let row = row.context("no row")?;
+            assert!(row.level == Level::Fail && row.detail.contains(&said));
             fs::remove_file(&log)?;
             Ok(())
         };
         std::os::unix::fs::symlink(&own, &log)?;
-        refused()?;
+        refused("cannot open it: ")?;
         fs::hard_link(&own, &log)?;
-        refused()?;
+        refused("it has 2 hard links, not 1")?;
         put(&log, "", 0o644)?;
-        refused()?;
+        refused("its mode is 0644, not 0600")?;
         put(&log, "", 0o600)?;
         if keeps(&log, 0o4600)? {
-            refused()?;
+            refused("its mode is 4600, not 0600")?;
         } else {
             fs::remove_file(&log)?;
         }
@@ -1328,7 +1352,9 @@ pub(super) mod tests {
                 }
                 let rows = stack.login.layout();
                 assert!(rows.len() == 1 && rows[0].level == Level::Fail, "{rows:?}");
-                assert!(rows[0].detail.contains("is not a private directory"));
+                let said = &rows[0].detail;
+                assert!(said.contains("is not a private directory"), "{said}");
+                assert!(said.contains("its mode is 1700"), "{said}");
                 assert_eq!(stack.mac.asked(), "");
             }
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;

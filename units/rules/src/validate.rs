@@ -8,7 +8,7 @@ use crate::{
     schedule::ScheduleDef,
     schema,
     screen::{ScreenMode, ScreenRule},
-    standing, store,
+    standing, store, turn_programs,
     usage_dispatch::Policy,
     ways,
 };
@@ -306,18 +306,47 @@ pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
     lines
 }
 
-/// Per-host figures are read by host name. A stored invalid host key can be left
-/// in place or removed. Figures this version does not know are left alone.
+/// What the keys below the host are in a figure that the schema has as a map of maps. The
+/// contracts' schemas have no word for the keys of a map, so the description says it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Below {
+    Repository,
+    Step,
+    Peer,
+}
+
+/// `None` is a figure without such a map, or one whose description does not say. A test
+/// refuses the second.
+pub(crate) fn below_host(shape: &Value) -> Option<Below> {
+    shape["additionalProperties"].get("additionalProperties")?;
+    let says = text(&shape["description"]).to_ascii_lowercase();
+    [
+        ("by host then repository", Below::Repository),
+        ("by host, then step name", Below::Step),
+        ("by host then configured peer", Below::Peer),
+    ]
+    .into_iter()
+    .find_map(|(words, below)| says.contains(words).then_some(below))
+}
+
+/// Per-host figures are read by host name, and those by host and repository by both. A
+/// stored invalid key can be left in place or removed. Figures this version does not know
+/// are left alone.
 fn figure_hosts(section: &str, doc: &Value, old: &Value) -> Result<()> {
-    for (figure, _) in map(&schema::sections()[section]["properties"]) {
+    for (figure, shape) in map(&schema::sections()[section]["properties"]) {
+        let by_repo = below_host(shape) == Some(Below::Repository);
         for (host, v) in map(&doc[section][figure]) {
+            let stored = &old[section][figure][host];
             ensure!(
                 hub::is_host(host) || old[section][figure].get(host) == Some(v),
                 "{section}.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
-            if section == "builder" && figure == "test_slots" {
-                for (repo, _) in map(v) {
-                    ensure!(hub::is_repo(repo), "invalid test_slots repository");
+            if by_repo {
+                for (repo, v) in map(v) {
+                    ensure!(
+                        hub::is_repo(repo) || stored.get(repo) == Some(v),
+                        "invalid repository name in {section}.{figure}"
+                    );
                 }
             }
         }
@@ -412,6 +441,19 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A list that changed names nothing twice, which the schema cannot hold. A stored repeat
+/// blocks no other change.
+fn no_repeat(list: &str, names: &Value, old: &Value) -> Result<()> {
+    if names == old {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    for name in rows(names).map(text) {
+        ensure!(seen.insert(name), "{list} names {name} twice");
+    }
+    Ok(())
+}
+
 /// The words on `repos` and `triage.repos` that the schema cannot hold (hgl-ai#4579). As
 /// with [`changed_rows`], a stored document that breaks one blocks no other change: a
 /// list is checked when it changes, and a pair when either of its lists does.
@@ -420,15 +462,8 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
     let moved = *repos != old["repos"];
     let triage = &doc["triage"]["repos"];
     let triage_moved = *triage != old["triage"]["repos"];
-    for (list, names, changed) in [
-        ("repos", repos, moved),
-        ("triage.repos", triage, triage_moved),
-    ] {
-        let mut seen = BTreeSet::new();
-        for name in rows(names).map(text).filter(|_| changed) {
-            ensure!(seen.insert(name), "{list} names {name} twice");
-        }
-    }
+    no_repeat("repos", repos, &old["repos"])?;
+    no_repeat("triage.repos", triage, &old["triage"]["repos"])?;
     let queue = &doc["queue_priority"];
     // Without `repos` no order is configured, and any name may have priority.
     let queue_checked = repos.is_array() && (moved || *queue != old["queue_priority"]);
@@ -444,6 +479,30 @@ fn repositories(doc: &Value, old: &Value) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The order of the hub store's two shares, which the schema cannot hold (hgl-ai#8418). A
+/// row that is absent has the watcher's default. As with [`changed_rows`], a stored pair in
+/// another order blocks no other change: the pair is checked when either row changes.
+fn hub_store_shares(doc: &Value, old: &Value) -> Result<()> {
+    const FIRST: &str = "hub_store_percent";
+    const CRITICAL: &str = "hub_store_critical_percent";
+    let (limits, stored) = (&doc["stall_limits"], &old["stall_limits"]);
+    if limits[FIRST] == stored[FIRST] && limits[CRITICAL] == stored[CRITICAL] {
+        return Ok(());
+    }
+    let share = |row: &str, default: u64| match limits[row].as_u64() {
+        Some(set) => (set, ""),
+        None => (default, ", the default"),
+    };
+    let (first, first_is) = share(FIRST, 70);
+    let (critical, critical_is) = share(CRITICAL, 90);
+    ensure!(
+        critical > first,
+        "stall_limits.{CRITICAL} ({critical}{critical_is}) must be above \
+         stall_limits.{FIRST} ({first}{first_is})"
+    );
     Ok(())
 }
 
@@ -628,8 +687,15 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     figure_hosts("roles", doc, old)?;
     changed_rows(doc, old)?;
     repositories(doc, old)?;
+    no_repeat(
+        "hosts.order",
+        &doc["hosts"]["order"],
+        &old["hosts"]["order"],
+    )?;
+    hub_store_shares(doc, old)?;
     no_new_fault("deputy", deputy_faults, doc, old)?;
     standing::check(doc, old)?;
+    turn_programs::check(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =

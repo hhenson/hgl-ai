@@ -65,7 +65,7 @@ impl Kind {
 }
 
 /// Whether state has only a part of the text, or none of it (`cut` and `wire_cut`).
-fn partial(text: &Value) -> bool {
+pub(crate) fn partial(text: &Value) -> bool {
     ["cut", "wire_cut"]
         .iter()
         .any(|mark| !text[*mark].is_null())
@@ -89,7 +89,6 @@ pub fn told(kind: Kind, text: &Value, bytes: usize) -> String {
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Wanted {
     /// None for the list of them all.
     name: Option<String>,

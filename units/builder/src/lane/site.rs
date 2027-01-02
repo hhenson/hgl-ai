@@ -170,6 +170,31 @@ impl Lane {
         }
     }
 
+    /// What the checks program at `path` says its version is, if it does. Its exit does not
+    /// matter, here and over SSH: it says so also where a check of its health fails.
+    pub(super) fn installed_version(&self, path: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(script) = &self.cfg.script {
+            let wait = script.health.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+            return fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|health| health["version"].as_str().map(String::from));
+        }
+        if let Some(ssh) = &self.ssh {
+            return ssh.version(path);
+        }
+        let mut command = Command::new(path);
+        command.args(["health", "--json"]);
+        let launcher = self.exec.unit_launcher()?;
+        let out = launcher.unit_output("checks", &[], &mut command).ok()?;
+        let health: Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some(health["version"].as_str()?.to_owned())
+    }
+
     pub(super) fn logs(&self, ws: &Workspace, id: &str, task: bool) -> Result<PathBuf> {
         if task && self.ssh.is_none() {
             Ok(Path::new(&ws.src)

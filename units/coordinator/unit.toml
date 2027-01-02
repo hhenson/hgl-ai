@@ -6,7 +6,7 @@ provides = ["evt.coordinator.decision.v2", "note.assign.v1", "note.review.v2", "
   "req.coordinator.review.v1", "review-answer.v1",
   "req.coordinator.ready-placement.v1", "ready-placement-answer.v1",
   "doc.coordinator.accounts.v1", "note.triage.v1", "note.report.v3", "doc.coordinator.triage.v1", "note.triage.v2", "doc.coordinator.refill.v1",
-  "doc.coordinator.work.v1", "evt.coordinator.alert.v1",
+  "doc.coordinator.work.v1", "doc.coordinator.waiting.v1", "evt.coordinator.alert.v1",
   "doc.coordinator.place.v1", "evt.coordinator.place.v1", "note.place.v1", "req.coordinator.move.v1"]
 consumes = [
   "work-pass.v1",

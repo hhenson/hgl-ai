@@ -1,6 +1,6 @@
 //! Preparation, execution and parsing of an individual recipe step.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::{Options, known::Compared, read_log};
@@ -40,6 +40,9 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The command passed, and an artifact of it was left out. Another run changes nothing.
     pub left_out: bool,
+    /// The `limit` is that of the retry, which left no result: the rest is of the first
+    /// attempt (hgl-ai#8488).
+    pub limit_of_retry: bool,
 }
 
 impl Completion {
@@ -64,14 +67,23 @@ impl Completion {
 
     fn verification_failed(&mut self, check: StepRun) {
         self.unreachable = check.unreachable;
-        self.summary.limit = check.limit.map(String::from);
+        self.retry_limited(check.limit);
         self.summary.status = if check.stopped || check.unreachable {
             StepStatus::Stopped
         } else {
             StepStatus::Fail
         };
-        self.summary.reason =
-            Some("retry refused: tracked inputs changed or could not be verified".into());
+        let why = match check.limit {
+            Some(limit) => format!("retry refused: verification reached its {limit} limit"),
+            None => "retry refused: tracked inputs changed or could not be verified".into(),
+        };
+        self.summary.reason = Some(why);
+    }
+
+    /// Keep the `limit` that left the retry without a result beside that of the first attempt.
+    fn retry_limited(&mut self, limit: Option<&str>) {
+        self.summary.limit = limit.map(String::from);
+        self.limit_of_retry = limit.is_some();
     }
 
     /// Add `why` there is no result of a retry to this result of the first attempt.
@@ -97,6 +109,56 @@ impl Completion {
         }
         self.no_retry("the retry was stopped");
     }
+}
+
+/// Charge what an earlier run of the same row used to its `result`.
+fn add_use(result: &mut StepSummary, earlier: &StepSummary) {
+    result.wall_ms = result.wall_ms.saturating_add(earlier.wall_ms);
+    result.cpu_ms = result
+        .cpu_ms
+        .zip(earlier.cpu_ms)
+        .map(|(a, b)| a.saturating_add(b));
+    // An attempt that was not sampled held no more than its peak.
+    if result.held_bytes.is_some() || earlier.held_bytes.is_some() {
+        let first = earlier.held_bytes.or(earlier.peak_bytes);
+        result.held_bytes = result.held_bytes.or(result.peak_bytes).max(first);
+    }
+    result.peak_bytes = result.peak_bytes.max(earlier.peak_bytes);
+    result.peak_at_us = result.peak_at_us.max(earlier.peak_at_us);
+    // The step's place on the build timeline is its first launch.
+    result.start_offset_ms = earlier.start_offset_ms.or(result.start_offset_ms);
+    // The first run warms the target for the next: report the cache the
+    // step started from, so a cold build stays a miss.
+    result.cache = earlier.cache.clone().or(result.cache.take());
+}
+
+/// Put the log at `log` after the one at `kept`, and leave both at `log`. Returns where
+/// its text starts now, and the length of the whole.
+fn join_logs(kept: &Path, log: &Path) -> std::io::Result<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut all = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(kept)?;
+    let mut before = all.metadata()?.len();
+    if before > 0 {
+        let mut last = [0];
+        all.seek(SeekFrom::End(-1))?;
+        all.read_exact(&mut last)?;
+        if last != *b"\n" {
+            all.write_all(b"\n")?;
+            before += 1;
+        }
+    }
+    // A command that did not start can leave no log.
+    let added = match std::fs::File::open(log) {
+        Ok(mut f) => std::io::copy(&mut f, &mut all)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    drop(all);
+    std::fs::rename(kept, log)?;
+    Ok((before, before + added))
 }
 
 impl StepContext<'_> {
@@ -154,6 +216,9 @@ impl StepContext<'_> {
             ""
         };
         paths.push(("HGL_AI_CHECKS_PROOF_BASE".into(), proof_base.into()));
+        if self.opts.incremental {
+            paths.push(("CARGO_INCREMENTAL".into(), "1".into()));
+        }
         if exec.platform() == crate::build::Platform::Windows {
             paths.extend([
                 ("TEMP".into(), scratch.clone()),
@@ -356,6 +421,35 @@ impl StepContext<'_> {
         }
     }
 
+    /// Run one command of the step and, where it fails, its retry. What an outdated checks
+    /// program finds ends the step as not run (hgl-ai#8350).
+    fn attempt(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        st: StepSummary,
+        cancel: &Cancel,
+        retrying: &mut Option<impl FnOnce()>,
+    ) -> Completion {
+        let mut done = self.attempts(step, spec, st, cancel, retrying);
+        if let Some(why) = self.outdated(step, spec, &done) {
+            done.summary.status = StepStatus::NotRun;
+            let own = done.summary.reason.take();
+            let all: Vec<_> = [Some(why), own].into_iter().flatten().collect();
+            done.summary.reason = Some(all.join("; "));
+        }
+        done
+    }
+
+    /// Run the command once. The log of a built-in check then names the program.
+    fn run_named(&self, step: &Step, spec: &StepSpec, cancel: &Cancel) -> StepRun {
+        let log = self.log(step);
+        let run = self.exec.run_step(self.ws, spec, &log, cancel);
+        self.name_judge(step, &log);
+        run
+    }
+
+    /// Run the step: its command, after the lint that shares its row where there is one.
     pub fn execute(
         &self,
         step: &Step,
@@ -365,10 +459,84 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
+        // The lint and the recipe's command are one row, so they share its one retry.
+        let mut retrying = Some(retrying);
+        let Some(lint) = self
+            .opts
+            .integration_lint
+            .as_ref()
+            .filter(|s| s.name == step.name)
+        else {
+            return self.attempt(step, &spec, st, cancel, &mut retrying);
+        };
+        let mut check = spec.clone();
+        check.cwd.clone_from(&lint.cwd);
+        check.script = lint
+            .run_for(self.exec.platform())
+            .expect("planned lint")
+            .to_owned();
+        check.time = lint.time_limit();
+        let mut row = st.clone();
+        row.time_limit_secs = Some(check.time.as_secs());
+        let mut linted = self.attempt(lint, &check, row, cancel, &mut retrying);
+        let of_lint = |reason: &mut Option<String>| {
+            let why = reason.take().unwrap_or_else(|| "failed".into());
+            *reason = Some(format!("integration lint: {why}"));
+        };
+        if let Some(first) = &mut linted.summary.first_attempt {
+            of_lint(&mut first.reason);
+        }
+        if linted.summary.status != StepStatus::Pass {
+            of_lint(&mut linted.summary.reason);
+            return linted;
+        }
+        // Each command starts STEP.log anew.
+        let log = self.log(step);
+        let kept = self.opts.log_dir.join(format!("{}@lint.log", step.name));
+        let saved = match std::fs::rename(&log, &kept) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                linted.summary.status = StepStatus::NotRun;
+                linted.summary.reason = Some(format!("could not save the lint's log: {e}"));
+                return linted;
+            }
+        };
+        let mut done = self.attempt(step, &spec, st, cancel, &mut retrying);
+        if saved {
+            match join_logs(&kept, &log) {
+                Ok((before, bytes)) => {
+                    done.parsed.follow(linted.parsed, before);
+                    done.summary.log_bytes = bytes;
+                }
+                Err(e) => {
+                    done.summary.status = StepStatus::NotRun;
+                    done.no_retry(&format!("could not keep the lint's log: {e}"));
+                }
+            }
+        }
+        add_use(&mut done.summary, &linted.summary);
+        if let Some(first) = linted.summary.first_attempt {
+            done.summary.first_attempt = Some(first);
+            done.summary.flaky = done.summary.status == StepStatus::Pass;
+        }
+        done
+    }
+
+    /// The attempts of one command. A failure takes the step's retry, where `retrying`
+    /// still holds it.
+    fn attempts(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        st: StepSummary,
+        cancel: &Cancel,
+        retrying: &mut Option<impl FnOnce()>,
+    ) -> Completion {
         let build_stopped = || self.build_stop.is_cancelled();
         let mut versions = BTreeSet::new();
-        let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
-        let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
+        let run = self.run_named(step, spec, cancel);
+        let mut first = self.finish(step, spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
             || first.left_out
@@ -379,17 +547,20 @@ impl StepContext<'_> {
         // The comparison with main, the verification and the second execution share a fresh
         // attempt budget.
         let started = Instant::now();
-        let compared = self.of_main(step, &spec, first.summary.exit, cancel);
+        let compared = self.of_main(step, spec, first.summary.exit, cancel);
         let known = matches!(compared, Compared::Fails);
         if first.settled(compared) {
             return first;
         }
+        let Some(retrying) = retrying.take() else {
+            return first;
+        };
         retrying();
         if cancel.is_cancelled() {
             first.no_retry("the retry was stopped");
             return first;
         }
-        if let Err(check) = self.verify_retry(&spec, cancel, started) {
+        if let Err(check) = self.verify_retry(spec, cancel, started) {
             if check.stopped && !check.unreachable {
                 first.retry_stopped(build_stopped());
             } else if check.unreachable && check.launched.is_none() {
@@ -422,8 +593,7 @@ impl StepContext<'_> {
                 ..Default::default()
             }
         } else {
-            self.exec
-                .run_step(self.ws, &retry_spec, &self.log(step), cancel)
+            self.run_named(step, &retry_spec, cancel)
         };
         let lost = run.unreachable && run.launched.is_none();
         let refused = run
@@ -443,15 +613,17 @@ impl StepContext<'_> {
             if !saved {
                 let _ = std::fs::remove_file(self.log(step));
             }
-            let result = &mut first.summary;
-            result.limit = run.limit.map(String::from);
+            first.retry_limited(run.limit);
             if lost {
                 first.retry_lost(run.error.as_deref());
             } else if stopped {
+                let result = &mut first.summary;
                 result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
                 first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
                 first.no_retry(&format!("the retry could not start: {error}"));
+            } else if let Some(limit) = run.limit {
+                first.no_retry(&format!("the retry reached its {limit} limit"));
             }
             return first;
         }
@@ -469,6 +641,7 @@ impl StepContext<'_> {
                     parsed: first.parsed,
                     unreachable: run.unreachable,
                     left_out: false,
+                    limit_of_retry: false,
                 };
             }
             for path in &mut failed.artifacts {
@@ -482,12 +655,12 @@ impl StepContext<'_> {
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
             exit: failed.exit,
-            reason: failed.reason,
+            reason: failed.reason.take(),
             wall_ms: failed.wall_ms,
             log_bytes: failed.log_bytes,
             errors: first.parsed.errors.len() as u64,
             warnings: first.parsed.warnings.len() as u64,
-            artifacts: failed.artifacts,
+            artifacts: std::mem::take(&mut failed.artifacts),
         }));
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
         done.summary.flaky = done.summary.status == StepStatus::Pass;
@@ -499,24 +672,7 @@ impl StepContext<'_> {
             let compared = self.of_main(step, &rest, done.summary.exit, cancel);
             done.settled(compared);
         }
-        let result = &mut done.summary;
-        result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
-        result.cpu_ms = result
-            .cpu_ms
-            .zip(failed.cpu_ms)
-            .map(|(a, b)| a.saturating_add(b));
-        // An attempt that was not sampled held no more than its peak.
-        if result.held_bytes.is_some() || failed.held_bytes.is_some() {
-            let first = failed.held_bytes.or(failed.peak_bytes);
-            result.held_bytes = result.held_bytes.or(result.peak_bytes).max(first);
-        }
-        result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
-        result.peak_at_us = result.peak_at_us.max(failed.peak_at_us);
-        // The step's place on the build timeline is its first launch.
-        result.start_offset_ms = failed.start_offset_ms.or(result.start_offset_ms);
-        // The first attempt warms the target for the retry: report the cache the
-        // step started from, so a cold build stays a miss.
-        result.cache = failed.cache.or(result.cache.take());
+        add_use(&mut done.summary, &failed);
         done
     }
 
@@ -531,7 +687,6 @@ impl StepContext<'_> {
     ) -> Completion {
         let exec = self.exec;
         let ws = self.ws;
-        let log_dir = &self.opts.log_dir;
         let log = self.log(step);
         st.start_offset_ms = r
             .launched
@@ -548,6 +703,7 @@ impl StepContext<'_> {
                 parsed: Parsed::default(),
                 unreachable: true,
                 left_out: false,
+                limit_of_retry: false,
             };
         }
         st.exit = r.exit;
@@ -590,68 +746,15 @@ impl StepContext<'_> {
             _ => None,
         };
         // Artifacts, then the parse (which may read XML reports among them).
-        let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut left_out = false;
-        if !step.artifacts.is_empty() {
-            let dest = log_dir.join("artifacts").join(&step.name);
-            let mut spent = crate::exec::Spent::default();
-            let mut all = crate::exec::Collected::default();
-            let limit = self.opts.artifact_limit.get();
-            let mut tries = crate::exec::Tries::new(self.opts.waits.clone());
-            let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
-                let target = crate::exec::ArtifactTarget {
-                    dir: &dest,
-                    kept,
-                    spent: &mut spent,
-                    seen,
-                    limit,
-                    again: &mut tries,
-                };
-                let got = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
-                all.also(got.left_out, got.lost);
-                let named = got.files.into_iter().map(|p| {
-                    let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
-                    (rel, p)
-                });
-                named.collect::<Vec<_>>()
-            };
-            // What this attempt wrote. Only that can hold its test results.
-            let earlier = versions.clone();
-            let mut kept = Vec::new();
-            for (rel, p) in collect(versions, &[]) {
-                if rel.ends_with(".xml") {
-                    reports.push((rel.clone(), read_log(&p)));
-                }
-                st.artifacts.push(rel);
-                kept.push(p);
-            }
-            // What the first attempt wrote and a retry left as it was is still
-            // the step's artifact, for the pack. A new file of its name goes first.
-            if !earlier.is_empty() {
-                let mut written = versions.difference(&earlier).cloned().collect();
-                let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
-                st.artifacts.extend(left);
-            }
-            // The next unit to need the file could not tell why it is not there. A step
-            // that has failed says so too, beside its own reason.
-            let (why, fault) = (all.why(), all.fault());
-            if (why.is_some() || fault.is_some())
-                && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
-            {
-                if st.status == StepStatus::Pass {
-                    left_out = why.is_some();
-                    // A fault of the host alone is no verdict on the change.
-                    st.status = if left_out {
-                        StepStatus::Fail
-                    } else {
-                        StepStatus::NotRun
-                    };
-                }
-                let own = st.reason.take();
-                let all = [own, why, fault.map(|fault| fault.0)];
-                st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
-            }
-        }
+        let (reports, left_out) = collect_artifacts(
+            exec,
+            ws,
+            (step, &spec.env),
+            self.opts,
+            cancel,
+            versions,
+            &mut st,
+        );
         let bytes = read_log(&log);
         if step.parser == crate::ParserKind::Cargo && st.status == StepStatus::Pass {
             st.cargo_pack_empty = std::fs::metadata(&log)
@@ -717,6 +820,92 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
             left_out,
+            limit_of_retry: false,
         }
     }
+}
+
+pub(crate) fn collect_artifacts(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    (step, env): (&Step, &[(String, String)]),
+    opts: &Options,
+    cancel: &Cancel,
+    versions: &mut BTreeSet<(PathBuf, String)>,
+    st: &mut StepSummary,
+) -> (Vec<(String, Vec<u8>)>, bool) {
+    let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut left_out = false;
+    if step.artifacts.is_empty() {
+        return (reports, left_out);
+    }
+    let log_dir = &opts.log_dir;
+    let dest = log_dir.join("artifacts").join(&step.name);
+    let below = match opts.artifact_paths {
+        true => vec![
+            format!("{}/{}", ws.src, step.cwd),
+            ws.build.clone(),
+            ws.src.clone(),
+        ],
+        false => Vec::new(),
+    };
+    let mut spent = crate::exec::Spent::default();
+    let mut all = crate::exec::Collected::default();
+    let limit = opts.artifact_limit.get();
+    let mut tries = crate::exec::Tries::new(opts.waits.clone());
+    let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
+        let target = crate::exec::ArtifactTarget {
+            dir: &dest,
+            below: &below,
+            kept,
+            spent: &mut spent,
+            seen,
+            limit,
+            again: &mut tries,
+        };
+        let got = exec.collect(ws, &step.cwd, &step.artifacts, env, target, cancel);
+        all.also(got.left_out, got.lost);
+        let named = got.files.into_iter().map(|p| {
+            let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
+            (rel, p)
+        });
+        named.collect::<Vec<_>>()
+    };
+    // What this attempt wrote. Only that can hold its test results.
+    let earlier = versions.clone();
+    let mut kept = Vec::new();
+    for (rel, p) in collect(versions, &[]) {
+        if rel.ends_with(".xml") {
+            reports.push((rel.clone(), read_log(&p)));
+        }
+        st.artifacts.push(rel);
+        kept.push(p);
+    }
+    // What the first attempt wrote and a retry left as it was is still
+    // the step's artifact, for the pack. A new file of its name goes first.
+    if !earlier.is_empty() {
+        let mut written = versions.difference(&earlier).cloned().collect();
+        let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
+        st.artifacts.extend(left);
+    }
+    // The next unit to need the file could not tell why it is not there. A step
+    // that has failed says so too, beside its own reason.
+    let (why, fault) = (all.why(), all.fault());
+    if (why.is_some() || fault.is_some())
+        && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+    {
+        if st.status == StepStatus::Pass {
+            left_out = why.is_some();
+            // A fault of the host alone is no verdict on the change.
+            st.status = if left_out {
+                StepStatus::Fail
+            } else {
+                StepStatus::NotRun
+            };
+        }
+        let own = st.reason.take();
+        let all = [own, why, fault.map(|fault| fault.0)];
+        st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
+    }
+    (reports, left_out)
 }

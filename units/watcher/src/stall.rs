@@ -63,14 +63,11 @@ impl Stall {
     }
 }
 
-/// Choose the version by kind, including for events recovered from the outbox.
-pub(crate) fn contract(body: &Value) -> (&'static str, u32) {
-    match body["kind"].as_str() {
-        Some("turns_at_limit") => ("evt.watcher.stall.v6", 6),
-        Some("reader_stopped") => ("evt.watcher.stall.v4", 4),
-        _ => ("evt.watcher.stall.v2", 2),
-    }
-}
+/// The contract of every stall that the watcher writes, whatever its kind, also of one
+/// that an earlier version left in the outbox.
+pub(crate) const CONTRACT: &str = "evt.watcher.stall.v6";
+/// The version of [`CONTRACT`].
+pub(crate) const VERSION: u32 = 6;
 
 /// The `limit` object on a stall event body.
 pub fn limit_secs(name: &str, limit: TimeDelta) -> Value {

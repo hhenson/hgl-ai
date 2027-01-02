@@ -39,6 +39,8 @@ then one `forward` decision with the rule `contract-read` that names the note.
 The request is saved first, so a lost answer to either repeats neither. A new
 head or another pull request gets a new request, and what came of the old one
 counts no more. A change of the policy keeps the request.
+If another push of the same commit puts a completed read outside the lander's
+visit, a repeated Ready keeps the old request. Use the [operator's read step](operator.md#ask-the-designer-again).
 
 The read holds by two events of one bridge that is not revoked:
 
@@ -64,6 +66,12 @@ Each `escalate` has the rule `contract-read` and goes out once the last review i
 due. The request asks the designer to begin with `could not read` (or `cannot
 read`) where that is so. The names of the runtime and the role can stand before it.
 Any other `blocked` asks for edits.
+
+One task, designer turn and reason give one escalation, whatever rules revision
+reads them. A task with a hold label gets no new one until another designer turn
+ends. If the refusal still stands when the hold goes, it is told once more. What was
+told stays in the row (`routing.read_alerts`), also when another order takes the
+place in the review's slot or the rules name another controller.
 
 The edits go to the author as findings do (#6151, ["Send-backs"](sendbacks.md#send-backs)), with the rule
 `contract-read`, or `receipt-findings` where review findings or an architect's

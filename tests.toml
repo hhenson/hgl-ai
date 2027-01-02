@@ -1,9 +1,11 @@
 repo = "hgl-ai"
 unit = "repository"
 
+# `paths` is that of the step `compile` of recipe.toml, which makes the program.
 [[step]]
 name = "tiers"
 run.default = "tests/hgl_ai_checks tiers::"
 run.windows = "./tests/hgl_ai_checks.exe tiers::"
 parser = "cargo"
+paths = ["rust-toolchain.toml", "contracts/**", "kit/**", "units/checks/**"]
 time = "10m"

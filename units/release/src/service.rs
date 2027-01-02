@@ -1,27 +1,31 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
-//! `unskip`, and with the unit's own `base` and `review-renew`; `req.release.run`; and the events that start a run or
+//! `unskip`, and with the unit's own ways; `req.release.run`; and the events that start a run or
 //! move one on, or start the sync and the intake. An event of a landing or a review is kept, and one of a
 //! build, a test run or an issue makes the runs be looked at. The runs themselves are
 //! [`Preparer`]'s, the sync is [`Syncer`]'s and what comes in from GitHub is [`Intake`]'s, and all
 //! go on beside the messages.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Time, Unit,
+    Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Unit,
     clock::parse_stamp,
     hub::{self, Revision},
     way::{Changed, Check, Override, WayOutcome},
 };
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 use crate::{
     ask::is_unit,
     installed::Installed,
     intake::Intake,
     list::{self, List},
-    prepare::{Act, Asked, Preparer, Started, Word},
+    prepare::{Act, Asked, Preparer, Started, Waiver, Word},
     proof,
     redact::line,
     reviews::Renew,
@@ -35,17 +39,76 @@ const TICK: &str = "release-prepare";
 /// The tick that syncs GitHub with the forge, and takes in what the public opened there.
 const SYNC_TICK: &str = "github-sync";
 
-struct Release {
+struct PendingTask<T> {
+    id: String,
+    handle: tokio::task::JoinHandle<()>,
+    done: oneshot::Receiver<T>,
+}
+
+type PrepareDone = Result<Started, String>;
+type BaseDone = Result<Result<(), String>, String>;
+
+pub struct Release {
     preparer: Arc<Preparer>,
     syncer: Arc<Syncer>,
     intake: Arc<Intake>,
     installed: Installed,
-    drives: [tokio::task::JoinHandle<()>; 3],
+    drives: Vec<tokio::task::JoinHandle<()>>,
+    /// In-flight `prepare` requests whose forge/GitHub reads run off the serial handler, one per
+    /// repository. Completed outcomes are persisted in `doc.release.started.ID`.
+    prepares: Mutex<BTreeMap<String, PendingTask<PrepareDone>>>,
+    /// `prepare` request ids deferred by `request` for `answer_or_later` to give back.
+    deferred: Mutex<BTreeSet<String>>,
+    /// In-flight `override base` requests whose forge/GitHub reads run off the serial handler,
+    /// one per repository. Completed outcomes are persisted in `doc.release.base.REPO`.
+    bases: Mutex<BTreeMap<String, PendingTask<BaseDone>>>,
+}
+
+impl Release {
+    /// Construct the service's [`Unit`] without starting its background drives.
+    pub fn unit(preparer: Preparer, syncer: Syncer, intake: Intake, installed: Installed) -> Self {
+        let (syncer, intake) = (Arc::new(syncer), Arc::new(intake));
+        let preparer = Arc::new(preparer.beside(syncer.clone()));
+        Self {
+            preparer,
+            syncer,
+            intake,
+            installed,
+            drives: Vec::new(),
+            prepares: Mutex::default(),
+            deferred: Mutex::default(),
+            bases: Mutex::default(),
+        }
+    }
+
+    /// Whether a background `prepare` task is currently registered for `repo`.
+    pub fn has_pending_prepare(&self, repo: &str) -> bool {
+        self.prepares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(repo)
+    }
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
         self.drives.iter().for_each(tokio::task::JoinHandle::abort);
+        for task in self
+            .prepares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            task.handle.abort();
+        }
+        for task in self
+            .bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            task.handle.abort();
+        }
     }
 }
 
@@ -62,12 +125,205 @@ pub fn check(list: &Result<List>) -> Check {
     }
 }
 
-/// What could not be started is tried again while the message counts. After that it is in
-/// `health`, and the next tick tries it.
-fn tried(failed: Vec<String>, now: Time, until: Option<Time>) -> Handled {
-    match failed.is_empty() || until.is_none_or(|until| now >= until) {
-        true => Handled::Done,
-        false => Handled::Stuck(failed.join("; ")),
+fn prepare_reply(started: Started) -> Reply {
+    match started {
+        Started::Yes => Reply::accepted(),
+        Started::No(why) => Reply::refused(line(&why)),
+    }
+}
+
+impl Release {
+    /// Handle `req.release.run` (`prepare`) without awaiting forge or GitHub reads on the serial
+    /// handler. Outcomes are persisted in `doc.release.started.ID`; fast checks settle at once,
+    /// while external reads run in a per-repository background task and `answer_or_later` defers
+    /// the delivery until the outcome is ready. Unresolved hub errors defer so redelivery retries
+    /// from the durable state rather than sending a premature refusal.
+    async fn prepare_request(&self, msg: &Message, repo: &str, version: Option<&str>) -> Reply {
+        if msg.env.reply.is_none() {
+            return Reply::refused("prepare needs a reply address");
+        }
+        let id = &msg.env.id;
+        let defer = || {
+            self.deferred
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone());
+            Reply::accepted()
+        };
+        match self.preparer.started_decided(repo, id).await {
+            Ok(Some(started)) => {
+                let mut prepares = self.prepares.lock().unwrap_or_else(PoisonError::into_inner);
+                if prepares.get(repo).is_some_and(|task| task.id == *id) {
+                    prepares.remove(repo);
+                }
+                return prepare_reply(started);
+            }
+            Err(e) => {
+                tracing::warn!(%id, why = %line(&format!("{e:#}")), "prepare replay check deferred");
+                return defer();
+            }
+            Ok(None) => {}
+        }
+        {
+            let mut prepares = self.prepares.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(task) = prepares.get_mut(repo) {
+                if task.id == *id {
+                    match task.done.try_recv() {
+                        Ok(Ok(started)) => {
+                            prepares.remove(repo);
+                            return prepare_reply(started);
+                        }
+                        Ok(Err(why)) => {
+                            prepares.remove(repo);
+                            tracing::warn!(%id, %why, "prepare task deferred on hub error");
+                        }
+                        Err(TryRecvError::Empty) => return defer(),
+                        Err(TryRecvError::Closed) => {
+                            prepares.remove(repo);
+                            tracing::warn!(%id, "prepare task ended without a result");
+                        }
+                    }
+                } else {
+                    match task.done.try_recv() {
+                        Ok(_) | Err(TryRecvError::Closed) => {
+                            // The other request persisted its own decision before finishing.
+                            prepares.remove(repo);
+                        }
+                        Err(TryRecvError::Empty) => return defer(),
+                    }
+                }
+            }
+        }
+        match self.preparer.prepare_fast(repo, id).await {
+            Ok(Some(started)) => return prepare_reply(started),
+            Err(e) => {
+                tracing::warn!(%id, why = %line(&format!("{e:#}")), "prepare pre-check deferred");
+                return defer();
+            }
+            Ok(None) => {}
+        }
+        let (tx, rx) = oneshot::channel();
+        let (preparer, repo_owned, id_owned, version_owned) = (
+            self.preparer.clone(),
+            repo.to_owned(),
+            id.clone(),
+            version.map(str::to_owned),
+        );
+        let handle = tokio::spawn(async move {
+            let result = preparer
+                .start_request(&repo_owned, &id_owned, version_owned.as_deref())
+                .await
+                .map_err(|e| line(&format!("{e:#}")));
+            let _ = tx.send(result);
+        });
+        let task = PendingTask {
+            id: id.clone(),
+            handle,
+            done: rx,
+        };
+        self.prepares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repo.to_owned(), task);
+        defer()
+    }
+
+    /// Handle `override base` without awaiting forge or GitHub reads on the serial handler.
+    /// Already-decided requests and fast refusals settle at once; external reads run in a
+    /// background task while `way_or_later` returns `None` until the outcome is written.
+    async fn base_way(&self, req: &Message, word: &Word<'_>) -> Option<WayOutcome> {
+        let refused = |why: &str| Some(WayOutcome::Refused(line(why)));
+        let later = |why: &str| {
+            tracing::warn!(id = %req.env.id, %why, "tried again");
+            None
+        };
+        let repo = word.repo;
+        match self.preparer.base_decided(repo, word.id).await {
+            Ok(Some(outcome)) => {
+                let mut bases = self.bases.lock().unwrap_or_else(PoisonError::into_inner);
+                if bases.get(repo).is_some_and(|task| task.id == word.id) {
+                    bases.remove(repo);
+                }
+                return Some(match outcome {
+                    Ok(()) => WayOutcome::Done(Changed::default()),
+                    Err(why) => WayOutcome::Refused(line(&why)),
+                });
+            }
+            Err(e) => return later(&line(&format!("{e:#}"))),
+            Ok(None) => {}
+        }
+        {
+            let mut bases = self.bases.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(task) = bases.get_mut(repo) {
+                if task.id == word.id {
+                    match task.done.try_recv() {
+                        Ok(Ok(Ok(()))) => {
+                            bases.remove(repo);
+                            return Some(WayOutcome::Done(Changed::default()));
+                        }
+                        Ok(Ok(Err(why))) => {
+                            bases.remove(repo);
+                            return refused(&why);
+                        }
+                        Ok(Err(why)) => {
+                            bases.remove(repo);
+                            tracing::warn!(id = %req.env.id, %why, "tried again");
+                        }
+                        Err(TryRecvError::Closed) => {
+                            bases.remove(repo);
+                            tracing::warn!(id = %req.env.id, "base task ended without a result");
+                        }
+                        Err(TryRecvError::Empty) => return None,
+                    }
+                } else {
+                    match task.done.try_recv() {
+                        Ok(_) | Err(TryRecvError::Closed) => {
+                            bases.remove(repo);
+                        }
+                        Err(TryRecvError::Empty) => return None,
+                    }
+                }
+            }
+        }
+        match self.preparer.base_fast(word).await {
+            Ok(Some(Ok(()))) => return Some(WayOutcome::Done(Changed::default())),
+            Ok(Some(Err(why))) => return refused(&why),
+            Err(e) => return later(&line(&format!("{e:#}"))),
+            Ok(None) => {}
+        }
+        let (tx, rx) = oneshot::channel();
+        let (preparer, id, seq, repo_owned, commit, tag) = (
+            self.preparer.clone(),
+            word.id.to_owned(),
+            word.seq,
+            repo.to_owned(),
+            word.commit.to_owned(),
+            word.tag.to_owned(),
+        );
+        let handle = tokio::spawn(async move {
+            let owned = Word {
+                id: &id,
+                seq,
+                repo: &repo_owned,
+                commit: &commit,
+                tag: &tag,
+            };
+            let res = preparer
+                .base(&owned)
+                .await
+                .map_err(|e| line(&format!("{e:#}")));
+            let _ = tx.send(res);
+        });
+        let task = PendingTask {
+            id: word.id.to_owned(),
+            handle,
+            done: rx,
+        };
+        self.bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repo.to_owned(), task);
+        None
     }
 }
 
@@ -118,9 +374,8 @@ impl Unit for Release {
                 }
                 match msg.body["schedule"].as_str() {
                     Some(TICK) => {
-                        let failed = self.preparer.start_due(&env.id).await;
-                        self.preparer.wake();
-                        tried(failed, now, until)
+                        let until = until.expect("checked above");
+                        kept(self.preparer.ask_due(&env.id, until).await, &env.id)
                     }
                     // Done beside the messages. A stop of the service before its end loses
                     // nothing: the next start does both.
@@ -167,9 +422,12 @@ impl Unit for Release {
                     return Handled::Done;
                 };
                 let until = env.time + self.preparer.figures().retry_for;
-                let failed = self.preparer.start_after(repo, &env.id, env.time).await;
-                self.preparer.wake();
-                tried(failed, now, Some(until))
+                kept(
+                    self.preparer
+                        .ask_after(repo, &env.id, env.time, until)
+                        .await,
+                    &env.id,
+                )
             }
             _ => refused("it is not read here"),
         }
@@ -209,19 +467,7 @@ impl Unit for Release {
             };
         }
         match word("action") {
-            Some("prepare") => {
-                let started = self.preparer.start(repo, &msg.env.id, word("version"));
-                match started.await {
-                    Ok(Started::Yes) => Reply::accepted(),
-                    Ok(Started::No(why)) => Reply::refused(line(&why)),
-                    Err(e) => {
-                        let why = line(&format!("{e:#}"));
-                        Reply::refused(format!(
-                            "{why}. Ask again, unless `hgl-ai release status` shows the run."
-                        ))
-                    }
-                }
-            }
+            Some("prepare") => self.prepare_request(msg, repo, word("version")).await,
             // Both ways, each where its settings name the repository.
             Some("sync") => match (self.syncer.ask(repo), self.intake.ask(repo)) {
                 (Err(why), false) => Reply::refused(line(&why)),
@@ -229,6 +475,18 @@ impl Unit for Release {
             },
             _ => Reply::refused("the action is not known here"),
         }
+    }
+
+    async fn answer_or_later(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> hub::Result<bool> {
+        if self
+            .deferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&msg.env.id)
+        {
+            return Ok(false);
+        }
+        self.answer(ctx, msg, reply).await.map(|()| true)
     }
 
     async fn way_or_later(&self, _ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
@@ -243,6 +501,21 @@ impl Unit for Release {
             tracing::warn!(id = %req.env.id, why = %line(&format!("{e:#}")), "tried again");
             None
         };
+        let waiver = match ov.way.as_str() {
+            way::PUBLISH => Some(Waiver::Publish(word("head"))),
+            way::SETTLE => Some(Waiver::Settle {
+                step: word("step"),
+                run: item["id"].as_str(),
+            }),
+            _ => None,
+        };
+        if let Some(waiver) = waiver {
+            return match self.preparer.waive(&req.env.id, word("repo"), waiver).await {
+                Ok(Ok(changed)) => Some(WayOutcome::Done(changed)),
+                Ok(Err(why)) => refused(&why),
+                Err(e) => later(e),
+            };
+        }
         if ov.way == way::RENEW {
             let asked = Renew {
                 id: &req.env.id,
@@ -270,11 +543,7 @@ impl Unit for Release {
             commit: word("head"),
             tag: word("tag"),
         };
-        match self.preparer.base(&said).await {
-            Ok(Ok(())) => Some(WayOutcome::Done(Changed::default())),
-            Ok(Err(why)) => refused(&why),
-            Err(e) => later(e),
-        }
+        self.base_way(req, &said).await
     }
 }
 
@@ -286,20 +555,13 @@ pub async fn start(
     intake: Intake,
     installed: Installed,
 ) -> hub::Result<Running> {
-    let (syncer, intake) = (Arc::new(syncer), Arc::new(intake));
-    let preparer = Arc::new(preparer.beside(syncer.clone()));
-    let drives = [
-        tokio::spawn(preparer.clone().drive()),
-        tokio::spawn(syncer.clone().drive()),
-        tokio::spawn(intake.clone().drive()),
+    let mut unit = Release::unit(preparer, syncer, intake, installed);
+    unit.drives = vec![
+        tokio::spawn(unit.preparer.clone().drive()),
+        tokio::spawn(unit.preparer.clone().drive_starts()),
+        tokio::spawn(unit.syncer.clone().drive()),
+        tokio::spawn(unit.intake.clone().drive()),
     ];
-    let unit = Release {
-        preparer,
-        syncer,
-        intake,
-        installed,
-        drives,
-    };
     Service::new("release", env!("CARGO_PKG_VERSION"), hub)
         .consume(&[
             "evt.scheduler.tick",
@@ -314,7 +576,7 @@ pub async fn start(
             "evt.tester.verdict",
             "evt.tester.not_run",
         ])
-        .ways(&[way::BASE, way::RENEW])
+        .ways(&[way::BASE, way::RENEW, way::PUBLISH, way::SETTLE])
         .override_versions(&way::READS)
         .start(unit)
         .await

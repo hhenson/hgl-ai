@@ -109,6 +109,20 @@ fn ended(note: &Message, seq: u64) -> Message {
     m
 }
 
+async fn hold_label(p: &Player, ctx: &Ctx, seq: u64, held: bool) {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
+    m.env.id = format!("hold-{seq}");
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body["number"] = json!(12);
+    let names = m.body["names"].as_array_mut().unwrap();
+    names.retain(|name| name != "hold");
+    if held {
+        names.push(json!("hold"));
+    }
+    fold(p, &m).await;
+    give(ctx, &m).await;
+}
+
 fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
     assert_eq!(p.check_published(unit), Vec::<String>::new());
 }
@@ -147,7 +161,7 @@ async fn fold_live_keeps_initial_limits_across_refresh() {
         let host = file.clone();
         let loading = during(
             &ctx,
-            |key, value| key == "doc.coordinator.pool" && value.is_null(),
+            |key, value| key == POOL && value.is_null(),
             Box::pin(async move {
                 host.set("round_evidence_bytes = 64\nescalation_bytes = 64");
                 live.tuning.refresh();
@@ -157,8 +171,7 @@ async fn fold_live_keeps_initial_limits_across_refresh() {
         assert_eq!(d.tuning.get().round_evidence_bytes, 64);
         assert_eq!(d.handle(&ctx, next).await, Handled::Done);
 
-        let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-        let row = &pool.unwrap().value["row"];
+        let row = row::saved(&ctx).await;
         let evidence = &row["proofs"]["seen"][review.env.id.as_str()]["evidence"];
         let objection = &row["routing"]["read"]["objection"]["text"];
         let lengths = (
@@ -411,6 +424,252 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         assert!(answering.findings().is_empty());
         keeps_contracts(&mut p, &unit);
     }
+}
+
+#[tokio::test]
+async fn a_failed_read_escalates_once_per_turn_and_once_when_a_hold_ends() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["lander"]["hold_labels"] = json!({"demo":["hold"]});
+    })
+    .await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    let mut first = ended(&note, 41);
+    first.body["phase"] = json!("failed");
+    first.body["outcome"] = json!("failed");
+    first.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &first).await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(42)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    hold_label(&p, &ctx, 43, true).await;
+    for seq in 44..=46 {
+        revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(reasons(&p, "contract-read").len(), 1);
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+    }
+    let mut second = ended(&note, 47);
+    second.body["phase"] = json!("failed");
+    second.body["outcome"] = json!("failed");
+    second.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &second).await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(48)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 2);
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+
+    hold_label(&p, &ctx, 49, false).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert_eq!(all(&p, "note.escalate").len(), 3);
+    give(&ctx, &changed(50)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_sent_read_alert_keeps_its_cause_across_upgrade_controller_and_slot_changes() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    let mut end = ended(&note, 41);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &end).await;
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    row::edit(&p, |row| {
+        row["routing"]["review"]["intent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cause");
+        row["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("read_alerts");
+    })
+    .await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(42)).await;
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    for (seq, name) in [(43, "controller-2"), (44, "controller")] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for seat in r["seat"].as_array_mut().unwrap() {
+                if seat["role"] == "controller" {
+                    seat["name"] = json!(name);
+                }
+            }
+        })
+        .await;
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+    }
+
+    row::edit(&p, |row| row["routing"]["review"] = Value::Null).await;
+    revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    give(&ctx, &changed(45)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_read_alert_that_had_no_controller_is_told_once_there_is_one() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    let mut seat = Value::Null;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let seats = r["seat"].as_array_mut().unwrap();
+        let at = seats.iter().position(|s| s["role"] == "controller");
+        seat = seats.remove(at.unwrap());
+    })
+    .await;
+    let mut end = ended(&note, 41);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &end).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    assert!(all(&p, "note.escalate").is_empty());
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["seat"].as_array_mut().unwrap().push(seat);
+    })
+    .await;
+    for seq in [42, 43] {
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    }
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The designer's turn on this request fails.
+fn failed(note: &Message, seq: u64) -> Message {
+    let mut end = ended(note, seq);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    end
+}
+
+#[tokio::test]
+async fn the_end_of_a_hold_repeats_only_the_reason_that_stands() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &failed(&note, 41)).await;
+    let drop_designer = async || {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let seats = r["seat"].as_array_mut().unwrap();
+            seats.retain(|s| s["role"] != "designer");
+        })
+        .await;
+    };
+    drop_designer().await;
+    give(&ctx, &changed(42)).await;
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].contains("turn ended failed"), "{shown:?}");
+    assert!(shown[1].contains("no single designer"), "{shown:?}");
+
+    hold_label(&p, &ctx, 43, true).await;
+    seat_designer(&p).await;
+    give(&ctx, &changed(44)).await;
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+    hold_label(&p, &ctx, 45, false).await;
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert!(shown[2].contains("turn ended failed"), "{shown:?}");
+
+    // Both are known now, whichever the rules give.
+    drop_designer().await;
+    give(&ctx, &changed(46)).await;
+    seat_designer(&p).await;
+    give(&ctx, &changed(47)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert_eq!(all(&p, "note.escalate").len(), 3);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_read_alert_that_is_out_without_its_checkpoint_goes_to_no_other_controller() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &failed(&note, 41)).await;
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+    // The coordinator stopped between the note and the save.
+    row::edit(&p, |row| {
+        row["routing"]["review"]["sent"] = json!(false);
+        let routing = row["routing"].as_object_mut().unwrap();
+        routing.remove("read_alerts").unwrap();
+    })
+    .await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        change_controllers(r, "renamed")
+    })
+    .await;
+    for seq in [42, 43] {
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(reasons(&p, "contract-read").len(), 1);
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+    }
+    assert_eq!(row::saved(&ctx).await["routing"]["review"]["sent"], true);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn hold_release_supersedes_an_escalation_whose_note_was_pending() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["lander"]["hold_labels"] = json!({"demo":["hold"]});
+    })
+    .await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    hold_label(&p, &ctx, 41, true).await;
+    let mut end = ended(&note, 42);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    let pending = Dispatch {
+        notes: Arc::new(HeldEscalations),
+        ..reads()
+    };
+    assert_eq!(pending.handle(&ctx, &end).await, Handled::Done);
+    let first = decisions(&p, "escalate").remove(0);
+    assert!(all(&p, "note.escalate").is_empty());
+
+    hold_label(&p, &ctx, 43, false).await;
+    let said = decisions(&p, "escalate");
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1].body["supersedes"], json!(first.env.id));
+    let notes = all(&p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].env.about.as_ref().unwrap().step.as_ref(),
+        Some(&said[1].env.id)
+    );
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
 }
 
 /// The designer's word with this text, held by EVT at its place.
@@ -826,8 +1085,8 @@ async fn an_objection_of_an_older_row_is_judged_by_its_event() {
             false => word(&note, 41, true),
         };
         give(&ctx, &word).await;
-        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
-            let kept = &mut pool["row"]["routing"]["read"]["objection"];
+        row::edit(&p, |row| {
+            let kept = &mut row["routing"]["read"]["objection"];
             assert_eq!(kept["id"], json!(word.env.id), "{name}");
             kept["text"] = json!(line);
             kept.as_object_mut().unwrap().remove("unread").unwrap();
@@ -955,6 +1214,190 @@ async fn a_read_of_the_same_head_on_another_pull_request_does_not_count() {
     give(&ctx, &ended(&notes[1], 18)).await;
     assert_eq!(asks(&p).len(), 1);
     assert!(answering.findings().is_empty());
+}
+
+fn renew(id: &str) -> Message {
+    let mut request = super::ask_again::step(id, |b| b["value"]["step"] = json!("read"));
+    request.env.v = 4;
+    request
+}
+
+#[tokio::test]
+async fn a_renewal_is_judged_by_its_own_contract() {
+    use super::ask_again::take;
+    use crate::step::refusal;
+
+    let (p, unit, ctx, _) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut seen = 0;
+    for side in ["ok", "bad"] {
+        let dir = format!("coordinator/override.coordinator.v4.examples/{side}");
+        for file in std::fs::read_dir(Path::new(CONTRACTS).join(&dir)).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let mut request = renew(&format!("ov-{side}-{seen}"));
+            request.body = example(&format!("{dir}/{name}"))["body"].clone();
+            let why = refusal(take(&reads(), &ctx, &request).await);
+            let expected = match side {
+                "ok" => "state has no such task",
+                _ => "not an override.coordinator.v4",
+            };
+            assert!(why.contains(expected), "{name}: {why}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 1);
+    assert!(requests(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_renews_the_read_after_a_second_push_of_the_same_head() {
+    use super::ask_again::{step, take};
+    use crate::step::{refusal, set_aside};
+
+    let (mut p, unit, ctx, _) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut first = pr(7, "synchronized-with-files", HEAD, Some(12));
+    first.body["push"] = json!(71);
+    first.body["files"] = json!(["contracts/demo/a.json"]);
+    first.body["whole"] = json!(true);
+    give(&ctx, &first).await;
+    give(&ctx, &pr(8, "read", HEAD, Some(12))).await;
+    give(&ctx, &ready(9, HEAD, Some(40))).await;
+    let old = requests(&p).remove(0);
+    give(&ctx, &word(&old, 10, false)).await;
+    give(&ctx, &ended(&old, 11)).await;
+    let early = asks(&p).remove(0);
+    upgrade(&p, 20);
+    let mut push = pr(0, "synchronized-with-files", HEAD, Some(12));
+    push.env.id = "same-head-push".into();
+    push.body["push"] = json!(73);
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    inject(&p, &mut push);
+    give(&ctx, &push).await;
+    let mut read = pr(0, "read", HEAD, Some(12));
+    read.env.id = "same-head-read".into();
+    inject(&p, &mut read);
+    give(&ctx, &read).await;
+    let mut repeated = ready(0, HEAD, Some(40));
+    repeated.env.id = "same-head-ready".into();
+    inject(&p, &mut repeated);
+    give(&ctx, &repeated).await;
+    assert_eq!(requests(&p).len(), 1);
+
+    let gate = step("ov-gate", |b| b["value"]["step"] = json!("again"));
+    let why = refusal(take(&reads(), &ctx, &gate).await);
+    assert!(why.contains("not served"), "{why}");
+    let request = renew("ov-read");
+    for (field, value) in [("head", json!(NEXT)), ("pr", json!(41))] {
+        let mut stale = request.clone();
+        stale.env.id = format!("stale-{field}");
+        stale.body["item"][field] = value;
+        let why = refusal(take(&reads(), &ctx, &stale).await);
+        assert!(why.contains(HEAD), "{why}");
+    }
+    assert_eq!(requests(&p).len(), 1);
+    let tail = ctx.hub.events_tail().await.unwrap().seq;
+    let mut cut = reads();
+    cut.notes = Arc::new(LoseAck);
+    for d in [&cut, &reads()] {
+        assert!(set_aside(take(d, &ctx, &request).await).is_empty());
+    }
+    let notes = requests(&p);
+    let said = decisions(&p, "forward");
+    assert_eq!((notes.len(), said.len()), (2, 2));
+    let (fresh, decision) = (&notes[1], &said[1]);
+    assert_ne!(fresh.env.id, old.env.id);
+    assert_eq!(fresh.env.recipient(), Some(designer()));
+    assert_eq!(decision.body["trigger"], tail);
+    assert!(tail >= push.place.seq);
+    assert!(said[0].body["trigger"].as_u64().unwrap() < push.place.seq);
+    assert_eq!(decision.body["rule"], "contract-read");
+    assert_eq!(decision.body["override"]["request"], request.env.id);
+    assert_eq!(decision.body["supersedes"], said[0].env.id);
+    assert_eq!(decision.body["note"]["id"], fresh.env.id);
+    assert_eq!(about_asked(fresh)["step"], decision.env.id);
+
+    let at = decision.place.seq;
+    give(&ctx, &word(&old, at + 1, false)).await;
+    give(&ctx, &ended(&old, at + 2)).await;
+    give(&ctx, &receipt(&early, at + 3, NEON, "clean")).await;
+    assert!(asked(&p).is_empty());
+    give(&ctx, &word(fresh, at + 4, false)).await;
+    assert_eq!(asks(&p).len(), 1);
+    give(&ctx, &ended(fresh, at + 5)).await;
+    let reviews = asks(&p);
+    assert_eq!(reviews.len(), 2);
+    assert!(asked(&p).is_empty());
+    give(&ctx, &receipt(&reviews[1], at + 6, NEON, "clean")).await;
+    assert_eq!(asked(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_cut_renewal_checks_the_push_and_rules_before_sending_a_new_note() {
+    use super::ask_again::take;
+    use crate::step::{CutNote, refusal, set_aside};
+
+    for change in ["push", "rules", "published"] {
+        let (mut p, unit, ctx, ready) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        let old = requests(&p).remove(0);
+        give(&ctx, &word(&old, 8, false)).await;
+        give(&ctx, &ended(&old, 9)).await;
+        upgrade(&p, 20);
+        let once = HostFile::new("cut-read");
+        once.set("step_tries = 1");
+        let published = change == "published";
+        let cut = Dispatch {
+            notes: Arc::new(CutNote(published)),
+            ..once.start(reads())
+        };
+        let request = renew("ov-read");
+        let why = refusal(take(&cut, &ctx, &request).await);
+        assert!(why.contains("no outcome after 1 tries"), "{why}");
+        if change == "push" {
+            let mut push = pr(0, "synchronized-with-files", HEAD, Some(12));
+            push.env.id = "another-push".into();
+            push.body["push"] = json!(73);
+            push.body["files"] = json!(["contracts/demo/a.json"]);
+            push.body["whole"] = json!(true);
+            inject(&p, &mut push);
+            give(&ctx, &push).await;
+        } else {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                let designer = r["seat"].as_array_mut().unwrap().last_mut().unwrap();
+                designer["model"] = json!("gemini-4-neon");
+            })
+            .await;
+            give(&ctx, &changed(30)).await;
+        }
+        let outcome = take(&reads(), &ctx, &request).await;
+        if published {
+            assert!(set_aside(outcome).is_empty());
+        } else {
+            let why = refusal(outcome);
+            let expected = if change == "push" {
+                "visit has changed"
+            } else {
+                "rules changed"
+            };
+            assert!(why.contains(expected), "{change}: {why}");
+        }
+        let notes = requests(&p);
+        let said = decisions(&p, "forward");
+        assert_eq!(notes.len(), if published { 2 } else { 1 }, "{change}");
+        assert_eq!(said.len(), notes.len(), "{change}");
+        assert_eq!(
+            said.last().unwrap().body["note"]["id"],
+            notes.last().unwrap().env.id
+        );
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 #[tokio::test]
@@ -1161,7 +1604,7 @@ async fn an_unserved_area_alert_is_withdrawn_if_join_becomes_blocked_before_deli
             &ctx,
             &reads(),
             &receipt(&asks(&p)[0], 41, NEON, "clean"),
-            |_, value| value["row"]["routing"]["review"]["intent"]["rule"] == "area-unserved",
+            |_, value| row::within(value)["routing"]["review"]["intent"]["rule"] == "area-unserved",
             |r| {
                 if waived {
                     r.as_object_mut().unwrap().remove("waivers");
@@ -1360,10 +1803,10 @@ impl Notes for LoseAck {
 #[tokio::test]
 async fn restart_after_each_write_keeps_one_request() {
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
-        ("doc.coordinator.pool", 2),
-        ("doc.coordinator.pool", 3),
+        (POOL, 0),
+        (POOL, 1),
+        (POOL, 2),
+        (POOL, 3),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
         ("evt.coordinator.decision", 2),

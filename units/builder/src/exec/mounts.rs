@@ -92,6 +92,11 @@ impl Mounts {
         }
     }
 
+    /// Whether the steps see the same names in each job.
+    pub fn private(&self) -> bool {
+        !self.binds.is_empty()
+    }
+
     fn longest_first(&mut self) {
         self.binds.sort_by_key(|b| Reverse(b.host.as_bytes().len()));
     }
@@ -254,7 +259,7 @@ pub(super) fn require_private_mounts(test: &str) -> bool {
             Err(error) => panic!("cannot probe private job mounts: {error}"),
         }
     };
-    writeln!(io::stderr(), "not run: {test}: {reason}").unwrap();
+    writeln!(io::stderr().lock(), "not run: {test}: {reason}").unwrap();
     false
 }
 

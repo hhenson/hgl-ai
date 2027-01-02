@@ -169,9 +169,12 @@ impl Worker {
                 });
             }
         }
-        let mut paths = vec![format!("{}/tests.toml", crate::unit::plan(repo, unit))];
+        let mut paths = Vec::new();
         if !crate::unit::is_area(unit) {
-            paths.insert(0, crate::unit::path(unit, "tests.toml"));
+            paths.push(crate::unit::path(unit, "tests.toml"));
+        }
+        if crate::unit::is_area(unit) || self.lane.cfg.is_judge(repo) {
+            paths.push(format!("{}/tests.toml", crate::unit::plan(repo, unit)));
         }
         let (lane, unit, head) = (self.lane.clone(), unit.to_owned(), head.to_owned());
         Ok(tokio::task::spawn_blocking(move || {
@@ -319,9 +322,12 @@ impl Worker {
             let lane = self.lane.clone();
             let (src, head) = (src.clone(), head.to_owned());
             // A unit that is not on main yet has its reviewed plan there.
-            let mut paths = vec![format!("{}/recipe.toml", crate::unit::plan(repo, unit))];
+            let mut paths = Vec::new();
             if !crate::unit::is_area(unit) {
-                paths.insert(0, crate::unit::path(unit, "recipe.toml"));
+                paths.push(crate::unit::path(unit, "recipe.toml"));
+            }
+            if crate::unit::is_area(unit) || self.lane.cfg.is_judge(repo) {
+                paths.push(format!("{}/recipe.toml", crate::unit::plan(repo, unit)));
             }
             // The object store is a hint. Only checkout can reject the
             // candidate. Keep errors from activated snapshots and hub reads.
@@ -420,7 +426,8 @@ impl Worker {
     }
 
     /// [`Self::placement_data`] for a build whose former attempt chose `resolved` from main.
-    /// `installed`: as for [`Self::main_recipe`].
+    /// `installed`: as for [`Self::main_recipe`], and for a build by the recipe of its commit
+    /// what to go by where that one is not known.
     pub(super) async fn placement_data_at(
         &self,
         h: &dyn Hub,
@@ -441,8 +448,12 @@ impl Worker {
                 self.exact_recipe(h, repo, unit, base.context("missing gate base")?)
                     .await?
             }
+            "main" => self.exact_recipe(h, repo, unit, head).await?,
             "iterate" | "custom" | "artifact" | "release" => {
-                self.exact_recipe(h, repo, unit, head).await?
+                let exact = self.exact_recipe(h, repo, unit, head).await?;
+                // The commit's own is often not known here. That of the host in question says
+                // at least what the unit has for its platform.
+                exact.or_else(|| installed.cloned())
             }
             _ => {
                 let main = self.main_recipe(h, repo, unit, resolved, installed).await?;

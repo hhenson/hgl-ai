@@ -32,7 +32,9 @@ use std::{
 };
 
 mod asks;
+mod claims;
 mod documents;
+mod ends;
 mod fold;
 mod group;
 mod journal;
@@ -63,10 +65,13 @@ mod seat_failures;
 mod seats;
 mod status;
 mod step;
+mod still;
 mod triage;
+mod waiting;
 use closing::Lands;
+use ends::Look;
 pub(crate) use held::Questions;
-pub use reading::Kept;
+pub use reading::{Judged, Kept};
 pub(crate) use reading::{Reading, Text};
 pub use refill::Refiller;
 pub(crate) use routing::control;
@@ -247,6 +252,9 @@ struct Journal {
     /// The same of the reading that says whether a question holds the task.
     #[serde(skip)]
     held_by: Option<u64>,
+    /// What its load and its own saves saw of the mark for staged parts.
+    #[serde(skip)]
+    marked: crate::evidence::Marked,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -373,6 +381,9 @@ struct Row {
     // Once they serve it, the next route takes it up (#3110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     followed: bool,
+    // What the implementor waits for, and what was told of its blocks (#7240).
+    #[serde(default, skip_serializing_if = "crate::waits_for::Waits::is_empty")]
+    waits: Box<crate::waits_for::Waits>,
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<crate::question::Question>,
@@ -543,9 +554,10 @@ impl Journal {
     ) -> BoxFuture<'b, Result<(Self, Option<Revision>)>> {
         Box::pin(async move {
             let loaded;
-            let found = crate::evidence::recover_dated::<Self>(hub, KEY).await?;
+            let found = crate::evidence::recover_marked::<Self>(hub, KEY).await?;
             let (mut journal, revision) = match found {
-                Some((mut journal, revision, at)) => {
+                Some((mut journal, revision, at, marked)) => {
+                    journal.marked = marked;
                     journal.row = journal.row.saved(at);
                     loaded = reading.loaded(hub, Some((revision, &mut journal))).await?;
                     if journal.row.task != *task {
@@ -575,6 +587,7 @@ impl Journal {
                             loaded: 0,
                             judged: None,
                             held_by: None,
+                            marked: Default::default(),
                         },
                         None,
                     )
@@ -607,7 +620,7 @@ impl Journal {
             let mut row = Box::<Row>::deserialize(&value["row"])?;
             // What is still undated in it is no newer than it was.
             row.saved = self.row.saved;
-            let saved = crate::evidence::save(hub, KEY, rev, value).await?;
+            let saved = crate::evidence::save_marked(hub, KEY, rev, value, &self.marked).await?;
             self.reading.saved(rev, saved, row);
             Ok(saved)
         })
@@ -830,7 +843,10 @@ impl Dispatch {
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
         self.tuning.refresh_from(hub).await;
-        Handling::new(self).review_inputs(hub).await
+        let none = BTreeSet::new();
+        Handling::new(self)
+            .review_inputs(hub, &Look::all(), &none)
+            .await
     }
 
     /// Reserve a later ask before sending its note. No bridge bind is needed.
@@ -868,15 +884,20 @@ impl Dispatch {
             )
             .ways(&[&step::WAYS[..], &crate::place::WAYS].concat())
             // The kit's own ways come at v1 too, as they did before the step. Those of a
-            // standing role are of v3.
-            .override_versions(&[1, 2, 3])
+            // standing role are of v3. The designer's read is a v4 step.
+            .override_versions(&[1, 2, 3, 4])
             .start(self)
             .await
     }
 }
 
 impl Handling<'_> {
-    async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
+    async fn review_inputs(
+        &self,
+        hub: &dyn Hub,
+        look: &Look,
+        still: &BTreeSet<Task>,
+    ) -> Result<Vec<crate::ReviewDecision>> {
         let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
         };
@@ -886,7 +907,18 @@ impl Handling<'_> {
         for row in &rows {
             // A queued start without a review step cannot contribute an
             // input. Recover its writers when the task itself needs them.
-            if row.review.step.is_none() {
+            if row.review.step.is_none() || still.contains(&row.task) {
+                continue;
+            }
+            // One that is due with nothing out has no order that says what it waits for.
+            let due = || {
+                row.routing.nothing_out() && {
+                    self.kept.judges(|j| j.planned += 1);
+                    let step = row.review.current(&row.task, &rules, &self.landing);
+                    step.is_some_and(|step| step.choice.is_ok())
+                }
+            };
+            if !look.covers(row) && !(look.waiting && due()) {
                 continue;
             }
             let mut review = row.review.clone();
@@ -896,6 +928,7 @@ impl Handling<'_> {
         unmoved(hub, revision).await?;
         let mut out = Vec::new();
         for (task, review) in open {
+            self.kept.judges(|j| j.planned += 1);
             if let Some(step) = review.current(task, &rules, &self.landing) {
                 out.push(step);
             }
@@ -978,36 +1011,45 @@ impl Handling<'_> {
         )
     }
 
-    /// Route the reviews of a repository, or of all, but not `past`. One whose
-    /// bind had no answer waits for its next try, unless this event is its `own`.
+    /// Route the reviews that `look` covers, but not `past`. One whose bind had no
+    /// answer waits for its next try, unless this event is its `own`. A look at each
+    /// passes over those whose request is out and that nothing has changed for.
     async fn route_reviews(
         &self,
         hub: &dyn Hub,
         trigger: u64,
-        repo: Option<&str>,
+        look: Look,
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
-        let inputs = self.review_inputs(hub).await?;
-        let mut tasks: Vec<_> = inputs.into_iter().map(|input| input.task).collect();
+        let (still, mut inputs) = if look.each() {
+            self.still(hub, own).await?
+        } else {
+            Default::default()
+        };
+        let due = self.review_inputs(hub, &look, &still).await?;
+        let mut tasks: Vec<_> = due.into_iter().map(|input| input.task).collect();
         // A pushed pin can wait for the same account before it has any
         // review inputs. Offer it room before admitting a new task.
         if let Some((rows, _)) = self.reading.rows(hub).await? {
             for row in rows {
-                if row.review.step.is_none() && row.has_pin_correction() {
+                if row.review.step.is_none() && row.has_pin_correction() && look.covers(&row) {
                     tasks.push(row.task.clone());
                 }
             }
         }
         for task in &tasks {
-            if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
+            if past == Some(task) {
                 continue;
             }
             // Read for each: a route before this one can take a while.
             if own != Some(task) && again::held(&BIND, hub).await?.contains(task) {
                 continue;
             }
-            Box::pin(self.route(hub, task, trigger)).await?;
+            let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
+            if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
+                self.rests(hub, task, inputs).await?;
+            }
         }
         Ok(())
     }
@@ -1159,10 +1201,12 @@ impl Unit for Dispatch {
         }
         let hub = ctx.hub.as_ref();
         let seat = m.env.kind == "evt.bridge.seat";
+        let mut seconds = 0;
         if seat {
             // Use the overlay from rules changes for the repeat filter. A
-            // duplicate or irrelevant statement needs no extra document read.
-            self.tuning.refresh();
+            // duplicate or irrelevant statement needs no extra document read,
+            // but for the first one after a start.
+            seconds = self.tuning.seat_repeat(hub).await;
         } else if m.env.kind == "evt.rules.changed" {
             self.tuning.rules_changed(hub).await;
         } else {
@@ -1177,7 +1221,6 @@ impl Unit for Dispatch {
         } else {
             None
         };
-        let seconds = self.tuning.get().seat_repeat_s;
         let now = match seats::says_now(hub, m, seconds, evt).await {
             Ok(now) => now,
             Err(e) => return Handled::Stuck(e.to_string()),
@@ -1199,6 +1242,16 @@ impl Unit for Dispatch {
             && let Err(e) = Box::pin(pass.note_unfolded(hub, m)).await
         {
             return Handled::Stuck(e.to_string());
+        }
+        // Also after an event that freed nothing: the last end can have been refused.
+        if !matches!(done, Handled::Stuck(_)) {
+            let given = pass.given.lock().unwrap().as_ref().map(|m| m.place.seq);
+            let at = given.unwrap_or(m.place.seq);
+            // A copy has the place of its original in the row and in each ID. What waits
+            // behind it is told from where it was delivered.
+            if let Err(e) = Box::pin(pass.look_for_ends(hub, m.place.seq, at)).await {
+                return Handled::Stuck(e.to_string());
+            }
         }
         done
     }

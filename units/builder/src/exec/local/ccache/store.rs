@@ -18,6 +18,7 @@ use crate::lock::FileLock;
 
 #[cfg(target_os = "macos")]
 mod macos;
+pub(in crate::exec::local) mod rust;
 
 const INDEX_LIMIT: u64 = 16 << 20;
 
@@ -25,7 +26,7 @@ const INDEX_LIMIT: u64 = 16 << 20;
 /// here, and a seed or a candidate is optional: it goes on without one.
 fn lock(path: &Path) -> io::Result<FileLock> {
     FileLock::try_lock(path)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "the C++ cache store is in use"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "the cache store is in use"))
 }
 
 pub struct CxxStore {
@@ -71,22 +72,36 @@ impl Local {
         if self.cxx_cache_bytes == 0 || ws.job.is_none() {
             return None;
         }
-        let fetch = self.fetch_dir()?;
-        // The mirror belongs to this generation. Only supervisors write
-        // the store, so a takeover can keep it across generations.
+        self.fetch_dir()?;
         let mut store = self.store_for(ws, repo);
-        let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
-        let mut held = None;
-        match store.pages(|from| {
-            if held.is_none() {
-                held = Some(self.fetch_history(&mirror, url, cancel)?);
-            }
-            self.history_page(&mirror, from, cancel)
-        }) {
+        match self.choose(&store, repo, url, cancel) {
             Ok(seed) => store.seed = seed,
             Err(error) => tracing::warn!(%error, "building without a C++ seed"),
         }
         Some(store)
+    }
+
+    /// The seed of `store` that main's history proves.
+    fn choose(
+        &self,
+        store: &CxxStore,
+        repo: &str,
+        url: &str,
+        cancel: &Cancel,
+    ) -> io::Result<Option<Seed>> {
+        // The mirror belongs to this generation. Only supervisors write
+        // the store, so a takeover can keep it across generations.
+        let fetch = self
+            .fetch_dir()
+            .ok_or_else(|| io::Error::other("this lane fetches no history"))?;
+        let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
+        let mut held = None;
+        store.pages(|from| {
+            if held.is_none() {
+                held = Some(self.fetch_history(&mirror, url, cancel)?);
+            }
+            self.history_page(&mirror, from, cancel)
+        })
     }
 
     /// The store lies beside the checkouts, in tree's work root: a rename moves a build's
@@ -213,12 +228,12 @@ impl CxxStore {
                 return Err(e);
             }
             let dir = at::open_pinned(path).map_err(|e| {
-                io::Error::other(format!("no C++ cache store without following a link: {e}"))
+                io::Error::other(format!("no cache store without following a link: {e}"))
             })?;
             let dir = File::from(dir);
             // SAFETY: geteuid has no preconditions.
             if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
-                return Err(io::Error::other("the C++ cache store is another user's"));
+                return Err(io::Error::other("the cache store is another user's"));
             }
             Ok(dir)
         };

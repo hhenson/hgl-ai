@@ -54,6 +54,35 @@ fn a_checkout_of_clean_units_passes() {
 }
 
 #[test]
+fn the_versions_that_units_name_are_compared_with_the_base_that_git_has() {
+    let repo = repo();
+    let manifest = |unit: &str, lists: &str| {
+        format!("name = \"{unit}\"\njob = \"x\"\nplatforms = [\"linux-x86_64\"]\n{lists}\n")
+    };
+    repo.write("contracts/tree/evt.tree.changed.v2.schema.json", "{}");
+    let reader = manifest("cap", "consumes = [\"evt.tree.changed.v1\"]");
+    repo.write("units/cap/unit.toml", &reader);
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    let writer = manifest("tree", "provides = [\"evt.tree.changed.v2\"]");
+    repo.write("units/tree/unit.toml", &writer);
+    repo.commit();
+    let check = |args: &[&str]| {
+        let rule = ["--rule", "reader-behind"];
+        repo.check("units", &[args, &rule[..]].concat())
+    };
+    let behind = ["units/tree/unit.toml: reader-behind: "];
+    // By name, and by `main` where none is named.
+    assert_output(check(&["--base", "main"]), 3, &behind);
+    assert_output(check(&[]), 3, &behind);
+    assert_output(check(&["--base", "HEAD"]), 0, &[]);
+    assert_output(check(&["--base", "gone"]), 1, &[]);
+    // A checkout without main is judged by the rules that need no base, and says so.
+    repo.git(&["branch", "-q", "-D", "main"]);
+    assert_output(check(&[]), 0, &["no base"]);
+}
+
+#[test]
 fn untracked_release_workflow_is_ignored_until_added() {
     let repo = repo();
     let path = ".github/workflows/release.yml";
@@ -503,10 +532,10 @@ fn rule_reports_and_counts_only_the_named_rules() {
 
     let based = ["--base", base.as_str()];
     for (command, options, found, other) in [
-        ("units", &[][..], "recipe", "lock-source"),
-        ("change", &based[..], "one-area", "unit-name"),
-        ("contracts", &[][..], "not-json", "level"),
-        ("literals", &[][..], "deployment-literal", "none"),
+        ("units", &[][..], "recipe", Some("lock-source")),
+        ("change", &based[..], "one-area", Some("unit-name")),
+        ("contracts", &[][..], "not-json", Some("level")),
+        ("literals", &[][..], "deployment-literal", None),
     ] {
         let with = |rules: &[&'static str]| -> Vec<&str> {
             options
@@ -517,20 +546,29 @@ fn rule_reports_and_counts_only_the_named_rules() {
         };
         let (stdout, _) = repo.assert_both_forms(
             command,
-            &with(&["--json", "--rule", found, "--rule", other]),
+            &with(&["--json", "--rule", found, "--rule", other.unwrap_or(found)]),
             3,
             &[],
         );
         let result: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
         assert_eq!(result["rules"], serde_json::json!([found]), "{command}");
 
+        if let Some(other) = other {
+            let (stdout, _) = repo.assert_both_forms(
+                command,
+                &with(&["--rule", other]),
+                0,
+                &[&format!("{command} (only {other}): pass")],
+            );
+            assert!(!stdout.contains(&format!("{found}: ")), "{stdout}");
+        }
         let (stdout, _) = repo.assert_both_forms(
             command,
-            &with(&["--rule", other]),
-            0,
-            &[&format!("{command} (only {other}): pass")],
+            &with(&["--rule", found, "--rule", "none"]),
+            2,
+            &[&format!("{command} has no rule \"none\"; its rules are ")],
         );
-        assert!(!stdout.contains(&format!("{found}: ")), "{stdout}");
+        assert!(stdout.is_empty());
         repo.assert_both_forms(command, &with(&["--rule="]), 2, &["--rule needs"]);
         let (stdout, _) = repo.assert_both_forms(
             command,

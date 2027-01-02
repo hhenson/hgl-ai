@@ -11,20 +11,25 @@
 | `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `write_v5` | false | enable [flow landing marks](flow-landings.md#recovering-flow-landings) for destinations with a land step |
 | `write_scoped` | false | write [scoped landing marks](flow-landings.md#scoped-landing-marks) for the other destinations |
+| `write_v9_repositories` | [] | repositories where `write_scoped` also covers a [repository group of one](flow-landings.md#scoped-landing-marks). Only once the receiver lists them too |
 | `hold_labels` | `["hold", "freeze"]` | labels that block a pull request when `no-hold` is required. Only with `write_v5` may the list be empty. An empty list cannot prove `no-hold` anywhere. Blank entries are invalid |
+| `wait_labels` | [] | labels that only keep a new gate from starting, where `no-hold` is required. A gate that [has begun](trains.md#a-member-that-changes-7897) goes on, and its work lands. Take such a label out of `hold_labels`, also out of `lander.hold_labels.<repo>` in the rules, as a label in both is a hold. Blank entries are invalid |
 | `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](gates-ahead.md#wide-landings). With 0 new ones wait |
 | `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](gates-ahead.md#wide-landings) |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
-| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
+| `figures.not_ready_seconds` | 900 | seconds of unchanged stale evidence or a missing or low PR tier before the landing health check warns. Must be positive. The wait starts again after a restart or a change of reason. |
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
-| `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
+| `figures.ask_seconds` | 30 | wait for a gate request reply. A cancellation that has no reply by then is sent again at the host's next sign of life, and holds up nothing |
+| `figures.repository_rounds` | 4 | maximum concurrent repository rounds, at least 1. Set in the host file only. Reducing it lets active rounds finish. Idle repositories and those waiting for a lease use no place. |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
+| `group_proof.<repo>` | `full` | `full` or `compile`: the group proof that [the check of landing rules](check-rules.md) takes where no rule sets one. Until #7597 each group still has its full gate, whatever it says |
+| `judge_repository` | none | exact repository name for which the builder generates the built-in `checks-*` steps itself, aligned with the builder and `[receiver].judge_repository`. Elsewhere `compile_ahead.<repo>.checks` requires those steps in the landed recipe |
 | `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
 | `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
@@ -33,7 +38,7 @@
 | `figures.red_builds` | 24 | extra builds (probes, repeats, and one for each change that goes back without a probe) that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](gate.md#a-gate-on-top-of-those-ahead). With 0 on none |
-| `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
+| `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease; also how long a finished train gate stays for it |
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
 | `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its tries has its own |
@@ -53,7 +58,7 @@
 | `figures.decision_recovery_tries` | 3 | attempts per writer decision upgrade, including the first, at least 1 |
 | `figures.evidence_head_pages` | 16 | pages named inline in `doc.lander.evidence` before they move into the index, at least 1 |
 | `figures.evidence_batch` | 1 | maximum consecutive EVT places saved per delivery, at least 1. Larger values read ahead up to the next page boundary. Each delivery still gets its own acknowledgement after publication. |
-| `figures.evidence_page_cache` | 32 | read evidence pages kept in memory |
+| `figures.evidence_page_cache` | 32 | completed evidence pages kept in memory. Concurrent readers share a pending read even at zero. For unnumbered facts, each repository also keeps the newest 8 MiB of JSON text (about 70 MiB in memory). Each selection reads older facts again. |
 | `figures.evidence_index_rows` | 256 | rows or child references per `doc.lander.evidence.index.<id>` document, 2 to 2048 |
 | `figures.evidence_index_cache` | 64 | read evidence index documents kept in memory |
 | `figures.evidence_missing_ranges` | 4096 | missing ranges kept when rebuilding `doc.lander.evidence` before merging the oldest, at least 1. With `evidence_head_pages` they fit in half a hub document |
@@ -63,7 +68,7 @@
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures, wide settings and hold labels in force and the length of each held
+health check `settings` shows the figures, wide settings, hold and wait labels in force and the length of each held
 lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
 run. They have no last good value: with a bad one they go by the defaults and say so.
 
@@ -96,8 +101,8 @@ The commands read the figures once per invocation where they use them.
   the flow-mark rollout. The service also checks inherited settings, including
   train membership for a local compile-ahead entry. The lander can read
   published train membership overrides. Publishing a change or removal
-  requires the validating rules writer and an active
-  `req.lander.check-rules.v1` responder (#7662).
+  requires the validating rules writer, which asks this service by
+  [`req.lander.check-rules.v1`](check-rules.md).
 - `lander.batch.<repo>` still overrides the host's `figures.batch`. A rule of
   zero holds new work while preserving gate membership already saved.
 

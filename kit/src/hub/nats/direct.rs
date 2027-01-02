@@ -5,6 +5,7 @@
 //! Like all historical KV reads this requires the revisions to be retained.
 
 use super::*;
+use crate::settings::Count;
 use async_nats::{Message as Reply, header};
 use serde::Deserialize;
 use serde_json::json;
@@ -14,6 +15,32 @@ const LIMIT: usize = 1024;
 // Without max_bytes the server uses max_pending (default 64 MiB). Bound
 // bursts well below that. Even the message crossing the limit is delivered.
 const BYTES: usize = 4 * 1024 * 1024;
+/// Of `[kit] names_bytes`. To make a reader took 9 to 17 s on a copy of the hub, so a place
+/// that fits in one batch uses none (hgl-ai#8090).
+const NAMES_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Each name that a read found, with its value. A deletion has none.
+type Rows<T> = BTreeMap<String, Option<Result<T>>>;
+
+/// What to do where a place is more than one batch.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Beyond {
+    /// Read all of it, in batches at one sequence.
+    Split,
+    /// Give it up once a batch of so many bytes is full.
+    Leave(usize),
+}
+
+pub(super) fn names_setting(file: Option<PathBuf>) -> Count {
+    Count::new(file, "names_bytes", NAMES_BYTES, 1..=BYTES as u64)
+}
+
+pub(super) fn names_bytes(setting: &mut Count) -> usize {
+    if let Some(why) = setting.reread() {
+        tracing::warn!(%why, "listing documents");
+    }
+    setting.n as usize
+}
 
 pub(super) struct Prefix<'a> {
     pub unit: &'a str,
@@ -41,14 +68,11 @@ impl<'a> Prefix<'a> {
         })
     }
 
-    /// The subjects of a directory under the prefix, in name order. The filter is of
-    /// whole tokens and can reach more.
-    fn listed(&self, names: BTreeSet<String>) -> Vec<String> {
-        let under = |name: &String| {
-            name.strip_prefix(&self.stem)
-                .is_some_and(|key| key.starts_with(self.keys))
-        };
-        names.into_iter().filter(under).collect()
+    /// Whether a subject of the filter is under the prefix. The filter is of whole tokens
+    /// and can reach more.
+    fn has(&self, subject: &str) -> bool {
+        let key = subject.strip_prefix(&self.stem);
+        key.is_some_and(|key| key.starts_with(self.keys))
     }
 }
 
@@ -96,8 +120,8 @@ impl NatsHub {
         // directory can replace one that did not hold.
         let (first, rest) = loop {
             let read = async {
-                let directory = conn.directory(q, &info).await?;
-                let mut pages = Pages::new(prefix, q, subject.clone(), directory, size);
+                let directory = conn.directory(q, &info, usize::MAX).await?;
+                let mut pages = Pages::new(prefix, subject.clone(), directory, size);
                 let first = pages.next(conn).await?;
                 Ok((first, pages))
             };
@@ -124,26 +148,63 @@ impl NatsHub {
         Ok(Some(given(first.unwrap_or_default()).chain(rest).boxed()))
     }
 
+    /// The documents under the prefix, in name order. `None`: ask a consumer.
     pub(super) async fn direct<T: Send>(
         &self,
         q: &Prefix<'_>,
-        decode: impl Fn(String, Reply) -> Result<T> + Sync,
+        decode: impl Fn(&str, Reply) -> Result<T> + Sync,
     ) -> Result<Option<Vec<T>>> {
+        match self.rows(q, Beyond::Split, usize::MAX, decode).await? {
+            Some(rows) => rows
+                .into_values()
+                .flatten()
+                .collect::<Result<_>>()
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Their names alone, which may take `budget` bytes ([`KeyListing`]).
+    pub(super) async fn direct_names(
+        &self,
+        q: &Prefix<'_>,
+        beyond: Beyond,
+        budget: usize,
+    ) -> Result<Option<Vec<String>>> {
+        let rows = self.rows(q, beyond, budget, |_, _| Ok(())).await?;
+        let put = |(name, row): (String, Option<_>)| row.map(|_| name);
+        Ok(rows.map(|rows| rows.into_iter().filter_map(put).collect()))
+    }
+
+    /// `None`: ask a consumer. The hub refuses the batch, or the place is beyond it. The
+    /// names may take `budget` bytes, counted as they come.
+    async fn rows<T: Send>(
+        &self,
+        q: &Prefix<'_>,
+        beyond: Beyond,
+        budget: usize,
+        decode: impl Fn(&str, Reply) -> Result<T> + Sync,
+    ) -> Result<Option<Rows<T>>> {
         let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
         if !self.batches(q, &subject) {
             return Ok(None);
         }
         let conn = &self.conn;
-
         let mut split = false;
         let mut retries = REOPENS;
         loop {
             let mut rows = BTreeMap::new();
+            let mut left = budget;
             let mut take = |m: Reply| {
                 let key = original(&m)?.strip_prefix(&q.stem).ok_or_else(incomplete)?;
                 if key.starts_with(q.keys) {
                     let name = format!("doc.{}.{key}", q.unit);
-                    let row = is_put(m.headers.as_ref()).then(|| decode(name.clone(), m));
+                    let row = if is_put(m.headers.as_ref()) {
+                        left = KeyListing::spend(left, &name)?;
+                        Some(decode(&name, m))
+                    } else {
+                        None
+                    };
                     if rows.insert(name, row).is_some() {
                         return Err(incomplete());
                     }
@@ -156,24 +217,25 @@ impl NatsHub {
                     return Ok(None);
                 }
                 let read = async {
-                    let directory = conn.directory(q, &info).await?;
+                    let directory = conn.directory(q, &info, budget).await?;
                     conn.read_directory(q, &subject, directory, &mut take)
                         .await?;
                     Ok(true)
                 };
                 read.await
             } else {
-                let batch = conn.batch(&subject, std::slice::from_ref(&q.filter), 0, &mut take);
-                conn.guarded(&subject, batch).await
+                conn.batch(
+                    &subject,
+                    std::slice::from_ref(&q.filter),
+                    0,
+                    beyond,
+                    &mut take,
+                )
+                .await
             };
             match result {
-                Ok(true) => {
-                    return rows
-                        .into_values()
-                        .flatten()
-                        .collect::<Result<_>>()
-                        .map(Some);
-                }
+                Ok(true) => return Ok(Some(rows)),
+                Ok(false) if beyond != Beyond::Split => return Ok(None),
                 // The first reply had no creation or connection guard. Discard
                 // it even for a byte split, then start at the directory's cut.
                 Ok(false) => split = true,
@@ -185,6 +247,7 @@ impl NatsHub {
                     self.refused_batch(&subject, e);
                     return Ok(None);
                 }
+                Err(e) if e == KeyListing::over() => return Err(e),
                 // A broken batch or a moving directory can only be replaced
                 // by another snapshot. Independent gets would mix revisions.
                 Err(HubError::Invalid(_) | HubError::NoRoute(_)) if retries > 0 => retries -= 1,
@@ -204,11 +267,11 @@ struct Pages {
 }
 
 impl Pages {
-    fn new(prefix: &str, q: &Prefix<'_>, subject: String, d: Directory, size: usize) -> Self {
+    fn new(prefix: &str, subject: String, d: Directory, size: usize) -> Self {
         Self {
             prefix: prefix.to_owned(),
             subject,
-            names: q.listed(d.names).into_iter(),
+            names: d.names.into_iter().collect::<Vec<_>>().into_iter(),
             life: d.life,
             size,
         }
@@ -280,6 +343,70 @@ struct Subjects {
     subjects: HashMap<String, u64>,
 }
 
+/// The pages of one `STREAM.INFO` listing, put together.
+struct Listed<W> {
+    wanted: W,
+    budget: usize,
+    /// Those that `wanted` takes.
+    names: BTreeSet<String>,
+    /// How many subjects the pages held, wanted or not.
+    seen: usize,
+    /// The last subject of the pages so far.
+    last: Option<String>,
+    cut: Option<(time::OffsetDateTime, u64, usize)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    More,
+    Whole,
+    /// The pages are not of one listing.
+    Broken,
+}
+
+impl<W: Fn(&str) -> bool> Listed<W> {
+    fn new(budget: usize, wanted: W) -> Self {
+        Self {
+            wanted,
+            budget,
+            names: BTreeSet::new(),
+            seen: 0,
+            last: None,
+            cut: None,
+        }
+    }
+
+    fn add(&mut self, page: Page) -> Result<Step> {
+        let (last_seq, total) = (page.state.last_seq, page.total);
+        let now = (page.created, last_seq, total);
+        if self.cut.replace(now).is_some_and(|was| was != now) {
+            return Ok(Step::Broken);
+        }
+        let subjects = page.state.subjects;
+        // The hub cuts its pages from the sorted subjects. One that does not start after the
+        // page before repeats subjects, and as many others would be missing.
+        let first = subjects.keys().min();
+        if self.last.is_some() && first.is_some() && first <= self.last.as_ref() {
+            return Ok(Step::Broken);
+        }
+        let more = !subjects.is_empty();
+        self.last = subjects.keys().max().cloned().or(self.last.take());
+        self.seen += subjects.len();
+        for name in subjects.into_keys().filter(|name| (self.wanted)(name)) {
+            self.budget = KeyListing::spend(self.budget, &name)?;
+            self.names.insert(name);
+        }
+        // A bucket that nothing was written to has no sequence and no names.
+        if self.seen == total && (last_seq != 0 || self.seen == 0) {
+            return Ok(Step::Whole);
+        }
+        if !more || self.seen > total {
+            return Ok(Step::Broken);
+        }
+        Ok(Step::More)
+    }
+}
+
 /// One directory and the bucket life in which its sequences have meaning.
 /// A file restore can keep the creation time but requires a reconnect.
 struct Directory {
@@ -294,8 +421,8 @@ struct Life {
 }
 
 impl Conn {
-    async fn directory(&self, q: &Prefix<'_>, info: &str) -> Result<Directory> {
-        self.filtered_directory(&q.stream, &q.filter, info)
+    async fn directory(&self, q: &Prefix<'_>, info: &str, budget: usize) -> Result<Directory> {
+        self.filtered_directory(&q.stream, &q.filter, info, budget, |name| q.has(name))
             .await?
             .ok_or_else(incomplete)
     }
@@ -307,52 +434,48 @@ impl Conn {
     ) -> Result<Option<BTreeSet<String>>> {
         let info = format!("{API_PREFIX}.STREAM.INFO.{stream}");
         Ok(self
-            .filtered_directory(stream, filter, &info)
+            .filtered_directory(stream, filter, &info, usize::MAX, |_| true)
             .await?
             .filter(|d| d.life.at != 0)
             .map(|d| d.names))
     }
 
+    /// The names of the filter that `wanted` takes. They may take `budget` bytes, deletions
+    /// among them.
     async fn filtered_directory(
         &self,
         stream: &str,
         filter: &str,
         info: &str,
+        budget: usize,
+        wanted: impl Fn(&str) -> bool,
     ) -> Result<Option<Directory>> {
         let api = format!("STREAM.INFO.{stream}");
         let line = connects(self);
-        let mut cut = None;
-        let mut names = BTreeSet::new();
+        let mut listed = Listed::new(budget, wanted);
         loop {
             // STREAM.INFO pages use offsets. They must describe the same state.
-            let request = json!({"subjects_filter": filter, "offset": names.len()});
+            let request = json!({"subjects_filter": filter, "offset": listed.seen});
             let page: Page = self
-                .guarded(info, async {
+                .retry(info, || async {
                     self.js
                         .request(api.clone(), &request)
                         .await
                         .map_err(|e| self.failed("listing KV subjects", e))
                 })
                 .await?;
-            let now = (page.created, page.state.last_seq, page.total);
-            if line != connects(self) || cut.replace(now).is_some_and(|was| was != now) {
+            if line != connects(self) {
                 return Ok(None);
             }
-            let before = names.len();
-            names.extend(page.state.subjects.into_keys());
-            // A bucket that nothing was written to has no sequence and no names.
-            if names.len() == page.total && (page.state.last_seq != 0 || names.is_empty()) {
-                return Ok(Some(Directory {
-                    life: Life {
-                        created: page.created,
-                        line,
-                        at: page.state.last_seq,
-                    },
-                    names,
-                }));
-            }
-            if names.len() <= before || names.len() > page.total {
-                return Ok(None);
+            let (created, at) = (page.created, page.state.last_seq);
+            match listed.add(page)? {
+                Step::More => {}
+                Step::Broken => return Ok(None),
+                Step::Whole => {
+                    let life = Life { created, line, at };
+                    let names = listed.names;
+                    return Ok(Some(Directory { life, names }));
+                }
             }
         }
     }
@@ -365,8 +488,12 @@ impl Conn {
         take: &mut (impl FnMut(Reply) -> Result<()> + Send),
     ) -> Result<()> {
         let Directory { life, names } = directory;
-        for chunk in q.listed(names).chunks(LIMIT) {
-            self.read_names(subject, life.at, chunk, take).await?;
+        // Each name is let go once it is read, so the directory and what `take` keeps of it
+        // do not add up.
+        let mut names = names.into_iter();
+        while names.len() > 0 {
+            let chunk: Vec<_> = names.by_ref().take(LIMIT).collect();
+            self.read_names(subject, life.at, &chunk, take).await?;
         }
         self.same_life(q, &life).await
     }
@@ -386,8 +513,8 @@ impl Conn {
             }
             take(m)
         };
-        let batch = self.batch(subject, names, at, &mut found);
-        if !self.guarded(subject, batch).await? || !missing.is_empty() {
+        let batch = self.batch(subject, names, at, Beyond::Split, &mut found);
+        if !batch.await? || !missing.is_empty() {
             return Err(incomplete());
         }
         Ok(())
@@ -402,35 +529,60 @@ impl Conn {
         Ok(())
     }
 
+    async fn direct_page(&self, subject: &str, body: &str) -> Result<Vec<Reply>> {
+        let inbox = self.client.new_inbox();
+        let mut replies = self
+            .client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|e| self.failed("subscribing for a batch", e))?;
+        self.client
+            .publish_with_reply(subject.to_owned(), inbox, body.to_owned().into())
+            .await
+            .map_err(|e| self.failed("asking for a batch", e))?;
+        let mut page = Vec::new();
+        loop {
+            let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
+                .await
+                .map_err(|_| self.away(format!("no batch reply on {subject}")))?
+                .ok_or_else(incomplete)?;
+            let end = m.status.is_some();
+            page.push(m);
+            if end {
+                return Ok(page);
+            }
+        }
+    }
+
     /// False if the initial wildcard needs more than a single reply batch.
     async fn batch(
         &self,
         subject: &str,
         names: &[String],
         at: u64,
+        beyond: Beyond,
         take: &mut (impl FnMut(Reply) -> Result<()> + Send),
     ) -> Result<bool> {
+        let bytes = match beyond {
+            Beyond::Split => BYTES,
+            Beyond::Leave(bytes) => bytes,
+        };
         let mut seq = 0;
         let mut left = None;
         loop {
-            let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": BYTES,
+            let body = json!({"multi_last": names, "batch": LIMIT, "max_bytes": bytes,
                 "seq": seq, "up_to_seq": at});
-            let inbox = self.client.new_inbox();
-            let mut replies = self
-                .client
-                .subscribe(inbox.clone())
-                .await
-                .map_err(|e| self.failed("subscribing for a batch", e))?;
-            self.client
-                .publish_with_reply(subject.to_owned(), inbox, body.to_string().into())
-                .await
-                .map_err(|e| self.failed("asking for a batch", e))?;
+            // A retry discards the incomplete page. Deliver only replies
+            // from one request at the directory's original sequence.
+            let body = body.to_string();
+            let ask = || self.direct_page(subject, &body);
+            let page = match beyond {
+                Beyond::Split => self.retry_operation(subject, ask).await?,
+                // A reader stands by, so this does not wait out an outage.
+                Beyond::Leave(_) => self.guarded(subject, ask()).await?,
+            };
             let mut last = 0;
-            loop {
-                let m = tokio::time::timeout(SIGNAL_WAIT, replies.next())
-                    .await
-                    .map_err(|_| self.away(format!("no batch reply on {subject}")))?
-                    .ok_or_else(incomplete)?;
+            for m in page {
                 match m.status.map(|s| s.as_u16()) {
                     Some(413) if at == 0 && last == 0 => return Ok(false),
                     Some(404)
@@ -525,7 +677,7 @@ mod tests {
         let subject = format!("{API_PREFIX}.DIRECT.GET.{}", q.stream);
         let name = "doc.state.rows.a";
         let old = hub.doc_create(name, json!(1)).await.unwrap();
-        let directory = hub.conn.directory(&q, &info).await.unwrap();
+        let directory = hub.conn.directory(&q, &info, usize::MAX).await.unwrap();
 
         // The same stream files and creation time, but a new connection.
         server.while_stopped(|_| {}).await;
@@ -540,7 +692,7 @@ mod tests {
         assert_eq!(result, Err(incomplete()));
 
         // The same connection, names and sequences, but a new stream.
-        let directory = hub.conn.directory(&q, &info).await.unwrap();
+        let directory = hub.conn.directory(&q, &info, usize::MAX).await.unwrap();
         let js = server.admin();
         let stream = js.get_stream(&q.stream).await.unwrap();
         js.delete_stream(&q.stream).await.unwrap();
@@ -555,18 +707,200 @@ mod tests {
         assert_eq!(result, Err(incomplete()));
     }
 
+    async fn state(denied: &[&str]) -> (LaidOut, NatsHub, kv::Store) {
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start_denying(&layout, &["state"], denied).await;
+        let clock = Arc::new(crate::ScriptedClock::at_epoch());
+        let hub = server.connect("state", clock).await.unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        (server, hub, store)
+    }
+
+    /// `rows` past the limit of subjects and `big` past that of bytes: the newest revision
+    /// of the first row, and the value of each `big`.
+    async fn fill(store: &kv::Store) -> (u64, Value) {
+        for i in (0..=LIMIT).rev() {
+            let put = store.put(format!("rows.{i:04}"), i.to_string().into());
+            put.await.unwrap();
+        }
+        let newest = store.put("rows.0000", "null".into()).await.unwrap();
+        store.delete("rows.0001").await.unwrap();
+        store.purge("rows.0002").await.unwrap();
+        let large = json!("x".repeat(BYTES / 8));
+        for i in 0..9 {
+            let put = store.put(format!("big.{i}"), large.to_string().into());
+            put.await.unwrap();
+        }
+        (newest, large)
+    }
+
+    /// The prefixes that [`fill`] puts past a limit, and how many documents each has.
+    const LARGE: [(&str, usize); 3] = [
+        ("doc.state.rows.", LIMIT - 1),
+        ("doc.state.rows.102", 5),
+        ("doc.state.big.", 9),
+    ];
+
+    /// Both ways name the same documents in the same order, whichever bound sends a listing
+    /// on to the reader (hgl-ai#8090).
+    #[tokio::test]
+    async fn a_listing_past_its_bound_names_the_same_from_a_reader() {
+        let (_server, hub, store) = state(&[]).await;
+        fill(&store).await;
+        for key in ["few.b", "few.a", "few.c"] {
+            store.put(key, "1".into()).await.unwrap();
+        }
+        store.delete("few.a").await.unwrap();
+
+        let small = [("doc.state.few.", 2), ("doc.state.none.", 0)];
+        for (prefix, count) in LARGE.into_iter().chain(small) {
+            let q = Prefix::new(prefix).unwrap();
+            let bound = Beyond::Leave(NAMES_BYTES as usize);
+            let batch = hub.direct_names(&q, bound, usize::MAX).await.unwrap();
+            let one_batch = small.contains(&(prefix, count));
+            assert_eq!(batch.is_some(), one_batch, "{prefix}");
+            let keys = hub.doc_keys(prefix).await.unwrap();
+            assert_eq!(keys.len(), count, "{prefix}");
+            assert!(keys.is_sorted(), "{prefix}");
+            let split = hub
+                .direct_names(&q, Beyond::Split, usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(split.as_ref(), Some(&keys), "{prefix}");
+            let reader = hub.consumer_keys(prefix, &q).await.unwrap();
+            assert_eq!(reader, keys, "{prefix}");
+        }
+        // Leaving a place for its size refuses no batch of the next.
+        assert!(hub.fallback.lock().unwrap().is_empty());
+    }
+
+    /// What a listing under `place` notes where its reader is refused.
+    fn reader_of(place: &str) -> String {
+        format!("{API_PREFIX}.CONSUMER.CREATE.KV_doc_state.*.$KV.doc_state.{place}.>")
+    }
+
+    /// A reader refused for one filter leaves the others of the bucket theirs.
+    #[tokio::test]
+    async fn a_refused_reader_is_kept_to_its_filter() {
+        let (server, hub, store) = state(&[&reader_of("rows")]).await;
+        fill(&store).await;
+        let mut stream = server.admin().get_stream("KV_doc_state").await.unwrap();
+        let before = stream.info().await.unwrap().state.consumer_count;
+        let rows = hub.doc_keys("doc.state.rows.").await.unwrap();
+        assert_eq!(rows.len(), LIMIT - 1);
+        assert_eq!(stream.info().await.unwrap().state.consumer_count, before);
+        let refused = BTreeSet::from([reader_of("rows")]);
+        assert_eq!(*hub.fallback.lock().unwrap(), refused);
+
+        assert_eq!(hub.doc_keys("doc.state.big.").await.unwrap().len(), 9);
+        let after = stream.info().await.unwrap().state.consumer_count;
+        assert_eq!(after, before + 1, "the other prefix has a reader");
+        assert_eq!(*hub.fallback.lock().unwrap(), refused);
+    }
+
+    /// An identity with the direct reads alone lists a large place as before, and one
+    /// without `STREAM.INFO` too is told what it lacks (hgl-ai#8090).
+    #[tokio::test]
+    async fn a_large_listing_without_a_reader_stays_on_direct_reads() {
+        let create = "JS.HUB.API.CONSUMER.CREATE.KV_doc_state.>";
+        let pull = "JS.HUB.API.CONSUMER.MSG.NEXT.KV_doc_state.*";
+        for denied in [create, pull] {
+            let (_server, hub, store) = state(&[denied]).await;
+            fill(&store).await;
+            let refused = BTreeSet::from(["rows", "big"].map(reader_of));
+            // The second time no reader is asked for.
+            for _ in 0..2 {
+                for (prefix, count) in LARGE {
+                    let keys = hub.doc_keys(prefix).await.unwrap();
+                    assert_eq!(keys.len(), count, "{prefix} without {denied}");
+                    assert!(keys.is_sorted(), "{prefix} without {denied}");
+                }
+                let fallback = hub.fallback.lock().unwrap().clone();
+                assert_eq!(fallback, refused);
+            }
+        }
+
+        let info = "JS.HUB.API.STREAM.INFO.KV_doc_state";
+        let (_server, hub, store) = state(&[create, info]).await;
+        fill(&store).await;
+        for _ in 0..2 {
+            let keys = hub.doc_keys("doc.state.rows.").await;
+            let Err(HubError::Denied { subject, .. }) = keys else {
+                panic!("{keys:?}");
+            };
+            assert!(subject.contains(".CONSUMER.CREATE."), "{subject}");
+        }
+    }
+
+    /// Without a reader too the names keep to the budget, and a listing past it stops there.
+    #[tokio::test]
+    async fn split_reads_stop_at_the_budget_of_names() {
+        let (_server, hub, store) = state(&["JS.HUB.API.CONSUMER.CREATE.KV_doc_state.>"]).await;
+        fill(&store).await;
+        // Room for two names.
+        let budget = 300;
+        // `rows` ends in the list of subjects, before a value is read. `big` ends in its
+        // first batch.
+        for (prefix, read) in [("doc.state.rows.", 0), ("doc.state.big.", 2)] {
+            let q = Prefix::new(prefix).unwrap();
+            let values = AtomicU64::new(0);
+            let count = |_: &str, _| {
+                values.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            };
+            let rows = hub.rows(&q, Beyond::Split, budget, count).await;
+            assert_eq!(rows.unwrap_err(), KeyListing::over(), "{prefix}");
+            assert_eq!(values.into_inner(), read, "{prefix}");
+        }
+        let hub = hub.with_key_listing_limit(budget);
+        // The first finds that it has no reader, the others know it.
+        for prefix in ["doc.state.rows.", "doc.state.rows.", "doc.state.big."] {
+            let keys = hub.doc_keys(prefix).await;
+            assert_eq!(keys, Err(KeyListing::over()), "{prefix}");
+        }
+        // The filter reaches all of `rows`, and only the names asked for count.
+        let hub = hub.with_key_listing_limit(700);
+        let some = hub.doc_keys("doc.state.rows.102").await.unwrap();
+        assert_eq!(some.len(), 5);
+        let all = hub.doc_keys("doc.state.rows.").await;
+        assert_eq!(all, Err(KeyListing::over()));
+    }
+
+    /// A page that repeats subjects stands for names that are missing, also where none of
+    /// those that it repeats is asked for (hgl-ai#8090).
+    #[test]
+    fn pages_that_overlap_are_no_whole_listing() {
+        let page = |keys: &[&str]| Page {
+            created: time::OffsetDateTime::UNIX_EPOCH,
+            total: 4,
+            state: Subjects {
+                last_seq: 9,
+                subjects: keys.iter().map(|k| (k.to_string(), 1)).collect(),
+            },
+        };
+        // Room for the one name that is asked for.
+        let budget = 200;
+        let listed = || Listed::new(budget, |name: &str| name.starts_with("rows.2"));
+
+        let mut whole = listed();
+        assert_eq!(whole.add(page(&["rows.10", "rows.11"])), Ok(Step::More));
+        assert_eq!(whole.add(page(&["rows.12", "rows.20"])), Ok(Step::Whole));
+        assert_eq!(whole.names, BTreeSet::from(["rows.20".to_owned()]));
+
+        for second in [["rows.10", "rows.11"], ["rows.11", "rows.12"]] {
+            let mut broken = listed();
+            assert_eq!(broken.add(page(&["rows.10", "rows.11"])), Ok(Step::More));
+            assert_eq!(broken.add(page(&second)), Ok(Step::Broken), "{second:?}");
+        }
+        let mut short = listed();
+        assert_eq!(short.add(page(&["rows.10", "rows.11"])), Ok(Step::More));
+        assert_eq!(short.add(page(&[])), Ok(Step::Broken));
+    }
+
     #[tokio::test]
     async fn an_info_denial_only_disables_split_reads() {
-        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        let server = LaidOut::start(&layout, &["state"]).await;
-        let hub = server
-            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
-            .await
-            .unwrap();
-        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
-        for i in 0..=LIMIT {
-            store.put(format!("row.{i}"), "1".into()).await.unwrap();
-        }
+        let (_server, hub, store) = state(&[]).await;
+        fill(&store).await;
         let info = format!("{API_PREFIX}.STREAM.INFO.KV_doc_state");
         // Inject the permission event that the connection callback records.
         let deny = || {
@@ -574,23 +908,30 @@ mod tests {
                 .denials
                 .record(&format!("Permissions Violation for Publish to \"{info}\""))
         };
+        let q = Prefix::new("doc.state.rows.").unwrap();
         deny();
         assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
-            LIMIT + 1
+            hub.direct_names(&q, Beyond::Split, usize::MAX)
+                .await
+                .unwrap(),
+            None
         );
         assert!(!hub.conn.denials.take(&info));
         assert!(hub.fallback.lock().unwrap().contains(&info));
         deny();
         assert_eq!(
-            hub.doc_keys("doc.state.row.").await.unwrap().len(),
-            LIMIT + 1
+            hub.direct_names(&q, Beyond::Split, usize::MAX)
+                .await
+                .unwrap(),
+            None
         );
         // A second listing must never have attempted INFO.
         assert!(hub.conn.denials.take(&info));
         let q = Prefix::new("doc.state.none.").unwrap();
         assert_eq!(
-            hub.direct(&q, |name, _| Ok(name)).await.unwrap(),
+            hub.direct_names(&q, Beyond::Split, usize::MAX)
+                .await
+                .unwrap(),
             Some(vec![])
         );
     }
@@ -684,41 +1025,23 @@ mod tests {
 
     #[tokio::test]
     async fn direct_prefixes_cross_both_limits_without_a_consumer() {
-        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        let server = LaidOut::start(&layout, &["state"]).await;
-        let hub = server
-            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
-            .await
-            .unwrap();
-        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let (server, hub, store) = state(&[]).await;
         let mut stream = server.admin().get_stream("KV_doc_state").await.unwrap();
         let before = stream.info().await.unwrap().state.consumer_count;
 
         assert!(hub.doc_list("doc.state.none.", 4).await.unwrap().is_empty());
-        for i in (0..=LIMIT).rev() {
-            store
-                .put(format!("rows.{i:04}"), i.to_string().into())
-                .await
-                .unwrap();
-        }
-        let newest = store.put("rows.0000", "null".into()).await.unwrap();
-        store.delete("rows.0001").await.unwrap();
-        store.purge("rows.0002").await.unwrap();
+        let (newest, large) = fill(&store).await;
         let rows = hub.doc_list("doc.state.rows.", 4).await.unwrap();
         assert_eq!(rows.len(), LIMIT - 1);
         assert_eq!(rows[0].revision, Revision(newest));
         assert_eq!(rows[0].value, Value::Null);
         assert_eq!(rows[1].value, json!(3));
         assert_eq!(rows.last().unwrap().value, json!(LIMIT));
-        assert_eq!(hub.doc_keys("doc.state.rows.102").await.unwrap().len(), 5);
+        assert_eq!(
+            hub.doc_list("doc.state.rows.102", 4).await.unwrap().len(),
+            5
+        );
 
-        let large = json!("x".repeat(BYTES / 8));
-        for i in 0..9 {
-            store
-                .put(format!("big.{i}"), large.to_string().into())
-                .await
-                .unwrap();
-        }
         let big = hub.doc_list("doc.state.big.", 4).await.unwrap();
         assert_eq!(big.len(), 9);
         assert!(big.iter().all(|d| d.value == large));
@@ -736,7 +1059,7 @@ mod tests {
         };
         let whole = hub
             .conn
-            .batch(&subject, &[query.filter], at, &mut take)
+            .batch(&subject, &[query.filter], at, Beyond::Split, &mut take)
             .await
             .unwrap();
         assert!(whole);
@@ -746,10 +1069,6 @@ mod tests {
         );
 
         store.put("bad.x", "invalid".into()).await.unwrap();
-        assert_eq!(
-            hub.doc_keys("doc.state.bad.").await.unwrap(),
-            ["doc.state.bad.x"]
-        );
         assert!(matches!(
             hub.doc_list("doc.state.bad.", 4).await,
             Err(HubError::Invalid(_))

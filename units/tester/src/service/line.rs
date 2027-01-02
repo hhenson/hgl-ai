@@ -71,6 +71,18 @@ struct Entry {
     at: At,
     usual: Usual,
     checking_recipe: bool,
+    /// A fixed main, which stands behind every gate, Ready and other run.
+    last: bool,
+}
+
+impl Entry {
+    fn class(&self) -> u8 {
+        match (self.gate, self.last) {
+            (true, _) => 0,
+            (false, false) => 1,
+            (false, true) => 2,
+        }
+    }
 }
 
 /// Entries keep arrival order within each class.
@@ -122,6 +134,8 @@ impl Line {
             at: At::Short,
             usual: Usual::Unknown,
             checking_recipe: false,
+            // It waits for no place, so it yields to none.
+            last: false,
         });
         self.held.insert(id.to_owned());
         self.seat_held();
@@ -205,22 +219,27 @@ impl Line {
         running
     }
 
-    fn priority(entry: &Entry, running: &HashMap<&str, usize>) -> (bool, usize) {
+    fn priority(entry: &Entry, running: &HashMap<&str, usize>) -> (u8, usize) {
         let load = if entry.gate {
             running.get(entry.repo.as_str()).copied().unwrap_or(0)
         } else {
             0
         };
-        (!entry.gate, load)
+        (entry.class(), load)
     }
 
     fn next(&self, at: At) -> Option<usize> {
         let running = self.running_gates();
+        // A Ready whose recipe is still read has its place before a fixed main already.
+        let checking = self.entries.iter().any(|e| e.checking_recipe);
         self.entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                e.at == At::Place && !e.checking_recipe && (at == At::Runs || self.may_be_short(e))
+                e.at == At::Place
+                    && !e.checking_recipe
+                    && !(e.last && checking)
+                    && (at == At::Runs || self.may_be_short(e))
             })
             .min_by_key(|(_, e)| Self::priority(e, &running))
             .filter(|(_, e)| at == At::Runs || e.usual != Usual::Pending)
@@ -261,7 +280,7 @@ impl Line {
 
     fn insert(&mut self, entry: Entry) {
         // Keep arrival order within each class. A promoted leader joins the other gates.
-        let at = self.entries.partition_point(|e| e.gate || !entry.gate);
+        let at = self.entries.partition_point(|e| e.class() <= entry.class());
         self.entries.insert(at, entry);
     }
 
@@ -351,6 +370,18 @@ impl Turn {
                 changed = changes.changed() => changed?,
             }
         }
+    }
+}
+
+impl Turn {
+    /// Wait again, where it stood before.
+    #[cfg(unix)]
+    pub(super) fn give_back(&self) {
+        self.line.send_modify(|line| {
+            if let Some(entry) = line.entries.iter_mut().find(|e| e.id == self.id) {
+                entry.at = At::Place;
+            }
+        });
     }
 }
 
@@ -453,7 +484,7 @@ impl Worker {
     }
 
     pub(super) fn enter_run(&self, id: &str, repo: &str, gate: bool) -> Turn {
-        self.enter_run_checking(id, repo, gate, false)
+        self.enter_run_checking(id, repo, gate, false, false)
     }
 
     pub(super) fn enter_run_checking(
@@ -462,6 +493,7 @@ impl Worker {
         repo: &str,
         gate: bool,
         checking_recipe: bool,
+        last: bool,
     ) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
@@ -471,6 +503,7 @@ impl Worker {
             at: At::Place,
             usual: Usual::Pending,
             checking_recipe,
+            last,
         };
         self.line.send_modify(|line| line.insert(entry));
         Turn {
@@ -499,7 +532,8 @@ impl Worker {
                 self.learn_usual(h, r, b, checked)
             );
         };
-        beside(turn.acquire(cancel), aside).await
+        let clock = h.clock();
+        beside(self.take_place(clock.as_ref(), turn, cancel), aside).await
     }
 
     /// Tell the line how long the run `r` of the build `b` usually takes here. Those
@@ -759,6 +793,7 @@ fn queue_times_with_and_without_the_task_lock() {
                 at: At::Place,
                 usual: Usual::Unknown,
                 checking_recipe: false,
+                last: false,
             });
             loop {
                 ends.retain(|_, end| *end > start);
@@ -811,6 +846,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
             at: At::Place,
             usual: Usual::Unknown,
             checking_recipe: false,
+            last: false,
         });
     }
     assert!(line.take("a"));
@@ -838,6 +874,7 @@ fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
             at: At::Place,
             usual: Usual::Unknown,
             checking_recipe: false,
+            last: false,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -861,6 +898,7 @@ fn gates_and_promoted_leaders_take_free_places_in_order() {
             at: At::Place,
             usual: Usual::Unknown,
             checking_recipe: false,
+            last: false,
         });
         if id == "used" {
             assert!(line.take(id));
@@ -892,6 +930,7 @@ fn promoting_a_running_leader_keeps_its_place() {
             at: At::Place,
             usual: Usual::Unknown,
             checking_recipe: false,
+            last: false,
         });
         if id == "leader" {
             assert!(line.take(id));
@@ -922,6 +961,7 @@ fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
             at: At::Place,
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
             checking_recipe: false,
+            last: false,
         });
     }
     line
@@ -945,6 +985,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
             at: At::Place,
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
             checking_recipe: false,
+            last: false,
         });
     }
     for id in ["long-gate", "older", "newer"] {
@@ -976,6 +1017,7 @@ fn a_gate_in_an_extra_place_counts_toward_its_repository() {
             at: At::Place,
             usual: Usual::Known(60_000),
             checking_recipe: false,
+            last: false,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -1005,6 +1047,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         at: At::Place,
         usual: Usual::Unknown,
         checking_recipe: false,
+        last: false,
     });
     assert!(line.take("c"));
     line.draining = true;
@@ -1016,6 +1059,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         at: At::Place,
         usual: Usual::Known(60_000),
         checking_recipe: false,
+        last: false,
     });
     assert!(!line.take("d"));
 }
@@ -1032,6 +1076,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
             at: At::Place,
             usual: Usual::Pending,
             checking_recipe: false,
+            last: false,
         });
     }
     // The answer for the second comes first.
@@ -1052,10 +1097,45 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
         at: At::Place,
         usual: Usual::Pending,
         checking_recipe: false,
+        last: false,
     });
     line.leave("gate");
     line.leave("long");
     assert!(line.take("last"));
+}
+
+#[test]
+fn a_fixed_main_stands_behind_all_other_runs_and_a_ready_whose_recipe_is_read() {
+    let mut line = self::line(1);
+    for (id, checking_recipe) in [
+        ("main", false),
+        ("ordinary", false),
+        ("ready", true),
+        ("gate", false),
+        ("next-main", false),
+    ] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: id == "gate",
+            repo: String::new(),
+            at: At::Place,
+            usual: Usual::Unknown,
+            checking_recipe,
+            last: id.ends_with("main"),
+        });
+    }
+    assert_eq!(line.of("main", "test-a", 1).unwrap().0, 3);
+    for id in ["gate", "ordinary"] {
+        assert!(!line.take("main"));
+        assert!(line.take(id));
+        line.leave(id);
+    }
+    assert!(!line.take("main"));
+    line.entries[0].checking_recipe = false;
+    for id in ["ready", "main", "next-main"] {
+        assert!(line.take(id), "{id}");
+        line.leave(id);
+    }
 }
 
 /// Which kind of place such a run has is not known. The one that is left when a short one
@@ -1085,6 +1165,7 @@ fn without_a_pool_no_run_starts_beside_a_held_one_whatever_the_places() {
         at: At::Place,
         usual: Usual::Unknown,
         checking_recipe: false,
+        last: false,
     });
     line.resize(Limits {
         slots: 3,

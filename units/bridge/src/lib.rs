@@ -35,12 +35,15 @@ mod place;
 mod prepared;
 mod program;
 mod recovery;
+mod refusals;
 mod replies;
 mod repositories;
 mod requests;
 mod resume;
 mod role_service;
 mod routing;
+#[cfg(test)]
+mod scripted;
 mod seat;
 mod service;
 mod standby;
@@ -56,14 +59,14 @@ pub use accounts::own_user;
 use activity::Activity;
 use anyhow::{Context, Result, ensure};
 use dispatch_hold::{Hold, SeatConfig};
-use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, TryStreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
     hub::new_id, redact, testing::player::Contracts,
 };
 pub use kit::tuning::Tuning;
 use leaving::{Leaving, Stop};
-use lock::{FileLock, Locks, SeatLock, Serving};
+use lock::{FileLock, Locks, SeatLock, Serving, TurnLock};
 pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
@@ -80,6 +83,35 @@ use tokio::sync::{mpsc, oneshot};
 pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
+/// Concurrent reads when the hub cannot batch a document listing.
+const DOC_READS: usize = 32;
+
+/// A failed batch can mean a key disappeared between listing and reading.
+/// Read in order on that path, skipping vanished keys and leaving later
+/// reads to the caller so a match can end the scan.
+async fn scan_documents<'a>(
+    hub: &'a dyn Hub,
+    prefix: &str,
+    reads: usize,
+) -> kit::hub::Result<impl Stream<Item = kit::hub::Result<Doc>> + 'a> {
+    match hub.doc_list(prefix, reads).await {
+        Ok(docs) => Ok(futures::stream::iter(docs.into_iter().map(Ok)).left_stream()),
+        Err(_) => {
+            let keys = hub.doc_keys(prefix).await?;
+            Ok(futures::stream::iter(keys)
+                .then(move |key| async move { hub.doc_get(&key).await })
+                .filter_map(|row| futures::future::ready(row.transpose()))
+                .right_stream())
+        }
+    }
+}
+
+async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> kit::hub::Result<Vec<Doc>> {
+    scan_documents(hub, prefix, reads)
+        .await?
+        .try_collect()
+        .await
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,7 +152,20 @@ pub struct Options {
     /// For tests: answers in place of `hgl-ai tree`. No host file can set it.
     #[serde(skip)]
     pub played_tree: Option<PlayedTree>,
+    /// For tests: answers in place of each other command that the bridge starts. With it
+    /// no turn has a process or a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_command: Option<PlayedCommand>,
+    /// For tests: the user that the bridge runs as, in place of a lookup, which can ask a
+    /// name service through a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_user: Option<String>,
 }
+
+/// What a command says, line by line, given its first word and its request, or why it did
+/// not start. That of `turn` may prepare, as a line to the turn's endpoint does. For Git
+/// and the probe of the formatter they are the program and its words.
+pub type PlayedCommand = Arc<dyn Fn(&str, &Value) -> std::io::Result<Vec<Value>> + Send + Sync>;
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given
 /// the bridge's host, the login and the command's words.
@@ -139,6 +184,10 @@ pub struct Login {
 }
 
 impl Options {
+    fn own_user(&self) -> Option<String> {
+        self.played_user.clone().or_else(own_user)
+    }
+
     pub fn load() -> kit::settings::Result<Self> {
         Self::load_from(&kit::settings::default_path()?)
     }
@@ -555,6 +604,24 @@ struct RunningTurn {
 }
 
 impl RunningTurn {
+    /// A turn of its own document, with no note.
+    #[cfg(test)]
+    fn played(id: &str, decision: mpsc::Sender<Value>) -> Self {
+        Self {
+            id: id.into(),
+            job: id.into(),
+            delivery: None,
+            more: Vec::new(),
+            topic: None,
+            claims: None,
+            login: Value::Null,
+            moved: false,
+            decision,
+            warning: Default::default(),
+            ending: false,
+        }
+    }
+
     fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
         self.delivery.iter().chain(&self.more)
     }

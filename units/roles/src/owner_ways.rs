@@ -115,7 +115,7 @@ pub fn told(j: &Job, s: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{job::example, limits::Limits, prompt, target::Ask};
+    use crate::{job::example, prompt};
     use serde_json::{Value, json};
 
     const HEAD: &str = "The owner's ways of working";
@@ -206,23 +206,7 @@ mod tests {
         let mut v = worker("deputy-with-ways", false);
         v["thread"]["text"]["issue"]["title"] = json!("The owner's ways do not hold here.");
         let j = Job::parse(&v).unwrap();
-        let s = prompt::build(prompt::Context {
-            job: &j,
-            file: &json!({}),
-            held: None,
-            refresh: None,
-            formatted: None,
-            format_errors: None,
-            unsent: None,
-            passed: None,
-            elsewhere: &Default::default(),
-            build: None,
-            merge: None,
-            ready: &Ask::Plain,
-            given: None,
-            limits: &Limits::default(),
-            relay: false,
-        });
+        let s = prompt::plain(&j);
         assert!(s.starts_with(HEAD), "{s}");
         let order = ["- short-first: ", "You are seat", "do not hold here"];
         let at = order.map(|text| s.find(text).unwrap_or_else(|| panic!("{text}: {s}")));
