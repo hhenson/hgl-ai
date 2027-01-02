@@ -385,9 +385,59 @@ impl Launcher {
         self.fenced.permit(|| Ok(()))
     }
 
+    /// Re-evaluate a `Pending` fence against on-disk launch records without modifying them.
+    /// Clears `Pending` once recovery has removed all dead records, or upgrades to `Unproven`
+    /// if any dead record cannot be proven exited.
+    pub fn recheck(&self) -> io::Result<()> {
+        if self.why() == Some(super::Why::Pending)
+            && let Some(r) = &self.recorder
+        {
+            match inspect_dead(&r.records) {
+                Ok(DeadState::Clear) => self.fenced.look(Some(false)),
+                Ok(DeadState::Pending) => {
+                    return Err(io::Error::other(super::Why::Pending.text()));
+                }
+                Ok(DeadState::Unproven) => {
+                    self.fenced.look(Some(true));
+                    return Err(io::Error::other(RECOVERY));
+                }
+                Err(e) => {
+                    self.fenced.look(None);
+                    return Err(e);
+                }
+            }
+        }
+        self.check()
+    }
+
+    /// What `health` reports for this launcher, checking on-disk launch records read-only so
+    /// every live tester on the host (active, draining, or standby) sees an unproven cap exit.
+    pub fn health_why(&self) -> Option<super::Why> {
+        if self.why() == Some(super::Why::Unproven) {
+            return Some(super::Why::Unproven);
+        }
+        let Some(r) = &self.recorder else {
+            return self.why();
+        };
+        match inspect_dead(&r.records) {
+            Ok(DeadState::Unproven) => {
+                self.fenced.look(Some(true));
+                Some(super::Why::Unproven)
+            }
+            Ok(DeadState::Pending) => self.why().or(Some(super::Why::Pending)),
+            Ok(DeadState::Clear) => {
+                if self.why() == Some(super::Why::Pending) {
+                    self.fenced.look(Some(false));
+                }
+                self.why()
+            }
+            Err(_) => Some(super::Why::Unseen),
+        }
+    }
+
     /// Record a command that is about to start: `what` it is and everything it may write.
     pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
-        self.check()?;
+        self.recheck()?;
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
                 nonce: new_nonce()?,
@@ -481,6 +531,125 @@ impl Launcher {
     }
 }
 
+/// Read-only view of orphaned launch records in `records/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeadState {
+    /// No orphaned launch records exist on disk.
+    Clear,
+    /// At least one orphaned record exists (or the records gate is busy) and can still be
+    /// recovered without a host restart.
+    Pending,
+    /// At least one orphaned record has exited without proof of drainage and requires a host
+    /// restart.
+    Unproven,
+}
+
+/// Inspect `records` without mutating files or signalling processes. Used by admission,
+/// health checks, and pending-fence rechecks across all live testers on the host.
+pub(crate) fn inspect_dead(records: &Records) -> io::Result<DeadState> {
+    let dir = records.dir();
+    if !dir.try_exists()? {
+        return Ok(DeadState::Clear);
+    }
+    let Some(_gate) = FileLock::try_dir(dir)? else {
+        return Ok(DeadState::Pending);
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DeadState::Clear),
+        Err(e) => return Err(e),
+    };
+    let mut nonces = std::collections::BTreeSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && crate::container::valid_nonce(stem)
+        {
+            nonces.insert(stem.to_owned());
+        }
+    }
+    let mut has_pending = false;
+    let here = hgl_ai_kit::way::boot_id();
+    for nonce in nonces {
+        let lock_path = dir.join(format!("{nonce}.lock"));
+        let _held = match FileLock::try_lock_existing(&lock_path)? {
+            Some(lock) if lock.is_at(&lock_path) => Some(lock),
+            Some(_) => continue,
+            None if lock_path.try_exists()? => continue,
+            None => None,
+        };
+        let json = dir.join(format!("{nonce}.json"));
+        if !json.try_exists()? {
+            continue;
+        }
+        let record = super::record::read(&json).ok().filter(|r| r.nonce == nonce);
+        let cap_path = dir.join(format!("{nonce}.cap"));
+        let past = if record.is_none() && super::record::blank(&json).unwrap_or(false) {
+            !super::record::cap_held(&cap_path)
+        } else {
+            let ran = record
+                .as_ref()
+                .and_then(|r| r.boot.clone())
+                .or_else(|| super::record::read_boot(dir, &nonce));
+            ran.is_some() && here.is_some() && ran != here
+        };
+        if past {
+            has_pending = true;
+            continue;
+        }
+        let Some(record) = record else {
+            return Ok(DeadState::Unproven);
+        };
+        match &record.container {
+            Container::Gate | Container::CapSetup | Container::Cap { .. } => {
+                let Ok(file) = std::fs::File::open(&cap_path) else {
+                    return Ok(DeadState::Unproven);
+                };
+                if !FileLock::try_file(&file)? {
+                    has_pending = true;
+                    continue;
+                }
+                if cap_proven(&record.container, file).unwrap_or(false) {
+                    has_pending = true;
+                } else {
+                    return Ok(DeadState::Unproven);
+                }
+            }
+            Container::Session { sid: None, .. } => {
+                has_pending = true;
+            }
+            #[cfg(target_os = "macos")]
+            Container::Profile { .. } => {
+                has_pending = true;
+            }
+            _ => return Ok(DeadState::Unproven),
+        }
+    }
+    Ok(if has_pending {
+        DeadState::Pending
+    } else {
+        DeadState::Clear
+    })
+}
+
+fn cap_proven(container: &Container, file: std::fs::File) -> io::Result<bool> {
+    if *container == Container::CapSetup {
+        // The supervisor exited without authorization to run the test.
+        return Ok(true);
+    }
+    if *container == Container::Gate && file.metadata()?.len() == NO_START.len() as u64 {
+        use std::io::Read;
+        let mut bytes = [0; NO_START.len()];
+        (&file).read_exact(&mut bytes)?;
+        return Ok(bytes == *NO_START);
+    }
+    Ok(matches!(
+        cap_output(file, Box::new(io::sink()))?,
+        CapReply::Result(_)
+    ))
+}
+
 /// Between two looks at what another process holds.
 fn pause() {
     std::thread::sleep(Duration::from_millis(20));
@@ -496,9 +665,14 @@ fn none_lost(
     cancel: &Cancel,
     pause: &dyn Fn(),
 ) -> io::Result<Option<FileLock>> {
-    fenced.permit(|| Ok(()))?;
+    if let Some(why @ (super::Why::Unproven | super::Why::Unseen)) = fenced.why() {
+        return Err(io::Error::other(why.text()));
+    }
     match survey(records, &|| cancel.is_cancelled(), pause)? {
-        Some((s, gate)) if s.unproven.is_empty() => Ok(Some(gate)),
+        Some((s, gate)) if s.unproven.is_empty() => {
+            fenced.look(Some(false));
+            Ok(Some(gate))
+        }
         Some(_) => {
             fenced.raise();
             Err(io::Error::other(RECOVERY))
@@ -578,26 +752,7 @@ fn scan(
                         continue;
                     }
                 }
-                let proven = (|| -> io::Result<bool> {
-                    let file = file?;
-                    if record.container == Container::CapSetup {
-                        // The supervisor exited without authorization to run
-                        // the test. A setup refusal has no cap result line.
-                        return Ok(true);
-                    }
-                    if record.container == Container::Gate
-                        && file.metadata()?.len() == NO_START.len() as u64
-                    {
-                        use std::io::Read;
-                        let mut bytes = [0; NO_START.len()];
-                        (&file).read_exact(&mut bytes)?;
-                        return Ok(bytes == *NO_START);
-                    }
-                    Ok(matches!(
-                        cap_output(file, Box::new(io::sink()))?,
-                        CapReply::Result(_)
-                    ))
-                })();
+                let proven = file.and_then(|file| cap_proven(&record.container, file));
                 if matches!(proven, Ok(true)) {
                     dead.remove()?;
                     s.proven += 1;
@@ -1080,8 +1235,8 @@ impl Launch {
             if let Some(temp) = self.temp.take() {
                 let _ = temp.keep();
             }
-            self.fenced.raise();
-            held.lose(&FileLock::try_file, &pause);
+            let fenced = &self.fenced;
+            held.lose(&FileLock::try_file, &pause, || fenced.mark_pending());
             return;
         }
         if let Container::Session {
@@ -1512,7 +1667,7 @@ mod tests {
                 drop(permit.take());
             }
         };
-        held.lose(&take, &wait);
+        held.lose(&take, &wait, || {});
         assert_eq!((tries.get(), records.live().unwrap()), (3, 0));
         assert_eq!(look().err().unwrap().to_string(), RECOVERY);
     }

@@ -264,7 +264,11 @@ impl Worker {
             self.line.send_modify(|line| line.leave(id));
         };
         #[cfg(unix)]
-        tokio::join!(place, self.watch_commands(clock, id));
+        if self.serving.lock().unwrap().is_none() {
+            tokio::join!(place, self.watch_commands(clock, id));
+        } else {
+            place.await;
+        }
         #[cfg(windows)]
         place.await;
         std::future::pending().await
@@ -308,6 +312,63 @@ impl Worker {
         }
     }
 
+    /// Recover orphaned launch records while this tester holds the work: wakes immediately
+    /// when a local step loses its cap result, and checks each second while earlier testers
+    /// hold runs or a local loss/unreadable record directory is unresolved.
+    #[cfg(unix)]
+    pub(super) async fn watch_host_commands(&self, h: &Bus) {
+        let mut stop = self.stop.subscribe();
+        let clock = h.clock();
+        let wake = self.lane.launcher.fenced.waiter();
+        let mut stopped = std::pin::pin!(async {
+            let _ = stop.wait_for(|s| *s).await;
+        });
+        loop {
+            let beside = !self.beside.lock().unwrap().is_empty();
+            let why = self.lane.launcher.why();
+            let active = match why {
+                Some(Why::Unproven) => !self.line.borrow().fenced,
+                Some(Why::Pending | Why::Unseen) => true,
+                None => beside,
+            };
+            if !active {
+                tokio::select! {
+                    biased;
+                    () = &mut stopped => return,
+                    () = wake.notified() => {}
+                }
+                continue;
+            }
+            let next = clock.now() + chrono::Duration::seconds(1);
+            let held = tokio::select! {
+                biased;
+                () = &mut stopped => return,
+                held = self.root_cleanup.clone().lock_owned() => held,
+            };
+            let w = self.clone();
+            let look = tokio::task::spawn_blocking(move || {
+                let _held = held;
+                w.look_at_commands()
+            });
+            match look.await {
+                Ok(Ok(true)) => {
+                    if let Some(pool) = self.lane.pool() {
+                        pool.wake();
+                    }
+                }
+                Ok(Ok(false)) => tracing::error!("{RECOVERY}"),
+                Ok(Err(e)) => tracing::warn!(%e, "no test starts: launch records are unclear"),
+                Err(e) => tracing::warn!(%e, "the look at the launch records failed"),
+            }
+            tokio::select! {
+                biased;
+                () = &mut stopped => return,
+                () = wake.notified() => {}
+                () = clock.until(next) => {}
+            }
+        }
+    }
+
     /// Look each second whether an earlier tester that still runs has lost a command of the
     /// run `id` (hgl-ai#8186). Its own fence is not seen here, but the launch record that it
     /// let go is. Each start looks for itself: this tells the line and `health`.
@@ -321,7 +382,7 @@ impl Worker {
             // made again also after the steps of the run.
             let due = match why {
                 Some(Why::Unproven) => !self.line.borrow().fenced,
-                Some(Why::Unseen) => true,
+                Some(Why::Pending | Why::Unseen) => true,
                 None => !self.lane.live.has_ended(id),
             };
             if due {

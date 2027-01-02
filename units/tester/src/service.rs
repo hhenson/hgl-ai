@@ -852,10 +852,14 @@ pub struct Worker {
 }
 /// Why no test starts where a command may be left, and the way past that.
 fn cap_check(lane: &Lane) -> Option<hgl_ai_kit::Check> {
-    let (why, fix) = match lane.launcher.why()? {
+    let (why, fix) = match lane.launcher.health_why()? {
         Why::Unseen => (
             "the launch records of an earlier tester cannot be read, and no test starts",
             "the tester looks again each second: if this stays, read its log",
+        ),
+        Why::Pending => (
+            "a cap ended without its result, and recovery is under way",
+            "wait for cap recovery; if this stays, restart this host with `hgl-ai restart HOST`",
         ),
         Why::Unproven => (
             "a cap ended without its result, and no test starts",
@@ -1127,6 +1131,13 @@ impl Worker {
                     watcher.watch_claims(&bus).await;
                 }
             };
+            #[cfg(unix)]
+            tokio::join!(
+                peers,
+                watcher.watch_builds(&bus),
+                watcher.watch_host_commands(&bus)
+            );
+            #[cfg(windows)]
             tokio::join!(peers, watcher.watch_builds(&bus));
         }));
         // A blocked queue write must not delay unrelated runs or startup.
@@ -1233,7 +1244,13 @@ impl Worker {
                                 .restore_binding(h.as_ref(), &id, known, *expected)
                                 .await;
                         }
-                        Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                        Recovery::Finish(outcome) => {
+                            worker.finish(h.as_ref(), &id, outcome).await?;
+                            let (lane, run) = (worker.lane.clone(), id.clone());
+                            tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run)))
+                                .await?;
+                            Ok(())
+                        }
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
                         Recovery::Replacement(run) => {
                             worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
@@ -2388,7 +2405,7 @@ impl Worker {
             tracing::warn!(%id, %e, "could not retire queue return");
         }
         if r["published"] != true && r["taking"] == true {
-            if let Err(e) = self.lane.launcher.check() {
+            if let Err(e) = self.lane.launcher.recheck() {
                 bail!("retaining claim, {e}");
             }
             if r["freed"] != true && task(&r).is_some() {
