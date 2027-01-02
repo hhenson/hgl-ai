@@ -1,15 +1,17 @@
 //! Settings accessed through calls and named descriptors.
 use super::records::{Records, Targets, join};
 use super::{
-    Readers, literal,
+    RULE, Readers, literal,
     metadata::{Discovered, Setting, scalar},
     test_only,
 };
+use crate::finding::Finding;
 use std::collections::BTreeSet;
 use syn::{Expr, visit::Visit};
 
 pub(super) struct KeyUse {
     active: u64,
+    file: String,
     scope: String,
     reader: String,
     path: syn::Path,
@@ -21,6 +23,7 @@ pub(super) struct KeyUse {
 pub(super) struct Calls<'a> {
     pub matched: &'a mut BTreeSet<String>,
     pub targets: Targets,
+    pub path: String,
     pub scope: String,
     pub manual: &'a Readers,
     pub pending: Vec<KeyUse>,
@@ -116,6 +119,7 @@ impl Calls<'_> {
         if let Expr::Path(p) = expr {
             self.pending.push(KeyUse {
                 active: self.targets.possible,
+                file: self.path.clone(),
                 scope: self.scope.clone(),
                 reader: reader.into(),
                 path: p.path.clone(),
@@ -124,6 +128,9 @@ impl Calls<'_> {
             });
         } else if let Some(key) = literal(expr) {
             self.record(reader, &key, receiver, setting);
+        } else {
+            let file = self.path.clone();
+            self.unresolved_key(&file, reader);
         }
     }
 
@@ -131,9 +138,29 @@ impl Calls<'_> {
     pub fn finish(mut self) {
         for usage in std::mem::take(&mut self.pending) {
             self.scope = usage.scope;
-            for key in self.records.keys(&self.scope, &usage.path, usage.active) {
-                self.record(&usage.reader, &key, &usage.receiver, usage.setting.clone());
+            let keys = self.records.keys(&self.scope, &usage.path, usage.active);
+            if keys.is_empty() {
+                self.unresolved_key(&usage.file, &usage.reader);
+            } else {
+                for key in keys {
+                    self.record(&usage.reader, &key, &usage.receiver, usage.setting.clone());
+                }
             }
+        }
+    }
+
+    fn unresolved_key(&mut self, file: &str, reader: &str) {
+        if matches!(reader, "Every" | "Count")
+            && !self.manual.contains_key(&format!("{}:@", self.module()))
+        {
+            self.out.push(Finding::new(
+                RULE,
+                file,
+                format!(
+                    "{}:{reader} key must be a string literal or constant",
+                    self.module()
+                ),
+            ));
         }
     }
 

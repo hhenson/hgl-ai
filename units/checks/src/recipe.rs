@@ -11,6 +11,8 @@
 //! a step takes an exact `jobs` count or the older `min_jobs` spelling with an estimate.
 //! Both readers accept the `train` step trigger from `step.v2`.
 //! Both readers accept the optional `compile` role from `step.v1`.
+//! Both readers accept `resource:NAME` and `resource:NAME/MODE` needs from `step.v3`
+//! and `file.tester.tests.v3`.
 //! `tests.toml` is read as `file.tester.tests.v2`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
@@ -607,6 +609,9 @@ pub enum Need {
     Source(String),
     /// `git:NAME`: a pinned `[[git]]` dependency.
     Git(String),
+    /// `resource:NAME` or `resource:NAME/MODE`: a repository-built resource, optionally
+    /// restricted to one mode.
+    Resource(String, Option<String>),
 }
 
 impl Need {
@@ -617,6 +622,9 @@ impl Need {
                     .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
         };
         let (kind, name) = s.split_once(':').unwrap_or(("step", s));
+        if kind == "resource" {
+            return parse_resource_need(s, name);
+        }
         if !ok(name) {
             return Err(RecipeError::Invalid(format!("need {s:?}")));
         }
@@ -627,10 +635,22 @@ impl Need {
             "source" => Ok(Need::Source(name.into())),
             "git" => Ok(Need::Git(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool:, step:, source: or git:"
+                "need {s:?}: use sdk:, tool:, step:, source:, git: or resource:"
             ))),
         }
     }
+}
+
+fn parse_resource_need(s: &str, body: &str) -> Result<Need, RecipeError> {
+    let (name, mode) = match body.split_once('/') {
+        Some((name, mode)) => (name, Some(mode)),
+        None => (body, None),
+    };
+    let valid_name = name_ok(name) && !name.contains(['.', '-']);
+    if !valid_name || mode.is_some_and(|m| !name_ok(m)) {
+        return Err(RecipeError::Invalid(format!("need {s:?}")));
+    }
+    Ok(Need::Resource(name.into(), mode.map(str::to_owned)))
 }
 
 impl std::fmt::Display for Need {
@@ -641,6 +661,8 @@ impl std::fmt::Display for Need {
             Need::Step(n) => write!(f, "step:{n}"),
             Need::Source(n) => write!(f, "source:{n}"),
             Need::Git(n) => write!(f, "git:{n}"),
+            Need::Resource(n, None) => write!(f, "resource:{n}"),
+            Need::Resource(n, Some(m)) => write!(f, "resource:{n}/{m}"),
         }
     }
 }
@@ -1015,6 +1037,7 @@ impl Recipe {
             {
                 return Err(at(&format!("time {t:?}: use 90s, 40m, 2h")));
             }
+            let mut resources = BTreeMap::new();
             for n in &s.needs {
                 match Need::parse(n)? {
                     Need::Step(dep) if !seen.contains(&dep) => {
@@ -1027,6 +1050,13 @@ impl Recipe {
                         return Err(at(&format!(
                             "needs git dependency {git}, which is not declared"
                         )));
+                    }
+                    Need::Resource(name, mode) => {
+                        if let Some(prev) = resources.insert(name.clone(), mode.clone())
+                            && prev != mode
+                        {
+                            return Err(at(&format!("conflicting modes for resource:{name}")));
+                        }
                     }
                     _ => {}
                 }
@@ -1682,6 +1712,56 @@ time = "60m"
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("not a field of a tests recipe"), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn resource_needs_accept_both_forms_and_refuse_malformed_modes() {
+        for (raw, expected) in [
+            ("resource:compiler", Need::Resource("compiler".into(), None)),
+            (
+                "resource:compiler/plain",
+                Need::Resource("compiler".into(), Some("plain".into())),
+            ),
+            (
+                "resource:tool_1/opt-2.3",
+                Need::Resource("tool_1".into(), Some("opt-2.3".into())),
+            ),
+        ] {
+            let need = Need::parse(raw).unwrap();
+            assert_eq!(need, expected);
+            assert_eq!(need.to_string(), raw);
+        }
+        let long = format!("resource:{}", "a".repeat(41));
+        let long_mode = format!("resource:a/{}", "b".repeat(41));
+        for invalid in [
+            "resource:",
+            "resource:compiler/",
+            "resource:/plain",
+            "resource:Compiler",
+            "resource:a-b",
+            "resource:a.b",
+            "resource:compiler/Plain",
+            "resource:compiler/a/b",
+            "resource:compiler/-bad",
+            "resource:compiler/.bad",
+            long.as_str(),
+            long_mode.as_str(),
+        ] {
+            assert!(Need::parse(invalid).is_err(), "{invalid}");
+        }
+        let ok = "repo = 'demo'\n[[step]]\nname = 'a'\nrun = 'x'\n\
+                  needs = ['resource:compiler', 'resource:sdk/plain']\n";
+        assert!(Recipe::parse(ok).is_ok());
+        assert!(Recipe::parse_tests(ok).is_ok());
+        for conflict in [
+            "['resource:compiler/plain', 'resource:compiler/debug']",
+            "['resource:compiler', 'resource:compiler/plain']",
+        ] {
+            let text =
+                format!("repo = 'demo'\n[[step]]\nname = 'a'\nrun = 'x'\nneeds = {conflict}\n");
+            assert!(Recipe::parse(&text).is_err(), "{conflict}");
+            assert!(Recipe::parse_tests(&text).is_err(), "{conflict}");
         }
     }
 }
