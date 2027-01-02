@@ -2,9 +2,9 @@
 use super::{deputy::refused, *};
 use std::collections::BTreeMap;
 
-const EXAMPLES: &str = "rules/doc.rules.v2.examples/";
+pub(super) const EXAMPLES: &str = "rules/doc.rules.v2.examples/";
 
-fn example(name: &str) -> Value {
+pub(super) fn example(name: &str) -> Value {
     serde_json::from_str(&inputs::CONTRACTS[&format!("{EXAMPLES}{name}.json")]).unwrap()
 }
 fn check(doc: &Value) -> anyhow::Result<()> {
@@ -18,7 +18,7 @@ fn three() -> Value {
     example("ok/standing-second-provider")
 }
 /// A hub that holds `doc` as an earlier version stored it.
-async fn holding(doc: &Value) -> Ctx {
+pub(super) async fn holding(doc: &Value) -> Ctx {
     let (_, ctx) = fixture();
     ctx.hub.doc_create(RULES, doc.clone()).await.unwrap();
     ctx

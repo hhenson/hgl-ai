@@ -32,6 +32,12 @@ impl Reading {
         let of = |pass: &Bytes| nonce.and_then(|n| pass.get(n)).copied().unwrap_or(0);
         (of(&self.before), of(&self.after))
     }
+
+    /// Whether both passes saw a process of the step. Without that, its two zeroes only
+    /// say that it gets no credit.
+    pub fn knows(&self, nonce: Option<&str>) -> bool {
+        nonce.is_some_and(|n| self.before.contains_key(n) && self.after.contains_key(n))
+    }
 }
 
 /// The reading that serves at present.

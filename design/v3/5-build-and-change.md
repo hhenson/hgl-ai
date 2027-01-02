@@ -230,8 +230,8 @@ the change that adds the record still builds the package.
 **One change, one unit (V6).** A pull request touches exactly one of: one directory under
 `units/` or `libs/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
 request opens; for `libs/` it does so once hgl-ai#8458 has landed.
-A change of a unit may also add or remove its own name in the list of users of `libs/<name>/lib.toml`, and nothing else there.
-It gates that unit and the library.
+A change of a unit or a library may also add or remove its own name in the list of users of `libs/<name>/lib.toml`, for a library that it starts or stops using, and nothing else there.
+It gates both, and follows the users of each library to the end.
 `units/README.md`, rule 1, has this and the other exceptions.
 Beyond them the rule is strict: a contract change and the unit that provides it are two
 changes (owner, 2026-12-18). Only the operator's override or the owner's own hand can land
