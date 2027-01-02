@@ -274,13 +274,13 @@ impl Lane {
         let proof = matches!(purpose, "gate" | "ready");
         let is_judge = self.cfg.is_judge(repo);
         // A build of purpose `main` runs no built-in check.
-        let installed = match purpose {
-            "main" => None,
-            _ => self.installed_checks(repo)?,
+        let (judge, installed) = match purpose {
+            "main" => (None, None),
+            _ => match self.judge(repo, &ws, main, programs)? {
+                Some((judge, installed)) => (Some(judge), installed),
+                None => (None, None),
+            },
         };
-        let judge = (installed.as_ref())
-            .map(|installed| self.judge(&ws, main, programs, installed))
-            .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
             self.check_target(
@@ -609,6 +609,7 @@ impl Lane {
         let screen_batch = is_judge || ready_can_answer_full_gate(b);
         let ready_key = if purpose == "ready"
             && !left_for_train
+            && (!is_judge || installed.is_some())
             && (!screen_batch || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())

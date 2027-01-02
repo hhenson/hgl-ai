@@ -379,12 +379,20 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
+        let Some(sub) = sub else {
+            operating::check_fields(shape, value, key)?;
+            replace(doc, section, value);
+            return Ok(());
+        };
         let (field, name) = sub
-            .and_then(|s| s.split_once('.'))
-            .filter(|(field, _)| matches!(*field, "batch" | "group_conflict" | "figures"))
-            .context(
-                "use lander.batch.REPO or lander.group_conflict.REPO, or lander.figures.FIELD",
-            )?;
+            .split_once('.')
+            .filter(|(field, _)| {
+                matches!(
+                    *field,
+                    "batch" | "group_conflict" | "review_wait" | "figures"
+                )
+            })
+            .context("use lander.batch.REPO or lander.group_conflict.REPO, or lander.review_wait.REPO; figures use lander.figures.FIELD")?;
         if field == "figures" {
             return lander_figure(doc, name, value);
         }
@@ -575,6 +583,12 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
     if let Some(k) = key {
         write(&mut doc, k, &b["value"], m.env.sender == "deploy", name)?;
     }
+    ensure!(
+        ["train_repositories", "compile_ahead", "group_proof"]
+            .iter()
+            .all(|field| old["lander"][field] == doc["lander"][field]),
+        "changes to lander train membership or compile modes need the active lander's answer"
+    );
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
     if let Some(name) = name {
         event["by"] = json!(name);

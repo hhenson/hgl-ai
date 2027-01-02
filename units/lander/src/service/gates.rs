@@ -315,7 +315,20 @@ impl Lander {
 
     /// The pass of each target on each platform into `work`, and what is still
     /// to ask for.
-    pub(super) async fn gate(
+    #[inline(never)]
+    pub(super) fn gate<'f>(
+        &'f self,
+        lane: &'f Lane,
+        ask: &'f LandAsk,
+        asked: Result<&'f Asked, &'f str>,
+        view: &'f View,
+        on: (&'f Staged, &'f Past<'f>, Option<&'f Above>),
+        j: &'f mut Judged,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.gate_inner(lane, ask, asked, view, on, j))
+    }
+
+    async fn gate_inner(
         &self,
         lane: &Lane,
         ask: &LandAsk,
