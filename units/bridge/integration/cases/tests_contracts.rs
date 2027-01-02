@@ -360,18 +360,18 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     let mut h = H::new(json!([])).await;
     let root = h.opts.data_dir.join("roles-examples");
     copy_fixtures(&contracts().join("roles"), &root);
-    let path = root.join("cmd.roles.turn.v2.examples/ok/failed.json");
+    let path = root.join("cmd.roles.turn.v3.examples/ok/failed.json");
     let mut example: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     example["result"]["failure"]["ending"] = json!({"kind":"unexpected"});
     assert!(
         h.p.contracts
-            .check_value("cmd.roles.turn.v2", &example)
+            .check_value("cmd.roles.turn.v3", &example)
             .is_empty()
     );
     std::fs::write(path, example.to_string()).unwrap();
     let roles = CommandPlayer::new(
         &[root],
-        "cmd.roles.turn.v2",
+        "cmd.roles.turn.v3",
         &h.opts.data_dir.join("malformed"),
     )
     .unwrap();

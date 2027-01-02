@@ -540,7 +540,7 @@ impl H {
         }
         let roles = CommandPlayer::new(
             &[contracts()],
-            "cmd.roles.turn.v2",
+            "cmd.roles.turn.v3",
             &dir.path().join("player"),
         )
         .unwrap();
@@ -1518,7 +1518,7 @@ fn event_turn(h: &mut H, message: Value) {
 /// has the runs; `h.roles` stays as it was.
 #[cfg(feature = "integration")]
 fn turn_result(h: &mut H, field: &str, value: Value) -> CommandPlayer {
-    let id = "cmd.roles.turn.v2";
+    let id = "cmd.roles.turn.v3";
     let root = h._dir.path().join("event");
     let ok = root.join(format!("{id}.examples/ok"));
     std::fs::create_dir_all(&ok).unwrap();
