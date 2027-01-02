@@ -356,7 +356,7 @@ impl Write for CommandOutput<'_> {
 /// Run the result of [parse] or [parse_process] with the caller's streams.
 /// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
 /// A caller can add `--json` to `args` after parsing to require a JSON result.
-/// On a parse error, look for `--json` in the raw arguments.
+/// On a parse error, only a global `--json` selects JSON output.
 /// The command gets `stdin` as supplied here, without reading the request again.
 pub fn run_parsed(
     cmd: &dyn Command,
@@ -368,7 +368,7 @@ pub fn run_parsed(
 ) -> i32 {
     let json = match &parsed {
         Ok(ctx) => ctx.json || arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
-        Err(_) => args.iter().any(|a| a == "--json"),
+        Err(_) => arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
     };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
@@ -625,6 +625,21 @@ mod tests {
                 );
             }
         }
+        let (code, out, err) = call(
+            &[
+                "override",
+                "skip",
+                "m-1",
+                "--reason",
+                "--json",
+                "--request",
+                "-",
+            ],
+            "bad",
+        );
+        assert_eq!(code, EXIT_FAIL);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("reading JSON"), "{err}");
         let (code, out, _) = call(&["say", "--request", "-", "--json"], "bad");
         assert_eq!(code, EXIT_FAIL);
         assert!(serde_json::from_str::<Value>(&out).unwrap()["error"].is_string());
