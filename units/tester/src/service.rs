@@ -835,6 +835,7 @@ pub struct Worker {
     later: Arc<Mutex<BTreeSet<String>>>,
     // Those of runs whose files this process holds. They outlast its hold on the work.
     finishing: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    finishing_count: tokio::sync::watch::Sender<usize>,
     // Set once this tester has no part in `root` but the runs whose files it holds.
     stop: tokio::sync::watch::Sender<bool>,
     // Set by the shutdown, which ends those too.
@@ -855,10 +856,14 @@ pub struct Worker {
 }
 /// Why no test starts where a command may be left, and the way past that.
 fn cap_check(lane: &Lane) -> Option<hgl_ai_kit::Check> {
-    let (why, fix) = match lane.launcher.why()? {
+    let (why, fix) = match lane.launcher.health_why()? {
         Why::Unseen => (
             "the launch records of an earlier tester cannot be read, and no test starts",
             "the tester looks again each second: if this stays, read its log",
+        ),
+        Why::Pending => (
+            "a cap ended without its result, and recovery is under way",
+            "wait for cap recovery; if this stays, restart this host with `hgl-ai restart HOST`",
         ),
         Why::Unproven => (
             "a cap ended without its result, and no test starts",
@@ -920,6 +925,7 @@ impl Worker {
             waking: Default::default(),
             later: Default::default(),
             finishing: Default::default(),
+            finishing_count: tokio::sync::watch::channel(0).0,
             executing: tokio::sync::watch::channel(BTreeSet::new()).0,
             beside: Default::default(),
             reports: Arc::new(tokio::sync::Mutex::new(true)),
@@ -1130,6 +1136,13 @@ impl Worker {
                     watcher.watch_claims(&bus).await;
                 }
             };
+            #[cfg(unix)]
+            tokio::join!(
+                peers,
+                watcher.watch_builds(&bus),
+                watcher.watch_host_commands(&bus)
+            );
+            #[cfg(windows)]
             tokio::join!(peers, watcher.watch_builds(&bus));
         }));
         // A blocked queue write must not delay unrelated runs or startup.
@@ -1210,14 +1223,28 @@ impl Worker {
     /// With the file of the run in `held` this goes on after the work is given up, and
     /// the next tester leaves the run alone until it ends.
     fn retry_held(&self, h: Bus, id: String, work: Recovery, held: beside::Held) {
+        struct FinishingGuard(tokio::sync::watch::Sender<usize>);
+        impl Drop for FinishingGuard {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n = n.saturating_sub(1));
+            }
+        }
         let worker = self.clone();
-        let (mut stop, set) = match held {
-            Some(_) => (self.over.subscribe(), &self.finishing),
-            None => (self.stop.subscribe(), &self.retries),
+        let (mut stop, set, finishing_guard) = match held {
+            Some(_) => {
+                self.finishing_count.send_modify(|n| *n += 1);
+                (
+                    self.over.subscribe(),
+                    &self.finishing,
+                    Some(FinishingGuard(self.finishing_count.clone())),
+                )
+            }
+            None => (self.stop.subscribe(), &self.retries, None),
         };
         let clock = h.clock();
         let start = clock.now();
         let task = async move {
+            let _finishing = finishing_guard;
             let _held = held;
             retry_on_clock(
                 clock,
@@ -1236,7 +1263,13 @@ impl Worker {
                                 .restore_binding(h.as_ref(), &id, known, *expected)
                                 .await;
                         }
-                        Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                        Recovery::Finish(outcome) => {
+                            worker.finish(h.as_ref(), &id, outcome).await?;
+                            let (lane, run) = (worker.lane.clone(), id.clone());
+                            tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run)))
+                                .await?;
+                            Ok(())
+                        }
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
                         Recovery::Replacement(run) => {
                             worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
@@ -1299,6 +1332,12 @@ impl Worker {
             let Some((_, mut done)) = next else { return };
             let _ = done.wait_for(|v| *v).await;
         }
+    }
+    /// Wait until every run whose `Live` file this tester held after handover has
+    /// finished its publication retries and scratch cleanup.
+    pub(crate) async fn finishing_done(&self) {
+        let mut count = self.finishing_count.subscribe();
+        let _ = count.wait_for(|&n| n == 0).await;
     }
     pub(crate) async fn finish_discovery(&self) {
         let task = self.discovery.lock().unwrap().take();
@@ -1886,13 +1925,13 @@ impl Worker {
         held: &mut beside::Held,
     ) -> Result<()> {
         self.note_ended(held);
-        let owed = self.try_finish(h.as_ref(), id, result).await;
-        let (lane, run) = (self.lane.clone(), id.to_owned());
-        let cleared = tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run))).await;
-        if let Some(result) = owed {
+        if let Some(result) = self.try_finish(h.as_ref(), id, result).await {
             self.retry_held(h, id.into(), Recovery::Finish(result), held.take());
+            return Ok(());
         }
-        Ok(cleared?)
+        let (lane, run) = (self.lane.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run))).await?;
+        Ok(())
     }
 
     fn return_marker(&self, id: &str) -> std::path::PathBuf {
@@ -2218,8 +2257,30 @@ impl Worker {
         None
     }
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
-        self.check_task(h, r, cancel).await?;
-        Ok(self.lane.launcher.check()?)
+        loop {
+            self.check_task(h, r, cancel).await?;
+            #[cfg(unix)]
+            match self.lane.launcher.recheck() {
+                Ok(()) => return Ok(()),
+                Err(_) if self.lane.launcher.why() == Some(Why::Pending) => {
+                    let mut changes = self.lane.launcher.fenced.changes();
+                    if self.lane.launcher.why() != Some(Why::Pending) {
+                        continue;
+                    }
+                    let clock = h.clock();
+                    tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => bail!("ended"),
+                        _ = changes.changed() => {}
+                        () = beside::pause(clock.as_ref()) => {}
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            #[cfg(windows)]
+            return Ok(self.lane.launcher.recheck()?);
+        }
     }
     async fn check_task(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
         if let Some(t) = task(r) {
@@ -2399,7 +2460,7 @@ impl Worker {
             tracing::warn!(%id, %e, "could not retire queue return");
         }
         if r["published"] != true && r["taking"] == true {
-            if let Err(e) = self.lane.launcher.check() {
+            if let Err(e) = self.lane.launcher.recheck() {
                 bail!("retaining claim, {e}");
             }
             if r["freed"] != true && task(&r).is_some() {

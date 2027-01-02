@@ -231,7 +231,7 @@ as one that cannot be read.
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from the direct path and from the queue.
 `to` is `worker` for the causes `outside` and `moved`, for an empty `comparison` and for closing-line refusals, and `operator` for the rest but the next.
 A Ready on another branch than the task's active claim also goes to `worker`, with the claimed branch in `expected_branch`: the worker's bridge mends it without a model turn, and nobody gets a hand-back (hgl-ai#8977).
-That is so only for an implementor's Ready with nothing else wrong: not if its branch is another task's, it names another pull request, the task's pull request is closed or is still open from an ended life, or the claim is of other settings.
+That is so only for an implementor's Ready with nothing else wrong: not if it has v2's `ready_authors`, which the bridge does not mend, its branch is another task's, it names another pull request, the task's pull request is closed or is still open from an ended life, or the claim is of other settings.
 A refusal has one event, but for a head that stays unproved it has two: first `operator`, then `worker`.
 Each goes out for each such Ready. The coordinator gives the `worker` one to the controller too if no worker is bound or the worker has had that cause at that head, so the controller can then have two notes (hgl-ai#7358).
 The refusal is saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also if what was wrong is right by then, and no event is published twice.

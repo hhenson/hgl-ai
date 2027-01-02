@@ -569,7 +569,7 @@ async fn a_look_that_failed_is_made_again_after_the_steps_of_the_run() {
     let clock = site.h.clock();
     let mut line = w.line.subscribe();
     tokio::select! {
-        () = w.free_place(clock.as_ref(), RUN) => {}
+        _ = async { tokio::join!(w.free_place(clock.as_ref(), RUN), w.watch_host_commands(&site.h)) } => {}
         lifted = line.wait_for(|l| !l.fenced) => drop(lifted.unwrap()),
     }
     assert!(!w.lane.launcher.fenced() && w.line.borrow().running().is_empty());
@@ -1786,4 +1786,253 @@ async fn a_start_removes_the_ends_of_runs_that_are_over() {
         assert_eq!(ends.asked().await, !over);
         ends.stop().await;
     }
+}
+
+fn lose_cap_record(w: &Worker, evidence: &[u8]) -> std::path::PathBuf {
+    use crate::exec::record::{Container, Record};
+    let nonce = crate::exec::launch::new_nonce().unwrap();
+    let rec = w
+        .lane
+        .launcher
+        .records()
+        .unwrap()
+        .create(Record {
+            nonce,
+            what: "step".into(),
+            owner: std::process::id(),
+            container: Container::Cap { pid: 1, leader: 1 },
+            roots: vec![],
+            boot: hgl_ai_kit::way::boot_id(),
+        })
+        .unwrap();
+    let cap = rec.evidence();
+    std::fs::write(&cap, evidence).unwrap();
+    rec.lose(&FileLock::try_file, &|| {}, || {
+        w.lane.launcher.fenced.mark_pending();
+    });
+    cap
+}
+
+/// A cap result rejected on a status mismatch leaves a valid cap proof on disk and raises a
+/// recoverable `Pending` fence. The active tester recovers it while the run's owner still
+/// holds `Live`, after which the owner finishes publication and both resume without restart.
+#[tokio::test(start_paused = true)]
+async fn a_recoverable_cap_loss_clears_before_live_is_released_without_restart() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let earlier = Worker::new(site.lane());
+    let held = site.former(&earlier.lane).await;
+    let active = Worker::new(site.lane());
+    let mut looks = active.lane.launcher.fenced.looks();
+    active.start(site.h.clone()).await.unwrap();
+    looks.wait_for(|&n| n >= 1).await.unwrap();
+
+    // Create a Cap record with a valid saved cap result, then lose it under the records lock.
+    let cap = lose_cap_record(
+        &earlier,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    assert!(earlier.lane.launcher.fenced());
+
+    // Owner finishes with supervision error: complete() retains Live while Pending.
+    earlier
+        .finish_job(
+            site.h.clone(),
+            RUN,
+            Err(anyhow::anyhow!("test supervision failed")),
+            Some(held),
+        )
+        .await;
+    let before = get(site.h.as_ref(), RUN).await.unwrap().value;
+    assert_eq!(before["status"], "not-run");
+    assert_ne!(before["published"], true);
+    assert!(active.lane.live.others().unwrap().runs.contains_key(RUN));
+
+    // Active tester's watcher recovers the saved cap result while Live is still held.
+    let pub_gate = site.p.hub.gate("publish:evt.tester.not_run");
+    let before_look = *looks.borrow_and_update();
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    looks.wait_for(|&n| n > before_look).await.unwrap();
+    assert!(
+        !cap.exists() && !active.lane.launcher.fenced(),
+        "saved cap proof cleared without restart"
+    );
+    assert!(cap_check(&active.lane).is_none());
+    // If the owner's 1s retry raced recovery and backed off to +2s, wake it now.
+    site.p.clock.advance(chrono::Duration::seconds(2));
+    pub_gate.reached().await;
+    assert!(
+        active.lane.live.others().unwrap().runs.contains_key(RUN),
+        "recovery completed before Live was released"
+    );
+    pub_gate.open();
+
+    let mut rows = site.watch(&key(RUN)).await;
+    until(&mut rows, |r| r["published"] == true).await;
+    assert!(cap_check(&earlier.lane).is_none());
+    assert!(earlier.lane.launcher.start("step", &[]).is_ok());
+    earlier.shutdown().await;
+    active.shutdown().await;
+}
+
+/// An unproven cap exit blocks launches and reports the required restart in `health` across
+/// all three live testers (draining, active, and standby). An orphan `.cap`/`.lock` without
+/// `.json` (crash between removals, hgl-ai#6191) is cleared and blocks nothing.
+#[tokio::test(start_paused = true)]
+async fn an_unproven_cap_loss_blocks_and_reports_restart_in_all_three_testers() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let first = Worker::new(site.lane());
+    let held = site.former(&first.lane).await;
+    let second = Worker::new(site.lane());
+    second.start(site.h.clone()).await.unwrap();
+    let third = Worker::new(site.lane()); // standby, not started
+
+    // Crash leftover: orphan .cap and .lock with no .json must not block anyone.
+    let dir = first.lane.launcher.records().unwrap().dir().to_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    let orphan = crate::exec::launch::new_nonce().unwrap();
+    std::fs::write(dir.join(format!("{orphan}.cap")), b"").unwrap();
+    std::fs::write(dir.join(format!("{orphan}.lock")), b"").unwrap();
+    assert!(cap_check(&first.lane).is_none());
+    assert!(cap_check(&second.lane).is_none());
+    assert!(cap_check(&third.lane).is_none());
+    second.lane.launcher.take_over_beside().unwrap();
+    assert!(!dir.join(format!("{orphan}.cap")).exists());
+    assert!(!dir.join(format!("{orphan}.lock")).exists());
+
+    // Now leave an unproven Cap record (empty .cap file).
+    let _cap = lose_cap_record(&first, b"");
+
+    let mut line = second.line.subscribe();
+    site.p.clock.advance(chrono::Duration::seconds(1));
+    line.wait_for(|l| l.fenced).await.unwrap();
+
+    for (name, w) in [("first", &first), ("second", &second), ("third", &third)] {
+        let check = cap_check(&w.lane).unwrap_or_else(|| panic!("{name} missing cap recovery"));
+        assert!(
+            check.line().contains("restart"),
+            "{name} health check: {}",
+            check.line()
+        );
+        assert!(
+            w.lane.launcher.start("step", &[]).is_err(),
+            "{name} must not launch past unproven exit"
+        );
+    }
+    drop(held);
+    first.shutdown().await;
+    second.shutdown().await;
+    third.shutdown().await;
+}
+
+/// An idle `watch_host_commands` (with `beside` empty) must not lose a wakeup when a local
+/// step marks `Pending` or when `health_why` / `recheck` sees an unproven record; and a busy
+/// `records/` directory gate must not trigger a false `cap recovery` health warning.
+#[tokio::test(start_paused = true)]
+async fn idle_watcher_wakes_without_losing_pending_and_busy_gate_is_healthy() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let active = Worker::new(site.lane());
+    let mut looks = active.lane.launcher.fenced.looks();
+    active.start(site.h.clone()).await.unwrap();
+
+    // Holding the records directory gate (as during a normal launch) must not warn in health.
+    let dir = active.lane.launcher.records().unwrap().dir().to_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = FileLock::try_dir(&dir).unwrap().unwrap();
+    assert!(cap_check(&active.lane).is_none());
+    drop(gate);
+
+    // Local recoverable cap loss while `beside` is empty wakes the idle watcher immediately
+    // without advancing the clock, clearing `Pending` and removing the cap record.
+    let before = *looks.borrow_and_update();
+    let cap = lose_cap_record(
+        &active,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    looks.wait_for(|&n| n > before).await.unwrap();
+    assert!(!cap.exists());
+    assert!(!active.lane.launcher.fenced());
+    assert!(cap_check(&active.lane).is_none());
+
+    // A transition to `Unproven` observed by `health_why` also wakes the idle watcher and
+    // raises `line.fenced`.
+    let mut line = active.line.subscribe();
+    let bad = active
+        .lane
+        .launcher
+        .records()
+        .unwrap()
+        .create(crate::exec::record::Record {
+            nonce: crate::exec::launch::new_nonce().unwrap(),
+            what: "step".into(),
+            owner: std::process::id(),
+            container: crate::exec::record::Container::Cap { pid: 1, leader: 1 },
+            roots: vec![],
+            boot: hgl_ai_kit::way::boot_id(),
+        })
+        .unwrap();
+    std::fs::write(bad.evidence(), b"").unwrap();
+    drop(bad);
+    assert_eq!(active.lane.launcher.health_why(), Some(Why::Unproven));
+    line.wait_for(|l| l.fenced).await.unwrap();
+    active.shutdown().await;
+}
+
+/// During a transient `Why::Pending` cap loss with `beside` empty, `none_lost` recovers
+/// instead of bypassing the fence, `check_open` waits for recovery instead of failing
+/// `not-run`, and `note_ended` clears stale `Pending` once recovery removes the dead record.
+#[tokio::test(start_paused = true)]
+async fn pending_cap_loss_waits_for_recovery_without_failing_sibling_runs() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let w = Worker::new(site.lane());
+    let run = example(&site.p, "doc.tester.run.v2", "ready-worker.json");
+    let cancel = Cancel::default();
+
+    // Mark a recoverable Pending cap loss on an unstarted worker (watcher not running).
+    let cap = lose_cap_record(
+        &w,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    assert_eq!(w.lane.launcher.why(), Some(Why::Pending));
+
+    // `check_open` waits while Pending rather than failing immediately as `not-run`.
+    let open = w.check_open(site.h.as_ref(), &run, &cancel);
+    tokio::pin!(open);
+    assert!(futures::poll!(&mut open).is_pending());
+
+    // Once recovery clears the record (as `none_lost` or `watch_host_commands` does),
+    // `check_open` succeeds and `note_ended` clears stale `Pending` on a draining slot.
+    assert!(w.none_lost(&cancel).await);
+    assert!(!cap.exists());
+    open.await.unwrap();
+
+    // Cross-process `DeadState::Pending`: an active worker whose in-memory `why()` is `None`
+    // waits in `check_open` instead of failing as `not-run`, and wakes `watch_host_commands`.
+    let other = Worker::new(site.lane());
+    let cross_cap = lose_cap_record(
+        &other,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    let peer = Worker::new(site.lane());
+    assert_eq!(peer.lane.launcher.why(), None);
+    let cross_open = peer.check_open(site.h.as_ref(), &run, &cancel);
+    tokio::pin!(cross_open);
+    assert!(futures::poll!(&mut cross_open).is_pending());
+    assert_eq!(peer.lane.launcher.why(), Some(Why::Pending));
+    assert!(peer.none_lost(&cancel).await);
+    assert!(!cross_cap.exists());
+    cross_open.await.unwrap();
+
+    // Stale `Pending` on a draining tester clears via `recheck()` inside `note_ended`.
+    let draining = Worker::new(site.lane());
+    let held = Some(site.former(&draining.lane).await);
+    draining.executes(RUN);
+    draining.lane.launcher.fenced.mark_pending();
+    draining.note_ended(&held);
+    assert!(draining.lane.live.has_ended(RUN));
+    assert!(!draining.lane.launcher.fenced());
+    drop(held);
 }

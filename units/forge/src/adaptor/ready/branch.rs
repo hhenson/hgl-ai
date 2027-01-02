@@ -2,7 +2,7 @@
 //! and its pull request where known. Private `doc.forge.binding.*` is written
 //! first and this public document second; startup reconciles every saved claim.
 use super::refused::{Cause, Refusal};
-use super::{Attempt, Hub, IMPL, Ingress, Intent, Ready, Result, Stop, branch_ok, hub_away};
+use super::{Attempt, Hub, Ingress, Intent, Ready, Result, Stop, branch_ok, hub_away};
 use hgl_ai_kit::{HubError, hub::is_repo, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -115,8 +115,7 @@ pub(super) async fn wrong(
         intent.branch, work.branch
     );
     let own = intent.pr.or(intent.created);
-    // The bridge mends an implementor's Ready only.
-    let mut mends = work.worker == IMPL
+    let mut mends = work.mendable
         && intent.repository == ready.repo.full(&work.repo)
         && intent.issue == work.issue
         && intent.base == ready.base

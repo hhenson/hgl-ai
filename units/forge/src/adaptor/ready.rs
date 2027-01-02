@@ -597,6 +597,10 @@ struct Work {
     /// What its author wrote ([`said::of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     said: Option<String>,
+    /// Whether the bridge can mend it onto another branch: an implementor's that names its
+    /// branch and has no v2 `ready_authors`. One queued before this was saved counts as none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mendable: bool,
     /// Its place in EVT. One queued before this was saved has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<u64>,
@@ -763,6 +767,9 @@ async fn checked(
         said: (sender == IMPL)
             .then(|| said::of(&msg.body, head, issue))
             .flatten(),
+        mendable: sender == IMPL
+            && msg.body["branch"].is_string()
+            && msg.body.get("ready_authors").is_none(),
         place: (msg.place.stream == EVENTS).then_some(msg.place.seq),
     };
     work.assignment = assignment_id(ingress, &work, row.writer_id);

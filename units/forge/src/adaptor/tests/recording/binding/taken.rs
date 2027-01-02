@@ -548,11 +548,12 @@ async fn a_queued_ready_keeps_the_worker_that_sent_it() {
     let mut kept = Vec::new();
     for slot in &slots {
         let work = ingress.hub.doc_get(slot).await.unwrap().unwrap().value;
-        kept.push((work["id"].clone(), work["worker"].clone()));
+        kept.push(json!([work["id"], work["worker"], work["mendable"]]));
     }
     assert_eq!(
         kept,
-        [(json!("pin"), json!("pin")), (json!("impl"), json!("impl"))]
+        // The bridge mends the implementor's only.
+        [json!(["pin", "pin", null]), json!(["impl", "impl", true])]
     );
 }
 

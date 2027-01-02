@@ -571,6 +571,7 @@ async fn any_other_branch_refusal_names_no_expected_branch_and_goes_to_the_opera
         ("other pull request", "push the work there"),
         ("other main branch", "push the work there"),
         ("pin updater", "push the work there"),
+        ("v2 authors", "push the work there"),
         ("closed", "#40 of branch tasks/demo-12 is closed"),
         ("ended life", "is still open from before"),
     ] {
@@ -605,6 +606,12 @@ async fn any_other_branch_refusal_names_no_expected_branch_and_goes_to_the_opera
                 bind_pin(&bus).await;
                 msg = sent_by(&ingress, "wrong", "pin-updater", "pin");
                 msg.body["branch"] = json!(LATER);
+            }
+            "v2 authors" => {
+                msg.body["ready_authors"] = json!({
+                    "task": {"repo": "demo", "issue": 12},
+                    "families": ["claude"]
+                });
             }
             "closed" => {
                 {
