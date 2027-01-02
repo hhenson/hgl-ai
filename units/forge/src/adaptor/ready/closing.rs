@@ -35,15 +35,246 @@ pub(super) struct Scan<'a> {
     comment: bool,
 }
 
-/// What the line before is for a list mark that follows it.
+/// What the line before is for a list mark or lazy continuation that follows it.
 #[derive(Default)]
 enum Last {
     /// A paragraph can go on, and not each mark interrupts it.
     Text,
+    /// An open HTML block: `Some(end)` closes on a line containing `end`, `None` on a blank line.
+    Html(Option<&'static str>),
     /// A list item without text yet, which a blank line ends.
     Empty,
     #[default]
     Other,
+}
+
+/// Whether `text` is an ATX heading, which ends a paragraph and is none itself.
+fn heading(text: &str) -> bool {
+    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
+    (1..=6).contains(&hashes) && matches!(text.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
+/// Whether `text` is a setext heading underline (`=` or `-` alone).
+fn setext(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    matches!(bytes.next(), Some(first @ (b'=' | b'-')) if bytes.all(|byte| byte == first))
+}
+
+/// The closing marker of a CommonMark HTML block of type 1–5 (which interrupts a paragraph).
+/// `<!--` (type 2) is tracked separately by `Scan::comment` and returns `Some("")`.
+fn html_block_end(text: &str) -> Option<&'static str> {
+    let rest = text.strip_prefix('<')?;
+    if rest.starts_with("!--") {
+        return Some("");
+    }
+    if rest.starts_with('?') {
+        return Some("?>");
+    }
+    if rest.starts_with("![CDATA[") {
+        return Some("]]>");
+    }
+    if rest
+        .strip_prefix('!')
+        .is_some_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
+    {
+        return Some(">");
+    }
+    let end = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let tag = &rest[..end];
+    let tail = &rest[end..];
+    if !matches!(tail.as_bytes().first(), None | Some(b' ' | b'\t' | b'>')) {
+        return None;
+    }
+    match tag.to_ascii_lowercase().as_str() {
+        "pre" => Some("</pre>"),
+        "script" => Some("</script>"),
+        "style" => Some("</style>"),
+        "textarea" => Some("</textarea>"),
+        _ => None,
+    }
+}
+
+/// Whether `text` ends an open type 1–5 HTML block whose closing marker is `end`.
+fn html_closed(text: &str, end: &str) -> bool {
+    end.is_empty()
+        || text.contains(end)
+        || (end.starts_with("</") && text.to_ascii_lowercase().contains(end))
+}
+
+/// Whether `text` begins a CommonMark HTML block of type 6 (which interrupts a paragraph
+/// and lasts until a blank line).
+fn html_block_tag(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let end = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let tag = &rest[..end];
+    let tail = &rest[end..];
+    let known = matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "blockquote"
+            | "body"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "legend"
+            | "li"
+            | "link"
+            | "main"
+            | "menu"
+            | "menuitem"
+            | "nav"
+            | "noframes"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "p"
+            | "param"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+    );
+    known
+        && (matches!(tail.as_bytes().first(), None | Some(b' ' | b'\t' | b'>'))
+            || tail.starts_with("/>"))
+}
+
+/// Whether `text` is a lone open or close HTML tag (CommonMark HTML block type 7).
+fn html_block_lone_tag(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    if rest.contains(['<', '>']) {
+        return false;
+    }
+    let close = rest.starts_with('/');
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let end = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count();
+    if end == 0 || !rest.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let tail = &rest[end..];
+    if close {
+        tail.trim().is_empty()
+    } else {
+        html_attrs(tail)
+    }
+}
+
+/// Whether `s` is valid CommonMark open-tag attributes before `>`.
+fn html_attrs(mut s: &str) -> bool {
+    loop {
+        let trimmed = s.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed == "/" {
+            return true;
+        }
+        if trimmed.len() == s.len() {
+            return false;
+        }
+        let name = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+            .count();
+        if name == 0 || !matches!(trimmed.as_bytes()[0], b'A'..=b'Z' | b'a'..=b'z' | b'_' | b':') {
+            return false;
+        }
+        s = &trimmed[name..];
+        let after = s.trim_start_matches([' ', '\t']);
+        let Some(val) = after.strip_prefix('=') else {
+            continue;
+        };
+        let val = val.trim_start_matches([' ', '\t']);
+        s = match val.as_bytes().first() {
+            Some(q @ (b'"' | b'\'')) => {
+                let Some((_, rest)) = val[1..].split_once(*q as char) else {
+                    return false;
+                };
+                rest
+            }
+            Some(_) => {
+                let len = val
+                    .bytes()
+                    .take_while(|b| {
+                        !matches!(b, b' ' | b'\t' | b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+                    })
+                    .count();
+                if len == 0 {
+                    return false;
+                }
+                &val[len..]
+            }
+            None => return false,
+        };
+    }
+}
+
+/// Whether `text` is a single-line link reference definition (`[label]: url`).
+fn link_def(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('[') else {
+        return false;
+    };
+    let Some((label, after)) = rest.split_once("]:") else {
+        return false;
+    };
+    if label.trim().is_empty() || label.contains(['[', ']']) {
+        return false;
+    }
+    let after = after.trim();
+    let Some(dest) = after.split_whitespace().next() else {
+        return false;
+    };
+    let tail = after[dest.len()..].trim();
+    tail.is_empty()
+        || (tail.len() >= 2
+            && matches!(
+                (tail.as_bytes().first(), tail.as_bytes().last()),
+                (Some(b'"'), Some(b'"')) | (Some(b'\''), Some(b'\'')) | (Some(b'('), Some(b')'))
+            ))
 }
 
 /// Whether `text` is a thematic break, such as `- - -`, and no list item.
@@ -124,9 +355,17 @@ impl<'a> Scan<'a> {
         }
         if self.comment || line.contains("<!--") {
             match self.comment {
-                // A mark in a comment starts no item, but its text can end one.
-                true if !trimmed.is_empty() => self.leave(column(line, 0)),
-                true => self.last = Last::Other,
+                // An HTML comment block ends a list item on dedent; an inline comment
+                // inside a paragraph keeps lazy continuation across lines.
+                true if !trimmed.is_empty() && !matches!(self.last, Last::Text) => {
+                    self.leave(column(line, 0));
+                }
+                true if trimmed.is_empty() => {
+                    if !matches!(self.last, Last::Html(Some(_))) {
+                        self.last = Last::Other;
+                    }
+                }
+                true => (),
                 false => self.list(line),
             }
             let mut rest = line;
@@ -150,26 +389,51 @@ impl<'a> Scan<'a> {
         let mut text = line.trim();
         let last = std::mem::take(&mut self.last);
         if text.is_empty() {
-            if matches!(last, Last::Empty) {
-                self.items.pop();
+            match last {
+                Last::Empty => {
+                    self.items.pop();
+                }
+                Last::Html(Some(end)) => self.last = Last::Html(Some(end)),
+                _ => (),
             }
             return;
         }
         let mut at = column(line, 0);
-        let open = self.items.len();
-        self.leave(at);
-        let parent = self.items.last().copied().unwrap_or(0);
-        let inside = matches!(last, Last::Text) && self.items.len() == open;
-        // Four columns or more past the open item is code, not a list mark.
-        if at >= parent + 4 {
-            if inside {
-                self.last = Last::Text;
+        let same = self.items.last().is_none_or(|&item| item <= at);
+        if let Last::Html(end) = last
+            && same
+        {
+            if !end.is_some_and(|end| html_closed(text, end)) {
+                self.last = Last::Html(end);
             }
             return;
         }
-        // In the paragraph of the same item not each mark starts a list.
-        if inside && list_mark(text).is_some_and(|mark| !interrupts(text, mark)) {
-            self.last = Last::Text;
+        let parent = self
+            .items
+            .iter()
+            .copied()
+            .rfind(|&item| item <= at)
+            .unwrap_or(0);
+        let indented = at >= parent + 4;
+        if matches!(last, Last::Text) {
+            if !indented && same && setext(text) {
+                return;
+            }
+            let starts_list = list_mark(text).is_some_and(|mark| !same || interrupts(text, mark));
+            let breaks = !indented
+                && (thematic(text)
+                    || heading(text)
+                    || text.starts_with('>')
+                    || html_block_end(text).is_some()
+                    || html_block_tag(text)
+                    || starts_list);
+            if !breaks {
+                self.last = Last::Text;
+                return;
+            }
+        }
+        self.leave(at);
+        if indented {
             return;
         }
         while !thematic(text)
@@ -190,7 +454,13 @@ impl<'a> Scan<'a> {
             at = next;
             self.items.push(at);
         }
-        if !thematic(text) && !text.starts_with("<!--") {
+        if let Some(end) = html_block_end(text) {
+            if !html_closed(text, end) {
+                self.last = Last::Html(Some(end));
+            }
+        } else if html_block_tag(text) || html_block_lone_tag(text) {
+            self.last = Last::Html(None);
+        } else if !thematic(text) && !heading(text) && !text.starts_with('>') && !link_def(text) {
             self.last = Last::Text;
         }
     }
