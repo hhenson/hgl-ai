@@ -17,6 +17,7 @@ use hgl_ai_kit::{
 };
 use sha2::{Digest, Sha256};
 
+pub use crate::applications::APPLICATIONS;
 use crate::{
     Profile,
     change::{self, Change},
@@ -44,27 +45,6 @@ pub fn workers(per_host: bool) -> Result<Layout> {
     }
     Ok(layout)
 }
-
-// Installed processes for the first Linux deployment (#2675). Only the kit
-// assigns identities and grants. A second deploy key serves the local agent.
-pub const APPLICATIONS: &[&str] = &[
-    "rules",
-    "state",
-    "usage",
-    "forge",
-    "coordinator",
-    "lander",
-    "builder",
-    "tester",
-    "bridge",
-    "deploy",
-    "deploy-agent",
-    "notifier",
-    "console",
-    SCHEDULER,
-    "watcher",
-    "owner",
-];
 
 /// One generator for the fleet, wherever the operator stages it.
 pub const SCHEDULER: &str = "scheduler";

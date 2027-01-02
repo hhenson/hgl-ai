@@ -1,4 +1,6 @@
 #![cfg(feature = "integration")]
+#[path = "../src/applications.rs"]
+mod applications;
 #[path = "live/backup.rs"]
 mod backup;
 #[path = "live/forge.rs"]
@@ -2125,13 +2127,16 @@ fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
     // No hub runs here.
     assert_eq!(out.status.code(), Some(10));
     let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    let services = rows
+    let services: Vec<_> = rows
         .iter()
-        .filter(|r| r["name"].as_str().unwrap().ends_with(" service"));
-    assert_eq!(services.count(), 16);
-    for name in ["scheduler service", "watcher service", "owner service"] {
-        assert!(rows.iter().any(|r| r["name"] == name), "{name}");
-    }
+        .filter(|r| r["name"].as_str().unwrap().ends_with(" service"))
+        .map(|r| r["name"].as_str().unwrap().to_owned())
+        .collect();
+    let expected: Vec<_> = applications::APPLICATIONS
+        .iter()
+        .map(|unit| format!("{unit} service"))
+        .collect();
+    assert_eq!(services, expected);
     assert_eq!(fs::read(&f.file).unwrap(), before);
     // Only the stub that apply wrote is read.
     write(&f.file, "[bridge]\nhost = 'one'\n");
