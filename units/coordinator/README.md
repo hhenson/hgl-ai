@@ -236,7 +236,8 @@ override merge REPO#PR HEAD`.
 | A seat document cannot be read | none here: it is the bridge's. It holds its own task alone, and `seat-documents` names it |
 | The issue was opened again and the bridge does not clear the earlier worker | none here: the bridge clears it |
 | A standing role has to stay at one place, or waits at the one that it is pinned to | `hgl-ai coordinator override pin-seat SEAT`, or `release-seat SEAT --at REVISION` |
-| An event that the coordinator cannot get past, which stops every task | `hgl-ai coordinator override skip MESSAGE` |
+| A route fails for a fault of its own (not a hub error) | none here: it holds its own task alone (`on: "fault"`, owed by the operator) and retries at `step_due` (`Alarm` after `step_tries` tries) |
+| An event that fails before the task's row is saved, or with a hub error | `hgl-ai coordinator override skip MESSAGE` |
 | `blocked` with `unblock` | nothing writes this state, so nothing waits in it |
 
 ## Health check

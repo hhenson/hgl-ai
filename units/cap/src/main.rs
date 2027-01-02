@@ -82,6 +82,9 @@ pub struct Args {
     /// A directory to read and never write. For fetch, a checkout.
     #[arg(long, value_name = "DIR")]
     readable: Vec<PathBuf>,
+    /// A file to read and never write, as an absolute path. Missing files give no grant.
+    #[arg(long, value_name = "FILE")]
+    grant_read: Vec<PathBuf>,
     /// Allow named Unix sockets below this directory, which must be in a writable one.
     /// Without it a sandboxed run on Linux has none. Linux only.
     #[arg(long, value_name = "DIR")]
@@ -250,6 +253,7 @@ fn run(args: Args) -> std::io::Result<i32> {
                 profile: args.profile,
                 writable: &args.writable,
                 readable: &args.readable,
+                grant_read: &args.grant_read,
                 sockets: args.sockets.as_deref(),
                 terminal: args.terminal,
             },
@@ -272,6 +276,7 @@ fn run(args: Args) -> std::io::Result<i32> {
         args.profile,
         &args.writable,
         &args.readable,
+        &args.grant_read,
         args.sockets.as_deref(),
         args.terminal,
         &executable,
@@ -551,5 +556,30 @@ mod tests {
             let err = res.err().unwrap();
             assert!(err.use_stderr(), "{args:?}: {err}");
         }
+    }
+
+    #[test]
+    fn cli_parses_repeatable_grant_read_flags() {
+        let cli = Cli::try_parse_from([
+            "hgl-ai",
+            "cap",
+            "1G",
+            "--grant-read",
+            "/a/one",
+            "--grant-read=/a/two",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        let Cli::Cap(args) = cli else {
+            panic!("expected cap subcommand");
+        };
+        assert_eq!(
+            args.grant_read,
+            vec![PathBuf::from("/a/one"), PathBuf::from("/a/two")]
+        );
+        assert!(args.profile.is_none());
+        assert!(args.writable.is_empty());
+        assert!(args.readable.is_empty());
     }
 }
