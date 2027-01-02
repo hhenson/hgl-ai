@@ -1155,6 +1155,37 @@ enum Work {
     Beat,
 }
 
+async fn poll_beside<T>(
+    work: impl Future<Output = T>,
+    reads: &mut futures::stream::FuturesUnordered<futures::future::BoxFuture<'_, Result<()>>>,
+    mut steps: Option<&mut lanes::Steps<'_>>,
+    mut waits: Option<&mut lanes::Waits>,
+    result: &mut Result<()>,
+) -> (T, Vec<lanes::StepDone>, Vec<lanes::WaitDone>) {
+    let (mut done_steps, mut done_waits) = (Vec::new(), Vec::new());
+    tokio::pin!(work);
+    let out = loop {
+        let has_steps = steps.as_ref().is_some_and(|s| !s.is_empty());
+        let has_waits = waits.as_ref().is_some_and(|w| !w.is_empty());
+        tokio::select! {
+            biased;
+            Some(done) = reads.next(), if !reads.is_empty() => {
+                if result.is_ok() {
+                    *result = done;
+                }
+            }
+            Some(done) = async { steps.as_mut().unwrap().next().await }, if has_steps => {
+                done_steps.push(done);
+            }
+            Some(done) = async { waits.as_mut().unwrap().next().await }, if has_waits => {
+                done_waits.push(done);
+            }
+            out = &mut work => break out,
+        }
+    };
+    (out, done_steps, done_waits)
+}
+
 impl<U: Unit> Runner<U> {
     fn lanes(&self) -> &lanes::Lanes {
         self.lanes.as_ref().expect("main runner has lanes")
@@ -1162,6 +1193,49 @@ impl<U: Unit> Runner<U> {
 
     fn lanes_mut(&mut self) -> &mut lanes::Lanes {
         self.lanes.as_mut().expect("main runner has lanes")
+    }
+
+    async fn finish_lanes(
+        &mut self,
+        steps: Vec<lanes::StepDone>,
+        waits_done: Vec<lanes::WaitDone>,
+        waits: &mut lanes::Waits,
+        result: &mut Result<()>,
+    ) {
+        for done in steps {
+            let r = self.lanes_mut().finish_step(done, waits).await;
+            if result.is_ok() {
+                *result = r;
+            }
+        }
+        for done in waits_done {
+            let r = self.lanes_mut().finish_wait(done, waits).await;
+            if result.is_ok() {
+                *result = r;
+            }
+        }
+    }
+
+    async fn handle_beside(
+        &mut self,
+        d: Delivery,
+        m: Message,
+        reads: &mut futures::stream::FuturesUnordered<futures::future::BoxFuture<'_, Result<()>>>,
+        waits: &mut lanes::Waits,
+        result: &mut Result<()>,
+    ) {
+        let (done, _, dw) = poll_beside(
+            Box::pin(self.handle(Arc::new(d), m)),
+            reads,
+            None,
+            Some(waits),
+            result,
+        )
+        .await;
+        if result.is_ok() {
+            *result = done;
+        }
+        self.finish_lanes(Vec::new(), dw, waits, result).await;
     }
 
     async fn run(mut self, mut requests: Deliveries, mut messages: Deliveries) -> Result<()> {
@@ -1218,25 +1292,8 @@ impl<U: Unit> Runner<U> {
                 };
                 let (d, m, _) = pending_shared.take().expect("pending shared");
                 let _guard = guard;
-                let mut done_waits = Vec::new();
-                {
-                    let run = Box::pin(self.handle(Arc::new(d), m));
-                    tokio::pin!(run);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                            Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
-                            done = &mut run => {
-                                result = result.and(done);
-                                break;
-                            }
-                        }
-                    }
-                }
-                for done in done_waits {
-                    result = result.and(self.lanes_mut().finish_wait(done, &mut waits).await);
-                }
+                self.handle_beside(d, m, &mut reads, &mut waits, &mut result)
+                    .await;
                 continue;
             }
             if let Some(key) = next_lane {
@@ -1329,32 +1386,18 @@ impl<U: Unit> Runner<U> {
                 let _guard = guard;
                 match d.message.clone() {
                     Err(bad) => {
-                        let mut done_steps = Vec::new();
-                        let mut done_waits = Vec::new();
-                        {
-                            let run = Box::pin(self.bad_message(d, bad));
-                            tokio::pin!(run);
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                                    Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
-                                    Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
-                                    done = &mut run => {
-                                        result = result.and(done);
-                                        break;
-                                    }
-                                }
-                            }
+                        let (done, ds, dw) = poll_beside(
+                            Box::pin(self.bad_message(d, bad)),
+                            &mut reads,
+                            Some(&mut steps),
+                            Some(&mut waits),
+                            &mut result,
+                        )
+                        .await;
+                        if result.is_ok() {
+                            result = done;
                         }
-                        for done in done_steps {
-                            result =
-                                result.and(self.lanes_mut().finish_step(done, &mut waits).await);
-                        }
-                        for done in done_waits {
-                            result =
-                                result.and(self.lanes_mut().finish_wait(done, &mut waits).await);
-                        }
+                        self.finish_lanes(ds, dw, &mut waits, &mut result).await;
                     }
                     Ok(m) => {
                         if !self.addressed_only && !self.lanes().started() {
@@ -1363,29 +1406,15 @@ impl<U: Unit> Runner<U> {
                                 break;
                             }
                         }
-                        let mut done_steps = Vec::new();
-                        let mut done_waits = Vec::new();
-                        let lane_key = {
-                            let lookup = keep::kept(&*clock, &d, self.unit.lane(&self.ctx, &m));
-                            tokio::pin!(lookup);
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                                    Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
-                                    Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
-                                    found = &mut lookup => break found,
-                                }
-                            }
-                        };
-                        for done in done_steps {
-                            result =
-                                result.and(self.lanes_mut().finish_step(done, &mut waits).await);
-                        }
-                        for done in done_waits {
-                            result =
-                                result.and(self.lanes_mut().finish_wait(done, &mut waits).await);
-                        }
+                        let (lane_key, ds, dw) = poll_beside(
+                            keep::kept(&*clock, &d, self.unit.lane(&self.ctx, &m)),
+                            &mut reads,
+                            Some(&mut steps),
+                            Some(&mut waits),
+                            &mut result,
+                        )
+                        .await;
+                        self.finish_lanes(ds, dw, &mut waits, &mut result).await;
                         if result.is_err() {
                             break;
                         }
@@ -1395,30 +1424,23 @@ impl<U: Unit> Runner<U> {
                                 break;
                             }
                             Ok(Some(key)) => {
-                                let mut done_steps = Vec::new();
-                                {
-                                    let intake = Box::pin(keep::kept(&*clock, &d, async {
+                                let (done, ds, _) = poll_beside(
+                                    Box::pin(keep::kept(&*clock, &d, async {
                                         self.lanes_mut().take(&key, &m, &mut waits).await?;
                                         d.ack().await?;
                                         self.lanes_mut().after_ack(&key, &mut waits).await
-                                    }));
-                                    tokio::pin!(intake);
-                                    loop {
-                                        tokio::select! {
-                                            biased;
-                                            Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                                            Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
-                                            done = &mut intake => {
-                                                result = result.and(done);
-                                                break;
-                                            }
-                                        }
-                                    }
+                                    })),
+                                    &mut reads,
+                                    Some(&mut steps),
+                                    None,
+                                    &mut result,
+                                )
+                                .await;
+                                if result.is_ok() {
+                                    result = done;
                                 }
-                                for done in done_steps {
-                                    result = result
-                                        .and(self.lanes_mut().finish_step(done, &mut waits).await);
-                                }
+                                self.finish_lanes(ds, Vec::new(), &mut waits, &mut result)
+                                    .await;
                             }
                             Ok(None) => {
                                 let now = clock.now();
@@ -1427,27 +1449,8 @@ impl<U: Unit> Runner<U> {
                                 if !steps.is_empty() || ahead {
                                     pending_shared = Some((d, m, now + keep::BEAT));
                                 } else {
-                                    let mut done_waits = Vec::new();
-                                    {
-                                        let run = Box::pin(self.handle(Arc::new(d), m));
-                                        tokio::pin!(run);
-                                        loop {
-                                            tokio::select! {
-                                                biased;
-                                                Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                                                Some(done) = waits.next(), if !waits.is_empty() => done_waits.push(done),
-                                                done = &mut run => {
-                                                    result = result.and(done);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    for done in done_waits {
-                                        result = result.and(
-                                            self.lanes_mut().finish_wait(done, &mut waits).await,
-                                        );
-                                    }
+                                    self.handle_beside(d, m, &mut reads, &mut waits, &mut result)
+                                        .await;
                                 }
                             }
                         }
@@ -1466,25 +1469,19 @@ impl<U: Unit> Runner<U> {
             let Some(slots) = slots else {
                 // Never drop a claimed write mid-handler. Remember the first failure
                 // and finish this unit (including settlement) before leaving the loop.
-                let mut done_steps = Vec::new();
-                {
-                    let serial = Box::pin(self.serial(work, &mut waits));
-                    tokio::pin!(serial);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(done) = reads.next(), if !reads.is_empty() => result = result.and(done),
-                            Some(done) = steps.next(), if !steps.is_empty() => done_steps.push(done),
-                            done = &mut serial => {
-                                result = result.and(done);
-                                break;
-                            }
-                        }
-                    }
+                let (done, ds, _) = poll_beside(
+                    Box::pin(self.serial(work, &mut waits)),
+                    &mut reads,
+                    Some(&mut steps),
+                    None,
+                    &mut result,
+                )
+                .await;
+                if result.is_ok() {
+                    result = done;
                 }
-                for done in done_steps {
-                    result = result.and(self.lanes_mut().finish_step(done, &mut waits).await);
-                }
+                self.finish_lanes(ds, Vec::new(), &mut waits, &mut result)
+                    .await;
                 continue;
             };
             let Work::Request(mut d) = work else {
