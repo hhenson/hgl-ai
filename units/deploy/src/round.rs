@@ -7,7 +7,7 @@ use limits::Live;
 use local::{Helper, Image, Inspection, Report, Settled};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
-use takeover::{Answer, Takeover, Word};
+use takeover::{Answer, Takeover};
 
 use std::time::Duration;
 
@@ -37,7 +37,6 @@ pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 /// What the process to verify does, once the old one was asked to hand over.
 enum Look {
-    /// Or nothing on this host keeps it from that any more.
     Serves,
     /// It is not up yet, or stands by.
     Waits,
@@ -1034,12 +1033,13 @@ impl Deployer<'_, '_> {
         }
         self.before_wait().await?;
         let healthy = self.healthy(&installed).await;
-        // Only the field counts here: a text can be that of one that waits for another host.
-        let answer = self.answer.take();
-        if let Some(standby) = answer.filter(|answer| answer.word == Word::Waits) {
+        if let Some(answer) = self.answer.take()
+            && self.takes_over(Some(&answer))
+            && !answer.took_over(installed == base)
+        {
             return Ok(Err(format!(
                 "{stamp} is installed, but has not taken over: {}",
-                standby.says
+                answer.says
             )));
         }
         Ok(match healthy {
@@ -1334,71 +1334,103 @@ impl Deployer<'_, '_> {
         verifying.then(|| wait.left(self.now(), &self.store.host.limits))
     }
 
+    /// The unit's roll is over only once its new process says that it took over: by its name,
+    /// by what the process says, or as it was seen in this stage.
+    fn takes_over(&self, answer: Option<&Answer>) -> bool {
+        self.local.takes_over(&self.flight.op().unit)
+            || self.record.takeover.is_some()
+            || answer.is_some_and(Answer::tells)
+    }
+
     /// Ask for its health, and have the old process hand over if it stands by.
     async fn look(&mut self, image: &Image) -> Result<Look> {
         let mut healthy = self.healthy(image).await;
-        let verifying = self.record.state == State::Verifying;
-        // Of one that takes over, only an answer from after the switch counts.
-        let took = |answer: &Answer| answer.word == Word::Took;
-        if verifying && self.record.takeover.is_none() && self.answer.as_ref().is_some_and(took) {
-            self.drain().await?;
-            healthy = self.healthy(image).await;
+        let mut answer = self.answer.take();
+        if !self.takes_over(answer.as_ref()) || (healthy != Some(true) && !self.waits()) {
+            return Ok(match healthy {
+                Some(true) => Look::Serves,
+                Some(false) => Look::Failed(None),
+                None => Look::Waits,
+            });
         }
-        let (answer, now) = (self.answer.take(), self.now());
-        let failed = self.failed_handoff.lock().unwrap().take();
+        let verifying = self.record.state == State::Verifying;
+        if let Some(first) = answer.as_ref().filter(|_| !self.waits()) {
+            // From here on only this process can prove it, and only after the switch. That of
+            // a roll is still to come. That of a roll-back is over.
+            let wait = Takeover::new(first, self.now());
+            let took = first.took_over(false);
+            if verifying {
+                self.drain().await?;
+            }
+            self.record.takeover = Some(wait);
+            if verifying {
+                if !took {
+                    return Ok(Look::Waits);
+                }
+                self.before_wait().await?;
+                healthy = self.healthy(image).await;
+                answer = self.answer.take();
+            }
+        }
+        let (now, limits) = (self.now(), self.store.host.limits.values);
         let late = self.takeover_left().is_some_and(|left| left.is_zero());
-        let word = answer.as_ref().map_or(Word::Nothing, |answer| answer.word);
-        // One that stood by has to say that it took over.
-        let serves = match word {
-            Word::Took => true,
-            Word::Nothing => self.record.takeover.is_none(),
-            Word::Waits | Word::WaitsByText => false,
+        let mut failed = self.failed_handoff.lock().unwrap().take();
+        let before = self.put_back(image);
+        let Some(wait) = &self.record.takeover else {
+            return Ok(Look::Waits);
         };
-        if healthy == Some(true) && serves && !late {
+        let proved = answer.as_ref().is_some_and(|answer| {
+            !answer.process.is_empty() && answer.process == wait.process && answer.took_over(before)
+        });
+        if healthy == Some(true) && proved && !late {
+            if let Some(why) = failed {
+                tracing::warn!(%why, "a handoff failed before the new process took over");
+            }
             return Ok(Look::Serves);
         }
-        let standby = answer.filter(|answer| !took(answer));
-        if let Some(wait) = &mut self.record.takeover {
-            let limits = self.store.host.limits.values;
-            if let Err(why) = wait.look(standby.as_ref(), failed, now, &limits) {
-                return Ok(Look::Failed(Some(why)));
-            }
-        } else {
-            let Some(standby) = &standby else {
-                return Ok(match healthy {
-                    None => Look::Waits,
-                    _ => Look::Failed(None),
-                });
-            };
-            // A roll has its switch still to come, and that asks for the first time. The
-            // switch of a roll-back is over, and the old process heard of no one since.
-            if verifying && self.drain().await? != Settled::Pending && word != Word::Waits {
-                return Ok(Look::Serves);
-            }
-            self.record.takeover = Some(Takeover::new(standby, now));
-            if verifying {
-                return Ok(Look::Waits);
-            }
+        let stands_by = answer.as_ref().filter(|answer| answer.waits());
+        if let Some(answer) = stands_by.filter(|_| failed.is_none() && !late) {
+            failed = self.hear_old(&answer.process).await;
+        }
+        let asks = stands_by.is_some();
+        let wait = self.record.takeover.as_mut().expect("it waits");
+        if let Err(why) = wait.look(answer.as_ref(), failed, now, &limits) {
+            return Ok(Look::Failed(Some(why)));
         }
         // One that is asked already does nothing more. One whose handoff failed serves on
-        // until it is asked again. Once it has ended, nothing on this host holds what the new
-        // one waits for. That is proof enough, unless the new one itself says otherwise.
-        if standby.is_some() {
+        // until it is asked again.
+        if asks {
             self.before_wait().await?;
-            let works = match word {
-                Word::Nothing => self.local.old_works().await,
-                _ => self.local.ask_again().await,
-            };
-            match works {
-                Ok(Settled::Pending) => {}
-                Ok(_) if word == Word::Waits => {}
-                Ok(_) => return Ok(Look::Serves),
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot ask the old process again to hand over");
-                }
+            if let Err(e) = self.local.ask_again().await {
+                tracing::warn!(error = %e, "cannot ask the old process again to hand over");
             }
         }
         Ok(Look::Waits)
+    }
+
+    fn waits(&self) -> bool {
+        self.record.takeover.is_some()
+    }
+
+    /// Why the last handoff failed, as the old process says. Either process can take a
+    /// question, so a few are asked at once, until one that is not `new` answers. Where none
+    /// does, the next pass asks again.
+    async fn hear_old(&self, new: &str) -> Option<String> {
+        let op = self.flight.op();
+        let most = self.store.host.limits.values.ask_wait();
+        let most = self.takeover_left().map_or(most, |left| most.min(left));
+        let heard = tokio::time::timeout(most, async {
+            for _ in 0..8 {
+                let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
+                let answer = ask(self.proof.hub, most, request.host(&op.host)).await;
+                let health = answer.ok()?;
+                if health["id"].as_str().is_some_and(|id| id != new) {
+                    return takeover::failed_handoff(&health);
+                }
+            }
+            None
+        });
+        heard.await.ok().flatten()
     }
 
     // The start of the process to verify, not of the one it replaces.
@@ -1467,8 +1499,9 @@ impl Deployer<'_, '_> {
             let v = answer.ok()?;
             // The helper stopped the other process before a restored one
             // is asked. So that one can be built on a kit without IDs.
+            // Where the old one serves on meanwhile, such an answer can be its own.
             let same = |up: &&Value| match v["id"].is_null() {
-                true => self.put_back(image),
+                true => self.put_back(image) && !self.takes_over(None),
                 false => v["id"] == up["id"],
             };
             if let Some(up) = up.filter(same) {

@@ -698,7 +698,7 @@ beside the new one, for hours if need be:
 - `drain` tells the old slot to stop and does not wait for its end. The next
   install and start are refused until it has ended, also if it ended with an
   error.
-- A roll is over after the drain, unless the new process says that it waits for the old one to hand over: [A new process that stands by](docs/takeover.md).
+- A roll is over after the drain, but for a unit that takes over from the old process, as state does, only once the new one says that it has: [A new process that stands by](docs/takeover.md).
 - `abandon` of a start ends the new slot and leaves the old process alone. It
   starts the old slot only if that has ended by itself.
 - `abandon` after the switch ends the new slot and starts it again from the

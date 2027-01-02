@@ -2,11 +2,12 @@
 //! hands over (hgl-ai#8557). The roll, or the roll-back, is over only once it serves.
 use super::*;
 
-/// How the detail of an OK check begins while its process waits for the other one to hand
-/// over what both need, as the writer of state does. It counts only where the answer has no
-/// field `standby`, and then no more than that: a scheduler also says it that waits for a
-/// process of another host. So the helper has to see the old process of this host still at
-/// work, too.
+/// The units of which an answer without `standby` proves no takeover (`health.v1`). Of any
+/// other unit the field counts where it is there.
+pub(crate) const UNITS: &[&str] = &["state"];
+
+/// How the detail of an OK check begins while a process without the field waits for the
+/// writer's lease.
 const STANDBY: &str = "standby: ";
 
 /// What a healthy answer says of the takeover.
@@ -18,13 +19,14 @@ pub(crate) enum Word {
     WaitsByText,
     /// `standby` is false.
     Took,
-    /// Nothing. That proves no takeover to one who waits for it.
+    /// Nothing.
     Nothing,
 }
 
 /// A healthy answer of the process to verify.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Answer {
+    /// Empty where the answer does not say.
     pub process: String,
     pub word: Word,
     /// The same for a person.
@@ -49,6 +51,23 @@ impl Answer {
             word,
             says: hgl_ai_kit::redact::single_line(text.unwrap_or(plain), 110),
         }
+    }
+
+    /// It has the field.
+    pub(crate) fn tells(&self) -> bool {
+        matches!(self.word, Word::Waits | Word::Took)
+    }
+
+    /// It says that it stands by.
+    pub(crate) fn waits(&self) -> bool {
+        matches!(self.word, Word::Waits | Word::WaitsByText)
+    }
+
+    /// The process holds what it needs. One that was put back (`before`) can be of a version
+    /// from before the field, which then can never say it: there it is enough that its text
+    /// no longer says that it stands by.
+    pub(crate) fn took_over(&self, before: bool) -> bool {
+        self.word == Word::Took || (before && self.word == Word::Nothing)
     }
 }
 
@@ -200,6 +219,26 @@ mod tests {
         ] {
             let answer = Answer::of(&json!({"id":"new","standby":field,"checks":checks}));
             assert_eq!((answer.word, answer.says.as_str()), (word, says));
+        }
+    }
+
+    #[test]
+    fn only_a_version_from_before_the_field_may_leave_it_out() {
+        let of = |word| Answer {
+            word,
+            ..standby("new")
+        };
+        for (word, new, before) in [
+            (Word::Took, true, true),
+            (Word::Nothing, false, true),
+            (Word::WaitsByText, false, false),
+            (Word::Waits, false, false),
+        ] {
+            let answer = of(word);
+            assert_eq!(
+                (answer.took_over(false), answer.took_over(true)),
+                (new, before)
+            );
         }
     }
 

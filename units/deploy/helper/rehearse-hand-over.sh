@@ -332,16 +332,16 @@ queued b
 let_end b
 stage six 6
 "$helper" start-b
-[ "$("$helper" drain)" = pending ]
+"$helper" drain
 told a
 five=$(cat home/a.runs)
 kills 0
-[ "$("$helper" drain)" = pending ]
+"$helper" drain
 kills 0
 for again in 1 2; do
     touch stage/again
     chown 1 stage/again
-    [ "$("$helper" drain)" = pending ]
+    "$helper" drain
     kills "$again"
     told a
     [ ! -e stage/again ]
@@ -354,7 +354,7 @@ ctl stop v3-a.service
 kills 3
 touch stage/again
 chown 1 stage/again
-[ -z "$("$helper" drain)" ]
+"$helper" drain
 kills 3
 [ ! -e stage/again ]
 "$helper" verify

@@ -192,9 +192,7 @@ pair() {
                 select_slot "switch $incoming"
                 "$manager" "$retire" "$old" "$incoming"
                 select_slot "$incoming"
-            fi
-            # `pending` while the old process works on. Any other has ended by now.
-            [ -z "$hands_over" ] || "$manager" works "$old" "$incoming" ;;
+            fi ;;
         abandon)
             case $selection in
                 "start "*) "$manager" "$abandon" "$incoming"; select_slot "$old"; incoming=$old ;;

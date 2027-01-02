@@ -10,6 +10,8 @@ struct Answer {
     detail: Option<&'static str>,
     /// The field of `health.v1`.
     standby: Option<bool>,
+    /// Another process of the new version starts just before this answer.
+    starts: Option<&'static str>,
 }
 const fn says(id: &'static str, ok: bool) -> Answer {
     Answer {
@@ -17,15 +19,14 @@ const fn says(id: &'static str, ok: bool) -> Answer {
         ok,
         detail: None,
         standby: None,
+        starts: None,
     }
 }
 /// As state answers beside the one that it replaces.
 const fn stands_by(id: &'static str) -> Answer {
     Answer {
-        id: Some(id),
-        ok: true,
         detail: Some("standby: reading"),
-        standby: None,
+        ..says(id, true)
     }
 }
 /// As one answers that has the field.
@@ -74,6 +75,9 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
             let m = delivery.message.as_ref().unwrap();
             assert_eq!(m.env.kind, "req.builder.health");
             let a = &answers[asked.min(answers.len() - 1)];
+            if let Some(id) = a.starts {
+                up(f, id, MAIN).await;
+            }
             let name = if a.ok { "healthy" } else { "a-failed-check" };
             let mut health = example(&format!("common/health.v1.examples/ok/{name}"));
             if let Some(id) = a.id {
@@ -121,6 +125,13 @@ async fn verifying(f: &Fleet) -> (Plan, Fake) {
     assert_eq!(state(f).await, "verifying");
     up(f, "new", MAIN).await;
     (f.tick().await, local)
+}
+
+/// Of a unit as state is.
+async fn taking_over(f: &Fleet) -> (Plan, Fake) {
+    let (p, mut local) = verifying(f).await;
+    local.takes_over = true;
+    (p, local)
 }
 
 async fn state(f: &Fleet) -> String {
@@ -719,7 +730,7 @@ async fn later(f: &Fleet, seconds: i64) -> Plan {
 #[tokio::test(start_paused = true)]
 async fn a_standby_that_takes_over_late_ends_the_roll_only_then() {
     let (f, running) = memory().await;
-    let (mut p, mut local) = verifying(&f).await;
+    let (mut p, local) = taking_over(&f).await;
     let order = p.flight.as_ref().unwrap().id().to_owned();
     for again in 0..4 {
         apply(&f, &p, &local, &[says("old", true), stands_by("new")]).await;
@@ -729,13 +740,12 @@ async fn a_standby_that_takes_over_late_ends_the_roll_only_then() {
         p = later(&f, 1000).await;
         assert_eq!(p.flight.as_ref().unwrap().id(), order);
     }
-    // Of one without the field, only the end of the old one proves it. Nobody is signalled.
+    // One that leaves the field out proves nothing. Nobody is signalled for it.
     apply(&f, &p, &local, &[says("new", true)]).await;
     assert_eq!(state(&f).await, "verifying");
     assert!(waits(&f).await.contains("does not say"));
-    local.old_works = false;
     let p = later(&f, 60).await;
-    apply(&f, &p, &local, &[says("new", true)]).await;
+    apply(&f, &p, &local, &[says("old", true), field("new", false)]).await;
     assert_eq!(
         (state(&f).await.as_str(), installed(&f).await),
         ("idle", json!(MAIN))
@@ -752,7 +762,7 @@ async fn a_standby_that_takes_over_late_ends_the_roll_only_then() {
 #[tokio::test(start_paused = true)]
 async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
     let (f, running) = memory().await;
-    let (p, local) = verifying(&f).await;
+    let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[stands_by("new")]).await;
     up(&f, "again", MAIN).await;
     let p = later(&f, 60).await;
@@ -805,7 +815,7 @@ async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_version_put_back_that_never_takes_over_breaks_the_unit() {
     let (f, running) = memory().await;
-    let (p, local) = verifying(&f).await;
+    let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[says("new", false)]).await;
     up(&f, "restored", OLD).await;
     let p = f.tick().await;
@@ -826,7 +836,7 @@ async fn a_version_put_back_that_never_takes_over_breaks_the_unit() {
 #[tokio::test(start_paused = true)]
 async fn a_standby_that_is_gone_is_taken_back_after_the_health_limit() {
     let (f, running) = memory().await;
-    let (p, local) = verifying(&f).await;
+    let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[stands_by("new")]).await;
     let p = later(&f, 299).await;
     apply(&f, &p, &local, &[says("old", true)]).await;
@@ -854,10 +864,10 @@ async fn a_standby_that_needs_nothing_of_the_old_process_ends_the_roll_at_once()
     running.stop().await.unwrap();
 }
 
-/// hgl-ai#8557: a scheduler waits for a lease that another host can hold for good. Its old
-/// process here has ended, so there is no handoff to wait for, in a roll and in a roll-back.
+/// hgl-ai#8557: a scheduler waits for a lease that another host can hold for good. So there is
+/// no handoff to wait for, in a roll and in a roll-back.
 #[tokio::test(start_paused = true)]
-async fn a_standby_with_no_old_process_on_this_host_ends_the_roll_and_the_roll_back() {
+async fn a_standby_for_a_lease_of_another_host_ends_the_roll_and_the_roll_back() {
     const ELSEWHERE: &str = "standby: waiting for generator lease";
     let waits = |id| Answer {
         detail: Some(ELSEWHERE),
@@ -865,8 +875,7 @@ async fn a_standby_with_no_old_process_on_this_host_ends_the_roll_and_the_roll_b
     };
     for good in [true, false] {
         let (f, running) = memory().await;
-        let (p, mut local) = verifying(&f).await;
-        local.old_works = false;
+        let (p, local) = verifying(&f).await;
         if good {
             apply(&f, &p, &local, &[waits("new")]).await;
             assert_eq!(installed(&f).await, MAIN);
@@ -880,18 +889,18 @@ async fn a_standby_with_no_old_process_on_this_host_ends_the_roll_and_the_roll_b
 }
 
 /// hgl-ai#8557: the reader is the same healthy process throughout. Only the old one knows that
-/// it gave up the wait.
+/// it gave up the wait, also where the new one answers first each time.
 #[tokio::test(start_paused = true)]
 async fn a_handoff_that_timed_out_is_shown_as_the_old_process_tells_it() {
     let (f, running) = memory().await;
-    let (p, local) = verifying(&f).await;
+    let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[stands_by("new")]).await;
     let old = Answer {
         detail: Some("standby did not catch up in time"),
         ..says("old", true)
     };
     let p = later(&f, 7200).await;
-    apply(&f, &p, &local, &[old, stands_by("new")]).await;
+    apply(&f, &p, &local, &[stands_by("new"), stands_by("new"), old]).await;
     for _ in 0..2 {
         assert_eq!(state(&f).await, "verifying");
         assert_eq!(
@@ -910,7 +919,7 @@ async fn a_handoff_that_timed_out_is_shown_as_the_old_process_tells_it() {
 async fn a_takeover_counts_only_within_its_limit() {
     for (after, asked, expected) in [(10_799, 1, "idle"), (10_800, 0, "restoring")] {
         let (f, running) = memory().await;
-        let (p, local) = verifying(&f).await;
+        let (p, local) = taking_over(&f).await;
         apply(&f, &p, &local, &[stands_by("new")]).await;
         let p = later(&f, after).await;
         assert_eq!(apply(&f, &p, &local, &[field("new", false)]).await, asked);
@@ -919,7 +928,7 @@ async fn a_takeover_counts_only_within_its_limit() {
     }
     // The questions end with the limit, too.
     let (f, running) = memory().await;
-    let (p, local) = verifying(&f).await;
+    let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[stands_by("new")]).await;
     let p = later(&f, 10_790).await;
     // One each 2 s in the 10 s that are left, and not for `health_restored_seconds`.
@@ -932,7 +941,7 @@ async fn a_takeover_counts_only_within_its_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_version_put_back_can_take_over_after_the_limit() {
     let (f, running) = memory().await;
-    let (p, local) = verifying(&f).await;
+    let (p, local) = taking_over(&f).await;
     apply(&f, &p, &local, &[says("new", false)]).await;
     up(&f, "restored", OLD).await;
     let p = f.tick().await;
@@ -948,11 +957,11 @@ async fn a_version_put_back_can_take_over_after_the_limit() {
 }
 
 /// hgl-ai#8676: after the drain the same new process has to say that it took over. What it
-/// leaves out, what the old one says and the end of the old one prove nothing against it.
+/// leaves out and what the old one says prove nothing.
 #[tokio::test(start_paused = true)]
 async fn only_the_new_process_itself_ends_the_wait_where_it_has_the_field() {
     let (f, running) = memory().await;
-    let (p, mut local) = verifying(&f).await;
+    let (p, local) = verifying(&f).await;
     apply(&f, &p, &local, &[field("new", true)]).await;
     assert_eq!(waits(&f).await, "waits to take over: stands by");
     for answer in [field("old", false), says("new", true), field("new", true)] {
@@ -960,10 +969,6 @@ async fn only_the_new_process_itself_ends_the_wait_where_it_has_the_field() {
         apply(&f, &p, &local, &[answer]).await;
         assert_eq!(state(&f).await, "verifying");
     }
-    local.old_works = false;
-    let p = later(&f, 60).await;
-    apply(&f, &p, &local, &[field("new", true)]).await;
-    assert_eq!(state(&f).await, "verifying");
     let p = later(&f, 60).await;
     apply(&f, &p, &local, &[field("new", false)]).await;
     assert_eq!(state(&f).await, "idle");
@@ -971,17 +976,102 @@ async fn only_the_new_process_itself_ends_the_wait_where_it_has_the_field() {
     running.stop().await.unwrap();
 }
 
-/// hgl-ai#8676: a helper that does not tell of the old process, as that of a Mac, changes
-/// nothing of it. What was said before the drain is asked for again.
+/// hgl-ai#8676: what was said before the drain is asked for again, of the same process.
 #[tokio::test(start_paused = true)]
 async fn an_answer_from_before_the_drain_is_no_takeover() {
-    for (then, expected) in [(true, "verifying"), (false, "idle")] {
+    for (then, expected) in [
+        (field("new", false), "idle"),
+        (field("new", true), "verifying"),
+        (says("new", true), "verifying"),
+        (field("again", false), "verifying"),
+    ] {
         let (f, running) = memory().await;
-        let (p, mut local) = verifying(&f).await;
-        local.old_works = false;
-        let answers = [field("new", false), field("new", then)];
-        assert_eq!(apply(&f, &p, &local, &answers).await, 2);
+        let (p, local) = verifying(&f).await;
+        let first = Answer {
+            starts: (then.id == Some("again")).then_some("again"),
+            ..field("new", false)
+        };
+        assert!(apply(&f, &p, &local, &[first, then]).await >= 2);
         assert_eq!(state(&f).await, expected);
+        running.stop().await.unwrap();
+    }
+}
+
+/// hgl-ai#8676: a process that takes the place of the one that waited proves it anew.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_ends_the_wait_only_with_an_answer_of_its_own_wait() {
+    let (f, running) = memory().await;
+    let (p, local) = taking_over(&f).await;
+    apply(&f, &p, &local, &[field("new", true)]).await;
+    up(&f, "again", MAIN).await;
+    for expected in ["verifying", "idle"] {
+        let p = later(&f, 60).await;
+        apply(&f, &p, &local, &[field("again", false)]).await;
+        assert_eq!(state(&f).await, expected);
+    }
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8676: the old process serves on after a roll-back too, so an answer without an ID
+/// can be its own. A version from before the field is done once it no longer stands by.
+#[tokio::test(start_paused = true)]
+async fn a_version_put_back_is_known_by_its_id_and_may_be_from_before_the_field() {
+    let (f, running) = memory().await;
+    let (p, local) = taking_over(&f).await;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    up(&f, "restored", OLD).await;
+    let nameless = Answer {
+        id: None,
+        ..field("", false)
+    };
+    let p = later(&f, 10).await;
+    apply(&f, &p, &local, &[nameless, stands_by("restored")]).await;
+    assert_eq!(state(&f).await, "restoring");
+    let p = later(&f, 10).await;
+    let answers = [says("restored", true)];
+    tokio::join!(
+        apply(&f, &p, &local, &answers),
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!(state(&f).await, "idle");
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8676: a reader is no repair, and a scheduler that waits for another host is one.
+#[tokio::test(start_paused = true)]
+async fn a_broken_unit_is_repaired_only_by_a_process_that_took_over() {
+    for takes_over in [true, false] {
+        let (f, mut running) = memory().await;
+        let (p, mut local) = verifying(&f).await;
+        (local.broken, local.takes_over) = (true, takes_over);
+        apply(&f, &p, &local, &[says("new", false)]).await;
+        assert_eq!(state(&f).await, "broken");
+        let flight = p.flight.as_ref().unwrap().id();
+        ends::put(&local, false);
+        up(&f, "restored", OLD).await;
+        ends::asked(&f, &mut running, "e1", flight).await;
+        let p = f.tick().await;
+        if takes_over {
+            apply(&f, &p, &local, &[stands_by("restored")]).await;
+            f.tick().await;
+            let refused = ends::outcome(&f, &mut running, "e1", flight).await;
+            let why = refused["refusal"].as_str().unwrap();
+            assert!(
+                why.contains("has not taken over: standby: reading"),
+                "{why}"
+            );
+            ends::asked(&f, &mut running, "e2", flight).await;
+        }
+        let p = f.tick().await;
+        let answers = [match takes_over {
+            true => field("restored", false),
+            false => stands_by("restored"),
+        }];
+        tokio::join!(
+            apply(&f, &p, &local, &answers),
+            f.answer("rules", PIN, json!({"changed":1}))
+        );
+        assert_eq!(state(&f).await, "idle");
         running.stop().await.unwrap();
     }
 }
