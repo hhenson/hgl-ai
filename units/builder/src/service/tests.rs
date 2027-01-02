@@ -1363,15 +1363,17 @@ async fn checkout_wait_precedes_a_capped_test_in_the_queue() {
     let (_, h) = hub();
     let root = tempfile::tempdir().unwrap();
     let worker = worker(root.path()).await;
+    worker.slots.resize(2, BTreeMap::from([("demo".into(), 1)]));
     let mut test = record(FIRST, "queued");
     test["purpose"] = "iterate".into();
     test["issue"] = 12.into();
     let mut gate = record(SECOND, "queued");
     gate["purpose"] = "gate".into();
     gate["asked"] = json!({"request":{"env":{"about":{"issue":13}}}});
+    let busy_test = json!({"id":THIRD,"repo":"demo","purpose":"iterate"});
     let _busy = worker
         .slots
-        .beside_build(Some(queue::tree(&gate)), THIRD, &Value::Null);
+        .beside_build(Some(queue::tree(&gate)), THIRD, &busy_test);
     h.doc_create(&key(FIRST), test).await.unwrap();
     h.doc_create(&key(SECOND), gate).await.unwrap();
     let mut test = get(h.as_ref(), FIRST).await.unwrap();
