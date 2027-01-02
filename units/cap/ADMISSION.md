@@ -2,16 +2,18 @@
 
 On Linux, and on macOS when `shares_dir` is set in `[cap]` of the host file, a cap starts
 only when the host can hold it (hgl-ai#3177; from v2's `crates/cap/src/admission.rs` of
-hgl-ai#3065). On Linux, shares are abstract Unix sockets whose names match v2's so the
-caps of both count together. On macOS, shares and the gate are `flock` lock files in
-`shares_dir`; when `shares_dir` is unset, macOS does no host-wide admission.
+hgl-ai#3065). On Linux, new (v2) shares are abstract Unix sockets under `hgl-ai-cap2/`,
+and new caps also read legacy `hgl-ai-cap/` shares during a roll. On macOS, new shares are
+`.share` `flock` lock files in `shares_dir`, and new caps also read legacy `.lock` shares
+while sharing `gate.lock`; when `shares_dir` is unset, macOS does no host-wide admission.
 
 The sizes of all running caps, of every user, and its own, each counted at
 `count_percent`, are at most `total_gib`, and available memory (`MemAvailable` on Linux,
 Activity Monitor available memory on macOS) is at least `reserve_gib` plus `start_percent`
-of its size, rounded up to a byte.
-What other caps hold is never read. Else it waits, outside `--time`, and says for what in
-plain lines on stderr. `[cap]` of the host file, read again at each check:
+of its size, rounded up to a byte. Running shares sample and publish what they hold
+(excluding reclaimable page cache) whenever it moves by `held_step_mib`, and report their
+peak in `held_peak_bytes`. Else a cap waits, outside `--time`, and emits `{"cap":"waiting"}`
+records on stderr (`cmd.cap.run.v3`). `[cap]` of the host file, read again at each check:
 
 | Key | Default | |
 | --- | --- | --- |
@@ -23,6 +25,7 @@ plain lines on stderr. `[cap]` of the host file, read again at each check:
 | `recheck` | `"2s"` | time between two checks, at most: a waiting cap also checks before each report |
 | `report_every` | `"1m"` | how often a waiting cap says so, also where `recheck` is longer |
 | `slice_wait` | `"1s"` | how long the last processes may take before the cap's slice is left to them |
+| `held_step_mib` | 64 | MiB held memory must move before a running share updates its name |
 | `shares_dir` | unset | macOS only: absolute path of the directory for lock-file shares; unset disables admission on macOS |
 
 With room for the cap, it checks again after 50 ms for each older cap still blocking it,
@@ -30,8 +33,10 @@ at most `recheck`. If the total or available memory falls short, it waits for `r
 In either case an earlier report brings the check forward. For this adjustment the cap
 counts at least 50 ms until the report, even if it is already due.
 
-A cap that can never fit, a host that cannot be read and a signal during the wait end with
-status 125 and an error line; nothing ran (`cmd.cap.run.v2`).
+A cap refused by the admission rule (never fits, loose cap with no room, or confined
+sandbox with no outer share) ends with status 125 and a `{"cap":"result","admitted":false}`
+line; a host that cannot be read or a signal during the wait ends with status 125 and an
+error line (`cmd.cap.run.v3`).
 A cap inside a cap takes no share: on Linux the outer one's slice, which has its limit,
 holds them all. Where the outer one has no slice (including unconfined runs on macOS), the
 inner one takes a share at once or is refused (125). In a sandbox it can take none: on

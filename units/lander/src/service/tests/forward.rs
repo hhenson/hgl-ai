@@ -2,7 +2,21 @@
 //! implementation so async_trait sees the custom methods too.
 macro_rules! forward_hub {
     ($wrapper:ty, $($custom:item)*) => {
-        forward_hub!(@impl $wrapper,
+        forward_hub!(@with_writes impl, $wrapper, [$($custom)*]);
+    };
+    (writes $wrapper:ty, $($custom:item)*) => {
+        forward_hub!(@with_reads $wrapper, [
+            async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+                self.0.doc_get(name).await
+            }
+            $($custom)*
+        ]);
+    };
+    (doc_get $wrapper:ty, $($custom:item)*) => {
+        forward_hub!(@with_writes with_reads, $wrapper, [$($custom)*]);
+    };
+    (@with_writes $next:ident, $wrapper:ty, [$($acc:item)*]) => {
+        forward_hub!(@$next $wrapper, [
             async fn publish(&self, event: hgl_ai_kit::Draft) -> hgl_ai_kit::hub::Result<hgl_ai_kit::hub::SendReceipt> {
                 self.0.publish(event).await
             }
@@ -17,11 +31,11 @@ macro_rules! forward_hub {
             ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
                 self.0.doc_update(name, value, at).await
             }
-            $($custom)*
-        );
+            $($acc)*
+        ]);
     };
-    (writes $wrapper:ty, $($custom:item)*) => {
-        forward_hub!(@impl $wrapper,
+    (@with_reads $wrapper:ty, [$($acc:item)*]) => {
+        forward_hub!(@impl $wrapper, [
             async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
                 self.0.fetch(id).await
             }
@@ -62,9 +76,6 @@ macro_rules! forward_hub {
             ) -> hgl_ai_kit::hub::Result<bool> {
                 self.0.settled(identity, durable, place).await
             }
-            async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-                self.0.doc_get(name).await
-            }
             async fn doc_get_at(
                 &self,
                 name: &str,
@@ -85,10 +96,10 @@ macro_rules! forward_hub {
             ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::hub::KeyPart> {
                 self.0.doc_keys_from(prefix, from).await
             }
-            $($custom)*
-        );
+            $($acc)*
+        ]);
     };
-    (@impl $wrapper:ty, $($rest:item)*) => {
+    (@impl $wrapper:ty, [$($rest:item)*]) => {
         #[async_trait]
         impl hgl_ai_kit::Hub for $wrapper {
             fn identity(&self) -> &str {
