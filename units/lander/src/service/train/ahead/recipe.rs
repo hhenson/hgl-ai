@@ -57,6 +57,10 @@ impl RecipePlan {
                     row["selection"] = json!(if night { "nightly" } else { "full" });
                 }
                 if building {
+                    ensure!(
+                        !checks || !name.starts_with("checks-"),
+                        "reserved check step {name}"
+                    );
                     if !matches!(name, "compile" | "pack") && row["trigger_skip"].is_null() {
                         quick.push(name.to_owned());
                     }
@@ -85,27 +89,23 @@ impl RecipePlan {
         unit: &str,
         platform: &str,
         checks: bool,
+        judge: bool,
     ) -> Result<Self> {
         let tip = gate.tip();
         let base = &gate.members[0].staged.main;
         let whole = unit == plan::REPOSITORY;
-        let own = if !plan::is_unit(unit) {
-            plan::OwnDir::Reviewed
-        } else if ws
-            .unit_manifests(base, "units/ in compile base", &[])
-            .await?
-            .contains_key(unit)
-        {
-            plan::OwnDir::Unit
-        } else if ws
-            .lib_manifests(base, "libs/ in compile base", &[])
-            .await?
-            .contains_key(unit)
-        {
-            plan::OwnDir::Lib
-        } else {
-            plan::OwnDir::Reviewed
-        };
+        let has_unit = plan::is_unit(unit)
+            && ws
+                .unit_manifests(base, "units/ in compile base", &[])
+                .await?
+                .contains_key(unit);
+        let has_lib = plan::is_unit(unit)
+            && !has_unit
+            && ws
+                .lib_manifests(base, "libs/ in compile base", &[])
+                .await?
+                .contains_key(unit);
+        let own = plan::own_dir(unit, has_unit, has_lib, judge);
         let reviewed = !whole && own == plan::OwnDir::Reviewed;
         let dir = plan::recipe_dir_in(repo, unit, own);
         let files = [

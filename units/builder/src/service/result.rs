@@ -111,7 +111,9 @@ impl Worker {
             }
         }
         let mut replaced = None;
-        if stop.is_none() && why == Some("ended") {
+        if stop.is_none()
+            && (why.is_some() || (!judged(&d.value) && d.value["not_run_cause"] != "no-builder"))
+        {
             let by = match self.stopped_for(h, &d.value).await? {
                 Some(by) => Some(by),
                 None => match self.replaced_landing(h, &d.value).await {
@@ -133,6 +135,9 @@ impl Worker {
             if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
                 r.as_object_mut().unwrap().remove("conflict");
                 r["not_run_cause"] = "ended".into();
+            } else if replaced.is_some() {
+                r.as_object_mut().unwrap().remove("conflict");
+                r.as_object_mut().unwrap().remove("not_run_cause");
             }
         }
         if stop.is_some() {
