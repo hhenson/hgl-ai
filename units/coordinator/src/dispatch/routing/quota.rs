@@ -565,7 +565,7 @@ impl Handling<'_> {
         let Some(current) = history.and_then(|h| h.current.clone()) else {
             return Ok(());
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
         let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
         let Accounts {
             rules,

@@ -1,0 +1,8 @@
+{
+  "stall_limits": {
+    "hub_store_percent": 99,
+    "hub_store_critical_percent": 100,
+    "hub_store_full_within": "0s",
+    "hub_store_growth_over": "9999999d"
+  }
+}

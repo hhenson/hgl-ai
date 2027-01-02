@@ -30,7 +30,7 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 1. A unit writes one version of each event and document, and accepts at most two of a
    request, command or override. No version is chosen by content.
 2. A new version stands alone: no `$ref` to another version of its own id. What versions
-   share is a contract of its own, such as `stall-kinds.v1`.
+   share is a contract of its own, such as `main-asked.v1`.
 3. A change-over is four landings, each alone:
    1. Contracts add `v<N+1>`, with its own examples.
    2. Every reader takes `v<N>` and `v<N+1>`.
@@ -44,13 +44,15 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
    than two versions named.
 
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line. The operator allowed these exceptions, and a further one is asked for again:
+in line. Two exceptions, each by a ruling of the operator. A further one is asked for again.
 
-- `doc.builder.build` and `evt.tester.run`: work of main has a version of its own, v7 and
-  v4, and other builds and runs keep theirs. hgl-ai#8517 ends it.
-- `evt.watcher.stall` may stand in four versions until the old ones are gone from the hub.
-  The last one leaves the stream 14 days after the watcher writes v9 alone. hgl-ai#8518
-  ends it, and holds the date.
+- By the ruling on hgl-ai#8414 (q-0b1599e3) `evt.watcher.stall` may stand in four versions,
+  v2, v4, v6 and v9, until the hub holds none of the first three. That day is 14 days, the age
+  of the stream `EVT`, after the watcher that writes v9 alone is installed. hgl-ai#8518 records
+  the date, deletes the old versions and then removes this exception.
+- By the ruling on hgl-ai#8448 (q-02b5e38d) work of main has a version of its own of
+  `doc.builder.build`, v7, and of `evt.tester.run`, v4. Other builds and runs keep theirs.
+  hgl-ai#8517 ends it.
 
 Enforced today:
 
@@ -97,7 +99,8 @@ of both refuses a `bad` example only if it is bad as each version.
 JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
 `enum`, `const`, `pattern`, `minimum`, `maximum`, `minLength`, `maxLength`, `oneOf`,
 `$ref` (to a file under `contracts/`, by a path relative to the schema),
-`description`, and `additionalProperties` with a schema, for a map: v2's types have
+`description`, `default` (a note: no check reads it and no reader fills it in), and
+`additionalProperties` with a schema, for a map: v2's types have
 maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
@@ -1094,7 +1097,7 @@ boot, or one without that evidence, is no running version.
 
 Until then the watcher keeps v2 and v4, and both stay for the readers and the stored
 events that have them. What of this is not done when v9 comes is done with v9: see
-[one version of the stall](#one-version-of-the-stall).
+**Rollout** under [the hub's store as a whole](#the-hubs-store-as-a-whole).
 
 ## A train held by the red build limit
 
@@ -1175,33 +1178,11 @@ examples show each.
 1. The watcher card (`design/v3/3-contracts.md`) lists the hub's state of each unit's
    bucket under Reads and this stall under Guarantees, and its Never allows the defaults
    of this table (hgl-ai#8130).
-2. State and the notifier read v9 (hgl-ai#8452). Both read v8 today.
+2. State and the notifier read v9, in the order of
+   [the hub's store as a whole](#the-hubs-store-as-a-whole). Both name v8 today.
 3. The rules have an `urgent` row for `bucket_size` (hgl-ai#8131). Without it the alarm goes
    to the digest alone.
 4. The watcher reports `bucket_size` (hgl-ai#8073).
-
-## One version of the stall
-
-`evt.watcher.stall.v9` has every kind of v6, `train_held` and `bucket_size`, each with its
-reader checks above (hgl-ai#8448). Its kinds are in `stall-kinds.v1` and their limit in
-`stall-limit.v1`, so v9 refers to no older stall. The next version is `stall-kinds.v1` with
-the new kind beside it.
-
-v9 replaces v7 and v8, which no unit writes. The notifier (hgl-ai#8100) and state
-(hgl-ai#8101) read v8, and v8 refers to v7, so both stay until no reader names v8.
-
-1. State and the notifier read v9 beside v2, v4 and v6 (hgl-ai#8452): four versions, by the
-   exception in [when a version goes](#when-a-version-goes). A reader takes v9 only once no
-   other unit names v7 or v8, and drops its own in the same landing. Until then it only drops
-   them. That loses nothing: the watcher provides v2, v4 and v6 alone, so the hub holds
-   neither. So state drops v8 first, then the notifier takes v9 in place of v8, and then
-   state adds v9. The next change of the contracts then deletes v7 and v8.
-2. With its first `train_held` or `bucket_size` the watcher writes v9 for every kind, and
-   v2, v4 and v6 no more. It keeps those in `provides` while a reader consumes them, since
-   deploy holds its roll else.
-3. 14 days after step 2 runs everywhere the stream holds no v2, v4 or v6. Then State and the
-   notifier drop them, the watcher takes them out of `provides`, and a change of the
-   contracts deletes them (hgl-ai#8518).
 
 ## Full runs of a fixed main
 
@@ -1530,26 +1511,32 @@ Each version's description says which builds or runs carry it.
 
 ### The v5 records that are left
 
-A v5 record is one with `purpose` `main` whose `v` is not 7. After its start the builder scans
-the whole bucket `doc_builder` for them, and again until a scan finds none. It rewrites each
-ended one, and an open one once it has ended:
+A v5 record is one that has `purpose` `main`, whose `v` is not 7, and that v5 takes. After its
+start the builder scans the whole bucket `doc_builder` for them, and again until a scan finds
+none. It rewrites each ended one, and an open one once it has ended:
 
 1. `v` becomes 7. An `asked.event` beside `asked.request` goes: v5 does not know that field
    and the operator's request is what it rests on, while v7 takes one of the two. All else
    stays.
 2. The result must pass v7 before it is written, and is written by the revision that was read.
-   At another revision the builder reads the record again.
-3. One that does not pass stays as it is. The builder's health names it and why, and the
-   operator settles it. Until then it counts as left.
+   At another revision the builder reads the record again. Every record that v5 takes passes
+   after rule 1. One that does not shows a fault of the rewrite: it stays as it is, counts as
+   left, and health names it.
+
+A main record whose `v` is not 7 and that v5 refuses, such as one with `asked.event` alone, is
+no v5 record. It stays as it is and does not count as left: no reader takes it as v5, so none
+loses it. The builder's health names it and why.
 
 Health gives the last whole scan: its start, its end and how many v5 records it left. A scan
 that stopped or could not read a record is not whole, and says so.
 
 No reader drops v5 before both of these are shown in its pull request:
 
-- Every host that has a builder runs one that writes v7, by the `unit.toml` installed there.
-  A host that is off or cannot be read counts as one that writes v5, until it is seen with the
-  new builder or is no host of the fleet any more.
+- Every host that has a builder has switched: its new builder, which writes v7, has started and
+  the old one there has ended. The `unit.toml` installed there does not show that, since in a
+  roll the old builder takes builds until it is told to stop. A host that is off or cannot be
+  read counts as one that writes v5, until it is seen to have switched or is no host of the
+  fleet any more.
 - A whole scan that began after the last of them had switched left none.
 
 Evidence that is missing, older or not whole holds the step. That no builder reports a v5
@@ -1666,6 +1653,91 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## The hub's store as a whole
+
+A full store refuses every write, so all units stop at once. `hub_store` of
+`evt.watcher.stall.v9` says so early, for the file store and the memory store each
+(hgl-ai#8414).
+
+**Source.** `/jsz` on the hub's monitor port, at the address `[hub_store] monitor` of the
+host file. It gives the use and the limit of each store and the size of each stream. The
+watcher runs on the hub's host and needs no right on the hub. A store without a limit is not
+judged.
+
+| Level | Reported when | Over when |
+| --- | --- | --- |
+| `high` | the store is at `hub_store_percent` or more | it is below that share |
+| `critical` | it is at `hub_store_critical_percent` or more, or full in less than `hub_store_full_within` | it is below that share and no longer full within that time |
+
+`critical` can come without `high`, where a store below the first share grows fast. The key is
+store and level, so a store has at most two incidents. Each is reported once and not repeated
+while it holds, also where its figures or the row in `limit` change. No event says that it is
+over: after that, a new crossing is a new event.
+
+The rows are in `stall_limits` of `doc.rules.v2`. Where one is absent, its default holds:
+
+| Row | Default |
+| --- | --- |
+| `hub_store_percent` | 70 |
+| `hub_store_critical_percent`, above the first | 90 |
+| `hub_store_full_within`; zero: the time left is not judged | 6h |
+| `hub_store_growth_over`, more than zero | 30m |
+
+Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour. The
+watcher judges the time left, and works out `hours_left`, by the growth before any rounding.
+`growth_bytes_per_hour` is that growth rounded up to a whole byte, so a store that grows, however
+slowly, has at least 1.
+Until the watcher has figures for that long, also after a restart, `growth_bytes_per_hour` is
+absent, and the time left raises no alarm and ends none. Figures that cannot be read also
+do neither. `hours_left` is there only where the store grows, in whole hours rounded down: 0
+is less than an hour.
+
+The schema cannot say these, so the reader checks them: `largest` has at most three streams,
+largest first, and the second share is above the first, with the default for an absent row. A
+watcher that finds rules with shares in another order takes both defaults. The `reader-bad`
+examples show each.
+
+**The version.** v9 stands alone, as [the version rule](#when-a-version-goes) asks: it has
+each kind of v8, with the same fields, meaning and reader checks (the three sections on v6, v7
+and v8 above), and refers to no older version. No unit writes v7 or v8, so the hub holds
+neither: where the rollouts above have a unit read or write one of them, it takes v9, in the
+order below.
+
+**Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
+version rule. Each step is installed before the next one lands.
+
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6, which the
+   hub still holds. They land in this order, so that no fifth version is ever named:
+   1. State drops v8, which it names since hgl-ai#8101. That loses nothing, since the hub
+      holds none.
+   2. The notifier (hgl-ai#8415), then the only unit that names v8, takes v9 in its place.
+   3. State (hgl-ai#8426) adds v9.
+2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
+   its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
+   and v6. A kind whose own rollout is not done is not reported yet.
+3. 14 days after step 2 the last v2, v4 and v6 have left the stream. Then, by hgl-ai#8518,
+   State and the notifier drop them from `consumes`, after them the watcher from `provides`,
+   and the next contracts change deletes each version that no `unit.toml` names.
+
+Before step 2 too:
+
+- The watcher's card (`design/v3/3-contracts.md`) lists the monitor port under Reads and this
+  stall under Guarantees, and its Never allows the defaults above (hgl-ai#8417).
+- A row of `urgent` in `doc.rules` names `hub_store` with the level `critical`, in the
+  defaults and in the rules in force (hgl-ai#8416). Without it the alarm goes to the digest
+  alone.
+
+What deploy makes of this order:
+
+- It holds a watcher that drops a version from `provides` while an installed or kept reader
+  consumes it. So in step 3 `provides` loses a version after the readers do, and that roll can
+  wait until no reader keeps a version from before.
+- No version of the watcher may provide v9 before step 1 is installed on every host. Once one
+  that does is wanted, deploy holds each reader of v9 until that watcher is installed, and the
+  watcher would go first. Until then nobody provides v9, which holds no reader.
+- To go back from step 2, a new version of the watcher writes the older versions again and
+  keeps v9 in `provides`. The 14 days start again once v9 alone is written.
 
 ## Programs of landed main in a turn
 
