@@ -604,10 +604,54 @@ impl Dead {
         }
     }
 
+    /// Whether every recorded root is gone on disk, no process of its session runs,
+    /// and no process carries its nonce (hgl-ai#8919). An unreadable record or one
+    /// with no roots is never settled this way.
+    pub(crate) fn roots_gone(&self) -> bool {
+        let Some(record) = &self.record else {
+            return false;
+        };
+        if record.roots.is_empty()
+            || !record.roots.iter().all(|root| {
+                let path = Path::new(root);
+                path.is_absolute()
+                    && matches!(
+                        std::fs::symlink_metadata(path),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    )
+            })
+        {
+            return false;
+        }
+        let Container::Session {
+            sid: Some(sid),
+            leader,
+        } = record.container
+        else {
+            return false;
+        };
+        let leader = self.current.then_some(leader).flatten();
+        crate::container::session_empty(sid, leader)
+            && crate::container::nonce_carriers(&self.nonce).is_empty()
+    }
+
     /// Whether the command may write outside each of the directories `others`.
     pub(crate) fn leaves(&self, others: &[String]) -> bool {
         self.record.as_ref().is_none_or(|record| {
             let within = |root: &String| others.iter().any(|o| Path::new(root).starts_with(o));
+            !record.roots.iter().all(within)
+        })
+    }
+
+    /// Whether the command may write outside `others` and into a new checkout for `key`
+    /// (or into any new checkout of the host, for `None`). A root confined to another
+    /// tree place (`.tasks/<repo>-<issue>/...` or `.main/<repo>/...`) cannot reach `key`.
+    pub(crate) fn leaves_for(&self, others: &[String], key: Option<&str>) -> bool {
+        self.record.as_ref().is_none_or(|record| {
+            let within = |root: &String| {
+                others.iter().any(|o| Path::new(root).starts_with(o))
+                    || other_tree_place(Path::new(root), key, others)
+            };
             !record.roots.iter().all(within)
         })
     }
@@ -636,6 +680,149 @@ impl Dead {
             None => Err(io::Error::other("another process may hold this record")),
         }
     }
+}
+
+enum TreeTarget<'a> {
+    Main {
+        repo: &'a str,
+    },
+    Task {
+        repo: &'a str,
+        issue: u64,
+        suffix: Option<&'a str>,
+    },
+}
+
+fn parse_positive(s: &str) -> Option<u64> {
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_tree_key(key: &str) -> Option<TreeTarget<'_>> {
+    let mut parts = key.split('=');
+    let _host = parts.next().filter(|h| !h.is_empty())?;
+    let repo = parts.next().filter(|r| hgl_ai_kit::hub::is_repo(r))?;
+    let Some(issue) = parts.next() else {
+        return Some(TreeTarget::Main { repo });
+    };
+    let issue = parse_positive(issue)?;
+    let suffix = match parts.next() {
+        None => None,
+        Some(s @ ("gate" | "test" | "debug")) => Some(s),
+        Some(_) => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(TreeTarget::Task {
+        repo,
+        issue,
+        suffix,
+    })
+}
+
+/// `<repo>-<issue>` or legacy `<repo>#<issue>` under `.tasks/`.
+fn parse_task_place(name: &str) -> Option<(&str, u64)> {
+    let (repo, issue) = name.rsplit_once('#').or_else(|| name.rsplit_once('-'))?;
+    if !hgl_ai_kit::hub::is_repo(repo) {
+        return None;
+    }
+    Some((repo, parse_positive(issue)?))
+}
+
+/// Whether `place_dir` is an outer ancestor of a service root or listed directory (for
+/// example, a test running inside a task turn's `TMPDIR`) rather than a tree checkout place.
+fn outer_ancestor(place_dir: &Path, others: &[String]) -> bool {
+    others.iter().any(|other| {
+        Path::new(other)
+            .strip_prefix(place_dir)
+            .is_ok_and(|tail| tail.components().count() > 1)
+    })
+}
+
+/// Whether `root` lies inside a tree checkout place that cannot be reached by a new
+/// checkout for `key` (or, for `None`, lies inside a single checkout place rather than
+/// blocking every new checkout of the host).
+fn other_tree_place(root: &Path, key: Option<&str>, others: &[String]) -> bool {
+    use std::path::Component;
+    if !root.is_absolute() {
+        return false;
+    }
+    let mut parts: Vec<(&std::ffi::OsStr, Option<&str>)> = Vec::new();
+    for component in root.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => parts.push((s, s.to_str())),
+            Component::ParentDir | Component::Prefix(_) => return false,
+        }
+    }
+    let prefix = |through: usize| -> PathBuf {
+        let mut p = PathBuf::from("/");
+        for (raw, _) in &parts[..=through] {
+            p.push(raw);
+        }
+        p
+    };
+    // Walk innermost first so an outer `.tasks/<turn>` ancestor never shadows an inner place.
+    for (idx, (_, part)) in parts.iter().enumerate().rev() {
+        if *part == Some(".tasks")
+            && let Some((_, Some(place))) = parts.get(idx + 1)
+            && let Some((r, i)) = parse_task_place(place)
+        {
+            if outer_ancestor(&prefix(idx + 1), others) {
+                continue;
+            }
+            let checkout = parts.get(idx + 2).and_then(|(_, s)| *s);
+            return match key {
+                None => true,
+                Some(k) => match parse_tree_key(k) {
+                    Some(TreeTarget::Main { .. }) => true,
+                    Some(TreeTarget::Task {
+                        repo,
+                        issue,
+                        suffix,
+                    }) => {
+                        if (r, i) != (repo, issue) {
+                            return true;
+                        }
+                        let Some(dir) = checkout else {
+                            return false;
+                        };
+                        let expected = match suffix {
+                            None => (*place).to_owned(),
+                            Some(s) => format!("{place}-{s}"),
+                        };
+                        let known = dir == *place
+                            || dir == format!("{place}-gate")
+                            || dir == format!("{place}-test")
+                            || dir == format!("{place}-debug")
+                            || dir.starts_with(&format!("{place}-read-"));
+                        known && dir != expected
+                    }
+                    None => false,
+                },
+            };
+        }
+        if *part == Some(".main")
+            && let Some((_, Some(r))) = parts.get(idx + 1)
+            && hgl_ai_kit::hub::is_repo(r)
+        {
+            if outer_ancestor(&prefix(idx + 1), others) {
+                continue;
+            }
+            return match key {
+                None => true,
+                Some(k) => match parse_tree_key(k) {
+                    Some(TreeTarget::Task { .. }) => true,
+                    Some(TreeTarget::Main { repo }) => *r != repo,
+                    None => false,
+                },
+            };
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -797,5 +984,78 @@ mod tests {
         assert!(!dir.path().join(format!("{B}.part")).exists());
         assert!(dir.path().join("other.txt").exists());
         assert!(records.create(record("not-a-nonce")).is_err());
+    }
+
+    /// hgl-ai#8919: a record confined to another repository or task place does not hold
+    /// a gate or another checkout, while unknown or global roots still hold everything.
+    #[test]
+    fn a_record_of_another_repository_does_not_block_a_gate_or_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let make_dead = |nonce: &str, roots: Vec<&str>| {
+            let mut r = record(nonce);
+            r.roots = roots.into_iter().map(String::from).collect();
+            drop(records.create(r).unwrap());
+            records.dead().unwrap().pop().unwrap()
+        };
+
+        let other = make_dead(
+            A,
+            vec![
+                "/work/.tasks/hgl-compiler-5252/hgl-compiler-5252/build",
+                "/work/.tasks/hgl-compiler-5252/hgl-compiler-5252/tmp/b1/.step-runner-a",
+            ],
+        );
+        assert!(!other.leaves_for(&[], Some("host-a=hgl-ai=8901=gate")));
+        assert!(!other.leaves_for(&[], Some("host-a=hgl-ai=8901")));
+        assert!(!other.leaves_for(&[], Some("host-a=hgl-ai")));
+        assert!(!other.leaves_for(&[], None));
+        assert!(!other.leaves_for(&[], Some("host-a=hgl-compiler=5252=gate")));
+        assert!(other.leaves_for(&[], Some("host-a=hgl-compiler=5252")));
+        other.remove().unwrap();
+
+        let same_gate = make_dead(B, vec!["/work/.tasks/hgl-ai-8901/hgl-ai-8901-gate/build"]);
+        assert!(same_gate.leaves_for(&[], Some("host-a=hgl-ai=8901=gate")));
+        assert!(!same_gate.leaves_for(&[], Some("host-a=hgl-ai=8901")));
+        assert!(!same_gate.leaves_for(&[], Some("host-a=hgl-ai=8902=gate")));
+        same_gate.remove().unwrap();
+
+        let legacy = make_dead(A, vec!["/work/.tasks/hgl-compiler#5252/build"]);
+        assert!(!legacy.leaves_for(&[], Some("host-a=hgl-ai=8901=gate")));
+        assert!(legacy.leaves_for(&[], Some("host-a=hgl-compiler=5252")));
+        assert!(legacy.leaves_for(&[], Some("host-a=hgl-compiler=5252=gate")));
+        legacy.remove().unwrap();
+
+        let main_rec = make_dead(B, vec!["/work/.main/hgl-compiler/build"]);
+        assert!(!main_rec.leaves_for(&[], Some("host-a=hgl-ai=8901=gate")));
+        assert!(!main_rec.leaves_for(&[], Some("host-a=hgl-ai")));
+        assert!(main_rec.leaves_for(&[], Some("host-a=hgl-compiler")));
+        assert!(!main_rec.leaves_for(&[], None));
+        main_rec.remove().unwrap();
+
+        for global in [
+            "/",
+            "/work/.tasks",
+            "/work/elsewhere",
+            "/work/.tasks/hgl-compiler-5252/../../hgl-ai-8901/build",
+        ] {
+            let dead = make_dead(A, vec![global]);
+            assert!(
+                dead.leaves_for(&[], Some("host-a=hgl-ai=8901=gate")),
+                "{global}"
+            );
+            assert!(dead.leaves_for(&[], None), "{global}");
+            dead.remove().unwrap();
+        }
+
+        // An outer `.tasks/<turn>` ancestor of the service root itself is not a checkout place.
+        let nested_service = vec!["/work/.tasks/hgl-ai-8919/hgl-ai-8919/tmp/run/service".into()];
+        let elsewhere = make_dead(
+            B,
+            vec!["/work/.tasks/hgl-ai-8919/hgl-ai-8919/tmp/run/elsewhere"],
+        );
+        assert!(elsewhere.leaves_for(&nested_service, Some("host-a=hgl-ai=12")));
+        assert!(elsewhere.leaves_for(&nested_service, None));
+        elsewhere.remove().unwrap();
     }
 }

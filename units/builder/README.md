@@ -182,7 +182,11 @@ the repository's running gate count.
 - A build of a former start that cannot be settled does not stop the start. A checkout
   that cannot be freed is tried again every `waits.kept_retry`.
 - `override settle RECORD --host HOST` sets aside the missing proof that a command of a
-  former start has ended, for that one record: it holds no checkout any more. RECORD is
+  former start has ended, for that one record: it holds no checkout any more. A record
+  holds only the checkouts its `roots` reach; one whose `roots` are all gone, with no
+  process of its session and none with its mark, settles by itself. When one record
+  refuses a second build, the builder alerts once in its log and `kept records` health
+  check with the record and the settle command. RECORD is
   the 32 digits that the builder's error names. **First make sure on HOST that the
   command is gone, on Linux as on macOS.** The builder refuses while it sees a process
   with the record's nonce, but that it sees none proves nothing: a process can have

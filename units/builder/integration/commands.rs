@@ -48,6 +48,7 @@ async fn a_checkout_that_a_former_command_keeps_is_built_in_after_a_settle() {
     // cap was killed. The second command wrote elsewhere.
     let elsewhere = root.join("elsewhere").display().to_string();
     let [first, second] = [('a', format!("{dir}/build")), ('b', elsewhere)].map(|(c, place)| {
+        fs::create_dir_all(&place).unwrap();
         let nonce = c.to_string().repeat(32);
         let record = Record {
             nonce: nonce.clone(),

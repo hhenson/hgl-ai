@@ -189,6 +189,36 @@ pub fn session_members(session: &Session) -> Vec<Process> {
     session.members(session.leader_lives())
 }
 
+/// Whether no non-zombie process (other than this one) belongs to session `sid`,
+/// and the recorded `leader` (if any) has exited.
+pub(crate) fn session_empty(sid: u32, leader: Option<u64>) -> bool {
+    if sid <= 1 {
+        return false;
+    }
+    if let Some(token) = leader
+        && !leader_gone(sid, token)
+    {
+        return false;
+    }
+    let me = std::process::id();
+    let list = procs::list();
+    if !list.iter().any(|p| p.pid == me) {
+        return false;
+    }
+    for p in list {
+        if p.pid == me || p.zombie {
+            continue;
+        }
+        let Ok(handle) = Process::open(p.pid) else {
+            continue;
+        };
+        if handle.session().is_ok_and(|s| s == sid) {
+            return false;
+        }
+    }
+    true
+}
+
 /// TERM to the session's recorded leader. Whether it ran and got it.
 pub(crate) fn stop_leader(session: &Session) -> bool {
     // The token is read through the handle that gets the signal, so another process that

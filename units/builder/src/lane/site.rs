@@ -302,6 +302,48 @@ impl Lane {
             .into())
     }
 
+    /// Like [`Self::checkout_dir`], but when the directory no longer exists on disk
+    /// resolves the longest existing ancestor and keeps the missing tail so settle checks
+    /// stay scoped to that folder rather than falling back to `settle(None)`.
+    pub(super) fn checkout_path(&self, result: &Value) -> Result<String> {
+        let reported = field(result, "dir")?;
+        if self.cfg.remote.is_some() {
+            return self.checkout_dir(result);
+        }
+        let path = Path::new(reported);
+        ensure!(path.is_absolute() || clean(path), "invalid tree directory");
+        let full = self.cfg.root.join(path);
+        match full.canonicalize() {
+            Ok(real) => Ok(real.to_str().context("invalid tree path")?.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut missing = Vec::new();
+                let mut cur = full.as_path();
+                loop {
+                    match cur.canonicalize() {
+                        Ok(mut base) => {
+                            for name in missing.into_iter().rev() {
+                                base.push(name);
+                            }
+                            return Ok(base.to_str().context("invalid tree path")?.into());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            let Some(name) = cur.file_name() else {
+                                return Err(e.into());
+                            };
+                            missing.push(name.to_os_string());
+                            let Some(parent) = cur.parent() else {
+                                return Err(e.into());
+                            };
+                            cur = parent;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub(super) fn tree_command(
         &self,
         cmd: &str,
