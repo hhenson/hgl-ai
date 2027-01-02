@@ -636,6 +636,99 @@ mod tests {
     }
 
     #[test]
+    fn parked_sendback_and_review_orders_format_distinct_says() {
+        let t = now();
+        let l = Duration::seconds(90);
+        let limits = Limits::default();
+        let head = "a".repeat(40);
+
+        let make_row = |slot: &str, pr: u64, rule: &str, waits: &str| {
+            let mut raw = serde_json::to_value(Row::new(&task())).unwrap();
+            if pr > 0 {
+                raw["review"]["step"] = json!({
+                    "task": {"repo": "demo", "issue": 12},
+                    "trigger": 1,
+                    "head": head,
+                    "pr": pr,
+                    "choice": {"Err": "waiting"}
+                });
+                raw["review"]["pull"] = json!({
+                    "number": pr,
+                    "closed": false,
+                    "seen": [],
+                    "timeline": {
+                        "1": {
+                            "head": head,
+                            "issue": 12,
+                            "change": {"Open": {"compared": true, "push": null}}
+                        }
+                    },
+                    "files": {},
+                    "risk_high": false
+                });
+            }
+            if rule == "pin-ready-blocked" {
+                raw["routing"]["pin"] = json!({
+                    "at": {"seq": 1},
+                    "head": head,
+                    "text": "blocked",
+                    "branch": "pin/demo",
+                    "turn": "20261220T090000Z-pin",
+                    "binding": 1,
+                    "host": "host-a"
+                });
+            }
+            raw["routing"][slot] = json!({
+                "id": "ord-1",
+                "trigger": 1,
+                "visit": 1,
+                "revision": 1,
+                "supersedes": null,
+                "bind": false,
+                "sent": true,
+                "intent": {
+                    "pr": pr,
+                    "head": head,
+                    "action": "park",
+                    "rule": rule,
+                    "recipient": null,
+                    "reason": "no room",
+                    "waits": waits,
+                    "reviewer": null,
+                    "stamp": null,
+                    "answered": null
+                }
+            });
+            serde_json::from_value::<Row>(raw).unwrap()
+        };
+
+        // Pin-update sendback parked before a PR exists (pr == 0).
+        let pin_room = make_row("sendback", 0, "pin-ready-blocked", "room");
+        let w = of(&pin_room, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "room");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.until, t + l);
+        assert_eq!(w.says, "Waiting for a slot for the author.");
+
+        // Pin-update sendback parked with a PR on allowance.
+        let pin_allowance = make_row("sendback", 40, "pin-ready-blocked", "allowance");
+        let w = of(&pin_allowance, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "allowance");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(
+            w.says,
+            "Waiting for an account allowance for the author on PR #40."
+        );
+
+        // Review parked on room.
+        let rev_room = make_row("review", 40, "ready-review", "room");
+        let w = of(&rev_room, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "room");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.says, "Waiting for a slot to review PR #40.");
+    }
+
+    #[test]
     fn seat_debtor_serializes_cleanly() {
         let seat = Seat::Worker {
             role: "review".into(),

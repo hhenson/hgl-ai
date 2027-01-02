@@ -315,28 +315,42 @@ impl Row {
                 .as_ref()
                 .is_some_and(|l| order.intent.pr == l.pr && order.intent.head == l.head)
         };
-        for order in [self.routing.sendback.as_ref(), self.routing.review.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for (is_sendback, order) in [
+            (true, self.routing.sendback.as_ref()),
+            (false, self.routing.review.as_ref()),
+        ] {
+            let Some(order) = order else {
+                continue;
+            };
             if order.sent
                 && order.intent.action == "park"
                 && (for_landed(order) || self.visits(order))
             {
-                match order.intent.waits {
-                    Some(For::Room) => {
-                        return Some((
-                            "room",
-                            format!("Waiting for a slot to review PR #{}.", order.intent.pr),
-                        ));
+                let pr = order.intent.pr;
+                match (is_sendback, order.intent.waits) {
+                    (true, Some(For::Room)) => {
+                        let says = if pr > 0 {
+                            format!("Waiting for a slot for the author on PR #{pr}.")
+                        } else {
+                            "Waiting for a slot for the author.".into()
+                        };
+                        return Some(("room", says));
                     }
-                    Some(For::Allowance) => {
+                    (true, Some(For::Allowance)) => {
+                        let says = if pr > 0 {
+                            format!("Waiting for an account allowance for the author on PR #{pr}.")
+                        } else {
+                            "Waiting for an account allowance for the author.".into()
+                        };
+                        return Some(("allowance", says));
+                    }
+                    (false, Some(For::Room)) => {
+                        return Some(("room", format!("Waiting for a slot to review PR #{pr}.")));
+                    }
+                    (false, Some(For::Allowance)) => {
                         return Some((
                             "allowance",
-                            format!(
-                                "Waiting for an account allowance to review PR #{}.",
-                                order.intent.pr
-                            ),
+                            format!("Waiting for an account allowance to review PR #{pr}."),
                         ));
                     }
                     _ => {}
@@ -1553,6 +1567,10 @@ impl Handling<'_> {
                 crate::wake::set(hub, task, On::Task, Some(due)).await?;
                 return Ok(ControlFlow::Break(None));
             }
+        }
+        if (!j.row.wants_room || j.row.begun()) && j.row.awaits.take().is_some() {
+            rev = j.save(hub, Some(rev)).await?;
+            crate::wake::set(hub, task, On::Task, None).await?;
         }
         let mut candidate = j
             .row

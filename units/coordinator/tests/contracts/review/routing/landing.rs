@@ -2054,22 +2054,33 @@ async fn a_land_reply_with_a_wrong_id_holds_demo_7_and_handles_demo_8() {
     drop(answering);
 
     // 3. Second try still `Retry`; third try (`step_tries = 3`) switches to `Alarm`.
-    let deliver_demo_8_wait = async |p: &Player| {
-        let wakes: Vec<_> = all(p, "evt.coordinator.decision")
+    //    `demo#7` is in `again::BIND`, so `waiting::due` emits no `wait-again` for it,
+    //    and even a stale `wait-again` for `demo#7` leaves its `fault` record intact.
+    let wait_agains_for = |p: &Player, issue: u64| -> Vec<Message> {
+        all(p, "evt.coordinator.decision")
             .into_iter()
             .filter(|m| {
                 m.body["rule"] == "wait-again"
-                    && m.env.about.as_ref().and_then(|a| a.issue) == Some(8)
+                    && m.env.about.as_ref().and_then(|a| a.issue) == Some(issue)
             })
-            .collect();
-        if let Some(wake) = wakes.last() {
+            .collect()
+    };
+    let deliver_demo_8_wait = async |p: &Player| {
+        if let Some(wake) = wait_agains_for(p, 8).last() {
             assert_eq!(lands().handle(&ctx, wake).await, Handled::Done);
         }
     };
     for (wake_n, want_then, want_tries) in [(1, Then::Retry, 1), (2, Then::Alarm, 2)] {
         p.clock.advance(RETRY);
         let due = crate::binds_due(&p, &ctx, wake_n).await.remove(wake_n - 1);
+        assert!(wait_agains_for(&p, 7).is_empty());
         deliver_demo_8_wait(&p).await;
+        // A stale wait-again arriving while demo#7 is listed in again::BIND does not
+        // clobber `fault` or reset `tries`.
+        let mut stale = due.clone();
+        stale.env.id = format!("stale-wait-{wake_n}");
+        stale.body["rule"] = json!("wait-again");
+        assert_eq!(lands().handle(&wrong_reply(), &stale).await, Handled::Done);
         assert_eq!(lands().handle(&wrong_reply(), &due).await, Handled::Done);
         assert_tasks_covered(&ctx).await;
         let w = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();

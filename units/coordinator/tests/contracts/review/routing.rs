@@ -95,6 +95,91 @@ async fn wait_record_names_the_reviewer_seat_while_review_is_unanswered() {
     assert!(answering.findings().is_empty());
 }
 
+#[tokio::test]
+async fn staffed_task_state_wait_keeps_since_and_increments_tries_across_wait_again() {
+    use futures::FutureExt;
+    use hgl_ai_kit::wait::Then;
+
+    let (mut p, unit, ctx, ready) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["when"]["labels"] = json!(["ready"]);
+    })
+    .await;
+    // A newer label event arrives while state's task document is still folded at place 1.
+    let mut labelled = event("forge/evt.forge.issue.v1.examples/ok/labelled", 8);
+    labelled.env.about.as_mut().unwrap().repo = Some("demo".into());
+    labelled.body["number"] = json!(12);
+    labelled.body["names"][2] = json!("risk:sensitive");
+    play(&ctx, &labelled).await;
+    play(&ctx, &ready).await;
+    assert!(asks(&p).is_empty());
+    let w0 = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w0.on, "state-document");
+    assert_eq!(w0.then, Then::Retry);
+    assert_eq!(w0.tries, 0);
+
+    let look =
+        chrono::Duration::seconds(hgl_ai_coordinator::Tuning::default().wait_look_seconds as i64);
+    let wait_agains = |p: &Player| -> Vec<Message> {
+        all(p, "evt.coordinator.decision")
+            .into_iter()
+            .filter(|m| m.body["rule"] == "wait-again")
+            .collect()
+    };
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Live::default(),
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+
+    let mut prev_until = w0.until;
+    for tries in [1u32, 2u32] {
+        p.clock.set(prev_until);
+        tokio::select! {
+            never = &mut watch => match never {},
+            () = p.hub.until(|_| wait_agains(&p).len() >= tries as usize) => (),
+        }
+        let wakes = wait_agains(&p);
+        assert_eq!(wakes.len(), tries as usize);
+        play(&ctx, wakes.last().unwrap()).await;
+        assert!(asks(&p).is_empty());
+        let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+        assert_eq!(w.on, "state-document");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.since, w0.since);
+        assert_eq!(w.tries, tries);
+        assert_eq!(w.until, prev_until + look);
+        prev_until = w.until;
+        p.clock.advance(chrono::Duration::seconds(
+            hgl_ai_coordinator::Tuning::default().accounts_look_seconds as i64,
+        ));
+        assert!(watch.as_mut().now_or_never().is_none());
+    }
+
+    // Once state catches up, the next wait-again clears `awaits` and routes the review.
+    revise(&p, "state", "doc.state.task.ready", |r| {
+        r["labels"] = json!(["complexity:complex", "ready", "risk:sensitive", "tooling"]);
+        r["folded"] = json!({"place": labelled.place.seq, "id": labelled.env.id});
+    })
+    .await;
+    p.clock.set(prev_until);
+    tokio::select! {
+        never = &mut watch => match never {},
+        () = p.hub.until(|_| wait_agains(&p).len() >= 3) => (),
+    }
+    let wakes = wait_agains(&p);
+    assert_eq!(wakes.len(), 3);
+    play(&ctx, wakes.last().unwrap()).await;
+    assert_eq!(asks(&p).len(), 1);
+    let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w.on, "review");
+    assert_eq!(w.then, Then::Alarm);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 fn changed(seq: u64) -> Message {
     event("rules/evt.rules.changed.v1.examples/ok/set", seq)
 }

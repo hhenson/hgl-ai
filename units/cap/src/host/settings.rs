@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use hgl_ai_kit::settings::parse_duration;
 use serde::Deserialize;
 
-use super::Settings;
+use super::{DEFAULT_HELD_STEP_MIB, Settings};
 use crate::settings::load;
 
 /// When a cap starts its command, from v2's `crates/config/src/cap.rs`.
@@ -30,6 +30,8 @@ struct Admission {
     /// How long the last processes of an ended cap may take to exit before its slice is
     /// left to them.
     slice_wait: String,
+    /// MiB held memory must move before a running share updates its name.
+    held_step_mib: u32,
 }
 
 impl Default for Admission {
@@ -43,6 +45,7 @@ impl Default for Admission {
             recheck: "2s".into(),
             report_every: "1m".into(),
             slice_wait: "1s".into(),
+            held_step_mib: DEFAULT_HELD_STEP_MIB,
         }
     }
 }
@@ -57,6 +60,9 @@ impl Admission {
         }
         if self.start_percent > 100 {
             return Err("cap.start_percent must be at most 100".into());
+        }
+        if self.held_step_mib == 0 {
+            return Err("cap.held_step_mib must be at least 1".into());
         }
         let duration = |key: &str, text: &str, zero: bool| {
             let kind = if zero {
@@ -77,6 +83,7 @@ impl Admission {
             recheck: duration("recheck", &self.recheck, false)?,
             report_every: duration("report_every", &self.report_every, false)?,
             slice_wait: duration("slice_wait", &self.slice_wait, true)?,
+            held_step: u64::from(self.held_step_mib) << 20,
         })
     }
 }
@@ -206,7 +213,7 @@ mod tests {
         assert_eq!(read(), Some(total));
         set(
             "total_gib = 300\ncount_percent = 60\nreserve_gib = 0\nstart_percent = 10\nblock_for = \"0\"\n\
-             recheck = \"3s\"\nreport_every = \"4m\"\nslice_wait = \"0s\"",
+             recheck = \"3s\"\nreport_every = \"4m\"\nslice_wait = \"0s\"\nheld_step_mib = 128",
         );
         let all = Settings {
             total: 300 * gib,
@@ -217,6 +224,7 @@ mod tests {
             recheck: Duration::from_secs(3),
             report_every: Duration::from_secs(240),
             slice_wait: Duration::ZERO,
+            held_step: 128 << 20,
         };
         assert_eq!(read(), Some(all));
         for (bad, key) in [
@@ -228,6 +236,7 @@ mod tests {
             ("recheck = \"0s\"", "recheck"),
             ("report_every = \"0\"", "report_every"),
             ("slice_wait = \"1x\"", "slice_wait"),
+            ("held_step_mib = 0", "held_step_mib"),
             ("reserve_gib = -1", "[cap]"),
         ] {
             set(bad);

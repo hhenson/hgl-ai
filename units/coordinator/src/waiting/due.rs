@@ -18,10 +18,12 @@ use super::UNIT;
 pub(crate) const PREFIX: &str = "doc.coordinator.wait.";
 pub(crate) const RULE: &str = "wait-again";
 
-/// Publish a `wait-again` decision for each `Retry` task record whose `until` has come.
-/// Returns the earliest future `until` among remaining `Retry` task records.
+/// Publish a `wait-again` decision for each `Retry` task record whose `until` has come,
+/// skipping tasks currently listed in the four `again` retry lists (whose own watchers
+/// own their wake). Returns the earliest future `until` among remaining `Retry` task records.
 pub(crate) async fn look(hub: &dyn Hub, reads: usize) -> Result<Option<Time>> {
     let now = hub.clock().now();
+    let retries = crate::again::RetryLists::read(hub).await?;
     let mut next: Option<Time> = None;
     for record in wait::list(hub, UNIT, reads).await? {
         if record.then != Then::Retry {
@@ -30,11 +32,14 @@ pub(crate) async fn look(hub: &dyn Hub, reads: usize) -> Result<Option<Time>> {
         let Item::Task { repo, issue } = record.item else {
             continue;
         };
+        let task = Task { repo, issue };
+        if retries.lists(&task) {
+            continue;
+        }
         if record.until > now {
             next = Some(next.map_or(record.until, |at| at.min(record.until)));
             continue;
         }
-        let task = Task { repo, issue };
         let id = format!(
             "wait-{}-{}",
             utc_stamp(record.until),
@@ -54,12 +59,19 @@ pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
 }
 
 /// Follow `doc.coordinator.wait.` and wake each `Retry` task record when its
-/// `until` arrives.
+/// `until` arrives. Also watch the retry lists so removing an entry without
+/// rewriting the wait document still hands the wake back promptly.
 pub(crate) async fn watch(hub: &dyn Hub, tuning: &Live) -> Infallible {
+    use crate::again;
     let watcher = Watcher {
         hub,
         tuning,
-        names: &[],
+        names: &[
+            again::LAND.doc,
+            again::STEP.doc,
+            again::BIND.doc,
+            again::RUN.doc,
+        ],
         prefixes: &[PREFIX],
         failed: "due waits could not be checked",
     };
@@ -171,6 +183,56 @@ mod tests {
 
         // At t2: task 2 wakes; no further Retry waits remain.
         clock.set(t2);
+        assert_eq!(look(&hub, 16).await.unwrap(), None);
+        assert_eq!(bus.stored().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn look_skips_tasks_listed_in_retry_lists() {
+        use crate::again::{self, Later};
+        let (bus, clock) = MemoryHub::scripted();
+        let hub = bus.connect("coordinator");
+        let t0 = clock.now();
+        let t1 = t0 + Duration::seconds(60);
+
+        // Task 1 is listed in again::BIND; task 2 is in again::STEP; task 3 is in again::RUN;
+        // task 4 is not in any retry list.
+        again::fault(&hub, &task(1), 1, t1, "route fault", 3)
+            .await
+            .unwrap();
+        again::step(
+            &hub,
+            &task(2),
+            hgl_ai_kit::Revision(1),
+            1,
+            Some(Later::Record(t1)),
+        )
+        .await
+        .unwrap();
+        again::set(&again::RUN, &hub, &task(3), 1, Some(Later::NotRun(t1)))
+            .await
+            .unwrap();
+
+        for (issue, on) in [(1, "fault"), (2, "step"), (3, "run"), (4, "room")] {
+            wait::put(&hub, UNIT, &record(issue, on, t1, Then::Retry))
+                .await
+                .unwrap();
+        }
+
+        // Before t1: next due only considers task 4 (t1), and at t1 only task 4 wakes.
+        assert_eq!(look(&hub, 16).await.unwrap(), Some(t1));
+        clock.set(t1);
+        assert_eq!(look(&hub, 16).await.unwrap(), None);
+        let sent: Vec<_> = bus
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].env.about.as_ref().unwrap().issue, Some(4));
+
+        // Once task 1 leaves again::BIND (e.g. cleared before wait sync), due::look wakes it.
+        again::clear_fault(&hub, &task(1)).await.unwrap();
         assert_eq!(look(&hub, 16).await.unwrap(), None);
         assert_eq!(bus.stored().len(), 2);
     }

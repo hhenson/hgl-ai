@@ -692,7 +692,7 @@ impl Handling<'_> {
         let Some(task) = task else {
             return Ok(Handled::Done);
         };
-        if matches!(&fact, Fact::WaitAgain(_)) && again::held(&BIND, hub).await?.contains(&task) {
+        if matches!(&fact, Fact::WaitAgain(_)) && again::RetryLists::read(hub).await?.lists(&task) {
             return Ok(Handled::Done);
         }
         let seat = match &fact {
@@ -1236,11 +1236,12 @@ impl Handling<'_> {
                 woken
             }
             // A `Retry` wait record's `until` arrived (waiting/due.rs). Recheck
-            // admission if the task still waits to start, and refresh/route below.
+            // admission only while the task still waits to start; a staffed or
+            // control-seat task with `awaits` is routed below without clearing
+            // `awaits` in `admit`.
             Fact::WaitAgain(_) => {
                 changed = true;
-                woken = (row.awaits.is_some() || (row.wants_room && !row.begun()))
-                    && row.pending.is_none();
+                woken = row.wants_room && !row.begun() && row.pending.is_none();
                 woken
             }
             // An implementor that was still to be cleared when the issue was

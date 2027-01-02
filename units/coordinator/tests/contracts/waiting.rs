@@ -263,7 +263,10 @@ async fn a_task_parked_twice_at_one_place_is_routed_again_with_equal_other_decis
     // wakes task 77 and assigns it.
     room::roomy(&p, 2).await;
     p.clock.set(prev_until);
-    assert!(watch.as_mut().now_or_never().is_none());
+    tokio::select! {
+        never = &mut watch => match never {},
+        () = p.hub.until(|_| wait_agains(&p).len() >= 3) => (),
+    }
     let wakes = wait_agains(&p);
     assert_eq!(wakes.len(), 3);
     assert_eq!(d.handle(&ctx, &wakes[2]).await, Handled::Done);
