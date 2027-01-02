@@ -29,14 +29,27 @@ fn json_accessor(name: &syn::Ident) -> bool {
         || name.starts_with("is_")
 }
 
+fn read_value(expr: &Expr) -> bool {
+    if record_value(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Index(index) => read_value(&index.expr),
+        Expr::MethodCall(call) if json_accessor(&call.method) => read_value(&call.receiver),
+        Expr::Paren(paren) => read_value(&paren.expr),
+        Expr::Group(group) => read_value(&group.expr),
+        _ => false,
+    }
+}
+
 impl<'ast> Visit<'ast> for Reads {
     fn visit_expr_index(&mut self, expr: &'ast syn::ExprIndex) {
-        self.count += usize::from(record_value(&expr.expr));
+        self.count += usize::from(read_value(&expr.expr));
         syn::visit::visit_expr_index(self, expr);
     }
 
     fn visit_expr_method_call(&mut self, expr: &'ast syn::ExprMethodCall) {
-        if record_value(&expr.receiver) && json_accessor(&expr.method) {
+        if read_value(&expr.receiver) && json_accessor(&expr.method) {
             self.count += 1;
         }
         syn::visit::visit_expr_method_call(self, expr);
