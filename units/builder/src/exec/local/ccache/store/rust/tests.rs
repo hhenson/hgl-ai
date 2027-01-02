@@ -283,17 +283,26 @@ fn a_blob_that_the_checkout_holds_with_other_bytes_is_no_unchanged_source() {
 /// hgl-ai#8509: what an unchanged link leads to can differ, and no source comparison sees it.
 #[test]
 fn a_link_to_an_untracked_input_takes_no_seed() {
-    for (target, taken) in [("a.rs", true), ("made.rs", false)] {
+    // The last one is used as `link.rs/made.rs`.
+    for (target, taken) in [("a.rs", true), ("made.rs", false), ("data", false)] {
         let disk = tempfile::tempdir().unwrap();
         let work = disk.path().canonicalize().unwrap();
         let tree = "a".repeat(40);
-        let files = [("a.rs", "1", "a"), ("link.rs", "120000 2", target)];
+        let files = [
+            ("a.rs", "1", "a"),
+            ("data/b.rs", "3", "b"),
+            ("link.rs", "120000 2", target),
+        ];
         let first = saved_with(&work, &tree, &files);
-        write(&Path::new(&first.src).join("made.rs"), "old", at(900));
+        let made = |src: &Path, text: &str, time| {
+            write(&src.join("made.rs"), text, time);
+            write(&src.join("data/made.rs"), text, time);
+        };
+        made(Path::new(&first.src), "old", at(900));
         let seed = landed(&work, &tree).unwrap();
         let ws = tree_workspace(&work, "demo#2");
         let src = Path::new(&ws.src);
-        write(&src.join("made.rs"), "new", at(950));
+        made(src, "new", at(950));
         let sources = read(&ws, &checked_out(src, &files, at(500)));
         let filled = seed.fill(&ws, &sources, copy, at(10_000), &Cancel::default());
         assert_eq!(filled.is_ok(), taken, "{target}: {filled:?}");
@@ -302,7 +311,7 @@ fn a_link_to_an_untracked_input_takes_no_seed() {
 }
 
 #[test]
-fn a_link_leads_to_a_source_only_over_tracked_ones() {
+fn a_link_leads_to_a_tracked_file_as_the_system_follows_it() {
     let disk = tempfile::tempdir().unwrap();
     let work = disk.path().canonicalize().unwrap();
     let ws = tree_workspace(&work, "demo#1");
@@ -310,11 +319,17 @@ fn a_link_leads_to_a_source_only_over_tracked_ones() {
     let inside = format!("{}/a.rs", src.display());
     let links = [
         ("sub/up", "../a.rs", true),
-        ("sub/dir", "./deep/", true),
+        // It can hold files that are not tracked.
+        ("sub/dir", "./deep/", false),
         ("sub/over", "dir/b.rs", true),
         ("sub/twice", "over", true),
         // Up from where the link leads, and not from the link.
         ("sub/back", "dir/../up", true),
+        // A file is no directory on the way.
+        ("sub/slash", "../a.rs/", false),
+        ("sub/dot", "../a.rs/.", false),
+        ("sub/through", "../a.rs/../a.rs", false),
+        ("sub/after", "up/", false),
         ("sub/loop", "loop", false),
         ("sub/none", "none.rs", false),
         ("sub/untracked", "deep/made.rs", false),

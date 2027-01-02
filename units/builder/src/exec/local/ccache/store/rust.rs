@@ -49,7 +49,7 @@ struct Source {
     modified: SystemTime,
     /// The digest of a file in the checkout or of where a link leads, or [`DIRECTORY`]. Empty
     /// where it is not what the index says or cannot be read, for a link that leads to no
-    /// source, and in a seed from before this was noted.
+    /// tracked file, and in a seed from before this was noted.
     #[serde(default)]
     bytes: String,
 }
@@ -379,8 +379,8 @@ fn read_bytes(
     Ok(())
 }
 
-/// Whether `link` leads to a tracked file or directory of the checkout, over tracked ones alone.
-/// `links` has the target of each link.
+/// Whether `link` leads to a tracked file of the checkout, over tracked entries alone. A
+/// directory can hold files that nothing compares. `links` has the target of each link.
 fn leads_to_source(
     link: &str,
     links: &BTreeMap<String, CString>,
@@ -390,7 +390,12 @@ fn leads_to_source(
     let mut here: Vec<&str> = dir.split('/').filter(|name| !name.is_empty()).collect();
     let mut ahead = vec![name];
     let mut followed = 0;
+    let mut found = FileType::Directory;
     while let Some(name) = ahead.pop() {
+        // Also before `..` and after the last slash.
+        if found != FileType::Directory {
+            return false;
+        }
         match name {
             "" | "." => continue,
             ".." => {
@@ -405,7 +410,8 @@ fn leads_to_source(
         let Some(source) = sources.get(&path).filter(|s| !s.bytes.is_empty()) else {
             return false;
         };
-        if kind(source) == FileType::Symlink {
+        found = kind(source);
+        if found == FileType::Symlink {
             followed += 1;
             // A tracked name is UTF-8.
             let target = links.get(&path).and_then(|target| target.to_str().ok());
@@ -413,10 +419,11 @@ fn leads_to_source(
                 return false;
             };
             here.pop();
+            found = FileType::Directory;
             ahead.extend(target.split('/').rev());
         }
     }
-    true
+    found == FileType::RegularFile
 }
 
 /// Whether the checkout holds the source `now` as the saved build had it `then`.
@@ -454,7 +461,7 @@ impl Seed {
             .partition(|(path, now)| saved.get(*path).is_some_and(|then| unchanged(then, now)));
         // Cargo looks at the time of the file that a link leads to.
         if let Some((path, _)) = changed.iter().find(|(_, s)| s.id.starts_with("120000 ")) {
-            let why = format!("the link {path} changed or leads to no tracked source");
+            let why = format!("the link {path} changed or leads to no tracked file");
             return Err(io::Error::other(why));
         }
         let build = Path::new(&ws.build);
