@@ -341,16 +341,22 @@ A close that the bridge runs again starts with no notes. State takes that
 start only from a worker or topic whose last admission was its task's
 closure, and admits nothing again. The turn of a `ready` override starts with
 no notes too: State takes it from an implementor that runs no model and writes
-nothing, with the request in `override`, and it admits nothing. Any other start
-with no notes is refused.
+nothing, with the request in `override`, and it admits nothing. A wrong-branch
+Ready `mend` (`evt.bridge.turn.v3`) starts with no notes too: State takes it
+from an implementor worker that runs no model (no `runtime` or `model`,
+`family` null) and writes nothing, with the refusal in `mend`, admits nothing,
+and does not treat it as a repeated close. `mend` is refused on v2, on
+`round-end-done`, with non-empty `notes`, or with `note`, `trigger`,
+`override`, `from_turn`, `runtime`, `model`, `can_write`, a non-null `family`
+or another seat or role. Any other start with no notes is refused.
 Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
 
-An `evt.watcher.stall.v6` or `.v9` that breaks one of its contract's reader checks
-is refused. v2 and v4 have none and stay readable for replay. v9 stands alone: it has every
-kind of v6, v7 and v8 with the same checks, and State reads neither v7 nor v8, which no unit
-writes.
+An `evt.watcher.stall.v9` or `.v10` that breaks one of its contract's reader checks
+is refused. v2 has none and stays readable for replay; v4 and v6 were dropped under the
+operator's ruling on q-052b1bbf. v10 stands alone: it has every kind of v9 plus `key` and
+`wait_overdue`, whose timeline row names `on` and the debtor.
 
 An `evt.coordinator.decision.v2` that is a `park` with `for` is refused where it
 names a seat in `to`, or has a `worker`, `binding`, `tier` or `override`.

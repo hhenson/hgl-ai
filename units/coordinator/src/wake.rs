@@ -273,13 +273,16 @@ pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
-/// The tasks that state has yet to catch up with, for the health check. The
-/// wait is ordinary and ends by itself, so it is no failure.
+/// The tasks that state has yet to catch up with, for the health check.
 pub(crate) async fn check(hub: &dyn Hub) -> Check {
     const NAME: &str = "task-documents";
     match behind(hub).await {
         Ok(tasks) if tasks.is_empty() => Check::ok(NAME, "no task waits for state"),
-        Ok(tasks) => Check::ok(NAME, format!("waiting for state: {}", tasks.join(", "))),
+        Ok(tasks) => Check::warn(
+            NAME,
+            format!("waiting for state: {}", tasks.join(", ")),
+            "check that state runs and folds events",
+        ),
         Err(_) => Check::warn(
             NAME,
             format!("{WAITS} cannot be read"),
@@ -293,12 +296,25 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
     let Some(doc) = hub.doc_get(WAITS).await? else {
         return Ok(found);
     };
+    let now = hub.clock().now();
     for ((task, on), through) in list(doc.value)? {
         if on == On::Task && on.folded(hub, &task).await?.is_none_or(|f| f < through) {
-            found.push(format!("{}#{} to EVT {through}", task.repo, task.issue));
+            let since = wait_since(hub, &task).await.unwrap_or(doc.created);
+            let age = (now - since).num_seconds().max(0);
+            found.push(format!(
+                "{}#{} to EVT {through} for {age}s",
+                task.repo, task.issue
+            ));
         }
     }
     Ok(found)
+}
+
+async fn wait_since(hub: &dyn Hub, task: &Task) -> Option<hgl_ai_kit::Time> {
+    let key = format!("doc.coordinator.wait.task.{}", task.key());
+    let doc = hub.doc_get(&key).await.ok()??;
+    let wait: hgl_ai_kit::wait::Wait = hgl_ai_kit::contract::read(&doc.value).ok()?;
+    Some(wait.since)
 }
 
 /// Wake each parked row, each ask, bind and operator's step that is due again,

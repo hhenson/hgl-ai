@@ -14,9 +14,9 @@ use rustix::io::{Errno, retry_on_intr};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
-use super::child::Cli;
 use super::{Config, VARIABLE, auth, session};
-use hgl_ai_kit::adaptor::binding::account_ok;
+use hgl_ai_kit::adaptor::child::Cli;
+use hgl_ai_kit::adaptor::frame::Refusal;
 use hgl_ai_kit::adaptor::{proc, unattended};
 
 /// The default most time a sign-in may take, from the start of the CLI.
@@ -31,39 +31,18 @@ pub fn deadline(cfg: &Config) -> tokio::time::Sleep {
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
 
-/// A refused login, with the contract's code where one says it; a failure of this
-/// host's settings or files has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failed {
-    pub code: Option<&'static str>,
-    pub error: String,
-}
-
-fn failed(code: &'static str, error: impl Into<String>) -> Failed {
-    Failed {
+fn failed(code: &'static str, error: impl Into<String>) -> Refusal {
+    Refusal {
         code: Some(code),
         error: error.into(),
     }
 }
 
-fn local(error: impl Into<String>) -> Failed {
-    Failed {
+fn local(error: impl Into<String>) -> Refusal {
+    Refusal {
         code: None,
         error: error.into(),
     }
-}
-
-/// The request: `{account, by}`; `Err` is a usage error.
-pub fn request(v: &Value) -> Result<(&str, &str), String> {
-    let account = v["account"]
-        .as_str()
-        .filter(|a| account_ok(a))
-        .ok_or("the request names no account")?;
-    let by = v["by"]
-        .as_str()
-        .filter(|b| matches!(*b, "device" | "pasted"))
-        .ok_or("the request's `by` is not device or pasted")?;
-    Ok((account, by))
 }
 
 // The CLI prints a styled URL and a one-time code, in either order.
@@ -184,7 +163,7 @@ pub async fn login(
     by: &str,
     give_up: impl std::future::Future<Output = ()>,
     mut out: impl FnMut(&Value),
-) -> Result<Value, Failed> {
+) -> Result<Value, Refusal> {
     if by != "device" {
         return Err(failed("not-available", "Codex requires a device code"));
     }
@@ -240,7 +219,7 @@ pub async fn login(
                 status
             }
         };
-        Ok::<_, Failed>(status.success())
+        Ok::<_, Refusal>(status.success())
     };
     let done = tokio::select! {
         r = flow => Some(r),
@@ -279,7 +258,7 @@ async fn read_challenge(
     stderr: impl tokio::io::AsyncRead + Unpin,
     out: &mut impl FnMut(&Value),
     shown: &mut Option<String>,
-) -> Result<(), Failed> {
+) -> Result<(), Refusal> {
     let mut stdout = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
     let mut stderr = BufReader::new(stderr.take(MAX_OUTPUT)).lines();
     // Never pair a diagnostic on one stream with a challenge on the other.
@@ -337,17 +316,6 @@ mod tests {
         for line in [address, prompt, "diagnostic", "INFO-1234"] {
             assert_eq!(interrupted.line(line), None);
         }
-    }
-
-    #[test]
-    fn the_request_is_an_account_and_a_way() {
-        assert_eq!(
-            request(&json!({"account": "codex-a", "by": "pasted"})).unwrap(),
-            ("codex-a", "pasted")
-        );
-        assert!(request(&json!({"account": "../x", "by": "pasted"})).is_err());
-        assert!(request(&json!({"account": "codex-a", "by": "email"})).is_err());
-        assert!(request(&json!({"by": "pasted"})).is_err());
     }
 
     /// hgl-ai#7496: what a killed sign-in left goes at the next one, and nothing else does.

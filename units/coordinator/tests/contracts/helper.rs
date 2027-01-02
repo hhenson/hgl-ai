@@ -67,6 +67,7 @@ async fn the_asker_is_told_once_and_at_once() {
         let before = ctx.hub.clock().now();
         for _ in 0..2 {
             assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+            assert_tasks_covered(&ctx).await;
         }
         assert_eq!(ctx.hub.clock().now(), before);
 
@@ -101,6 +102,7 @@ async fn a_control_seat_is_told_too() {
     mix(&p, &["impl"]).await;
     let m = asked(&p, "debug-run", None);
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
     let notes = sent(&p, "note.report");
     assert_eq!(notes.len(), 1);
     let name = m.env.seat.clone().unwrap();
@@ -120,6 +122,7 @@ async fn a_cut_refusal_is_finished_with_the_same_reason() {
     assert_eq!((refusals(&p).len(), sent(&p, "note.report").len()), (1, 0));
     mix(&p, &["impl", "debug"]).await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
     let (said, notes) = (refusals(&p), sent(&p, "note.report"));
     assert_eq!((said.len(), notes.len()), (1, 1));
     let reason = said[0].body["reason"].as_str().unwrap();
@@ -141,6 +144,7 @@ async fn an_ask_that_the_mix_can_serve_is_not_refused() {
     mix(&p, &["impl", "debug"]).await;
     let m = asked(&p, "worker-debug-build-shaped-id", worker());
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
     assert!(refusals(&p).is_empty() && sent(&p, "note.report").is_empty());
 }
 
@@ -152,6 +156,7 @@ async fn an_ask_of_another_tasks_worker_is_refused_as_an_event() {
     let m = asked(&p, "worker-debug-build-shaped-id", Some(other));
     let outcome = dispatch().handle(&ctx, &m).await;
     assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    assert_tasks_covered(&ctx).await;
     assert!(refusals(&p).is_empty() && sent(&p, "note.report").is_empty());
 }
 
@@ -180,6 +185,7 @@ async fn a_row_of_another_class_or_without_an_account_serves_nobody() {
         let answering = p.answer_requests(&unit).await;
         if labelled {
             assert_eq!(dispatch().handle(&ctx, &label).await, Handled::Done);
+            assert_tasks_covered(&ctx).await;
         }
         mix(&p, &["impl", "debug"]).await;
         revise(&p, "rules", "doc.rules.rules", |r| {
@@ -188,6 +194,7 @@ async fn a_row_of_another_class_or_without_an_account_serves_nobody() {
         .await;
         let m = asked(&p, "worker-debug-build-shaped-id", worker());
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        assert_tasks_covered(&ctx).await;
         let (said, notes) = (refusals(&p), sent(&p, "note.report"));
         assert_eq!((said.len(), notes.len()), (1, 1), "{want}");
         assert_eq!(said[0].body["reason"], want);
@@ -211,7 +218,9 @@ async fn an_ask_in_a_followed_repository_is_left_alone() {
     let m = asked(&p, "worker-debug-build-shaped-id", worker());
     let follows = super::followed::follows();
     assert_eq!(follows.handle(&ctx, &m).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
     assert!(refusals(&p).is_empty() && sent(&p, "note.report").is_empty());
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
     assert_eq!((refusals(&p).len(), sent(&p, "note.report").len()), (1, 1));
 }

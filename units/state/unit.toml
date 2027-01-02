@@ -59,7 +59,6 @@ consumes = [
   "evt.usage.cost.v1",
   "evt.usage.spent.v1",
   "evt.watcher.stall.v2",
-  "evt.watcher.stall.v4",
-  "evt.watcher.stall.v6",
   "evt.watcher.stall.v9",
+  "evt.watcher.stall.v10",
 ]

@@ -21,8 +21,15 @@ pub(super) fn now(seq: u64, state: &str) -> Message {
 
 /// The operations that the hub is asked for to handle this event.
 async fn cost(ctx: &Ctx, m: &Message) -> Vec<String> {
-    let (ctx, calls) = counted(ctx);
-    play(&ctx, m).await;
+    let (counting, calls) = counted(ctx);
+    assert_eq!(
+        service().handle(&counting, m).await,
+        Handled::Done,
+        "{} {}",
+        m.env.kind,
+        m.place.seq
+    );
+    assert_tasks_covered(ctx).await;
     let mut calls = calls.lock().unwrap();
     std::mem::take(&mut *calls)
 }
