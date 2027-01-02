@@ -23,7 +23,12 @@ use std::{collections::HashMap, sync::LazyLock};
 /// | `pin PATH UNIT SHA256` | Reviewed content of a script, for one unit or for `*`. |
 /// | `tests FLAG PROGRAM WORDS` | Runs tests, unless it has FLAG. With `-` it always does. A program without WORDS makes another command unreadable that has its name as an argument. |
 /// | `versions PROGRAMS` | Their names can go on with a version, as in `python3.14`. |
-/// | `target PROGRAM WORD` | Runs tests where any argument is WORD. |
+/// | `target PROGRAM WORDS` | Runs tests where any argument is one of WORDS. For `cmake` a target of `--build` alone counts. |
+/// | `cmake-flags OPTIONS` | Options of `cmake --build DIRECTORY` that take no word. An option that none of these rows has makes it unreadable. |
+/// | `cmake-values OPTIONS` | Those that take the next word. |
+/// | `cmake-jobs OPTIONS` | Those with a count, which can be left out. |
+/// | `cmake-targets OPTIONS` | Those that take targets, up to the next option. |
+/// | `cmake-native OPTIONS` | Options after `--`, each perhaps with a count. |
 /// | `keywords WORDS` | Shell words before a command. |
 /// | `shell SORT PROGRAM` | Runs a file, or a text in its arguments. `watch` joins them to a text for `sh -c`, and with `-x` runs them as they are. An `alias` is refused. |
 /// | `wrapper PROGRAM OPERANDS WORDS` | Runs the command after its options and this many operands, or after `--`. |
@@ -47,7 +52,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// A `pin` is the SHA-256 of the file's exact bytes. Add the new one before the script
 /// changes, and remove the old one once no published base has it.
 pub const LIST: &str = "\
-rules 22
+rules 23
 command check cargo fmt --check
 command check cargo fmt --all -- --check
 command check cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs
@@ -131,9 +136,14 @@ tests - yarn run mocha
 tests - pnpm jest
 tests - pnpm vitest
 tests - pnpm mocha
-target make test
-target make check
-target ninja test
+target make test check
+target ninja test check
+target cmake test check RUN_TESTS Experimental ExperimentalTest ExperimentalMemCheck Nightly NightlyTest NightlyMemCheck NightlyMemoryCheck Continuous ContinuousTest ContinuousMemCheck
+cmake-flags --clean-first -v --verbose
+cmake-values --config
+cmake-jobs -j --parallel
+cmake-targets -t --target
+cmake-native -j -k -l -v
 keywords if then else elif do while until !
 shell sh sh
 shell sh bash
@@ -159,7 +169,6 @@ wrapper exec 0
 wrapper command 0
 wrapper builtin 0
 wrapper sudo 0
-wrapper setsid 0
 wrapper stdbuf 0
 wrapper xargs 0
 wrapper caffeinate 0
@@ -192,8 +201,7 @@ values exec -a
 flags exec -c -l
 flags command -p
 values sudo -u --user -g --group -h --host -p --prompt -C -D --chdir -R --chroot -T -U -r -t
-flags sudo -n --non-interactive -E --preserve-env -H --set-home -k -S --stdin -b --background
-flags setsid -c --ctty -f --fork -w --wait
+flags sudo -n --non-interactive -E --preserve-env -H --set-home -k -S --stdin
 values stdbuf -i --input -o --output -e --error
 values xargs -n --max-args -P --max-procs -L --max-lines -s --max-chars -d --delimiter -E -a --arg-file
 flags xargs -0 --null -r --no-run-if-empty -t --verbose -x --exit -p
@@ -315,7 +323,7 @@ data shasum
 data shellcheck
 holds git c u --conf --up ext::
 holds tar I F --to-c --ch --us --info --new-v --rsh --rmt
-unclear git start
+unclear git start setsid coproc start-process saps start-job sajb
 ";
 
 /// What a command does in a compile-only build: `compile` of a recipe's step.
@@ -356,6 +364,8 @@ pub enum Refused {
     Unclassified(String),
     #[error("the command of compile step {0} cannot be read: move it to a script")]
     Unreadable(String),
+    #[error("compile step {0} goes on in the background")]
+    Background(String),
     #[error("compile step {0} runs its script outside the unit's directory")]
     ScriptDirectory(String),
     #[error("compile step {0} runs a pinned script in another form than `sh PATH`")]
@@ -507,8 +517,8 @@ impl Step<'_> {
     ///
     /// A mark decides the kind of a command and vouches for what its text does not show,
     /// such as a script of its own or a variable that names a program. It permits no
-    /// command that visibly runs tests, none whose text cannot be read, and replaces no
-    /// pin of a listed script. Shell arguments (`$1`), what `xargs` adds or replaces, the
+    /// command that visibly runs tests, none whose text cannot be read, none that goes on in
+    /// the background, and replaces no pin of a listed script. Shell arguments (`$1`), what `xargs` adds or replaces, the
     /// escapes of `env -S` and the value of an expansion are not followed: where they can
     /// change a subcommand, a target or a script, the text cannot be read.
     pub fn classify(&self) -> Result<Option<Command>, Refused> {
@@ -531,6 +541,9 @@ impl Step<'_> {
             } else {
                 Ok(None)
             };
+        }
+        if seen.background && (candidate || seen.cargo || seen.script) {
+            return Err(Refused::Background(name()));
         }
         if seen.script {
             if !is_here(self.cwd) {
@@ -560,6 +573,7 @@ impl Step<'_> {
             match look(self.run) {
                 Err(Unreadable) => Refused::Unreadable(name),
                 Ok((_, seen)) if seen.tests => Refused::RunsTests(name),
+                Ok((_, seen)) if seen.background => Refused::Background(name),
                 Ok(_) => Refused::Unclassified(name),
             }
         })

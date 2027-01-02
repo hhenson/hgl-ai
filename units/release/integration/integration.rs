@@ -229,6 +229,25 @@ async fn live_service_and_commands() {
     // The ways past a stop, with the rights that the hub gives to each side.
     let again = run(&["release", "again", "hgraph", "--wait", "2m"], &called);
     assert!(again.status.success(), "{again:?}");
+    // A publishing run cannot be abandoned without reading the forge for its final tag.
+    let ends = ["release", "abandon", "hgraph", "0.9.42", "--wait", "2m"];
+    let ends = run(&ends, &called);
+    assert_eq!(ends.status.code(), Some(1), "{ends:?}");
+    let refused = String::from_utf8(ends.stderr).unwrap();
+    assert!(refused.contains("the forge cannot be read"), "{refused}");
+    let doc = unit
+        .doc_get("doc.release.run.hgraph")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.value["state"], "publishing");
+    // Before publication (no tag on GitHub), abandon needs no forge read.
+    let mut preparing = doc.value;
+    preparing["state"] = json!("preparing");
+    preparing["steps"] = json!([]);
+    unit.doc_update("doc.release.run.hgraph", preparing, doc.revision)
+        .await
+        .unwrap();
     let ends = ["release", "abandon", "hgraph", "0.9.42", "--wait", "2m"];
     let ends = run(&ends, &called);
     assert!(ends.status.success(), "{ends:?}");
