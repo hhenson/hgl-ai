@@ -26,8 +26,10 @@ mod leaving;
 mod load;
 mod lock;
 mod logins;
+mod mend;
 mod nofile;
 mod note_send;
+mod offer;
 mod outage;
 mod owner_ways;
 mod passed;
@@ -588,6 +590,8 @@ struct RunningTurn {
     job: String,
     /// None for an owed round end that runs alone.
     delivery: Option<Delivery>,
+    /// The refused Ready delivery that started a wrong-branch mend turn.
+    mend: Option<Delivery>,
     /// The other notes of a turn on workers' lines ([`gather`]).
     more: Vec<Delivery>,
     /// The topic whose session runs, for a control seat's turn on a task.
@@ -611,6 +615,7 @@ impl RunningTurn {
             id: id.into(),
             job: id.into(),
             delivery: None,
+            mend: None,
             more: Vec::new(),
             topic: None,
             claims: None,
@@ -679,6 +684,8 @@ struct RunState {
     configured_volumes: u32,
     limits: tuning::Limits,
     sweep: tuning::Sweep,
+    hosts: kit::fleet::Hosts,
+    offer: offer::State,
     holds: Vec<Hold>,
     /// Where the coordinator says that the standing roles serve.
     places: place::Places,
@@ -715,6 +722,8 @@ pub struct Bridge {
     astray: std::collections::BTreeSet<String>,
     /// Binds whose outcome a failure left unknown, asked again at each beat.
     binds: Vec<RunRequest>,
+    /// Refused Ready events whose worker could not be read yet, retried on the next beat.
+    unrouted_mends: VecDeque<Delivery>,
     chores: chores::Chores,
     state: RunState,
     turns: Turns,
@@ -832,13 +841,21 @@ impl Bridge {
             }
             // Notes for workers cleared here after their own inbox closed.
             let filters = kit::hub::SeatKind::Worker.note_filters();
-            self.bus
+            let late = self
+                .bus
                 .hub
                 .consume("late-notes", &filters)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(anyhow::Error::from)?;
+            let refused = self
+                .bus
+                .hub
+                .consume(mend::DURABLE, &[mend::REFUSED.into()])
+                .await
+                .map_err(anyhow::Error::from)?;
+            Ok::<_, anyhow::Error>((late, refused))
         };
-        let mut late = tokio::select! {
+        let (mut late, mut refused) = tokio::select! {
             biased;
             Some(Stop::Leave(done)) = stops.recv() => {
                 self.step_down(&mut requests).await;
@@ -850,7 +867,7 @@ impl Bridge {
                     beat,
                 }));
             }
-            late = start => late?,
+            streams = start => streams?,
         };
         let mut beat = clock.now() + tuning::beat();
         let mut follows = follow::Watch::default();
@@ -904,6 +921,7 @@ impl Bridge {
                         self.tell_unreported().await;
                         progress.at("retrying bindings");
                         self.retry_binds().await;
+                        self.route_mends().await;
                         self.claims.again(&self.bus);
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
@@ -993,6 +1011,11 @@ impl Bridge {
                             self.track_unread(&error).await;
                         }
                     }
+                    d = refused.next() => {
+                        progress.at("handling a refused Ready");
+                        let d = d.context("refused Ready stream ended")??;
+                        self.on_refused(d).await;
+                    }
                     (name, d) = next_delivery(&mut self.seats) => {
                         progress.at("handling a control note");
                         let seat = self.seats.get_mut(&name).unwrap();
@@ -1022,6 +1045,7 @@ impl Bridge {
                 Flow::Over => return Ok(None),
                 Flow::Leave(done) => {
                     drop(late);
+                    drop(refused);
                     let _ = done.send(());
                     return Ok(Some(Leaving {
                         mailbox: forwarded,
@@ -1064,6 +1088,7 @@ impl Bridge {
         {
             seat.failed(bus, error).await?;
         }
+        self.update_offer();
         Ok(())
     }
 
@@ -1076,6 +1101,7 @@ impl Bridge {
         for bound in self.bound.values_mut() {
             held.extend(bound.give_up());
         }
+        held.extend(self.unrouted_mends.drain(..));
         leaving::return_notes(held, self.state.tuning.return_after()).await;
     }
 

@@ -487,7 +487,9 @@ impl<'a> Draw<'a> {
                     .any(|msg| *end == msg.env.id)
         };
         let mut starts = self.stated(&["started"]).filter(|msg| {
-            let alone = list(&msg.body, "notes").is_empty() && msg.body.get("override").is_none();
+            let alone = list(&msg.body, "notes").is_empty()
+                && msg.body.get("override").is_none()
+                && msg.body.get("mend").is_none();
             !alone || msg.body.get("from_turn").is_none_or(known)
         });
         let next = starts.find(|msg| msg.place.seq > place);
@@ -574,7 +576,7 @@ impl<'a> Draw<'a> {
         let mut turn = json!({"id":id,"started_at":start["started_at"],"notes":notes,
             "end_id":self.raw["turn"]["end_id"],"retained":true,"round":work::round(start),
             "start":start});
-        for key in ["binding", "override"] {
+        for key in ["binding", "override", "mend"] {
             if let Some(value) = start.get(key) {
                 turn[key] = value.clone();
             }

@@ -15,16 +15,17 @@ limits are compiled in. Cap operates under the calling login's existing OS
 privileges and sandbox constraints.
 
 ```
-hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
-    [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... [--sockets DIR] [--terminal]
-    [--slice-record PATH] [--dry-run [--json]] -- CMD...
+hgl-ai cap SIZE [--expect SIZE] [--rank N] [--time DUR] [--kill-after DUR]
+    [--no-address-limit] [--soft SIZE] [--soft-time DUR] [--profile NAME]
+    [--writable DIR]... [--readable DIR]... [--grant-read FILE]...
+    [--sockets DIR] [--terminal] [--slice-record PATH] [--dry-run [--json]]
+    -- CMD...
 hgl-ai cap health [--json] [--host-file PATH] [--profile NAME]
 ```
 
 With `--dry-run`, `hgl-ai cap` validates all flags, limits, command lookup, and
 sandbox profile/path combinations (including `--sockets`, `--terminal`,
-`--writable`, `--readable`, prospective scratch overlap, and macOS nested
+`--writable`, `--readable`, `--grant-read`, prospective scratch overlap, and macOS nested
 Seatbelt/fetch-path preflight checks) using the same rules as a real run,
 resolves the effective cap method, limits (noting when `RLIMIT_AS` applies vs
 serves only as the `rlimit` fallback under `scope`), non-destructive admission
@@ -52,17 +53,21 @@ already-confined macOS process where nested Seatbelt profiles are refused). With
 `health.v1` object on stdout; without it, human-readable check lines. It exits `0`
 when no check fails and `1` otherwise.
 
-`cmd.cap.run.v2` uses stderr. Each soft threshold emits one JSON warning.
-A run ends with one JSON result including the command status, limit flags
-and measured peak when available. A launch or usage error ends with an error
+`cmd.cap.run.v3` (also read by `cmd.cap.run.v2` clients when admitted) uses stderr.
+Waiting for host admission emits JSON `waiting` lines, and each soft threshold emits
+one JSON `soft` warning. A run ends with one JSON `result` including `admitted`,
+`waited_ms`, the command status, limit flags, and measured `peak_bytes` and
+`held_peak_bytes` when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 Soft warnings are queued in order. A slow stderr reader can delay the result
 after cleanup. While the command runs, limits and signal forwarding continue
 even if stderr blocks or a write fails.
 
 On Linux, and on macOS when `[cap] shares_dir` is set, a cap may wait until the host has
-room for it. Where the host refuses it, it ends with status 125 and an error line, and
-nothing ran: [When a cap starts](ADMISSION.md).
+room for it. Refusal by the admission rule ends with status 125 and a
+`{"cap":"result","admitted":false}` line, while an unreadable host or a signal during
+the wait ends with status 125 and an error line; in either case nothing ran:
+[When a cap starts](ADMISSION.md).
 
 All runs of author turns together have one share of the processors, below the builder's.
 `author_cpu_weight` in `[cap]` of the host file sets it, also for runs that have started:
@@ -84,9 +89,9 @@ kills all that is in the group and waits for it to be empty, up to a given time.
 itself runs, `Empty` can also mean that the command is still to start. Once cap has ended
 or was killed it is final: a scope that is not there by then does not come.
 
-With no profile, no directory and no `--terminal` the run is unsandboxed.
+With no profile, no directory, no `--grant-read` and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
-`build`, `test`, `fetch` and `source`. Directories or `--terminal` alone select `seat`.
+`build`, `test`, `fetch` and `source`. Directories, `--grant-read` or `--terminal` alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
 second. A reviewer can omit the test tree and grant only its session.
 `seat-codex run` can read the login's regular `auth.json` file only when
@@ -154,6 +159,17 @@ directory is a checkout, and no writable grant may overlap it. A writable
 directory is writable wherever it stands. Neither flag accepts a link.
 Directories are compared by identity, not by name. Linux grants the ones it
 compared, even if a parent is replaced meanwhile.
+
+`--grant-read FILE` grants one regular file to read and never write, repeatable
+and in every profile, and alone selects the `seat` sandbox (hgl-ai#8208). `FILE`
+must be an absolute path without `.` or `..` components; a relative path is
+refused. It grants only that file—no parent directory and no sibling file. A
+missing `FILE` gives no grant and the run proceeds, unless an existing ancestor
+is inside a `--writable` directory. A file that is a symbolic link, reached
+through one, not a regular file, has another hard link (`st_nlink != 1`), is
+owned by another account, or is inside a `--writable` directory is refused
+before exec. On Linux the file is pinned by `O_PATH` descriptor at validation
+time; on macOS it is granted by canonical literal path.
 
 `unit_places` in `[cap]` of the host file is the absolute path, with no link in it, of the
 directory with the units' protected places, where root and deploy's helper alone write

@@ -20,7 +20,7 @@ runner=$stage/bootstrap.sh
 state=$fixture/state
 mkdir -p "$daemons" "$stage/tools" "$parent/a" "$parent/b/toolchain/bin" "$state" "$fixture/commands"
 chmod 755 "$library" "$daemons" "$parent" "$stage" "$stage/tools"
-for cmd in scutil id dscl sysadminctl dseditgroup stat df sudo launchctl mkdir access; do
+for cmd in scutil id dscl sysadminctl dseditgroup stat df sudo launchctl mkdir access chown mv; do
     install -m 755 doubles.sh "$fixture/commands/$cmd"
 done
 # Redirect the reviewed script like client/macos.rs tests. No root/test switch
@@ -43,6 +43,10 @@ echo 0 > "$state/root"
 owner() {
     mkdir -p "$state/owners${1%/*}"
     echo "$2" > "$state/owners$1.uid"
+}
+group_of() {
+    mkdir -p "$state/groups-of${1%/*}"
+    echo "$2" > "$state/groups-of$1.gid"
 }
 owner "$parent/a" 471
 owner "$parent/b" 472
@@ -119,7 +123,8 @@ pass() {
 pass plan
 [ "$(cat "$state/git-probes")" = "$(printf "471\n472")" ] || fail
 grep -q 'pending tester definition' "$out" || fail
-[ ! -e "$parent/a/work" ] && [ ! -e "$state/writes" ] || fail
+grep -q 'pending cap shares' "$out" || fail
+[ ! -e "$parent/a/work" ] && [ ! -e "$parent/cap-shares" ] && [ ! -e "$state/writes" ] || fail
 printf '%s' 'IsHidden: 1' > "$state/_v3seat.IsHidden"
 pass plan
 for hidden in 'dsAttrTypeNative:IsHidden: 0' 'IsHidden: 0' '' 'foo: 1' \
@@ -190,6 +195,15 @@ done
 owner "$library/versions" 501
 pass plan
 ln -s "$old/data" "$parent/launch-deploy"; before_writes executable; rm "$parent/launch-deploy"
+ln -s "$old" "$parent/cap-shares"; before_writes shares-link; rm "$parent/cap-shares"
+touch "$parent/cap-shares"; before_writes shares-file; rm "$parent/cap-shares"
+mkdir -m 1770 "$parent/cap-shares"
+group_of "$parent/cap-shares" 77
+owner "$parent/cap-shares" 471; before_writes shares-owner; owner "$parent/cap-shares" 0
+group_of "$parent/cap-shares" 20; before_writes shares-group; group_of "$parent/cap-shares" 77
+chmod 770 "$parent/cap-shares"; before_writes shares-mode
+rmdir "$parent/cap-shares"
+rm -f "$state/owners$parent/cap-shares.uid" "$state/groups-of$parent/cap-shares.gid"
 echo other > "$daemons/$label.deploy.plist"; before_writes occupied; rm "$daemons/$label.deploy.plist"
 touch "$state/unreadable"; before_writes inspection; rm "$state/unreadable"
 touch "$state/override-error"; before_writes overrides; rm "$state/override-error"
@@ -213,13 +227,24 @@ reject interrupted apply
 rm "$state/interrupt.$label.tester"
 touch "$state/lost-reply"
 pass apply
+grep -q 'changed cap shares' "$out" || fail
 grep -q 'changed tester registered' "$out" || fail
 grep -q 'pending tester activation' "$out" || fail
 grep -q 'pending bridge activation' "$out" || fail
 grep -q 'pending automatic rolls' "$out" || fail
+[ -d "$parent/cap-shares" ] && [ ! -L "$parent/cap-shares" ] &&
+    [ "$(stat -f %Lp "$parent/cap-shares")" = 1770 ] &&
+    [ "$(cat "$state/owners$parent/cap-shares.uid")" = 0 ] &&
+    [ "$(cat "$state/groups-of$parent/cap-shares.gid")" = 77 ] || fail
 [ -d "$parent/a/logins" ] && [ -d "$parent/b/credentials" ] || fail
 pass apply
 if grep -q '^changed' "$out"; then fail; fi
+grep -q '^unchanged cap shares$' "$out" || fail
+pass verify
+rmdir "$parent/cap-shares"
+reject missing-shares verify
+grep -q '^failed cap shares directory$' "$out" || fail
+pass apply
 pass verify
 [ "$(grep -c '^bootstrap ' "$state/writes")" -eq 5 ] || fail
 [ -z "$(ls -A "$parent/b/queue-builder")" ] && [ -z "$(ls -A "$parent/b/queue-tester")" ] || fail
@@ -278,6 +303,21 @@ for job in builder tester; do
     grep -q "^pending $job activation" "$out" || fail
     grep -q '^state = not running$' "$state/loaded.$label.$job" || fail
 done
+
+# Distinct role primary groups get a root-owned sticky 1777 shares directory.
+rmdir "$parent/cap-shares"
+rm -f "$state/owners$parent/cap-shares.uid" "$state/groups-of$parent/cap-shares.gid"
+sed 's|build_gid=77|build_gid=88|' "$state/profile" > "$stage/profile"
+echo 'PrimaryGroupID: 88' > "$state/_v3build.PrimaryGroupID"
+echo 88 > "$state/_v3build.gid"
+pass apply
+[ -d "$parent/cap-shares" ] && [ "$(stat -f %Lp "$parent/cap-shares")" = 1777 ] &&
+    [ "$(cat "$state/groups-of$parent/cap-shares.gid")" = 0 ] || fail
+pass verify
+rmdir "$parent/cap-shares"
+rm -f "$state/owners$parent/cap-shares.uid" "$state/groups-of$parent/cap-shares.gid"
+cp "$state/profile" "$stage/profile"
+account _v3build 472 b
 
 # Exercise the README owner transaction in a fresh mock Library. Replace only
 # the outer sudo and temporary directory. The same script must then verify.

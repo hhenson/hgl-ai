@@ -2558,6 +2558,10 @@ cargo fetch --offline --locked --target "$host""#;
                 out.leave(&name, "has a name that is not UTF-8");
             }
             for n in names {
+                if n.contains(['\n', '\r']) || dest.to_string_lossy().contains(['\n', '\r']) {
+                    out.leave(&n, "has a line break in its name");
+                    continue;
+                }
                 use rustix::fs::{Mode, OFlags, openat};
                 let open = || {
                     openat(

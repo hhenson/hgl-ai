@@ -108,6 +108,7 @@ impl Bridge {
     /// without its reply it is answered by what the hub shows.
     pub(super) async fn step_down(&mut self, requests: &mut mpsc::Receiver<RunRequest>) {
         self.state.leaving = true;
+        self.update_offer();
         requests.close();
         while requests.recv().await.is_some() {}
         self.binds.clear();
@@ -123,6 +124,7 @@ impl Bridge {
         for bound in self.bound.values_mut() {
             held.extend(bound.close());
         }
+        held.extend(self.unrouted_mends.drain(..));
         return_notes(held, self.state.tuning.return_after()).await;
         self.release_idle().await;
     }
@@ -178,6 +180,7 @@ impl Bridge {
         self.chores.shutdown().await;
         self.seats.clear();
         self.bound.clear();
+        self.update_offer();
     }
 
     /// Whether this bridge, which leaves, still has the seat that a request is about.

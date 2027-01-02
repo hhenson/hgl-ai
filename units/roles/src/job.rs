@@ -25,6 +25,45 @@ pub struct Binding {
     pub level: Option<String>,
 }
 
+/// Whether `runtime` is listed in the seat-vendor table (`file.seat.vendors.v1`).
+pub(crate) fn known_runtime(runtime: &str) -> bool {
+    hgl_ai_kit::adaptor::frame::vendors()
+        .iter()
+        .any(|row| row.runtime == runtime)
+}
+
+impl Binding {
+    /// Validate `self` against the raw `binding` object (which also carries `index` and pin
+    /// fields). `need_number` is false only for a triage pass, which carries no binding number.
+    pub(crate) fn check(&self, raw: &Value, pins: bool, need_number: bool) -> bool {
+        let runs = if pins {
+            // A pin worker's binding names a host alone (review 11006, 6):
+            // no login, model or option of a run. A reader ignores a part
+            // it does not know (V5).
+            crate::pin::host_alone(raw)
+        } else {
+            matches(&self.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
+                && matches(&self.family, r"^[a-z][a-z0-9-]{0,22}$")
+                && known_runtime(&self.runtime)
+                && (1..=128).contains(&self.model.chars().count())
+                && !self.model.contains(char::is_control)
+                && self
+                    .effort
+                    .iter()
+                    .chain(&self.session)
+                    .all(|s| !s.is_empty() && !s.contains(char::is_control))
+                && matches!(
+                    self.level.as_deref(),
+                    None | Some("full" | "replay" | "task-only")
+                )
+        };
+        (self.number > 0) == need_number
+            && raw.get("index").is_none_or(Value::is_u64)
+            && matches(&self.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
+            && runs
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Item {
     pub seq: u64,
@@ -125,6 +164,8 @@ pub struct Job {
     /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
     #[serde(rename = "override")]
     pub ready: Option<Override>,
+    /// A wrong-branch Ready for the service to mend without a model (cmd.roles.turn.v5, hgl-ai#8803).
+    pub mend: Option<crate::mend::Request>,
     /// The bridge-selected Ready rule at the start of this turn.
     pub flow: Option<Value>,
     pub thread: Option<Value>,
@@ -204,7 +245,7 @@ pub fn check_handoff(h: &Value) -> Result<()> {
 }
 
 /// Whether `row` is a row of the rules' `flow`, as `evt.roles.ready.v1` has it in `rule`.
-fn flow(row: &Value) -> bool {
+pub(crate) fn flow(row: &Value) -> bool {
     let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
     text(&row["id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
         && row["rev"].is_u64()
@@ -299,28 +340,8 @@ impl Job {
                 "resume_head must be a full commit id"
             );
         }
-        let runs = if pins {
-            crate::pin::host_alone(&v["binding"])
-        } else {
-            matches(&b.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
-                && matches(&b.family, r"^[a-z][a-z0-9-]{0,22}$")
-                && matches!(b.runtime.as_str(), "claude" | "codex" | "agy" | "kimi")
-                && (1..=128).contains(&b.model.chars().count())
-                && !b.model.contains(char::is_control)
-                && b.effort
-                    .iter()
-                    .chain(&b.session)
-                    .all(|s| !s.is_empty() && !s.contains(char::is_control))
-                && matches!(
-                    b.level.as_deref(),
-                    None | Some("full" | "replay" | "task-only")
-                )
-        };
         ensure!(
-            turn_id(&j.turn_id)
-                && (b.number > 0) != triage
-                && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
-                && runs,
+            turn_id(&j.turn_id) && b.check(&v["binding"], pins, !triage),
             "invalid turn id or binding"
         );
         ensure!(
@@ -336,7 +357,10 @@ impl Job {
         ensure!(v.get("flow").is_none_or(flow), "invalid flow");
         if let Some(o) = &j.ready {
             ensure!(
-                j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
+                j.role == "implementor"
+                    && j.notes.is_none()
+                    && j.owed.is_none()
+                    && j.mend.is_none(),
                 "an override is an implementor's turn of its own"
             );
             ensure!(
@@ -347,6 +371,16 @@ impl Job {
                     && crate::check_head(&o.head).is_ok(),
                 "expected a `ready` override of this task"
             );
+        }
+        if let Some(mend) = &j.mend {
+            ensure!(
+                j.role == "implementor"
+                    && j.notes.is_none()
+                    && j.owed.is_none()
+                    && j.ready.is_none(),
+                "a mend is an implementor's turn of its own"
+            );
+            mend.check_schema()?;
         }
         if let Some(owed) = &j.owed {
             ensure!(
@@ -503,8 +537,8 @@ impl Job {
             );
         } else {
             ensure!(
-                j.owed.is_some() || j.ready.is_some(),
-                "no note, owed round end or override"
+                j.owed.is_some() || j.ready.is_some() || j.mend.is_some(),
+                "no note, owed round end, override or mend"
             );
         }
         Ok(j)
@@ -1107,6 +1141,37 @@ mod tests {
     }
 
     #[test]
+    fn a_mend_request_comes_alone_for_an_implementor() {
+        for name in [
+            "mend-wrong-branch-ready",
+            "mend-work-does-not-contain-branch",
+        ] {
+            let v =
+                contract(&format!("roles/cmd.roles.turn.v5.examples/ok/{name}.json"))["request"]
+                    .take();
+            assert!(Job::parse(&v).unwrap().mend.is_some(), "{name}");
+        }
+        for name in ["mend-with-notes", "mend-without-refusal"] {
+            let v =
+                contract(&format!("roles/cmd.roles.turn.v5.examples/bad/{name}.json"))["request"]
+                    .take();
+            assert!(Job::parse(&v).is_err(), "{name}");
+        }
+        let v =
+            contract("roles/cmd.roles.turn.v5.examples/ok/mend-wrong-branch-ready.json")["request"]
+                .take();
+        for (key, value) in [
+            ("owed", json!({"turn":"evt-1"})),
+            ("override", example("ready-override")["override"].clone()),
+            ("probe", json!({"expect":"n-1"})),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(Job::parse(&bad).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn an_override_is_of_the_implementors_own_task_and_comes_alone() {
         let v = example("ready-override");
         assert!(Job::parse(&v).unwrap().ready.is_some());
@@ -1256,5 +1321,26 @@ mod tests {
         assert!(takes(&both));
         note["notes"][0]["note"]["body"]["conflict"] = json!({"base":"a".repeat(40)});
         assert!(!takes(&note));
+    }
+
+    #[test]
+    fn binding_runtime_comes_from_the_vendors_table() {
+        let vendors = hgl_ai_kit::adaptor::frame::vendors();
+        assert!(!vendors.is_empty());
+        for row in vendors {
+            let mut v = example("assign");
+            v["binding"]["runtime"] = json!(row.runtime);
+            assert!(Job::parse(&v).is_ok(), "{}", row.runtime);
+        }
+        for bad in ["", "unknown", "Claude", "gpt"] {
+            let mut v = example("assign");
+            v["binding"]["runtime"] = json!(bad);
+            assert!(Job::parse(&v).is_err(), "{bad}");
+        }
+        for bad_index in [json!(-1), json!("0")] {
+            let mut v = example("assign");
+            v["binding"]["index"] = bad_index.clone();
+            assert!(Job::parse(&v).is_err(), "{bad_index}");
+        }
     }
 }

@@ -11,9 +11,9 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
 
-use super::child::Cli;
 use super::{Config, KIMI_CODE_HOME, UNATTENDED, auth, renewal};
-use hgl_ai_kit::adaptor::binding::account_ok;
+use hgl_ai_kit::adaptor::child::Cli;
+use hgl_ai_kit::adaptor::frame::Refusal;
 use hgl_ai_kit::adaptor::unattended;
 
 /// The default most time a sign-in may take, from the start of the CLI.
@@ -40,39 +40,18 @@ static QUERY_CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[?&]user_code=)([A-Za-z0-9_-]{4,32})").expect("query code pattern")
 });
 
-/// A refused login, with the contract's code where one says it; a failure of this
-/// host's settings or files has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failed {
-    pub code: Option<&'static str>,
-    pub error: String,
-}
-
-fn failed(code: &'static str, error: impl Into<String>) -> Failed {
-    Failed {
+fn failed(code: &'static str, error: impl Into<String>) -> Refusal {
+    Refusal {
         code: Some(code),
         error: error.into(),
     }
 }
 
-fn local(error: impl Into<String>) -> Failed {
-    Failed {
+fn local(error: impl Into<String>) -> Refusal {
+    Refusal {
         code: None,
         error: error.into(),
     }
-}
-
-/// The request: `{account, by}`; `Err` is a usage error.
-pub fn request(v: &Value) -> Result<(&str, &str), String> {
-    let account = v["account"]
-        .as_str()
-        .filter(|a| account_ok(a))
-        .ok_or("the request names no account")?;
-    let by = v["by"]
-        .as_str()
-        .filter(|b| matches!(*b, "device" | "pasted"))
-        .ok_or("the request's `by` is not device or pasted")?;
-    Ok((account, by))
 }
 
 #[derive(Default)]
@@ -122,7 +101,7 @@ pub async fn login(
     by: &str,
     give_up: impl std::future::Future<Output = ()>,
     mut out: impl FnMut(&Value),
-) -> Result<Value, Failed> {
+) -> Result<Value, Refusal> {
     if by != "device" || cfg.account.as_deref() != Some(account) {
         return Err(failed(
             "not-available",
@@ -180,7 +159,7 @@ pub async fn login(
                 status
             }
         };
-        Ok::<_, Failed>(status.success())
+        Ok::<_, Refusal>(status.success())
     };
     let done = tokio::select! {
         r = flow => Some(r),
@@ -261,7 +240,7 @@ async fn read_challenge(
     stderr: impl AsyncRead + Unpin,
     out: &mut impl FnMut(&Value),
     shown: &mut Option<String>,
-) -> Result<(), Failed> {
+) -> Result<(), Refusal> {
     let mut stdout = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
     let mut stderr = BufReader::new(stderr.take(MAX_OUTPUT)).lines();
     // Never pair a diagnostic on one stream with a challenge on the other.
@@ -300,17 +279,6 @@ async fn read_challenge(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_request_is_an_account_and_a_way() {
-        assert_eq!(
-            request(&json!({"account": "kimi-a", "by": "device"})).unwrap(),
-            ("kimi-a", "device")
-        );
-        assert!(request(&json!({"account": "../x", "by": "device"})).is_err());
-        assert!(request(&json!({"account": "kimi-a", "by": "email"})).is_err());
-        assert!(request(&json!({"by": "device"})).is_err());
-    }
 
     #[test]
     fn device_challenge_extracts_url_and_code_without_control_characters() {

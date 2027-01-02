@@ -171,7 +171,8 @@ fn serve_until(
             Some("doc.rules") => json!({"ok":{"revision":7,"value":{"context":{}}}}),
             Some(name)
                 if name.starts_with("doc.builder.build.")
-                    || name.starts_with("doc.tester.run.") =>
+                    || name.starts_with("doc.tester.run.")
+                    || name.starts_with("doc.forge.branch.") =>
             {
                 match records
                     .map(|dir| dir.join(name))

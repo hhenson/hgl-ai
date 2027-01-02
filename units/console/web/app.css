@@ -101,6 +101,7 @@ td .count { text-align: left; }
 .list a, .landed a { text-decoration: none; }
 .list a:hover, .landed a:hover { text-decoration: underline; }
 .list small { color: var(--ink-2); }
+.list .wait { display: block; }
 .tasks li { display: grid; grid-template-columns: minmax(0, 1fr) 15rem 7.5rem; gap: 0 1rem; align-items: center; }
 .tasks li > :last-child { font-size: .8125rem; text-align: right; }
 .tasks li > :last-child small { display: block; }

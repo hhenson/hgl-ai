@@ -726,6 +726,10 @@ if [ "$release_opt" = 0 ]; then
   # As Cargo's dev profile has: more parts compile side by side.
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+  # Unoptimised programs are about twice as large, and a unit's pack.sh refuses a
+  # package near what the builder keeps. Nobody reads the symbols of these.
+  CARGO_PROFILE_RELEASE_STRIP=symbols
+  export CARGO_PROFILE_RELEASE_STRIP
 fi
 
 # How much of what a target's failed tests printed is repeated at the end.

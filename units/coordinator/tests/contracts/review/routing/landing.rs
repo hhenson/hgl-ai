@@ -1960,3 +1960,295 @@ async fn stale_open_land_does_not_mask_new_head_wait() {
     );
     keeps_contracts(&mut p, &unit);
 }
+
+/// Set up a tier-2 candidate for `demo#issue` (PR `pr_num`) ready to ask the lander.
+async fn tier2_candidate(p: &Player, ctx: &Ctx, base_seq: u64, issue: u64, pr_num: u64) -> Message {
+    labels(p, ctx, base_seq, "demo", issue, "ordinary").await;
+    let mut w = writer(base_seq + 1);
+    w.body["id"] = json!(format!("20261220T0900{issue:02}Z-w"));
+    for key in ["seat", "task"] {
+        w.body[key]["repo"] = json!("demo");
+        w.body[key]["issue"] = json!(issue);
+    }
+    w.env.about = None;
+    give(ctx, &w).await;
+    let at = |mut m: Message| {
+        let a = m.env.about.as_mut().unwrap();
+        a.repo = Some("demo".into());
+        a.pr = Some(pr_num);
+        m
+    };
+    give(ctx, &at(pr(base_seq + 2, "unlabelled", HEAD, None))).await;
+    give(
+        ctx,
+        &at(pr(base_seq + 3, "opened-with-files", HEAD, Some(issue))),
+    )
+    .await;
+    give(ctx, &at(pr(base_seq + 4, "read", HEAD, None))).await;
+    let mut r = ready(base_seq + 5, HEAD, Some(pr_num));
+    r.env.about.as_mut().unwrap().issue = Some(issue);
+    r.body = json!({"text": "Ready"});
+    r
+}
+
+/// A non-hub error out of `route` (here a land reply with a wrong id) holds only its
+/// own task (`demo#7`), writes `on: "fault"` owed by the operator (`Retry`, then `Alarm`
+/// after `step_tries` tries), and lets an event of `demo#8` proceed.
+#[tokio::test]
+async fn a_land_reply_with_a_wrong_id_holds_demo_7_and_handles_demo_8() {
+    use hgl_ai_kit::{
+        Clock, Level,
+        wait::{Debtor, Then},
+    };
+    let (mut p, unit, ctx) = prepared().await;
+    let ready_7 = tier2_candidate(&p, &ctx, 10, 7, 47).await;
+    let ready_8 = tier2_candidate(&p, &ctx, 20, 8, 48).await;
+
+    let wrong_reply = || {
+        let mut msg = event("lander/evt.lander.status.v1.examples/ok/ready", 1);
+        msg.env.kind = "reply.lander.land".into();
+        msg.env.sender = "lander".into();
+        msg.body = Reply::done().body("wrong-id");
+        let hub = altered::Altered::new(&ctx);
+        *hub.kept.lock().unwrap() = Some(msg);
+        let mut broken = ctx.clone();
+        broken.hub = Arc::new(hub);
+        broken
+    };
+
+    // 1. Lander replies with a wrong id for demo#7 -> holds demo#7 as `fault` (`Retry`).
+    let done_7 = lands().handle(&wrong_reply(), &ready_7).await;
+    assert_eq!(done_7, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+
+    let w7 = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+    assert_eq!(w7.on, "fault");
+    assert_eq!(w7.owed_by, Debtor::Operator);
+    assert_eq!(w7.then, Then::Retry);
+    assert_eq!(w7.tries, 0);
+    assert!(w7.says.contains("land reply id mismatch"), "{}", w7.says);
+    assert!(!w7.says.contains('\n'), "{}", w7.says);
+    assert!(w7.until > p.clock.now());
+    let (level, detail) = crate::open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("demo#7"), "{detail}");
+    assert!(detail.contains("land reply id mismatch"), "{detail}");
+
+    // 2. An event of demo#8 is handled normally while demo#7 stays held.
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(lands().handle(&ctx, &ready_8).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+    let w8 = crate::waiting::wait_of(&ctx, "demo", 8).await.unwrap();
+    assert_eq!(w8.on, "landing");
+    assert_eq!(
+        w8.owed_by,
+        Debtor::Unit {
+            name: "lander".into(),
+            host: None,
+        }
+    );
+    let w7_still = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+    assert_eq!(w7_still.on, "fault");
+    assert_eq!(w7_still.then, Then::Retry);
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    // 3. Second try still `Retry`; third try (`step_tries = 3`) switches to `Alarm`.
+    //    `demo#7` is in `again::BIND`, so `waiting::due` emits no `wait-again` for it,
+    //    and even a stale `wait-again` for `demo#7` leaves its `fault` record intact.
+    let wait_agains_for = |p: &Player, issue: u64| -> Vec<Message> {
+        all(p, "evt.coordinator.decision")
+            .into_iter()
+            .filter(|m| {
+                m.body["rule"] == "wait-again"
+                    && m.env.about.as_ref().and_then(|a| a.issue) == Some(issue)
+            })
+            .collect()
+    };
+    let deliver_demo_8_wait = async |p: &Player| {
+        if let Some(wake) = wait_agains_for(p, 8).last() {
+            assert_eq!(lands().handle(&ctx, wake).await, Handled::Done);
+        }
+    };
+    for (wake_n, want_then, want_tries) in [(1, Then::Retry, 1), (2, Then::Alarm, 2)] {
+        p.clock.advance(RETRY);
+        let due = crate::binds_due(&p, &ctx, wake_n).await.remove(wake_n - 1);
+        assert!(wait_agains_for(&p, 7).is_empty());
+        deliver_demo_8_wait(&p).await;
+        // A stale wait-again arriving while demo#7 is listed in again::BIND does not
+        // clobber `fault` or reset `tries`.
+        let mut stale = due.clone();
+        stale.env.id = format!("stale-wait-{wake_n}");
+        stale.body["rule"] = json!("wait-again");
+        assert_eq!(lands().handle(&wrong_reply(), &stale).await, Handled::Done);
+        assert_eq!(lands().handle(&wrong_reply(), &due).await, Handled::Done);
+        assert_tasks_covered(&ctx).await;
+        let w = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+        assert_eq!(w.on, "fault");
+        assert_eq!(w.owed_by, Debtor::Operator);
+        assert_eq!(w.then, want_then);
+        assert_eq!(w.tries, want_tries);
+        assert_eq!(w.since, w7.since);
+        assert!(w.until > p.clock.now());
+    }
+
+    // 4. Once the lander replies with the right id, demo#7 recovers and clears its fault.
+    p.clock.advance(RETRY);
+    let due = crate::binds_due(&p, &ctx, 3).await.remove(2);
+    deliver_demo_8_wait(&p).await;
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(lands().handle(&ctx, &due).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+    let w7_done = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+    assert_eq!(w7_done.on, "landing");
+    assert_eq!(crate::open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// A non-hub error on the retry list write at the end of `route` holds its own task as
+/// `fault`, while a `HubError` out of `route` stays `Stuck`.
+#[tokio::test]
+async fn a_malformed_land_list_holds_its_task_while_a_hub_error_stays_stuck() {
+    use hgl_ai_kit::{
+        Clock,
+        wait::{Debtor, Then},
+    };
+
+    // 1. Malformed `doc.coordinator.asks` written after `req.lander.land` goes out makes
+    //    `again::set(&LAND, ...)` fail with `serde_json::Error` (no `HubError`) -> held
+    //    as `fault`, returns `Done`.
+    let (p, _unit, ctx, m) = issue_12().await;
+    let d = lands();
+    let (done, ()) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub
+            .until(|h| h.stored().iter().any(|s| s.subject == "req.lander.land"))
+            .await;
+        p.connect("coordinator")
+            .doc_create("doc.coordinator.asks", json!({"asks": [{}]}))
+            .await
+            .unwrap();
+        p.clock.advance(chrono::Duration::seconds(31));
+    });
+    assert_eq!(done, Handled::Done);
+    let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w.on, "fault");
+    assert_eq!(w.owed_by, Debtor::Operator);
+    assert_eq!(w.then, Then::Retry);
+    assert!(w.until > p.clock.now());
+
+    // 2. A `HubError` out of `route` stays `Stuck`.
+    let (p, _unit, ctx, m) = issue_12().await;
+    p.hub.cut("req.lander.land", 0);
+    assert!(matches!(lands().handle(&ctx, &m).await, Handled::Stuck(_)));
+}
+
+#[tokio::test]
+async fn open_land_and_main_wait_are_retry_and_routed_again_with_equal_decisions() {
+    use futures::FutureExt;
+    use hgl_ai_kit::wait::{Debtor, Then};
+
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let look =
+        chrono::Duration::seconds(hgl_ai_coordinator::Tuning::default().wait_look_seconds as i64);
+    let wait_agains = |p: &Player| -> Vec<Message> {
+        all(p, "evt.coordinator.decision")
+            .into_iter()
+            .filter(|m| m.body["rule"] == "wait-again")
+            .collect()
+    };
+    let other_decisions = |p: &Player| -> Vec<(String, Value)> {
+        all(p, "evt.coordinator.decision")
+            .into_iter()
+            .filter(|m| m.body["rule"] != "wait-again")
+            .map(|m| (m.env.id, m.body))
+            .collect()
+    };
+
+    // 1. Open land step is Retry with until = now + wait_look_seconds.
+    let w_land = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w_land.on, "landing");
+    assert_eq!(w_land.then, Then::Retry);
+    assert_eq!(
+        w_land.owed_by,
+        Debtor::Unit {
+            name: "lander".into(),
+            host: None,
+        }
+    );
+    let before_land = other_decisions(&p);
+    p.clock.set(w_land.until);
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    let wakes = wait_agains(&p);
+    assert_eq!(wakes.len(), 1);
+    give(&ctx, &wakes[0]).await;
+    assert_tasks_covered(&ctx).await;
+    assert_eq!(other_decisions(&p), before_land);
+    assert_eq!(asked(&p).len(), 1);
+    let w_land_after = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w_land_after.on, "landing");
+    assert_eq!(w_land_after.since, w_land.since);
+    assert_eq!(w_land_after.tries, 1);
+    assert_eq!(w_land_after.until, w_land.until + look);
+
+    // 2. Refusal waiting for `main` to move writes `on: "main"`, `Then::Retry`.
+    let no = refusal(42, "stacked", "WAIT", false);
+    give(&ctx, &re(&p, no)).await;
+    queue(&p, None).await;
+    assert_tasks_covered(&ctx).await;
+    let w0 = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w0.on, "main");
+    assert_eq!(w0.then, Then::Retry);
+    assert_eq!(
+        w0.owed_by,
+        Debtor::Unit {
+            name: "lander".into(),
+            host: None,
+        }
+    );
+    assert_eq!(w0.tries, 0);
+
+    // 3. Parked twice at one place: watcher wakes at each `until`, routes the
+    //    task again, bumps `tries`, keeps `since`, and leaves other decisions equal.
+    let before_main = other_decisions(&p);
+    let d = lands();
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Live::default(),
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+    let mut prev_until = w0.until;
+    for tries in [1u32, 2u32] {
+        p.clock.set(prev_until);
+        assert!(watch.as_mut().now_or_never().is_none());
+        let wakes = wait_agains(&p);
+        assert_eq!(wakes.len(), 1 + tries as usize);
+        let wake = wakes.last().unwrap().clone();
+        let _ = d.kept.take_judged();
+        assert_eq!(d.handle(&ctx, &wake).await, Handled::Done);
+        assert!(d.kept.take_judged().routed >= 1);
+        assert_tasks_covered(&ctx).await;
+        assert_eq!(other_decisions(&p), before_main);
+        assert_eq!(asked(&p).len(), 1);
+        let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+        assert_eq!(w.on, "main");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.since, w0.since);
+        assert_eq!(w.tries, tries);
+        assert_eq!(w.until, prev_until + look);
+        prev_until = w.until;
+        p.clock.advance(chrono::Duration::seconds(
+            hgl_ai_coordinator::Tuning::default().accounts_look_seconds as i64,
+        ));
+        assert!(watch.as_mut().now_or_never().is_none());
+    }
+
+    // 4. Once `main` moves, a fresh land ask goes out and wait returns to `landing`.
+    give(&ctx, &status(44, LATER)).await;
+    assert_eq!(asked(&p).len(), 2);
+    let w_done = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w_done.on, "landing");
+    assert_eq!(w_done.then, Then::Retry);
+    keeps_contracts(&mut p, &unit);
+}

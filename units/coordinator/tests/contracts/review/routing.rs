@@ -51,7 +51,7 @@ async fn a_lander_minimum_raises_the_candidate_after_the_landing_ask() {
             host: None,
         }
     );
-    assert_eq!(waits[0].then, hgl_ai_kit::wait::Then::Alarm);
+    assert_eq!(waits[0].then, hgl_ai_kit::wait::Then::Retry);
 
     let mut raised = status(9, MAIN);
     raised.body["minimum_tier"] = json!(3);
@@ -93,6 +93,91 @@ async fn wait_record_names_the_reviewer_seat_while_review_is_unanswered() {
         hgl_ai_kit::wait::Debtor::Seat(asks(&p)[0].env.recipient().unwrap())
     );
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn staffed_task_state_wait_keeps_since_and_increments_tries_across_wait_again() {
+    use futures::FutureExt;
+    use hgl_ai_kit::wait::Then;
+
+    let (mut p, unit, ctx, ready) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["when"]["labels"] = json!(["ready"]);
+    })
+    .await;
+    // A newer label event arrives while state's task document is still folded at place 1.
+    let mut labelled = event("forge/evt.forge.issue.v1.examples/ok/labelled", 8);
+    labelled.env.about.as_mut().unwrap().repo = Some("demo".into());
+    labelled.body["number"] = json!(12);
+    labelled.body["names"][2] = json!("risk:sensitive");
+    play(&ctx, &labelled).await;
+    play(&ctx, &ready).await;
+    assert!(asks(&p).is_empty());
+    let w0 = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w0.on, "state-document");
+    assert_eq!(w0.then, Then::Retry);
+    assert_eq!(w0.tries, 0);
+
+    let look =
+        chrono::Duration::seconds(hgl_ai_coordinator::Tuning::default().wait_look_seconds as i64);
+    let wait_agains = |p: &Player| -> Vec<Message> {
+        all(p, "evt.coordinator.decision")
+            .into_iter()
+            .filter(|m| m.body["rule"] == "wait-again")
+            .collect()
+    };
+    let mut watch = Box::pin(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Live::default(),
+        Default::default(),
+    ));
+    assert!(watch.as_mut().now_or_never().is_none());
+
+    let mut prev_until = w0.until;
+    for tries in [1u32, 2u32] {
+        p.clock.set(prev_until);
+        tokio::select! {
+            never = &mut watch => match never {},
+            () = p.hub.until(|_| wait_agains(&p).len() >= tries as usize) => (),
+        }
+        let wakes = wait_agains(&p);
+        assert_eq!(wakes.len(), tries as usize);
+        play(&ctx, wakes.last().unwrap()).await;
+        assert!(asks(&p).is_empty());
+        let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+        assert_eq!(w.on, "state-document");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.since, w0.since);
+        assert_eq!(w.tries, tries);
+        assert_eq!(w.until, prev_until + look);
+        prev_until = w.until;
+        p.clock.advance(chrono::Duration::seconds(
+            hgl_ai_coordinator::Tuning::default().accounts_look_seconds as i64,
+        ));
+        assert!(watch.as_mut().now_or_never().is_none());
+    }
+
+    // Once state catches up, the next wait-again clears `awaits` and routes the review.
+    revise(&p, "state", "doc.state.task.ready", |r| {
+        r["labels"] = json!(["complexity:complex", "ready", "risk:sensitive", "tooling"]);
+        r["folded"] = json!({"place": labelled.place.seq, "id": labelled.env.id});
+    })
+    .await;
+    p.clock.set(prev_until);
+    tokio::select! {
+        never = &mut watch => match never {},
+        () = p.hub.until(|_| wait_agains(&p).len() >= 3) => (),
+    }
+    let wakes = wait_agains(&p);
+    assert_eq!(wakes.len(), 3);
+    play(&ctx, wakes.last().unwrap()).await;
+    assert_eq!(asks(&p).len(), 1);
+    let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w.on, "review");
+    assert_eq!(w.then, Then::Alarm);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 fn changed(seq: u64) -> Message {
@@ -680,7 +765,11 @@ impl Notes for PlayedController {
         }
         let seq = Inbox.send(hub, seat, note).await?;
         if escalate && self.lose_ack {
-            anyhow::bail!("lost controller acknowledgement")
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost controller acknowledgement".into(),
+            }
+            .into());
         }
         Ok(seq)
     }
@@ -1654,6 +1743,12 @@ async fn five_moves_for_sixty_waiting_changes() {
     let (p, _, ctx, _answering) = answered().await;
     let d = service();
     sixty_waiting(&p, &ctx, &d, "ordinary").await;
+    // Task 101 (PR 201) waits for a moved main; the other 59 queued changes do not.
+    let mut waiter = sendbacks::refused(900, "WAIT", "blocked");
+    waiter.env.about.as_mut().unwrap().pr = Some(201);
+    waiter.body["main"] = json!("a".repeat(40));
+    inject(&p, &mut waiter);
+    assert_eq!(d.handle(&ctx, &waiter).await, Handled::Done);
     let mut backlog = Vec::new();
     for tip in 1..=5 {
         for n in 0..60 {
@@ -1684,7 +1779,8 @@ async fn five_moves_for_sixty_waiting_changes() {
         );
         match index {
             0..240 => assert_eq!(main_reads(&calls), 1),
-            240 => assert_eq!(main_reads(&calls), 61),
+            // 1 prepare + 1 own PR 200 + 2 for PR 201 (refused waiter renewing on the new main).
+            240 => assert_eq!(main_reads(&calls), 4),
             _ => assert_eq!(main_reads(&calls), 2),
         }
         total += calls.len();
@@ -1840,19 +1936,17 @@ async fn live_rules_during_sixty_reviews() {
         let old = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
         let prior = decisions(&p, "escalate").len();
         let (counting, calls) = altered::counted(&ctx);
-        let mut m = status(1000, MAIN);
-        m.env.about.as_mut().unwrap().pr = Some(200);
-        m.body["pr"] = json!(200);
+        let mut m = changed(1000);
+        m.body["keys"] = json!(["review"]);
         inject(&p, &mut m);
-        // The first main read prepares the write. Task 31 has its rules
-        // in hand when its main read starts.
-        let gates: Vec<_> = (0..32)
+        // Task 31 has its rules in hand when its main read starts.
+        let gates: Vec<_> = (0..31)
             .map(|_| p.hub.gate("get:doc.coordinator.main.demo"))
             .collect();
         let edit = async {
             for (i, gate) in gates.into_iter().enumerate() {
                 gate.reached().await;
-                if i == 31 {
+                if i == 30 {
                     revise(&p, "rules", key, |r| {
                         if review {
                             r["review"]["rule"][0]["id"] = json!("after");
@@ -1882,7 +1976,7 @@ async fn live_rules_during_sixty_reviews() {
             .iter()
             .filter(|c| *c == "doc_get doc.coordinator.main.demo")
             .count();
-        assert_eq!(attempts, 61 + usize::from(review));
+        assert_eq!(attempts, 60 + usize::from(review));
         let all = decisions(&p, "escalate");
         let pass = &all[prior..];
         assert_eq!(pass.len(), 60);

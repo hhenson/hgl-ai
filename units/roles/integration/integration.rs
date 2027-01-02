@@ -44,6 +44,8 @@ mod lines;
 mod main_failure;
 #[path = "main_moved/mod.rs"]
 mod main_moved;
+#[path = "mend/mod.rs"]
+mod mend;
 #[path = "overridden/mod.rs"]
 mod overridden;
 #[path = "passed/mod.rs"]
@@ -204,7 +206,9 @@ impl Fixture {
                 r#"
 case "$1" in
 tree)
-    if [ -L bin/tree ]; then
+    if [ "$2" = set-branch ] && [ -f set-branch-answer ]; then
+        cat set-branch-answer; exit 1
+    elif [ -L bin/tree ]; then
         if [ "$2" = make ]; then cp "$4" tree-request; fi
         export GIT_CONFIG_GLOBAL="$PWD/gitconfig" GIT_CONFIG_NOSYSTEM=1
         exec bin/tree "$@"
@@ -261,8 +265,10 @@ cap)
     }
     if [ -f not-started ]; then
         # The file can hold more edits of the result.
-        sed -e 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' -f not-started cap-record >&2
-        exit 1
+        code=1
+        if grep -q '"time_limit":true' not-started; then code=143; fi
+        sed -e "s/\"status\":0/\"status\":$code/;s/\"command_status\":0/\"command_status\":$code/;s/\"started\":true/\"started\":false/" -f not-started cap-record >&2
+        exit "$code"
     fi
     record=
     while [ "$1" != -- ]; do
@@ -429,7 +435,12 @@ exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
             record["control"] = json!({"out":lines,"in":[]});
         }
         let mut contracts = Contracts::built().unwrap();
-        let errors = contracts.check("cmd.roles.turn.v3", &record);
+        let schema = if req.get("mend").is_some() {
+            "cmd.roles.turn.v5"
+        } else {
+            "cmd.roles.turn.v3"
+        };
+        let errors = contracts.check(schema, &record);
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
             let kind = msg["kind"].as_str().unwrap();
@@ -650,6 +661,101 @@ fn only_agy_gets_a_terminal_in_its_sandbox() {
         let asked = own.filter(|a| **a == "--terminal").count();
         assert_eq!(asked, usize::from(runtime == "agy"), "{args:?}");
     }
+}
+
+#[test]
+fn login_files_from_where_are_passed_to_cap_as_grant_read() {
+    let cap_args = |where_example: &str| {
+        let f = Fixture::new();
+        f.location.answer(where_example).unwrap();
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], "clean", "{where_example}: {r}");
+        let raw: Vec<String> = f.cap.runs()[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect();
+        let root = f.root.to_string_lossy().trim_end_matches('/').to_owned();
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == "--binding" && i + 1 < raw.len() {
+                out.push(raw[i].clone());
+                out.push("<binding>".into());
+                i += 2;
+            } else if raw[i] == "--slice-record" && i + 1 < raw.len() {
+                let path = raw[i + 1].replace(&root, "<root>");
+                assert!(
+                    path.starts_with("<root>/state/hgl-ai/roles/host-a=demo=12.run.")
+                        && path.ends_with(".slice"),
+                    "{path}"
+                );
+                out.push(raw[i].clone());
+                out.push("<slice-record>".into());
+                i += 2;
+            } else if raw[i] == "--readable"
+                && i + 1 < raw.len()
+                && raw[i + 1]
+                    .replace(&root, "<root>")
+                    .starts_with("<root>/scratch/roles-client-")
+            {
+                out.push(raw[i].clone());
+                out.push("<root>/scratch/roles-client-<rand>".into());
+                i += 2;
+            } else {
+                out.push(raw[i].replace(&root, "<root>"));
+                i += 1;
+            }
+        }
+        out
+    };
+
+    let absent = cap_args("where.json");
+    let empty = cap_args("no-login-files.json");
+    assert_eq!(absent, empty);
+    assert!(!absent.iter().any(|a| a == "--grant-read"), "{absent:?}");
+
+    let with_files = cap_args("login-files.json");
+    let sep = with_files.iter().position(|a| a == "--").unwrap();
+    let grants: Vec<&str> = with_files[..sep]
+        .windows(2)
+        .filter(|w| w[0] == "--grant-read")
+        .map(|w| w[1].as_str())
+        .collect();
+    let expected: Vec<String> =
+        contract("seat/cmd.seat.where.v1.examples/ok/login-files.json")["result"]["login_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+    assert_eq!(grants, expected, "{with_files:?}");
+
+    let mut stripped = Vec::new();
+    let mut i = 0;
+    while i < with_files.len() {
+        if i < sep && with_files[i] == "--grant-read" {
+            i += 2;
+        } else {
+            stripped.push(with_files[i].clone());
+            i += 1;
+        }
+    }
+    assert_eq!(stripped, absent);
+
+    // A malformed login_files reply fails before cap is started.
+    let f = Fixture::new();
+    let seat = f.root.join("bin/seat-claude");
+    script(
+        &seat,
+        r#"if [ "$1" = where ]; then echo '{"dir":"sessions/a","login_files":["relative/token"]}'; exit 0; fi
+exec run/program "$@""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+    assert!(f.cap.runs().is_empty(), "{:?}", f.cap.runs());
 }
 
 #[test]

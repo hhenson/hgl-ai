@@ -43,22 +43,23 @@ impl Lander {
         Ok(())
     }
 
-    /// Write the judgement document under this held journal's lease, and only on a
-    /// new revision publish `evt.lander.status`.
+    /// Write the judgement document under this held journal's lease, and publish
+    /// `evt.lander.status` when a new revision was written or the current revision's
+    /// status was not yet published.
     pub(super) async fn publish_with(
         &self,
         journal: &Journal,
         ask: &LandAsk,
         report: &Report,
     ) -> Result<bool> {
-        if journal
+        let written = journal
             .write_judgement(ask.pr, report.judgement.clone())
-            .await?
-            .is_none()
-        {
+            .await?;
+        if journal.judgement_told(ask.pr, written).await? {
             return Ok(false);
         }
         self.publish_status(ask, &report.body).await?;
+        journal.mark_judgement_told(ask.pr, written).await?;
         Ok(true)
     }
 
@@ -71,7 +72,7 @@ impl Lander {
         report: Report,
         require_open: bool,
     ) -> Result<Option<bool>> {
-        let wrote = {
+        let pending = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
             if require_open && !journal.queue().asks().contains(ask) {
@@ -80,8 +81,12 @@ impl Lander {
             if let Some(lane) = lane {
                 lane.note_stale(&ask.request, ask.pr, report.stale);
             }
-            match journal.write_judgement(ask.pr, report.judgement).await {
-                Ok(wrote) => wrote.is_some(),
+            let check = async {
+                let written = journal.write_judgement(ask.pr, report.judgement).await?;
+                Ok((!journal.judgement_told(ask.pr, written).await?).then_some(written))
+            };
+            match check.await {
+                Ok(pending) => pending,
                 Err(e) => {
                     if lease_lost(&e) {
                         self.let_go(&ask.repo, &mut slot).await;
@@ -90,14 +95,25 @@ impl Lander {
                 }
             }
         };
-        if wrote {
-            self.publish_status(ask, &report.body).await?;
+        let Some(written) = pending else {
+            return Ok(Some(false));
+        };
+        self.publish_status(ask, &report.body).await?;
+        let mut slot = r.slot.lock().await;
+        if let Some(journal) = slot.journal.as_ref()
+            && let Err(e) = journal.mark_judgement_told(ask.pr, written).await
+        {
+            if lease_lost(&e) {
+                self.let_go(&ask.repo, &mut slot).await;
+            }
+            return Err(e);
         }
-        Ok(Some(wrote))
+        Ok(Some(true))
     }
 
     /// Write `doc.lander.judgement.<repo>.<pr>` under the repository lease and, only
-    /// when a new revision was written, publish `evt.lander.status`.
+    /// when a new revision was written or its status was not yet published, publish
+    /// `evt.lander.status`.
     pub(super) async fn tell(
         &self,
         lane: &mut Lane,
@@ -123,6 +139,34 @@ impl Lander {
         report: Report,
     ) -> Result<Option<bool>> {
         self.tell_inner(Some(lane), r, s, ask, report, true).await
+    }
+
+    /// Write `doc.lander.judgement.<repo>.<pr>` for a Ready head without an open ask.
+    /// Never publishes `evt.lander.status`, and skips writing if an ask opened meanwhile.
+    pub(super) async fn tell_ready(
+        &self,
+        r: &Repo,
+        s: &Settings,
+        repo: &str,
+        pr: u64,
+        judgement: Value,
+    ) -> Result<bool> {
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+        if journal.queue().asks().iter().any(|a| a.pr == pr)
+            || journal.refusing().is_some_and(|a| a.pr == pr)
+        {
+            return Ok(false);
+        }
+        match journal.write_judgement(pr, judgement).await {
+            Ok(written) => Ok(written.changed),
+            Err(e) => {
+                if lease_lost(&e) {
+                    self.let_go(repo, &mut slot).await;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Write an override's judgement under the repository lease and publish its status
@@ -605,6 +649,33 @@ mod tests {
         judged.status(ask, (1, 1))
     }
 
+    const DOC: &str = "doc.lander.judgement.demo.40";
+    const STATUS: &str = "evt.lander.status";
+
+    fn host_settings() -> Result<tempfile::NamedTempFile> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
+             hub={url='nats://hub',credential='seed'}\n\
+             forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
+        )?;
+        Ok(file)
+    }
+
+    fn demo_ask() -> LandAsk {
+        LandAsk {
+            repo: "demo".into(),
+            pr: 40,
+            issue: Some(12),
+            head: "a".repeat(40),
+            asked_at: Time::UNIX_EPOCH,
+            request: "land-40-1".into(),
+            revision: 1,
+            under_way: false,
+        }
+    }
+
     async fn open_lander(
         memory: &MemoryHub,
         log: Arc<std::sync::Mutex<Vec<Order>>>,
@@ -617,26 +688,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cut_after_every_write_keeps_one_revision_per_change_and_doc_before_event() -> Result<()>
     {
-        const DOC: &str = "doc.lander.judgement.demo.40";
-        const STATUS: &str = "evt.lander.status";
-
-        let file = tempfile::NamedTempFile::new()?;
-        std::fs::write(
-            file.path(),
-            "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
-             hub={url='nats://hub',credential='seed'}\n\
-             forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n",
-        )?;
-        let ask = LandAsk {
-            repo: "demo".into(),
-            pr: 40,
-            issue: Some(12),
-            head: "a".repeat(40),
-            asked_at: Time::UNIX_EPOCH,
-            request: "land-40-1".into(),
-            revision: 1,
-            under_way: false,
-        };
+        let file = host_settings()?;
+        let ask = demo_ask();
         // Three distinct changes: waiting at EVT 10, new fact at EVT 11 (same lines/answer),
         // and ready to land at EVT 12.
         let changes = [
@@ -694,7 +747,7 @@ mod tests {
                         lander.tell(&mut lane, &r, &s, &ask, report.clone()).await?;
                     }
                 }
-                // Repeating the exact same judgement (and after a restart) writes nothing.
+                // Repeating the exact same judgement writes nothing.
                 assert!(!lander.tell(&mut lane, &r, &s, &ask, report).await?);
             }
             if cut.is_some() {
@@ -747,12 +800,173 @@ mod tests {
                 }
             }
             assert_eq!(seen_docs, 3, "{cut:?}: {ops:?}");
-            match cut {
-                Some((STATUS, _)) => assert_eq!(seen_events, 2, "{cut:?}: {ops:?}"),
-                _ => assert_eq!(seen_events, 3, "{cut:?}: {ops:?}"),
-            }
+            assert_eq!(seen_events, 3, "{cut:?}: {ops:?}");
+
+            // After a restart, repeating the already-published judgement neither writes
+            // a new revision nor publishes another status.
             lander.give_back().await;
+            let fresh = open_lander(&memory, log.clone(), file.path()).await?;
+            let s_fresh = fresh.settings.current();
+            let mut lane_fresh = Lane::new("demo".into());
+            let r_fresh = fresh.repo("demo");
+            let last = make_report(&ask, changes[2].0, changes[2].1)?;
+            assert!(
+                !fresh
+                    .tell(&mut lane_fresh, &r_fresh, &s_fresh, &ask, last)
+                    .await?
+            );
+            assert_eq!(log.lock().unwrap().len(), ops.len(), "{cut:?}: {ops:?}");
+            fresh.give_back().await;
         }
+        Ok(())
+    }
+
+    async fn publish_once(
+        lander: &Lander,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        report: &Report,
+        via_tell: bool,
+    ) -> Result<bool> {
+        if via_tell {
+            return lander.tell(lane, r, s, ask, report.clone()).await;
+        }
+        let mut slot = r.slot.lock().await;
+        let journal = lander.journal(&mut slot, "demo", &s.figures).await?;
+        lander.publish_with(journal, ask, report).await
+    }
+
+    async fn check_status_retry_after_cut(via_tell: bool) -> Result<()> {
+        let file = host_settings()?;
+        let ask = demo_ask();
+        let report = make_report(&ask, 10, Some("waiting for review"))?;
+
+        for restart in [false, true] {
+            let (memory, _) = MemoryHub::scripted();
+            let log = Arc::new(std::sync::Mutex::new(Vec::<Order>::new()));
+            let mut lander = open_lander(&memory, log.clone(), file.path()).await?;
+            let mut s = lander.settings.current();
+            let mut lane = Lane::new("demo".into());
+            let mut r = lander.repo("demo");
+            drop(lander.free_slot(&r, "demo", &s.figures).await?);
+
+            memory.cut(STATUS, 0);
+            assert!(
+                publish_once(&lander, &mut lane, &r, &s, &ask, &report, via_tell)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(log.lock().unwrap().as_slice(), [Order::Doc(1, 10)]);
+
+            if restart {
+                lander.give_back().await;
+                lander = open_lander(&memory, log.clone(), file.path()).await?;
+                s = lander.settings.current();
+                lane = Lane::new("demo".into());
+                r = lander.repo("demo");
+            }
+
+            // Next round makes the lost status good without rewriting the judgement doc.
+            assert!(publish_once(&lander, &mut lane, &r, &s, &ask, &report, via_tell).await?);
+            assert_eq!(
+                log.lock().unwrap().as_slice(),
+                [Order::Doc(1, 10), Order::Event("not_ready".into())],
+                "via_tell={via_tell} restart={restart}"
+            );
+            assert_eq!(
+                memory.writes().iter().filter(|w| w.name == DOC).count(),
+                1,
+                "via_tell={via_tell} restart={restart}"
+            );
+
+            // Once published, neither the next round nor a restart repeats the status.
+            assert!(!publish_once(&lander, &mut lane, &r, &s, &ask, &report, via_tell).await?);
+            lander.give_back().await;
+            let fresh = open_lander(&memory, log.clone(), file.path()).await?;
+            let s_fresh = fresh.settings.current();
+            let mut lane_fresh = Lane::new("demo".into());
+            let r_fresh = fresh.repo("demo");
+            assert!(
+                !publish_once(
+                    &fresh,
+                    &mut lane_fresh,
+                    &r_fresh,
+                    &s_fresh,
+                    &ask,
+                    &report,
+                    via_tell,
+                )
+                .await?
+            );
+            assert_eq!(
+                log.lock().unwrap().as_slice(),
+                [Order::Doc(1, 10), Order::Event("not_ready".into())],
+                "via_tell={via_tell} restart={restart}"
+            );
+            fresh.give_back().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpublished_status_is_retried_without_rewriting_judgement_and_across_restart()
+    -> Result<()> {
+        check_status_retry_after_cut(true).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publish_with_retries_unpublished_status_and_does_not_repeat_published() -> Result<()> {
+        check_status_retry_after_cut(false).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn told_read_error_propagates_without_repeating_published_status() -> Result<()> {
+        const TOLD: &str = "doc.lander.told.demo.40";
+        struct FailToldGet(Trace);
+        forward_hub! {
+            doc_get FailToldGet,
+            async fn doc_get(&self, name: &str) -> HubResult<Option<hgl_ai_kit::Doc>> {
+                if name == TOLD {
+                    return Err(HubError::Invalid("told read failed".into()));
+                }
+                self.0.doc_get(name).await
+            }
+        }
+
+        let file = host_settings()?;
+        let ask = demo_ask();
+        let report = make_report(&ask, 10, Some("waiting for review"))?;
+        let (memory, _) = MemoryHub::scripted();
+        let log = Arc::new(std::sync::Mutex::new(Vec::<Order>::new()));
+
+        let lander = open_lander(&memory, log.clone(), file.path()).await?;
+        let s = lander.settings.current();
+        let mut lane = Lane::new("demo".into());
+        let r = lander.repo("demo");
+        drop(lander.free_slot(&r, "demo", &s.figures).await?);
+        assert!(lander.tell(&mut lane, &r, &s, &ask, report.clone()).await?);
+        lander.give_back().await;
+
+        let hub: Arc<dyn Hub> = Arc::new(FailToldGet(Trace(memory.connect("lander"), log.clone())));
+        let fresh = Lander::open(hub, Box::new(Hosts), Live::open(file.path())?).await?;
+        let s = fresh.settings.current();
+        let mut lane = Lane::new("demo".into());
+        let r = fresh.repo("demo");
+        let err = fresh
+            .tell(&mut lane, &r, &s, &ask, report)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<HubError>(),
+            Some(HubError::Invalid(_))
+        ));
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            [Order::Doc(1, 10), Order::Event("not_ready".into())]
+        );
+        fresh.give_back().await;
         Ok(())
     }
 }

@@ -832,6 +832,7 @@ mod tests {
              recheck = \"3s\"\n\
              report_every = \"2m\"\n\
              slice_wait = \"5s\"\n\
+             held_step_mib = 128\n\
              socket_calls = 64\n\
              census_limit = \"0\"\n\
              census_retries = 4\n\
@@ -851,6 +852,7 @@ mod tests {
             "recheck=3s",
             "report_every=2m",
             "slice_wait=5s",
+            "held_step_mib=128",
             "socket_calls=64",
             "census_limit=0",
             "census_retries=4",
@@ -868,6 +870,7 @@ mod tests {
             ("recheck = \"0s\"", "0s"),
             ("report_every = \"0\"", ""),
             ("slice_wait = \"9x\"", "9x"),
+            ("held_step_mib = 0", ""),
             ("socket_calls = 0", ""),
             ("census_limit = \"secret-census\"", "secret-census"),
             ("census_retries = -1", ""),

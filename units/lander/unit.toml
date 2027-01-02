@@ -6,6 +6,7 @@ provides = [
   "doc.lander.cancel.v1",
   "doc.lander.judgement.v1",
   "req.lander.check-rules.v1", "check-rules-answer.v1",
+  "req.lander.needs.v1", "needs-answer.v1",
   "req.lander.land.v1", "doc.lander.queue.v1", "evt.lander.status.v1",
   "evt.lander.landed.v1", "evt.lander.refused.v1", "override.lander.v1",
   "override.lander.v2", "override.lander.v3",

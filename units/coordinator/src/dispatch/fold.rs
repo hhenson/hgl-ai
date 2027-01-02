@@ -427,7 +427,9 @@ impl Handling<'_> {
             boxed(|| self.main_result(hub, m)).await?;
             return Ok(Handled::Done);
         }
-        if m.env.kind == "evt.rules.changed" {
+        if let Fact::Rules(changed) = &fact
+            && touch::affects_seat(changed)
+        {
             boxed(|| self.main_failures(hub)).await?;
         }
         let mut touched = touch::touched(m, &fact);
@@ -456,7 +458,13 @@ impl Handling<'_> {
             // Whatever a wait has missed is found here.
             boxed(|| self.wake_waiting(hub, None, m.place.seq)).await?;
         }
-        boxed(|| self.triage(hub, m)).await?;
+        let run_triage = match &fact {
+            Fact::Rules(changed) => touch::affects_triage(changed),
+            _ => true,
+        };
+        if run_triage {
+            boxed(|| self.triage(hub, m)).await?;
+        }
         boxed(|| self.refill(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             boxed(|| self.step_again(hub, task, m.place.seq)).await?;
@@ -485,6 +493,25 @@ impl Handling<'_> {
         }
         if let Fact::HelperAsked(ask) = &fact {
             boxed(|| self.helper_asked(hub, m.place.seq, ask)).await?;
+            return Ok(Handled::Done);
+        }
+        if let Fact::Rules(changed) = &fact {
+            let mut keys = touch::rule_keys(changed);
+            if keys.is_empty() {
+                return Ok(Handled::Done);
+            }
+            let owed = self.has_owed().await;
+            if owed {
+                keys.extend(self.owed().await.keys().iter().cloned());
+            }
+            let selected =
+                boxed(|| self.route_waiters(hub, m.place.seq, &keys, None, None)).await?;
+            if owed || self.room_needed(hub, &selected).await? {
+                boxed(|| self.offer_room(hub, m.place.seq, true, Some(m))).await?;
+            }
+            if owed {
+                self.looked().await;
+            }
             return Ok(Handled::Done);
         }
         // A review that waits for the login alone is not listed, so the sign-in
@@ -526,11 +553,10 @@ impl Handling<'_> {
             Err(why) => return Ok(Handled::Refused(why.into())),
         };
         touch::located(&mut touched, m, &fact, task.as_ref());
-        let rules = matches!(fact, Fact::Rules);
         if !names_main {
             boxed(|| self.release_group(hub, m, &fact)).await?;
         }
-        if rules || names_main {
+        if names_main {
             let status = status::Status::of(&fact);
             if let Some(write) = &mut main {
                 write.save(hub).await?;
@@ -597,13 +623,17 @@ impl Handling<'_> {
                 if let Some(task) = &task {
                     boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
                 }
-                // Main moved for each review of the repository. The first member of a
-                // train says so for the whole group.
-                let moved = repo.filter(|_| !follows).map(Look::repo);
-                let look = Look::waiting()
-                    .and(moved.unwrap_or_default())
-                    .touched(touched);
-                self.owe(m.place.seq, look).await;
+                // Main moved for the tasks of the repository that wait for it. The
+                // first member of a train says so for the whole group.
+                let mut look = Look::waiting();
+                if let Some(repo) = repo {
+                    if follows {
+                        touched.remove(&touch::Key::Main(repo.to_owned()));
+                    } else {
+                        look = look.moved_main(repo);
+                    }
+                }
+                self.owe(m.place.seq, look.touched(touched)).await;
                 return Ok(result);
             }
             // The lander refuses each change of a group. Only a main that is new says
@@ -620,14 +650,32 @@ impl Handling<'_> {
                 }
                 return Ok(result);
             }
-            let look = match repo.filter(|_| closing.is_none()) {
-                Some(repo) => Look::repo(repo),
-                // This look serves what ended before it too.
-                None if rules => Look::of_rules(m).and(self.owed().await),
-                None => Look::all(),
+            if closing.is_some() {
+                let look = Look::all().touched(touched);
+                boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
+            } else if began {
+                touched.insert(touch::Key::Hand);
+                let mut look = Look::waiting();
+                if let Some(repo) = repo {
+                    if moved {
+                        look = look.moved_main(repo);
+                    } else {
+                        touched.remove(&touch::Key::Main(repo.to_owned()));
+                    }
+                }
+                let past = task.as_ref();
+                boxed(|| self.route_reviews(hub, m.place.seq, look.touched(touched), past, None))
+                    .await?;
+            } else {
+                let mut keys = BTreeSet::new();
+                if let Some(repo) = repo {
+                    keys.insert(touch::Key::Main(repo.to_owned()));
+                }
+                if let Some(own) = own {
+                    keys.insert(touch::Key::Fold(own.clone()));
+                }
+                boxed(|| self.route_waiters(hub, m.place.seq, &keys, None, own)).await?;
             }
-            .touched(touched);
-            boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
             if let Some(write) = main {
                 write.reviewed(hub).await?;
             }
@@ -635,18 +683,18 @@ impl Handling<'_> {
             if let Some(task) = task.as_ref().filter(|_| landed) {
                 boxed(|| self.wake_waiting(hub, Some(task), m.place.seq)).await?;
             }
-            // An end makes room, and so can other rules.
-            if rules || began {
-                boxed(|| self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
-            }
-            if rules {
-                self.looked().await;
+            // An end makes room.
+            if began {
+                boxed(|| self.offer_room(hub, m.place.seq, false, None)).await?;
             }
             return Ok(result);
         }
         let Some(task) = task else {
             return Ok(Handled::Done);
         };
+        if matches!(&fact, Fact::WaitAgain(_)) && again::RetryLists::read(hub).await?.lists(&task) {
+            return Ok(Handled::Done);
+        }
         let seat = match &fact {
             Fact::Bound(_, seat) => Some(seat.clone()),
             _ => None,
@@ -835,7 +883,7 @@ impl Handling<'_> {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.scope.is_some());
-            let woken = matches!(fact, Fact::Wake(_) | Fact::Cleared(_))
+            let woken = matches!(fact, Fact::Wake(_) | Fact::WaitAgain(_) | Fact::Cleared(_))
                 && journal.row.closing.replayed != trigger;
             // The bind of a repeated request is not the event's own either.
             let resent = journal.row.pending.as_ref();
@@ -864,6 +912,7 @@ impl Handling<'_> {
                 Fact::Reopened(_) => issue.open(at),
                 _ => false,
             };
+            let wait_again = matches!(fact, Fact::WaitAgain(_));
             match fact {
                 Fact::Bound(_, seat) => self.late(hub, &mut journal, &mut rev, seat).await?,
                 Fact::Seat(w) => self.late(hub, &mut journal, &mut rev, w.seat()).await?,
@@ -898,6 +947,9 @@ impl Handling<'_> {
                 self.reopen(hub, &mut journal, &mut rev, trigger).await?;
             } else {
                 self.close_out(hub, &mut journal, &mut rev).await?;
+                if wait_again {
+                    crate::waiting::sync(hub, &self.reading, &journal.row).await?;
+                }
             }
             return Ok(Handled::Done);
         }
@@ -943,6 +995,8 @@ impl Handling<'_> {
         }
         let row = &mut *journal.row;
         let previous_class = row.work.class;
+        let before_parked = row.parked;
+        let wait_again = matches!(fact, Fact::WaitAgain(_));
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome
         // under an old trigger if the rules have changed in the meantime.
@@ -1181,6 +1235,15 @@ impl Handling<'_> {
                 woken = row.awaits.is_some() && row.pending.is_none();
                 woken
             }
+            // A `Retry` wait record's `until` arrived (waiting/due.rs). Recheck
+            // admission only while the task still waits to start; a staffed or
+            // control-seat task with `awaits` is routed below without clearing
+            // `awaits` in `admit`.
+            Fact::WaitAgain(_) => {
+                changed = true;
+                woken = row.wants_room && !row.begun() && row.pending.is_none();
+                woken
+            }
             // An implementor that was still to be cleared when the issue was
             // opened again can be bound now.
             Fact::Cleared(w) => {
@@ -1189,7 +1252,7 @@ impl Handling<'_> {
             }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
-            Fact::Rules
+            Fact::Rules(_)
             | Fact::Limited(_)
             | Fact::Allowance
             | Fact::Reading(_)
@@ -1212,6 +1275,22 @@ impl Handling<'_> {
             attempt = Box::pin(self.admit(hub, &mut journal, (at, woken), previous_class))
                 .await?
                 .is_some();
+            // A wait-again look that hits the exact same admission refusal
+            // publishes no second park decision; `journal.save` below advances
+            // the wait record's `until` and `tries`.
+            if wait_again
+                && journal.row.closing.replayed != trigger
+                && let Some(refusal) = journal
+                    .row
+                    .pending
+                    .as_ref()
+                    .and_then(|step| step.choice.as_ref().err())
+                && refusal.word().is_some()
+                && refusal.word() == before_parked
+            {
+                journal.row.repo_full = refusal.cause == Some(crate::Cause::RepoFull);
+                journal.row.pending = None;
+            }
         }
         let row = &mut *journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {

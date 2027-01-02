@@ -167,6 +167,7 @@ fn public(role: &str, name: &str) -> bool {
             "doc.builder.build.",
             "doc.tester.run.",
             "doc.rules.archive.",
+            "doc.forge.branch.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -1363,7 +1364,10 @@ mod relay_tests {
             let shared = name.starts_with("doc.state.")
                 || matches!(
                     *name,
-                    "doc.owner.thread" | "doc.builder.build" | "doc.tester.run"
+                    "doc.owner.thread"
+                        | "doc.builder.build"
+                        | "doc.tester.run"
+                        | "doc.forge.branch"
                 );
             assert!(shared, "{name}");
         }
@@ -1388,9 +1392,21 @@ mod relay_tests {
                 "doc.usage.seat",
             ]
         );
-        for name in [RULES, "doc.rules.archive.r1"] {
+        for name in [RULES, "doc.rules.archive.r1", "doc.forge.branch.demo.12"] {
             assert!(public("designer", name), "{name}");
+            assert!(public("implementor", name), "{name}");
             assert!(public(deputy::ROLE, name), "{name}");
+        }
+        // Private and other forge records stay unreadable through the relay.
+        for name in [
+            "doc.forge.",
+            "doc.forge.binding.0123456789ab",
+            "doc.forge.risk.demo.12",
+            "doc.forge.owner-review.demo.12",
+            "doc.forge.thread.demo.12",
+        ] {
+            assert!(!public("implementor", name), "{name}");
+            assert!(!public(deputy::ROLE, name), "{name}");
         }
         // The records of these units that no contract has, and what lies above them all.
         for name in [
@@ -1454,6 +1470,44 @@ mod relay_tests {
             Arc::new(Mutex::new(None)),
         );
         (p, handler)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_reads_forge_branch_document_and_refuses_private_forge_documents() {
+        let (p, handler) = relay("implementor");
+        let unit = kit::testing::player::UnitToml::load(std::path::Path::new("unit.toml")).unwrap();
+        p.limit_reads(&unit);
+
+        let missing = handler
+            .handle(&json!({"token":"0","read":{"doc":"doc.forge.branch.demo.12"}}))
+            .await
+            .unwrap();
+        assert_eq!(missing, json!({"missing":true}));
+
+        let forge = p.connect("forge");
+        let branch = json!({"repo":"demo","issue":12,"branch":"v3/q12-task","pr":40,"life":0});
+        let rev = forge
+            .doc_create("doc.forge.branch.demo.12", branch.clone())
+            .await
+            .unwrap();
+        let found = handler
+            .handle(&json!({"token":"0","read":{"doc":"doc.forge.branch.demo.12"}}))
+            .await
+            .unwrap();
+        assert_eq!(found, json!({"revision":rev.0,"value":branch}));
+
+        for private in [
+            "doc.forge.binding.0123456789ab",
+            "doc.forge.risk.demo.12",
+            "doc.forge.owner-review.demo.12",
+            "doc.forge.thread.demo.12",
+        ] {
+            let err = handler
+                .handle(&json!({"token":"0","read":{"doc":private}}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("is private"), "{private}: {err}");
+        }
     }
 
     const BOUND_TURN: &str = "20261219T120000Z-one-debug-demo-12-0";
@@ -3499,6 +3553,7 @@ mod relay_tests {
                         id: job.id.clone(),
                         job: job.id.clone(),
                         delivery: Some(Delivery::detached(note)),
+                        mend: None,
                         more: Vec::new(),
                         topic: None,
                         claims: None,
@@ -3889,6 +3944,7 @@ mod relay_tests {
                         id: job.id.clone(),
                         job: job.id.clone(),
                         delivery: Some(Delivery::detached(note)),
+                        mend: None,
                         more: Vec::new(),
                         topic: None,
                         claims: None,
@@ -4965,6 +5021,7 @@ mod relay_tests {
                         job: job.id.clone(),
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
+                        mend: None,
                         more: Vec::new(),
                         topic: None,
                         claims: None,

@@ -51,14 +51,17 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
     let model = cfg.binding["model"].is_string();
     let (writes, start, session) = (p["writes"] == true, &p["start_head"], &p["session"]);
     let by = turn.get("override").is_some();
-    if list(turn, "notes").is_empty() && turn.get("again").is_none() && !by {
+    let mend = turn.get("mend").is_some();
+    if list(turn, "notes").is_empty() && turn.get("again").is_none() && !by && !mend {
         return Err("a round end alone prepares nothing");
     }
-    if writes && (closes || by || !matches!(cfg.role.as_str(), "implementor" | "pin-updater")) {
+    if writes
+        && (closes || by || mend || !matches!(cfg.role.as_str(), "implementor" | "pin-updater"))
+    {
         return Err("this turn may not write");
     }
     let worker = value["seat"]["kind"] == "worker";
-    if session != "none" && (!model || (closes && worker)) {
+    if session != "none" && (!model || mend || (closes && worker)) {
         return Err("this turn runs no model");
     }
     if session == "none" && writes && model {
@@ -1603,6 +1606,7 @@ mod tests {
             note: None,
             owing: Some(&value["turns"][0]),
             ready: None,
+            mend: None,
             again: false,
             rules: 1,
             document: &document,
@@ -1778,5 +1782,46 @@ mod tests {
             check.contains(T2) && !check.contains("seat renew"),
             "{check}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mend_turn_prepares_without_writing_or_model_and_publishes_its_start() {
+        let (p, handler) = begun("impl", None).await;
+        let hub = &handler.bus.hub;
+        let key = seat::document(&handler.cfg.name);
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["turn"]["notes"] = json!([]);
+        value["turn"]["mend"] = json!("refused-8865-7c1e");
+        value["turn"]["start"]["notes"] = json!([]);
+        value["turn"]["start"]["mend"] = json!("refused-8865-7c1e");
+        hub.doc_update(&key, value, live.revision).await.unwrap();
+
+        // A mend turn may neither write nor run a model.
+        for forbidden in [says(true, Some(H1), "none"), says(false, Some(H1), "new")] {
+            let reply = handler.prepared(&line(&forbidden)).await;
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+        assert!(turns(&p).is_empty());
+
+        // Non-writing, no-model preparation succeeds and publishes a valid mend start event.
+        let ok = says(false, Some(H1), "none");
+        let reply = handler.prepared(&line(&ok)).await;
+        assert_eq!(reply["accepted"]["writes"], false);
+        assert_eq!(reply["accepted"]["session"], "none");
+        assert_eq!(reply["accepted"]["start_head"], H1);
+        let stated = turns(&p);
+        assert_eq!(stated.len(), 1);
+        let body = &stated[0].body;
+        assert_eq!(body["phase"], "started");
+        assert_eq!(body["mend"], "refused-8865-7c1e");
+        assert_eq!(body["notes"], json!([]));
+        assert_eq!(body["can_write"], false);
+        assert!(body["family"].is_null());
+        assert_eq!(body["start_head"], H1);
+        assert!(body.get("runtime").is_none());
+        assert!(body.get("model").is_none());
+        assert!(body.get("override").is_none());
+        assert!(body.get("from_turn").is_none());
     }
 }

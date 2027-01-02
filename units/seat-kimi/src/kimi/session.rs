@@ -12,10 +12,11 @@
 mod bundle;
 pub(super) mod transaction;
 
-use super::{auth, kept};
+use super::auth;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use hgl_ai_kit::adaptor::{
     binding::{Binding, model_ok},
+    kept,
     login::{self, private_dir},
     stamp::sha256_hex,
 };
@@ -279,13 +280,13 @@ impl Lock {
         Ok(Lock(file))
     }
 
-    pub(super) fn wait(file: fs::File) -> io::Result<Self> {
+    fn wait(file: fs::File) -> io::Result<Self> {
         file.lock()?;
         Ok(Lock(file))
     }
 }
 
-pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
+fn open_lock(file: &Path) -> io::Result<fs::File> {
     super::renewal::lock_file(file, true)
 }
 

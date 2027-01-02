@@ -2,9 +2,7 @@
 
 pub mod auth;
 pub mod capture;
-pub mod child;
 pub mod command;
-pub mod kept;
 pub mod login;
 pub mod parser;
 pub mod run;
@@ -18,6 +16,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use hgl_ai_kit::adaptor::child;
+use hgl_ai_kit::adaptor::frame::NotInstalled;
+use hgl_ai_kit::adaptor::kept;
 use hgl_ai_kit::adaptor::login::{LoginError, Logins};
 use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
 use hgl_ai_kit::adaptor::unattended;
@@ -318,9 +319,8 @@ impl Config {
     pub fn look(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
         let defaults = Self::resolve_kept(&Settings::default());
         let mut seen = Self::resolve(&Self::read(path)?, ctx)?;
-        let root = seen.logins.root.clone();
-        if seen.kept.recall(&root, defaults.good()) {
-            seen.kept.foresee(&root);
+        if seen.kept.recall(&seen.logins, defaults.good()) {
+            seen.kept.foresee_logins(&seen.logins);
         }
         Ok(seen)
     }
@@ -341,21 +341,20 @@ impl Config {
         let defaults = Self::resolve_kept(&Settings::default());
         loop {
             let mut seen = Self::resolve(&read()?, ctx)?;
-            let root = seen.logins.root.clone();
-            if !seen.kept.recall(&root, defaults.good()) {
+            if !seen.kept.recall(&seen.logins, defaults.good()) {
                 return Ok(seen);
             }
-            let Some(lock) = kept::lock(&root) else {
+            let Some((root, lock)) = kept::lock(&seen.logins) else {
                 seen.kept.unsure = Some("the kept settings cannot be locked".into());
                 return Ok(seen);
             };
             // What was read before the lock may be older than what another
             // command has kept meanwhile. Only a read under it is in order.
             let mut now = Self::resolve(&read()?, ctx)?;
-            if now.logins.root != root {
+            if kept::safe_root(&now.logins).as_deref() != Some(root.as_path()) {
                 continue;
             }
-            if now.kept.recall(&root, defaults.good()) {
+            if now.kept.recall(&now.logins, defaults.good()) {
                 now.kept.keep(&root, &lock);
             }
             return Ok(now);
@@ -363,20 +362,10 @@ impl Config {
     }
 }
 
-/// Why there is no version: the CLI is not installed (`not-installed`), or another
-/// failure, which has no code of the contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoVersion {
-    pub not_installed: bool,
-    pub why: String,
-}
-
-impl NoVersion {
-    fn other(why: impl Into<String>) -> Self {
-        NoVersion {
-            not_installed: false,
-            why: why.into(),
-        }
+pub(crate) fn version_error(why: impl Into<String>) -> NotInstalled {
+    NotInstalled {
+        not_installed: false,
+        why: why.into(),
     }
 }
 
@@ -384,27 +373,27 @@ impl NoVersion {
 const MAX_VERSION_OUTPUT: usize = 4096;
 
 /// The CLI version reported by `agy --version`.
-pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
+pub async fn version(cfg: &Config) -> Result<String, NotInstalled> {
     use child::Failure;
     let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
-        .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
+        .map_err(|e| version_error(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
     let output = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout(), cfg.cleanup())
         .await
         .map_err(|e| match e {
-            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NotInstalled {
                 not_installed: true,
                 why: "the CLI is not installed".into(),
             },
-            Failure::Start(e) => NoVersion::other(format!("could not start the CLI: {e}")),
-            Failure::Read(e) => NoVersion::other(format!("reading the CLI's version: {e}")),
-            Failure::Wait(e) => NoVersion::other(format!("waiting for the CLI: {e}")),
-            Failure::TooLarge => NoVersion::other("the CLI gave no version"),
-            Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
+            Failure::Start(e) => version_error(format!("could not start the CLI: {e}")),
+            Failure::Read(e) => version_error(format!("reading the CLI's version: {e}")),
+            Failure::Wait(e) => version_error(format!("waiting for the CLI: {e}")),
+            Failure::TooLarge => version_error("the CLI gave no version"),
+            Failure::TimedOut => version_error("the CLI's version was not given in time"),
         })?;
     version_of(&String::from_utf8_lossy(&output.stdout))
         .filter(|_| output.ok)
-        .ok_or_else(|| NoVersion::other("the CLI gave no version"))
+        .ok_or_else(|| version_error("the CLI gave no version"))
 }
 
 /// The version in `agy --version`'s text: its first version word, which begins with a digit

@@ -313,7 +313,7 @@ pub(crate) fn judge_early(
 /// The change's facts as the conditions read them: an empty author or contributor list
 /// is unknown, and receipts with findings move the newest finding.
 struct Normal<'a> {
-    labels: &'a [String],
+    labels: Option<&'a [String]>,
     repo: Fact<&'a str>,
     authors: Fact<&'a [String]>,
     contributors: Fact<&'a [String]>,
@@ -358,7 +358,7 @@ impl<'a> Normal<'a> {
                 Fact::Known(v) => Fact::Known(v.as_slice()),
                 Fact::Unknown(w) => Fact::Unknown(w.clone()),
             },
-            labels: &c.labels,
+            labels: Some(&c.labels),
             class: &c.class,
             risk: &c.risk,
             last_finding: match &c.last_finding {
@@ -414,8 +414,10 @@ fn when(w: &When, c: &Normal<'_>, limits: &Limits) -> When3 {
             ),
             "labels" => (
                 "labels",
-                Ok((!c.labels.iter().any(|l| any_glob(globs, l)))
-                    .then(|| format!("no issue label matches {}", alternatives(globs, limits)))),
+                c.labels.ok_or("issue labels are not known").map(|labels| {
+                    (!labels.iter().any(|l| any_glob(globs, l)))
+                        .then(|| format!("no issue label matches {}", alternatives(globs, limits)))
+                }),
             ),
             "authors_within" | "authors_include" => (
                 "authors",

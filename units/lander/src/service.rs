@@ -50,6 +50,7 @@ mod check_rules;
 mod gates;
 mod intake;
 mod judge;
+mod needs;
 mod rounds;
 #[cfg(feature = "integration")]
 pub use rounds::{RISK_RETRY, ROUND_REST};
@@ -559,6 +560,24 @@ impl Judged {
         Ok(Report::new(doc, body, &self.standing))
     }
 
+    /// `doc.lander.judgement.v1` for a Ready head without an open land ask.
+    fn unasked_document(
+        &self,
+        repo: &str,
+        pr: u64,
+        issue: Option<u64>,
+        head: &str,
+    ) -> Result<Value> {
+        let main = self.main.as_deref();
+        let judgement = self.standing.judgement_at(head, self.through, main);
+        let doc = judgement.document(repo, pr, issue, None, 1);
+        ensure!(
+            schema::accepts("doc.lander.judgement.v1", &doc),
+            "invalid land judgement"
+        );
+        Ok(doc)
+    }
+
     /// The minimum tier is of another main than the one that the status names.
     fn minimum_elsewhere(&self) -> bool {
         let minimum = self.standing.minimum.as_ref();
@@ -885,7 +904,7 @@ impl Lander {
             .consume(&["evt.>"])
             .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE, QUEUE_RENEW])
             .override_versions(&[1, 2, 3])
-            .read_only(&["check-rules"])
+            .read_only(&["check-rules", "needs"])
             .start(Front(self.clone()))
             .await
     }
@@ -1399,6 +1418,7 @@ impl Unit for Front {
         match (msg.env.kind.as_str(), msg.env.v) {
             ("req.lander.land", 1) => self.0.answer_ask(msg).await,
             ("req.lander.check-rules", 1) => self.0.check_rules(msg).await,
+            ("req.lander.needs", 1) => self.0.review_needs(msg).await,
             _ => Reply::refused("not a request of the lander"),
         }
     }

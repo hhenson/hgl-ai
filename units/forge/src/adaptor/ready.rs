@@ -1194,13 +1194,7 @@ async fn publish(
                             ),
                         ));
                     }
-                    return Err(refuse(
-                        Cause::Branch,
-                        format!(
-                            "the task's branch is {}, not {}: push the work there",
-                            intent.branch, work.branch
-                        ),
-                    ));
+                    return Err(branch::wrong(ingress, hub, &key, &ready, &intent).await?);
                 }
             }
             if intent.repository != full

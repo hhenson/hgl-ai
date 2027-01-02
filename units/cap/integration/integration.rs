@@ -53,6 +53,16 @@ fn soft_warning(line: &str) -> Value {
     warning
 }
 
+fn line_record(line: &str) -> Value {
+    let record: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("expected a cap line record, got {line:?}: {error}"));
+    assert!(
+        matches!(record["cap"].as_str(), Some("soft" | "waiting")),
+        "{line}"
+    );
+    record
+}
+
 /// Build a record from what the executable actually wrote. A result is
 /// always last, and may never be followed by another result or error.
 fn check(args: &[&str], out: &Output) -> Value {
@@ -62,21 +72,24 @@ fn check(args: &[&str], out: &Output) -> Value {
     let mut lines = stderr.lines().collect::<Vec<_>>();
     let last = lines.pop().expect("no result or error");
     for line in lines {
-        // A busy host makes a cap wait, and it says so.
+        // Plain-text diagnostics (e.g. method warning) are outside structured records.
         if line.starts_with("hgl-ai cap: ") {
             continue;
         }
         record["lines"]
             .as_array_mut()
             .unwrap()
-            .push(soft_warning(line));
+            .push(line_record(line));
     }
     if last.starts_with("hgl-ai cap: ") {
         record["error"] = json!(last);
     } else {
         let result: Value = serde_json::from_str(last).unwrap_or_else(|_| panic!("{stderr}"));
         assert_eq!(result["status"], code);
-        if result["memory_limit"] == false
+        if result["admitted"] == false {
+            assert_eq!(code, 125);
+            assert!(result.get("command_status").is_none(), "{result}");
+        } else if result["memory_limit"] == false
             && result["time_limit"] == false
             && result["stopped"] == false
         {
@@ -86,13 +99,11 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v2"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v2", "cmd.cap.run.v3"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
-    for id in &unit.provides {
-        let errors = schemas.check(id, &record);
-        assert!(errors.is_empty(), "{id}: {errors:?} {record}");
-    }
+    let errors = schemas.check("cmd.cap.run.v3", &record);
+    assert!(errors.is_empty(), "cmd.cap.run.v3: {errors:?} {record}");
     record
 }
 
@@ -244,11 +255,7 @@ fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
         let start = lines.len();
         assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
         let line = lines[start..].trim_end_matches(['\r', '\n']);
-        if cfg!(target_os = "linux")
-            && (line.starts_with("hgl-ai cap: waiting for memory for ")
-                || line.starts_with("hgl-ai cap: the host has room; waited ")
-                    && line.ends_with(", which --time does not count"))
-        {
+        if serde_json::from_str::<Value>(line).is_ok_and(|v| v["cap"] == "waiting") {
             continue;
         }
         soft_warning(line);
@@ -263,10 +270,16 @@ fn check_soft_warnings(args: &[&str], hard_limit_ms: Option<u64>) {
     out.stderr = lines.into_bytes();
     let record = check(args, &out);
     assert_eq!(record["exit"], 0);
-    assert_eq!(record["lines"][0]["soft"], "0s");
-    assert_eq!(record["lines"][1]["soft"], "1B");
-    let time = &record["lines"][0];
-    assert!(record["lines"][1].get("hard_at_ms").is_none(), "{record}");
+    let soft_lines: Vec<&Value> = record["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["cap"] == "soft")
+        .collect();
+    assert_eq!(soft_lines[0]["soft"], "0s");
+    assert_eq!(soft_lines[1]["soft"], "1B");
+    let time = soft_lines[0];
+    assert!(soft_lines[1].get("hard_at_ms").is_none(), "{record}");
     if let Some(limit) = hard_limit_ms {
         let deadline = time["hard_at_ms"].as_u64().expect("hard deadline in ms");
         let bounds = before_launch.unwrap() + limit..=after_warning.unwrap() + limit;
@@ -3792,7 +3805,7 @@ fn admission_lines(shares: &Path, lines: &str) -> String {
     }
 }
 
-/// The status 125 and one error line: the command did not run.
+/// The status 125 and one error line (signal / unreadable host): the command did not run.
 fn not_admitted(args: &[&str], out: &Output, why: &str) {
     let record = check(args, out);
     assert!(record.get("result").is_none(), "{record}");
@@ -3803,6 +3816,22 @@ fn not_admitted(args: &[&str], out: &Output, why: &str) {
     assert!(last.starts_with("hgl-ai cap: "), "{text}");
     assert!(last.contains(why), "{text}");
     assert!(last.ends_with("; the command did not run"), "{text}");
+}
+
+/// The status 125 with a v3 `admitted: false` result line (admission rule refusal).
+fn refused_by_rule(args: &[&str], out: &Output, why: &str) {
+    let record = check(args, out);
+    assert!(record.get("error").is_none(), "{record}");
+    assert_eq!(out.status.code(), Some(125), "{record}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let result = &record["result"];
+    assert_eq!(result["admitted"], false, "{record}");
+    assert_eq!(result["status"], 125, "{record}");
+    assert!(result.get("command_status").is_none(), "{record}");
+    let text = result["text"].as_str().unwrap();
+    assert!(text.starts_with("hgl-ai cap: "), "{text}");
+    assert!(text.contains(why), "{text}");
+    assert!(text.ends_with("; the command did not run"), "{text}");
 }
 
 #[test]
@@ -3826,7 +3855,7 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
         let args = ["2G", "--", "echo", "ran"];
         let mut cmd = outermost(cap(&args));
         cmd.env("HGL_AI_HOST_FILE", file);
-        not_admitted(&args, &cmd.output().unwrap(), why);
+        refused_by_rule(&args, &cmd.output().unwrap(), why);
         // The pool of v2's builder has admitted the step.
         let out = cmd.env(hgl_ai_cap::POOLED_ENV, "1").output().unwrap();
         check(&args, &out);
@@ -3911,10 +3940,14 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         let mut stderr = BufReader::new(second.stderr.take().unwrap());
         let mut text = String::new();
         stderr.read_line(&mut text).unwrap();
+        let waiting: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"));
+        assert_eq!(waiting["cap"], "waiting", "{text}");
+        assert_eq!(waiting["why"], "total", "{text}");
+        let wtext = waiting["text"].as_str().unwrap();
         assert!(
-            text.starts_with("hgl-ai cap: waiting for memory for ")
-                && text.contains(": this cap needs 1G and "),
-            "{text}"
+            wtext.starts_with("hgl-ai cap: waiting for memory for ")
+                && wtext.contains(": this cap needs 1G and "),
+            "{wtext}"
         );
         if signal {
             // SAFETY: the waiting cap is our unreaped child.
@@ -3930,11 +3963,15 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         if signal {
             not_admitted(&args, &out, "stopped while it waited for the host");
         } else {
-            check(&args, &out);
+            let record = check(&args, &out);
             let text = err(&out);
             assert_eq!(out.status.code(), Some(0), "{text}");
             assert_eq!(out.stdout, b"ran\n");
-            assert!(text.contains("hgl-ai cap: the host has room; "), "{text}");
+            assert_eq!(record["result"]["admitted"], true, "{record}");
+            assert!(
+                record["result"]["waited_ms"].as_u64().unwrap() > 0,
+                "{record}"
+            );
         }
     }
     drop(first.stdin.take());
@@ -5203,4 +5240,114 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
     assert_eq!(missing.status.code(), Some(127));
     assert!(missing.stdout.is_empty());
     assert!(err(&missing).contains("command not found"));
+}
+
+#[test]
+fn grant_read_opens_only_the_named_regular_files_and_refuses_unsafe_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let login = root.join("login");
+    let work = root.join("work");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let token_a = login.join("token-a");
+    let token_b = login.join("token-b");
+    let sibling = login.join("sibling");
+    let missing = login.join("absent");
+    std::fs::write(&token_a, "alpha").unwrap();
+    std::fs::write(&token_b, "beta").unwrap();
+    std::fs::write(&sibling, "secret").unwrap();
+    let [a_s, b_s, sib_s, miss_s, login_s, work_s] =
+        [&token_a, &token_b, &sibling, &missing, &login, &work].map(|p| p.to_str().unwrap());
+
+    // Repeatable --grant-read works alone (selecting the seat sandbox) and across profiles,
+    // skips missing files, and exposes neither writes nor siblings nor directory listings.
+    for profile in [
+        vec![],
+        vec!["--profile", "seat"],
+        vec!["--profile", "build"],
+        vec!["--profile", "source"],
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(&profile);
+        args.extend([
+            "--grant-read",
+            a_s,
+            "--grant-read",
+            miss_s,
+            "--grant-read",
+            b_s,
+            "--",
+            "sh",
+            "-ec",
+            r#"cat "$1" "$2"
+            if (echo no > "$1") 2>/dev/null; then exit 11; fi
+            if rm "$1" 2>/dev/null; then exit 12; fi
+            if cat "$3" 2>/dev/null; then exit 13; fi
+            if ls "$4" >/dev/null 2>&1; then exit 14; fi"#,
+            "sh",
+            a_s,
+            b_s,
+            sib_s,
+            login_s,
+        ]);
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let ran = checked_sandbox_run(&args, &out);
+        if ran {
+            assert_eq!(out.stdout, b"alphabeta", "{profile:?}");
+        }
+    }
+
+    // Refusals fail before exec with exit 1 and no command output.
+    let link_file = login.join("link");
+    std::os::unix::fs::symlink(&token_a, &link_file).unwrap();
+    let link_dir = root.join("link-dir");
+    std::os::unix::fs::symlink(&login, &link_dir).unwrap();
+    let hard_link = login.join("hard-link");
+    std::fs::hard_link(&sibling, &hard_link).unwrap();
+    let in_work = work.join("key");
+    std::fs::write(&in_work, "writable").unwrap();
+    let link_dir_token = link_dir.join("token-a");
+
+    let assert_refused = |grant: &str, expected: Option<&str>| {
+        let args = [
+            "1G",
+            "--profile",
+            "seat",
+            "--writable",
+            work_s,
+            "--grant-read",
+            grant,
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{grant}");
+        assert!(out.stdout.is_empty(), "{grant}");
+        if let Some(expected) = expected {
+            assert_eq!(
+                record["error"],
+                format!("hgl-ai cap: {expected}"),
+                "{grant}"
+            );
+        }
+    };
+
+    assert_refused("login/token-a", None);
+    assert_refused(
+        in_work.to_str().unwrap(),
+        Some("a granted file is inside a writable one"),
+    );
+    assert_refused(link_file.to_str().unwrap(), None);
+    assert_refused(link_dir_token.to_str().unwrap(), None);
+    assert_refused(login_s, None);
+    assert_refused(hard_link.to_str().unwrap(), None);
+    if rustix::process::geteuid().as_raw() != 0
+        && let Ok(hosts) = std::path::Path::new("/etc/hosts").canonicalize()
+        && hosts.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        assert_refused(hosts.to_str().unwrap(), None);
+    }
 }

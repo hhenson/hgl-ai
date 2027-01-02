@@ -307,6 +307,59 @@ impl Row {
         None
     }
 
+    /// First sent review/sendback park order waiting on room or allowance.
+    pub(super) fn routing_parked(&self) -> Option<(&'static str, String)> {
+        let for_landed = |order: &Order| {
+            self.routing
+                .landed
+                .as_ref()
+                .is_some_and(|l| order.intent.pr == l.pr && order.intent.head == l.head)
+        };
+        for (is_sendback, order) in [
+            (true, self.routing.sendback.as_ref()),
+            (false, self.routing.review.as_ref()),
+        ] {
+            let Some(order) = order else {
+                continue;
+            };
+            if order.sent
+                && order.intent.action == "park"
+                && (for_landed(order) || self.visits(order))
+            {
+                let pr = order.intent.pr;
+                match (is_sendback, order.intent.waits) {
+                    (true, Some(For::Room)) => {
+                        let says = if pr > 0 {
+                            format!("Waiting for a slot for the author on PR #{pr}.")
+                        } else {
+                            "Waiting for a slot for the author.".into()
+                        };
+                        return Some(("room", says));
+                    }
+                    (true, Some(For::Allowance)) => {
+                        let says = if pr > 0 {
+                            format!("Waiting for an account allowance for the author on PR #{pr}.")
+                        } else {
+                            "Waiting for an account allowance for the author.".into()
+                        };
+                        return Some(("allowance", says));
+                    }
+                    (false, Some(For::Room)) => {
+                        return Some(("room", format!("Waiting for a slot to review PR #{pr}.")));
+                    }
+                    (false, Some(For::Allowance)) => {
+                        return Some((
+                            "allowance",
+                            format!("Waiting for an account allowance to review PR #{pr}."),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     /// The pull request whose review is out, and its reviewer, if the route goes by
     /// nothing but `still::Inputs` and that reviewer's account: nothing else is to be
     /// sent, and it waits for no time and for no other document.
@@ -349,7 +402,6 @@ impl Row {
             || self.pending.is_some()
             || self.deferred.is_some()
             || self.awaits.is_some()
-            || self.renewal.is_some()
             || self.short.is_some()
             || self.followed
             || !self.questions.is_empty()
@@ -1249,33 +1301,33 @@ impl Handling<'_> {
         task: &Task,
         trigger: u64,
     ) -> Result<bool> {
-        let routed = async {
-            loop {
+        let step = async {
+            let later = loop {
                 match self.boxed_routed(hub, task, trigger).await {
-                    Ok(ControlFlow::Break(later)) => return Ok(later),
+                    Ok(ControlFlow::Break(later)) => break later,
                     Ok(ControlFlow::Continue(())) => (),
                     Err(e) if e.is::<inputs::Changed>() => self.reading.end(),
                     Err(e) => return Err(e),
                 }
+            };
+            let whole = later.is_none();
+            boxed(|| self.settle_wait(hub, task, trigger)).await?;
+            let changed = crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
+            let synced = self.route_over(hub, task).await?;
+            if changed && !synced {
+                self.sync_wait(hub, task).await?;
             }
+            Ok(whole)
         };
-        let later = match Box::pin(routed).await {
-            Ok(later) => later,
-            // What was asked is saved. The rest of the route follows once the
-            // bind has an outcome.
+        match Box::pin(step).await {
+            Ok(whole) => Ok(whole),
+            // What was asked is saved. A bind or seat fault, or any non-hub
+            // error out of routing, holds this task alone until its next try.
             Err(e) => {
-                self.bind_later(hub, task, trigger, e).await?;
-                return Ok(false);
+                self.route_later(hub, task, trigger, e).await?;
+                Ok(false)
             }
-        };
-        let whole = later.is_none();
-        boxed(|| self.settle_wait(hub, task, trigger)).await?;
-        let changed = crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
-        self.bind_over(hub, task).await?;
-        if changed {
-            self.sync_wait(hub, task).await?;
         }
-        Ok(whole)
     }
 
     /// Look whether a question to the owner holds the task now.
@@ -1515,6 +1567,10 @@ impl Handling<'_> {
                 crate::wake::set(hub, task, On::Task, Some(due)).await?;
                 return Ok(ControlFlow::Break(None));
             }
+        }
+        if (!j.row.wants_room || j.row.begun()) && j.row.awaits.take().is_some() {
+            rev = j.save(hub, Some(rev)).await?;
+            crate::wake::set(hub, task, On::Task, None).await?;
         }
         let mut candidate = j
             .row

@@ -33,6 +33,8 @@ pub(crate) struct Unserved {
     pub head: String,
     pub pr: Option<u64>,
     pub cause: String,
+    /// Present only where the sole refusal is `intent.branch != work.branch`.
+    pub expected_branch: Option<String>,
     /// The worker can put it right.
     pub worker: bool,
     pub line: String,
@@ -163,7 +165,7 @@ pub(crate) struct HelperAsk {
 }
 
 pub(crate) enum Fact {
-    Rules,
+    Rules(Vec<String>),
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
@@ -200,6 +202,8 @@ pub(crate) enum Fact {
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
     // The task timeline caught up with a parked row (wake.rs).
     Wake(Task),
+    /// A `Retry` wait record's `until` has come (waiting/due.rs).
+    WaitAgain(Task),
     /// A land ask is due again.
     Again(Task),
     /// An account can be used again, for a task that waits.
@@ -233,6 +237,7 @@ impl Fact {
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
             | Self::Wake(t)
+            | Self::WaitAgain(t)
             | Self::Again(t)
             | Self::StepAgain(t)
             | Self::BindAgain(t)
@@ -245,7 +250,7 @@ impl Fact {
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::HelperAsked(a) => Some(&a.task),
-            Self::Rules
+            Self::Rules(_)
             | Self::Limited(_)
             | Self::Allowance
             | Self::Reading(_)
@@ -331,6 +336,29 @@ fn turn(b: &Value, v: u32) -> Result<()> {
                 || b.get(field)
                     .is_none_or(|x| crate::schema::accepts_at(&schema, &place, x)),
             "invalid {field}"
+        );
+    }
+    // Of v3 only: to a v2 turn it is a field that a reader ignores.
+    if let Some(mend) = b.get("mend").filter(|_| v == 3) {
+        ensure!(
+            crate::schema::accepts_at(&schema, "#/properties/mend", mend)
+                && matches!(b["phase"].as_str(), Some("started" | "ended" | "failed"))
+                && b["seat"]["kind"] == "worker"
+                && b["seat"]["role"] == "impl"
+                && b["role"] == "implementor"
+                && b["notes"].as_array().is_some_and(Vec::is_empty)
+                && b["can_write"] == false
+                && b["family"].is_null()
+                && b.get("note").is_none()
+                && b.get("trigger")
+                    .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty))
+                && b.get("override").is_none()
+                && b.get("from_turn").is_none()
+                && b.get("runtime").is_none()
+                && b.get("model").is_none()
+                && b["forge_has"] != false
+                && b.get("owed_host").is_none(),
+            "invalid mend turn"
         );
     }
     // Of v3 only: to a v2 turn it is a field that a reader ignores.
@@ -486,7 +514,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && b["revision"].as_u64().is_some_and(|r| r > 0),
                 "invalid rules event"
             );
-            Ok(Fact::Rules)
+            let keys: Vec<String> = serde_json::from_value(b["keys"].clone())?;
+            Ok(Fact::Rules(keys))
         }
         ("evt.lander.status" | "evt.lander.override", 1) => {
             Ok(crate::lander::read(m)?.map_or(Fact::Other, Fact::Lander))
@@ -676,12 +705,21 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && crate::schema::accepts("evt.forge.refused.v1", b),
                 "invalid refusal of a Ready"
             );
+            if let Some(branch) = b.get("expected_branch") {
+                ensure!(
+                    b["cause"] == "branch"
+                        && b["to"] == "worker"
+                        && branch.as_str().is_some_and(|s| s != "main"),
+                    "invalid expected_branch refusal"
+                );
+            }
             let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
             let refusal = Unserved {
                 ready: text("ready"),
                 head: a.head.clone().context("missing head")?,
                 pr: a.pr,
                 cause: text("cause"),
+                expected_branch: b["expected_branch"].as_str().map(str::to_owned),
                 worker: b["to"] == "worker",
                 line: text("line"),
                 paths: match b.get("paths") {
@@ -900,6 +938,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if crate::wake::wakes_by(&b["rule"]) && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
+            } else if b["rule"] == crate::waiting::due::RULE && b["state"] == "not-acted" {
+                Ok(Fact::WaitAgain(task(about()?.issue)?))
             } else if [&crate::again::LAND, &crate::again::RUN]
                 .iter()
                 .any(|list| b["rule"] == list.rule)
@@ -1785,6 +1825,141 @@ mod tests {
 
         let mut old = example!("evt.bridge.turn.v2.examples/ok/failed.json");
         old["ready_refused"] = json!({"head": "x"});
+        turn(&old, 2).unwrap();
+    }
+
+    #[test]
+    fn expected_branch_refusal_checks_cause_recipient_and_main() {
+        let decode = |v: &Value| {
+            Message::decode(
+                &serde_json::to_vec(v).unwrap(),
+                hgl_ai_kit::Place::new("EVT", 1),
+            )
+            .unwrap()
+        };
+        let good: Value = serde_json::from_str(include_str!(
+            "../../../contracts/forge/evt.forge.refused.v1.examples/ok/wrong-branch-for-the-service-to-mend.json"
+        ))
+        .unwrap();
+        match fact(&decode(&good)).unwrap() {
+            Fact::Unserved(_, u) => {
+                assert_eq!(u.cause, "branch");
+                assert!(u.worker);
+                assert_eq!(u.expected_branch.as_deref(), Some("v3/q12-task"));
+            }
+            _ => panic!("expected Unserved"),
+        }
+
+        let reader_bad: Value = serde_json::from_str(include_str!(
+            "../../../contracts/forge/evt.forge.refused.v1.examples/reader-bad/expected-branch-for-main.json"
+        ))
+        .unwrap();
+        assert!(fact(&decode(&reader_bad)).is_err());
+
+        for (field, value) in [
+            ("expected_branch", json!("main")),
+            ("to", json!("operator")),
+            ("cause", json!("outside")),
+        ] {
+            let mut bad = good.clone();
+            bad["body"][field] = value;
+            assert!(fact(&decode(&bad)).is_err(), "{field}");
+        }
+
+        let mut plain_branch = good;
+        plain_branch["body"]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_branch");
+        plain_branch["body"]["to"] = json!("operator");
+        match fact(&decode(&plain_branch)).unwrap() {
+            Fact::Unserved(_, u) => {
+                assert_eq!(u.cause, "branch");
+                assert!(!u.worker);
+                assert_eq!(u.expected_branch, None);
+            }
+            _ => panic!("expected Unserved"),
+        }
+    }
+
+    #[test]
+    fn mend_turn_enforces_reader_checks_in_v3_only() {
+        macro_rules! example {
+            ($path:literal) => {{
+                let text = include_str!(concat!("../../../contracts/bridge/", $path));
+                serde_json::from_str::<Value>(text).unwrap()["body"].clone()
+            }};
+        }
+        let failed = example!("evt.bridge.turn.v3.examples/ok/failed-mend.json");
+        let uncertain = example!("evt.bridge.turn.v3.examples/ok/failed-mend-uncertain-push.json");
+        turn(&failed, 3).unwrap();
+        turn(&uncertain, 3).unwrap();
+
+        let mut started = failed.clone();
+        started["phase"] = json!("started");
+        for key in [
+            "ended_at",
+            "outcome",
+            "ending",
+            "end_head",
+            "forge_has",
+            "error",
+            "ready_refused",
+        ] {
+            started.as_object_mut().unwrap().remove(key);
+        }
+        turn(&started, 3).unwrap();
+
+        for outcome in ["clean", "prep-failed", "busy"] {
+            let mut ended = started.clone();
+            ended["phase"] = json!("ended");
+            ended["ended_at"] = json!("20261219T091100Z");
+            ended["duration_ms"] = json!(60000);
+            ended["outcome"] = json!(outcome);
+            turn(&ended, 3).unwrap();
+        }
+
+        for (label, edit) in [
+            (
+                "empty-mend",
+                (|b: &mut Value| b["mend"] = json!("")) as fn(&mut Value),
+            ),
+            ("bad-mend-id", |b| b["mend"] = json!("has space")),
+            ("non-empty-notes", |b| b["notes"] = json!([{"id":"n-1"}])),
+            ("can-write", |b| b["can_write"] = json!(true)),
+            ("non-null-family", |b| b["family"] = json!("claude")),
+            ("wrong-role", |b| b["role"] = json!("reviewer")),
+            ("wrong-seat-role", |b| b["seat"]["role"] = json!("review")),
+            ("wrong-seat-kind", |b| {
+                b["seat"] = json!({"kind":"topic","name":"controller","repo":"demo","issue":12});
+            }),
+            ("with-note", |b| {
+                b["note"] = json!({"seq":1,"kind":"assign","from":"coordinator"})
+            }),
+            ("with-trigger", |b| {
+                b["trigger"] = json!([{
+                    "seq":1,"delivery":1,"kind":"assign","from":"coordinator",
+                    "to":"worker","at":"20261219T090000Z","preview":"x"
+                }]);
+            }),
+            ("with-override", |b| b["override"] = json!("ovr-1")),
+            ("with-from-turn", |b| b["from_turn"] = json!("turn-0")),
+            ("with-runtime", |b| b["runtime"] = json!("claude")),
+            ("with-model", |b| b["model"] = json!("claude-opus-5-5")),
+            ("with-forge-has-false", |b| b["forge_has"] = json!(false)),
+            ("with-owed-host", |b| b["owed_host"] = json!("host-a")),
+        ] {
+            let mut bad = started.clone();
+            edit(&mut bad);
+            assert!(turn(&bad, 3).is_err(), "{label}");
+        }
+
+        let mut done = example!("evt.bridge.turn.v3.examples/ok/round-end-done.json");
+        done["mend"] = json!("refused-8865-7c1e");
+        assert!(turn(&done, 3).is_err());
+
+        let mut old = example!("evt.bridge.turn.v2.examples/ok/failed.json");
+        old["mend"] = json!("refused-8865-7c1e");
         turn(&old, 2).unwrap();
     }
 

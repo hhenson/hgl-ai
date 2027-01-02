@@ -31,6 +31,7 @@ impl Verification {
             job.turn["binding"],
             job.turn["notes"],
             job.turn["override"],
+            job.turn["mend"],
             head
         ]);
         if let Some((checked, result)) = self.finished.take()

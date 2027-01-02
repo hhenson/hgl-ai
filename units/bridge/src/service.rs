@@ -411,7 +411,7 @@ pub(super) async fn start(
     let programs = program::Programs::of(&opts);
     let waiting = passed::Waiting::default();
     let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
-    let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
+    let load = load::Load::start(&bus, &host, opts.file.clone(), &shown, &state.offer);
     let (first, listed) = oneshot::channel();
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
     let repositories = repositories::Repositories::start(
@@ -441,6 +441,7 @@ pub(super) async fn start(
         bound: BTreeMap::new(),
         astray: Default::default(),
         binds: Vec::new(),
+        unrouted_mends: VecDeque::new(),
         chores: chores::Chores::new(),
         state,
         turns: Turns::new(),
@@ -1454,7 +1455,7 @@ pub(super) mod tests {
         (empty_bridge(bus, opts, boot).await, p)
     }
 
-    async fn empty_bridge(bus: Bus, opts: Options, boot: Boot) -> Bridge {
+    pub(crate) async fn empty_bridge(bus: Bus, opts: Options, boot: Boot) -> Bridge {
         Bridge {
             drain: Drain::load(&bus, &opts.host, &boot).await.unwrap(),
             opts,
@@ -1469,6 +1470,7 @@ pub(super) mod tests {
             bound: Default::default(),
             astray: Default::default(),
             binds: Vec::new(),
+            unrouted_mends: VecDeque::new(),
             chores: Default::default(),
             turns: Turns::new(),
         }
@@ -2368,6 +2370,7 @@ pub(super) mod tests {
             bound: BTreeMap::new(),
             astray: Default::default(),
             binds: vec![unknown],
+            unrouted_mends: VecDeque::new(),
             chores: Default::default(),
             turns: Turns::new(),
         };
@@ -2485,6 +2488,7 @@ pub(super) mod tests {
             bound: BTreeMap::new(),
             astray: Default::default(),
             binds: Vec::new(),
+            unrouted_mends: VecDeque::new(),
             chores: Default::default(),
             turns: Turns::new(),
             bus,
@@ -3072,6 +3076,7 @@ pub(super) mod tests {
             job: "turn".into(),
             decision,
             delivery: Some(delivery),
+            mend: None,
             more: Vec::new(),
             topic: None,
             claims: None,

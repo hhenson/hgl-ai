@@ -342,7 +342,7 @@ impl Worker {
                     || s.admission.is_some()
                     || row.doc.value.get("admission").is_some()
                 {
-                    let shown = crate::summary::portable(s);
+                    let shown = crate::summary::portable_with(s, lane.artifacts_listed.get());
                     let stated = worker.state(h.as_ref(), &mut row, |r| {
                         if update.changed || packing {
                             let phase = if packing || updates.running.contains("pack") {

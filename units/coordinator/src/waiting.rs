@@ -1,7 +1,9 @@
 //! One `wait.v1` record for each open task the coordinator holds.
 
+pub(crate) mod due;
+
 use anyhow::Result;
-use chrono::SubsecRound;
+use chrono::{Duration, SubsecRound};
 use hgl_ai_kit::{
     Hub, HubError, Time,
     wait::{self, Debtor, Item, Limits, Then, Wait},
@@ -44,17 +46,26 @@ fn bounded(text: &str, fallback: &str) -> String {
 
 /// Pure derivation of the single `wait.v1` record for a task, or `None` when
 /// the task has ended. The first match wins:
-/// 1. an entry in a retry list (`until` is its `at`, `Then::Retry`);
-/// 2. an open land step (owed by `lander`);
-/// 3. `awaits` (`state`);
-/// 4. an open question (`Owner`);
-/// 5. the `parked` word;
-/// 6. an order sent and not answered (that seat);
-/// 7. a `doc.coordinator.waiting` document (`on: "declared"`);
-/// 8. else `on: "unnamed"`.
+/// 1. an entry in a retry list (`until` is its `at`, `Then::Retry` unless a fault alarmed);
+/// 2. an open land step (owed by `lander`, `Then::Retry`);
+/// 3. `awaits` or `awaits_timeline` (`state`, `Then::Retry`);
+/// 4. an open question (`Owner`, `Then::Alarm`);
+/// 5. the `parked` word (`room`, `allowance`, `family` are `Then::Retry`; the rest `Then::Alarm`);
+/// 6. an order sent and not answered (that seat, `Then::Alarm`);
+/// 7. a parked review/sendback order (`room`, `allowance`, `Then::Retry`);
+/// 8. a refused land step waiting for `main` to move (`lander`, `Then::Retry`);
+/// 9. a `doc.coordinator.waiting` document (`on: "declared"`, `Then::Alarm`);
+/// 10. else `on: "unnamed"` (`Then::Alarm`).
 ///
-/// All but the first are `Then::Alarm` with `until` from `Limits::until`.
-pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option<Wait> {
+/// `Then::Retry` waits outside retry lists set `until = now + look`.
+/// `Then::Alarm` waits set `until = limits.until(on, now)`.
+pub(crate) fn of(
+    row: &Row,
+    lists: &Lists,
+    limits: &Limits,
+    look: Duration,
+    now: Time,
+) -> Option<Wait> {
     if row.work.ended {
         return None;
     }
@@ -63,7 +74,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
         issue: row.task.issue,
     };
     if let Some(retry) = lists.retry.as_ref().filter(|r| r.at.trunc_subsecs(0) > now) {
-        let (on, owed_by, default_says) = match retry.kind {
+        let (on, owed_by, default_says, then) = match retry.kind {
             RetryKind::Land => {
                 let default_says = if retry.not_run {
                     "The gate was not run; retrying the land ask."
@@ -74,7 +85,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                 } else {
                     "Retrying the land ask."
                 };
-                ("landing", unit("lander", None), default_says)
+                ("landing", unit("lander", None), default_says, Then::Retry)
             }
             RetryKind::Step => {
                 let owed = if retry.unanswered || retry.host.is_some() {
@@ -82,8 +93,18 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                 } else {
                     unit(UNIT, None)
                 };
-                ("step", owed, "Retrying an open step.")
+                ("step", owed, "Retrying an open step.", Then::Retry)
             }
+            RetryKind::Bind if retry.fault => (
+                "fault",
+                Debtor::Operator,
+                "A route of the task failed.",
+                if retry.alarm {
+                    Then::Alarm
+                } else {
+                    Then::Retry
+                },
+            ),
             RetryKind::Bind => {
                 let (owed, default_says) = if retry.unread {
                     (
@@ -96,12 +117,13 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                         "Retrying an unanswered bind.",
                     )
                 };
-                ("bind", owed, default_says)
+                ("bind", owed, default_says, Then::Retry)
             }
             RetryKind::Run => (
                 "run",
                 unit(UNIT, None),
                 "Retrying a worker build, test run, or turn that was not run.",
+                Then::Retry,
             ),
         };
         let says = retry
@@ -116,12 +138,24 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
             owed_by,
             since: retry.since,
             until: retry.at,
-            then: Then::Retry,
+            then,
             tries: 0,
             way: None,
         });
     }
 
+    let look = look.max(Duration::seconds(1));
+    let retry_look = |on: &str, says: String, owed_by: Debtor| Wait {
+        item: item.clone(),
+        on: on.into(),
+        says: bounded(&says, "Waiting."),
+        owed_by,
+        since: now,
+        until: now + look,
+        then: Then::Retry,
+        tries: 0,
+        way: None,
+    };
     let alarm = |on: &str, says: String, owed_by: Debtor| Wait {
         item: item.clone(),
         on: on.into(),
@@ -135,7 +169,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
     };
 
     if let Some(pr) = row.open_land() {
-        return Some(alarm(
+        return Some(retry_look(
             "landing",
             format!("Waiting for the lander on PR #{pr}."),
             unit("lander", None),
@@ -143,14 +177,14 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
     }
 
     if let Some(through) = row.awaits {
-        return Some(alarm(
+        return Some(retry_look(
             "state-document",
             format!("Waiting for state to fold the task document through EVT {through}."),
             unit("state", None),
         ));
     }
     if let Some(through) = row.awaits_timeline() {
-        return Some(alarm(
+        return Some(retry_look(
             "state-document",
             format!("Waiting for state to fold the task timeline through EVT {through}."),
             unit("state", None),
@@ -166,7 +200,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
     }
 
     if let Some(word) = row.parked {
-        let (on, owed_by, says) = match word {
+        let (on, owed_by, says, retries) = match word {
             For::Room => (
                 "room",
                 unit(UNIT, None),
@@ -175,34 +209,60 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                 } else {
                     "Waiting for a task slot to come free."
                 },
+                true,
             ),
             For::Allowance => (
                 "allowance",
                 unit(UNIT, None),
                 "Waiting for an account allowance to reset.",
+                true,
             ),
-            For::Hold => ("hold", Debtor::Operator, "Parked under a dispatch hold."),
+            For::Hold => (
+                "hold",
+                Debtor::Operator,
+                "Parked under a dispatch hold.",
+                false,
+            ),
             For::Pause => (
                 "pause",
                 Debtor::Operator,
                 "Parked while fleet dispatch is paused.",
+                false,
             ),
             For::Family => (
                 "family",
                 Debtor::Operator,
                 "Waiting for an independent review family account.",
+                true,
             ),
             For::Owner => (
                 "owner",
                 Debtor::Owner,
                 "Parked until the owner resolves a configuration or account block.",
+                false,
             ),
         };
-        return Some(alarm(on, says.into(), owed_by));
+        return Some(if retries {
+            retry_look(on, says.into(), owed_by)
+        } else {
+            alarm(on, says.into(), owed_by)
+        });
     }
 
     if let Some((on, says, seat)) = row.unanswered_order() {
         return Some(alarm(on, says, Debtor::Seat(seat)));
+    }
+
+    if let Some((on, says)) = row.parked_order() {
+        return Some(retry_look(on, says, unit(UNIT, None)));
+    }
+
+    if let Some(pr) = row.main_wait() {
+        return Some(retry_look(
+            "main",
+            format!("Waiting for main to move before retrying PR #{pr}."),
+            unit("lander", None),
+        ));
     }
 
     if let Some(declared) = &lists.declared {
@@ -245,20 +305,21 @@ pub(crate) async fn sync(hub: &dyn Hub, reading: &Reading, row: &Row) -> Result<
         None => Limits::default(),
     };
     let retry = reading.retry_for(hub, &row.task, now).await?;
+    let look = Duration::seconds(reading.wait_look_seconds() as i64);
     let mut lists = Lists {
         retry,
         declared: None,
     };
-    let mut wait = of(row, &lists, &limits, now);
-    // `declared` is branch 7 (right before `unnamed`), so only read
-    // `doc.coordinator.waiting.<task>` when branches 1..6 did not match.
+    let mut wait = of(row, &lists, &limits, look, now);
+    // `declared` is right before `unnamed`, so only read
+    // `doc.coordinator.waiting.<task>` when earlier branches did not match.
     if wait.as_ref().is_some_and(|w| w.on == "unnamed") {
         lists.declared = match waits_for::of(hub, &row.task).await? {
             Some(Ok(waiting)) => Some(waiting),
             Some(Err(_)) | None => None,
         };
         if lists.declared.is_some() {
-            wait = of(row, &lists, &limits, now);
+            wait = of(row, &lists, &limits, look, now);
         }
     }
     match wait {
@@ -312,12 +373,19 @@ mod tests {
         ScriptedClock::at_epoch().now()
     }
 
+    fn look() -> Duration {
+        Duration::seconds(crate::Tuning::default().wait_look_seconds as i64)
+    }
+
     #[test]
     fn ended_task_has_no_wait_record() {
         let mut row = Row::new(&task());
         row.work.ended = true;
         row.awaits = Some(5);
-        assert_eq!(of(&row, &Lists::default(), &Limits::default(), now()), None);
+        assert_eq!(
+            of(&row, &Lists::default(), &Limits::default(), look(), now()),
+            None
+        );
     }
 
     #[test]
@@ -325,7 +393,7 @@ mod tests {
         let row = Row::new(&task());
         let limits = Limits::default();
         let t = now();
-        let wait = of(&row, &Lists::default(), &limits, t).unwrap();
+        let wait = of(&row, &Lists::default(), &limits, look(), t).unwrap();
         assert_eq!(wait.on, "unnamed");
         assert_eq!(wait.then, Then::Alarm);
         assert_eq!(wait.until, limits.until("unnamed", t));
@@ -341,10 +409,11 @@ mod tests {
     #[test]
     fn priority_order_matches_specification() {
         let t = now();
+        let l = look();
         let limits = Limits::default();
         let mut row = Row::new(&task());
 
-        // 7. declared waiting doc
+        // declared waiting doc
         let declared = Waiting {
             task: task(),
             since: "20261218T000000Z".into(),
@@ -355,30 +424,31 @@ mod tests {
             retry: None,
             declared: Some(declared),
         };
-        let w = of(&row, &lists, &limits, t).unwrap();
+        let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "declared");
         assert_eq!(w.owed_by, Debtor::Operator);
         assert_eq!(w.then, Then::Alarm);
 
-        // 5. parked beats declared
+        // parked beats declared; room is Retry with until = now + look
         row.parked = Some(For::Room);
-        let w = of(&row, &lists, &limits, t).unwrap();
+        let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "room");
-        assert_eq!(w.then, Then::Alarm);
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.until, t + l);
 
-        // 4. open question beats parked
+        // open question beats parked
         row.questions.push(crate::question::Question {
             id: "q-0123abcd".into(),
             text: false,
         });
-        let w = of(&row, &lists, &limits, t).unwrap();
+        let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "owner-question");
         assert_eq!(w.owed_by, Debtor::Owner);
         assert_eq!(w.then, Then::Alarm);
 
-        // 3. awaits beats open question
+        // awaits beats open question; state-document is Retry with until = now + look
         row.awaits = Some(42);
-        let w = of(&row, &lists, &limits, t).unwrap();
+        let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "state-document");
         assert_eq!(
             w.owed_by,
@@ -387,9 +457,10 @@ mod tests {
                 host: None
             }
         );
-        assert_eq!(w.then, Then::Alarm);
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.until, t + l);
 
-        // 1. retry list beats everything else
+        // retry list beats everything else
         let retry_at = t + Duration::seconds(120);
         lists.retry = Some(Retry {
             kind: RetryKind::Bind,
@@ -398,11 +469,13 @@ mod tests {
             reason: Some("bridge silent".into()),
             host: Some("host-a".into()),
             unread: false,
+            fault: false,
+            alarm: false,
             not_run: false,
             unanswered: true,
             failing: false,
         });
-        let w = of(&row, &lists, &limits, t).unwrap();
+        let w = of(&row, &lists, &limits, l, t).unwrap();
         assert_eq!(w.on, "bind");
         assert_eq!(w.then, Then::Retry);
         assert_eq!(w.until, retry_at);
@@ -430,13 +503,15 @@ mod tests {
                 reason: None,
                 host: None,
                 unread: false,
+                fault: false,
+                alarm: false,
                 not_run: false,
                 unanswered: true,
                 failing: false,
             }),
             declared: None,
         };
-        let w = of(&row, &lists, &limits, t).unwrap();
+        let w = of(&row, &lists, &limits, look(), t).unwrap();
         assert_eq!(w.on, "hold");
         assert_eq!(w.owed_by, Debtor::Operator);
         assert_eq!(w.then, Then::Alarm);
@@ -471,7 +546,7 @@ mod tests {
                     said: json!({"sender": "worker"}),
                 }),
             };
-            let w = of(&row, &lists, &limits, t).unwrap();
+            let w = of(&row, &lists, &limits, look(), t).unwrap();
             assert_eq!(w.on, "declared");
             assert_eq!(w.owed_by, want);
         }
@@ -480,21 +555,177 @@ mod tests {
     #[test]
     fn all_parked_words_map_to_valid_wait_records() {
         let t = now();
+        let l = look();
         let limits = Limits::default();
-        for word in [
-            For::Room,
-            For::Allowance,
-            For::Hold,
-            For::Pause,
-            For::Family,
-            For::Owner,
+        for (word, want_then) in [
+            (For::Room, Then::Retry),
+            (For::Allowance, Then::Retry),
+            (For::Family, Then::Retry),
+            (For::Hold, Then::Alarm),
+            (For::Pause, Then::Alarm),
+            (For::Owner, Then::Alarm),
         ] {
             let mut row = Row::new(&task());
             row.parked = Some(word);
-            let w = of(&row, &Lists::default(), &limits, t).unwrap();
+            let w = of(&row, &Lists::default(), &limits, l, t).unwrap();
+            assert_eq!(w.then, want_then, "{word:?}");
+            if want_then == Then::Retry {
+                assert_eq!(w.until, t + l, "{word:?}");
+            } else {
+                assert_eq!(w.until, limits.until(&w.on, t), "{word:?}");
+            }
             let value = serde_json::to_value(&w).unwrap();
             hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
         }
+    }
+
+    #[test]
+    fn main_wait_is_retry_with_look_deadline() {
+        let t = now();
+        let l = Duration::seconds(90);
+        let limits = Limits::default();
+        let head = "a".repeat(40);
+        let main = "b".repeat(40);
+        let mut raw = serde_json::to_value(Row::new(&task())).unwrap();
+        raw["review"]["step"] = json!({
+            "task": {"repo": "demo", "issue": 12},
+            "trigger": 1,
+            "head": head,
+            "pr": 40,
+            "choice": {"Err": "waiting"}
+        });
+        raw["review"]["pull"] = json!({
+            "number": 40,
+            "closed": false,
+            "seen": [],
+            "timeline": {
+                "1": {
+                    "head": head,
+                    "issue": 12,
+                    "change": {"Open": {"compared": true, "push": null}}
+                }
+            },
+            "files": {},
+            "risk_high": false
+        });
+        raw["routing"]["land"] = json!({
+            "id": "land-1", "trigger": 1, "visit": 1, "pr": 40, "head": head,
+            "revision": 1, "reason": "ok", "supersedes": null, "request": "req-1",
+            "entry": null, "prior": null, "denied_at": 0, "wrote": [],
+            "status": [0, null],
+            "state": {"Refused": {
+                "repo": "demo", "pr": 40, "issue": 12, "head": head, "seq": 5,
+                "request": "req-1", "failure": "blocked", "kind": "WAIT",
+                "retry": false, "main": main, "line": "main must move", "ids": []
+            }}
+        });
+        let row: Row = serde_json::from_value(raw).unwrap();
+        let w = of(&row, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "main");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.until, t + l);
+        assert_eq!(
+            w.owed_by,
+            Debtor::Unit {
+                name: "lander".into(),
+                host: None,
+            }
+        );
+        let value = serde_json::to_value(&w).unwrap();
+        hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+    }
+
+    #[test]
+    fn parked_sendback_and_review_orders_format_distinct_says() {
+        let t = now();
+        let l = Duration::seconds(90);
+        let limits = Limits::default();
+        let head = "a".repeat(40);
+
+        let make_row = |slot: &str, pr: u64, rule: &str, waits: &str| {
+            let mut raw = serde_json::to_value(Row::new(&task())).unwrap();
+            if pr > 0 {
+                raw["review"]["step"] = json!({
+                    "task": {"repo": "demo", "issue": 12},
+                    "trigger": 1,
+                    "head": head,
+                    "pr": pr,
+                    "choice": {"Err": "waiting"}
+                });
+                raw["review"]["pull"] = json!({
+                    "number": pr,
+                    "closed": false,
+                    "seen": [],
+                    "timeline": {
+                        "1": {
+                            "head": head,
+                            "issue": 12,
+                            "change": {"Open": {"compared": true, "push": null}}
+                        }
+                    },
+                    "files": {},
+                    "risk_high": false
+                });
+            }
+            if rule == "pin-ready-blocked" {
+                raw["routing"]["pin"] = json!({
+                    "at": {"seq": 1},
+                    "head": head,
+                    "text": "blocked",
+                    "branch": "pin/demo",
+                    "turn": "20261220T090000Z-pin",
+                    "binding": 1,
+                    "host": "host-a"
+                });
+            }
+            raw["routing"][slot] = json!({
+                "id": "ord-1",
+                "trigger": 1,
+                "visit": 1,
+                "revision": 1,
+                "supersedes": null,
+                "bind": false,
+                "sent": true,
+                "intent": {
+                    "pr": pr,
+                    "head": head,
+                    "action": "park",
+                    "rule": rule,
+                    "recipient": null,
+                    "reason": "no room",
+                    "waits": waits,
+                    "reviewer": null,
+                    "stamp": null,
+                    "answered": null
+                }
+            });
+            serde_json::from_value::<Row>(raw).unwrap()
+        };
+
+        // Pin-update sendback parked before a PR exists (pr == 0).
+        let pin_room = make_row("sendback", 0, "pin-ready-blocked", "room");
+        let w = of(&pin_room, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "room");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.until, t + l);
+        assert_eq!(w.says, "Waiting for a slot for the author.");
+
+        // Pin-update sendback parked with a PR on allowance.
+        let pin_allowance = make_row("sendback", 40, "pin-ready-blocked", "allowance");
+        let w = of(&pin_allowance, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "allowance");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(
+            w.says,
+            "Waiting for an account allowance for the author on PR #40."
+        );
+
+        // Review parked on room.
+        let rev_room = make_row("review", 40, "ready-review", "room");
+        let w = of(&rev_room, &Lists::default(), &limits, l, t).unwrap();
+        assert_eq!(w.on, "room");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.says, "Waiting for a slot to review PR #40.");
     }
 
     #[test]
@@ -520,5 +751,40 @@ mod tests {
         };
         let value = serde_json::to_value(&wait).unwrap();
         hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+    }
+
+    #[test]
+    fn route_fault_wait_is_operator_owned_and_switches_to_alarm() {
+        let t = now();
+        let limits = Limits::default();
+        let row = Row::new(&task());
+        for (alarm, want) in [(false, Then::Retry), (true, Then::Alarm)] {
+            let lists = Lists {
+                retry: Some(Retry {
+                    kind: RetryKind::Bind,
+                    since: t - Duration::seconds(60),
+                    at: t + Duration::seconds(300),
+                    reason: Some("land reply id mismatch\nextra line".into()),
+                    host: None,
+                    unread: false,
+                    fault: true,
+                    alarm,
+                    not_run: false,
+                    unanswered: false,
+                    failing: false,
+                }),
+                declared: None,
+            };
+            let w = of(&row, &lists, &limits, look(), t).unwrap();
+            assert_eq!(w.on, "fault");
+            assert_eq!(w.owed_by, Debtor::Operator);
+            assert_eq!(w.then, want);
+            assert_eq!(w.since, t - Duration::seconds(60));
+            assert_eq!(w.until, t + Duration::seconds(300));
+            assert!(!w.says.contains('\n'));
+            assert!(w.says.contains("land reply id mismatch"));
+            let value = serde_json::to_value(&w).unwrap();
+            hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+        }
     }
 }

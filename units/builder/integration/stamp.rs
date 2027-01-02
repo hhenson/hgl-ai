@@ -6,6 +6,7 @@
 //! It needs the checkout, so the release recipe (tests.toml) does not run it.
 use futures::StreamExt;
 use hgl_ai_builder::{
+    build::{ARTIFACT_INVENTORY, check_artifacts_total},
     lane::Lane,
     render,
     service::{Builder, Worker},
@@ -372,16 +373,27 @@ async fn runs_from_its_pack(test: &str, unit: &'static str) {
     let row = rig.build("gate", &head).await;
     println!("the record has {} bytes", row.to_string().len());
 
-    // Only what the record names can be fetched.
+    // Only what the record names can be fetched. A cut record names the rest in its inventory.
     let place = OwnedDir::new("area-pack").unwrap();
     let kept = rig.root.join("service/artifacts");
     let kept = kept.join(row["id"].as_str().unwrap());
-    let steps = row["steps"].as_array().unwrap().iter();
-    for path in steps.filter_map(|s| s["artifacts"].as_array()).flatten() {
-        let path = path.as_str().unwrap().strip_prefix("artifacts/").unwrap();
+    let fetch = |path: &str| {
+        let path = path.strip_prefix("artifacts/").unwrap();
         let to = place.path().join(path);
         fs::create_dir_all(to.parent().unwrap()).unwrap();
         fs::copy(kept.join(path), to).unwrap();
+    };
+    if check_artifacts_total(&row["steps"]).unwrap() {
+        fetch(ARTIFACT_INVENTORY);
+        let inventory = fs::read_to_string(place.path().join("@artifacts.txt")).unwrap();
+        for path in inventory.lines() {
+            fetch(path);
+        }
+    } else {
+        let steps = row["steps"].as_array().unwrap().iter();
+        for path in steps.filter_map(|s| s["artifacts"].as_array()).flatten() {
+            fetch(path.as_str().unwrap());
+        }
     }
     let pack = place.path().join("pack");
     fs::rename(&rig.src, rig.root.join("away")).unwrap();

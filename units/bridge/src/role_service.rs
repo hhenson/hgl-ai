@@ -555,6 +555,7 @@ impl Job {
     fn outcome(&self, bus: &Bus, result: &Value) -> Result<TurnOut> {
         // Only the bridge stamps identity, admission, outcome and timing.
         let mut diagnostics = serde_json::Map::new();
+        let mend = self.turn.get("mend").is_some();
         for key in [
             "trigger",
             "actions",
@@ -564,6 +565,9 @@ impl Job {
             "files_changed",
             "runbook",
         ] {
+            if mend && key == "trigger" {
+                continue;
+            }
             if let Some(value) = result["record"].get(key) {
                 diagnostics.insert(key.into(), value.clone());
             }
@@ -571,6 +575,9 @@ impl Job {
         // `ready_refused` goes on as roles states it: whether it fits the end is for the
         // reader to check (evt.bridge.turn.v3).
         for key in ["progress", "note", "ready_refused"] {
+            if mend && key == "note" {
+                continue;
+            }
             if let Some(value) = result["failure"].get(key) {
                 diagnostics.insert(key.into(), value.clone());
             }
@@ -692,8 +699,13 @@ async fn run_command(
 
 fn check_result(job: &Job, handler: &Handler, result: &Value) -> Result<()> {
     let args = [&["--request", "turn.json"], job.flags()].concat();
+    let contract = if job.request.get("mend").is_some() {
+        "cmd.roles.turn.v5"
+    } else {
+        "cmd.roles.turn.v3"
+    };
     handler.bus.check(
-        "cmd.roles.turn.v3",
+        contract,
         &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )
 }

@@ -3746,6 +3746,10 @@ impl Executor for Ssh {
                 {
                     continue;
                 }
+                if name.contains(['\n', '\r']) || dest.to_string_lossy().contains(['\n', '\r']) {
+                    out.leave(name, "has a line break in its name");
+                    continue;
+                }
                 if irregular {
                     out.leave(name, super::NOT_REGULAR);
                     continue;
