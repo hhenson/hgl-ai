@@ -1436,3 +1436,45 @@ fn health_reports_git_one_area_and_schemas_in_both_forms() {
         assert!(stdout.is_empty(), "{args:?}: {stdout}");
     }
 }
+
+#[test]
+fn a_batch_member_may_update_only_its_own_entry_in_a_providers_lib_toml() {
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    let before =
+        "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = []\n";
+    let after = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"tree\"]\n";
+    repo.write("libs/recipe/lib.toml", before);
+    repo.commit();
+    repo.pull_request(
+        21,
+        "main",
+        &[
+            ("units/tree/src/lib.rs", "b\n"),
+            ("libs/recipe/lib.toml", after),
+        ],
+    );
+    repo.pull_request(22, "main", &[("units/cap/src/lib.rs", "b\n")]);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.merge_member(21);
+    repo.merge_member(22);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+
+    // Adding another user's name in a batch member is refused.
+    let bad = "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"cap\"]\n";
+    repo.pull_request(
+        23,
+        "main",
+        &[
+            ("units/tree/src/lib.rs", "c\n"),
+            ("libs/recipe/lib.toml", bad),
+        ],
+    );
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.merge_member(23);
+    assert_output(repo.check("change", &["--base", "main"]), 3, &["one-area"]);
+}

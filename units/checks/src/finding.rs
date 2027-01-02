@@ -30,6 +30,8 @@ pub fn rules(command: &str) -> Option<&'static [&'static str]> {
         ],
         "units" => &[
             "unit-toml",
+            "lib-toml",
+            "library",
             "unknown-contract",
             "unprovided",
             "recipe",

@@ -874,14 +874,21 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
     found
 }
 
-/// The unit or the kit whose Cargo manifest `path` is.
+/// The unit, library, or the kit whose Cargo manifest `path` is.
 fn manifest_target(path: &str) -> Option<&str> {
     let rest = path.strip_suffix("/Cargo.toml")?;
     if rest == "kit" {
         return Some("kit");
     }
-    let unit = rest.strip_prefix("units/")?;
-    (!unit.is_empty() && !unit.contains('/')).then_some(rest)
+    for prefix in ["units/", "libs/"] {
+        if let Some(name) = rest.strip_prefix(prefix)
+            && !name.is_empty()
+            && !name.contains('/')
+        {
+            return Some(rest);
+        }
+    }
+    None
 }
 
 fn target(path: &str) -> Option<&str> {

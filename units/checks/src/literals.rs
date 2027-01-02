@@ -30,7 +30,7 @@ use crate::{
 };
 
 const RULE: &str = "deployment-literal";
-const V3_DIRS: &[&str] = &["contracts/", "kit/", "units/"];
+const V3_DIRS: &[&str] = &["contracts/", "kit/", "libs/", "units/"];
 /// The directories outside those three that v3 keeps. A file at the root is read as well.
 const REPOSITORY: &[&str] = &[
     ".github/",
@@ -723,9 +723,12 @@ pub fn selected(path: &str) -> bool {
     }) {
         return false;
     }
-    // A unit's integration programs are tests of the second tier (#5807).
+    // A unit's or library's integration programs are tests of the second tier (#5807).
     let mut parts = path.split('/').skip(2);
-    if path.starts_with("units/") && parts.next() == Some("integration") && parts.next().is_some() {
+    if (path.starts_with("units/") || path.starts_with("libs/"))
+        && parts.next() == Some("integration")
+        && parts.next().is_some()
+    {
         return false;
     }
     let name = path.rsplit('/').next().unwrap_or("");
@@ -826,11 +829,12 @@ fn rust_text(source: &str) -> (String, Vec<(usize, usize)>, Vec<Span>) {
     (text, lines, strings)
 }
 
-/// Whether `path` is `units/<unit>/integration.toml`.
+/// Whether `path` is `units/<unit>/integration.toml` or `libs/<lib>/integration.toml`.
 fn is_integration_manifest(path: &str) -> bool {
     path.strip_prefix("units/")
+        .or_else(|| path.strip_prefix("libs/"))
         .and_then(|rest| rest.strip_suffix("/integration.toml"))
-        .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// The line of the top-level `repo = "hgl-ai"` of a TOML document. In any other spelling the
