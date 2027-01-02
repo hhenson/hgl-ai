@@ -75,6 +75,36 @@ async fn play(ctx: &Ctx, m: &Message) {
         m.env.kind,
         m.place.seq
     );
+    assert_tasks_covered(ctx).await;
+}
+
+/// Like [`play`], for a delivery after a test advances the clock past an existing
+/// wait's alarm deadline (e.g. a 24h reminder tick). Still verifies every open
+/// task has exactly one `wait.v1` record.
+async fn play_aged(ctx: &Ctx, m: &Message) {
+    assert_eq!(
+        service().handle(ctx, m).await,
+        Handled::Done,
+        "{} {}",
+        m.env.kind,
+        m.place.seq
+    );
+    let open = row::open_items(ctx.hub.as_ref()).await;
+    let waits = hgl_ai_kit::wait::list(ctx.hub.as_ref(), "coordinator", 32)
+        .await
+        .unwrap();
+    assert_eq!(
+        waits.len(),
+        open.len(),
+        "wait records do not cover open items"
+    );
+    for item in &open {
+        assert_eq!(
+            waits.iter().filter(|w| &w.item == item).count(),
+            1,
+            "open item {item:?} has not exactly one wait"
+        );
+    }
 }
 
 async fn inputs(ctx: &Ctx) -> Vec<ReviewDecision> {

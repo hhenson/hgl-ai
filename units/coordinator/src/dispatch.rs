@@ -219,6 +219,33 @@ impl<'a> Handling<'a> {
             })
         })
     }
+
+    /// Refresh `doc.coordinator.wait` for a task whose retry list changed without a
+    /// subsequent `Journal::save`.
+    pub(super) async fn sync_wait(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        self.sync_waits(hub, std::slice::from_ref(task)).await
+    }
+
+    /// Refresh `doc.coordinator.wait` for multiple tasks after a retry list change,
+    /// invalidating the cached retry lists once for the whole batch.
+    pub(super) async fn sync_waits(&self, hub: &dyn Hub, tasks: &[Task]) -> Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        self.reading.invalidate_retries();
+        for task in tasks {
+            let row = match beside::<Journal>(hub, KEY).await? {
+                Some(journal) if journal.row.task == *task => Some(journal.row),
+                _ => beside::<Archive>(hub, &Row::key(task))
+                    .await?
+                    .map(|archive| archive.row),
+            };
+            if let Some(row) = row {
+                crate::waiting::sync(hub, &self.reading, &row).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for Handling<'_> {
@@ -267,9 +294,9 @@ struct ReservedAsk {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Row {
-    task: Task,
-    work: Work,
+pub(crate) struct Row {
+    pub(crate) task: Task,
+    pub(crate) work: Work,
     #[serde(default)]
     review: crate::review::History,
     #[serde(default)]
@@ -305,7 +332,7 @@ struct Row {
     // Due a worker once state has folded the task's document through this
     // EVT place. The wake then tries it again (wake.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    awaits: Option<u64>,
+    pub(crate) awaits: Option<u64>,
     // The refused step whose completion owes this wait another wake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewal: Option<String>,
@@ -315,9 +342,9 @@ struct Row {
     short: Option<Short>,
     // What the last refusal on record says that the task waits for (#3886).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    parked: Option<For>,
+    pub(crate) parked: Option<For>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    repo_full: bool,
+    pub(crate) repo_full: bool,
     // Rules delivery and the independent wake can both see one resume.
     // Save the revision and time with the reservation, before the bind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,7 +415,7 @@ struct Row {
     waits: Box<crate::waits_for::Waits>,
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    questions: Vec<crate::question::Question>,
+    pub(crate) questions: Vec<crate::question::Question>,
     // The first answer to each request for the review of a landed change, by the
     // request's ID (#4638). It outlives the lifetime that it was given in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -624,6 +651,7 @@ impl Journal {
             row.saved = self.row.saved;
             let saved = crate::evidence::save_marked(hub, KEY, rev, value, &self.marked).await?;
             self.reading.saved(rev, saved, row);
+            crate::waiting::sync(hub, &self.reading, &self.row).await?;
             Ok(saved)
         })
     }

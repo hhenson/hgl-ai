@@ -1,0 +1,31 @@
+{
+  "args": [
+    "1G",
+    "--time",
+    "10s",
+    "--soft-time",
+    "1s",
+    "--",
+    "sleep",
+    "2"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "limit": "time",
+      "soft": "1s",
+      "hard_at_ms": -1
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "admitted": true,
+    "waited_ms": 0,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}

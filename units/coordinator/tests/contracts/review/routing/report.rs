@@ -80,7 +80,7 @@ pub(super) async fn check_follow_up(p: &Player, ctx: &Ctx, first_line: &str) {
         p.clock.advance(chrono::Duration::seconds(seconds));
         let tick = follow_up_tick(p, id);
         for _ in 0..2 {
-            play(ctx, &tick).await;
+            play_aged(ctx, &tick).await;
             assert_eq!(reminders(p).len(), count, "{id}");
         }
     }
@@ -940,7 +940,7 @@ async fn an_override_ready_turn_without_notes_resumes_the_work() {
     });
     play(&ctx, &started).await;
     p.clock.advance(chrono::Duration::days(1));
-    play(&ctx, &follow_up_tick(&p, "override")).await;
+    play_aged(&ctx, &follow_up_tick(&p, "override")).await;
     assert!(reminders(&p).is_empty());
 }
 

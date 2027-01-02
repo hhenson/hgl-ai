@@ -39,6 +39,19 @@ async fn a_lander_minimum_raises_the_candidate_after_the_landing_ask() {
     assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
     assert_eq!(decisions(&p, "land").len(), 1);
     assert!(asks(&p).is_empty());
+    let waits = hgl_ai_kit::wait::list(ctx.hub.as_ref(), "coordinator", 32)
+        .await
+        .unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].on, "landing");
+    assert_eq!(
+        waits[0].owed_by,
+        hgl_ai_kit::wait::Debtor::Unit {
+            name: "lander".into(),
+            host: None,
+        }
+    );
+    assert_eq!(waits[0].then, hgl_ai_kit::wait::Then::Alarm);
 
     let mut raised = status(9, MAIN);
     raised.body["minimum_tier"] = json!(3);
@@ -61,6 +74,25 @@ async fn a_lander_minimum_raises_the_candidate_after_the_landing_ask() {
     let assessment = one(&ctx).await.choice.unwrap().assessment;
     assert_eq!(assessment.tier, 3);
     assert!(assessment.review_receipt);
+}
+
+#[tokio::test]
+async fn wait_record_names_the_reviewer_seat_while_review_is_unanswered() {
+    let (p, unit, ctx, ready) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &ready).await;
+    assert_eq!(asks(&p).len(), 1);
+    let waits = hgl_ai_kit::wait::list(ctx.hub.as_ref(), "coordinator", 32)
+        .await
+        .unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].on, "review");
+    assert_eq!(waits[0].then, hgl_ai_kit::wait::Then::Alarm);
+    assert_eq!(
+        waits[0].owed_by,
+        hgl_ai_kit::wait::Debtor::Seat(asks(&p)[0].env.recipient().unwrap())
+    );
+    assert!(answering.findings().is_empty());
 }
 
 fn changed(seq: u64) -> Message {

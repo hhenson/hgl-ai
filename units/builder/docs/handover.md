@@ -1,10 +1,8 @@
 # Start, standby, handover and stop
 
-`serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
-its `up` and answers `health` at once (#5257): while it holds `builder.lock` and ends
-the commands that were left and reads the state, its `starting` check says `reads the
-working copies`, it gives any other request back and takes no event, and its `executor`
-check replaces that once startup finishes and it takes work. It does not wait for tree's
+`serve` holds `builder.lock` in its `root` for as long as it takes work. On an ordinary
+start it ends the commands that were left and claims ownership, then starts its service
+with its `executor` check (never `standby`). It does not wait for tree's
 list of the checkouts, which can take minutes: it gives its sign of life and accepts
 requests meanwhile. The accepted builds stay queued until that list has come, the checkouts
 of ended builds are freed, and the builder has checked the saved ends of tasks (#6569).
@@ -13,12 +11,14 @@ This includes a failed read of the saved end and a place where another process o
 still builds. The builder retries both after `look_retry`. No landing removes a place
 before that list. A list that fails is asked
 for again after `look_retry`. Another
-`serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
-whose `standby` check says so, and touches nothing of the lane. It gives any other
-request back, for the other builder or for itself later, and takes no event. Once the
-other takes no more work, or has ended in any way, the standby takes the lock and starts as
-any `serve` does: it reports `starting` while it ends the commands that were left, and then
-runs the builds that are still queued (#3229). A signal ends a standby at once. A standby
+`serve` with that `root` is a standby (#4090) via the kit's `Service::standby`: it sends
+its `up` and answers `health`, whose `standby` check says so, and touches nothing of the
+lane. It gives any other request back after `[kit] return_after_s`, for the other builder
+or for itself later, and opens no event consumer. Once the other takes no more work, or has
+ended in any way, the standby takes the lock, adds `starting` (`reads the working copies`)
+while it ends the commands that were left and claims ownership, and then opens the service
+so `executor` replaces both under the same `up` ID and runs the builds that are still
+queued (#3229). A signal ends a standby at once. A standby
 reads its waits again as any builder does, with the last good ones for a bad table, but
 shows none on the hub.
 

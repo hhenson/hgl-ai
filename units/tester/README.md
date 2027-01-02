@@ -354,14 +354,14 @@ over, as where a launch record proves nothing, ends with the error.
 
 **In a roll the new tester starts tests while the old one finishes its own**
 (hgl-ai#7288). The old one gives `tester.work` up once all that it still has are runs
-past their preparation. It keeps the file of each such run, `logs.live/<run>` below
+past their preparation. It keeps the file of each such run, `live/<run>` below
 `root`, until the result is sent and the scratch is removed. The new tester:
 
 - counts those runs against the places of the host and shows them in `test resources`.
   With one place the next run waits. With two, another one starts. Which kind of place
   such a run has is not known, so it gets an ordinary one as soon as one is free. A run
   whose steps have ended keeps no place while its result is still to be sent. The old
-  tester notes that end in the file of the run, and the new one looks there each second: the
+  tester notes that end in `live/.done-<run>`, and the new one looks there each second: the
   hub can be away, and a result on it can be of another host that took the run over.
   Without a memory pool no run starts beside one of these, whatever the places. The new
   tester also writes that row from then on;
@@ -393,12 +393,12 @@ Ready from being built again. A start removes the documents of runs that are ove
 - A result that was saved before stands, and `override end` is then refused.
 - If the old tester dies first, the new one ends the run, also where a pass was left on the
   disk. A run that went back to the queue does not start.
-- All testers of a host share one lock for each task, `logs.live/.task-<digest>`, or for the
+- All testers of a host share one lock for each task, `live/.task-<digest>`, or for the
   run where it has no task. A close decision, a new assignment, an end and the save of a result
   take it. A close decision marks the runs as closed before the task. So
   after any of these no step of the run starts and no pass is saved, also once the task is open
   again. A step that waits for the memory of the host is in the way of no end.
-- An end holds the lock `logs.live/.launch-RUN` while it leaves the file `.end-RUN` and writes
+- An end holds the lock `live/.launch-RUN` while it leaves the file `.end-RUN` and writes
   to the hub. Until the hub has answered, no step of the run starts. Where the hub refuses the
   write, the file goes and the run goes on. Where no answer comes, or the new tester dies, the
   file stays. The next step then reads the run and, if that goes on, writes it anew, so that a
@@ -431,8 +431,8 @@ The old tester keeps the lock to its end, as before, where one of these is so:
 - a request for [named programs](#named-programs-for-stack-diagnosis) still runs;
 - on Windows.
 
-Whoever takes work next looks for itself. A tester reads in `logs.live/<run>` whether it can
-work beside each run that goes on, and stays a standby until those that it cannot have ended.
+Whoever takes work next looks for itself. A tester reads in `live/.beside-<run>` whether it can
+work beside each run that goes on (and waits for any pre-kit run still held in `logs.live/`), and stays a standby until those that it cannot have ended.
 A version from before hgl-ai#7288 does not look. It needs `tester.lock` alone, and each newer
 tester holds that, shared, to its own end. So the older one starts nothing until no newer
 tester is left, also after a kill and in a roll back.
@@ -1224,10 +1224,9 @@ progress events, set in `[tester]` on each host. The service checks for edits
 once a second and recalculates when a pending update can be sent.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
-1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
-to 300, default 2) is after how long a request that a standby gave back is given
-again. Standby reads this delay from `[tester]` because it starts following
-rules only after taking the tester lock. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
+1024, default 16) is what a run takes of one build. Standby request return delay
+is configured via `[kit] return_after_s` (and `kit.return_after_s` in rules, default 2 s);
+`standby_return_seconds` (1 to 300, default 2) is kept for host-file compatibility. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
 is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show
 their output, `failed_lines` (1 to 1000, default 40) how many lines each, a quarter of them the last ones, and
 `failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most

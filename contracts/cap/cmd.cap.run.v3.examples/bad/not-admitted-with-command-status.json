@@ -1,0 +1,22 @@
+{
+  "args": [
+    "500G",
+    "--expect",
+    "450G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 125,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 125,
+    "command_status": 0,
+    "admitted": false,
+    "waited_ms": 0,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}

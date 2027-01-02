@@ -280,11 +280,14 @@ impl Lander {
             if let Some((item, why)) = why {
                 tracing::info!(repo = %ask.repo, pr = ask.pr, %why, "left out of the train");
                 let line = format!("left out of the train that formed just now: {why}");
-                let standing = &mut group.judged(ask)?.standing;
-                standing.replace(item, why);
-                standing.replace(9, on(9, line));
+                let judged = group.judged(ask)?;
+                if let Some(view) = &found.view {
+                    judged.through = judged.through.max(view.newest());
+                }
+                judged.standing.replace(item, why);
+                judged.standing.replace(9, on(9, line));
                 // It was of the change before, and a moved head leaves no event here.
-                standing.minimum = None;
+                judged.standing.minimum = None;
                 found.left = true;
             }
             all.push(found);

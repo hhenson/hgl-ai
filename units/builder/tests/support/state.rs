@@ -37,6 +37,8 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     // A drained contract worker needs no child launcher or Linux cap probe.
     let mut lane = Lane::for_shell(cfg).await.unwrap();
     // For `settle`: a former start left this command, and nothing proves that it ended.
+    let former = root.join("former");
+    fs::create_dir_all(&former).unwrap();
     let left = Record {
         nonce: "0f6b1c2d3e4a59687788990a1b2c3d4e".into(),
         what: "step".into(),
@@ -45,7 +47,7 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             sid: Some(std::process::id()),
             leader: Some(1),
         },
-        roots: vec![root.join("former").display().to_string()],
+        roots: vec![former.display().to_string()],
         boot: None,
         slice: None,
     };
@@ -67,6 +69,11 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
         .await
         .unwrap();
     let (examples, _) = c.examples("req.builder.run.v2").unwrap();
+    let test_slots: std::collections::BTreeMap<String, u32> = examples
+        .iter()
+        .filter_map(|e| e.value["body"]["repo"].as_str())
+        .map(|repo| (repo.to_owned(), 1))
+        .collect();
     let request = |id: &str| {
         examples
             .iter()
@@ -159,7 +166,9 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             .unwrap();
     }
     program(hub, root, c).await;
-    Worker::new(lane).with_admin(Arc::new(Played::new()))
+    Worker::new(lane)
+        .with_admin(Arc::new(Played::new()))
+        .with_test_slots(test_slots)
 }
 
 /// The program that the pieces of `req.builder.program` are asked of.
