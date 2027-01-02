@@ -29,7 +29,10 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 
 1. A unit writes one version of each event and document, and accepts at most two of a
    request, command or override. No version is chosen by content.
-2. A new version stands alone: no `$ref` to another version of its own id.
+2. A new version stands alone: no `$ref` to another version of its own id, and it has every
+   way, kind and field still in use of all the versions that it replaces, not of the last one
+   alone. A version with the new way alone keeps the older ones in use for good, since the way
+   then picks the version.
 3. A change-over is four landings, each alone:
    1. Contracts add `v<N+1>`, with its own examples.
    2. Every reader takes `v<N>` and `v<N+1>`.
@@ -42,8 +45,12 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
 4. The next contracts change deletes `v<N>`. Across all `unit.toml` an id never has more
    than two versions named.
 
-Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line. One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
+Contracts older than this rule may break 1, 2 and 4. The next version of such an id meets 2
+when it is published, and replaces all the older ones. The units meet 1 and 4 at the end of
+its change-over, when each reader has dropped all of those. Where more than two versions would
+be named on the way there, that id first needs a ruling of its own, stated here.
+
+One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
 `evt.watcher.stall`, and no other id, may stand in four versions, v2, v4, v6 and v9, until
 the hub holds none of the first three. That day is 14 days, the age of the stream `EVT`, after
 the watcher that writes v9 alone is installed. hgl-ai#8518 records the date, deletes the old
@@ -1628,10 +1635,14 @@ order below.
 **Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
 version rule. Each step is installed before the next one lands.
 
-1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6, which the
-   hub still holds. They land in this order, so that no fifth version is ever named:
-   1. The notifier (hgl-ai#8415), the only unit that names v8, takes v9 in its place.
-   2. State (hgl-ai#8426) adds v9. It goes there from v6 and names neither v7 nor v8.
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6 for
+   replay of what the hub still holds. State already moved to v2, v4, v6 and v9 in
+   hgl-ai#8426. The notifier still reads v2, v4, v6 and v8 and refuses v9. That leaves five
+   versions across the manifests. To recover within the four-version limit:
+   - Keep State on v2, v4, v6 and v9.
+   - The notifier (hgl-ai#8415) replaces v8 with v9, applies the v9 reader checks and uses
+     the v9 examples for its tests, restoring v2, v4, v6 and v9 across all `unit.toml`.
+   Both v9 readers must be installed before the watcher provides or writes v9 in step 2.
 2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
    its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
    and v6. A kind whose own rollout is not done is not reported yet.
