@@ -565,6 +565,339 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
     );
 }
 
+/// A running gate on `doc.state.pr` (`waits.on == "gate"`) keeps a `ready_stalled`
+/// (`on == "landing"`) alarm active across `watch` ticks and clears it when the gate ends
+/// or the PR turns draft.
+#[tokio::test]
+async fn pr_gate_wait_keeps_landing_ready_stalled_active_and_clears_on_resolution() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let gate_wait = json!({ "on": "gate", "since": "20261218T203000Z" });
+    fleet
+        .set_state_doc(
+            pr_key,
+            pr_doc("hgl-ai", 2410, head, Some(gate_wait.clone())),
+        )
+        .await;
+    let mut up = fleet.start().await;
+    let mut landing = stall_example("ready-stalled-landing");
+
+    fleet.inject_stall(&landing);
+    let first = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        first.title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(
+        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
+        Handled::Done
+    );
+    fleet
+        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
+        .await;
+
+    // Early watch tick must keep the running-gate alarm active rather than clearing it.
+    fleet.after(300);
+    fleet.stall_tick("tick-gate-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-gate-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
+
+    // Due watch tick at t = 1h confirms the running gate is still open and re-notifies.
+    fleet.after(3300);
+    fleet.stall_tick("tick-gate-2", "watch", 2, 300).await;
+    let repush = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        repush.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-gate-2").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-gate-2", &stall::key(&landing["body"]));
+    fleet.settled(&rem_id, "sent", "").await;
+
+    // Turning the PR draft resolves the alarm cleanly with no extra push.
+    let mut draft_pr = pr_doc("hgl-ai", 2410, head, Some(gate_wait.clone()));
+    draft_pr["draft"] = json!(true);
+    assert!(schema::accepts("doc.state.pr.v1", &draft_pr));
+    fleet.set_state_doc(pr_key, draft_pr).await;
+    fleet.after(300);
+    fleet.stall_tick("tick-gate-3", "watch", 3, 300).await;
+    assert_eq!(handled(&mut up, "tick-gate-3").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+
+    // Re-entering a non-draft gate wait alerts again and clears once `waits` leaves gate/landing.
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, Some(gate_wait)))
+        .await;
+    landing["env"]["id"] = json!("coord-ready-stalled-gate-again");
+    fleet.inject_stall(&landing);
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        handled(&mut up, "coord-ready-stalled-gate-again").await,
+        Handled::Done
+    );
+    fleet
+        .set_state_doc(
+            pr_key,
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "review", "since": "20261218T203000Z" })),
+            ),
+        )
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-gate-4", "watch", 4, 300).await;
+    assert_eq!(handled(&mut up, "tick-gate-4").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+}
+
+/// Task-backed `gate` and `review` waits (`doc.state.task` `open_waits` and legacy `waits`)
+/// keep `ready_stalled` active across `watch` ticks even when `doc.state.pr` shows another
+/// wait or an older `since`, and clear once the task wait ends or the task lands.
+#[tokio::test]
+async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let task_key = "doc.state.task.hgl-ai.42";
+    let make_task = |open_waits: Option<Value>, waits: Option<Value>, landed: bool| {
+        let mut t = task_doc(42, landed);
+        t["pr"] = json!({ "number": 2410, "head": head });
+        if let Some(open_waits) = open_waits {
+            t["open_waits"] = open_waits;
+        }
+        if let Some(waits) = waits {
+            t["waits"] = waits;
+        }
+        assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
+        t
+    };
+
+    // Part A: `open_waits` carries both `review` and `gate` while `doc.state.pr` shows an
+    // older `review` wait and omits `task` (resolved via `doc.state.task.hgl-ai.*`).
+    let pr_old_review = pr_doc(
+        "hgl-ai",
+        2410,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    fleet.set_state_doc(pr_key, pr_old_review.clone()).await;
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                Some(json!([
+                    { "on": "review", "since": "20261218T200000Z" },
+                    { "on": "gate", "since": "20261218T203000Z" }
+                ])),
+                None,
+                false,
+            ),
+        )
+        .await;
+    let mut up = fleet.start().await;
+
+    let mut landing = stall_example("ready-stalled-landing");
+    fleet.inject_stall(&landing);
+    let first = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        first.title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(
+        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
+        Handled::Done
+    );
+    fleet
+        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
+        .await;
+
+    // Early tick keeps it active; due tick at t = 1h re-notifies.
+    fleet.after(300);
+    fleet.stall_tick("tick-task-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-task-1").await, Handled::Done);
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
+    fleet.after(3300);
+    fleet.stall_tick("tick-task-2", "watch", 2, 300).await;
+    let repush = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        repush.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-task-2").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-task-2", &stall::key(&landing["body"]));
+    fleet.settled(&rem_id, "sent", "").await;
+
+    // Removing the gate wait from `task.open_waits` clears the landing alarm cleanly.
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                Some(json!([{ "on": "review", "since": "20261218T200000Z" }])),
+                None,
+                false,
+            ),
+        )
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-task-3", "watch", 3, 300).await;
+    assert_eq!(handled(&mut up, "tick-task-3").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+
+    // Part B: task-backed `review` wait with newer `since` than `pr.waits` (with `pr.task`
+    // link set) stays active, re-notifies, and clears once `open_waits` empties even if
+    // `pr.waits` still shows `review`.
+    let mut pr_linked = pr_old_review;
+    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
+    fleet.set_state_doc(pr_key, pr_linked.clone()).await;
+
+    let review = stall_example("ready-stalled");
+    fleet.inject_stall(&review);
+    let first_review = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        first_review.title,
+        "stall: hgl-ai#2410 waiting on review since 20261218T200000Z"
+    );
+    assert_eq!(
+        handled(&mut up, "coord-ready-stalled-5d1c0a9e").await,
+        Handled::Done
+    );
+    fleet
+        .settled("coord-ready-stalled-5d1c0a9e", "sent", "")
+        .await;
+
+    fleet.after(300);
+    fleet.stall_tick("tick-task-4", "watch", 4, 300).await;
+    assert_eq!(handled(&mut up, "tick-task-4").await, Handled::Done);
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
+    fleet.after(3300);
+    fleet.stall_tick("tick-task-5", "watch", 5, 300).await;
+    let repush_review = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        repush_review.title,
+        "stall still open: hgl-ai#2410 waiting on review since 20261218T200000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-task-5").await, Handled::Done);
+    let rem_review = stall::reminder_id("tick-task-5", &stall::key(&review["body"]));
+    fleet.settled(&rem_review, "sent", "").await;
+
+    // Emptying `open_waits` clears the review alarm even while `pr.waits` still shows review.
+    fleet
+        .set_state_doc(task_key, make_task(Some(json!([])), None, false))
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-task-6", "watch", 6, 300).await;
+    assert_eq!(handled(&mut up, "tick-task-6").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+
+    // Part C: legacy task without `open_waits` using `task.waits` (`on == "gate"`) while
+    // `pr.waits` shows `review` stays active, re-notifies, and clears once the task lands.
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                None,
+                Some(json!({ "on": "gate", "since": "20261218T210000Z" })),
+                false,
+            ),
+        )
+        .await;
+    landing["env"]["id"] = json!("coord-ready-stalled-legacy-task-gate");
+    landing["body"]["since"] = json!("20261218T210000Z");
+    fleet.inject_stall(&landing);
+    let first_legacy = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        first_legacy.title,
+        "stall: hgl-ai#2410 waiting on landing since 20261218T210000Z"
+    );
+    assert_eq!(
+        handled(&mut up, "coord-ready-stalled-legacy-task-gate").await,
+        Handled::Done
+    );
+    fleet
+        .settled("coord-ready-stalled-legacy-task-gate", "sent", "")
+        .await;
+
+    fleet.after(300);
+    fleet.stall_tick("tick-task-7", "watch", 7, 300).await;
+    assert_eq!(handled(&mut up, "tick-task-7").await, Handled::Done);
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
+    fleet.after(3300);
+    fleet.stall_tick("tick-task-8", "watch", 8, 300).await;
+    let repush_legacy = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        repush_legacy.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T210000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-task-8").await, Handled::Done);
+    let rem_legacy = stall::reminder_id("tick-task-8", &stall::key(&landing["body"]));
+    fleet.settled(&rem_legacy, "sent", "").await;
+
+    // Once the task is landed, watcher ignores it and the task-backed landing alarm clears.
+    fleet
+        .set_state_doc(
+            task_key,
+            make_task(
+                None,
+                Some(json!({ "on": "gate", "since": "20261218T210000Z" })),
+                true,
+            ),
+        )
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-task-9", "watch", 9, 300).await;
+    assert_eq!(handled(&mut up, "tick-task-9").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (Level::Ok, "no active stall".into())
+    );
+}
+
 /// Gate `not_run_wait` reconciles current platform ids and title from `doc.state.pr`,
 /// keeps detail intact on suppressed subsets, clears when all named work settles (even if
 /// unrelated work remains on the same `main`), and build/run keys distinguish `since`.

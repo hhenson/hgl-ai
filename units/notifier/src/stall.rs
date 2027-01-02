@@ -1041,6 +1041,79 @@ pub async fn check_state(
     .await
 }
 
+/// The open wait on `on`, matching `watcher`'s `check_ready_stalled`: `task.open_waits`
+/// lists every current wait (empty means none), while a legacy task without `open_waits`
+/// falls back to the summaries `task.waits` and `pr.waits`.
+fn open_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
+    let is_on = |wait: &&Value| wait["on"] == on;
+    match task["open_waits"].as_array() {
+        Some(open) => open.iter().find(is_on),
+        None => [&task["waits"], &pr["waits"]].into_iter().find(is_on),
+    }
+}
+
+/// Active `ready_stalled` wait backing `on` (`"review"` or `"landing"`), matching
+/// `watcher`'s `check_ready_stalled` precedence between `doc.state.task` and `doc.state.pr`.
+fn ready_wait<'a>(pr: &'a Value, task: &'a Value, on: &str) -> Option<&'a Value> {
+    let gate = open_wait(pr, task, "gate");
+    match on {
+        "review" => gate
+            .is_none()
+            .then(|| open_wait(pr, task, "review"))
+            .flatten(),
+        "landing" => {
+            let pr_landing = matches!(pr["waits"]["on"].as_str(), Some("landing" | "gate"))
+                .then_some(&pr["waits"]);
+            if task["open_waits"].is_array() {
+                gate.or(pr_landing)
+            } else {
+                pr_landing.or(gate)
+            }
+        }
+        other => (pr["waits"]["on"].as_str() == Some(other)).then_some(&pr["waits"]),
+    }
+}
+
+fn task_matches_pr(task: &Value, repo: &str, number: u64, head: &str, issue: Option<u64>) -> bool {
+    task["closed_at"].is_null()
+        && task["landed"].is_null()
+        && task["repo"].as_str() == Some(repo)
+        && task["pr"]["number"].as_u64() == Some(number)
+        && task["pr"]["head"].as_str() == Some(head)
+        && issue.is_none_or(|i| task["issue"].as_u64() == Some(i))
+}
+
+async fn pr_task(hub: &dyn Hub, pr: &Value, head: &str) -> hub::Result<Option<Value>> {
+    let (Some(repo), Some(number)) = (pr["repo"].as_str(), pr["number"].as_u64()) else {
+        return Ok(None);
+    };
+    let Ok(repo_key) = key_token(repo) else {
+        return Ok(None);
+    };
+    if let Some(issue) = pr["task"]["issue"].as_u64() {
+        let key = format!("doc.state.task.{repo_key}.{issue}");
+        let Some(doc) = hub.doc_get(&key).await? else {
+            return Ok(None);
+        };
+        return Ok(
+            task_matches_pr(&doc.value, repo, number, head, Some(issue)).then_some(doc.value)
+        );
+    }
+    let prefix = format!("doc.state.task.{repo_key}.");
+    let mut keys = hub.doc_keys(&prefix).await?;
+    keys.sort();
+    let mut matched = None;
+    for key in keys {
+        let Some(doc) = hub.doc_get(&key).await? else {
+            continue;
+        };
+        if task_matches_pr(&doc.value, repo, number, head, None) {
+            matched = Some(doc.value);
+        }
+    }
+    Ok(matched)
+}
+
 /// Check current `doc.state.*` evidence for a stall target (used for both active ledger
 /// entries and queued reminders reconciled independently of `doc.notifier.stalls`).
 pub async fn check_target(
@@ -1069,14 +1142,18 @@ pub async fn check_target(
         StateTarget::PrReady {
             head, on, since, ..
         } => {
-            let same_since = since.is_empty() || v["waits"]["since"].as_str() == Some(since);
-            if v["head"].as_str() == Some(head.as_str())
-                && v["waits"]["on"].as_str() == Some(on.as_str())
-                && same_since
-            {
-                active_plain()
-            } else {
+            if v["head"].as_str() != Some(head.as_str()) || v["draft"].as_bool() == Some(true) {
                 StateCheck::Resolved
+            } else {
+                let task = pr_task(hub, v, head).await?;
+                let task = task.as_ref().unwrap_or(&Value::Null);
+                let same_since =
+                    |w: &Value| since.is_empty() || w["since"].as_str() == Some(since.as_str());
+                if ready_wait(v, task, on).is_some_and(same_since) {
+                    active_plain()
+                } else {
+                    StateCheck::Resolved
+                }
             }
         }
         StateTarget::PrGate {
@@ -2432,5 +2509,88 @@ mod tests {
         assert!(bytes(&ledger) <= 2500);
         assert!(ledger.active.contains_key("k-00"));
         assert!(ledger.dropped > 0);
+    }
+
+    #[test]
+    fn ready_wait_matches_watcher_pr_and_task_precedence() {
+        let none = Value::Null;
+        let pr_gate = json!({ "waits": { "on": "gate", "since": "20261220T115000Z" } });
+        let pr_review = json!({ "waits": { "on": "review", "since": "20261220T110000Z" } });
+        let pr_landing = json!({ "waits": { "on": "landing", "since": "20261220T113000Z" } });
+        let pr_none = json!({});
+
+        // Running PR gate backs a `landing` ready_stalled alarm and suppresses `review`.
+        assert_eq!(
+            ready_wait(&pr_gate, &none, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
+        assert_eq!(ready_wait(&pr_gate, &none, "review"), None);
+
+        // Task `open_waits` gate takes precedence over PR gate/review, and suppresses review.
+        let task_open_both = json!({
+            "open_waits": [
+                { "on": "review", "since": "20261220T120000Z" },
+                { "on": "gate", "since": "20261220T115900Z" }
+            ]
+        });
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_both, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115900Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_review, &task_open_both, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115900Z")
+        );
+        assert_eq!(ready_wait(&pr_review, &task_open_both, "review"), None);
+
+        // Task `open_waits` review uses its own `since` once the gate clears.
+        let task_open_review = json!({
+            "open_waits": [{ "on": "review", "since": "20261220T120000Z" }]
+        });
+        assert_eq!(
+            ready_wait(&pr_review, &task_open_review, "review").and_then(|w| w["since"].as_str()),
+            Some("20261220T120000Z")
+        );
+        assert_eq!(ready_wait(&pr_review, &task_open_review, "landing"), None);
+
+        // Empty `open_waits` clears review even when PR/task summaries name it, while PR
+        // landing/gate still counts for `landing`.
+        let task_open_empty = json!({
+            "waits": { "on": "review", "since": "20261220T110000Z" },
+            "open_waits": []
+        });
+        assert_eq!(ready_wait(&pr_review, &task_open_empty, "review"), None);
+        assert_eq!(
+            ready_wait(&pr_landing, &task_open_empty, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T113000Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_gate, &task_open_empty, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
+
+        // Legacy task without `open_waits`: task summary backs gate/review, PR gate takes
+        // precedence over task gate, and unrelated task wait does not hide PR review.
+        let task_legacy_gate = json!({ "waits": { "on": "gate", "since": "20261220T121000Z" } });
+        let task_legacy_review =
+            json!({ "waits": { "on": "review", "since": "20261220T110500Z" } });
+        let task_legacy_build = json!({ "waits": { "on": "build", "since": "20261220T111000Z" } });
+        assert_eq!(
+            ready_wait(&pr_review, &task_legacy_gate, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T121000Z")
+        );
+        assert_eq!(ready_wait(&pr_review, &task_legacy_gate, "review"), None);
+        assert_eq!(
+            ready_wait(&pr_gate, &task_legacy_gate, "landing").and_then(|w| w["since"].as_str()),
+            Some("20261220T115000Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_none, &task_legacy_review, "review").and_then(|w| w["since"].as_str()),
+            Some("20261220T110500Z")
+        );
+        assert_eq!(
+            ready_wait(&pr_review, &task_legacy_build, "review").and_then(|w| w["since"].as_str()),
+            Some("20261220T110000Z")
+        );
     }
 }
