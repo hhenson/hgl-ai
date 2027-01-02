@@ -642,6 +642,7 @@ impl Lander {
                     || g.members[..] != ready[..candidates.len()]
                     || plans.last().is_none_or(|p| p.platforms != g.platforms)
             });
+        let mut listed = recheck::Listed::of(s);
         if unsaved {
             // No member counts as started that is judged again for it.
             lane.started.clear();
@@ -654,6 +655,7 @@ impl Lander {
                 reviews: &mut reviews,
                 order: &order,
                 queued: &queued,
+                listed: &mut listed,
             };
             if let Some(news) = self.recheck_group(lane, r, s, group).await? {
                 // These were planned on a tip that is gone.
@@ -922,6 +924,8 @@ impl Lander {
                 if current != (batch, lane.flow_destination)
                     || self.check_train_enabled(&lane.repo, batch).is_err()
                     || (active.is_none() && settings.recipe_limits(&lane.repo) != limits)
+                    // A label of a member can keep this gate from starting by now.
+                    || (replacing && gate.is_some() && recheck::Listed::of(&settings) != listed)
                 {
                     enabled = Err(anyhow::anyhow!("train admission changed"));
                 }

@@ -20,6 +20,9 @@ mod mounted;
 mod pins;
 #[path = "tests/reload.rs"]
 mod reload;
+#[cfg(target_os = "linux")]
+#[path = "tests/swept.rs"]
+mod swept;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -62,6 +65,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         remove_hosts: vec![],
         deploy_agents: vec![],
         remove_deploy_agents: vec![],
+        sweep: None,
     };
     let paths = Paths::open(&p)?;
     Ok((dir, p, paths, nats_server(true).unwrap()))
@@ -538,6 +542,8 @@ struct FixtureManager {
     starts: std::cell::Cell<usize>,
     reloads: std::cell::Cell<usize>,
     interrupt: std::cell::Cell<bool>,
+    /// How often the sweep was started.
+    sweeps: std::cell::Cell<usize>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
     /// The bytes free on the store's disk, where a test states them.
@@ -555,6 +561,7 @@ impl FixtureManager {
             starts: Default::default(),
             reloads: Default::default(),
             interrupt: Default::default(),
+            sweeps: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
             free: Default::default(),
@@ -628,7 +635,7 @@ impl Manager for FixtureManager {
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {
-            for role in services() {
+            for role in services().filter(|role| *role != sweep::ROLE) {
                 ensure!(paths.unit(role).is_file(), "missing unit");
             }
         }
@@ -649,6 +656,8 @@ impl Manager for FixtureManager {
         match args {
             ["daemon-reload"] => ensure!(!self.interrupt.replace(false), "interrupted"),
             ["enable", SERVICE] => self.enabled.set(true),
+            ["enable", sweep::SERVICE] => {}
+            ["start", "--no-block", sweep::SERVICE] => self.sweeps.set(self.sweeps.get() + 1),
             ["is-enabled", SERVICE] if self.enabled.get() => return Ok("enabled".into()),
             ["start" | "restart", SERVICE] => {
                 let paths = Paths::open(&self.profile)?;
@@ -1023,11 +1032,17 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     assert!(intent.exists() && key.exists());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    // The installer that began the removal knew no sweep.
+    let unit = paths.unit(sweep::ROLE);
+    fs::remove_file(&unit)?;
+    p.sweep = Some(sweep::Settings::of(Some("marker_hours = 48"))?);
     run(&p, &manager, Mode::RecoverRemoval).await?;
+    assert!(!unit.exists() && !paths.root.join(sweep::FILE).exists());
     assert!(!intent.exists() && !key.exists());
     assert!(req.consumer_info("req_bridge~two").await.is_err());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 1);
     run(&p, &manager, Mode::Apply).await?;
+    assert!(unit.exists() && paths.root.join(sweep::FILE).exists());
     assert_eq!(manager.starts.get(), 2);
     Ok(())
 }
@@ -1284,6 +1299,7 @@ async fn running_services_stay_only_if_nothing_needs_a_stop() -> Result<()> {
     let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
     assert_eq!(generation, hub::checked_name(&conf)?);
     found.account = p.account.clone();
+    assert_eq!(found.sweep.take(), Some(Default::default()));
     assert_eq!(toml::to_string(&found)?, toml::to_string(&p)?);
     assert!(profile(dir.path()).is_err());
 

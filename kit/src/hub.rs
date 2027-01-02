@@ -230,6 +230,9 @@ pub struct Envelope {
     /// has a copy of its own at the hub, which stores one pass once. Never sent.
     #[serde(skip)]
     pub(crate) moves: u32,
+    /// Of a passed copy: when the hub took the original. Set by the service, never sent.
+    #[serde(skip)]
+    original: OriginalTime,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -246,6 +249,17 @@ pub struct Envelope {
     pub reply: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Reader metadata, as the time in a [`Place`]: an envelope with it is the same as the one
+/// without, which the hub holds.
+#[derive(Debug, Clone, Copy, Default)]
+struct OriginalTime(Option<Time>);
+
+impl PartialEq for OriginalTime {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What a message is about: a repository, an issue or pull request, a head; for a
@@ -649,16 +663,19 @@ impl ReplyWrite {
 impl ReplyTarget {
     /// Whether [`Hub::answer_once`] leaves the reply that is there, to the request `seq`,
     /// stored `at`, and bound to `binding`. Where an older program wrote no sequence on
-    /// either side, only the times are there to go by: an untagged reply to a different
-    /// binding never answers this request, and one since this record was stored does.
+    /// either side, only the times are there to go by: any reply stored since this delivery
+    /// stays (it may belong to a newer record with another body), and an untagged reply
+    /// stored between the original record and a later pass stays only when its binding
+    /// matches this request.
     fn answered_by(&self, seq: Option<u64>, at: Option<Time>, binding: Option<&str>) -> bool {
         match (self.origin, seq) {
             (Some(own), Some(seq)) => seq >= own,
-            (_, None) if binding != Some(self.binding.as_str()) => false,
-            _ => self
-                .origin_accepted_at
-                .or(self.place.accepted_at)
-                .is_some_and(|own| at >= Some(own)),
+            _ => {
+                self.place.accepted_at.is_some_and(|own| at >= Some(own))
+                    || (seq.is_none()
+                        && binding == Some(self.binding.as_str())
+                        && self.origin_accepted_at.is_some_and(|own| at >= Some(own)))
+            }
         }
     }
 
@@ -778,6 +795,25 @@ impl Message {
     /// Decoding wire bytes with a bare [`Place::new`] gives `None`.
     pub fn accepted_at(&self) -> Option<Time> {
         self.place.accepted_at
+    }
+
+    /// When the hub took the request as its asker sent it. Of a copy that the kit passed
+    /// to this host that is the time of the original, and [`Self::accepted_at`] the later
+    /// one of the copy; of any other record the two are the same. `None` for a copy whose
+    /// original's time was not kept: of a request that only reads, or passed by an earlier
+    /// kit or on a choice that an earlier kit wrote.
+    pub fn original_accepted_at(&self) -> Option<Time> {
+        match self.env.original.0 {
+            None if !self.env.passed => self.accepted_at(),
+            original => original,
+        }
+    }
+
+    /// Attach the time of the original to a copy, as the service does
+    /// ([`Self::original_accepted_at`]).
+    pub fn with_original_accepted_at(mut self, time: Time) -> Self {
+        self.env.original = OriginalTime(Some(time));
+        self
     }
 
     /// Derive the subject and envelope from the same destination on both hubs.
@@ -1104,6 +1140,7 @@ impl Draft {
             origin: None,
             origin_accepted_at: None,
             moves: 0,
+            original: OriginalTime::default(),
             until: None,
             reply: None,
             extra: Map::new(),
@@ -2312,24 +2349,28 @@ mod tests {
         let mut passed = original.to_host("host-a").unwrap();
         let t_pass = t0 + chrono::Duration::seconds(300);
         passed.place = Place::new("REQ", 2).with_accepted_at(t_pass);
-        let saved = serde_json::to_value(passed.reply_target().unwrap()).unwrap();
+        let target = passed.reply_target().unwrap();
+        let saved = serde_json::to_value(&target).unwrap();
         let saved: ReplyTarget = serde_json::from_value(saved).unwrap();
         let wire = Message::decode(&passed.encode(), passed.place.clone()).unwrap();
         assert_eq!(saved.binding, binding(&original));
         assert_eq!(saved.place, passed.place);
         assert_eq!(saved.origin, Some(original.place.seq));
         assert_eq!(saved.origin_accepted_at, Some(t0));
-        // An untagged reply stored after the original record (t=1) still counts as an
-        // answer to this pass even though the pass copy was stored later (t=300), only
-        // when its binding matches this request.
+        // An untagged reply stored between the original record (t=0) and a later pass
+        // (t=300) counts only when its binding matches; one stored at or after the
+        // delivery itself stays even with another binding (it may answer a newer record).
         let t_reply = t0 + chrono::Duration::seconds(1);
-        assert!(saved.answered_by(None, Some(t_reply), Some(&saved.binding)));
-        assert!(!saved.answered_by(None, Some(t_reply), Some("other")));
-        assert!(!saved.answered_by(None, Some(t_reply), None));
-        assert!(!saved.answered_by(
+        let t_after = t_pass + chrono::Duration::seconds(1);
+        assert!(target.answered_by(None, Some(t_reply), Some(&target.binding)));
+        assert!(!target.answered_by(None, Some(t_reply), Some("other")));
+        assert!(!target.answered_by(None, Some(t_reply), None));
+        assert!(target.answered_by(None, Some(t_after), Some("other")));
+        assert!(target.answered_by(None, Some(t_after), None));
+        assert!(!target.answered_by(
             None,
             Some(t0 - chrono::Duration::seconds(1)),
-            Some(&saved.binding)
+            Some(&target.binding)
         ));
         // An older program passes no sequence: that of the copy is not the asker's.
         passed.env.origin = None;
@@ -2521,6 +2562,11 @@ mod tests {
         assert_eq!(m.env.about.as_ref().unwrap().extra["later"], 1);
         let again = Message::decode(&m.encode(), Place::new(EVENTS, 4)).unwrap();
         assert_eq!(again, m);
+        // The hub knows its own record by it, and nothing of the time is sent.
+        let timed = m.clone().with_original_accepted_at(Time::UNIX_EPOCH);
+        assert_eq!(timed.original_accepted_at(), Some(Time::UNIX_EPOCH));
+        assert_eq!(timed, m);
+        assert_eq!(timed.encode(), m.encode());
         assert!(m.to_json()["env"]["time"] == "20261218T000000Z");
         assert!(Message::decode(b"{\"env\":{}}", Place::new(EVENTS, 1)).is_err());
         let mut three = m.to_json();
