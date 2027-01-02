@@ -1878,6 +1878,20 @@ mod tests {
         }
     }
 
+    fn record_clean(memory: &mut Memory, prep: &Prepared, rendered: &RenderedMaterial) {
+        memory.record_clean_pass(
+            &prep.open_updated_map(),
+            &prep.cold_rest,
+            &prep.bundle_members_set(),
+            &prep.open_bundles,
+            &rendered.shown_in_full,
+            &rendered.shown_closed_bundles,
+            &TurnWrites::default(),
+            &BTreeMap::new(),
+            prep.as_of.as_deref(),
+        );
+    }
+
     #[tokio::test]
     async fn mechanical_actions_respect_safety_guards_and_versioned_write_keys() {
         let mut backend = FakeBackend::new();
@@ -2160,17 +2174,7 @@ mod tests {
             rendered.shown_closed_bundles.get(&30).map(String::as_str),
             Some("20270102T050000Z")
         );
-        memory.record_clean_pass(
-            &prep.open_updated_map(),
-            &prep.cold_rest,
-            &prep.bundle_members_set(),
-            &prep.open_bundles,
-            &rendered.shown_in_full,
-            &rendered.shown_closed_bundles,
-            &TurnWrites::default(),
-            &BTreeMap::new(),
-            prep.as_of.as_deref(),
-        );
+        record_clean(&mut memory, &prep, &rendered);
         // Simulate #25 already seen at its current updated_at.
         memory.seen.insert(
             25,
@@ -2273,17 +2277,7 @@ mod tests {
         assert!(tight.accepts(PromptSize::of(&rendered.text)));
         assert!(!rendered.shown_in_full.contains(&201));
 
-        memory.record_clean_pass(
-            &prep.open_updated_map(),
-            &prep.cold_rest,
-            &prep.bundle_members_set(),
-            &prep.open_bundles,
-            &rendered.shown_in_full,
-            &rendered.shown_closed_bundles,
-            &TurnWrites::default(),
-            &BTreeMap::new(),
-            prep.as_of.as_deref(),
-        );
+        record_clean(&mut memory, &prep, &rendered);
         // Neither demoted #201 nor transiently-failed #202 was marked `seen`.
         assert!(!memory.seen.contains_key(&201));
         assert!(!memory.seen.contains_key(&202));

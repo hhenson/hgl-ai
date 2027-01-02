@@ -66,10 +66,11 @@ pub fn answer_prepass(bridge: &TcpListener) {
 }
 
 /// Serve `doc.rules`, `doc.state.task.*`, `req.forge.find`, and `req.forge.write` on a played
-/// bridge listener until `ended` is set and a wake connection closes it (hgl-ai#6134).
+/// bridge listener until `ended` says the role finished and a wake connection arrives
+/// (hgl-ai#6134).
 fn serve_triage(
     listener: &TcpListener,
-    ended: &AtomicBool,
+    ended: impl Fn() -> bool,
     mut handle: impl FnMut(&Value) -> Value,
 ) {
     loop {
@@ -77,7 +78,7 @@ fn serve_triage(
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
         if line.is_empty() {
-            if ended.load(Ordering::SeqCst) {
+            if ended() {
                 return;
             }
             continue;
@@ -234,7 +235,7 @@ impl Fixture {
         let ended = Arc::new(AtomicBool::new(false));
         let flag = ended.clone();
         thread::scope(|s| {
-            s.spawn(|| serve_triage(&bridge, &flag, handle));
+            s.spawn(|| serve_triage(&bridge, || flag.load(Ordering::SeqCst), handle));
             let _done = Done {
                 ended,
                 _wake: Wake(address),
