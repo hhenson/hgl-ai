@@ -388,33 +388,38 @@ fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_remo
     assert!(!ssh.unsettled());
 }
 
-/// hgl-ai#8601: a lost SSH copy reply with a live delayed copy must not fall back to uploading
-/// a competing landed artifact into the same judge directory.
 #[cfg(all(test, feature = "integration", target_os = "linux"))]
-#[tokio::test]
-async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artifact() {
+fn init_checks_repo(src: &Path, commits: &[&str]) -> Vec<String> {
+    use std::fs;
+    let git = crate::integration::git;
+    git(src, &["init", "--quiet"]);
+    git(src, &["config", "user.email", "test@example.com"]);
+    git(src, &["config", "user.name", "Test"]);
+    fs::create_dir_all(src.join("units/checks/src")).unwrap();
+    commits
+        .iter()
+        .map(|body| {
+            fs::write(src.join("units/checks/src/rules.txt"), body).unwrap();
+            git(src, &["add", "."]);
+            git(src, &["commit", "--quiet", "-m", "checks"]);
+            git(src, &["rev-parse", "HEAD"])
+        })
+        .collect()
+}
+
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+async fn remote_judge_lane(
+    remote: &crate::remote::Remote,
+    build: &str,
+    version: &str,
+    landed_text: &str,
+    installed_text: &str,
+) -> (crate::lane::Lane, crate::lane::Landed, PathBuf) {
     use crate::{
-        exec::JUDGE_DIR,
         lane::{Landed, Lane},
-        remote::{Remote, mkfifo},
         unit::HOME,
     };
-    use std::{
-        fs,
-        io::{BufRead as _, BufReader},
-        process::Command,
-    };
-    let remote = Remote::new();
-    let src = remote.place.join("src");
-    let git = crate::integration::git;
-    git(&src, &["init", "--quiet"]);
-    git(&src, &["config", "user.email", "test@example.com"]);
-    git(&src, &["config", "user.name", "Test"]);
-    fs::create_dir_all(src.join("units/checks/src")).unwrap();
-    fs::write(src.join("units/checks/src/rules.txt"), "rule\n").unwrap();
-    git(&src, &["add", "."]);
-    git(&src, &["commit", "--quiet", "-m", "checks"]);
-    let main = git(&src, &["rev-parse", "HEAD"]);
+    use std::fs;
 
     let bin = remote.root.join("ssh-bin");
     fs::create_dir_all(&bin).unwrap();
@@ -433,12 +438,10 @@ async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artif
     lane.exec = ssh.clone();
     let lane = lane.proxy_of(ssh);
 
-    let build = "20261218-163500-4c2a30";
     let landed = Landed {
-        version: main.clone(),
+        version: version.into(),
         build: build.into(),
     };
-    let landed_text = "#!/bin/sh\necho landed\n";
     let packed = lane
         .cfg
         .root
@@ -451,7 +454,38 @@ async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artif
     // Replace the checks symlink with a real installed file.
     let installed = remote.root.join("checks");
     fs::remove_file(&installed).unwrap();
-    crate::program::executable(&installed, "#!/bin/sh\necho installed\n");
+    crate::program::executable(&installed, installed_text);
+    (lane, landed, installed)
+}
+
+/// hgl-ai#8601: a lost SSH copy reply with a live delayed copy must not fall back to uploading
+/// a competing landed artifact into the same judge directory.
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+#[tokio::test]
+async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artifact() {
+    use crate::{
+        exec::JUDGE_DIR,
+        remote::{Remote, mkfifo},
+        unit::HOME,
+    };
+    use std::{
+        fs,
+        io::{BufRead as _, BufReader},
+        process::Command,
+    };
+    let remote = Remote::new();
+    let main = init_checks_repo(&remote.place.join("src"), &["rule\n"])
+        .pop()
+        .unwrap();
+    let landed_text = "#!/bin/sh\necho landed\n";
+    let (lane, landed, installed) = remote_judge_lane(
+        &remote,
+        "20261218-163500-4c2a30",
+        &main,
+        landed_text,
+        "#!/bin/sh\necho installed\n",
+    )
+    .await;
 
     // Wrap `cp` so the copy blocks after starting, while session-ssh drops the reply (exit 255)
     // and leaves the remote session running while the connection still answers.
@@ -524,4 +558,144 @@ async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artif
     assert_eq!(judge.outdated, None);
     assert!(seen.is_none());
     assert_eq!(fs::read_to_string(&judge_copy).unwrap(), landed_text);
+}
+
+/// hgl-ai#8806: a failed checks snapshot (SSH `sha256sum` exit 1, SSH copy failure on an
+/// existing path, or local launcher `cp` failure on an existing path) must not be treated
+/// as absence of the installed program and fall back to an older landed artifact.
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+#[tokio::test]
+async fn failed_checks_snapshot_does_not_fall_back_to_older_artifact() {
+    use crate::{
+        cap::Method,
+        exec::{JUDGE_DIR, local::Local},
+        git::Git,
+        lane::Lane,
+        remote::Remote,
+        unit::HOME,
+    };
+    use std::fs;
+
+    let remote = Remote::new();
+    let commits = init_checks_repo(&remote.place.join("src"), &["old\n", "new\n"]);
+    let (older, main) = (&commits[0], &commits[1]);
+    let build = "20261218-163500-4c2a31";
+    let landed_text = "#!/bin/sh\necho older-landed\n";
+    let installed_text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then echo '{{\"unit\":\"checks\",\"version\":\"1 ({main:.12})\",\"checks\":[]}}'; exit 0; fi\n"
+    );
+    let (lane, landed, installed) =
+        remote_judge_lane(&remote, build, older, landed_text, &installed_text).await;
+
+    let ws = remote.workspace();
+    let judge_copy = Path::new(&format!("{}/{JUDGE_DIR}", ws.tmp)).join("hgl-ai-checks");
+
+    // 1a. SSH: `cp` succeeds, but `sha256sum` exits 1. Must fail rather than pick older landed.
+    let tools = remote.root.join("step-cleanup-tools");
+    fs::create_dir_all(&tools).unwrap();
+    crate::program::executable(&tools.join("sha256sum"), "#!/bin/sh\nexit 1\n");
+    let err = lane
+        .judge(HOME, &ws, main, std::slice::from_ref(&landed))
+        .err()
+        .expect("SSH sha256sum failure must not fall back to an older landed artifact");
+    assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+    fs::remove_dir_all(&tools).unwrap();
+
+    // 1b. SSH: `cp` fails on an existing path (a directory). Must fail rather than fall back.
+    fs::remove_file(&installed).unwrap();
+    fs::create_dir(&installed).unwrap();
+    let err = lane
+        .judge(HOME, &ws, main, std::slice::from_ref(&landed))
+        .err()
+        .expect("SSH copy failure on an existing path must not fall back to an older artifact");
+    assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+
+    // 1c. SSH: `checks` is a symlink whose target lies inside an unreadable directory
+    // (`EACCES`), or a symlink loop (`ELOOP`). Must fail rather than classify as absent.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = remote.root.join("locked-checks");
+        fs::create_dir(&locked).unwrap();
+        let target = locked.join("hgl-ai-checks");
+        crate::program::executable(&target, &installed_text);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_dir(&installed).unwrap();
+        std::os::unix::fs::symlink(&target, &installed).unwrap();
+        let res = lane.judge(HOME, &ws, main, std::slice::from_ref(&landed));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = res
+            .err()
+            .expect("SSH symlink to unreadable target must not fall back to an older artifact");
+        assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+
+        fs::remove_file(&installed).unwrap();
+        std::os::unix::fs::symlink(&installed, &installed).unwrap();
+        let err = lane
+            .judge(HOME, &ws, main, std::slice::from_ref(&landed))
+            .err()
+            .expect("SSH symlink loop must not fall back to an older artifact");
+        assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+        fs::remove_file(&installed).unwrap();
+    }
+
+    // 1d. SSH: once genuinely absent, the older landed artifact is chosen.
+    let (judge, seen) = lane
+        .judge(HOME, &ws, main, std::slice::from_ref(&landed))
+        .unwrap()
+        .unwrap();
+    assert_eq!(judge.program.as_ref(), Some(&landed));
+    assert_eq!(judge.outdated.as_deref(), Some(main.as_str()));
+    assert!(seen.is_none());
+    assert_eq!(fs::read_to_string(&judge_copy).unwrap(), landed_text);
+
+    // 2. Local launcher: `cp` fails on an existing path (a directory). Must fail rather than
+    // fall back to an older landed artifact; genuine absence still falls back.
+    let local_root = remote.root.join("local-lane");
+    fs::create_dir_all(&local_root).unwrap();
+    let local_installed = local_root.join("checks-dir");
+    fs::create_dir(&local_installed).unwrap();
+    let mut local_cfg = remote.settings();
+    local_cfg.remote = None;
+    local_cfg.root = local_root.clone();
+    local_cfg.checks = local_installed.clone();
+    local_cfg.judge_repository = Some(HOME.into());
+    let local_exec = Arc::new(
+        Local::new(local_root.clone(), Default::default(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap(),
+    );
+    let mut local_lane = Lane::for_shell(local_cfg).await.unwrap();
+    local_lane.exec = local_exec;
+    let local_packed = local_root
+        .join("artifacts")
+        .join(build)
+        .join("pack/bin/hgl-ai-checks");
+    fs::create_dir_all(local_packed.parent().unwrap()).unwrap();
+    crate::program::executable(&local_packed, landed_text);
+    let local_tmp = local_root.join("tmp");
+    fs::create_dir_all(&local_tmp).unwrap();
+    let local_ws = Workspace {
+        src: ws.src.clone(),
+        tmp: local_tmp.to_str().unwrap().to_owned(),
+        build: local_root.join("build").to_str().unwrap().to_owned(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: true,
+    };
+
+    let err = local_lane
+        .judge(HOME, &local_ws, main, std::slice::from_ref(&landed))
+        .err()
+        .expect("local launcher copy failure on an existing path must not fall back");
+    assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+
+    fs::remove_dir(&local_installed).unwrap();
+    let (judge, seen) = local_lane
+        .judge(HOME, &local_ws, main, std::slice::from_ref(&landed))
+        .unwrap()
+        .unwrap();
+    assert_eq!(judge.program.as_ref(), Some(&landed));
+    assert_eq!(judge.outdated.as_deref(), Some(main.as_str()));
+    assert!(seen.is_none());
 }

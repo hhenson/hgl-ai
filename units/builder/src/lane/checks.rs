@@ -64,7 +64,7 @@ pub(crate) struct Installed {
 
 /// Failure while snapshotting the installed checks program.
 enum SnapshotError {
-    /// The installed file could not be copied and no copy writer remains running.
+    /// The installed file is absent and no copy writer remains running.
     Absent(anyhow::Error),
     /// A host, transport, cancellation, or unproven-writer failure.
     Host(anyhow::Error),
@@ -181,7 +181,18 @@ impl Lane {
                 .unit_output("checks", &[Path::new(dir)], &mut command)
                 .map_err(|e| SnapshotError::Host(e.into()))?;
             if !out.status.success() {
-                return Err(SnapshotError::Absent(anyhow::anyhow!("cannot copy {from}")));
+                let err = anyhow::anyhow!("cannot copy {from}");
+                return Err(
+                    if out.status.code().is_some()
+                        && fs::metadata(from)
+                            .err()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        SnapshotError::Absent(err)
+                    } else {
+                        SnapshotError::Host(err)
+                    },
+                );
             }
         } else if let Err(e) = fs::copy(from, &copy) {
             let err = anyhow::Error::new(e).context(format!("cannot copy {from}"));
