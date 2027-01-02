@@ -3,7 +3,7 @@
 //! a restarted service) finishes the same plan before planning its own.
 //! No host-local lock, clock lease, or assumption of consecutive revisions.
 use crate::{
-    RULES, edit, flow, operating,
+    RULES, edit, flow, landing_check, operating,
     runbook::{key_revision, revision_key},
     schema, validate, waiver,
 };
@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const JOURNAL: &str = "doc.rules.journal";
+/// What the reply's envelope, or the receipt's fingerprint, adds to an answer.
+const ANSWER_SPARE: usize = 16 * 1024;
 const RECOVERY_REASON: &str = "recover missing rules";
 
 /// Every attempt lost a document or event position to another writer.
@@ -41,6 +43,10 @@ struct Plan {
     // Older plans carry no authenticated evidence of who changed review.
     #[serde(default)]
     review_checked: bool,
+    // What the lander found wrong before this edit too. Only it can tell, so unlike
+    // the other warnings these cannot be worked out again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    landing_warnings: Vec<String>,
 }
 
 pub async fn cas(
@@ -325,6 +331,15 @@ async fn finish(
     // An expiry or a recovery has no asker to warn.
     if let Some(id) = event["request"].as_str() {
         result = answer("changed", revision, &plan.document, &event["keys"]);
+        if !plan.landing_warnings.is_empty() {
+            let mut warnings = plan.landing_warnings;
+            warnings.extend(
+                validate::rows(&result["warnings"])
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            result["warnings"] = json!(warnings);
+        }
         once(
             h,
             &receipt(id),
@@ -658,11 +673,13 @@ pub(crate) async fn apply_with_waiver_readers(
                     keys.push(json!("waivers"));
                 }
             }
+            let mut landing_warnings = Vec::new();
             if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
                 // Restoring committed state neither enrolls accounts nor activates rules.
                 validate::typed(&document)?;
             } else {
                 validate::document(h, &document, &old, &event).await?;
+                landing_warnings = landing_check::check(h, &document, &old).await?;
             }
             event["stamp"] = json!(stamp);
             Ok::<_, anyhow::Error>(Plan {
@@ -671,10 +688,11 @@ pub(crate) async fn apply_with_waiver_readers(
                 event,
                 fingerprint: fingerprint.clone(),
                 review_checked: true,
+                landing_warnings,
             })
         }
         .await;
-        let plan = match prepared {
+        let mut plan = match prepared {
             Ok(plan) => plan,
             Err(err) => {
                 let Input::Request(m) = input else {
@@ -720,6 +738,23 @@ pub(crate) async fn apply_with_waiver_readers(
             continue;
         }
         let tail = h.events_tail().await?.seq;
+        // The lander's faults take only the room that the edit leaves in the journal, and
+        // the other warnings in the reply and the receipt. So they refuse no edit, and no
+        // published one is left without its answer.
+        let faults = std::mem::take(&mut plan.landing_warnings);
+        if !faults.is_empty() {
+            let used = serde_json::to_vec(&json!({"plan":plan,"tail":tail}))?.len();
+            // The revision is not known yet: count its longest form.
+            let told = answer(
+                "changed",
+                Revision(u64::MAX),
+                &plan.document,
+                &plan.event["keys"],
+            );
+            let told = serde_json::to_vec(&told)?.len() + ANSWER_SPARE;
+            let room = hub::nats::MAX_MESSAGE_BYTES.saturating_sub(used.max(told));
+            plan.landing_warnings = landing_check::fit(faults, room);
+        }
         let entry = json!({"plan":plan,"tail":tail});
         if serde_json::to_vec(&entry)?.len() > hub::nats::MAX_MESSAGE_BYTES {
             let Input::Request(m) = input else {
