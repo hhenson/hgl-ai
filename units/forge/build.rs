@@ -57,6 +57,7 @@ fn main() -> io::Result<()> {
     writeln!(out, "&[")?;
     for owner in [
         "bridge",
+        "builder",
         "common",
         "coordinator",
         "forge",
