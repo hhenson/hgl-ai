@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod timing;
+pub use timing::Timing;
+pub(crate) use timing::{RULES as TIMING_RULES, SERVICE_TIMING};
+
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -217,63 +221,96 @@ pub fn parse_at<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Res
 /// The table of the host file that the kit of every unit reads.
 const TABLE: &str = "kit";
 
-/// A wait of `[kit]` of the host file, such as `alive_every`, read again at each use. A bad
-/// value keeps the last good one.
-pub(crate) struct Every {
+/// A file value and its last usable local setting. Rules only overlay the
+/// result of the local read, so removing an override cannot leave it cached.
+struct LocalTiming {
     file: Option<PathBuf>,
     key: &'static str,
-    /// In seconds, where the file does not say.
     default: u64,
+    local: u64,
+    timing: Option<Timing>,
+}
+
+impl LocalTiming {
+    fn new(file: Option<PathBuf>, key: &'static str, default: u64) -> Self {
+        Self {
+            file,
+            key,
+            default,
+            local: default,
+            timing: None,
+        }
+    }
+
+    fn read(
+        &mut self,
+        parse: impl FnOnce(toml::Value) -> Option<u64>,
+        invalid: impl FnOnce(&str) -> String,
+    ) -> (u64, Option<String>) {
+        let local = kit_value(self.file.as_deref(), self.key).and_then(|value| match value {
+            Some(value) => parse(value).ok_or_else(|| invalid(self.key)),
+            None => Ok(self.default),
+        });
+        if let Ok(value) = local {
+            self.local = value;
+        }
+        if let Some(value) = self.timing.as_ref().and_then(|t| t.value(self.key)) {
+            return (value, None);
+        }
+        (self.local, local.err())
+    }
+}
+
+/// A duration in whole seconds, read again at each use.
+pub(crate) struct Every {
+    setting: LocalTiming,
+    least: u64,
     most: u64,
-    /// In force.
     pub(crate) secs: u64,
 }
 
 impl Every {
     pub(crate) fn new(file: Option<PathBuf>, key: &'static str, default: u64, most: u64) -> Self {
         Self {
-            file,
-            key,
-            default,
+            setting: LocalTiming::new(file, key, default),
+            least: 1,
             most,
             secs: default,
         }
     }
 
-    /// Why the file's value is not in force. It names the key and never the value.
-    pub(crate) fn reread(&mut self) -> Option<String> {
-        match self.read() {
-            Ok(secs) => {
-                self.secs = secs;
-                None
-            }
-            Err(why) => Some(format!("{why}; in force: {}s", self.secs)),
-        }
+    /// Refuses a shorter time than this, in whole seconds.
+    pub(crate) fn at_least(mut self, secs: u64) -> Self {
+        self.least = secs;
+        self
     }
 
-    fn read(&self) -> std::result::Result<u64, String> {
-        let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
-            return Ok(self.default);
-        };
-        let secs = value.as_str().and_then(parse_duration);
-        secs.map(|d| d.as_secs())
-            .filter(|s| (1..=self.most).contains(s))
-            .ok_or_else(|| {
-                let (key, most) = (self.key, self.most);
-                format!("[kit] {key} is not a duration from 1s to {most}s")
-            })
+    pub(crate) fn with_timing(mut self, timing: Timing) -> Self {
+        self.setting.timing = Some(timing);
+        self
+    }
+
+    pub(crate) fn reread(&mut self) -> Option<String> {
+        let (least, most) = (self.least, self.most);
+        let (secs, refusal) = self.setting.read(
+            |value| {
+                value
+                    .as_str()
+                    .and_then(parse_duration)
+                    .map(|d| d.as_secs())
+                    .filter(|s| (least..=most).contains(s))
+            },
+            |key| format!("[kit] {key} is not a duration from {least}s to {most}s"),
+        );
+        self.secs = secs;
+        refusal.map(|why| format!("{why}; in force: {secs}s"))
     }
 }
 
-/// A whole number of `[kit]` of the host file, such as `silent_after`, read again at each
-/// use. A bad value keeps the last good one.
+/// A whole number, read again at each use.
 pub(crate) struct Count {
-    file: Option<PathBuf>,
-    key: &'static str,
-    /// Where the file does not say.
-    default: u64,
+    setting: LocalTiming,
     range: RangeInclusive<u64>,
-    /// In force.
     pub(crate) n: u64,
 }
 
@@ -285,34 +322,35 @@ impl Count {
         range: RangeInclusive<u64>,
     ) -> Self {
         Self {
-            file,
-            key,
-            default,
+            setting: LocalTiming::new(file, key, default),
             range,
             n: default,
         }
     }
 
-    /// Why the file's value is not in force. It names the key and never the value.
-    pub(crate) fn reread(&mut self) -> Option<String> {
-        match self.read() {
-            Ok(n) => {
-                self.n = n;
-                None
-            }
-            Err(why) => Some(format!("{why}; in force: {}", self.n)),
-        }
+    pub(crate) fn with_timing(mut self, timing: Timing) -> Self {
+        self.setting.timing = Some(timing);
+        self
     }
 
-    fn read(&self) -> std::result::Result<u64, String> {
-        let Some(value) = kit_value(self.file.as_deref(), self.key)? else {
-            return Ok(self.default);
-        };
-        let n = value.as_integer().and_then(|n| u64::try_from(n).ok());
-        n.filter(|n| self.range.contains(n)).ok_or_else(|| {
-            let (key, least, most) = (self.key, self.range.start(), self.range.end());
-            format!("[kit] {key} is not a whole number from {least} to {most}")
-        })
+    pub(crate) fn reread(&mut self) -> Option<String> {
+        let (n, refusal) = self.setting.read(
+            |value| {
+                value
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|n| self.range.contains(n))
+            },
+            |key| {
+                format!(
+                    "[kit] {key} is not a whole number from {} to {}",
+                    self.range.start(),
+                    self.range.end()
+                )
+            },
+        );
+        self.n = n;
+        refusal.map(|why| format!("{why}; in force: {n}"))
     }
 }
 

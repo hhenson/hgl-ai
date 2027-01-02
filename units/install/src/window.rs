@@ -1014,7 +1014,7 @@ async fn shown(host: &Host, ask: &Ask, out: &mut Lander) -> Result<()> {
         pin.path == ask.policy.path && pin.sha256 == ask.policy.sha256,
         "the landing rules that it has pinned are not those that root reads"
     );
-    doctor::landing(pin, &host.home)?;
+    doctor::landing(pin, &host.home, &host.root)?;
     doctor::readers_agree(host, &s, pin)?;
     let service = host.managed.read(&host.base.join("services/lander.toml"))?;
     let service: toml::Table = toml::from_str(&service.context("the lander is not staged")?)

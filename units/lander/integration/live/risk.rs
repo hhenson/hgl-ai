@@ -438,11 +438,16 @@ async fn news_delivered_while_the_mark_is_written_stops_the_push() -> Result<()>
     let written = || {
         let all = ["cat-file", "--batch-all-objects", "--batch"];
         let mut git = std::process::Command::new("git");
+        // As the workspace runs it: no configuration of the host counts.
+        git.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
         let git = git.arg("--git-dir").arg(r.remote.ws.path()).args(all);
         let objects = git.output().unwrap();
-        assert!(objects.status.success());
+        let why = String::from_utf8_lossy(&objects.stderr);
+        assert!(objects.status.success(), "{why}");
         String::from_utf8_lossy(&objects.stdout).contains("\"land\":{")
     };
+    assert!(!written());
     let mut gate = peers.gate();
     gate.news = &written;
     let position = async || Ok(9);

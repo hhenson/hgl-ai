@@ -625,8 +625,8 @@ sequenceDiagram
   they are rolled one at a time.
 - Deploy rolls what runs: services and commands, but for **install**, **integration**,
   **console** and **release**, which a person renews. A change to **contracts**, the **kit**
-  or a library has nothing to roll. Its gate builds and tests the units that use it, and
-  rolls none of them. It reaches a host inside the next unit built with it, so by a landing
+  or a library has nothing to roll. Its gate builds and tests the units that use it, also
+  through another library, and rolls none of them. It reaches a host inside the next unit built with it, so by a landing
   of that unit, which is built with the kit and the libraries of its own commit (V4).
   [What a landing cannot roll out](#what-a-landing-cannot-roll-out) lists each such step.
 - A version that stops providing a contract is rolled only when no installed version of
@@ -973,8 +973,8 @@ sequenceDiagram
   has the tests and the log of the one that was meant. The debugger may change code
   there. That host's builder compiles only what the debugger changed, and the tester
   runs the tests. The round end pushes to a probe branch of the task.
-- Apart from the implementor's checks in workflow 2, only a debugger runs a built
-  program in its turn, under the platform's debugger and **cap**.
+- Apart from the implementor's checks in workflow 2, only a debugger runs a program
+  built from a change in its turn, under the platform's debugger and **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and
   carries the change it proposes. The implementor decides and makes the fix, as `design/`
   has it.

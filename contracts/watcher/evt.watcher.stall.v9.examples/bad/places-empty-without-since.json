@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "watch-places-6833",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20261229T123100Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "places_empty",
+    "limit": {
+      "name": "places_empty",
+      "seconds": 1800
+    },
+    "free": 3
+  }
+}

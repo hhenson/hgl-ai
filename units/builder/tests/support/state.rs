@@ -158,7 +158,29 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             .await
             .unwrap();
     }
+    program(hub, root, c).await;
     Worker::new(lane).with_admin(Arc::new(Played::new()))
+}
+
+/// The program that the pieces of `req.builder.program` are asked of.
+async fn program(hub: &dyn Hub, root: &Path, c: &Contracts) {
+    let (docs, _) = c.examples("doc.builder.program.v1").unwrap();
+    let kept = docs.iter().find(|e| e.file.ends_with("kept.json")).unwrap();
+    let mut doc = kept.value.clone();
+    doc["kept"]["host"] = "host-a".into();
+    let of = "demo.linux-x86_5f64.demo-check";
+    let folder = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(of));
+    let dir = root.join("programs").join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    let size = doc["kept"]["size"].as_u64().unwrap() as usize;
+    fs::write(
+        dir.join(doc["kept"]["digest"].as_str().unwrap()),
+        vec![42; size],
+    )
+    .unwrap();
+    hub.doc_create(&format!("doc.builder.program.{of}"), doc)
+        .await
+        .unwrap();
 }
 
 // The gate task and the operator's idle place are independent.

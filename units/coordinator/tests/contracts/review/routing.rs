@@ -1492,7 +1492,7 @@ mod report;
 mod ask_again;
 
 #[path = "routing/closed_group.rs"]
-mod closed_group;
+pub(super) mod closed_group;
 #[path = "routing/closing.rs"]
 mod closing;
 
