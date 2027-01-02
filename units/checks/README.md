@@ -20,8 +20,8 @@ option is refused, as `--root` and `--base` are.
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use`, `own-version` |
-| `units` | `unit-toml`, `lib-toml`, `library`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-count`, `version-ref`, `version-in-use`, `own-version` |
+| `units` | `unit-toml`, `lib-toml`, `library`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `untyped-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
@@ -60,6 +60,10 @@ Three rules hold "When a version goes" (`contracts/README.md`) against the base,
 base already has passes:
 - `own-version` (`contracts`): a new schema has no `$ref` to another version of its own id,
   and an old one gains none. A reference through a third file is not followed.
+
+Two advisory inventories report the debt that those change rules leave in place, with or
+without a base: `version-count` names each id with more than one published schema version,
+and `version-ref` names every schema that refers to another version of its own id.
 - `version-limit` (`units`): a change adds no version of an id while all `unit.toml`
   together name more than two. `version-exceptions.tsv` has the exceptions: an id and
   every version it may stand in, and no other.
@@ -125,6 +129,11 @@ declare a self-read. Update `reads` in `units/lander/src/past.rs` only for a rea
 unit's own gate build or gate tests. A file embedded at compile time counts if the gate compiles
 that target. A read that only an integration test does at run time needs no row there.
 
+`untyped-read` is an advisory per-file count of direct production reads from a message
+`body` or document `value` as JSON: indexing, JSON accessors and direct
+`serde_json::from_value` calls. It ignores tests, comments and strings. It is a migration
+inventory, not a judgement that a hand parser is wrong.
+
 `Recipe::parse_integration` expands each unit's `[pack]` target list for both the judge
 and the checkout runner. The pack and run steps inherit the gate runner and run in
 the unit directory. Neither step may set `env`, `target` or `package`. The normal
@@ -186,9 +195,16 @@ directory with a refused name whole.
 ## Service settings
 
 Run `hgl-ai checks settings [--root DIR]` to print the sorted inventory
-(#7598, #7700). Each tab-separated row gives the unit, name, default,
+(#7598, #7700, #8862). Each tab-separated row gives the unit, name, default,
 source, live status, reason and reader. The command also accepts a request
 tree. JSON output has a `rows` array of tab-separated lines without the header.
+
+Where `contracts/<unit>/settings.<unit>.v1.schema.json` exists, its declared
+defaults produce the unit's `rules` rows, including nested properties and map
+or list children as `*`; those rows replace legacy `rules` rows for that unit.
+The reader is the settings contract id. Service, repository and constant rows
+still come from the readers below. A schema default of null is `none`, an empty
+list or map is `empty`, and defaults of several branches are `varies`.
 
 * `yes` means a rules entry. `file` means the reader picks up a file edit on
   refresh or next invocation, but an administrator still controls the file.
