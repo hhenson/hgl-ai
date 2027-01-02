@@ -56,13 +56,15 @@ fn compiled_schemas_match_every_example() {
         ("bridge", "evt.bridge.account.v1"),
         ("scheduler", "evt.scheduler.tick.v1"),
         ("owner", "doc.owner.thread.v1"),
+        ("lander", "req.lander.check-rules.v1"),
+        ("lander", "check-rules-answer.v1"),
     ] {
         for (dir, ok) in [("ok", true), ("bad", false)] {
             let dir = format!("{unit}/{id}.examples/{dir}/");
             let mut count = 0;
             for (name, text) in CONTRACTS.iter().filter(|(name, _)| name.starts_with(&dir)) {
                 let v: Value = serde_json::from_str(text).unwrap();
-                let value = if id.starts_with("doc.") {
+                let value = if v.get("env").is_none() {
                     &v
                 } else {
                     &v["body"]
