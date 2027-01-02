@@ -55,6 +55,9 @@ pub struct Local {
     host: Option<String>,
     /// Apple's compiler, once it is found.
     apple: std::sync::Mutex<Option<crate::cache::apple::Tools>>,
+    /// The output directories of the builds that share no download. See
+    /// [`Executor::keep_apart`].
+    apart: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
@@ -108,6 +111,7 @@ impl Local {
             waits: Default::default(),
             host: None,
             apple: Default::default(),
+            apart: Default::default(),
         }
     }
 
@@ -852,7 +856,10 @@ impl Local {
             }
             // The fetch's downloads (hgl-ai#559 A6): the step's Cargo home links to
             // them. Not its `runs/`, which hold other builds' staged checkouts.
-            let fetched = crate::cache::fetch_layout_at(&paths.fetch)?;
+            let fetched = match self.apart(ws) {
+                Some(own) => crate::cache::fetch_layout_at(&own.join("fetch"))?,
+                None => crate::cache::fetch_layout_at(&paths.fetch)?,
+            };
             readable.extend([fetched.cargo, fetched.npm, fetched.sources]);
         }
         for root in &roots {
@@ -1042,7 +1049,8 @@ impl Local {
         // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
         let lock = match self.toolchain_dir() {
             Some(dir) => dir.join(toolchain::INSTALL_LOCK),
-            None => paths.layout.root.join("rustup-toolchain.lock"),
+            // Of the account's cache, also for a build with a fetch cache of its own.
+            None => self.fetch_layout()?.root.join("rustup-toolchain.lock"),
         };
         let src = toolchain::pin_dir(&paths.src, &paths.checkout);
         let selection = toolchain::Ensure {
@@ -1075,7 +1083,11 @@ impl Local {
     ) -> Result<Vec<(String, String)>, String> {
         let home = crate::cache::service_home().map_err(|e| e.to_string())?;
         let roots = self.seatbelt_roots(&home);
-        let layout = self.fetch_layout()?;
+        let layout = match self.apart(ws) {
+            Some(own) => crate::cache::fetch_layout_at(&own.join("fetch"))
+                .map_err(|e| format!("the build's own fetch cache: {e}"))?,
+            None => self.fetch_layout()?,
+        };
         // The fetch profile grants the resolved checkout. Cargo's manifest path
         // must name the same tree without traversing an alias such as /tmp.
         let resolve = |path: &Path| {
@@ -1203,7 +1215,9 @@ impl Local {
         )
         .and_then(|env| {
             let readers = super::source::readers(&layout.sources, sources, cancel)?;
-            self.keep_sources(ws, readers, Some((layout.sources.clone(), cancel.clone())));
+            let trims = self.apart(ws).is_none();
+            let trim = trims.then(|| (layout.sources.clone(), cancel.clone()));
+            self.keep_sources(ws, readers, trim);
             Ok(env)
         });
         drop(staging);
@@ -1233,6 +1247,16 @@ impl Local {
                 ..StepRun::default()
             },
         }
+    }
+
+    /// Where the build of `ws` keeps its downloads, if it shares none.
+    fn apart(&self, ws: &Workspace) -> Option<PathBuf> {
+        let apart = self.apart.lock().unwrap_or_else(|e| e.into_inner());
+        let build = Path::new(&ws.build);
+        apart
+            .contains(&ws.build)
+            .then(|| build.canonicalize().unwrap_or_else(|_| build.into()))
+            .map(|build| build.join("downloads"))
     }
 
     /// The lane's fetch layout: its own `fetch.<n>`, else the account's.
@@ -1267,7 +1291,8 @@ impl Local {
                 .source
                 .unwrap_or(super::source::LIMITS),
         };
-        let archives = super::source::archive_dir(&self.sources_dir())?;
+        let kept = self.apart(ws).unwrap_or_else(|| self.sources_dir());
+        let archives = super::source::archive_dir(&kept)?;
         let base = Path::new(&ws.build).join("hgl-ai-sources");
         let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
             if phase == super::source::Phase::Download {
@@ -2493,7 +2518,6 @@ cargo fetch --offline --locked --target "$host""#;
         cancel: &Cancel,
     ) -> super::Collected {
         use std::os::unix::fs::MetadataExt;
-        let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = super::Collected::default();
         'patterns: for p in patterns {
@@ -2507,6 +2531,7 @@ cargo fetch --offline --locked --target "$host""#;
                 (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
                 _ => continue,
             };
+            let dest = &target.place(&dir.to_string_lossy());
             let (directory, names, odd) = loop {
                 match artifact_names(ws, &dir, &pat) {
                     Ok(found) => break found,
@@ -2647,8 +2672,19 @@ cargo fetch --offline --locked --target "$host""#;
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn keep_apart(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.mkdirs(&format!("{}/downloads", ws.build))?;
+        let mut apart = self.apart.lock().unwrap_or_else(|e| e.into_inner());
+        apart.insert(ws.build.clone());
+        Ok(())
+    }
+
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
         self.release_sources(ws);
+        self.apart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ws.build);
         if ws.slot
             && ws.clone.is_none()
             && self.generation().is_some()
@@ -3733,6 +3769,31 @@ mod tests {
             cmd.get_envs()
                 .any(|(k, v)| k == "CCACHE_MAXSIZE" && v == Some(std::ffi::OsStr::new("32G")))
         );
+    }
+
+    #[test]
+    fn only_a_build_kept_apart_has_downloads_of_its_own_until_its_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let local = Local::new(dir.join("service"), BTreeMap::new(), Git::default());
+        let ws = |id: &str| Workspace {
+            src: dir.join("src").display().to_string(),
+            build: dir.join("build").join(id).display().to_string(),
+            tmp: dir.join("tmp").join(id).display().to_string(),
+            job: Some(dir.display().to_string()),
+            clone: None,
+            base_sha: None,
+            slot: true,
+        };
+        let (own, other) = (ws("own"), ws("other"));
+        local.keep_apart(&own).unwrap();
+        let downloads = Path::new(&own.build).join("downloads");
+        assert!(downloads.is_dir());
+        assert_eq!(local.apart(&own), Some(downloads.clone()));
+        assert_eq!(local.apart(&other), None);
+        local.cleanup(&own).unwrap();
+        assert!(!downloads.exists());
+        assert_eq!(local.apart(&own), None);
     }
 
     #[test]
