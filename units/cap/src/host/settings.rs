@@ -90,6 +90,63 @@ pub(crate) fn inspect_settings(file: Option<&Path>) -> Result<Settings, String> 
     load(Some(file)).and_then(|set: Admission| set.in_force())
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default, Deserialize)]
+struct SharesDirRaw {
+    /// Directory for lock-file admission shares on macOS; unset disables admission there.
+    shares_dir: Option<PathBuf>,
+}
+
+/// Outcome of reading `[cap] shares_dir` from the host file.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum SharesDir {
+    /// Host file existed, was read, and `cap.shares_dir` is set to this absolute path.
+    Set(PathBuf),
+    /// Host file existed, was read, and `cap.shares_dir` is unset.
+    Unset,
+    /// Host file path was absent (`None` or `NotFound`).
+    Missing,
+    /// Reading the host file failed with `PermissionDenied`.
+    Denied(String),
+    /// Host file was unreadable (other than `NotFound`/`PermissionDenied`) or invalid.
+    Invalid(String),
+}
+
+/// Read `cap.shares_dir` from `file`, ignoring unrelated `[cap]` keys.
+#[cfg(any(target_os = "macos", test))]
+pub fn shares_dir(file: Option<&Path>) -> SharesDir {
+    let Some(file) = file else {
+        return SharesDir::Missing;
+    };
+    let text = match crate::settings::read_regular(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SharesDir::Missing,
+        Err(source) => {
+            let denied = source.kind() == std::io::ErrorKind::PermissionDenied;
+            let message = hgl_ai_kit::settings::ConfigError::Read {
+                path: file.into(),
+                source,
+            }
+            .to_string();
+            return if denied {
+                SharesDir::Denied(message)
+            } else {
+                SharesDir::Invalid(message)
+            };
+        }
+    };
+    let set: SharesDirRaw = match hgl_ai_kit::settings::parse_at(&text, file, "cap") {
+        Ok(set) => set,
+        Err(e) => return SharesDir::Invalid(e.to_string()),
+    };
+    match set.shares_dir {
+        Some(path) if path.is_absolute() => SharesDir::Set(path),
+        Some(_) => SharesDir::Invalid("cap.shares_dir must be an absolute path".into()),
+        None => SharesDir::Unset,
+    }
+}
+
 /// What holds where the host file says nothing, and a reader of the file for
 /// [`Host::native`](super::Host::native). A file that cannot be read, or has a
 /// bad value, gives none, and the reader says so once: caps work without the rest of it.
@@ -188,5 +245,32 @@ mod tests {
         // The lookup fails, which does not say that there is no file.
         assert_eq!(host_settings(Some(file.join("host.toml"))).1(), None);
         assert_eq!(host_settings(None).1(), Some(default));
+    }
+
+    #[test]
+    fn shares_dir_is_an_absolute_path_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        assert_eq!(shares_dir(None), SharesDir::Missing);
+        assert_eq!(shares_dir(Some(&file)), SharesDir::Missing);
+        std::fs::write(&file, "[bridge]\n").unwrap();
+        assert_eq!(shares_dir(Some(&file)), SharesDir::Unset);
+        // Unrelated bad keys in [cap] do not affect shares_dir.
+        std::fs::write(
+            &file,
+            "[cap]\nshares_dir = \"/var/run/cap-shares\"\nsocket_calls = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            shares_dir(Some(&file)),
+            SharesDir::Set(PathBuf::from("/var/run/cap-shares"))
+        );
+        for bad in ["\"relative\"", "\"\"", "5", "["] {
+            std::fs::write(&file, format!("[cap]\nshares_dir = {bad}\n")).unwrap();
+            assert!(
+                matches!(shares_dir(Some(&file)), SharesDir::Invalid(_)),
+                "{bad}"
+            );
+        }
     }
 }
