@@ -982,7 +982,7 @@ fn a_command_in_the_background_is_refused() {
         "if true; then cargo build & fi",
         "if true; then cargo build; fi &",
         "x=$(cargo build &)",
-        "sleep 5 & cargo build",
+        "serve demo & cargo build",
         "trap 'cargo build &' EXIT",
     ] {
         assert_eq!(kind(step(run)), Err(refused()), "{run}");
@@ -991,7 +991,7 @@ fn a_command_in_the_background_is_refused() {
             assert_eq!(marked(run, mark).prerequisite(), Err(refused()), "{run}");
         }
     }
-    let other = "sleep 5 &";
+    let other = "serve demo &";
     assert_eq!(kind(step(other)), Ok(None));
     assert_eq!(step(other).prerequisite(), Err(refused()));
     assert_eq!(kind(marked(other, Kind::Build)), Err(refused()));
