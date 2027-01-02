@@ -26,45 +26,62 @@ fn binding_key_of(repo: &str, issue: u64) -> String {
 
 #[tokio::test(start_paused = true)]
 async fn active_claim_publishes_and_updates_branch_document() {
-    let (bus, _) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        delay_commit: true,
-        ..Default::default()
-    }));
-    let ingress = start(&bus, &state);
-    let hub = ingress.hub.as_ref();
+    for cut_pr_sync in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let hub = ingress.hub.as_ref();
 
-    // Uncertain create: claim is active (`unsent == false`) with no PR known yet.
-    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
-    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
-    assert_eq!(
-        branch_doc(hub, "demo", 12).await,
-        Some(json!({
-            "repo": "demo",
-            "issue": 12,
-            "branch": BRANCH,
-            "life": 0
-        }))
-    );
+        // Uncertain create: claim is active (`unsent == false`) with no PR known yet.
+        let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+        assert_eq!(
+            branch_doc(hub, "demo", 12).await,
+            Some(json!({
+                "repo": "demo",
+                "issue": 12,
+                "branch": BRANCH,
+                "life": 0
+            }))
+        );
 
-    // Once the PR appears and the Ready verifies it, `pr` is added.
-    {
-        let mut f = state.lock().unwrap();
-        let made = f.in_flight.take().unwrap();
-        f.pulls.push(made);
-        f.delay_commit = false;
+        // Once the PR appears and the Ready verifies it, `pr` is added.
+        {
+            let mut f = state.lock().unwrap();
+            let made = f.in_flight.take().unwrap();
+            f.pulls.push(made);
+            f.delay_commit = false;
+        }
+        if cut_pr_sync {
+            // Cut the branch-doc update after `intent.pr = Some(40)` commits;
+            // retrying without restart must still reconcile `pr: 40`.
+            bus.cut("doc.forge.branch.demo.12", 0);
+            assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+            assert_eq!(
+                branch_doc(hub, "demo", 12).await,
+                Some(json!({
+                    "repo": "demo",
+                    "issue": 12,
+                    "branch": BRANCH,
+                    "life": 0
+                }))
+            );
+        }
+        assert_eq!(apply(&ingress, &first).await, Handled::Done);
+        assert_eq!(
+            branch_doc(hub, "demo", 12).await,
+            Some(json!({
+                "repo": "demo",
+                "issue": 12,
+                "branch": BRANCH,
+                "pr": 40,
+                "life": 0
+            }))
+        );
     }
-    assert_eq!(apply(&ingress, &first).await, Handled::Done);
-    assert_eq!(
-        branch_doc(hub, "demo", 12).await,
-        Some(json!({
-            "repo": "demo",
-            "issue": 12,
-            "branch": BRANCH,
-            "pr": 40,
-            "life": 0
-        }))
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -537,62 +554,6 @@ async fn wrong_branch_refusal_ensures_branch_document_stands_before_event() {
     // until tree, state, bridge, roles and coordinator support wrong-branch mends.
     assert_eq!(refused[0].body["to"], "operator");
     assert!(refused[0].body.get("expected_branch").is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn retry_repairs_branch_doc_after_cut_following_pr_verification() {
-    let (bus, _) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        delay_commit: true,
-        ..Default::default()
-    }));
-    let ingress = start(&bus, &state);
-    let hub = ingress.hub.as_ref();
-
-    // First attempt spends the claim with a lost create reply: branch doc has no `pr`.
-    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
-    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
-    assert_eq!(
-        branch_doc(hub, "demo", 12).await,
-        Some(json!({
-            "repo": "demo",
-            "issue": 12,
-            "branch": BRANCH,
-            "life": 0
-        }))
-    );
-
-    // PR #40 appears, `intent.pr = Some(40)` commits, and the branch-doc update is cut.
-    {
-        let mut f = state.lock().unwrap();
-        let made = f.in_flight.take().unwrap();
-        f.pulls.push(made);
-        f.delay_commit = false;
-    }
-    bus.cut("doc.forge.branch.demo.12", 0);
-    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
-    assert_eq!(
-        branch_doc(hub, "demo", 12).await,
-        Some(json!({
-            "repo": "demo",
-            "issue": 12,
-            "branch": BRANCH,
-            "life": 0
-        }))
-    );
-
-    // Retry without restart reconciles `pr: 40` from the saved binding before finishing.
-    assert_eq!(apply(&ingress, &first).await, Handled::Done);
-    assert_eq!(
-        branch_doc(hub, "demo", 12).await,
-        Some(json!({
-            "repo": "demo",
-            "issue": 12,
-            "branch": BRANCH,
-            "pr": 40,
-            "life": 0
-        }))
-    );
 }
 
 #[tokio::test(start_paused = true)]
