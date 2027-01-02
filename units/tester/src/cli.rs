@@ -3,7 +3,6 @@
 use crate::{
     build::{Platform, StepStatus, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
-    lock::FileLock,
     service::{Tester, Worker, records, resources, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -228,20 +227,31 @@ pub async fn serve_lane(
     // One that is free is no use yet beside runs that this tester cannot leave alone.
     let mut standby = lock.is_none() || !worker.can_begin().context("runs of an earlier tester")?;
     let served: Result<()> = async {
-        let (hub, open) = if !standby {
+        let (open, live) = if !standby {
             // A start waits for a cap that an earlier process left.
             if !begin_unless_stopped(&worker, &h, next_stop(&mut stops)).await? {
                 return Ok(());
             }
-            (h.clone(), None)
+            (None, None)
         } else {
+            worker.check_identity(h.as_ref())?;
             tracing::info!("standby: another tester has the work, or runs that go on");
-            let (hub, open) = worker.standby(h.clone())?;
-            (hub, Some(open))
+            let (open, live) = tokio::sync::watch::channel(false);
+            (Some(open), Some(live))
         };
         progress();
-        let mut service =
-            Tester::service(hub).boot(way::boot().context("cannot read boot")?, Some(&host));
+        let host_file = worker
+            .lane
+            .cfg
+            .host_file
+            .clone()
+            .unwrap_or_else(|| worker.lane.cfg.root.join("host.toml"));
+        let mut service = Tester::service(h.clone())
+            .boot(way::boot().context("cannot read boot")?, Some(&host))
+            .host_file(&host_file);
+        if let Some(live) = live {
+            service = service.standby(live);
+        }
         // The kit reads the id itself only where the unit gives no boot.
         if let Some(id) = way::boot_id() {
             service = service.boot_id(&id);
@@ -308,54 +318,72 @@ pub async fn serve_lane(
 #[cfg(unix)]
 struct Locks {
     root: std::path::PathBuf,
-    shared: Option<FileLock>,
+    shared: Option<crate::lock::FileLock>,
 }
 
 #[cfg(unix)]
 impl Locks {
     /// The lock of the work comes too where both are free.
-    fn new(root: &std::path::Path) -> std::io::Result<(Self, Option<FileLock>)> {
-        let shared = FileLock::try_shared(&root.join("tester.lock"))?;
+    fn new(
+        root: &std::path::Path,
+    ) -> std::io::Result<(Self, Option<hgl_ai_kit::standby::FileLock>)> {
+        let shared = crate::lock::FileLock::try_shared(&root.join("tester.lock"))?;
         let work = match shared {
-            Some(_) => FileLock::try_lock(&root.join("tester.work"))?,
+            Some(_) => hgl_ai_kit::standby::FileLock::try_lock(&root.join("tester.work"))?,
             None => None,
         };
         let root = root.to_owned();
         Ok((Self { root, shared }, work))
     }
-    async fn wait(&mut self) -> std::io::Result<FileLock> {
+    async fn wait(&mut self) -> std::io::Result<hgl_ai_kit::standby::FileLock> {
         if self.shared.is_none() {
             let path = self.root.join("tester.lock");
-            self.shared = Some(FileLock::wait_shared(path).await?);
+            self.shared = Some(crate::lock::FileLock::wait_shared(path).await?);
         }
-        FileLock::wait(self.root.join("tester.work")).await
+        hgl_ai_kit::standby::FileLock::wait(self.root.join("tester.work")).await
     }
 }
 
-/// On Windows the work is never given up before the end, so one lock does.
+/// On Windows the work is never given up before the end, so one post lock does.
 #[cfg(windows)]
-struct Locks(std::path::PathBuf);
+struct Locks {
+    root: std::path::PathBuf,
+    waiting: Option<hgl_ai_kit::standby::Waiting>,
+}
 
 #[cfg(windows)]
 impl Locks {
-    fn new(root: &std::path::Path) -> std::io::Result<(Self, Option<FileLock>)> {
-        let path = root.join("tester.lock");
-        let work = FileLock::try_lock(&path)?;
-        Ok((Self(path), work))
+    fn new(
+        root: &std::path::Path,
+    ) -> std::io::Result<(Self, Option<hgl_ai_kit::standby::FileLock>)> {
+        let (waiting, work) = match hgl_ai_kit::standby::post(root, "tester")? {
+            hgl_ai_kit::standby::Post::Serving(work) => (None, Some(work)),
+            hgl_ai_kit::standby::Post::Standby(waiting) => (Some(waiting), None),
+        };
+        Ok((
+            Self {
+                root: root.to_owned(),
+                waiting,
+            },
+            work,
+        ))
     }
-    async fn wait(&mut self) -> std::io::Result<FileLock> {
-        FileLock::wait(self.0.clone()).await
+    async fn wait(&mut self) -> std::io::Result<hgl_ai_kit::standby::FileLock> {
+        match self.waiting.take() {
+            Some(waiting) => waiting.taken().await,
+            None => hgl_ai_kit::standby::FileLock::wait(self.root.join("tester.lock")).await,
+        }
     }
 }
 
 /// A stop can arrive inside the poll that returns the lock or finishes
 /// recovery. Recheck after each, before writing figures or opening dispatch.
-pub(crate) async fn take_over(
+pub(crate) async fn take_over<L>(
     worker: &Worker,
     h: &Arc<dyn Hub>,
     stops: &mut (impl Stream<Item = ()> + Unpin),
-    lock: &mut Option<FileLock>,
-    grant: impl Future<Output = std::io::Result<FileLock>>,
+    lock: &mut Option<L>,
+    grant: impl Future<Output = std::io::Result<L>>,
 ) -> Result<bool> {
     let stop = next_stop(stops);
     tokio::pin!(stop);
@@ -427,7 +455,7 @@ async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce
 async fn finish(
     worker: &Worker,
     h: &dyn Hub,
-    lock: &mut Option<FileLock>,
+    lock: &mut Option<hgl_ai_kit::standby::FileLock>,
     running: Running,
     stops: &mut (impl Stream<Item = ()> + Unpin),
 ) -> Result<()> {
@@ -452,7 +480,7 @@ async fn finish(
 async fn drain(
     worker: &Worker,
     h: &dyn Hub,
-    lock: &mut Option<FileLock>,
+    lock: &mut Option<hgl_ai_kit::standby::FileLock>,
     again: impl Future<Output = ()>,
 ) {
     const FORCED: &str = "stopped again: ending what still runs";
