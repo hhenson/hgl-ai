@@ -96,7 +96,7 @@
     "failure": {
       "why": "the work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b does not contain claimed branch v3/q12-task at head 1111111111111111111111111111111111111111; no further turn starts",
       "ending": {
-        "kind": "refused",
+        "kind": "crashed",
         "why": "the work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b does not contain claimed branch v3/q12-task at head 1111111111111111111111111111111111111111; no further turn starts"
       },
       "ready_refused": {

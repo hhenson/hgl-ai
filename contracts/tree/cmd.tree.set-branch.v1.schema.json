@@ -48,7 +48,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json`, or `hgl-ai tree set-branch --request FILE --json` with an optional active `user` (hgl-ai#8865). From v2 SetBranchArgs: TREE is the task's tree's key, `<host>=<repo>=<issue>`, as make and list print it (or v2's tree_key `<host>.<seat>.<repo>-<issue>`, of a tree v2 made). BRANCH is the checkout's branch to register. A request's key and branch equal its command's. Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason. `in-use` remains the refusal when no user was named or another user holds the tree; the named active holder alone may register the switched branch without freeing and reclaiming it. The branch checks and cleanliness checks are unchanged. Level: the task's.",
+  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json`, or `hgl-ai tree set-branch --request FILE --json` with an optional active `user` (hgl-ai#8865). From v2 SetBranchArgs: TREE is the task's tree's key, `<host>=<repo>=<issue>`, as make and list print it (or v2's tree_key `<host>.<seat>.<repo>-<issue>`, of a tree v2 made). BRANCH is the checkout's branch to register. Reader check: a request's key and branch equal the result's; the request-file form has no TREE or BRANCH argument. Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason. `in-use` remains the refusal when no user was named or another user holds the tree; the named active holder alone may register the switched branch without freeing and reclaiming it. The branch checks and cleanliness checks are unchanged. Level: the task's.",
   "oneOf": [
     {
       "properties": {
