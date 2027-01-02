@@ -540,6 +540,7 @@ mod integration {
         assert_eq!(std::fs::read_to_string(told).unwrap(), "143\n");
     }
 
+    // new-copy: exception: hgl-ai#8214 deletes install's copy.
     #[test]
     fn stderr_is_kept_in_part_and_only_where_it_is_asked_for() {
         let say = Cmd::new("sh").args(["-c", "echo why >&2; echo out; exit 3"]);
