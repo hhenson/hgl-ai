@@ -170,15 +170,25 @@ impl Directory {
 
     /// Open one regular file for shared access and OS locking.
     pub fn lock_file(&self, name: &str, create: bool) -> io::Result<File> {
+        self.lock_file_shared(name, create, false)
+    }
+
+    pub(crate) fn lock_file_removable(&self, name: &str, create: bool) -> io::Result<File> {
+        self.lock_file_shared(name, create, true)
+    }
+
+    fn lock_file_shared(&self, name: &str, create: bool, removable: bool) -> io::Result<File> {
         // Preserve any cleanup marker on open. Contenders use the same
         // file, including over a crash. Only the OS lock denotes ownership.
+        let share =
+            FILE_SHARE_READ | FILE_SHARE_WRITE | if removable { FILE_SHARE_DELETE } else { 0 };
         let file = checked(
             &self.child(name)?,
             File::options()
                 .create(create)
                 .truncate(false)
                 .write(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
+                .share_mode(share),
             false,
         )?;
         identity(&file)?;
