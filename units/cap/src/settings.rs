@@ -94,6 +94,7 @@ pub(crate) struct CapSettings {
     pub recheck: Duration,
     pub report_every: Duration,
     pub slice_wait: Duration,
+    pub held_step_mib: u32,
     pub socket_calls: u32,
     /// `None` when configured as `"0"` (never stop).
     pub census_limit: Option<Duration>,
@@ -117,6 +118,7 @@ impl Default for CapSettings {
             recheck: Duration::from_secs(2),
             report_every: Duration::from_secs(60),
             slice_wait: Duration::from_secs(1),
+            held_step_mib: crate::host::DEFAULT_HELD_STEP_MIB,
             socket_calls: DEFAULT_SOCKET_CALLS,
             census_limit: Some(DEFAULT_CENSUS_LIMIT),
             census_retries: DEFAULT_CENSUS_RETRIES,
@@ -135,7 +137,7 @@ impl CapSettings {
             .map_or_else(|| "0".to_owned(), crate::format_duration);
         format!(
             "total_gib={} count_percent={} reserve_gib={} start_percent={} \
-             block_for={} recheck={} report_every={} slice_wait={} \
+             block_for={} recheck={} report_every={} slice_wait={} held_step_mib={} \
              socket_calls={} census_limit={} census_retries={} \
              author_cpu_weight={} author_weight_recheck={} shares_dir={} unit_places={}",
             self.total_gib,
@@ -146,6 +148,7 @@ impl CapSettings {
             crate::format_duration(self.recheck),
             crate::format_duration(self.report_every),
             crate::format_duration(self.slice_wait),
+            self.held_step_mib,
             self.socket_calls,
             census_limit,
             self.census_retries,
@@ -172,6 +175,7 @@ struct RawCapSettings {
     recheck: String,
     report_every: String,
     slice_wait: String,
+    held_step_mib: u32,
     socket_calls: Option<NonZeroU32>,
     census_limit: Option<String>,
     census_retries: Option<u32>,
@@ -193,6 +197,7 @@ impl Default for RawCapSettings {
             recheck: "2s".into(),
             report_every: "1m".into(),
             slice_wait: "1s".into(),
+            held_step_mib: crate::host::DEFAULT_HELD_STEP_MIB,
             socket_calls: None,
             census_limit: None,
             census_retries: None,
@@ -214,6 +219,9 @@ impl RawCapSettings {
         }
         if self.start_percent > 100 {
             return Err("cap.start_percent must be at most 100".into());
+        }
+        if self.held_step_mib == 0 {
+            return Err("cap.held_step_mib must be at least 1".into());
         }
         let duration = |key: &str, text: &str, zero: bool| {
             let kind = if zero {
@@ -244,6 +252,7 @@ impl RawCapSettings {
             recheck: duration("recheck", &self.recheck, false)?,
             report_every: duration("report_every", &self.report_every, false)?,
             slice_wait: duration("slice_wait", &self.slice_wait, true)?,
+            held_step_mib: self.held_step_mib,
             socket_calls,
             census_limit,
             census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),

@@ -1,19 +1,23 @@
 //! Asking for a share: the wait for room, and the caps inside another.
 
 use std::cell::Cell;
+use std::fmt;
 use std::io;
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use super::entry::{Entry, INSIDE, entries, next};
+use hgl_ai_kit::cap::Ask;
+
+use super::entry::{Entry, INSIDE, V2_PREFIX, entries, next};
 use super::memory::{available, host_ram};
 #[cfg(any(target_os = "macos", test))]
 use super::names::SandboxAdmission;
 use super::names::{Files, Name, Names};
 #[cfg(target_os = "linux")]
-use super::names::{PREFIX, Sockets, parse_sockets};
+use super::names::{OLD_PREFIX, PREFIX, Sockets, parse_sockets_with_legacy};
 use super::room::{Settings, Wait, room, sum, tenths, within_total};
 #[cfg(any(target_os = "macos", test))]
 use super::settings::SharesDir;
@@ -23,12 +27,76 @@ use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
 pub(super) const BUSY: &str = "another cap is being checked";
 
-/// Memory of the host held for one cap until this is dropped or its process ends.
+/// Why a cap is waiting for host admission (`cmd.cap.run.v3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitWhy {
+    Total,
+    Available,
+    Line,
+    Check,
+}
+
+impl WaitWhy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Available => "available",
+            Self::Line => "line",
+            Self::Check => "check",
+        }
+    }
+}
+
+/// Structured waiting report emitted on admission wait start and `report_every` (`cmd.cap.run.v3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitNotice {
+    pub why: WaitWhy,
+    pub ask: u64,
+    pub counted: u64,
+    pub total: u64,
+    pub available: u64,
+    pub ahead: u32,
+    pub waited_ms: u64,
+    pub text: String,
+}
+
+/// Why host admission did not grant a share.
 #[derive(Debug)]
+pub enum AdmitError {
+    /// Refused by the admission rule (never fits, loose cap with no room, confined
+    /// without an outer share): emits a v3 `result` with `admitted: false` and status 125.
+    Refused { why: String, waited_ms: u64 },
+    /// The host could not be read or a signal stopped the wait: emits an `error` line
+    /// and status 125 with no `result`.
+    Error(io::Error),
+}
+
+impl AdmitError {
+    pub fn into_io(self) -> io::Error {
+        match self {
+            Self::Refused { why, .. } => io::Error::other(why),
+            Self::Error(e) => e,
+        }
+    }
+}
+
+/// Memory of the host held for one cap until this is dropped or its process ends.
 pub struct Share {
     pub(super) entry: Entry,
     slice_wait: Duration,
+    held_step: u64,
+    names: Rc<dyn Names>,
     _name: Name,
+}
+
+impl fmt::Debug for Share {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Share")
+            .field("entry", &self.entry)
+            .field("slice_wait", &self.slice_wait)
+            .field("held_step", &self.held_step)
+            .finish()
+    }
 }
 
 impl Share {
@@ -39,6 +107,36 @@ impl Share {
             id: self.entry.id(),
             slice_wait: self.slice_wait,
         }
+    }
+
+    /// How far held memory must move before this share updates its name.
+    pub(crate) fn held_step(&self) -> u64 {
+        self.held_step
+    }
+
+    /// Bytes this share currently says it holds.
+    pub fn held(&self) -> u64 {
+        self.entry.held
+    }
+
+    /// Highest held bytes this share currently reports.
+    pub fn most(&self) -> u64 {
+        self.entry.most
+    }
+
+    /// Update what this running share says it holds now (`now`) and its running peak
+    /// (`most`). Binds the new name before dropping the old one so readers never see a gap.
+    pub fn holds(&mut self, now: u64, most: u64) -> io::Result<()> {
+        let mut next = self.entry;
+        next.held = now;
+        next.most = most.max(now).max(self.entry.most);
+        if next == self.entry {
+            return Ok(());
+        }
+        let bound = self.names.bind(&next.name())?;
+        self.entry = next;
+        self._name = bound;
+        Ok(())
     }
 }
 
@@ -84,7 +182,7 @@ fn preview_nested_with(
         return Ok(PreviewNested::Outside);
     };
     if !sliced {
-        return Ok(if entries(list()?)?.contains(&outer) {
+        return Ok(if entries(list()?)?.iter().any(|e| e.same_share(&outer)) {
             PreviewNested::Loose
         } else {
             PreviewNested::Outside
@@ -97,7 +195,7 @@ fn preview_nested_with(
     if !within {
         return Ok(PreviewNested::Outside);
     }
-    Ok(if entries(list()?)?.contains(&outer) {
+    Ok(if entries(list()?)?.iter().any(|e| e.same_share(&outer)) {
         PreviewNested::Inside
     } else {
         PreviewNested::Outside
@@ -113,7 +211,7 @@ pub(crate) fn preview_nested(
 ) -> io::Result<PreviewNested> {
     preview_nested_with(share, slice, || {
         let table = std::fs::read("/proc/net/unix")?;
-        Ok(parse_sockets(&table, PREFIX))
+        Ok(parse_sockets_with_legacy(&table, PREFIX, OLD_PREFIX))
     })
 }
 
@@ -129,20 +227,47 @@ pub(crate) fn preview_nested_in(
     preview_nested_with(share, slice, || files.list_readonly())
 }
 
+/// Receives wait notices and optional wait-ended text (legacy callers print the latter;
+/// v3 reports `waited_ms` in its final `result` line instead).
+trait Reporter {
+    fn wait(&mut self, notice: &WaitNotice);
+    fn over(&mut self, _line: String) {}
+}
+
+struct PlainReporter<F>(F);
+
+impl<F: FnMut(String)> Reporter for PlainReporter<F> {
+    fn wait(&mut self, notice: &WaitNotice) {
+        (self.0)(notice.text.clone());
+    }
+
+    fn over(&mut self, line: String) {
+        (self.0)(line);
+    }
+}
+
+struct NoticeReporter<F>(F);
+
+impl<F: FnMut(&WaitNotice)> Reporter for NoticeReporter<F> {
+    fn wait(&mut self, notice: &WaitNotice) {
+        (self.0)(notice);
+    }
+}
+
 /// Says that a cap waits, again after each [`Settings::report_every`], and when it ends.
-struct Waiting<F> {
+struct Waiting<R> {
     /// Milliseconds since boot.
     start: u64,
     said: Option<u64>,
-    say: F,
+    reporter: R,
 }
 
-impl<F: FnMut(String)> Waiting<F> {
-    fn new(start: u64, say: F) -> Waiting<F> {
+impl<R: Reporter> Waiting<R> {
+    fn new(start: u64, reporter: R) -> Waiting<R> {
         Waiting {
             start,
             said: None,
-            say,
+            reporter,
         }
     }
 
@@ -158,21 +283,23 @@ impl<F: FnMut(String)> Waiting<F> {
         Duration::from_millis((every.as_millis() as u64).saturating_sub(since))
     }
 
-    fn say(&mut self, now: u64, why: &str, settings: &Settings) {
+    fn say(&mut self, now: u64, mut notice: WaitNotice, why_text: &str, settings: &Settings) {
         self.said = Some(now);
         let waited = self.waited(now);
-        (self.say)(format!(
-            "waiting for memory for {waited}: {why} [cap: recheck {}, report_every {}, block_for {}]",
+        notice.waited_ms = now.saturating_sub(self.start);
+        notice.text = format!(
+            "waiting for memory for {waited}: {why_text} [cap: recheck {}, report_every {}, block_for {}]",
             format_duration(settings.recheck),
             format_duration(settings.report_every),
             format_duration(settings.block_for),
-        ));
+        );
+        self.reporter.wait(&notice);
     }
 
     fn over(&mut self, now: u64, how: &str) {
         if self.said.is_some() {
             let waited = self.waited(now);
-            (self.say)(format!(
+            self.reporter.over(format!(
                 "{how}; waited {waited}, which --time does not count"
             ));
         }
@@ -195,7 +322,7 @@ pub struct Host {
     pub(super) settings: Cell<Settings>,
     /// Available memory on the host, in bytes.
     pub(super) available: Box<dyn Fn() -> io::Result<u64>>,
-    pub(super) names: Box<dyn Names>,
+    pub(super) names: Rc<dyn Names>,
     /// Milliseconds since boot, the same for every process.
     pub(super) now: Box<dyn Fn() -> u64>,
     pub(super) pause: Box<dyn Fn(Duration)>,
@@ -212,7 +339,7 @@ impl Host {
         default: Settings,
         read: impl Fn() -> Option<Settings> + 'static,
     ) -> io::Result<Host> {
-        Self::with_names(Box::new(Sockets::new(PREFIX)), default, read)
+        Self::with_names(Rc::new(Sockets::native()), default, read)
     }
 
     /// This host, with share names held as lock files in `dir`.
@@ -227,11 +354,11 @@ impl Host {
                 dir.display()
             )));
         }
-        Self::with_names(Box::new(Files::new(dir)), default, read)
+        Self::with_names(Rc::new(Files::new(dir)), default, read)
     }
 
     fn with_names(
-        names: Box<dyn Names>,
+        names: Rc<dyn Names>,
         default: Settings,
         read: impl Fn() -> Option<Settings> + 'static,
     ) -> io::Result<Host> {
@@ -252,18 +379,18 @@ impl Host {
     #[cfg(all(target_os = "linux", any(test, feature = "integration")))]
     #[doc(hidden)]
     pub fn scripted(space: &str, settings: Settings) -> Host {
-        Self::scripted_names(Box::new(Sockets::new(format!("{space}/"))), settings)
+        Self::scripted_names(Rc::new(Sockets::new(format!("{space}/"))), settings)
     }
 
     /// A host with memory enough and lock-file shares in `dir`, for a process test.
     #[cfg(any(test, feature = "integration"))]
     #[doc(hidden)]
     pub fn scripted_in(dir: PathBuf, settings: Settings) -> Host {
-        Self::scripted_names(Box::new(Files::new(dir)), settings)
+        Self::scripted_names(Rc::new(Files::new(dir)), settings)
     }
 
     #[cfg(any(test, feature = "integration"))]
-    fn scripted_names(names: Box<dyn Names>, settings: Settings) -> Host {
+    fn scripted_names(names: Rc<dyn Names>, settings: Settings) -> Host {
         Host {
             names,
             ram: u64::MAX,
@@ -286,47 +413,99 @@ impl Host {
         slice: Option<&str>,
         say: impl FnMut(String),
     ) -> io::Result<Nested> {
+        self.join_inner(share, slice, Ask::new(0), PlainReporter(say))
+            .map(|(nested, _)| nested)
+            .map_err(AdmitError::into_io)
+    }
+
+    /// [`Host::join`] with v3 structured wait notices and `waited_ms`.
+    pub fn join_ask(
+        &self,
+        share: Option<&str>,
+        slice: Option<&str>,
+        ask: Ask,
+        say: impl FnMut(&WaitNotice),
+    ) -> Result<(Nested, u64), AdmitError> {
+        self.join_inner(share, slice, ask, NoticeReporter(say))
+    }
+
+    fn join_inner(
+        &self,
+        share: Option<&str>,
+        slice: Option<&str>,
+        ask: Ask,
+        reporter: impl Reporter,
+    ) -> Result<(Nested, u64), AdmitError> {
         let Some(share) = share else {
-            return Ok(Nested::Outside);
+            return Ok((Nested::Outside, 0));
         };
         let (name, sliced) = match share.strip_suffix(SLICED) {
             Some(name) => (name, true),
             None => (share, false),
         };
         let Some(outer) = Entry::parse(name).filter(|e| e.running) else {
-            return Ok(Nested::Outside);
+            return Ok((Nested::Outside, 0));
         };
         if !sliced {
-            return Ok(if self.entries()?.contains(&outer) {
-                Nested::Loose
-            } else {
-                Nested::Outside
-            });
+            let live = self
+                .entries()
+                .map_err(AdmitError::Error)?
+                .iter()
+                .any(|e| e.same_share(&outer));
+            return Ok((if live { Nested::Loose } else { Nested::Outside }, 0));
         }
         let level = cap_level(&outer.id());
         let within = slice
             .and_then(|s| s.strip_suffix(".slice"))
             .is_some_and(|s| s.split('-').any(|l| l == level));
         if !within {
-            return Ok(Nested::Outside);
+            return Ok((Nested::Outside, 0));
         }
-        let mut waiting = Waiting::new((self.now)(), say);
+        let start = (self.now)();
+        let mut waited = false;
+        let mut waiting = Waiting::new(start, reporter);
         let gate = loop {
-            if let Some(gate) = self.gate()? {
+            if let Some(gate) = self.gate().map_err(AdmitError::Error)? {
                 break gate;
             }
             let (now, settings) = ((self.now)(), self.settings.get());
             if waiting.due(now, true, settings.report_every) {
-                waiting.say(now, BUSY, &settings);
+                let expected = expected_bytes(ask, &settings);
+                waiting.say(
+                    now,
+                    WaitNotice {
+                        why: WaitWhy::Check,
+                        ask: expected,
+                        counted: 0,
+                        total: settings.total,
+                        available: 0,
+                        ahead: 0,
+                        waited_ms: 0,
+                        text: String::new(),
+                    },
+                    BUSY,
+                    &settings,
+                );
             }
-            self.rest(crate::POLL)?;
+            waited = true;
+            self.rest(crate::POLL).map_err(AdmitError::Error)?;
         };
         // Under the gate no cap is admitted between the two steps, so the share is never
         // seen free if the outer cap ends there.
-        let nested = if self.entries()?.contains(&outer) {
-            let name = format!("{INSIDE}{name}/{}/{}", std::process::id(), next());
+        let live = self
+            .entries()
+            .map_err(AdmitError::Error)?
+            .iter()
+            .any(|e| e.same_share(&outer));
+        let nested = if live {
+            let outer_name = if name.starts_with(V2_PREFIX) {
+                outer.base_name()
+            } else {
+                name.to_owned()
+            };
+            let bind_name = format!("{INSIDE}{outer_name}/{}/{}", std::process::id(), next());
             Nested::Inside(Inside {
-                _name: self.names.bind(&name)?,
+                _name: self.names.bind(&bind_name).map_err(AdmitError::Error)?,
             })
         } else {
             Nested::Outside
@@ -337,9 +516,11 @@ impl Host {
             Nested::Inside(_) => "joined the cap this one is in",
             _ => "the cap this one was in has ended",
         };
-        self.go_on()?;
-        waiting.over((self.now)(), how);
-        Ok(nested)
+        self.go_on().map_err(AdmitError::Error)?;
+        let now = (self.now)();
+        let waited_ms = if waited { now.saturating_sub(start) } else { 0 };
+        waiting.over(now, how);
+        Ok((nested, waited_ms))
     }
 
     /// An error if a signal asked this process to stop. Asked after each pause and again
@@ -375,28 +556,64 @@ impl Host {
     /// Wait until the host can hold `bytes` more, and hold them. `say` gets a line when a
     /// wait starts, after each [`Settings::report_every`] and when it ends.
     pub fn admit(&self, bytes: u64, say: impl FnMut(String)) -> io::Result<Share> {
-        self.ask(bytes, true, say)
+        self.ask_inner(Ask::new(bytes), true, PlainReporter(say))
+            .map(|(share, _)| share)
+            .map_err(AdmitError::into_io)
     }
 
     /// [`Host::admit`] for a [`Nested::Loose`] cap: an error if the host cannot hold it
     /// now, as the outer cap may be waiting for it. It waits only for the check itself.
     pub fn admit_now(&self, bytes: u64, say: impl FnMut(String)) -> io::Result<Share> {
-        self.ask(bytes, false, say)
+        self.ask_inner(Ask::new(bytes), false, PlainReporter(say))
+            .map(|(share, _)| share)
+            .map_err(AdmitError::into_io)
     }
 
-    fn ask(&self, bytes: u64, patient: bool, say: impl FnMut(String)) -> io::Result<Share> {
+    /// Wait until the host can hold `ask`, emitting v3 [`WaitNotice`] records and returning
+    /// the held [`Share`] and total `waited_ms`.
+    pub fn admit_ask(
+        &self,
+        ask: Ask,
+        say: impl FnMut(&WaitNotice),
+    ) -> Result<(Share, u64), AdmitError> {
+        self.ask_inner(ask, true, NoticeReporter(say))
+    }
+
+    /// [`Host::admit_ask`] for a [`Nested::Loose`] cap: refuses immediately if no room.
+    pub fn admit_ask_now(
+        &self,
+        ask: Ask,
+        say: impl FnMut(&WaitNotice),
+    ) -> Result<(Share, u64), AdmitError> {
+        self.ask_inner(ask, false, NoticeReporter(say))
+    }
+
+    fn ask_inner(
+        &self,
+        ask: Ask,
+        patient: bool,
+        reporter: impl Reporter,
+    ) -> Result<(Share, u64), AdmitError> {
         let start = (self.now)();
-        let entry = Entry {
+        let bytes = ask.limit;
+        let initial_settings = self.settings.get();
+        let mut entry = Entry {
             running: false,
-            bytes,
+            rank: ask.rank,
+            limit: bytes,
+            expect: expected_bytes(ask, &initial_settings),
+            held: 0,
+            most: 0,
             pid: std::process::id(),
             n: next(),
             since: start,
         };
         let mut queued = None;
-        let mut waiting = Waiting::new(start, say);
+        let mut waited = false;
+        let mut waiting = Waiting::new(start, reporter);
         loop {
             let settings = self.settings.get();
+            entry.expect = expected_bytes(ask, &settings);
             let never = if settings.counted(bytes) > settings.total {
                 let total = format_size(settings.total);
                 let by = settings.sum_of();
@@ -409,34 +626,48 @@ impl Host {
             };
             if let Some(why) = never {
                 let size = format_size(bytes);
-                return Err(io::Error::other(format!(
-                    "a cap of {size} never fits this host: {why}"
-                )));
+                let waited_ms = if waited {
+                    (self.now)().saturating_sub(start)
+                } else {
+                    0
+                };
+                return Err(AdmitError::Refused {
+                    why: format!("a cap of {size} never fits this host: {why}"),
+                    waited_ms,
+                });
             }
-            let why = match self.check(entry)? {
+            let why = match self.check(entry).map_err(AdmitError::Error)? {
                 Ok(share) => {
                     // Whoever reads the last line may be slow, and must not keep this cap
                     // in the queue, where it holds up later ones.
                     drop(queued.take());
-                    self.go_on()?;
-                    waiting.over((self.now)(), "the host has room");
-                    return Ok(share);
+                    self.go_on().map_err(AdmitError::Error)?;
+                    let now = (self.now)();
+                    let waited_ms = if waited { now.saturating_sub(start) } else { 0 };
+                    waiting.over(now, "the host has room");
+                    return Ok((share, waited_ms));
                 }
                 Err(why) => why,
             };
             let now = (self.now)();
             let busy = matches!(why, Wait::Busy);
             if !patient && !busy {
-                return Err(io::Error::other(format!(
-                    "{}; inside a cap without a slice it cannot wait, as that one may wait for it",
-                    self.explain(&entry, &why, now)
-                )));
+                let waited_ms = if waited { now.saturating_sub(start) } else { 0 };
+                return Err(AdmitError::Refused {
+                    why: format!(
+                        "{}; inside a cap without a slice it cannot wait, as that one may wait for it",
+                        self.explain(&entry, &why, now)
+                    ),
+                    waited_ms,
+                });
             }
             if patient && queued.is_none() {
-                queued = Some(self.names.bind(&entry.name())?);
+                queued = Some(self.names.bind(&entry.name()).map_err(AdmitError::Error)?);
             }
             if waiting.due(now, busy, settings.report_every) {
-                waiting.say(now, &self.explain(&entry, &why, now), &settings);
+                let notice = self.notice(&entry, &why, &settings);
+                let why_text = self.explain(&entry, &why, now);
+                waiting.say(now, notice, &why_text, &settings);
             }
             let mut pause = why.pause(settings.recheck);
             if !busy {
@@ -446,7 +677,8 @@ impl Host {
                 let left = waiting.left((self.now)(), settings.report_every);
                 pause = pause.min(left.max(crate::POLL));
             }
-            self.rest(pause)?;
+            waited = true;
+            self.rest(pause).map_err(AdmitError::Error)?;
         }
     }
 
@@ -458,11 +690,12 @@ impl Host {
         let settings = self.settings.get();
         let now = (self.now)();
         let all = self.entries()?;
-        if let Err(why) = within_total(&me, &all, &settings) {
-            return Ok(Err(why));
-        }
+        let counted = match within_total(&me, &all, &settings) {
+            Ok(counted) => counted,
+            Err(why) => return Ok(Err(why)),
+        };
         let available = (self.available)()?;
-        if let Err(why) = room(&me, &all, available, now, &settings) {
+        if let Err(why) = room(&me, &all, available, counted, now, &settings) {
             return Ok(Err(why));
         }
         self.hold(Entry {
@@ -472,25 +705,49 @@ impl Host {
         .map(Ok)
     }
 
+    fn notice(&self, me: &Entry, why: &Wait, settings: &Settings) -> WaitNotice {
+        let (wait_why, counted, available, ahead) = match why {
+            Wait::Busy => (WaitWhy::Check, 0, 0, 0),
+            Wait::Sum(running) => (WaitWhy::Total, settings.counted(sum(running)), 0, 0),
+            Wait::Memory { available, counted } => (WaitWhy::Available, *counted, *available, 0),
+            Wait::Behind {
+                ahead,
+                available,
+                counted,
+                ..
+            } => (WaitWhy::Line, *counted, *available, *ahead),
+        };
+        WaitNotice {
+            why: wait_why,
+            ask: me.expect,
+            counted,
+            total: settings.total,
+            available,
+            ahead,
+            waited_ms: 0,
+            text: String::new(),
+        }
+    }
+
     /// Why, by what the check itself read.
     fn explain(&self, me: &Entry, why: &Wait, now: u64) -> String {
         let settings = self.settings.get();
-        let size = format_size(me.bytes);
+        let size = format_size(me.limit);
         match why {
             Wait::Busy => format!("this cap needs {size}; {BUSY}"),
             Wait::Behind { first: w, .. } => format!(
                 "this cap needs {size}; the {} cap of pid {} has waited {} and goes first until {} (cap.block_for)",
-                format_size(w.bytes),
+                format_size(w.limit),
                 w.pid,
                 format_duration(Duration::from_secs(w.age(now).as_secs())),
                 format_duration(settings.block_for),
             ),
             Wait::Sum(running) => {
                 let mut largest = running.clone();
-                largest.sort_by_key(|e| std::cmp::Reverse(e.bytes));
+                largest.sort_by_key(|e| std::cmp::Reverse(e.limit));
                 let names: Vec<_> = largest
                     .iter()
-                    .map(|e| format!("{} pid {}", format_size(e.bytes), e.pid))
+                    .map(|e| format!("{} pid {}", format_size(e.limit), e.pid))
                     .collect();
                 format!(
                     "this cap needs {size} and {} running cap(s) have {} of {} ({}): {}",
@@ -501,19 +758,22 @@ impl Host {
                     names.join(", "),
                 )
             }
-            Wait::Memory(available) => format!(
+            Wait::Memory { available, .. } => format!(
                 "a cap of {} needs {} and the host has {}",
-                tenths(me.bytes, true),
-                settings.needed(me.bytes),
+                tenths(me.limit, true),
+                settings.needed(me.limit),
                 tenths(*available, false),
             ),
         }
     }
 
     pub(super) fn hold(&self, entry: Entry) -> io::Result<Share> {
+        let settings = self.settings.get();
         Ok(Share {
             _name: self.names.bind(&entry.name())?,
-            slice_wait: self.settings.get().slice_wait,
+            slice_wait: settings.slice_wait,
+            held_step: settings.held_step,
+            names: Rc::clone(&self.names),
             entry,
         })
     }
@@ -525,20 +785,36 @@ impl Host {
     }
 }
 
+fn expected_bytes(ask: Ask, settings: &Settings) -> u64 {
+    match ask.expect {
+        Some(expect) => expect.min(ask.limit),
+        None => settings.counted(ask.limit),
+    }
+}
+
 /// Whether a [`confined`](super::confined) cap may run: only in the slice of a cap that
 /// has a share of the host. Its cgroup tells, as nothing in a sandbox can leave that one,
 /// whatever became of the environment. A memory limit alone does not count: nobody has
 /// counted it for the host.
 #[cfg(target_os = "linux")]
-pub fn in_sandbox() -> io::Result<()> {
+pub fn in_sandbox_v3() -> Result<(), AdmitError> {
     let group = crate::cgroup_of("self").unwrap_or_default();
-    let table = std::fs::read("/proc/net/unix")?;
-    if held(&group, &entries(parse_sockets(&table, PREFIX))?) {
+    let table = std::fs::read("/proc/net/unix").map_err(AdmitError::Error)?;
+    let all = entries(parse_sockets_with_legacy(&table, PREFIX, OLD_PREFIX))
+        .map_err(AdmitError::Error)?;
+    if held(&group, &all) {
         return Ok(());
     }
-    Err(io::Error::other(
-        "in this sandbox a cap can take no share of the host, and it has no slice of a cap with one around it",
-    ))
+    Err(AdmitError::Refused {
+        why: "in this sandbox a cap can take no share of the host, and it has no slice of a cap with one around it".into(),
+        waited_ms: 0,
+    })
+}
+
+/// [`in_sandbox_v3`] as an [`io::Result`].
+#[cfg(target_os = "linux")]
+pub fn in_sandbox() -> io::Result<()> {
+    in_sandbox_v3().map_err(AdmitError::into_io)
 }
 
 /// Whether a Seatbelt-confined macOS cap has a live outer cap share in `SHARE_ENV`.
