@@ -1,0 +1,21 @@
+{
+  "unit": "builder",
+  "at": "20270102T120300Z",
+  "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "state": "stalled",
+  "way": "hgl-ai deploy override roll builder@a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 --reason TEXT",
+  "hosts": {
+    "host-a": {
+      "installed": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "state": "stalled",
+      "reason": "release test failed on linux-x86_64",
+      "way": "hgl-ai deploy override roll builder@a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 --reason TEXT"
+    },
+    "host-b": {
+      "installed": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "wanted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "state": "rolled"
+    }
+  }
+}
