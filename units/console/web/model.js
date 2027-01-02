@@ -106,9 +106,12 @@ export function step(name, reason) {
 
 const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
 
-/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+/**
+ * Whether the wait is a reported block. `state.origin` tells, where it is stated: a report and a
+ * decision can have the same label and text. A row from before that field has only the marker.
+ */
 const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
-  && t.state.detail === "blocked";
+  && (t.state.origin ? t.state.origin === "report" : t.state.detail === "blocked");
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -250,15 +253,15 @@ function activeTask(state, reason) {
 
 /**
  * The usual duration in whole seconds for an active task's current step from
- * `doc.state.usual.<repo>`, preferring its unit's row over the repository-wide row.
+ * `doc.state.usual.<repo>`. Use the repository row unless one unit row matches.
  */
-function usualFor(docs, t, unit) {
+function usualFor(docs, t) {
   const rows = docs[USUAL + token(t.repo)]?.rows;
   if (!rows?.length) return null;
   const state = t.state;
   const same = (r) => r.state === state.name && (r.for ?? null) === (state.for ?? null);
-  const matched = (unit ? rows.find((r) => same(r) && r.unit === unit) : null)
-    ?? rows.find((r) => same(r) && !r.unit);
+  const units = rows.filter((r) => same(r) && r.unit && t.labels?.includes(`unit:${r.unit}`));
+  const matched = units.length === 1 ? units[0] : rows.find((r) => same(r) && !r.unit);
   return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
 }
 
@@ -319,7 +322,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
   const stopped = t.state?.for === "owner" || (labelledBlocked(t) && !busy.has(key));
   const usualSec = docs && !stopped && !t.closed_at && activeTask(stateName, state?.for)
-    ? usualFor(docs, t, area) : null;
+    ? usualFor(docs, t) : null;
   const usualMs = usualSec === null ? null : usualSec * 1000;
   // Eligibility can change without a change of state.
   const since = stateName === "QUEUED" ? null : state?.since ?? null;
@@ -338,7 +341,8 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
-    detail: blocked ? "" : detail(state),
+    // The bare marker says no more than the step does.
+    detail: blocked && state.detail === "blocked" ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
@@ -583,7 +587,7 @@ function became({ answer, messages = [] }) {
   else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
   else out.push({ at: null, says: "Still on its way to who asked" });
   const came = messages.findLast((m) => m.outcome);
-  if (came) out.push({ at: time(came.at), says: came.body });
+  if (came) out.push({ at: time(came.at), says: came.body ?? "See the thread for the outcome." });
   return out;
 }
 
@@ -615,7 +619,7 @@ export function questions(docs, status) {
       answer: q.answer ? answered(q) : "",
       became: q.answer ? became(q) : [],
       ended: ENDED[q.state] ?? "",
-      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body ?? "" })),
       older: q.older ?? 0,
     };
   });
@@ -1002,6 +1006,7 @@ export function proposals(docs, status, now) {
       since: p.at,
       at: time(p.at),
       ended: time(p.ended_at),
+      needsWords: p.act === "pass" && t.messages?.some((m) => m.id === p.message && m.body === undefined),
       facts: facts(p, t, docs, status),
       became: outcome(p, t, status),
       // It changes what the deputy may do.
@@ -1216,6 +1221,7 @@ const PURPOSES = {
   release: "for a release",
   artifact: "to install",
   nightly: "for the night",
+  main: "of a fixed main",
 };
 const STATUS = { queued: "In the queue", paused: "Paused", running: "Runs" };
 
@@ -1233,25 +1239,90 @@ function progress(docs) {
 
 const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
 
+export const FIRST_TEST_DAYS = 8;
+
 /**
  * How many first tests of a task failed: a line for each repository, with its platforms. `rows`
  * are the first tests, as the console found them; `null`: it has not read them all yet. One
  * whose record states no end is in neither span and is counted as `undated`.
  */
-export function firstTests(rows, now) {
-  const spans = [["day", now - DAY, now], ["before", now - 8 * DAY, now - DAY]];
+export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
+  const start = now - days * DAY;
+  const spans = [["day", now - DAY, now], ["before", start, now - DAY]];
   const share = (of) => Object.fromEntries(spans.map(([name, from, to]) => {
     const ended = of.filter((r) => time(r.at) > from && time(r.at) <= to);
     const failed = ended.filter((r) => r.failed).length;
     return [name, { failed, ended: ended.length, share: ended.length ? `${Math.round((100 * failed) / ended.length)}%` : "" }];
   }));
   const by = (of, field) => [...new Set(of.map((r) => r[field]))].sort(text).map((name) => [name, of.filter((r) => r[field] === name)]);
-  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > now - 8 * DAY && time(r.at) <= now));
+  const shown = (rows ?? []).filter((r) => !r.at || (time(r.at) > start && time(r.at) <= now));
   return by(shown, "repo").map(([repo, all]) => [repo, all, all.filter((r) => r.at)]).map(([repo, all, of]) => ({
     repo,
     ...share(of),
     undated: all.length - of.length,
     platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
+
+const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run", incomplete: "is not complete", unknown: "does not say what it should hold", passed: "passed" };
+const MAIN_MARKS = { failed: "bad", running: "work", passed: "good" };
+
+/** The values of each key, of `rows` of a key and a value. */
+const byKey = (rows) => {
+  const all = new Map();
+  for (const [key, value] of rows) {
+    if (all.has(key)) all.get(key).push(value);
+    else all.set(key, [value]);
+  }
+  return all;
+};
+
+/** The units by name, or of more than `most` how many. */
+const unitsOf = (units, most) => units.length > most ? some(units.length, "unit") : units.join(", ");
+
+/** Each unit that ran, with its platforms: "cli on linux-x86_64". Of more than `most` units how many. */
+const ranOn = (ran, most = Infinity) => {
+  const units = byKey(ran.map((r) => [r.unit, r.platform]));
+  const on = byKey([...units].map(([unit, platforms]) => [platforms.sort(text).join(", "), unit]));
+  return [...on].map(([platforms, of]) => `${unitsOf(of, most)} on ${platforms}`);
+};
+
+/** How many commits each unit has beyond those with a row of it: "2 for cli, kit". "" for none. */
+const furtherFor = (others) => {
+  const units = count(others.flatMap((o) => o.units)).sort(([a], [b]) => text(a, b));
+  const by = byKey(units.map(([unit, commits]) => [commits, unit]));
+  return list([...by].map(([commits, of]) => `${commits} for ${unitsOf(of, 3)}`));
+};
+
+/**
+ * Up to which commit the main of each repository is tested in full, and how many landings ago
+ * that was. `rows` are as the console found them; `null`: it has not read all builds yet.
+ */
+export function mainTests(rows) {
+  return (rows ?? []).map(({ repo, tested, others, newest }) => ({
+    repo,
+    others: (others ?? []).map(({ head, units }) => ({ head, units: units.join(", ") })),
+    further: furtherFor(others ?? []),
+    tested: tested.map(({ head, later, more, unordered, ran }) => ({
+      head,
+      commit: head.slice(0, 12),
+      later: later === null ? "landings since not known"
+        : more && !later ? "no later landing known"
+        : more ? `at least ${some(later, "landing")} ago`
+          : later ? `${some(later, "landing")} ago` : "no landing since",
+      ran: ranOn(ran),
+      brief: list(ranOn(ran, 3)),
+      unordered: Boolean(unordered),
+    })),
+    // More than one where they are of the same second.
+    newest: (newest ?? []).map(({ head, state, of, missing }) => ({
+      mark: MAIN_MARKS[state] ?? "warn",
+      head,
+      says: `${head ? head.slice(0, 12) : "A run of several commits"} ${MAINS[state] ?? state}`,
+      of: ranOn(of),
+      missing: ranOn(missing),
+      lacks: missing.length ? `no record of ${list(ranOn(missing, 3))}` : "",
+    })),
   }));
 }
 
@@ -1609,7 +1680,7 @@ function lines({ now = {} }) {
 
 /** Pieces of one line, each a list of `{ at, share }`: none where a figure is not known. */
 function pieces(load, { of, all }) {
-  const rows = all ? (load.history ?? []) : [];
+  const rows = all && load.history_every_s > 0 ? (load.history ?? []) : [];
   const out = [];
   let last = null;
   for (const row of rows) {

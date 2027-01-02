@@ -488,7 +488,7 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     r["head"] = "1".repeat(40).into();
     h.doc_create(&key(FIRST), r).await.unwrap();
     worker.dispatch(h.clone(), FIRST.into());
-    let ended = worker.end(h.as_ref(), FIRST).await.unwrap();
+    let ended = worker.end(h.as_ref(), FIRST, None).await.unwrap();
     assert_eq!(ended.value["status"], "not-run");
     assert_eq!(ended.value["not_run_cause"], "ended");
     worker.drained().await;
@@ -510,7 +510,7 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
         .lock()
         .unwrap()
         .extend([running(FIRST), running(SECOND)]);
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     tokio::pin!(end);
     assert!(end.as_mut().now_or_never().is_none());
     assert!(cancel.is_cancelled());
@@ -624,7 +624,7 @@ async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
         h.doc_create(&key(FIRST), lost).await.unwrap();
         // The hub is away as the end is stated.
         memory.cut("evt.builder.not_run", 0);
-        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST))
+        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST, None))
             .await
             .unwrap()
             .value;
@@ -650,7 +650,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
         .await
         .unwrap();
     let ending = memory.gate(&format!("put:{}", key(FIRST)));
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     let adopt = async {
         ending.reached().await;
         assert!(worker.active.lock().unwrap().contains_key(FIRST));
@@ -765,7 +765,8 @@ async fn a_tree_removal_leaves_a_waiting_build_its_record() {
 /// hgl-ai#3028, item 2: `builder.lock` does not cover another machine or root.
 #[tokio::test(start_paused = true)]
 async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
-    let (memory, h) = hub();
+    let (memory, clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
     let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
     let _busy = first.slots.acquire().await.unwrap();
@@ -785,7 +786,10 @@ async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
     r["id"] = SECOND.into();
     // It is not accepted while the second may have missed it.
     memory.cut(&owner::late_doc("host-a"), 0);
-    first.submit(h.clone(), r.clone()).await.unwrap_err();
+    let mut submission = Box::pin(first.submit(h.clone(), r.clone()));
+    assert!(submission.as_mut().now_or_never().is_none());
+    clock.advance(chrono::Duration::from_std(first.lane.cfg.waits.get().result_retry).unwrap());
+    assert!(!submission.await.unwrap().repeated);
     assert!(first.submit(h.clone(), r).await.unwrap().repeated);
     first.drained().await;
     let owner = second.generation.load(std::sync::atomic::Ordering::SeqCst);
@@ -899,9 +903,9 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
 }
 
 /// A scripted clock that tells how long each wait is, once it is armed.
-struct Waits {
-    clock: hgl_ai_kit::clock::ScriptedClock,
-    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+pub(super) struct Waits {
+    pub(super) clock: hgl_ai_kit::clock::ScriptedClock,
+    pub(super) armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
 }
 
 #[async_trait]
@@ -944,7 +948,7 @@ impl Looks {
         let script = crate::lane::scripted::Script::default();
         script.tree.lock().unwrap().list = Some(json!([]));
         let file = root.path().join("host.toml");
-        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nrules_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
         std::fs::write(&file, others).unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
             "root":root.path(),"tree":"unused","checks":"unused",
@@ -1006,7 +1010,7 @@ async fn a_start_outlives_a_failed_listing_of_the_landings() {
     use faulty::{Fault, Faulty};
     let mut site = Looks::new().await;
     site.save_landing().await;
-    let away = Faulty::at(&site.h, "keys", "doc.builder.landing.", Fault::Away, 1);
+    let away = Faulty::at(&site.h, "hold", "doc.builder.landing.", Fault::Away, 1);
     let ownership = site.worker.start(away).await.unwrap();
     let row = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
     assert!(row["done"].is_null(), "{row}");
@@ -2302,6 +2306,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let old_pins = key_of(json!(["ready.v3", input]));
     let before_batch_check = key_of(json!(["ready.v4", input]));
     let before_external_batch_check = key_of(json!(["ready.v5", input]));
+    let before_integration_lint = key_of(json!(["ready.v6", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
@@ -2318,6 +2323,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         (old_pins, false),
         (before_batch_check, false),
         (before_external_batch_check, false),
+        (before_integration_lint, false),
         (current.clone(), true),
     ] {
         let mut proof = record(FIRST, "pass");
@@ -2367,11 +2373,11 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","author_wait":"0s","author_late":"1800s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":4});
-    assert_eq!(shown, json!({ "in_force": first }));
+    assert_eq!(shown, json!({ "in_force": first, "host_file": first }));
 
     // A wait that runs takes up the change, without a restart.
     let retry = worker.clone();
@@ -2385,16 +2391,16 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","absent_for":"2700s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","author_wait":"0s","author_late":"1800s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":2});
-    assert_eq!(shown, json!({ "in_force": good }));
+    assert_eq!(shown, json!({ "in_force": good, "host_file": good }));
     kept.await.unwrap();
 
     set("kept_retry = '0s'");
     clock.advance(chrono::Duration::seconds(30));
-    let bad = json!({"in_force":good,"refused":"waits.kept_retry is not from 1s to 3600s"});
+    let bad = json!({"in_force":good,"host_file":good,"refused":"waits.kept_retry is not from 1s to 3600s"});
     assert_eq!(watch.next().await.unwrap(), bad);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());

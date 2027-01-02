@@ -372,26 +372,14 @@ fn an_end_while_the_older_messages_are_read_stops_the_turn() {
     for known in [true, false] {
         let f = Fixture::deputy();
         let (req, first, said) = evicted(&f);
-        let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut role = f
-            .bridged(&req, &bridge, &ARGS)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let taken = Taken::next(&bridge);
-        assert_eq!(taken.1["send"]["body"]["message"], FIRST);
-        let end = json!({"turn":req["turn_id"],"decision":{"action":"end"},"reason":"stuck"});
-        // More than a pipe holds: the write ends once the role has read the end.
-        let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
-        let mut stdin = role.stdin.take().unwrap();
-        stdin.write_all(lines.as_bytes()).unwrap();
         let last = if known { said } else { unmarked(&said) };
-        taken.answer(&page(json!([first, last]), 2).to_string());
-        let r = f.checked(&req, &ARGS, role.wait_with_output().unwrap());
-        assert_eq!(r["outcome"], "failed", "{r}");
-        assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+        let meet = |bridge: &TcpListener| {
+            let taken = Taken::next(bridge);
+            assert_eq!(taken.1["send"]["body"]["message"], FIRST);
+            taken
+        };
+        let reply = page(json!([first, last]), 2);
+        let (r, bridge) = f.ended_in_a_read(&req, &ARGS, meet, &reply);
         if known {
             assert_eq!(r["messages"], json!([]));
         } else {
@@ -1003,4 +991,19 @@ fn the_turn_of_another_role_proposes_no_act() {
     let said = f.text("act");
     let result: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
     assert_eq!(result["code"], "not-the-deputy", "{result}");
+}
+
+/// hgl-ai#8585: after a first turn that is `blocked` and published nothing, the bridge would
+/// run the note once more.
+#[test]
+fn an_unknown_kind_ends_clean_and_is_named_in_the_result() {
+    let f = Fixture::deputy();
+    let mut req = request();
+    req["notes"][0]["note"]["env"]["kind"] = json!("note.new-thing");
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("note.new-thing"), "{r}");
+    assert!(r.get("failure").is_none(), "{r}");
+    assert_eq!(r["messages"], json!([]));
+    assert!(f.run.runs().is_empty() && f.tree.runs().is_empty());
 }

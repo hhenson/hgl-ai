@@ -173,12 +173,41 @@ pub(super) async fn flow_needs(run: &Run, needs: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The tier of the second is needed only to land, so it joins. The train passes and is held
+/// for it, and the status says what it needs.
+#[tokio::test]
+async fn a_joined_member_below_its_tier_is_told_the_minimum_while_its_train_is_held() -> Result<()>
+{
+    let run = live::second_below_its_tier().await?;
+    flow_needs(&run, &["pull-request", "tested"]).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let batch = live::second_told_its_minimum(&run).await?;
+    assert!(batch.starts_with("train member 2 of 2 on "));
+    let tip = live::saved_tip(&run).await?;
+    assert_eq!(tip.pr, 35);
+    pass_tip(&run, &tip).await?;
+    run.lander.exercise_train("demo").await?;
+    live::second_told_its_minimum(&run).await?;
+    let held = |pr| {
+        let last = told(&run.hub, pr).pop().unwrap();
+        last.body
+            .to_string()
+            .contains("train gate passed, waiting for landing proofs")
+    };
+    assert!(held(34) && held(35));
+    // The same gate still stands on the prefix, and nothing landed.
+    assert_eq!(live::saved_tip(&run).await?, tip);
+    assert!(landings(&run.hub).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
 pub(super) async fn waive_tests(run: &Run, pr: u64) -> Result<()> {
     flow_needs(run, &["tested"]).await?;
     waive_test_need(run, pr).await
 }
 
-async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
+pub(super) async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
     let rules = run.fleet.hub("rules");
     let key = "doc.rules.rules";
     let mut doc = rules.doc_get(key).await?.unwrap();
@@ -350,17 +379,30 @@ async fn one_round_refuses_fifteen_train_conflicts_and_gates_ten_members() -> Re
     enable_length(&run, 10)?;
     run.lander.exercise_round("demo").await?;
 
+    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    let gate = saved.value["train_gate"]["members"].as_array().unwrap();
     let refusals = stated(&run.hub, REFUSED);
     assert_eq!(refusals.len(), 15);
     for (event, (pr, member)) in refusals.iter().zip(conflicts) {
         assert_eq!(event.body["kind"], "CONFLICT");
+        assert_eq!(event.body["request"], format!("land-{pr}"));
         assert_eq!(
             event.body["line"],
             format!("demo#{pr}: conflicts with #{member} in the train CONFLICT")
         );
+        let admission = gate
+            .iter()
+            .find(|m| m["staged"]["pr"] == member)
+            .expect("missing blocking admission");
+        assert_eq!(
+            event.body["blocking_member"],
+            json!({
+                "pr": admission["staged"]["pr"],
+                "head": admission["staged"]["head"],
+                "request": admission["request"],
+            })
+        );
     }
-    let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
-    let gate = saved.value["train_gate"]["members"].as_array().unwrap();
     assert_eq!(gate.len(), 10);
     for (i, pr) in members.into_iter().enumerate() {
         assert_eq!(gate[i]["staged"]["pr"], pr);

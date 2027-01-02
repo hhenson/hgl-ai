@@ -6,6 +6,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 pub use store::CxxStore;
 pub(crate) use store::Seed;
+pub use store::rust::RustSeed;
+pub(in crate::exec::local) use store::rust::incremental_bytes;
 
 use crate::build::{CxxStats, CxxUncacheable, Platform};
 use sha2::{Digest as _, Sha256};
@@ -32,7 +34,7 @@ impl Local {
         {
             let layout = self.fetch_layout()?;
             (
-                self.profiled_sources(&layout, sources, logs, cancel)?,
+                self.profiled_sources(ws, &layout, sources, logs, cancel)?,
                 layout.sources,
             )
         } else {

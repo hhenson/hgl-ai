@@ -30,12 +30,30 @@ escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
 `no trees` when none match; with `--json`, it prints the full JSON array. Each
 JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
-place's current life (absent where unknown, or for a main or legacy tree). Both
-sizes are measured after the place lock is released. The walk lists every
+place's current life (absent where unknown, or for a main or legacy tree), and
+`opening`, the id of its present opening, which `remove --opening` takes (absent where
+none is on record, or for a main or legacy tree; hgl-ai#7767). Both sizes are
+measured after the place lock is released. The walk lists every
 directory of each tree and reads the metadata of each entry for its length, so on a
 host with many trees it takes minutes. `--no-size` leaves out the walk and both
 fields, for a caller that reads only keys, paths and users (hgl-ai#6569); the table
 then has `-` under `SIZE`.
+
+Tree reads its host file on each invocation and has no hub identity or rules
+reader. The host file controls the work root and authenticated clone destination.
+For hgl-ai#7630, entries in `doc.rules.v2` do not affect these settings:
+
+| Setting | Effective value |
+| --- | --- |
+| Stale age | Host file's `stale_after`, default 3 days |
+| Open directory depth during removal | 32 levels |
+| Git traversal depth for health | 32 levels |
+| Lock and workspace findings for health | 64 retained, 5 sampled |
+| Evidence file, place and names budgets | 10 MiB, 50 MiB and 4 MiB |
+| Reopen reason | 4,096 characters |
+| Restore tip batch | 1,024 tips |
+| Retirement copy details | 64 KiB |
+| Issue slug | 40 characters |
 
 Under the work root, `.tasks/<repo>-N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. A path of a build has no `#`: Java and the
@@ -66,6 +84,33 @@ checkout as it is, and `refresh` in the result has the reason and a sample of th
 in the way. Without `recover` that is the error `not-clean`. A lookup that fails, such as
 of a forge that does not answer, and a verdict on a head that a push replaced are errors
 with `recover` too, and leave the owed claim.
+
+A turn that only reads names its commit in `at`: a reviewer's, or a topic's such as for a
+sign-off. Where the task's tree is a writer's, or another user has it, the reader gets a
+tree of its own at that commit (hgl-ai#8146), `<place>-read-<role>` or
+`<place>-read-topic-<name>` beside the others. The writer's tree can stand anywhere and
+be in use: it is neither moved nor claimed. On a host where the task is not worked the
+first reader takes the task's tree. For a user that writes, or a build, `at` is still
+refused as `not-at-head` where a writer's tree stands elsewhere.
+
+A reader's tree has no key of its own. `make` answers with the task's key and the `dir`,
+and `free` with that key frees the tree that its user has. In `list` it is under `reads`
+on the row of the task's tree, which `--seat` looks at too, and no size counts it.
+`override release KEY --at ID` finds its claim by the ID and names the tree as `reader`. The
+same command again tells of that release, and of the last one where others followed, also
+where a writer has the task's tree.
+
+One turn of a reader's seat reads at a time. While another one has the seat's own tree or
+the task's, `make` is `in-use`, also where the other of the two is free. A turn that asks
+again gets the tree that it has, whoever reads in the other one. A `free` by another
+turn of the reader's seat is `in-use`, with the same turn as `holder` that `make` names, also
+where a reviewer of another task has the tree of that role.
+
+It is kept for the next rounds of its reader until the task's place is removed, and that
+removal takes it, once no turn has it. There is one for each reviewer and topic of the
+task. It holds the files of one commit and no build output; Git objects are shared, but
+those of a submodule are its own. What is left in it is no work: the next `make` resets
+it, a damaged one is made again, and no removal saves anything of it or waits for it.
 
 Test and debug copies use a pushed commit or replay a gate with
 `from_build` and `merge`. Roles checks the gate result. Tree verifies both

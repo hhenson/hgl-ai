@@ -42,7 +42,7 @@ async fn watch_claims_only_the_named_run_even_after_expiry() {
         let id = field(&b["gate"], "run").unwrap();
         let mut rows = h.doc_watch(&key(id)).await.unwrap();
         let claimed = tokio::select! {
-            _ = t.jobs.watch_kept(&h) => panic!("watch ended"),
+            _ = t.jobs.watch_builds(&h) => panic!("watch ended"),
             row = rows.next() => row.unwrap().unwrap(),
         };
         let r = &claimed.value;
@@ -104,7 +104,8 @@ async fn admitted_work_occupies_a_gate_place_and_a_transfer_cannot_repeat_it() {
     let cancel = Cancel::default();
     let begun = AtomicBool::new(false);
     {
-        let job = t.jobs.run_job(h.clone(), id, &cancel, &begun);
+        let mut held = None;
+        let job = (t.jobs).run_job(h.clone(), id, &cancel, &begun, &mut held);
         tokio::pin!(job);
         tokio::select! {
             result = &mut job => panic!("ended before admission: {result:?}"),
@@ -128,7 +129,9 @@ async fn admitted_work_occupies_a_gate_place_and_a_transfer_cannot_repeat_it() {
     let (peer, other) = two.tester("test-b", linux(), &[]);
     let worker = other.jobs.for_run(&moved.value);
     let begun = AtomicBool::new(false);
-    let result = worker.run_job(peer.clone(), id, &cancel, &begun).await;
+    let result = worker
+        .run_job(peer.clone(), id, &cancel, &begun, &mut None)
+        .await;
     assert!(!begun.load(Ordering::Relaxed));
     worker
         .finish(peer.as_ref(), id, &Err(result.unwrap_err()))

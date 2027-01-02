@@ -166,7 +166,7 @@ async fn the_record_of_a_sent_note_has_the_setting_of_that_time() {
     fleet.attempts.recv().await.unwrap();
     assert_eq!(handled(&mut up, "e1").await, Handled::Done);
     // After the note is fixed, and before it is out.
-    let gate = fleet.bus.gate(&format!("get:{RULES}"));
+    let gate = fleet.bus.gate(&format!("wrote:{}", wake::RECORD));
     fleet.after(300);
     gate.reached().await;
     let sending = fleet.once(wake::RECORD, |v| v["open"][0]["post"] == "sending");
@@ -377,7 +377,7 @@ async fn a_release_wakes_the_deputy_by_its_row() {
     let rows = json!([{ "event": "evt.release.published", "stage": "beside", "per_day": 1 }]);
     let mut fleet = Fleet::waking(rows, 0).await;
     let _up = fleet.start().await;
-    fleet.published(&release("without-a-question"));
+    fleet.inject(&release("without-a-question"));
     let sent = fleet.attempts.recv().await.unwrap();
     let notes = fleet.noted(1).await;
     let event = &notes[0].body["event"];
@@ -396,9 +396,21 @@ async fn a_release_is_told_whatever_the_rules_are() {
     let mut fleet = Fleet::waking(json!([]), 0).await;
     fleet.rule("urgent", json!(["evt.x.y"])).await;
     let mut up = fleet.start().await;
-    fleet.published(&release("without-a-question"));
+    fleet.inject(&release("without-a-question"));
     fleet.attempts.recv().await.unwrap();
     let id = "01JFX450100000000000000001";
+    assert_eq!(handled(&mut up, id).await, Handled::Done);
+}
+
+/// Nor the line of a standing role.
+#[tokio::test]
+async fn a_move_is_told_whatever_the_rules_are() {
+    let mut fleet = Fleet::waking(json!([]), 0).await;
+    fleet.rule("urgent", json!(["evt.x.y"])).await;
+    let mut up = fleet.start().await;
+    fleet.inject(&place("controller-moved"));
+    fleet.attempts.recv().await.unwrap();
+    let id = "place-moved-controller-2";
     assert_eq!(handled(&mut up, id).await, Handled::Done);
 }
 

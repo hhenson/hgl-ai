@@ -3,6 +3,7 @@ use hgl_ai_kit::testing::hub_process::OwnedDir;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 mod commands;
+mod mac;
 mod moves;
 
 const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
@@ -84,6 +85,7 @@ fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
         copies: vec![],
         hands_over,
         home: "/home/svc".into(),
+        served: false,
     }
 }
 
@@ -110,8 +112,17 @@ fn a_service_of_a_pair_starts_the_protected_program_as_its_launcher_did() {
         assert!(has(&lander, line), "{line} in {lander}");
     }
     // For any other unit systemd's own limit for a stop stays.
-    let state = unit("state", &["state"], false).service("state", "a", &limits, None);
-    assert!(!state.contains("KillMode") && !state.contains("TimeoutStopSec"));
+    let rules = unit("rules", &["rules"], false).service("rules", "a", &limits, None);
+    assert!(!rules.contains("KillMode") && !rules.contains("TimeoutStopSec"));
+    // The old state serves until its standby is ready, also where its profile is from before
+    // (hgl-ai#8528).
+    for hands_over in [false, true] {
+        let state = unit("state", &["state"], hands_over).service("state", "a", &limits, None);
+        for line in ["KillMode=mixed", "TimeoutStopSec=infinity"] {
+            assert!(has(&state, line), "{line} in {state}");
+        }
+        assert_eq!(state.matches("TimeoutStopSec=").count(), 1);
+    }
     // Where root's file says that it hands over, it has the lines of the others, once.
     let over = unit("lander", &["lander"], true).service("lander", "a", &limits, None);
     assert_eq!(over.matches("KillMode=mixed\n").count(), 1);

@@ -8,20 +8,22 @@ impl Lander {
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        asks: &[&LandAsk],
+        stack: IndividualStack<'_>,
         main: &str,
         tip: &Staged,
     ) -> Result<bool> {
         let mut train = Train::default();
+        // The gate of the tip has passed, and it covers them all.
+        lane.started = stack.asks.iter().map(|ask| ask.request.clone()).collect();
         let mut members = Vec::new();
         let mut candidates = Vec::new();
-        for &ask in asks {
+        for ask in stack.asks {
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
             // Rejudge on each proposed parent. Restore individual mode even
             // when the receiver or the evidence store cannot answer.
             lane.train = Some(train);
-            let looked = Box::pin(self.look(lane, s, ask, None)).await;
+            let looked = Box::pin(self.look(lane, s, ask, None, None)).await;
             train = lane.train.take().expect("stack");
             let (Ok(answered), mut view, mut judged) = looked? else {
                 return Ok(false);
@@ -113,7 +115,7 @@ impl Lander {
         let work = TrainWork {
             gate,
             passes,
-            stack: true,
+            stack: Some(stack.mirror_refs),
         };
         let mark = lane.mark.take().context("no stack mark")?;
         let land = self.land_train(s, r, remote, mark, work, &candidates, None);

@@ -163,7 +163,7 @@ async fn a_scoped_single_names_its_task_and_settles_from_the_saved_mark() -> Res
     for lost in [false, true] {
         let rig = change("", None, &["src/b"]).await?;
         let clock = ScriptedClock::at_epoch();
-        let idle = Arc::new(tokio::sync::Notify::new());
+        let idle = Arc::new(Idle::default());
         let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));

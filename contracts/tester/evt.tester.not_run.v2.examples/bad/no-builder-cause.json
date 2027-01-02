@@ -1,0 +1,29 @@
+{
+  "env": {
+    "kind": "evt.tester.not_run",
+    "v": 2,
+    "sender": "tester.test-a",
+    "id": "main-missing-tester",
+    "time": "20261231T192000Z"
+  },
+  "body": {
+    "purpose": "main",
+    "batch": "main-20261231-04",
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "id": "20261231-193000-bb0003",
+    "kind": "main",
+    "build": "20261231-192000-aa0005",
+    "builder": "build-a",
+    "host": "test-a",
+    "ask": "ask-main-no-tester",
+    "tree": "2222222222222222222222222222222222222222",
+    "steps": [],
+    "status": "not-run",
+    "reason": "no tester for the platform",
+    "not_run_cause": "no-builder"
+  }
+}

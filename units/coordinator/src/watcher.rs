@@ -32,8 +32,10 @@ impl<'a> Watcher<'a> {
         let mut last = None;
         loop {
             let Err(e) = self.follow(&look, &mut last).await;
-            self.log(&mut last, &e);
-            clock.until(clock.now() + self.every()).await;
+            log(self.tuning, self.failed, &mut last, &e);
+            clock
+                .until(clock.now() + every(self.hub, self.tuning).await)
+                .await;
         }
     }
 
@@ -57,14 +59,14 @@ impl<'a> Watcher<'a> {
             while let Some(Some(change)) = changed.next().now_or_never() {
                 change?;
             }
-            let ready = clock.now() + self.every();
+            let ready = clock.now() + every(self.hub, self.tuning).await;
             let next = match look().await {
                 Ok(next) => {
                     *last = None;
                     next
                 }
                 Err(e) => {
-                    self.log(last, &e);
+                    log(self.tuning, self.failed, last, &e);
                     Some(ready)
                 }
             };
@@ -81,21 +83,37 @@ impl<'a> Watcher<'a> {
             clock.until(ready).await;
         }
     }
+}
 
-    /// The time from one look to the next, at least.
-    fn every(&self) -> chrono::Duration {
-        self.tuning.refresh();
-        chrono::Duration::seconds(self.tuning.get().accounts_look_seconds as i64)
+/// Restart just the failed reader. Each opening reconciles persisted state.
+pub(crate) async fn supervise<F: Future<Output = Result<()>>>(
+    hub: &dyn Hub,
+    tuning: &Live,
+    key: &str,
+    open: impl Fn() -> F,
+) -> Infallible {
+    let clock = hub.clock();
+    let mut last = None;
+    loop {
+        let error = open().await.err().unwrap_or_else(|| anyhow!("watch ended"));
+        log(tuning, key, &mut last, &error);
+        clock.until(clock.now() + every(hub, tuning).await).await;
     }
+}
 
-    /// Say a failure once for as long as it stays the same.
-    fn log(&self, last: &mut Option<String>, e: &Error) {
-        let bytes = self.tuning.get().escalation_bytes;
-        let why = redact::single_line(&format!("{e:#}"), bytes);
-        if last.as_ref() != Some(&why) {
-            eprintln!("coordinator: {}: {why}", self.failed);
-            *last = Some(why);
-        }
+/// The time from one look to the next, at least.
+async fn every(hub: &dyn Hub, tuning: &Live) -> chrono::Duration {
+    tuning.refresh_from(hub).await;
+    chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64)
+}
+
+/// Say a failure once for as long as it stays the same.
+fn log(tuning: &Live, failed: &str, last: &mut Option<String>, e: &Error) {
+    let bytes = tuning.get().escalation_bytes;
+    let why = redact::single_line(&format!("{e:#}"), bytes);
+    if last.as_ref() != Some(&why) {
+        eprintln!("coordinator: {failed}: {why}");
+        *last = Some(why);
     }
 }
 

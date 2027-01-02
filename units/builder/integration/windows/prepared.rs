@@ -315,6 +315,79 @@ artifacts = ["alias/secret.txt"]
     next.exit(true);
 }
 
+/// The step waits for an event that nobody sets, so only its time limit can end it. The limit
+/// leaves room for the start of PowerShell, which the file of the script proves.
+#[test]
+fn a_step_that_never_ends_reaches_its_time_limit_and_frees_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "tiny"
+[[step]]
+name = "hang"
+time = "20s"
+run.windows = '''
+Set-Content started yes
+$null = [Threading.ManualResetEvent]::new($false).WaitOne()
+'''
+[[step]]
+name = "after"
+time = "18446744073709551615s"
+run.windows = "exit 0"
+"#,
+    );
+    let fetched = root.join("jobs").join(SECOND);
+    let fetched_src = fetched.join("src");
+    for (mode, tree, cwd, request) in [
+        (
+            "--prepared",
+            &source,
+            &source,
+            json!({"cmd":"run","id":FIRST,"step":"hang"}),
+        ),
+        (
+            "--fetch",
+            &fetched,
+            &fetched_src,
+            json!({"cmd":"run","id":SECOND,"head":head}),
+        ),
+    ] {
+        let mut service = Service::spawn(&root, &source, "hang", mode);
+        assert_eq!(service.read()["status"], "active");
+        let id = request["id"].clone();
+        service.ask(request, "running");
+        let result = service.ask(json!({"cmd":"wait","id":id}), "fail");
+        assert!(result["code"].is_null(), "{result}");
+        assert!(
+            cwd.join("started").is_file(),
+            "{mode}: the script never ran"
+        );
+        assert!(Checkout::try_open(tree).unwrap().is_some(), "{mode}");
+        if mode == "--prepared" {
+            // The same tree takes the next step, whose limit is past any clock.
+            service.ask(json!({"cmd":"run","id":THIRD,"step":"after"}), "running");
+            service.ask(json!({"cmd":"wait","id":THIRD}), "pass");
+        } else {
+            let steps = result["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 1, "{result}");
+            assert_eq!(steps[0]["status"], "fail", "{result}");
+            assert_eq!(steps[0]["reason"], "reached its 20s time limit", "{result}");
+            let log = root.join("results").join(SECOND).join("step-0.log");
+            let log = fs::read_to_string(log).unwrap();
+            assert!(
+                log.contains("step hang reached its 20s time limit"),
+                "{log}"
+            );
+        }
+        service.ask(json!({"cmd":"handover"}), "handover");
+        service.exit(true);
+    }
+}
+
 // Re-enter this test binary as a PowerShell child. A distinct exit code
 // proves that the harness actually ran the probe, even if a filter changes.
 #[test]
@@ -504,4 +577,191 @@ run.windows = "exit 1"
         early.contains("visible") && !early.contains("WIDER_MARKER"),
         "{early}"
     );
+}
+
+struct Idle;
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Unit for Idle {}
+
+/// Return once the running service has rules with this `alive_every` in force. Its sign of
+/// life tells so, and all timing rules of a document come into force together.
+async fn rules_in_force(
+    signs: &mut hgl_ai_kit::Revisions,
+    clock: &hgl_ai_kit::ScriptedClock,
+    alive_every: u64,
+) {
+    use futures::StreamExt;
+    loop {
+        clock.advance(chrono::Duration::minutes(10));
+        let sign = signs.next().await.unwrap().unwrap();
+        if sign.value["every_s"] == alive_every {
+            return;
+        }
+    }
+}
+
+/// The wait that each job drain of `output`'s processes was given, and how many of them
+/// read a host file with a bad setting: the kit warns at each such read.
+fn drains(output: &std::process::Output) -> (Vec<String>, usize) {
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{output:?}");
+    let waits = log
+        .lines()
+        .filter_map(|line| line.split_once("job drain looks again after "))
+        .map(|(_, wait)| wait.trim().to_owned())
+        .collect();
+    let local = log
+        .matches("using the default wait for the end of a job")
+        .count();
+    (waits, local)
+}
+
+/// Run `command` with this `job_look_again` in the host file, and the log of drains.
+/// Each owner and supervisor holds stderr, so its end is the end of the last of them.
+fn log_drains(command: &mut Command, dir: &Path, local: &str) -> Child {
+    let host_file = dir.join("host.toml");
+    let settings = format!("[builder]\n[kit]\njob_look_again = {local:?}\n");
+    fs::write(&host_file, settings).unwrap();
+    command
+        .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
+        .env(
+            hgl_ai_kit::log::HGL_AI_LOG,
+            "hgl_ai_builder=debug,hgl_ai_kit=warn",
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Out of bounds: whoever reads it takes the default of 1s, and the kit warns.
+const BAD: &str = "0s";
+
+/// A source with one commit of `demo/sample`, whose one step passes.
+fn sample(source: &Path) -> String {
+    crate::revision::revisions(source);
+    let unit = source.join("units/sample");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("source"), "v1").unwrap();
+    crate::revision::git(source, &["add", "units"]);
+    crate::revision::commit(
+        source,
+        "repo = 'demo'\nunit = 'sample'\n[[step]]\nname = 'one'\nrun.windows = 'exit 0'\n",
+    )
+}
+
+#[test]
+fn both_jobs_of_a_hub_build_drain_with_the_interval_in_force_in_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    // The owners inherit stderr from the service, here a process of this test binary.
+    let mut service = Command::new(std::env::current_exe().unwrap());
+    service
+        .args(["--exact", "windows::prepared::hub_builds_under_live_rules"])
+        .args(["--ignored", "--nocapture"])
+        .env("DRAIN_FIXTURE", dir.path());
+    let output = log_drains(&mut service, dir.path(), BAD)
+        .wait_with_output()
+        .unwrap();
+    let (waits, local) = drains(&output);
+    // The fetch and the step of the first build, then those of the second.
+    assert_eq!(waits, ["5s", "5s", "7s", "7s"], "{output:?}");
+    // `Job::finish` in place of the passed interval would read the host file.
+    assert_eq!(local, 0, "{output:?}");
+}
+
+#[tokio::test]
+#[ignore = "the service process of the test of hub builds"]
+async fn hub_builds_under_live_rules() {
+    use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
+    use hgl_ai_kit::{Clock, Hub, hub::memory::MemoryHub};
+    use std::sync::Arc;
+    const RULES: &str = "doc.rules.rules";
+    // Nothing to do where all ignored tests are asked for.
+    let Some(dir) = std::env::var_os("DRAIN_FIXTURE") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let source = dir.join("source");
+    let head = sample(&source);
+    let (memory, clock) = MemoryHub::scripted();
+    let rules = memory.connect("rules");
+    let worker = Arc::new(memory.connect("builder"));
+    let running = hgl_ai_kit::Service::new("builder", "test", worker.clone())
+        .boot(clock.now(), Some("test-a"))
+        .start(Idle)
+        .await
+        .unwrap();
+    let mut signs = worker.doc_watch("doc.builder.alive.test-a").await.unwrap();
+    let backend = Native::new(
+        env!("CARGO_BIN_EXE_hgl-ai-builder").into(),
+        Arc::new(BuilderRoot::open(&dir.join("builder")).unwrap()),
+        source.as_os_str(),
+    )
+    .unwrap();
+    let mut revision = None;
+    for (id, alive_every, seconds) in [(FIRST, 20, 5), (SECOND, 40, 7)] {
+        let value = json!({"kit": {
+            "alive_every": {"test-a": alive_every},
+            "job_look_again": {"test-a": seconds},
+        }});
+        revision = Some(match revision {
+            None => rules.doc_create(RULES, value).await.unwrap(),
+            Some(last) => rules.doc_update(RULES, value, last).await.unwrap(),
+        });
+        rules_in_force(&mut signs, &clock, alive_every).await;
+        let result = backend.build(id, &head, "demo", "sample").unwrap();
+        assert_eq!(result["status"], "pass", "{result}");
+    }
+    running.stop().await.unwrap();
+}
+
+#[test]
+fn local_builds_drain_with_the_interval_of_the_host_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let head = sample(&source);
+    let root = dir.path().join("builder");
+    let builder = || Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"));
+    // The fetch and the step each read the file.
+    for (id, setting, wait, reads) in [(FIRST, "2s", "2s", 0), (SECOND, BAD, "1s", 2)] {
+        let mut fetch = builder();
+        fetch
+            .args(["builder", "serve", "--fetch"])
+            .args([&root, &source]);
+        let mut fetch = log_drains(&mut fetch, dir.path(), setting);
+        // The end of the input lets the service end once its owner has.
+        let run = json!({"cmd":"run","id":id,"head":head});
+        writeln!(fetch.stdin.take().unwrap(), "{run}").unwrap();
+        let output = fetch.wait_with_output().unwrap();
+        let (waits, local) = drains(&output);
+        assert_eq!(waits, [wait, wait], "{output:?}");
+        assert_eq!(local, reads, "{output:?}");
+    }
+    // The supervisor of build-one has the kit read the file as it drains.
+    for (setting, reads) in [("2s", 0), (BAD, 1)] {
+        let mut one = builder();
+        one.arg("build-one").arg(&source).arg("one");
+        let one = log_drains(&mut one, dir.path(), setting);
+        let output = one.wait_with_output().unwrap();
+        assert_eq!(drains(&output).1, reads, "{output:?}");
+    }
+}
+
+#[test]
+fn an_owner_refuses_a_drain_interval_out_of_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let refused = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
+        .arg("__fetch-owner")
+        .arg(&root)
+        .arg(dir.path())
+        .args([FIRST, &"a".repeat(40), "demo", "sample", "1", "61"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let told = String::from_utf8_lossy(&refused.stderr);
+    assert!(told.contains("job drain interval"), "{told}");
+    assert!(!root.exists());
 }

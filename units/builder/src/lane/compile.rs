@@ -4,6 +4,52 @@ use super::*;
 use crate::recipe::{CompileKind, RecipeError};
 use std::collections::BTreeSet;
 
+const UNIT_LINT: &str = "cargo clippy --all-targets --locked -- -D warnings";
+const INTEGRATION_LINT: &str =
+    "cargo clippy --bins --test 'integration*' --all-features --locked -- -D warnings";
+
+/// Apply after compile selection and pack script verification. The lander checks
+/// the exact rows of a kept gate against the landed recipe.
+pub(super) fn add_integration_lint(
+    recipe: &mut Recipe,
+    platform: Platform,
+    b: &Value,
+) -> Result<Option<crate::Step>> {
+    if let Some(step) = recipe.steps.iter_mut().find(|s| {
+        s.run_for(platform) == Some(UNIT_LINT)
+            && matches!(s.compile, None | Some(CompileKind::Check))
+            && s.cwd == "."
+            && s.on.is_none()
+            && s.target.is_none()
+            && s.package.is_none()
+    }) {
+        step.run = crate::recipe::Run::One(format!("{UNIT_LINT} && {INTEGRATION_LINT}"));
+        return Ok(None);
+    }
+    let mut lint: crate::Step = serde_json::from_value(json!({
+        "name": "integration-clippy", "run": INTEGRATION_LINT, "parser": "cargo",
+        "needs": ["tool:cargo"], "time": "30m"
+    }))?;
+    if kept_full(b) {
+        // The lint shares the first active row, but runs from the unit root
+        // under its own cap before the recipe command starts.
+        let trigger = request::trigger(b);
+        let step = recipe
+            .steps
+            .iter()
+            .find(|s| !skipped(s, None, &trigger))
+            .ok_or_else(|| invalid("no active build step for integration lint"))?;
+        lint.name.clone_from(&step.name);
+        return Ok(Some(lint));
+    }
+    ensure!(
+        !recipe.steps.iter().any(|s| s.name == lint.name),
+        invalid("reserved integration-clippy step name")
+    );
+    recipe.steps.insert(0, lint);
+    Ok(None)
+}
+
 // Only reviewed shell commands and literal Cargo arguments. In particular
 // never accept Cargo aliases or arguments after a test separator.
 fn classify(cmd: &str) -> Option<CompileKind> {
@@ -19,7 +65,7 @@ fn classify(cmd: &str) -> Option<CompileKind> {
         | "cargo fmt --check && rustfmt --edition 2024 --check src/main.rs"
         | "cargo clippy --all-targets --all-features --locked -- -D warnings"
         | "cargo clippy"
-        | "cargo clippy --all-targets --locked -- -D warnings" => return Some(CompileKind::Check),
+        | UNIT_LINT => return Some(CompileKind::Check),
         _ => (),
     }
     let mut words = cmd.split_ascii_whitespace();
@@ -48,7 +94,7 @@ fn classify(cmd: &str) -> Option<CompileKind> {
     }
 }
 
-fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
+pub(super) fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
     step.compile
         .or_else(|| classify(step.run_for(platform).unwrap_or_default()))
 }
@@ -387,6 +433,21 @@ mod tests {
             assert_eq!(recipe.steps.len(), 1);
             assert_eq!(recipe.steps[0].name, "compile");
         }
+    }
+
+    #[test]
+    fn kept_unit_gate_lints_integration_without_changing_the_landers_rows() {
+        let mut recipe = Recipe::parse(include_str!("../../recipe.toml")).unwrap();
+        let b = json!({"purpose":"gate","full":true,"compile_only":{"keep":{}}});
+        let before = evidence(&recipe, None, true, &b, "tree", 1);
+        select(&mut recipe, &b, Platform::Linux).unwrap();
+        add_integration_lint(&mut recipe, Platform::Linux, &b).unwrap();
+        assert_eq!(evidence(&recipe, None, true, &b, "tree", 1), before);
+        let lint = recipe.steps.iter().find(|s| s.name == "clippy").unwrap();
+        assert_eq!(
+            lint.run_for(Platform::Linux),
+            Some(format!("{UNIT_LINT} && {INTEGRATION_LINT}").as_str())
+        );
     }
 
     #[test]

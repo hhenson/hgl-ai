@@ -411,7 +411,8 @@ impl Handling<'_> {
             .iter()
             .filter_map(|n| n["id"].as_str().map(str::to_owned));
         let notes: Vec<_> = notes.collect();
-        if notes.is_empty() || row.in_hand(row.end_head(b)) {
+        let refused = failed::end_refusal(m).map(|r| r.head);
+        if notes.is_empty() || row.in_hand(refused.or_else(|| row.end_head(b))) {
             return Ok(false);
         }
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
@@ -472,7 +473,7 @@ impl Handling<'_> {
             return Ok(true);
         }
         // Roles compares the whole body with the one that it kept a Ready for.
-        if !failed::held_up(b) {
+        if !failed::held_up(m) {
             let excerpt = result_excerpt(hub, batch, &worker).await?;
             set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
             if !failed::not_run(b) {
@@ -564,7 +565,7 @@ impl Handling<'_> {
         let Some(current) = history.and_then(|h| h.current.clone()) else {
             return Ok(());
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
         let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
         let Accounts {
             rules,

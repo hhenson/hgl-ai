@@ -1,0 +1,18 @@
+{
+  "stall_limits": {
+    "bucket_keys": {
+      "all": 150000,
+      "units": {
+        "state": 400000
+      }
+    },
+    "bucket_gb": {
+      "all": 10,
+      "units": {
+        "state": 40,
+        "forge": 15
+      }
+    },
+    "bucket_alert_every": "1d"
+  }
+}

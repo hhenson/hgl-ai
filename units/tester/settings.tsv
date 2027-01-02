@@ -1,0 +1,43 @@
+# unit	name	default	source	live	reason	reader
+tester	queue_stall_seconds	180	service	file	rules: fallback for tester.queue_stall_seconds	tester/config:Figures
+tester	resources.short_wait_seconds	180	service	file	move: full-queue warning threshold in seconds, 0 disables it (#7629)	tester/config:Builder
+tester	resources.step_memory_wait_minutes	5	service	file	move: reserved-memory wait alarm in minutes, 0 disables it (#8091)	tester/config:Builder
+tester	reuse_seconds	604800	service	file	rules: fallback for tester.reuse_seconds	tester/config:Figures
+tester	scratch_free_gib	2	service	file	rules: fallback for tester.scratch_free_gib	tester/config:Figures
+tester	scratch_memory_gib	0	service	no	rules: fallback for tester.scratch_memory_gib	tester/config:Figures
+tester	tester.artifact_tries	3	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.artifact_tries
+tester	tester.artifact_tries.*	3	rules	yes	rules: by host	doc.rules.v2#tester.artifact_tries.*
+tester	tester.artifact_wait_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.artifact_wait_seconds
+tester	tester.artifact_wait_seconds.*	300	rules	yes	rules: by host	doc.rules.v2#tester.artifact_wait_seconds.*
+tester	tester.build_artifacts_gib	16	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.build_artifacts_gib
+tester	tester.build_artifacts_gib.*	16	rules	yes	rules: by host	doc.rules.v2#tester.build_artifacts_gib.*
+tester	tester.cpu_weight	100	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.cpu_weight
+tester	tester.cpu_weight.*	100	rules	yes	rules: by host	doc.rules.v2#tester.cpu_weight.*
+tester	tester.failed_line_bytes	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.failed_line_bytes
+tester	tester.failed_line_bytes.*	300	rules	yes	rules: by host	doc.rules.v2#tester.failed_line_bytes.*
+tester	tester.failed_lines	40	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.failed_lines
+tester	tester.failed_lines.*	40	rules	yes	rules: by host	doc.rules.v2#tester.failed_lines.*
+tester	tester.failed_tests	10	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.failed_tests
+tester	tester.failed_tests.*	10	rules	yes	rules: by host	doc.rules.v2#tester.failed_tests.*
+tester	tester.peer_grace_seconds	300	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.peer_grace_seconds
+tester	tester.peer_grace_seconds.*	300	rules	yes	rules: by host	doc.rules.v2#tester.peer_grace_seconds.*
+tester	tester.program_names	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.program_names
+tester	tester.program_names.*	32	rules	yes	rules: by host	doc.rules.v2#tester.program_names.*
+tester	tester.progress_per_minute	4	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.progress_per_minute
+tester	tester.progress_per_minute.*	4	rules	yes	rules: by host	doc.rules.v2#tester.progress_per_minute.*
+tester	tester.progress_wait_seconds	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.progress_wait_seconds
+tester	tester.progress_wait_seconds.*	5	rules	yes	rules: by host	doc.rules.v2#tester.progress_wait_seconds.*
+tester	tester.queue_stall_seconds	180	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.queue_stall_seconds
+tester	tester.queue_stall_seconds.*	180	rules	yes	rules: by host	doc.rules.v2#tester.queue_stall_seconds.*
+tester	tester.reuse_seconds	604800	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.reuse_seconds
+tester	tester.reuse_seconds.*	604800	rules	yes	rules: by host	doc.rules.v2#tester.reuse_seconds.*
+tester	tester.rules_retry_seconds	30	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.rules_retry_seconds
+tester	tester.rules_retry_seconds.*	30	rules	yes	rules: by host	doc.rules.v2#tester.rules_retry_seconds.*
+tester	tester.scratch_free_gib	2	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.scratch_free_gib
+tester	tester.scratch_free_gib.*	2	rules	yes	rules: by host	doc.rules.v2#tester.scratch_free_gib.*
+tester	tester.scratch_memory_gib	0	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.scratch_memory_gib
+tester	tester.scratch_memory_gib.*	0	rules	yes	rules: by host	doc.rules.v2#tester.scratch_memory_gib.*
+tester	tester.step_artifacts_mib	256	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_artifacts_mib
+tester	tester.step_artifacts_mib.*	256	rules	yes	rules: by host	doc.rules.v2#tester.step_artifacts_mib.*
+tester	tester.step_poll_ms	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#tester.step_poll_ms
+tester	tester.step_poll_ms.*	1000	rules	yes	rules: by host	doc.rules.v2#tester.step_poll_ms.*

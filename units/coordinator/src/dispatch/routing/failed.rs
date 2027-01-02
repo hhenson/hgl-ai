@@ -4,7 +4,8 @@
 //! row. After the last try the controller is told (report.rs).
 //!
 //! A turn that ended `prep-failed` (#4419) did not run either. It goes out
-//! once more, and the controller is told of the second one in a row.
+//! once more, and the controller is told of the second one in a row. A reviewer's
+//! for a head that is no longer under review is no failure (#8162).
 //!
 //! A failed turn whose stated reason has already occurred since its worker's
 //! last clean turn (#5302) stops at the second one: the controller is told
@@ -26,6 +27,10 @@
 //! request, and the controller is told at once. The turn after that can end clean
 //! and still give no Ready, so these are counted from Ready to Ready, and the
 //! second is not run again.
+//!
+//! A turn whose work is pushed and whose Ready was then refused states so in
+//! `ready_refused` (#6701). The controller is told at once of each such turn, and
+//! the implementor with its request. The tries are those of any failed turn.
 //!
 //! A turn that a person or the controller ended is settled (#4254), as one that
 //! a bind displaced is: it is told at once and never run again.
@@ -108,7 +113,7 @@ const SAME_REASON: usize = 2;
 
 /// Whether this turn was not prepared, so that nothing of it ran. The bridge
 /// states it as `ended`, with no `idle`.
-pub(super) fn prep_failed(b: &Value) -> bool {
+pub(in crate::dispatch) fn prep_failed(b: &Value) -> bool {
     b["outcome"] == "prep-failed"
 }
 
@@ -140,22 +145,54 @@ fn settled(b: &Value) -> bool {
     b["outcome"] == "displaced" || ended_on_purpose(b)
 }
 
+/// The Ready that was refused at the end of a turn whose work is pushed.
+pub(super) struct EndRefusal<'a> {
+    /// The pushed head, for which no build was asked.
+    pub(super) head: &'a str,
+    /// The whole reason. `error` and `ending.why` can hold less of it.
+    reason: &'a str,
+}
+
+/// What this failed turn states of its refused Ready. To a v2 turn the field is
+/// unknown, and events.rs has checked it for v3.
+pub(super) fn end_refusal(m: &Message) -> Option<EndRefusal<'_>> {
+    let refused = m.body.get("ready_refused").filter(|_| m.env.v == 3)?;
+    Some(EndRefusal {
+        head: refused["head"].as_str()?,
+        reason: refused["reason"].as_str()?,
+    })
+}
+
+/// What a failed turn says of its failure, with the whole reason of a refused
+/// Ready in the place of the texts that can be cut.
+pub(super) fn told_by(m: &Message) -> Vec<(String, String)> {
+    let mut said = failure(&m.body);
+    if let Some(refused) = end_refusal(m) {
+        said.retain(|(k, _)| !matches!(k.as_str(), "error" | "why" | "reason"));
+        said.insert(0, ("reason".into(), refused.reason.into()));
+    }
+    said
+}
+
 /// Whether another git held up this turn's commit. Roles keeps the Ready that it
 /// asked for, and sends it if the same request comes again unchanged (#4258). It
-/// says so in words alone. Not to know them costs one run of the model.
-pub(super) fn held_up(b: &Value) -> bool {
-    [&b["error"], &b["ending"]["why"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .any(|why| why.contains("[roles] checkout_git is "))
+/// says so in words alone. Not to know them costs one run of the model. A Ready
+/// that was refused is not kept, whatever its reason says.
+pub(super) fn held_up(m: &Message) -> bool {
+    let b = &m.body;
+    end_refusal(m).is_none()
+        && [&b["error"], &b["ending"]["why"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .any(|why| why.contains("[roles] checkout_git is "))
 }
 
 const LEAD: &str = "[coord] A turn of yours failed. Put this right first, or the next fails too.\n";
 
 /// What the implementor's next request says first of this failed turn, whole:
 /// its contract bounds each text. `passed` is the head whose Ready it was to send.
-fn lead(b: &Value, passed: Option<&str>) -> Option<String> {
-    let mut said = failure(b);
+fn lead(m: &Message, passed: Option<&str>) -> Option<String> {
+    let mut said = told_by(m);
     said.retain(|(k, _)| k != "progress");
     // The bridge can give one text as the error and as the ending's reason.
     let mut seen = BTreeSet::new();
@@ -171,7 +208,12 @@ fn lead(b: &Value, passed: Option<&str>) -> Option<String> {
     if said.iter().any(|(_, v)| v.contains("\\\"")) {
         text += "\nHere `\\\"` stands for a plain `\"`.\n";
     }
-    if let Some(head) = passed {
+    if let Some(EndRefusal { head, .. }) = end_refusal(m) {
+        text += &format!(
+            "\nThe Ready of {head} was refused at the end of that turn, so no Ready build of \
+             that head was asked for. Once this is put right, ask for the Ready build again.\n"
+        );
+    } else if let Some(head) = passed {
         text += &format!(
             "\nThe release tests passed at {head}, but that turn was to send its Ready, so no \
              Ready of that head went out. If the request below is done, ask for the Ready build \
@@ -203,8 +245,7 @@ pub(in crate::dispatch) fn reason(b: &Value) -> Option<(&'static str, &str)> {
 
 /// Digest of a failed turn's stated reason, for comparing across turns without
 /// keeping raw error text in the row. `head` is where an implementor's turn ended.
-fn reason_key(b: &Value, head: Option<&str>) -> Option<String> {
-    let (domain, why) = reason(b)?;
+fn reason_key((domain, why): (&str, &str), head: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");
@@ -213,31 +254,85 @@ fn reason_key(b: &Value, head: Option<&str>) -> Option<String> {
         hasher.update(b"\0");
         hasher.update(head.as_bytes());
     }
-    Some(format!("{:x}", hasher.finalize()))
+    format!("{:x}", hasher.finalize())
 }
 
 impl Row {
     /// The digest that this failed turn is counted under, if it is.
-    fn reason_of(worker: &Worker, b: &Value) -> Option<String> {
+    fn reason_of(worker: &Worker, m: &Message) -> Option<String> {
+        let b = &m.body;
         let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
         if busy(b) || settled(b) || alone {
             return None;
         }
         if crate::worker::review(&worker.role) {
-            return reason_key(b, None);
+            return Some(reason_key(reason(b)?, None));
         }
         // One that was not prepared has a count of its own. Without a stated head
         // nothing says that two were at the same one.
         if worker.role != "impl" || prep_failed(b) {
             return None;
         }
-        reason_key(b, Some(b["end_head"].as_str()?))
+        // A turn that could not write states no `end_head`.
+        if let Some(EndRefusal { head, reason }) = end_refusal(m) {
+            return Some(reason_key(("text", reason), Some(head)));
+        }
+        Some(reason_key(reason(b)?, Some(b["end_head"].as_str()?)))
     }
 
-    /// How many failed turns of this worker had the same stated reason as `b`
+    /// Whether this reviewer's turn could not be prepared for heads that are all
+    /// no longer under review. The change is reviewed at its new head, so this is
+    /// no failure. A note that cannot be read proves nothing.
+    pub(in crate::dispatch) async fn superseded_checkout(
+        &self,
+        hub: &dyn Hub,
+        b: &Value,
+        worker: &Worker,
+    ) -> Result<bool> {
+        if !prep_failed(b)
+            || !crate::worker::review(&worker.role)
+            || worker.task != self.task
+            || self.work.ended
+            || self.routing.landed.is_some()
+            || self.review.awaits_record()
+        {
+            return Ok(false);
+        }
+        let pushed = self.review.visit().map(|v| v.head);
+        let ready = self.review.newest_ready().map(|(_, head)| head);
+        let now = [pushed.as_deref(), ready];
+        let mut named = false;
+        for taken in b["notes"].as_array().into_iter().flatten() {
+            let Some(id) = taken["id"].as_str() else {
+                return Ok(false);
+            };
+            let Some(note) = hub.fetch(id).await? else {
+                return Ok(false);
+            };
+            let Some(head) = note.env.about.as_ref().and_then(|a| a.head.as_deref()) else {
+                continue;
+            };
+            if now.into_iter().flatten().all(|now| now == head) {
+                return Ok(false);
+            }
+            named = true;
+        }
+        Ok(named)
+    }
+
+    /// Take this turn's end as judged and count nothing, so that a later delivery
+    /// of it is no failure either, also where its head is under review again.
+    pub(super) fn pass_over(&mut self, worker: &Worker, at: At) {
+        let last = self.failures.entry(worker.role.clone()).or_default();
+        if at.newer(&At::of(last.at, last.at_in)) {
+            (last.at, last.at_in) = (at.seq, at.origin);
+        }
+    }
+
+    /// How many failed turns of this worker had the same stated reason as `m`
     /// since its last clean turn, when that reached `SAME_REASON`.
-    pub(super) fn repeated(&self, worker: &Worker, b: &Value) -> Option<usize> {
-        let key = Self::reason_of(worker, b)?;
+    pub(super) fn repeated(&self, worker: &Worker, m: &Message) -> Option<usize> {
+        let key = Self::reason_of(worker, m)?;
         let last = self.failures.get(&worker.role)?;
         let times = last.reasons.get(&key).copied()?;
         (times >= SAME_REASON).then_some(times)
@@ -303,9 +398,9 @@ impl Handling<'_> {
             // Judged before, or the worker has ended a later turn.
             return Ok(true);
         }
-        let no_ready = self.without_ready(hub, row, &m.body, worker).await?;
+        let no_ready = self.without_ready(hub, row, m, worker).await?;
         let sent = row.review.newest_ready().map(|(at, _)| at);
-        let key = Row::reason_of(worker, &m.body);
+        let key = Row::reason_of(worker, m);
         let last = row.failures.entry(worker.role.clone()).or_default();
         last.at = at;
         last.at_in = place.origin;
@@ -342,8 +437,8 @@ impl Handling<'_> {
         if author
             && !settled
             && !not_run(&m.body)
-            && !held_up(&m.body)
-            && let Some(said) = lead(&m.body, no_ready.as_deref())
+            && !held_up(m)
+            && let Some(said) = lead(m, no_ready.as_deref())
         {
             last.said = Some(said);
         }
@@ -424,15 +519,17 @@ impl Handling<'_> {
     }
 
     /// The head whose release pass this failed turn of the implementor had, if no
-    /// Ready of it is in hand.
+    /// Ready of it is in hand. A turn whose Ready was refused is none of these: its
+    /// worker can put that right, so it has the tries of any failed turn.
     pub(super) async fn without_ready(
         &self,
         hub: &dyn Hub,
         row: &Row,
-        b: &Value,
+        m: &Message,
         worker: &Worker,
     ) -> Result<Option<String>> {
-        if worker.role != "impl" || not_run(b) || settled(b) {
+        let b = &m.body;
+        if worker.role != "impl" || not_run(b) || settled(b) || end_refusal(m).is_some() {
             return Ok(None);
         }
         let head = quota::ready_pass(hub, b, worker).await?;

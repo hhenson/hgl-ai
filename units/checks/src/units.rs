@@ -10,15 +10,22 @@
 //! of the unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`,
-//! `lock-source`, `lock-lag`, `script` and `unit-read`. v2 has no code for the first three,
+//! `lock-source`, `lock-lag`, `script`, `service-setting`, `unit-read`, and against a base
+//! `version-limit` and `reader-behind` (`crate::versions`). v2 has no code for the first three,
 //! `release-list`, `lock-lag` and `unit-read`: they are new and small. `recipe` and `tests`
 //! are `crate::recipe`, copied from v2's `Recipe`; `lock-source` is `crate::locks`, moved
 //! from v2's `v3-locks`; `script` is `crate::scripts`, from v2's `structure`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::Result;
-use hgl_ai_kit::command::{Ctx, Done};
+use hgl_ai_kit::{
+    command::{Ctx, Done},
+    testing::schema::Schemas,
+};
 
 use crate::{
     finding::{Finding, Report},
@@ -31,14 +38,20 @@ use crate::{
 
 /// The release list (`file.release.release.v1`), when present in the tree.
 const RELEASE_LIST: &str = "units/release/release.toml";
+/// The schema of a `unit.toml`, by its path among the contracts built into this program.
+const UNIT_SCHEMA: &str = "contracts/common/file.unit.v1.schema.json";
 /// The declared cross-unit file reads (`unit-read` rule, hgl-ai#4751, hgl-ai#5470).
 const UNIT_READS: &str = "units/checks/unit-reads.tsv";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
-    let options = Options::parse(ctx, false)?;
-    check(&Input::read(ctx, &options, false)?)?
-        .only(&options.rules)
-        .finish()
+    let options = Options::parse(ctx, true)?;
+    // Most rules need no base, and a checkout may have none (a shallow one, or one without
+    // `main`). A base that the caller names has to be there.
+    let input = match Input::read(ctx, &options, options.base.is_none()) {
+        Err(_) if options.base.is_none() => Input::read(ctx, &options, false)?,
+        read => read?,
+    };
+    check(&input)?.only(&options.rules).finish()
 }
 
 /// `contracts/<dir>/<id>.schema.json`: the id and the directory.
@@ -46,22 +59,6 @@ fn contract_id(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("contracts/")?;
     let (dir, file) = rest.split_once('/')?;
     Some((dir, file.strip_suffix(".schema.json")?))
-}
-
-/// `^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*\.v[1-9][0-9]*$`: `file.unit.v1`'s id.
-fn id_ok(id: &str) -> bool {
-    let Some((name, version)) = id.rsplit_once(".v") else {
-        return false;
-    };
-    !version.is_empty()
-        && !version.starts_with('0')
-        && version.bytes().all(|b| b.is_ascii_digit())
-        && name.split('.').all(|part| {
-            part.starts_with(|c: char| c.is_ascii_lowercase())
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
-        })
 }
 
 fn name_ok(name: &str) -> bool {
@@ -91,45 +88,29 @@ struct UnitToml {
     consumes: Vec<String>,
 }
 
-/// `unit.toml` read as `file.unit.v1`: its form, by the directory's name.
-fn unit_toml(dir: &str, text: &str) -> Result<UnitToml, String> {
+/// `unit.toml` held to the schema of `file.unit.v1` that this program was built with, and
+/// to the name of its directory, which no schema knows.
+fn unit_toml(schemas: &mut Schemas, dir: &str, text: &str) -> Result<UnitToml, String> {
     let doc: toml::Table = text
         .parse()
         .map_err(|e: toml::de::Error| format!("does not parse: {}", e.message()))?;
-    let string = |key: &str| doc.get(key).and_then(toml::Value::as_str);
-    match string("name") {
-        None => return Err("`name` is missing or not text".into()),
-        Some(name) if !name_ok(name) => return Err(format!("name {name:?} is not a unit name")),
-        Some(name) if name != dir => {
-            return Err(format!("name {name:?} is not its directory's, {dir:?}"));
-        }
-        Some(_) => {}
+    let value = serde_json::to_value(&doc).map_err(|e| format!("is no JSON: {e}"))?;
+    let problems = schemas.validate(Path::new(UNIT_SCHEMA), &value);
+    if !problems.is_empty() {
+        return Err(format!("not file.unit.v1: {}", problems.join("; ")));
     }
-    if string("job").is_none_or(str::is_empty) {
-        return Err("`job` is missing or empty".into());
+    let name = value["name"].as_str().unwrap_or_default();
+    if name != dir {
+        return Err(format!("name {name:?} is not its directory's, {dir:?}"));
     }
-    let list = |key: &str, required: bool, ok: &dyn Fn(&str) -> bool| match doc.get(key) {
-        None if required => Err(format!("`{key}` is missing")),
-        None => Ok(Vec::new()),
-        Some(toml::Value::Array(items)) => items
-            .iter()
-            .map(|item| match item.as_str() {
-                Some(s) if ok(s) => Ok(s.to_owned()),
-                _ => Err(format!("`{key}` has an entry that is not valid: {item}")),
-            })
-            .collect(),
-        Some(_) => Err(format!("`{key}` is not a list")),
+    let list = |key: &str| -> Vec<String> {
+        let items = value[key].as_array().into_iter().flatten();
+        items.filter_map(|v| v.as_str()).map(Into::into).collect()
     };
-    let platforms = list("platforms", true, &|p| platform(p).is_some())?;
-    list("commands", false, &|c| {
-        c.starts_with(|ch: char| ch.is_ascii_lowercase())
-            && c.chars()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-    })?;
     Ok(UnitToml {
-        platforms,
-        provides: list("provides", false, &id_ok)?,
-        consumes: list("consumes", false, &id_ok)?,
+        platforms: list("platforms"),
+        provides: list("provides"),
+        consumes: list("consumes"),
     })
 }
 
@@ -5940,7 +5921,9 @@ pub fn check(input: &Input) -> Result<Report> {
     let head = input.head.as_ref();
     let paths = head.paths()?;
     let mut out = Report::new("units");
+    crate::versions::check(input, &mut out)?;
     crate::tiers::check(head, &paths, &mut out)?;
+    crate::settings::check(head, &paths, &mut out)?;
     crate::release_workflow::check(head, &paths, &mut out)?;
     out.extend(crate::scripts::check(head, &paths)?);
     let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
@@ -5957,6 +5940,7 @@ pub fn check(input: &Input) -> Result<Report> {
             common.insert(id);
         }
     }
+    let mut schemas = Schemas::built();
     let mut parsed: BTreeMap<&str, UnitToml> = BTreeMap::new();
     for &unit in &units {
         let path = format!("units/{unit}/unit.toml");
@@ -5967,7 +5951,7 @@ pub fn check(input: &Input) -> Result<Report> {
         };
         match text {
             None => out.push(Finding::new("unit-toml", path, "unit.toml is missing")),
-            Some(text) => match unit_toml(unit, &text) {
+            Some(text) => match unit_toml(&mut schemas, unit, &text) {
                 Ok(toml) => {
                     parsed.insert(unit, toml);
                 }
@@ -6430,6 +6414,8 @@ mod tests {
             "name = \"tree\"\njob = \"x\"\n",
             "name = \"tree\"\njob = \"x\"\nplatforms = []\nprovides = [\"Bad.v1\"]\n",
             "name = \"tree\"\njob = \"x\"\nplatforms = []\ncommands = [\"A\"]\n",
+            "name = \"tree\"\njob = \"x\"\nplatforms = []\nsettings = \"account\"\n",
+            "name = \"tree\"\njob = \"x\"\nplatforms = []\nsettings = [\"api-key\"]\n",
             "name = [",
         ] {
             let found: Vec<_> = judged(with(at, Some(bad)))
@@ -6438,7 +6424,7 @@ mod tests {
                 .collect();
             assert_eq!(found, std::slice::from_ref(&rule), "{bad}");
         }
-        let ok = "name = \"tree\"\njob = \"x\"\nplatforms = []\nprovides = [\"evt.tree.changed.v1\"]\nmore = 1\n";
+        let ok = "name = \"tree\"\njob = \"x\"\nplatforms = []\nprovides = [\"evt.tree.changed.v1\"]\nsettings = [\"account\", \"api_key\"]\nmore = 1\n";
         assert_eq!(judged(with(at, Some(ok))), []);
     }
 

@@ -120,6 +120,50 @@ fn each_kind_passes_for_other_work_and_refuses_for_a_member() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_repository_group_of_one_has_the_same_last_check() {
+    let mark = example!("lander/landing-attempt.v9.examples/ok/one-member");
+    let mut tasks = Tasks::read(&mark["land"], false).unwrap();
+    tasks.related = related(&[risk(12, 7)]);
+    let bounds: Vec<Bound> =
+        serde_json::from_value(mark["land"]["evidence"]["hub"].clone()).unwrap();
+    let mut all = examples();
+    all.push(example!("bridge/evt.bridge.turn.v3.examples/ok/displaced"));
+    for mut wire in all {
+        let kind = wire["env"]["kind"].clone();
+        let after = if kind == "evt.bridge.turn" {
+            4110
+        } else {
+            4100
+        };
+        // Neither 13 nor 14 is of this group.
+        for other in [13, 14, 99] {
+            rename(&mut wire, "Demo", other);
+            read(&tasks, &bounds, &wire).unwrap_or_else(|e| panic!("{kind} {other}: {e:#}"));
+        }
+        let busy = Busy::new(&bounds, Some(wire.clone())).await;
+        scan(&busy, &bounds, &tasks).await.unwrap();
+        for member in [7, 12] {
+            rename(&mut wire, "Demo", member);
+            assert_eq!(
+                passed(read(&tasks, &bounds, &wire)),
+                (after, 4200),
+                "{kind}"
+            );
+            let busy = Busy::new(&bounds, Some(wire.clone())).await;
+            let found = passed(scan(&busy, &bounds, &tasks).await);
+            assert_eq!(found, (after, NEWEST), "{kind}");
+        }
+        // Without its repository an event is of no certain task.
+        rename(&mut wire, "Demo", 99);
+        wire["env"]["about"] = json!({"issue":99});
+        for key in ["repo", "seat", "task", "target"] {
+            wire["body"].as_object_mut().unwrap().remove(key);
+        }
+        assert!(read(&tasks, &bounds, &wire).is_err(), "{kind}");
+    }
+}
+
 #[test]
 fn an_issue_that_a_member_closes_refuses_under_both_its_names() {
     let (tasks, bounds) = evidence();
@@ -532,4 +576,48 @@ async fn a_later_write_of_any_bound_document_refuses_the_racing_attempt() {
         let result = scan(&busy, &bounds, &tasks).await;
         assert_eq!(passed(result), (after, after + 1), "{subject}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_compile_train_has_the_same_last_check() {
+    let mark = example!("lander/landing-attempt.v8.examples/ok/build-only");
+    let mut tasks =
+        crate::receiver::train::Mark::read(&format!("lander mark\n\n{mark}"), |_, _| {})
+            .unwrap()
+            .tasks
+            .unwrap();
+    tasks.related = related(&risks());
+    let bounds: Vec<Bound> =
+        serde_json::from_value(mark["land"]["evidence"]["hub"].clone()).unwrap();
+    let compiled = example!("builder/evt.builder.compiled.v1.examples/ok/build-only");
+    let mut other = compiled.clone();
+    rename(&mut other, "Demo", 99);
+    other["env"]["id"] = json!("compiled-train-99");
+    other["env"]["about"]["head"] = json!("9".repeat(40));
+    other["body"]["job"]["head"] = json!("9".repeat(40));
+    other["body"]["job"]["tree"] = json!("8".repeat(40));
+    other["body"]["job"]["id"] = json!("20261231-120000-ab9999");
+    // Without verified compile event IDs from proof verification, nothing passes.
+    assert_eq!(passed(read(&tasks, &bounds, &other)), (4100, 4200));
+    tasks.compile_events = BTreeSet::from(["compiled-train-14".into()]);
+    read(&tasks, &bounds, &other).unwrap();
+    let busy = Busy::new(&bounds, Some(other.clone())).await;
+    scan(&busy, &bounds, &tasks).await.unwrap();
+    // Same event ID, members, tip, tree or bound compile job ID all refuse.
+    for (path, value) in [
+        ("/env/id", json!("compiled-train-14")),
+        ("/env/about/issue", json!(7)),
+        ("/env/about/pr", json!(12)),
+        ("/body/job/head", json!("e".repeat(40))),
+        ("/body/job/tree", json!("f".repeat(40))),
+        ("/body/job/id", json!("20261231-120000-ab7606")),
+    ] {
+        let mut ours = other.clone();
+        *ours.pointer_mut(path).unwrap() = value;
+        assert_eq!(passed(read(&tasks, &bounds, &ours)), (4100, 4200), "{path}");
+    }
+    let mut busy = Busy::new(&bounds, None).await;
+    busy.written = Some("$KV.doc_builder.compile.20261231-120000-ab7606");
+    let result = scan(&busy, &bounds, &tasks).await;
+    assert_eq!(passed(result), (870, 871));
 }

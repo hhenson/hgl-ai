@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
+mod compile;
+pub(super) use compile::Compile;
 mod plan;
 pub(super) mod scope;
 mod work;
@@ -78,6 +80,8 @@ impl Mark {
             Some(5) => ("landing-attempt.v5", 1),
             Some(6) => ("landing-attempt.v6", 1),
             Some(7) => ("landing-attempt.v7", 1),
+            Some(8) => ("landing-attempt.v8", 1),
+            Some(9) => ("landing-attempt.v9", 1),
             Some(2) => ("landing-attempt.v2", 2),
             Some(4) => ("landing-attempt.v4", 1),
             _ => {
@@ -105,9 +109,10 @@ impl Mark {
             tasks = Some(scope);
             units = land.get("gate").is_some();
         }
-        if matches!(version, Some(6 | 7)) {
+        if matches!(version, Some(6..=9)) {
             let land = &body["land"];
-            let scope = super::hub::Tasks::read(land, version == Some(6))?;
+            let mut scope = super::hub::Tasks::read(land, version == Some(6))?;
+            scope.group_of_one = version == Some(9);
             if version == Some(6) {
                 ensure!(
                     ["mode", "gate", "waiver", "members"]
@@ -127,16 +132,30 @@ impl Mark {
                 land.get("pr").is_none() && land.get("issue").is_none(),
                 "ambiguous train scope"
             );
-            match land["mode"].as_str() {
-                Some("units") => units = true,
-                Some("repository") => {
-                    ensure!(
-                        land.get("gate").is_none() && land.get("waiver").is_none(),
-                        "mixed repository gate"
-                    );
+            if version == Some(8) {
+                scope.compile = Some(serde_json::from_value(land.clone())?);
+                if land["mode"] == "repository" {
                     minimum = 2;
                 }
-                _ => anyhow::bail!("unknown train mode"),
+            } else {
+                match land["mode"].as_str() {
+                    Some("units") => units = true,
+                    Some("repository") => {
+                        ensure!(
+                            land.get("gate").is_none() && land.get("waiver").is_none(),
+                            "mixed repository gate"
+                        );
+                        if scope.group_of_one {
+                            ensure!(
+                                scope.members.len() == 1,
+                                "a repository group of one needs exactly one pull request"
+                            );
+                        } else {
+                            minimum = 2;
+                        }
+                    }
+                    _ => anyhow::bail!("unknown train mode"),
+                }
             }
             tasks = Some(scope);
         }
@@ -248,6 +267,10 @@ impl super::hub::Tasks {
             scope::destination(dir)?.eq_ignore_ascii_case(&self.repo),
             "wrong landing repository"
         );
+        ensure!(
+            !self.group_of_one || cfg.repository_train(&self.repo),
+            "repository train admission is not enabled"
+        );
         let repository = scope::Gate::scoped(dir, cfg, main, land, self)?;
         let owner = dir
             .parent()
@@ -267,8 +290,10 @@ impl super::hub::Tasks {
             .to_owned(),
             Landing::Train(t) | Landing::Units(t, _) => t.tree.clone(),
         };
-        self.related =
+        let (related, compile_events) =
             work::scoped::verify(cfg, self, owner, dir, land, &tree, repository.as_ref())?;
+        self.related = related;
+        self.compile_events = compile_events;
         Ok(())
     }
 }
@@ -313,6 +338,10 @@ impl Landing {
         if matches!(self, Self::Single(l) if l.by == attempt::By::Override) {
             return Ok(());
         }
+        Self::mode(dir, cfg, matches!(self, Self::Units(..)))
+    }
+
+    fn mode(dir: &Path, cfg: &super::Config, units: bool) -> Result<()> {
         let enabled = if cfg.unit_train_repositories.is_empty() {
             false
         } else {
@@ -321,7 +350,7 @@ impl Landing {
                 .iter()
                 .any(|repo| repo.eq_ignore_ascii_case(name))
         };
-        if matches!(self, Self::Units(..)) {
+        if units {
             ensure!(enabled, "unit train admission is not enabled");
         } else {
             ensure!(!enabled, "unit train evidence is required");
@@ -336,6 +365,14 @@ impl Landing {
         cfg: &super::Config,
         tasks: Option<&super::hub::Tasks>,
     ) -> Result<()> {
+        if let Some(proof) = tasks.and_then(|t| t.compile.as_ref()) {
+            Self::mode(dir, cfg, proof.units())?;
+            let Self::Train(t) = self else {
+                anyhow::bail!("mixed compile and full proof");
+            };
+            ensure!(main.old == t.base, "main is not at the attempt's base");
+            return t.chain(main, &scope::Objects(cfg));
+        }
         if tasks.is_some_and(|t| !t.tested()) {
             let Self::Train(t) = self else {
                 anyhow::bail!("unexpected gate without tested")

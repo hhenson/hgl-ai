@@ -20,7 +20,7 @@ use crate::{
     figures::Approval,
     intake,
     list::{List, Names},
-    prepare::{IDLE, START, waits_of},
+    prepare::{IDLE, START, Waiver, waits_of},
     redact::line,
     run::{self, Doc, Need, ProofState, Run, State, StepState},
     sync::CHECK,
@@ -80,9 +80,7 @@ impl Stall {
     }
 }
 
-/// Of `override publish`, which every version names and this one cannot carry out.
-const ASKS: &str = "The command asks the owner without it, once a version of the unit serves it \
-                    (hgl-ai#4357)";
+const ASKS: &str = "The command asks the owner to approve the release without it";
 
 /// The stop of a run whose document cannot be read.
 pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
@@ -92,6 +90,9 @@ pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
     );
     Stall::new("run", reason, Some(run::way_past(repo, value)))
 }
+
+/// Before what the check of a repository says beside [`unnamed`].
+pub const ALSO: &str = ". Also, ";
 
 /// That the settings do not name the repository.
 pub fn unnamed(repo: &str) -> String {
@@ -109,6 +110,24 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         let (id, at) = (stop.id.clone(), stop.at.clone());
         let stall = Stall::new(&stop.step, &stop.reason, stop.command.clone());
         out.push(stall.alert(Some(Alert::Stopped { id, at })));
+        let settle = Waiver::Settle {
+            step: &stop.step,
+            run: Some(&run.id),
+        };
+        if list
+            .release(&run.repo)
+            .is_some_and(|r| settle.steps(r, run, waits.as_ref().ok()).is_ok())
+        {
+            let command = format!(
+                "hgl-ai release override settle {} {} --run {} --reason REASON",
+                run.repo, stop.step, run.id
+            );
+            out.push(Stall::new(
+                &stop.step,
+                "If this check cannot be made, set it aside for this run.",
+                Some(command),
+            ));
+        }
     }
     if let Some(issue) = run.issue
         && !run.done("version")
@@ -282,7 +301,14 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             Some(Stall::new("proof", reason, command).alert(alert))
         }));
     }
+    let waived = |step: &str| {
+        run.step(step)
+            .is_some_and(|s| s.state == StepState::SetAside)
+    };
     for step in ["reviews", "blockers", "rehearsal"] {
+        if waived(step) {
+            continue;
+        }
         let causes = waits.causes.iter().filter(|cause| cause.step == step);
         let (named, unnamed): (Vec<_>, Vec<_>) = causes.partition(|cause| cause.issue.is_some());
         for cause in named {
@@ -317,7 +343,7 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
             out.push(Stall::new(step, what, publish.clone()));
         }
     }
-    let notes = waits.notes.iter();
+    let notes = waits.notes.iter().filter(|n| !waived(&n.step));
     out.extend(notes.map(|note| {
         let alert = note.stop.clone();
         let kept = note.kept;
@@ -493,10 +519,18 @@ fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     checks.filter_map(of).collect()
 }
 
-/// Whether the service says that the settings do not name a repository with a run.
-fn is_idle(repo: &str, synced: &Synced) -> bool {
+/// What the service says of a repository with a run that the settings do not name, after that:
+/// why no look comes to its end, where that is so too. `None`: it does not say that they do not.
+fn idle<'a>(repo: &str, synced: &'a Synced) -> Option<Option<&'a str>> {
     let mut checks = synced.iter().flatten();
-    checks.any(|c| c.level != Level::Ok && c.name.strip_prefix(IDLE) == Some(repo))
+    checks.find_map(|c| {
+        if c.level == Level::Ok || c.name.strip_prefix(IDLE) != Some(repo) {
+            return None;
+        }
+        // The same check can say the other alone.
+        let (_, rest) = c.detail.split_once(&unnamed(repo))?;
+        Some(rest.split_once(ALSO).map(|(_, also)| also))
+    })
 }
 
 /// A message that the service cannot get past, which holds every later one.
@@ -608,9 +642,12 @@ pub async fn narrowed(
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
                 let mut stall = unread_run(&repo, &value, &e);
                 // One stop, by the document as it is now.
-                unread_idle = is_idle(&repo, synced);
-                if unread_idle {
+                if let Some(also) = idle(&repo, synced) {
+                    unread_idle = true;
                     write!(stall.reason, " {} either.", unnamed(&repo)).unwrap();
+                    if let Some(also) = also {
+                        write!(stall.reason, " Also, {}.", line(also)).unwrap();
+                    }
                 }
                 let stops = [stall];
                 text.push_str(&render(&stops));

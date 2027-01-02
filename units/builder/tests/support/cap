@@ -18,16 +18,16 @@ stopped() {
 # A demo resource runs in a private snapshot under the fixture service root.
 resource_root=
 case "$PWD" in
-  */service/artifacts/*/src/units/demo) resource_root=../../../../.. ;;
-  */service/artifacts/*/fetch|*/service/artifacts/*/locate-project)
-    resource_root=../../..
-    # Supply only the archive and index. Cargo must unpack the locked crate.
+  */service/artifacts/*/src/units/demo|*/service/artifacts/*/fetch|*/service/artifacts/*/locate-project)
+    # There can be a packing stage between artifacts/ and this workspace.
+    resource_root=${PWD%%/service/artifacts/*}/service
+    # Seed the offline cache. Cargo must still unpack the locked crate.
     if [ "${PWD##*/}" = fetch ] && [ -d "$resource_root/registry-seed" ]; then
-      cp -R "$resource_root/registry-seed" ../cargo/registry || exit 1
+      cp -R "$resource_root/registry-seed/." ../cargo/ || exit 1
     fi ;;
 esac
-for dir in . ../.. $resource_root "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
-  if [ -f "$dir/real-cap" ]; then
+for dir in . ../.. "$resource_root" "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
+  if [ -n "$dir" ] && [ -f "$dir/real-cap" ]; then
     real=$(cat "$dir/real-cap")
     # From here on a TERM ends this shell. One from before was only noted.
     trap - TERM
@@ -119,6 +119,8 @@ elif [ "$op" = write-tree ] || [ "$op" = merge-tree ]; then
 elif [ "$op" = status ]; then
   [ "$optional" = off ] || exit 1
 fi
+# What cap says while it waits for memory, before its result (hgl-ai#8164).
+if [ -f cap-waits ]; then cat cap-waits >&2; fi
 [ -z "$stop" ] || stopped
 "$@" &
 child=$!

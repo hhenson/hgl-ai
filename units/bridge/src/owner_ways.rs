@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(told["since"]["changed"], json!([]));
         // The request's contract takes the line.
         let mut p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
-        let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+        let (examples, _) = p.contracts.examples("cmd.roles.turn.v3").unwrap();
         let mut turn = examples
             .into_iter()
             .map(|e| e.value)
@@ -128,7 +128,7 @@ mod tests {
             .unwrap();
         let ways = json!({"a b":{"text":"Short.","roles":["all"]}});
         turn["request"]["ways"] = given(&ways, 4, "deputy", None).unwrap();
-        let faults = p.contracts.check_value("cmd.roles.turn.v2", &turn);
+        let faults = p.contracts.check_value("cmd.roles.turn.v3", &turn);
         assert!(faults.is_empty(), "{faults:?}");
     }
 

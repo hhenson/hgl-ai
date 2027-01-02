@@ -75,6 +75,7 @@ echo confined
                 "cap" | "tree" | "checks" => format!("commands=['{unit}']\n"),
                 "builder" if role == unit => "commands=['build']\n".into(),
                 "tester" if role == unit => "commands=['test']\n".into(),
+                "forge" => "commands=['forge','issues']\n".into(),
                 _ => String::new(),
             };
             let platforms = "platforms=['linux-x86_64','linux-arm64','macos-arm64']";
@@ -245,6 +246,19 @@ echo confined
             "config --global --includes --path --get-all include.path".to_owned(),
         ];
         let add = format!("config --global --add include.path {}", path.display());
+        // A stage that is refused since it cannot hold a queue asks Git nothing, as the calls
+        // below show, and writes nothing.
+        let before = f.state()?;
+        INTERRUPT.set(Some("tester"));
+        let refused = f.stage(&layout, &all, false);
+        INTERRUPT.set(None);
+        let e = refused.unwrap_err().to_string();
+        assert!(e.contains("queue-tester cannot be held"), "{e}");
+        assert_eq!(f.state()?, before);
+        for app in WORKERS {
+            let queue = f.home.path.join(format!("queue-{app}"));
+            assert_eq!(queue.metadata()?.mode() & 0o777, 0o700, "{app}");
+        }
         f.stage(&layout, &all, false)?;
         if let Some(own) = &own {
             assert_eq!(own.calls("config ")?, [&reads[..], &[add]].concat());
@@ -486,6 +500,58 @@ echo confined
     }
 
     #[test]
+    fn a_seat_stages_the_issues_command_without_the_forge_service() -> Result<()> {
+        let seat = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::contracts()?;
+        let code = "#!/bin/sh\nprintf '%s\\n' \"$@\"\n";
+        let why = "without service settings or changes";
+        for more in [
+            "includes=['hgl-ai#3193']\n",
+            "[program.forge.settings]\nurl='https://example.invalid'\n",
+        ] {
+            seat.refused(&layout, &seat.table("forge", code, more)?, why)?;
+        }
+        let named = seat.table("forge.one", code, "")?;
+        seat.refused(&layout, &named, "need host-specific issuance")?;
+        let table = seat.table("forge", code, "")?;
+        let manifest = seat.home.dir.path().join("forge.toml");
+        let text = fs::read_to_string(&manifest)?;
+        put(&manifest, &text.replace(",'issues'", ""), 0o600)?;
+        seat.refused(&layout, &table, "missing command group")?;
+        put(&manifest, &text, 0o600)?;
+        assert!(!seat.home.path.join("host.toml").exists());
+
+        // With an adaptor, as a seat's first stage has it.
+        let adaptor = seat.table("seat-claude", "#!/bin/sh\nexit 0\n", "")?;
+        let tables = table + &adaptor;
+        seat.stage(&layout, &tables, false)?;
+        let state = seat.state()?;
+        seat.stage(&layout, &tables, false)?;
+        assert_eq!(seat.state()?, state);
+
+        let host = seat.home.open()?;
+        let settings = host.settings()?;
+        let groups = settings.command_groups(&host)?;
+        assert_eq!(groups.get("issues").map(String::as_str), Some("forge"));
+        let command = settings.staged_command(&host, "forge");
+        let command = command.context("missing CLI")?;
+        // The program itself, with no launcher before it.
+        assert_eq!(fs::read_to_string(&command)?, code);
+        assert!(settings.program.contains_key("seat-claude"));
+        assert!(!settings.program.contains_key("forge"));
+        for path in [
+            "bin/forge",
+            "services/bin/forge",
+            "services/forge.toml",
+            "credentials/forge.cred",
+        ] {
+            assert!(!host.base.join(path).exists(), "{path}");
+        }
+        assert!(!fs::read_to_string(&host.file)?.contains("forge.cred"));
+        Ok(())
+    }
+
+    #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;
@@ -556,6 +622,15 @@ echo confined
         let f = Fixture::new(BUILD_DIRS)?;
         let layout = crate::hub::workers(true)?;
         let ready = f.home.path.join("queue-tester/ready");
+        // As the start script of the bootstrap does.
+        let start = |app: &str| -> Result<bool> {
+            let queue = f.home.path.join(format!("queue-{app}"));
+            let takes = queue.metadata()?.mode() & 0o777 == 0o700;
+            if takes {
+                put(&queue.join("ready"), "", 0o600)?;
+            }
+            Ok(takes)
+        };
         let first = f.tools()? + &f.workers("", "")?;
         put(&ready, "", 0o600)?;
         f.refused(&layout, &first, "queue-tester holds a request")?;
@@ -572,16 +647,40 @@ echo confined
         put(&f.contracts.join("common/a.json"), "{\"v\":2}\n", 0o644)?;
         let next = f.workers("exit 0\n", "replace=true\n")?;
         f.refused(&layout, &f.workers("exit 0\n", "")?, "say replace = true")?;
-        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
+        // No start comes after the look at a service.
+        let look = |_: &Host, app: &str| {
+            assert!(!start(app).unwrap(), "{app}");
+            false
+        };
+        let e = f.stage_by(&layout, &next, look).unwrap_err().to_string();
         assert!(
             e.contains("builder is not seen stopped") && e.contains("queue-builder"),
             "{e}"
         );
+        // A request that goes before that look: its queue was never held. The refused stage
+        // above holds none any more.
+        assert!(start("tester")?);
+        let before = f.state()?;
+        let look = |_: &Host, app: &str| {
+            if app == "tester" {
+                fs::remove_file(&ready).unwrap();
+            }
+            true
+        };
+        let e = f.stage_by(&layout, &next, look).unwrap_err().to_string();
+        assert!(e.contains("queue-tester held a request"), "{e}");
+        assert!(start("tester")?);
+        assert!(f.state()?.keys().eq(before.keys()));
+        fs::remove_file(&ready)?;
+
         INTERRUPT.set(Some("services/tester.toml"));
         let cut = f.stage(&layout, &next, true);
         INTERRUPT.set(None);
         assert!(cut.is_err());
         f.refused(&layout, &f.tools()?, "Repeat its stage first")?;
+        for app in WORKERS {
+            assert!(!start(app)?, "{app}");
+        }
         f.stage(&layout, &next, true)?;
         let state = f.state()?;
         f.stage(&layout, &next, false)?;
@@ -594,6 +693,7 @@ echo confined
                 "{file}"
             );
             f.launch(app, SYSTEM_PATH)?;
+            assert!(start(app)?, "{app}");
         }
         Ok(())
     }
@@ -1059,6 +1159,95 @@ echo serving
         let file = fs::read_to_string(home.join("services/deploy.toml"))?;
         assert!(file.contains("/fixture/other"), "{file}");
         Ok(())
+    }
+
+    /// hgl-ai#7292. The printed step takes what the login starts, and a stage replaces that until
+    /// the launchers are there.
+    #[test]
+    fn a_command_that_root_gave_a_place_is_the_logins_until_its_launchers_are_there() -> Result<()>
+    {
+        let f = agent_home()?;
+        let layout = crate::hub::workers(true)?;
+        let program =
+            |text: &str, more: &str| f.table("checks", &format!("#!/bin/sh\n{text}\n"), more);
+        f.stage(&layout, &program("exit 1", "")?, true)?;
+        let agent = agent_table(&f, "deploy-agent.one", AGENT, "")?;
+        let dir = units(&f.home.path)?;
+        let at = "[program.'deploy-agent.one'.settings.agent.units.";
+        let (head, rest) = agent.split_once(&format!("{at}bridge]")).unwrap();
+        let (_, rest) = rest.split_once(at).unwrap();
+        let place = dir.join("checks");
+        let place = place.display();
+        let reboot = dir.join("deploy/hgl-ai-reboot");
+        let agent = format!(
+            "{head}{at}checks]\nhelper='{place}/hgl-ai-deploy'\nstage='{place}/stage'\n\
+             binary='{place}/bin/checks'\nartifact='x'\nservice=false\n{at}{rest}"
+        )
+        .replace("/fixture/reboot", reboot.to_str().unwrap());
+        f.stage(&layout, &agent, true)?;
+
+        let release = "0a".repeat(20) + ".20261218-161000-2b3c4d";
+        let sha = digest(b"helper");
+        let plan = format!(
+            "git_dir='/opt/git/bin'\ndeploy='{release}'\n[commands]\nchecks='{release}'\n\
+             [helper]\npath='/srv/helper'\nsha256='{sha}'\n[reboot]\npath='/srv/reboot'\nsha256='{sha}'\n"
+        );
+        let print = |plan: &str| crate::mac_pairs::script(&f.home.open()?, &toml::from_str(plan)?);
+        let held = |code: &str| {
+            let sha = digest(format!("#!/bin/sh\n{code}\n").as_bytes());
+            format!("checks) sha={sha} release={release} held='bin/checks ")
+        };
+        let script = print(&plan)?;
+        assert!(script.contains(&held("exit 1")), "{script}");
+        let other = plan.replace("checks=", "tree=");
+        let e = print(&other).unwrap_err().to_string();
+        assert!(e.contains("stage tree here first"), "{e}");
+
+        // Root has made the places. What the agent rolls there is not what the login starts.
+        for name in ["checks", "deploy"] {
+            fs::create_dir_all(dir.join(name).join("bin"))?;
+        }
+        f.stage(&layout, &program("exit 2", "replace=true\n")?, true)?;
+        assert!(print(&plan)?.contains(&held("exit 2")));
+
+        let program_there = dir.join("checks/bin/checks");
+        put(&program_there, "#!/bin/sh\nexit 3\n", 0o755)?;
+        let mut host = f.home.open()?;
+        let copies = host.settings()?.copies(&host, "checks");
+        let launcher = format!(
+            "#!/bin/sh\n# Written by hgl-ai install pair\nset -eu\nexec {} \"$@\"\n",
+            crate::sys::shell_quote(program_there.to_str().unwrap())
+        );
+        host.put_launchers(&copies[..1], &launcher)?;
+        drop(host);
+        let e = print(&plan).unwrap_err().to_string();
+        assert!(e.contains("First: install pair checks"), "{e}");
+        f.home.open()?.put_launchers(&copies, &launcher)?;
+        // For the way back, which may come after a roll.
+        assert!(print(&plan)?.contains(&held("exit 3")));
+        let next = program("exit 4", "replace=true\n")?;
+        f.refused(&layout, &next, "checks runs from its place")
+    }
+
+    /// Its program is in no directory of a unit or of the base.
+    #[test]
+    fn a_stage_does_not_take_the_front_command_from_its_place() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let program = |code: &str, more: &str| f.table("cli", code, more);
+        f.stage(&layout, &program("#!/bin/sh\nexit 1\n", "")?, true)?;
+        let launcher = "#!/bin/sh\n# Written by hgl-ai install pair\nset -eu\nexec /x/cli \"$@\"\n";
+        let mut host = f.home.open()?;
+        let copies = host.settings()?.copies(&host, "cli");
+        assert_eq!(copies, [host.commands().join("bin/hgl-ai")]);
+        host.put_launchers(&copies, launcher)?;
+        drop(host);
+        let state = f.state()?;
+        let next = program("#!/bin/sh\nexit 2\n", "replace=true\n")?;
+        f.refused(&layout, &next, "cli runs from its place")?;
+        assert_eq!(f.state()?, state);
+        // The launcher itself is no other program.
+        f.stage(&layout, &program(launcher, "replace=true\n")?, true)
     }
 
     // Before root has made a directory, with the services in two homes and no signer here.

@@ -143,8 +143,10 @@ pub(super) async fn release(
         let proven = match replies::prove(bus, value, ask, msg).await {
             Ok(None) => continue,
             Ok(Some(proven)) => proven,
+            Err(error) if error.is::<replies::Pending>() => return Ok(Release::Later),
             Err(error) => {
-                tracing::warn!("a moved reply to {name} is not proven: {error:#}");
+                let why = refusals::unread(&error);
+                tracing::warn!("a moved reply to {name} is not proven: {why}");
                 return Ok(Release::Later);
             }
         };
@@ -323,10 +325,8 @@ pub(super) async fn check_grant(bus: &Bus, row: &Value) -> Result<()> {
 async fn open_pulls(bus: &Bus, repo: &str, issue: u64) -> Result<Vec<(u64, String)>> {
     let token = kit::hub::key_token(repo).map_err(anyhow::Error::msg)?;
     let mut open = Vec::new();
-    for name in bus.hub.doc_keys(&format!("doc.state.pr.{token}.")).await? {
-        let Some(doc) = bus.hub.doc_get(&name).await? else {
-            continue;
-        };
+    let prefix = format!("doc.state.pr.{token}.");
+    for doc in documents(&*bus.hub, &prefix, DOC_READS).await? {
         let pr = doc.value;
         let of = pr["task"]["repo"] == repo && pr["task"]["issue"] == issue;
         if of && pr["closed"] != true && pr.get("landed").is_none() {
@@ -655,7 +655,7 @@ pub(super) async fn tree_request(
 
 pub(super) struct Ways {
     bus: Bus,
-    /// Has the seats' lock files.
+    /// Has the locks of the seats.
     data: std::path::PathBuf,
     tree: Arc<dyn Adaptor>,
     shown: tuning::Shown,
@@ -1692,6 +1692,7 @@ fn after(now: &Value, request: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scripted::{Reads, Scripted};
 
     #[test]
     fn a_control_seat_takes_its_topics_notes_and_a_worker_its_own_alone() {
@@ -1950,6 +1951,7 @@ mod tests {
                 name: seat::document(self.name),
                 revision: None,
                 value: Value::Null,
+                lease: None,
                 writing: None,
             }))
         }
@@ -2141,7 +2143,8 @@ mod tests {
         let out = runs(&m).await;
         let wrote = m.hub.gate(&format!("wrote:{}", work::handoff_doc(NAME)));
         let (bus, doc) = (m.ways[0].bus.clone(), m.document());
-        let ending = tokio::spawn(async move { work::finish(&bus, &doc, TURN, &out, true).await });
+        let ending =
+            tokio::spawn(async move { work::finish(&bus, &doc, (TURN, TURN), &out, true).await });
         wrote.reached().await;
         for n in 0..5 {
             assert!(m.moves(n).await);
@@ -2162,10 +2165,18 @@ mod tests {
         let (bus, doc) = (&m.ways[0].bus, m.document());
         for _ in 0..5 {
             m.hub.cut(&seat::document(NAME), 0);
-            assert!(work::finish(bus, &doc, TURN, &out, true).await.is_err());
+            assert!(
+                work::finish(bus, &doc, (TURN, TURN), &out, true)
+                    .await
+                    .is_err()
+            );
             assert_eq!(m.since().await, 1);
         }
-        assert!(work::finish(bus, &doc, TURN, &out, true).await.unwrap());
+        assert!(
+            work::finish(bus, &doc, (TURN, TURN), &out, true)
+                .await
+                .unwrap()
+        );
         wrote_one(&m, &first).await;
     }
 
@@ -2611,63 +2622,12 @@ mod tests {
     struct Fails(fn() -> HubError, fn() -> kit::hub::Result<Option<Message>>);
 
     #[async_trait::async_trait]
-    impl Hub for Fails {
-        fn identity(&self) -> &str {
-            "bridge.one"
-        }
-        fn host(&self) -> Option<&str> {
-            Some("one")
-        }
-        fn clock(&self) -> Arc<dyn kit::Clock> {
-            Arc::new(kit::ScriptedClock::at_epoch())
-        }
-        async fn publish(&self, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn send_note(&self, _: &str, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn send_note_to(&self, _: &Seat, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn request(&self, _: Draft, _: Time) -> kit::hub::Result<kit::Answer> {
-            unimplemented!()
-        }
-        async fn requests(&self, _: &str) -> kit::hub::Result<kit::Deliveries> {
-            unimplemented!()
-        }
-        async fn pass(&self, _: &Message, _: &str) -> kit::hub::Result<kit::SendReceipt> {
-            unimplemented!()
-        }
-        async fn answer(&self, _: &Message, _: Value) -> kit::hub::Result<()> {
-            unimplemented!()
-        }
-        async fn consume(&self, _: &str, _: &[String]) -> kit::hub::Result<kit::Deliveries> {
-            unimplemented!()
-        }
+    impl Reads for Fails {
         async fn fetch(&self, _: &str) -> kit::hub::Result<Option<Message>> {
             (self.1)()
         }
-        async fn settled(&self, _: &str, _: &str, _: &kit::Place) -> kit::hub::Result<bool> {
-            unimplemented!()
-        }
         async fn doc_get(&self, _: &str) -> kit::hub::Result<Option<Doc>> {
             Err((self.0)())
-        }
-        async fn doc_get_at(&self, _: &str, _: Revision) -> kit::hub::Result<Option<Doc>> {
-            unimplemented!()
-        }
-        async fn doc_create(&self, _: &str, _: Value) -> kit::hub::Result<Revision> {
-            unimplemented!()
-        }
-        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> kit::hub::Result<Revision> {
-            unimplemented!()
-        }
-        async fn doc_watch(&self, _: &str) -> kit::hub::Result<kit::Revisions> {
-            unimplemented!()
-        }
-        async fn doc_keys(&self, _: &str) -> kit::hub::Result<Vec<String>> {
-            unimplemented!()
         }
     }
 
@@ -2794,10 +2754,10 @@ mod tests {
     /// that is away, for the document or for the Ready, is asked again.
     #[tokio::test(start_paused = true)]
     async fn a_ready_tells_a_document_that_is_no_json_from_a_hub_that_is_away() {
-        let refused = asks_ready(Arc::new(Fails(garbled, || Ok(None)))).await;
+        let refused = asks_ready(Arc::new(Scripted(Fails(garbled, || Ok(None))))).await;
         assert_unread(refused, "it is no JSON");
         for hub in [Fails(away, || Ok(None)), Fails(garbled, || Err(away()))] {
-            assert!(asks_ready(Arc::new(hub)).await.is_none());
+            assert!(asks_ready(Arc::new(Scripted(hub))).await.is_none());
         }
     }
 

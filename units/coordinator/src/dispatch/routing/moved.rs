@@ -145,7 +145,7 @@ impl Handling<'_> {
         let Some(class) = j.row.work.class else {
             return Ok(());
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
         let accounts = self.accounts(hub, rules, &j.row, &mut s).await?;
         let pool = accounts.pool(&s);
         // With no room elsewhere the note waits where it is.
@@ -182,17 +182,10 @@ impl Handling<'_> {
     /// allows. This only reads.
     async fn waits_long(&self, hub: &dyn Hub, row: &Row, worker: &Worker) -> Result<Option<Wait>> {
         // A document that cannot be read shows no binding to leave.
-        if !row.can_move() || unread_worker(hub, worker).await?.is_some() {
+        if !row.can_move() {
             return Ok(None);
         }
-        let Some(doc) = closing::worker_doc(hub, worker).await? else {
-            return Ok(None);
-        };
-        let mut seats = Snapshot::default();
-        seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior, row.reopened());
-        let history = seats.workers.get(worker).filter(|h| !h.cleared);
-        let Some(binding) = history.and_then(|h| h.current.clone()) else {
+        let Some((doc, binding)) = row.bound_now(hub, worker).await? else {
             return Ok(None);
         };
         let Some((account, model)) = binding.account.clone().zip(binding.model.clone()) else {

@@ -108,9 +108,10 @@ impl Lander {
                 main,
             };
             let (mut view, made) = {
-                let mut history = self.history.lock().await;
-                history.configure(&s.figures);
-                let view = history.view_past(target, Default::default(), None).await?;
+                let mut history = self.evidence.read();
+                let view = history
+                    .view_past(target, Default::default(), None, None)
+                    .await?;
                 (view, history.made())
             };
             let seen = self.visits(&mut lane.visits, &lane.repo).await?;
@@ -193,13 +194,14 @@ impl Lander {
         unit: &'a str,
         rows: &'a Value,
         work: &'a Works,
-        hold_labels: &'a dyn Fn() -> Vec<String>,
-        news: &'a dyn Fn() -> bool,
-        held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+        hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
+        news: &'a (dyn Fn() -> bool + Sync),
+        held: &'a (dyn Fn() -> BoxFuture<'a, Result<()>> + Sync),
     ) -> Gate<'a> {
         Gate {
             write_v5: s.write_v5,
             write_scoped: s.write_scoped,
+            write_v9: &s.write_v9_repositories,
             asked,
             events: &view.events,
             passed: &view.passed,
@@ -209,6 +211,8 @@ impl Lander {
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels,
+            wait_labels: &s.wait_labels,
+            started: false,
             limits: s.figures.review(),
             unit,
             rows: Some(rows),
@@ -250,12 +254,13 @@ impl Lander {
             ..gate
         };
         let (mut waits, mut failed, mut stop) = (Vec::new(), false, false);
-        let settings = self.settings.current();
+        let settings = self.settings.for_repo(&gate.ask.repo);
         let more = format!(" on top of {names}");
         let mut exact = 0;
         for platform in &planned.platforms {
             waits.push(match gate.state(self.hub.as_ref(), platform).await {
                 Ok(State::Pass(work)) => {
+                    j.begun = true;
                     if work.base.is_none()
                         && own.iter().any(|row| {
                             row.is_of(&gate.ask.request, gate.unit, platform)
@@ -282,7 +287,7 @@ impl Lander {
                         }
                         stop |= self
                             .cancellations
-                            .failed(self.hub.as_ref(), (&gate, sent), platform, &settings, true)
+                            .failed(&self.hub, (&gate, sent), platform, &settings, true)
                             .await?;
                     } else {
                         stop = true;
@@ -373,7 +378,7 @@ impl Lander {
         let sent = lane.sent.as_slice();
         let (mut waits, mut whole) = (Vec::new(), true);
         let mut ended = None;
-        let settings = self.settings.current();
+        let settings = self.settings.for_repo(&ask.repo);
         for (target, recipe) in targets.iter().zip(recipes) {
             let unit = target.unit.as_str();
             let recipe = required(unit, recipe)?;
@@ -412,13 +417,7 @@ impl Lander {
                         Err(e) => {
                             if e.downcast_ref::<Unmet>().is_some_and(Unmet::gate_failed) {
                                 self.cancellations
-                                    .failed(
-                                        self.hub.as_ref(),
-                                        (&gate, sent),
-                                        platform,
-                                        &settings,
-                                        false,
-                                    )
+                                    .failed(&self.hub, (&gate, sent), platform, &settings, false)
                                     .await?;
                             }
                             return Err(e);
@@ -456,13 +455,7 @@ impl Lander {
                         if failed && settings.gate.stop_on_failure {
                             j.unplanned();
                             self.cancellations
-                                .failed(
-                                    self.hub.as_ref(),
-                                    (&gate, sent),
-                                    platform,
-                                    &settings,
-                                    false,
-                                )
+                                .failed(&self.hub, (&gate, sent), platform, &settings, false)
                                 .await?;
                             return Err(e);
                         }
@@ -564,7 +557,7 @@ impl Lander {
         if !open.iter().any(|asking| asking.fresh_wide) {
             return false;
         }
-        let wide = self.settings.current().wide;
+        let wide = self.settings.for_repo(&lane.repo).wide;
         let mut room = match wide.allows(self.now()) {
             true => (wide.at_once as usize).saturating_sub(wide_begun),
             false => 0,
@@ -587,7 +580,7 @@ impl Lander {
 
     /// `batch = 0` holds fresh gates while allowing work of begun gates to finish.
     pub(super) async fn filter_paused_batches(&self, repo: &str, open: &mut Vec<Asking>) -> bool {
-        let s = self.settings.current();
+        let s = self.settings.for_repo(repo);
         let held = open.iter().any(|a| a.fresh_repository)
             && Batch::read(self.hub.as_ref(), repo, s.figures.batch)
                 .await

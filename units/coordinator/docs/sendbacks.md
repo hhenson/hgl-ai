@@ -25,6 +25,17 @@ evidence for another visit and contradictory answers send nothing back.
 Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
 
+With `blocking_member`, `lander.group_conflict.REPO` applies on each look.
+The default `wait` keeps all member-only refusals from starting a turn.
+The latest refusal names the blocking PR to wait for. Its landing, closure,
+removal or replacement releases the wait. A later missing batch line for
+the same entry also prompts a fresh ask. The coordinator keeps release
+evidence by repository and PR even before it knows the waiting PR's task.
+The land retry checks the queue even without an event. Health warns if
+the wait outlives the entry. Set `turn` to send the member conflict back
+immediately. The note names the blocking PR. Only a conflict with main
+instructs an author to merge main, including on an operator assignment.
+
 A failed gate can have its fault elsewhere: in `main`, in a host, or in another
 change of a shared train. One more Ready at the same head says so, if its EVT
 place is after that refusal (#6624). It speaks only of gates that failed at this
@@ -80,8 +91,10 @@ forge adaptor may never confirm it (#4428). With `forge_conflicts` 1, `mergeable
 false in a `pull-request-opened` at the current head is such a conflict too, with
 or without the comparison. There has to be a Ready at that head, and the pull
 request is no draft. The base is the newest `main` that a lander event named. With
-none known, nothing goes back. A gate that failed later ran on a clean merge, so
-then the statement counts no more. If the forge says later that the head merges,
+none known, nothing goes back for the forge's word. A later failed gate or
+member-only conflict proves the head merged cleanly with main. A newer forge
+conflict still supplies the merge base alongside a member turn.
+If the forge says later that the head merges, or the lander proves it so,
 a send-back for its word alone is withdrawn and the change goes on as it is, also
 with a further Ready.
 
@@ -147,11 +160,13 @@ coordinator's, not the author's, and says so:
 - `evt.tester.verdict` of a passing Ready release run of a worker is kept in the task's
   row by its EVT place, the newest eight. It moves nothing: the Ready does.
 - The record is of the run that the selected Ready names, the one whose text is quoted.
-  The bridge writes that run under the author's text (`stamp_ready` in
-  `units/roles/src/note_send.rs`), and only a verdict that the coordinator kept proves it.
-- A Ready by override, by a rule whose `needs` lacks `tested-alone`, or of another role than
-  the implementor names no run, whatever its text says: the bridge may have added nothing,
-  so a result in it can be the author's quote.
+  Roles states the run and its build in `tested` (`evt.roles.ready.v1`), and only a verdict
+  that the coordinator kept, on that run with that build, proves it. A malformed `tested`
+  makes the Ready invalid. It counts beside any `rule`; a Ready by override names no run.
+- For a Ready without `tested` the run is read from what the bridge wrote under the author's
+  text. By a rule whose `needs` lacks `tested-alone`, or of another role than the
+  implementor, such a Ready names no run: the bridge may have added nothing, so a result in
+  its text can be the author's quote.
 - A Ready that names none gets the newest pass at its head from before it. The record then
   says that nothing ties the two. A verdict from after the Ready is never taken.
 - It has head, tree, base, run and build with their hosts and what they reuse, each test
@@ -187,14 +202,19 @@ objection by its EVT place and quotes it, with the author's text of that Ready. 
 signoff moves the change on. An objection again goes back once more, and then only a
 new head enters review again.
 
-The objection comes first in the send-back's note, in up to half of
-`sendback_note_bytes`, so that long findings do not push it out. Only the objection
+The objection comes first in the send-back note. The note can exceed the ordinary
+evidence budget to carry complete architect and designer feedback. If the architect’s
+feedback is excerpted, the note names its EVT position and gives a retrieval command.
+The coordinator saves masked architect feedback separately from the task row before
+recording the objection, so new objections survive EVT expiry. Only the objection
 that the note states can be disputed: some of its own text has to be there, and a
 heading or the notice of a cut is not enough. So one with no text waits for a new
 head, or for the architect's signoff. While a reviewer has a dispute to answer, such
 an objection does not go back alone: the reviewer is asked first, and it goes back
-once that answer is there. A later one, also after other findings were sent back,
-goes to the author at the next Ready there, and only a Ready after that disputes it.
+once that answer is there. An objection received after review findings went back
+is added in a replacement note. A newer objection to a head whose author already
+has an objection goes back at the next Ready unless it answers the current sign-off request.
+A valid sign-off resets the architect’s correction count.
 If the architect signs without being asked, that signoff counts, but a send-back that
 is out stays until the next Ready or head. A signoff that the lander does not count
 leaves the objection standing, so the next request names it too.

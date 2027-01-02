@@ -78,23 +78,6 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
     Ok(Some(doc.value))
 }
 
-/// How many seconds the rules keep a timeline after its task ends.
-fn kept(rules: &Value) -> i64 {
-    let s = text(&rules["timeline_kept"]).trim();
-    let (n, scale) = match s.as_bytes().last() {
-        Some(b's') => (&s[..s.len() - 1], 1),
-        Some(b'm') => (&s[..s.len() - 1], 60),
-        Some(b'h') => (&s[..s.len() - 1], 3600),
-        Some(b'd') => (&s[..s.len() - 1], 86400),
-        _ => (s, 1),
-    };
-    if n.is_empty() {
-        0
-    } else {
-        n.parse::<i64>().unwrap_or(i64::MAX).saturating_mul(scale)
-    }
-}
-
 fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
     ensure!(
         first["withdrawn"] != true
@@ -143,7 +126,7 @@ async fn later_part(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
 /// Whether the rules no longer keep the timeline whose first part is `first`.
 fn past_keeping(first: &Value, rules: &Value, now: hgl_ai_kit::Time) -> bool {
     parse_stamp(text(&first["done_at"]))
-        .is_some_and(|done| (now - done).num_seconds() >= kept(rules))
+        .is_some_and(|done| done.timestamp() <= timeline::cutoff(rules, now))
 }
 
 /// Why an ended task's timeline is no longer shown, in words for a person.
@@ -172,6 +155,27 @@ pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<Strin
         first["issue"],
         text(&first["done_at"]),
     )))
+}
+
+// After removal the task still gives the time it entered DONE.
+async fn removed(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
+    let Some(task) = name.strip_prefix("timeline.") else {
+        return Ok(None);
+    };
+    let task = if is_later_part(name) {
+        task.rsplit_once('.').unwrap().0
+    } else {
+        task
+    };
+    let Some(doc) = hub.doc_get(&format!("doc.state.task.{task}")).await? else {
+        return Ok(None);
+    };
+    if doc.value["withdrawn"] == true || doc.value["state"]["name"] != "DONE" {
+        return Ok(None);
+    }
+    let mut first = pick(&doc.value, &["repo", "issue"]);
+    first["done_at"] = doc.value["state"]["since"].clone();
+    expired(hub, &first).await
 }
 
 async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
@@ -214,6 +218,9 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
     let count = |first: &Value| first["parts"].as_u64().unwrap_or(1);
     let stored = hub.doc_get(&format!("doc.state.{name}")).await?;
     let Some(doc) = stored.filter(|d| d.value["withdrawn"] != true) else {
+        if let Some(why) = removed(hub, name).await? {
+            bail!(why);
+        }
         // Its other parts can tell that it should be there.
         if (unit_part || task_part)
             && let Some((root, n)) = name.rsplit_once('.')
@@ -267,8 +274,12 @@ fn prioritise(tasks: &mut [Value], first: &[Value]) {
     });
 }
 async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
+    under(hub, kind, "").await
+}
+
+async fn under(hub: &dyn Hub, kind: &str, prefix: &str) -> Result<Vec<Value>> {
     let mut values = Vec::new();
-    for name in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+    for name in hub.doc_keys(&format!("doc.state.{kind}.{prefix}")).await? {
         if kind == "unit" && name.split('.').count() != 4 {
             continue;
         }
@@ -377,10 +388,22 @@ async fn list(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         None
     };
     let under = format!("doc.state.{kind}.");
+    // Only whole KV tokens belong in the hub filter. The last token
+    // can match several keys, and arbitrary text stays a literal prefix.
+    let mut scope = under.clone();
+    for part in prefix.split_inclusive('.') {
+        let Some(token) = part.strip_suffix('.') else {
+            break;
+        };
+        if hgl_ai_kit::hub::check_kv_key(token).is_err() {
+            break;
+        }
+        scope.push_str(part);
+    }
     let mut listed = Vec::new();
     let mut lines = String::new();
     let mut matching = 0_usize;
-    for name in hub.doc_keys(&under).await? {
+    for name in hub.doc_keys(&scope).await? {
         if limit.is_some_and(|limit| matching >= limit) {
             break;
         }
@@ -475,7 +498,7 @@ fn override_request(args: &[&str]) -> Result<Draft> {
     let other = if id.starts_with("doc.state.usual.") || id.starts_with("doc.state.day.") {
         " by its key: `hgl-ai state override rebuild` of another document, such as a task's, \
          has the next event fold this one again too, if events give it, but no day that began \
-         more than 14 days ago. One that no event gives stays (hgl-ai#4777)"
+         before the configured event history window. One that no event gives stays (hgl-ai#4777)"
     } else {
         ""
     };
@@ -851,14 +874,19 @@ struct DocError {
 }
 
 fn validate_host(key: &str, value: &Value) -> Result<String, String> {
-    if !schema::accepts("doc.state.host.v1", value) {
-        return Err("does not match doc.state.host.v1".into());
+    let v2 = schema::accepts("doc.state.host.v2", value);
+    if !v2 && !schema::accepts("doc.state.host.v1", value) {
+        return Err("matches neither doc.state.host.v1 nor v2".into());
     }
     let Some(host) = value["host"].as_str() else {
         return Err("missing host field".into());
     };
     if key.strip_prefix("doc.state.host.") != Some(token(host).as_str()) {
         return Err("host field does not match document key".into());
+    }
+    // v2 leaves this check to its reader. In v1 a copy has a key of another form.
+    if v2 && !rows(&value["trees"]).iter().all(|t| valid_tree(host, t)) {
+        return Err("a tree's key does not match its host, task or repository".into());
     }
     Ok(host.to_owned())
 }
@@ -1329,9 +1357,16 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         ["status", task] if !task.starts_with("--") => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
             let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
-            let first = read(hub, &key).await?.0.value;
+            let first = hub
+                .doc_get(&format!("doc.state.{key}"))
+                .await?
+                .filter(|d| d.value["withdrawn"] != true);
+            let why = match &first {
+                Some(doc) => expired(hub, &doc.value).await?,
+                None => removed(hub, &key).await?,
+            };
             // The timeline is no record, but the task's own document stays.
-            if let Some(why) = expired(hub, &first).await? {
+            if let Some(why) = why {
                 let mut task = read(hub, &key.replacen("timeline", "task", 1))
                     .await?
                     .0
@@ -1343,6 +1378,10 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     format!("{line}\n{why}\n"),
                 ));
             }
+            let first = match first {
+                Some(doc) => doc.value,
+                None => read(hub, &key).await?.0.value,
+            };
             let mut history = rows(&first["rows"]).to_vec();
             for p in 2..=first["parts"].as_u64().unwrap_or(1) {
                 history.extend_from_slice(rows(
@@ -1372,7 +1411,12 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         }
         ["status", options @ ..] => {
             let filter = Filter::read(options)?;
-            let mut tasks = all(hub, "task").await?;
+            let prefix = filter
+                .repo
+                .as_deref()
+                .map(|repo| format!("{}.", token(repo)))
+                .unwrap_or_default();
+            let mut tasks = under(hub, "task", &prefix).await?;
             tasks.retain(|t| filter.takes(t));
             let rules = hub.doc_get("doc.rules.rules").await?;
             let first = rules

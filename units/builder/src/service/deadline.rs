@@ -113,6 +113,9 @@ pub(super) fn usual(ms: Option<u64>) {
     });
 }
 
+/// The first part of the preparation.
+pub(super) const CHECKOUT: &str = "prepare: checkout";
+
 pub(super) fn progress(h: &dyn Hub, r: &mut Value, phase: &str) {
     r["phase"] = phase.into();
     r["progress_at"] = utc_stamp(h.clock().now()).into();
@@ -279,7 +282,7 @@ impl Worker {
         Err(Interrupted(format!("builder host fault: {reason}")).into())
     }
 
-    fn stop_writer(&self, h: &dyn Hub, stop: crate::exec::BuildStop) {
+    pub(super) fn stop_writer(&self, h: &dyn Hub, stop: crate::exec::BuildStop) {
         let clock = h.clock();
         let kill_at = clock.now() + self.lane.cfg.waits.get().cap_grace;
         drop(escalate_after(stop.kill, async move {
@@ -427,6 +430,50 @@ async fn waiting_for_a_lock_keeps_the_time_already_used() {
         );
     })
     .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn source_trim_pauses_the_budget_and_cancellation_leaves_a_retry() {
+    use crate::exec::{Executor, local::Local, source};
+    use hgl_ai_kit::Clock as _;
+    for (gate, exclusive) in [(true, true), (false, true), (false, false)] {
+        with_budget(async |clock, mut state| {
+            let root = tempfile::tempdir().unwrap();
+            let sources = root.path().join("sources");
+            let cache = source::archive_dir(&sources).unwrap();
+            let archive = cache.join("a".repeat(64));
+            std::fs::write(&archive, b"archive").unwrap();
+            let local = Local::new(root.path().into(), Default::default(), Default::default())
+                .cache_limits(Some(0), None);
+            let holder = source::store_lock(
+                if gate { &sources } else { &cache },
+                exclusive,
+                &Cancel::default(),
+            )
+            .unwrap();
+            let cancel = Cancel::default();
+            let stop = cancel.clone();
+            let job = BUDGET.with(Clone::clone);
+            clock.advance(chrono::Duration::minutes(4));
+            let waiter = tokio::task::spawn_blocking(move || {
+                BUDGET.sync_scope(job, || local.reclaim_sources(&cache, &stop));
+                local
+            });
+            drop(state.wait_for(Option::is_none).await.unwrap());
+            cancel.cancel();
+            let local = waiter.await.unwrap();
+            assert_eq!(
+                clock.now() - state.borrow().unwrap().start,
+                chrono::Duration::minutes(4)
+            );
+            assert!(archive.exists());
+            drop(holder);
+            local.clean_older(&Default::default()).unwrap();
+            assert!(!archive.exists());
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]

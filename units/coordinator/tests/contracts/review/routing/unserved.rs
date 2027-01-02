@@ -274,8 +274,8 @@ enum Meanwhile {
 async fn a_restart_at_any_write_hands_it_back_once_or_not_at_all() {
     use Meanwhile::*;
     for (point, after) in [
-        ("doc.coordinator.pool", 0),
-        ("doc.coordinator.pool", 1),
+        (POOL, 0),
+        (POOL, 1),
         ("inbox", 0),
         ("inbox-ack", 0),
         ("evt.coordinator.decision", 0),
@@ -366,14 +366,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(handed(&p).len(), 1, "{case}");
         assert!(all(&p, "note.escalate").is_empty(), "{case}");
-        let saved_unserved = ctx
-            .hub
-            .doc_get("doc.coordinator.pool")
-            .await
-            .unwrap()
-            .unwrap()
-            .value["row"]["unserved"]
-            .clone();
+        let saved_unserved = row::saved(&ctx).await["unserved"].clone();
         assert_eq!(saved_unserved.as_array().unwrap().len(), 1, "{case}");
         let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
         closed.env.about.as_mut().unwrap().repo = Some("demo".into());
@@ -445,23 +438,16 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                 }
                 // Simulate the persisted pre-#3677 row where the old service did
                 // not drop `unserved` or record `started_at` on the folded start.
-                revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-                    d["row"]["unserved"] = saved_unserved.clone();
-                    if let Some(one_more) = d["row"]["one_more"].as_object_mut() {
+                row::edit(&p, |row| {
+                    row["unserved"] = saved_unserved.clone();
+                    if let Some(one_more) = row["one_more"].as_object_mut() {
                         one_more.remove("started_at");
                     }
                 })
                 .await;
                 play(&ctx, &m).await;
                 assert!(all(&p, "note.escalate").is_empty(), "{case}");
-                let left = ctx
-                    .hub
-                    .doc_get("doc.coordinator.pool")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .value["row"]["unserved"]
-                    .clone();
+                let left = row::saved(&ctx).await["unserved"].clone();
                 assert!(
                     left.as_array().is_none_or(Vec::is_empty),
                     "{case}: {left:?}"
@@ -655,11 +641,11 @@ async fn two_events_that_wait_or_are_cut_off_give_the_controller_one_note() {
 
 /// Leave the row as a version from before #7358 saved it.
 async fn unkept(p: &Player) {
-    revise(p, "coordinator", "doc.coordinator.pool", |d| {
-        let refused = d["row"]["refused_ready"].as_object_mut().unwrap();
+    row::edit(p, |row| {
+        let refused = row["refused_ready"].as_object_mut().unwrap();
         refused.remove("escalated").unwrap();
         refused.remove("settled");
-        let kept = d["row"].get_mut("unserved").and_then(Value::as_array_mut);
+        let kept = row.get_mut("unserved").and_then(Value::as_array_mut);
         for back in kept.into_iter().flatten() {
             back.as_object_mut().unwrap().remove("cause").unwrap();
         }
@@ -1150,29 +1136,47 @@ async fn a_pass_at_the_present_head_takes_back_the_refusal_of_the_old_one() {
     }
 }
 
-/// However many runs passed there, the tester's runs are listed once, and not at
+/// The branch moved to a passing head. The fences are for a different build.
+async fn moved_refusal(
+    p: &Player,
+    ctx: &Ctx,
+    runs: &[&str],
+    fences: &[&str],
+) -> (Message, Ctx, Arc<std::sync::Mutex<Vec<String>>>) {
+    let ready = sent(p, ctx, "ready-1").await;
+    build(p, BUILD, |b| b["head"] = json!(NEXT)).await;
+    for id in runs {
+        play(ctx, &verdict(p, id, NEXT, |_| ())).await;
+        run_doc(p, id, |r| r["head"] = json!(NEXT)).await;
+    }
+    for id in fences {
+        run_doc(p, id, |r| {
+            r["asked"]["event"]["build"] = json!(RETRY);
+            r["ready_rebuild"] = json!(true);
+        })
+        .await;
+    }
+    asked(p, NEXT, |d| d["asks"] = json!([])).await;
+    let (counting, calls) = super::altered::counted(ctx);
+    (left(p, &ready), counting, calls)
+}
+
+/// However many runs passed there, the tester's runs are held once, and not at
 /// all while the hand-back could not go out.
 #[tokio::test]
-async fn the_runs_of_every_task_are_listed_once_for_a_refusal_that_can_go_out() {
+async fn the_runs_are_held_once_for_a_refusal_that_can_go_out() {
     let (p, _, ctx) = coding().await;
-    let ready = sent(&p, &ctx, "ready-1").await;
-    build(&p, BUILD, |b| b["head"] = json!(NEXT)).await;
-    for id in [RUN, "20261220-020300-cd0004"] {
-        play(&ctx, &verdict(&p, id, NEXT, |_| ())).await;
-        run_doc(&p, id, |r| r["head"] = json!(NEXT)).await;
-    }
-    // Another task's fence voids nothing here.
-    run_doc(&p, "20261220-020400-cd0005", |r| {
-        r["asked"]["event"]["build"] = json!(RETRY);
-        r["ready_rebuild"] = json!(true);
-    })
+    let (m, counting, calls) = moved_refusal(
+        &p,
+        &ctx,
+        &[RUN, "20261220-020300-cd0004"],
+        &["20261220-020400-cd0005"],
+    )
     .await;
-    asked(&p, NEXT, |d| d["asks"] = json!([])).await;
-    let m = left(&p, &ready);
-    let (counting, calls) = super::altered::counted(&ctx);
     let lists = || {
         let calls = calls.lock().unwrap();
-        let runs = calls.iter().filter(|c| *c == "doc_keys doc.tester.run.");
+        assert!(!calls.iter().any(|c| c == "doc_keys doc.tester.run."));
+        let runs = calls.iter().filter(|c| *c == "doc_hold doc.tester.run.");
         runs.count()
     };
     assert_eq!(follows().handle(&counting, &m).await, Handled::Done);
@@ -1262,4 +1266,47 @@ async fn a_build_that_was_given_up_does_not_hold_the_refusal_back() {
         play(&ctx, &left(&p, &ready)).await;
         assert_eq!(all(&p, "note.sendback").len(), times, "{case}");
     }
+}
+
+#[tokio::test]
+async fn a_moved_ready_fence_is_seen_without_reading_unrelated_runs() {
+    use super::altered::looks;
+    let (p, _, ctx) = coding().await;
+    let other = "20261220-020400-cd0005";
+    let fence = "20261220-020500-cd0006";
+    let (m, counting, calls) = moved_refusal(&p, &ctx, &[RUN], &[other, fence]).await;
+    let d = played(false);
+    let prefix = ["doc.tester.run."];
+    let (done, cold) = looks(&p, prefix, d.handle(&counting, &m)).await;
+    assert_eq!(done, Handled::Done);
+    assert_eq!(cold, [1]);
+    let initial = std::mem::take(&mut *calls.lock().unwrap());
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|s| *s == "doc_hold doc.tester.run.")
+            .count(),
+        1
+    );
+    silent(&p);
+    revise(
+        &p,
+        &p.identity("tester"),
+        &format!("doc.tester.run.{fence}"),
+        |r| {
+            r["asked"]["event"]["build"] = json!(BUILD);
+        },
+    )
+    .await;
+    // Reconsider the same refusal now that its build has a fence.
+    let (done, refresh) = looks(&p, prefix, d.handle(&counting, &m)).await;
+    assert_eq!(done, Handled::Done);
+    // A send can require one more reading after the hold check.
+    assert!((1..=2).contains(&refresh[0]), "{refresh:?}");
+    sent_back(&p);
+    let calls = calls.lock().unwrap();
+    assert!(!calls.iter().any(|s| s == "doc_hold doc.tester.run."));
+    assert!(!calls.iter().chain(&initial).any(
+        |s| s == "doc_keys doc.tester.run." || s.starts_with("doc_get ") && s.ends_with(other)
+    ));
 }

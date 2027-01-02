@@ -1,0 +1,11 @@
+repo = "hgl-ai"
+unit = "seat-kimi"
+
+# Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
+# No real time, no process, no hub.
+[[step]]
+name = "unit"
+on = ["main", "nightly", "release", "workflow-dispatch"]
+run = "tests/hgl_ai_seat_kimi"
+parser = "cargo"
+time = "10m"

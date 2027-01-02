@@ -15,7 +15,7 @@ const ONCE: [&str; 5] = [
     "doc.usage.account.",
 ];
 const TEXTS: &str = "doc.state.thread.";
-const ROWS: &str = "doc.coordinator.task.";
+const ROWS: &str = row::ARCHIVES;
 const FIRST: u64 = 2385;
 const IN_HAND: u64 = 4;
 
@@ -289,7 +289,7 @@ async fn rows_that_another_instance_wrote_replace_the_kept_ones() {
     let (counting, calls) = counted(&ctx);
     assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 77, 66, 88]);
-    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), Some(&1));
+    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), None);
     assert!(answering.findings().is_empty());
 }
 
@@ -410,7 +410,7 @@ async fn answered(
 
 /// The turn of the second task that waits, once the first was refused.
 fn next_row(name: &str, _: &Value) -> bool {
-    name == "doc.coordinator.task.hgl-ai.66"
+    name == row::archive("hgl-ai", 66)
 }
 
 /// The first is refused, and what was read for it can refuse the second. It
@@ -484,8 +484,8 @@ async fn a_place_that_another_instance_gave_is_not_given_twice() {
     };
     // The first is on record as refused.
     let refused = |name: &str, pool: &Value| {
-        let row = &pool["row"];
-        name == "doc.coordinator.pool" && row["task"]["issue"] == 77 && row["pending"].is_null()
+        let row = row::within(pool);
+        name == POOL && row["task"]["issue"] == 77 && row["pending"].is_null()
     };
     // It has a stack of its own, as another process has.
     let other = async { tokio::spawn(other).await.unwrap() };
@@ -708,4 +708,36 @@ async fn a_status_and_a_full_pool_cost_the_same_with_sixty_waiting() {
         let one = waiting_cost(1, repo_limit).await;
         assert_eq!(waiting_cost(60, repo_limit).await, one, "{repo_limit}");
     }
+}
+
+#[tokio::test]
+async fn cold_and_external_pool_reads_leave_ended_evidence_alone() {
+    use sha2::{Digest, Sha256};
+    let (p, unit, ctx, m) = setup().await;
+    let own = p.connect("coordinator");
+    let text = json!({"revision":1,"row":{"task":{"repo":"hgl-ai","issue":55},
+        "work":{"class":null,"writers":["claude"],"asks":{},"ended":true},
+        "label_id":null,"pending":null,"deferred":null}})
+    .to_string();
+    let part = format!("doc.coordinator.evidence.{:x}", Sha256::digest(&text));
+    let key = format!("{ROWS}hgl-ai.55");
+    own.doc_create(&part, json!(text)).await.unwrap();
+    own.doc_create(&key, json!({"parts":[part],"comparisons":[]}))
+        .await
+        .unwrap();
+    roomy(&p, 1).await;
+    let _answering = p.answer_requests(&unit).await;
+    let writer = dispatch();
+    assert_eq!(writer.handle(&ctx, &m).await, Handled::Done);
+    let reader = dispatch();
+    let mut costs = Vec::new();
+    for seq in [10, 20] {
+        let other = label(&p, &m, seq, ("hgl-ai", seq)).await;
+        assert_eq!(writer.handle(&ctx, &other).await, Handled::Done);
+        let rules = room_for(&p, 1, seq + 1).await;
+        let (calls, _) = spent(&p, &ctx, &reader, &rules).await;
+        let counts = reads(&calls);
+        costs.push([&key, &part].map(|k| counts.get(k.as_str()).copied().unwrap_or_default()));
+    }
+    assert_eq!(costs, [[0, 0], [0, 0]]);
 }

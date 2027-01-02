@@ -6,6 +6,7 @@ use crate::{
     client::digest,
     files,
     managed::Managed,
+    refusal::{Found, look, seen},
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -33,15 +34,25 @@ pub const MAX_AGE_SECS: i64 = 2 * 60 * 60;
 type Sums = BTreeMap<PathBuf, String>;
 
 fn source(path: &Path) -> Result<File> {
+    opened(path, "unsafe snapshot file", |found| found)
+}
+
+/// A file of the forge in a snapshot: as `source` takes it, and also private and not empty.
+fn input(path: &Path) -> Result<File> {
+    opened(path, "need private Forgejo inputs:", |found| {
+        found.filled().exactly(0o600)
+    })
+}
+
+fn opened(path: &Path, what: &str, more: fn(Found) -> Found) -> Result<File> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("cannot open the snapshot file {}", path.display()))?;
     let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() },
-        "unsafe snapshot file"
-    );
+    let found = Found::new(&m).file().owner(unsafe { libc::geteuid() });
+    more(found.one_link()).accept(what, path)?;
     Ok(file)
 }
 
@@ -89,20 +100,16 @@ impl LatestDump {
         ];
         let uid = unsafe { libc::geteuid() };
         let depth = dir.iter().count();
-        let m = root.join(dir).symlink_metadata()?;
-        ensure!(
-            depth < 64
-                && m.is_dir()
-                && m.uid() == uid
-                && m.dev() == device
-                && m.mode() & 0o777 == 0o700,
-            "unsafe repository entry {}",
-            dir.display()
-        );
+        let at = root.join(dir);
+        let m = look(&at)?;
+        let found = Found::new(&m).also(depth < 64, "it is too deep").folder();
+        let found = found.owner(uid).device(device).mode(0o700);
+        found.accept("unsafe repository entry", &at)?;
         self.directories.insert(dir.into());
         for entry in fs::read_dir(root.join(dir))? {
             let name = dir.join(entry?.file_name());
-            let m = root.join(&name).symlink_metadata()?;
+            let at = root.join(&name);
+            let m = look(&at)?;
             if m.is_dir() {
                 ensure!(
                     depth != 2 || name.extension().is_some_and(|e| e == "git"),
@@ -112,16 +119,12 @@ impl LatestDump {
                 self.add_repositories(root, &name, device)?;
                 continue;
             }
-            ensure!(
-                depth > 2
-                    && m.is_file()
-                    && m.nlink() == 1
-                    && m.uid() == uid
-                    && m.dev() == device
-                    && m.mode() & 0o7077 == 0,
-                "unsafe repository entry {}",
-                name.display()
-            );
+            let mode = m.mode() & 0o7777;
+            let open = format!("its mode {mode:04o} gives more than the rights of its owner");
+            let found = Found::new(&m).also(depth > 2, "it is in no repository");
+            let found = found.file().one_link().owner(uid).device(device);
+            let found = found.also(mode & 0o7077 == 0, open);
+            found.accept("unsafe repository entry", &at)?;
             let inner: PathBuf = name.iter().skip(3).collect();
             ensure!(
                 !BORROWS.map(Path::new).contains(&inner.as_path())
@@ -140,16 +143,12 @@ impl LatestDump {
 }
 
 fn present(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    Ok(seen(path)?.is_some())
 }
 
 fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     let store = root.join("store");
-    crate::managed::check_snapshot(&files::directory(&store, false)?)?;
+    crate::managed::check_snapshot(&files::directory(&store, false)?, &store)?;
     let inventory = Inventory::read(&store)?;
     let held = root.join(crate::plan::BUCKETS).try_exists()?;
     let record = if held {
@@ -178,18 +177,16 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
                 || name == REPOS
                 || name == MANIFEST
                 || names.iter().any(|n| name == *n),
-            "unexpected snapshot entry"
+            "unexpected snapshot entry {}: it is no part of a backup with {}",
+            root.join(&name).display(),
+            names.join(", ")
         );
     }
     let mut files = Sums::new();
-    let unix_secs = source(&root.join(names[0]))?.metadata()?.mtime();
+    let unix_secs = input(&root.join(names[0]))?.metadata()?.mtime();
     for name in names {
         let path = root.join(name);
-        let m = source(&path)?.metadata()?;
-        ensure!(
-            m.len() > 0 && m.mode() & 0o7777 == 0o600,
-            "need private Forgejo inputs"
-        );
+        input(&path)?;
         files.insert(name.into(), sha256_file(&path)?);
     }
     for name in inventory.0.keys() {
@@ -319,8 +316,8 @@ struct Verified {
 
 // Never derive a path from the manifest. Compare against an independent
 // inventory, including unexpected files and every JetStream block.
-fn verify(from: &File, dump: &LatestDump, pin: &str) -> Result<Verified> {
-    let bytes = files::read_at(from, MANIFEST, LIMIT)?;
+fn verify(from: &File, at: &Path, dump: &LatestDump, pin: &str) -> Result<Verified> {
+    let bytes = files::read_at(from, &at.join(MANIFEST), LIMIT)?;
     ensure!(digest(&bytes) == pin, "backup manifest digest mismatch");
     let unix_secs = if dump.directories.is_empty() && bytes == serde_json::to_vec(&dump.files)? {
         // #2721 wrote only the file map. It can still be restored, but
@@ -354,7 +351,7 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
     let check = || -> Result<()> {
         let from = files::DirectoryLock::acquire(files::directory(root, false)?)?;
         let (dump, _) = capture(root)?;
-        let verified = verify(&from, &dump, pin)?;
+        let verified = verify(&from, root, &dump, pin)?;
         verify_contents(root, &dump)?;
         check_manifest_age(
             verified.unix_secs.context("backup has no timestamp")?,
@@ -369,7 +366,7 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
         ),
         Err(e) => Check::fail(
             "forge backup",
-            e.to_string(),
+            format!("{e:#}"),
             "verify the mounted snapshot and pin or take a new backup",
         ),
     }
@@ -413,13 +410,13 @@ impl Drop for Scratch {
     }
 }
 
-// Create components relative to the locked destination and sync each new
+// Create components relative to the locked destination `at` and sync each new
 // directory entry.
-fn make(to: &File, dir: &Path) -> Result<File> {
-    let mut parent = to.try_clone()?;
+fn make(to: &File, at: &Path, dir: &Path) -> Result<File> {
+    let (mut parent, mut at) = (to.try_clone()?, at.to_owned());
     for part in dir {
-        let part = part.to_str().context("invalid snapshot name")?;
-        let child = files::child_dir(&parent, part, true)?;
+        at.push(part.to_str().context("invalid snapshot name")?);
+        let child = files::child_dir(&parent, &at, true)?;
         parent.sync_all()?;
         parent = child;
     }
@@ -427,8 +424,8 @@ fn make(to: &File, dir: &Path) -> Result<File> {
 }
 
 // Capture and recovery share the same no-overwrite copy.
-fn copy(from: &Path, to: &File, name: &Path, executable: bool) -> Result<()> {
-    let parent = make(to, name.parent().context("no parent")?)?;
+fn copy(from: &Path, (to, at): (&File, &Path), name: &Path, executable: bool) -> Result<()> {
+    let parent = make(to, at, name.parent().context("no parent")?)?;
     let mut input = source(&from.join(name))?;
     let mut out = File::from(openat(
         &parent,
@@ -454,6 +451,22 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
 /// Move a checked stage into the destination. What it takes the place of goes to a
 /// directory beside it, which is returned. A move that fails undoes those before it.
 fn place(stage: &Path, dst: &Path) -> Result<Option<PathBuf>> {
+    // With the server stopped, the destination lock excludes new holders.
+    // Never replace the very store that records an interrupted operation.
+    ensure!(
+        !present(&dst.join("nats.pid"))?,
+        "stop the hub before restore"
+    );
+    let streams = dst.join("store/jetstream/HUB/streams");
+    if present(&streams)? {
+        for entry in fs::read_dir(streams)? {
+            let name = entry?.file_name();
+            ensure!(
+                !name.as_encoded_bytes().starts_with(b"MAINT_doc_"),
+                "recover bucket maintenance before restore: {name:?}"
+            );
+        }
+    }
     // The manifest leaves first and comes last. A journal of the old database
     // must not meet the new one.
     const OLD: [&str; 10] = [
@@ -555,7 +568,7 @@ fn carry(
     );
     let (dump, inventory) = capture(&src)?;
     let bytes = if let Some(pin) = expected {
-        verify(&from, &dump, pin)?.bytes
+        verify(&from, &src, &dump, pin)?.bytes
     } else {
         ensure!(
             !present(&src.join(MANIFEST))?,
@@ -573,10 +586,10 @@ fn carry(
     let target = stage.as_ref().map_or(dst.as_path(), |s| s.0.as_path());
     let into = files::directory(target, false)?;
     for dir in &dump.directories {
-        make(&into, dir)?;
+        make(&into, target, dir)?;
     }
     for name in dump.files.keys() {
-        copy(&src, &into, name, dump.executables.contains(name))?;
+        copy(&src, (&into, target), name, dump.executables.contains(name))?;
     }
     for (step, dir) in [("copy", target), ("source", src.as_path())] {
         let (after, seen) = capture(dir)?;
@@ -584,7 +597,7 @@ fn carry(
         ensure!(dump.same_contents(&after), "snapshot changed during copy");
     }
     if let Some(pin) = expected {
-        verify(&from, &dump, pin)?;
+        verify(&from, &src, &dump, pin)?;
         verify_contents(target, &dump)?;
     }
     let managed = Managed::new(target, to.metadata()?.uid());
@@ -601,15 +614,16 @@ fn carry(
 fn verify_nothing_beside(root: &Path, files: &Sums) -> Result<()> {
     ensure!(
         !present(&root.join("store/nats.pid"))?,
-        "unexpected snapshot entry store/nats.pid"
+        "unexpected snapshot entry {}: a backup holds no PID of a server",
+        root.join("store/nats.pid").display()
     );
     let made: BTreeSet<_> = files.keys().flat_map(|f| f.ancestors().skip(1)).collect();
     let mut left = vec![PathBuf::from("store")];
     while let Some(dir) = left.pop() {
         ensure!(
             made.contains(dir.as_path()),
-            "unexpected snapshot entry {}",
-            dir.display()
+            "unexpected snapshot entry {}: no file is below this folder",
+            root.join(&dir).display()
         );
         for entry in fs::read_dir(root.join(&dir))? {
             let entry = entry?;
@@ -643,9 +657,9 @@ pub fn prune(dir: &Path, keep: usize) -> Result<()> {
     // Its own manifest is no pin, but shows what was lost, changed or added since.
     let check = |path: &Path| -> Result<files::DirectoryLock> {
         let lock = files::DirectoryLock::acquire(files::directory(path, false)?)?;
-        let pin = digest(&files::read_at(&lock, MANIFEST, LIMIT)?);
+        let pin = digest(&files::read_at(&lock, &path.join(MANIFEST), LIMIT)?);
         let dump = capture(path)?.0;
-        verify(&lock, &dump, &pin)?;
+        verify(&lock, path, &dump, &pin)?;
         verify_nothing_beside(path, &dump.files)?;
         Ok(lock)
     };
@@ -680,6 +694,157 @@ pub fn prune(dir: &Path, keep: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::Level;
+
+    #[test]
+    fn a_refused_file_of_a_snapshot_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, _) = place();
+        let path = root.join("file");
+        file(&path, "", 0o600);
+        fs::hard_link(&path, root.join("second")).unwrap();
+        assert_eq!(
+            why(source(&path)),
+            format!(
+                "unsafe snapshot file {}: it has 2 hard links, not 1",
+                path.display()
+            )
+        );
+        let gone = why(source(&root.join("none")));
+        assert!(
+            gone.starts_with("cannot open the snapshot file ") && gone.contains("os error 2"),
+            "{gone}"
+        );
+
+        let repos = root.join("repos");
+        fs::create_dir(&repos).unwrap();
+        chmod(&repos, 0o750);
+        let device = repos.metadata().unwrap().dev();
+        let check = || {
+            let mut dump = LatestDump {
+                unix_secs: 0,
+                files: Sums::new(),
+                directories: BTreeSet::new(),
+                executables: BTreeSet::new(),
+            };
+            why(dump.add_repositories(&root, Path::new("repos"), device))
+        };
+        assert_eq!(
+            check(),
+            format!(
+                "unsafe repository entry {}: its mode is 0750, not 0700",
+                repos.display()
+            )
+        );
+        chmod(&repos, 0o700);
+        let stray = repos.join("stray");
+        file(&stray, "", 0o640);
+        assert_eq!(
+            check(),
+            format!(
+                "unsafe repository entry {}: it is in no repository, and its mode 0640 gives \
+                 more than the rights of its owner",
+                stray.display()
+            )
+        );
+    }
+
+    /// A backup that has its store alone.
+    fn whole_store(backup: &Path) {
+        use crate::refusal::tests::file;
+        let folder = |path: &Path| {
+            let made = fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path);
+            made.unwrap();
+        };
+        folder(backup);
+        let streams = backup.join("store/jetstream/HUB/streams");
+        for name in super::super::store::required_streams(None).unwrap() {
+            let dir = streams.join(name);
+            folder(&dir.join("msgs"));
+            for name in ["meta.inf", "meta.sum", "msgs/1.blk"] {
+                file(&dir.join(name), "x", 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_entry_of_a_snapshot_is_named_in_the_row_of_doctor() {
+        use crate::refusal::tests::{file, place, why};
+        let (_dir, root, _) = place();
+        let backup = root.join("backup");
+        let row = || {
+            let row = doctor_check(&backup, "", 0, 1);
+            assert_eq!((row.level, &*row.name), (Level::Fail, "forge backup"));
+            row.detail
+        };
+        // Each row has the cause too.
+        let said = row();
+        let at = format!("cannot open the private folder {}: ", backup.display());
+        assert!(
+            said.starts_with(&at) && said.contains("os error 2"),
+            "{said}"
+        );
+        whole_store(&backup);
+        let said = row();
+        let zip = backup.join("forge.zip");
+        let at = format!("cannot open the snapshot file {}: ", zip.display());
+        assert!(
+            said.starts_with(&at) && said.contains("os error 2"),
+            "{said}"
+        );
+        // All at once.
+        file(&zip, "", 0o640);
+        fs::hard_link(&zip, root.join("second")).unwrap();
+        let wanted = format!(
+            "need private Forgejo inputs: {}: it has 2 hard links, not 1, and it is empty, and its \
+             mode is 0640, not 0600",
+            zip.display()
+        );
+        assert_eq!(why(capture(&backup).map(drop)), wanted);
+        assert_eq!(row(), wanted);
+        fs::remove_file(root.join("second")).unwrap();
+        file(&zip, "zip", 0o600);
+        // The manifest is the last that is looked for.
+        assert!(row().starts_with(&format!(
+            "cannot open {}: ",
+            backup.join(MANIFEST).display()
+        )));
+        let stray = backup.join("forge.db-wal");
+        file(&stray, "", 0o600);
+        assert_eq!(
+            row(),
+            format!(
+                "unexpected snapshot entry {}: it is no part of a backup with forge.zip",
+                stray.display()
+            )
+        );
+        fs::remove_file(&stray).unwrap();
+
+        let files = Sums::from([("store/kept".into(), String::new())]);
+        let beside = || why(verify_nothing_beside(&backup, &files));
+        let empty = backup.join("store/empty");
+        fs::remove_dir_all(backup.join("store")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            beside(),
+            format!(
+                "unexpected snapshot entry {}: no file is below this folder",
+                empty.display()
+            )
+        );
+        let pid = backup.join("store/nats.pid");
+        file(&pid, "1", 0o600);
+        assert_eq!(
+            beside(),
+            format!(
+                "unexpected snapshot entry {}: a backup holds no PID of a server",
+                pid.display()
+            )
+        );
+    }
 
     #[test]
     fn the_database_check_has_no_time_limit() {

@@ -172,6 +172,11 @@ pub async fn pass(
     {
         return Err(why);
     }
+    if job.reported()
+        && let Some(why) = crate::main_failure::refusal(operation, value)
+    {
+        return Err(why);
+    }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
     own(bridge, operation, value).await
 }

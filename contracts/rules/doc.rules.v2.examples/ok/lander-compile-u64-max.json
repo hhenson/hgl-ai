@@ -1,0 +1,13 @@
+{
+  "lander": {
+    "compile_ahead": {
+      "demo": {
+        "at_once": 18446744073709551615,
+        "length": 18446744073709551615,
+        "keep_seconds": 1,
+        "timeout_seconds": 1,
+        "checks": false
+      }
+    }
+  }
+}

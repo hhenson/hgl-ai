@@ -235,17 +235,43 @@ impl Visits {
         head: &str,
         moved: Option<Time>,
     ) -> Result<u64> {
-        let evt = self.evt().await?;
+        self.note_observed(pr, visit, told, head, moved, None).await
+    }
+
+    /// A formation has already checked the stream identity. An unchanged
+    /// visit needs no new cutoff. Always take a live tail for a new visit.
+    pub(crate) async fn note_observed(
+        &mut self,
+        pr: u64,
+        visit: &str,
+        told: u64,
+        head: &str,
+        moved: Option<Time>,
+        made: Option<Time>,
+    ) -> Result<u64> {
+        let (created, tail) = match self.seen.get(&pr) {
+            Some(old)
+                if Some(old.made) == made
+                    && old.visit == visit
+                    && old.trail.last().is_some_and(|(h, _)| h == head) =>
+            {
+                (old.made, old.after)
+            }
+            _ => {
+                let evt = self.evt().await?;
+                (evt.created, evt.last)
+            }
+        };
         // It answers now.
         let refused = self.refused.remove(&pr);
         let prior = self.seen.get(&pr);
         let old = prior.filter(|s| {
             s.visit == visit
-                && s.made == evt.created
+                && s.made == created
                 && (head.is_empty() || s.trail.last().is_none_or(|(h, _)| h == head))
         });
         let timed = moved.is_some();
-        let prior_evt = prior.filter(|s| s.made == evt.created);
+        let prior_evt = prior.filter(|s| s.made == created);
         let floor = prior_evt.map_or(0, |s| {
             let earlier = if old.is_none() && !s.timed {
                 s.after
@@ -267,7 +293,7 @@ impl Visits {
         }) {
             return Ok(old.after);
         }
-        let after = old.map_or(evt.last, |old| old.after);
+        let after = old.map_or(tail, |old| old.after);
         let unsure = self.unsure.is_some() || refused.is_some_and(|r| r.unsure);
         let new = !unsure && !self.seen.contains_key(&pr);
         let first = old.map_or(new, |old| old.first);
@@ -275,7 +301,7 @@ impl Visits {
         let mut trail = self
             .seen
             .get(&pr)
-            .filter(|s| s.made == evt.created)
+            .filter(|s| s.made == created)
             .map(|s| s.trail.clone())
             .unwrap_or_default();
         if head.is_empty() {
@@ -290,7 +316,7 @@ impl Visits {
             trail,
             visit: visit.to_owned(),
             after,
-            made: evt.created,
+            made: created,
             told: old.map_or(told, |old| old.told.max(told)),
             first,
             timed,
@@ -413,8 +439,15 @@ pub struct Pull {
     task: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PULL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Pull {
     pub fn of(m: &Message) -> Option<(Name, Self)> {
+        #[cfg(test)]
+        PULL_CALLS.set(PULL_CALLS.get() + 1);
         let a = m.env.about.as_ref()?;
         if m.env.sender != "forge" || m.env.kind != PULLS {
             return None;

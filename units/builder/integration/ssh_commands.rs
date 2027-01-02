@@ -5,7 +5,8 @@ use hgl_ai_builder::{
     build::Platform,
     container::nonce_carriers,
     exec::{
-        Again, ArtifactTarget, Cancel, Executor, HostError, Spent, StepRun, StepSpec, Workspace,
+        Again, ArtifactTarget, Cancel, Executor, HostError, Lines, Spent, StepRun, StepSpec,
+        Workspace,
         ssh::{Conn, Dialect, Ssh, set_helper_source},
     },
     lane::Lane,
@@ -1005,6 +1006,31 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     worker.shutdown_remote().await;
 }
 
+/// hgl-ai#8061: a recorded command reads what has no room in a command line.
+#[test]
+fn a_recorded_command_reads_the_questions_of_a_large_group() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let src = remote.place.join("src");
+    let head = remote.repo();
+    let src = src.to_str().unwrap();
+    let pairs = format!("{head} {head}\n").repeat(120);
+    assert!(pairs.len() > 8000);
+    let args = ["diff-tree", "--stdin", "--always"];
+    let out = ssh.git_input(src, &args, Lines::Read(&pairs)).unwrap();
+    assert_eq!(
+        (out.ok, out.stdout),
+        (true, format!("{head}\n").repeat(120))
+    );
+    let merges = vec![(&*head, &*head); 120];
+    let out = ssh.merge_trees(src, "hgl-ai", &merges).unwrap();
+    let tree = git(Path::new(src), &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(
+        (out.ok, out.stdout),
+        (true, format!("{tree}\n").repeat(120))
+    );
+}
+
 /// hgl-ai#3209: tree lists the checkout only after the reply was lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_make_ends_before_its_build_counts_as_without_a_checkout() {
@@ -1079,12 +1105,12 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     remote.set("free.json", &json!({"error":"busy"}).to_string());
     remote.set("free.exit", "1");
     // The look at the landings comes after that at the checkouts.
-    let landing = "doc.builder.landing.demo.99";
-    hub.doc_create(landing, json!({"done":true})).await.unwrap();
-    let looked = player.hub.gate(&format!("get:{landing}"));
-    let running = worker.start(hub.clone()).await.unwrap();
-    looked.reached().await;
-    looked.open();
+    let looked = player.hub.gate("newest:doc.builder.landing.");
+    let mut running = worker.start(hub.clone()).await.unwrap();
+    tokio::select! {
+        () = looked.reached() => {}
+        ended = &mut running => panic!("the worker ended before looking at landings: {ended:?}"),
+    }
     // The takeover has ended the command, but tree has not taken the checkout back.
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(!runs(&nonce) && row["taking_tree"] == true && remote.freed());
@@ -1093,10 +1119,17 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     remote.set("free.json", &free);
     remote.unset("freed");
     let mut rows = hub.doc_watch(&name).await.unwrap();
+    // Keep the first look held while the owner task reaches its retry wait.
     tokio::task::yield_now().await;
     assert!(!remote.freed());
     player.clock.advance(chrono::Duration::seconds(30));
-    while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+    looked.open();
+    tokio::select! {
+        () = async {
+            while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+        } => {}
+        ended = &mut running => panic!("the worker ended before freeing the checkout: {ended:?}"),
+    }
     assert!(remote.freed());
     running.abort();
     worker.shutdown_remote().await;
@@ -1170,7 +1203,7 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
             let goes_on = matches!(row["status"].as_str(), Some("queued" | "running"));
             // The start looks at the checkouts first. Then it is this build's turn.
             let passes = |why: &str| {
-                why.ends_with("has looked at its checkouts")
+                why.starts_with("waits until host-a has looked at its checkouts")
                     || why.starts_with("waits for its turn")
             };
             let waits = row["reason"].as_str().is_some_and(|why| !passes(why));
@@ -1244,6 +1277,7 @@ fn a_copy_that_the_connection_fails_is_tried_again() {
     let collect = |pattern: &str, again: &mut Repair| {
         let target = ArtifactTarget {
             dir: &dir,
+            below: &[],
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),
@@ -1300,6 +1334,7 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
         let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
         let target = ArtifactTarget {
             dir: &dir,
+            below: &[],
             kept,
             spent: &mut spent,
             seen: &mut Default::default(),

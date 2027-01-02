@@ -199,26 +199,27 @@ mod tests {
                 .await
                 .unwrap();
         }
-        bus.connect("rules")
-            .doc_create(
-                "doc.rules.rules",
-                json!({"stall_limits": {"reader_stopped": "3m"}}),
-            )
+        let rules = bus.connect("rules");
+        let mut body = json!({
+            "stall_limits": {"reader_stopped": "3m"},
+            "watcher": {"placements": {
+                "host-a": {"builder": "builder.host-a"},
+                "host-b": {"builder": "builder.host-b"}
+            }}
+        });
+        let revision = rules
+            .doc_create(crate::rules::RULES_KEY, body.clone())
             .await
             .unwrap();
-        let placements = ["host-a", "host-b"]
-            .into_iter()
-            .map(|host| {
-                (
-                    host.to_owned(),
-                    BTreeMap::from([("builder".into(), format!("builder.{host}"))]),
-                )
-            })
-            .collect();
-        let mut running = service::start_with_placements(watcher.clone(), placements)
-            .await
-            .unwrap();
-        for n in 1..=4 {
+        let mut running = service::start(watcher.clone()).await.unwrap();
+        for n in 1..=5 {
+            if n == 5 {
+                body.as_object_mut().unwrap().remove("watcher");
+                rules
+                    .doc_update(crate::rules::RULES_KEY, body.clone(), revision)
+                    .await
+                    .unwrap();
+            }
             match n {
                 2 => clock.advance(TimeDelta::seconds(179)),
                 3 | 4 => clock.advance(TimeDelta::seconds(1)),
@@ -271,12 +272,13 @@ mod tests {
                 .iter()
                 .filter(|m| m.subject == "evt.watcher.stall")
                 .map(|m| m.decode().unwrap())
-                .filter(|m| m.env.v == 4)
+                .filter(|m| m.body["kind"] == "reader_stopped")
                 .collect();
             if n < 3 {
                 assert!(events.is_empty());
             } else {
                 assert_eq!(events.len(), 2);
+                assert!(events.iter().all(|m| m.env.v == 6));
                 assert!(
                     events
                         .iter()
@@ -292,8 +294,8 @@ mod tests {
                 );
             }
             let (saved, _) = ledger::load(watcher.as_ref()).await.unwrap();
-            assert_eq!(saved.readers.len(), 2);
-            assert_eq!(saved.active.len(), if n < 3 { 0 } else { 2 });
+            assert_eq!(saved.readers.len(), if n == 5 { 0 } else { 2 });
+            assert_eq!(saved.active.len(), if (3..=4).contains(&n) { 2 } else { 0 });
         }
         running.stop().await.unwrap();
     }
@@ -326,15 +328,15 @@ mod tests {
         assert_eq!(body["reader"], "state~state");
         assert_eq!(body["waiting"], 12);
         assert_eq!(body["since"], "20261229T022200Z");
-        assert!(crate::schema::accepts("evt.watcher.stall.v4", body));
-        assert!(ledger.reconcile(&stalls, at(180)));
+        assert!(crate::schema::accepts(crate::stall::CONTRACT, body));
+        assert!(ledger.reconcile_scoped(&stalls, at(180), |_| true));
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(181));
-        assert!(!ledger.reconcile(&stalls, at(181)));
+        assert!(!ledger.reconcile_scoped(&stalls, at(181), |_| true));
 
         observed.states.get_mut("state~state").unwrap().1.settled += 1;
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(182));
         assert!(stalls.is_empty());
-        assert!(ledger.reconcile(&stalls, at(182)));
+        assert!(ledger.reconcile_scoped(&stalls, at(182), |_| true));
 
         observed.states.get_mut("state~state").unwrap().1.created = at(362);
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(362)).is_empty());

@@ -98,6 +98,9 @@ pub struct Job {
     /// of the rules has it. Not set where that failed.
     #[serde(skip)]
     pub places: std::cell::OnceCell<bool>,
+    /// The same of the builder of this host alone.
+    #[serde(skip)]
+    pub own_places: std::cell::OnceCell<bool>,
     /// Whether the author has Cargo directories, by the first look of the turn: its prompt, its
     /// sandbox and `run-build` have to agree.
     #[serde(skip)]
@@ -241,7 +244,7 @@ impl Job {
             // The number under which the bridge has the session forgotten after each turn.
             j.binding.number = 1;
         } else if control {
-            if v["topic"].is_null() && j.owners_words() {
+            if v["topic"].is_null() && (j.owners_words() || j.reported()) {
                 j.take_seat(v)?;
             } else {
                 j.take_topic(&v["topic"])?;
@@ -394,13 +397,17 @@ impl Job {
                 crate::distil::check(&j)?;
             } else if j.owners_words() {
                 crate::said::check(&j)?;
+            } else if j.main_failed() {
+                crate::main_failure::check(&j)?;
+            } else if j.placed() {
+                crate::place::check(&j)?;
             } else if j.escalated() {
                 crate::escalate::check(&j)?;
             } else {
                 j.review = Some(crate::review::Review::parse(&j)?);
             }
             ensure!(
-                j.inbox() || j.resume().is_some() || j.thread.is_some(),
+                j.taskless() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
             return Ok(j);
@@ -542,8 +549,8 @@ impl Job {
         self.seat["kind"] == "topic" || self.taskless()
     }
     /// Whether a control seat runs the turn without a topic, and so without a task: a triage
-    /// pass, lines for a layer, an event that woke the deputy, or the owner's words that name
-    /// no task.
+    /// pass, lines for a layer, an event that woke the deputy, a failure of main, a
+    /// seat's place, or the owner's words that name no task.
     pub fn taskless(&self) -> bool {
         self.seat["kind"] == "control"
     }
@@ -580,7 +587,11 @@ impl Job {
     }
     /// Whether the architect runs the turn, for `note.distil` notes.
     pub fn has_lines(&self) -> bool {
-        self.taskless() && self.triage.is_none() && !self.owners_words() && !self.deputy()
+        self.taskless()
+            && self.triage.is_none()
+            && !self.owners_words()
+            && !self.deputy()
+            && !self.reported()
     }
     /// Why the turn may send no note and no question, if it may send neither.
     pub fn silent(&self) -> Option<&'static str> {
@@ -591,7 +602,26 @@ impl Job {
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller" && !self.owners_words() && !self.closes()
+        self.role == "controller" && !self.owners_words() && !self.closes() && !self.reported()
+    }
+    /// Whether the controller itself runs the turn, for one `note.main-failure`, which names
+    /// no task (hgl-ai#8300).
+    pub fn main_failed(&self) -> bool {
+        self.told_of(crate::main_failure::KIND)
+    }
+    /// Whether the controller itself runs the turn, for one `note.place`, which names no
+    /// task (hgl-ai#8585).
+    pub fn placed(&self) -> bool {
+        self.told_of(crate::place::KIND)
+    }
+    /// Whether the controller itself runs the turn, for a note of the coordinator that names
+    /// no task.
+    pub fn reported(&self) -> bool {
+        self.main_failed() || self.placed()
+    }
+    fn told_of(&self, kind: &str) -> bool {
+        let of_kind = |i: &Item| i.note["env"]["kind"] == kind;
+        self.role == "controller" && self.taskless() && self.items().iter().any(of_kind)
     }
     /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
     /// has no checkout.
@@ -639,6 +669,22 @@ impl Job {
     /// The task's place on the binding's host, as tree names it.
     pub fn key(&self) -> String {
         format!("{}={}={}", self.binding.host, self.repo(), self.issue())
+    }
+    /// The name of the turn's locks: a reader has its own, so the author can have a turn
+    /// meanwhile (hgl-ai#8157). The bridge knows the names too (units/bridge, `claims.rs`).
+    pub fn locks(&self) -> String {
+        let key = self.key();
+        if self.review.is_none() {
+            return key;
+        }
+        // Parsed: the seat is a reviewer's, or the topic of a control seat.
+        match self.seat["role"].as_str() {
+            Some(role) => format!("{key}=read-{role}"),
+            None => {
+                let name = self.seat["name"].as_str().unwrap_or_default();
+                format!("{key}=read-topic-{name}")
+            }
+        }
     }
     /// The tree that the worker's turns use there: a test writer and a debugger have copies.
     pub fn tree_key(&self) -> String {
@@ -801,15 +847,20 @@ impl Job {
             None => Some("the conflict that was sent back names no head".into()),
         }
     }
-    /// Whether the turn starts from the main of the moment (hgl-ai#3793): it begins or
-    /// repairs the work. In any other a Ready build or a review can be running at the head,
-    /// which a new one would lose. A conflict sent back names its own commit.
-    pub fn takes_main(&self) -> bool {
+    /// Whether the turn, with the branch at `head`, starts from the main of the moment
+    /// (hgl-ai#3793): it begins or repairs the work. In any other a Ready build or a review
+    /// can be running at the head, which a new one would lose. So it can where a send-back is
+    /// of a head that the branch has left, such as a Ready refused as `moved` (hgl-ai#7324).
+    /// A conflict sent back names its own commit.
+    pub fn takes_main(&self, head: &str) -> bool {
         self.items().iter().any(|i| {
             let ready = |m: &Value| m["purpose"] == "ready";
             match i.note["env"]["kind"].as_str() {
                 Some("note.assign") => true,
-                Some("note.sendback") => conflict(i).is_none(),
+                Some("note.sendback") => {
+                    let of = i.note["env"]["about"]["head"].as_str();
+                    conflict(i).is_none() && of.is_none_or(|of| of == head)
+                }
                 Some("note.build" | "note.test") => {
                     i.note["body"]["status"] == "fail" && i.matched.as_ref().is_some_and(ready)
                 }
@@ -1084,7 +1135,7 @@ mod tests {
     fn a_pin_updater_has_its_host_alone_and_takes_pins_alone() {
         let v = example("pin-worker");
         let j = Job::parse(&v).unwrap();
-        assert!(j.pins.len() == 1 && !j.takes_main() && j.pass().is_none());
+        assert!(j.pins.len() == 1 && !j.takes_main("") && j.pass().is_none());
         for key in crate::pin::REFUSED_BINDING {
             let mut bad = v.clone();
             bad["binding"][key] = json!("claude");
@@ -1163,7 +1214,8 @@ mod tests {
 
     #[test]
     fn only_a_turn_that_begins_or_repairs_the_work_takes_main() {
-        let takes = |v: &Value| Job::parse(v).unwrap().takes_main();
+        let head = "b".repeat(40);
+        let takes = |v: &Value| Job::parse(v).unwrap().takes_main(&head);
         assert!(takes(&example("assign")));
         assert!(!takes(&example("round-end-alone")));
         let mut failed = example("matched-build-failure");
@@ -1181,6 +1233,19 @@ mod tests {
         assert!(!takes(&note));
         note["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
         assert!(takes(&note));
+        note["notes"][0]["note"]["env"]["about"]["head"] = json!(head);
+        assert!(takes(&note));
+        // The branch has left the head that the note is of.
+        let mut left = note.clone();
+        left["notes"][0]["note"]["env"]["about"]["head"] = "c".repeat(40).into();
+        assert!(!takes(&left));
+        // Another note of the turn that is of the present head still takes it.
+        let mut both = left;
+        let mut second = note["notes"][0].clone();
+        second["seq"] = json!(second["seq"].as_u64().unwrap() + 1);
+        second["note"]["env"]["id"] = "note-0008-7c1e".into();
+        both["notes"].as_array_mut().unwrap().push(second);
+        assert!(takes(&both));
         note["notes"][0]["note"]["body"]["conflict"] = json!({"base":"a".repeat(40)});
         assert!(!takes(&note));
     }

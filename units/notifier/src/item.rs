@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
+    place,
     redact::bound,
     release, schema,
     settings::Settings,
@@ -155,14 +156,19 @@ pub struct Item {
     /// ordinary urgent `evt.scheduler.tick` and keeps retry pruning atomic with the item).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<crate::digest::DigestItem>,
+    /// For an urgent `hub_store` item: the `doc.notifier.stall-told.<digest>` key of its
+    /// crossing, so delivery drops the item if an in-flight digest already delivered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_store_told: Option<String>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
 
 impl Item {
     /// The item of `msg`, to be sent now. Written so before the first attempt, it shows as
-    /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
-    /// news and no alarm; every other event here is one that a row makes urgent.
+    /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out
+    /// and the place of a standing role are news and no alarm; every other event here is one
+    /// that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
         Self::build(msg, false, false, None, settings, now)
     }
@@ -190,6 +196,9 @@ impl Item {
         let (title, priority, link) = if msg.env.kind == release::KIND {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
+        } else if msg.env.kind == place::KIND {
+            let (text, priority) = place::message(msg, settings.tuning.title_chars as usize);
+            (text, priority, settings.link(msg.env.about.as_ref()))
         } else if msg.env.kind == stall::KIND {
             let target = stall::about(msg);
             let on = about(target.as_ref());
@@ -247,6 +256,8 @@ impl Item {
             wake: None,
             said: None,
             digest: None,
+            hub_store_told: (msg.env.kind == stall::KIND && msg.body["kind"] == stall::HUB_STORE)
+                .then(|| stall::told_name(&msg.body)),
         }
     }
 
@@ -297,6 +308,7 @@ impl Item {
             wake: None,
             said: None,
             digest: None,
+            hub_store_told: None,
         }
     }
 
@@ -331,6 +343,7 @@ impl Item {
             wake: None,
             said: None,
             digest: Some(digest),
+            hub_store_told: None,
         }
     }
 
@@ -353,6 +366,7 @@ impl Item {
             wake: None,
             said: None,
             digest: None,
+            hub_store_told: None,
         }
     }
 
@@ -612,35 +626,58 @@ pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool>
     Ok(state.is_some_and(|state| state != "open"))
 }
 
-/// Whether `asked` is already resolved: either `doc.owner.thread.<ask>` is non-`open`, or
-/// `EVT` already holds an `evt.owner.answer` or matching asker `withdraw` after `after_seq`.
+/// Walk a captured suffix. Only processed steps advance the caller's position.
+/// A match stops before its place so a failed drop can rediscover the answer.
+pub(crate) async fn walk_events(
+    hub: &dyn Hub,
+    filters: &[String],
+    at: &mut u64,
+    through: u64,
+    limit: std::num::NonZeroUsize,
+    mut stop: impl FnMut(&EventStep) -> bool,
+) -> hub::Result<bool> {
+    let tail = Place::new(EVENTS, through);
+    while *at < through {
+        let batch = hub
+            .event_batch(filters, &Place::new(EVENTS, *at), &tail, limit)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        for step in batch {
+            let Some(place) = step.place() else {
+                return Ok(false);
+            };
+            if stop(&step) {
+                return Ok(true);
+            }
+            *at = place.seq;
+        }
+    }
+    Ok(false)
+}
+
+/// Recheck the thread on every attempt, then only events since the last check.
 pub(crate) async fn question_resolved(
     hub: &dyn Hub,
     asked: &Asked,
-    after_seq: Option<u64>,
+    at: &mut u64,
+    limit: std::num::NonZeroUsize,
 ) -> hub::Result<bool> {
     if thread_closed(hub, &asked.ask).await? {
         return Ok(true);
     }
     let tail = hub.events_tail().await?;
-    let mut at = Place::new(EVENTS, after_seq.unwrap_or(0));
-    if at.seq >= tail.seq {
-        return Ok(false);
-    }
     let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
-    loop {
-        match hub.event_next(&filters, &at, &tail).await? {
-            EventStep::End => return Ok(false),
-            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
-            EventStep::Unread(m) => at = m.place,
-            EventStep::Event(m) => {
-                at = m.place.clone();
-                if resolves_question(&m, asked) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
+    walk_events(
+        hub,
+        &filters,
+        at,
+        tail.seq,
+        limit,
+        |step| matches!(step, EventStep::Event(m) if resolves_question(m, asked)),
+    )
+    .await
 }
 
 /// Whether event `m` answers `asked` or withdraws it as the seat that asked.

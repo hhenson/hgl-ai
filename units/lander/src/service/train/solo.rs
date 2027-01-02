@@ -61,8 +61,8 @@ impl<'a> Solo<'a> {
         eligible: bool,
     ) -> Result<bool> {
         self.queue
-            .can_pass(gates, ask, change, eligible, async |head| {
-                ws.is_ancestor(head, &ask.head).await
+            .can_pass(gates, ask, change, eligible, |head| {
+                ws.is_ancestor(head, &ask.head)
             })
             .await
     }
@@ -98,13 +98,13 @@ impl<'a> Behind<'a> {
     /// later ask behind the edit. Carry that restriction through its
     /// dependants too. A whole-repository gate's exact-main requirement
     /// is satisfied by building the selected prefix on published main.
-    async fn can_pass(
+    async fn can_pass<F: Future<Output = Result<bool>>>(
         &mut self,
         gates: &[AskedOn],
         ask: &'a LandAsk,
         change: Option<&Changes>,
         eligible: bool,
-        ancestor: impl AsyncFn(&str) -> Result<bool>,
+        ancestor: impl Fn(&'a str) -> F,
     ) -> Result<bool> {
         // A prefix conflict can leave no comparison for an intermediate
         // predecessor. Its saved edges still bind later asks.

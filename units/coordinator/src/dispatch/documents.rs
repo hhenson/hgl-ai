@@ -56,9 +56,9 @@ pub(super) async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unrea
     }
 }
 
-pub(super) async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
+pub(super) async fn documents(hub: &dyn Hub, keys: Vec<String>, reads: usize) -> Result<Vec<Doc>> {
     // One after the other, each would cost a round trip to the hub (#4679).
-    futures::stream::iter(hub.doc_keys(prefix).await?)
+    futures::stream::iter(keys)
         .map(|name| async move {
             let doc = hub.doc_get(&name).await?;
             doc.context("document moved during admission")
@@ -69,12 +69,14 @@ pub(super) async fn documents(hub: &dyn Hub, prefix: &str, reads: usize) -> Resu
 }
 
 pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
-    Ok(serde_json::from_value(
-        hub.doc_get(RULES)
-            .await?
-            .context("no rules document")?
-            .value,
-    )?)
+    rules_of(&hub.doc_get(RULES).await?.context("no rules document")?)
+}
+
+/// The rules of this document, which they keep.
+pub(super) fn rules_of(doc: &Doc) -> Result<Rules> {
+    let mut rules: Rules = serde_json::from_value(doc.value.clone())?;
+    rules.doc = Some(std::sync::Arc::new(doc.clone()));
+    Ok(rules)
 }
 
 #[derive(PartialEq)]
@@ -183,12 +185,19 @@ pub(super) async fn beside<T: serde::de::DeserializeOwned>(
     hub: &dyn Hub,
     key: &str,
 ) -> Result<Option<T>> {
+    Ok(beside_dated(hub, key).await?.map(|(record, _)| record))
+}
+
+pub(super) async fn beside_dated<T: serde::de::DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+) -> Result<Option<(T, hgl_ai_kit::Time)>> {
     loop {
         let Some(doc) = hub.doc_get(key).await? else {
             return Ok(None);
         };
         match crate::evidence::decode(hub, doc.value).await {
-            Ok(record) => return Ok(Some(record)),
+            Ok(record) => return Ok(Some((record, doc.created))),
             Err(e) => {
                 let now = hub.doc_get(key).await?;
                 if now.is_none_or(|now| now.revision == doc.revision) {

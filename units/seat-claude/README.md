@@ -35,6 +35,12 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 | `usage_every` | `15m` | the bridge's `usage_every_s`: set both |
 | `keep_transcripts` | `14d` | how long the transcript of an ended task is kept |
 
+The adaptor runs as a local command without a hub identity or a rules input.
+The `doc.rules.v2` seat, bridge cadence and usage collection overrides therefore
+have no effect on this command. Its effective settings come from the host file
+and the defaults above, subject to the fallbacks below. The program, login
+directory and account credentials are controlled locally.
+
 Each command reads the file afresh. A bad or zero `usage_timeout`, `login_timeout`,
 `cleanup_timeout`, or `drain_timeout` stops no command: the last good value stays in force
 (kept in `<logins>/.hgl-settings.json`, updated under a lock after re-reading the host
@@ -59,7 +65,8 @@ positions when the repository name contains uppercase letters so case-insensitiv
 keeps mixed-case bindings distinct (#2769). `forget` records forgotten sessions at
 `<login>/sessions/.forgotten/<key>` under the same key. A link, a FIFO or a directory in
 place of that file is refused by a command that has to open it, and no session changes
-(hgl-ai#6108). `import` and `forget` change it under the login's lock.
+(hgl-ai#6108). `import` and `forget` change it under the login's lock. A `forget` that is
+tried again adds no line twice, and its error names the step that failed.
 Prior session directories and forgotten marks created under mixed-case names without `~<mask>` are not migrated: they
 stay separate from the new `~<mask>` mixed-case paths, but on case-insensitive storage an
 unsuffixed legacy mixed-case entry (such as `worker.impl.Demo.12.2`) aliases the
@@ -79,7 +86,12 @@ links that a worker left among them are gone.
   bridge calls `usage` for each login every 15m. A new time holds for what is there already;
   `0d` keeps nothing.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
-  `health` shows both.
+  `health` shows both. A command notes a new good value as it loads the host file, under the
+  lock of the settings. Where it cannot, nothing is deleted. `health` says why where that
+  shows without a write: a root, lock or file that cannot be written or replaced. It does
+  not foresee others, such as a full disk; the command's own warning names those. In a
+  logins root that others can write, or that is a link, none is read or noted, until the
+  root is safe, and `health` says so. The default alone holds there, where no time was noted.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/`.
 

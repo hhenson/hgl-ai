@@ -88,6 +88,24 @@ impl Hub for Lossy {
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
+    async fn expiring_note_inbox(
+        &self,
+        durable: &str,
+        seat: &Seat,
+        idle: std::time::Duration,
+    ) -> hub::Result<NoteInbox> {
+        self.hub.expiring_note_inbox(durable, seat, idle).await
+    }
+
+    async fn expiring_control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+        idle: std::time::Duration,
+    ) -> hub::Result<NoteInbox> {
+        self.hub.expiring_control_inbox(durable, name, idle).await
+    }
+
     async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<NoteInbox> {
         self.hub.control_inbox(durable, name).await
     }
@@ -168,6 +186,7 @@ impl W {
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
         opts.roles = roles.program();
+        opts.played_command = roles.plays();
         let hub = Lossy::new(self, "second", gone);
         (self.start_on(hub, opts).await, roles)
     }

@@ -2,6 +2,7 @@
 //! destination only eligibility matters, even if the load has changed, and
 //! for an artifact whether another builder has more of its packages by now.
 use super::*;
+mod own;
 pub(super) mod ready;
 use crate::{
     lane::{Peer, Settings, reserved_check},
@@ -33,7 +34,7 @@ enum Target<'a> {
 /// The kit keeps its pass marker private and off the wire. Only a passed
 /// copy keeps the shared request's reply binding when it names a host
 /// (kit/src/hub.rs, `saved_reply_target_keeps_the_original_binding_after_a_pass`).
-fn passed_copy(request: &Message) -> Result<bool> {
+pub(super) fn passed_copy(request: &Message) -> Result<bool> {
     let mut copy = request.clone();
     // reply_target requires a subject, but Envelope::fixed omits it from
     // the binding. The placeholder stays on this local copy.
@@ -170,6 +171,7 @@ impl Worker {
         let mut builders = Vec::new();
         let mut why = HashMap::new();
         let mut refusing = BTreeSet::new();
+        let peer_slots = lane.operating.read().peer_slots.clone();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
             if matches!(target, Target::Resumed(only) if only != host) {
                 continue;
@@ -213,7 +215,7 @@ impl Worker {
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
                 "executor":"local", "state":state, "reachable":alive, "measurement_jobs":true,
-                "busy":0, "slots":peer.slots.max(1)
+                "busy":0, "slots":peer_slots.get(host).copied().unwrap_or(peer.slots).max(1)
             }))?);
         }
         Ok((builders, why, refusing))
@@ -419,7 +421,7 @@ impl Worker {
         }
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == crate::unit::HOME;
+        let checks = b["repo"] == crate::unit::HOME && b["purpose"] != "main";
         let mut generated_checks = Vec::new();
         let mut alternate = None;
         if let Some(recipe) = &mut recipe {
@@ -458,7 +460,7 @@ impl Worker {
                 }
             }
         }
-        let mut plan = sdk::Plan {
+        let plan = sdk::Plan {
             purpose: field(b, "purpose")?.into(),
             generated_checks,
             pending_omissions,
@@ -466,6 +468,7 @@ impl Worker {
             steps,
             measurement: b["measurement"] == true,
             unbased: crate::lane::compare::unbased_request(b),
+            provisional: false,
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
         };
@@ -483,8 +486,17 @@ impl Worker {
         } else {
             false
         };
+        let views = match &recipe {
+            Some(recipe) => self.named_views(b, sender, recipe, &plan, &rows).await?,
+            None => Vec::new(),
+        };
+        let view = |row: &BuilderRecord| views.iter().find(|v| v.is_of(row)).map(|v| &v.chosen);
         // An away sibling can still serve the recipe when it comes back.
         let can_serve = |row: &BuilderRecord| {
+            if let Some(chosen) = view(row) {
+                let chosen = chosen.as_ref();
+                return chosen.is_ok_and(|(recipe, plan)| sdk::can_serve(recipe, plan, row));
+            }
             recipe
                 .as_ref()
                 .is_none_or(|recipe| sdk::can_serve(recipe, &plan, row))
@@ -500,12 +512,18 @@ impl Worker {
             pin = Some(own.to_owned());
         }
         if let Some(recipe) = &recipe {
-            if plan.steps.is_some() {
+            if plan.steps.is_some() || !views.is_empty() {
                 // Reject the selection only if no candidate matches it.
                 // An eligible CPU on another host still takes precedence.
                 let errors = rows
                     .iter()
                     .map(|row| {
+                        let (recipe, plan) = match view(row) {
+                            Some(Err(why)) => return Some(why.clone()),
+                            Some(Ok((recipe, plan))) => (recipe, plan),
+                            None => (recipe, &plan),
+                        };
+                        plan.steps.as_ref()?;
                         match plan.declared_steps(recipe, row.platform, row.arch.as_deref()) {
                             Err(e) => Some(e.to_string()),
                             Ok(steps) => steps
@@ -663,6 +681,7 @@ impl Worker {
                 }
             }
             if rows.len() > 1 {
+                let peer_slots = self.lane.operating.read().peer_slots.clone();
                 for row in &mut rows {
                     row.load = resources::load(h, &row.label).await;
                     if row.label == self.lane.cfg.host {
@@ -679,7 +698,10 @@ impl Worker {
                     {
                         let v = doc.value;
                         if let Some(slots) = v["in_force"]["figures"]["slots"].as_u64() {
-                            row.slots = slots.clamp(1, u32::MAX.into()) as u32;
+                            let reported = slots.clamp(1, u32::MAX.into()) as u32;
+                            row.slots = peer_slots
+                                .get(&row.label)
+                                .map_or(reported, |limit| reported.min((*limit).max(1)));
                         }
                         if let Some(used) = v["used"].as_u64() {
                             row.busy = used.min(u32::MAX.into()) as u32;
@@ -715,9 +737,12 @@ impl Worker {
             .iter()
             .all(|r| r.platform == first.platform && r.arch == first.arch)
         {
+            let (recipe, mut plan) = match view(first) {
+                Some(Ok((recipe, plan))) => (Some(recipe), plan.clone()),
+                _ => (recipe.as_ref(), plan),
+            };
             plan.arch.clone_from(&first.arch);
             let needs = recipe
-                .as_ref()
                 .map(|recipe| sdk::sdk_needs(recipe, first.platform, &plan))
                 .unwrap_or_default();
             choose_serving(&rows, first.platform, pin.as_deref(), Some(&change), &needs)
@@ -725,7 +750,13 @@ impl Worker {
                 .flatten()
                 .map(|r| r.label)
         } else {
-            sdk::ranked(&rows, recipe.as_ref(), &plan, Some(&change)).map(|r| r.label.clone())
+            let covers = |row: &BuilderRecord| match (view(row), &recipe) {
+                (Some(Ok((recipe, plan))), _) => sdk::coverage(recipe, plan, row),
+                (Some(Err(_)), _) => None,
+                (None, Some(recipe)) => sdk::coverage(recipe, &plan, row),
+                (None, None) => Some(sdk::Coverage::Unknown),
+            };
+            sdk::ranked_by(&rows, covers, Some(&change)).map(|r| r.label.clone())
         };
         Ok(match selected {
             Some(host) if missing => Placement::MissingInputs(host),
@@ -878,7 +909,7 @@ impl Worker {
         self.check_identity(h)?;
         if matches!(
             m.env.kind.as_str(),
-            "req.builder.release-pack" | "req.builder.gate"
+            "req.builder.release-pack" | "req.builder.gate" | "req.builder.program"
         ) {
             return Ok(m.env.host.clone());
         }
@@ -987,6 +1018,13 @@ impl Worker {
                 None,
             )
             .await?;
+        // A forwarded main retry carries a transport host. Admission has
+        // already restored the operator's original destination in the record.
+        let unaddressed = if m.body["purpose"] == "main" {
+            r["asked"]["request"]["env"]["host"].is_null()
+        } else {
+            m.env.host.is_none()
+        };
         match (local, global) {
             (Placement::MissingInputs(_), Placement::MissingInputs(_)) => {
                 not_run(h, r, MISSING_INPUT, None)
@@ -994,12 +1032,8 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => {
-                self.end_unsupported(h, r).await?
-            }
-            (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
-                away(h, r, &builder, &reason)
-            }
+            (_, Placement::Unsupported) if unaddressed => self.end_unsupported(h, r).await?,
+            (_, Placement::Away(builder, reason)) if unaddressed => away(h, r, &builder, &reason),
             _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())

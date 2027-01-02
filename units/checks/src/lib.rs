@@ -27,6 +27,7 @@ mod release_workflow;
 pub mod rust_source;
 pub mod schema;
 mod scripts;
+mod settings;
 pub mod skills;
 pub mod source;
 mod test_code;
@@ -34,19 +35,32 @@ pub mod test_sleeps;
 pub mod test_time;
 mod tiers;
 pub mod units;
+mod versions;
+
+use std::sync::LazyLock;
 
 use anyhow::bail;
 use hgl_ai_kit::{
     command::{Command, Ctx, Done, run_parsed},
+    service::BUILD_COMMIT,
     way::Check,
 };
 
 /// The checks command.
 pub struct Checks;
 
+/// The package's version, with the commit that this program was built from where the build
+/// was stamped: the builder reads from it which rules an installed program knows.
+static VERSION: LazyLock<String> = LazyLock::new(|| version(BUILD_COMMIT));
+
+fn version(commit: Option<&str>) -> String {
+    hgl_ai_kit::service::version(env!("CARGO_PKG_VERSION"), commit)
+}
+
 const USAGE: &str = concat!(
     "usage: hgl-ai checks change|contracts|units|literals [--root DIR] [--base REV] [--rule RULE]...\n",
     "       hgl-ai checks layers [--root DIR] [--rule RULE]... FILE...\n",
+    "       hgl-ai checks settings [--root DIR]\n",
     "       hgl-ai checks skills [--root DIR] [--rule RULE]...\n",
     "       hgl-ai checks health [--json]",
 );
@@ -70,6 +84,7 @@ impl Checks {
             Some("change") => change::run(ctx),
             Some("contracts") => contracts::run(ctx),
             Some("units") => units::run(ctx),
+            Some("settings") => settings::run(ctx),
             Some("literals") => literals::run(ctx),
             Some("layers") => layers::run(ctx),
             Some("skills") => skills::run(ctx),
@@ -86,7 +101,7 @@ impl Command for Checks {
     }
 
     fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+        &VERSION
     }
 
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
@@ -109,8 +124,9 @@ mod tests {
     use hgl_ai_kit::testing::player::Contracts;
     use serde_json::{Value, json};
 
-    /// `Checks` with an injected `git` probe outcome so unit tests spawn no processes.
-    struct StubChecks(fn() -> Result<String, String>);
+    /// `Checks` with an injected `git` probe outcome, so unit tests spawn no processes, and
+    /// the version of a build with any stamp.
+    struct StubChecks(fn() -> Result<String, String>, String);
 
     impl Command for StubChecks {
         fn unit(&self) -> &str {
@@ -118,7 +134,7 @@ mod tests {
         }
 
         fn version(&self) -> &str {
-            env!("CARGO_PKG_VERSION")
+            &self.1
         }
 
         fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
@@ -160,13 +176,31 @@ mod tests {
         let errors = contracts.check("health.v1", value);
         assert!(errors.is_empty(), "{errors:?}: {value}");
         assert_eq!(value["unit"], "checks");
-        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["version"], *VERSION);
         let checks = value["checks"].as_array().unwrap();
         fn name(c: &Value) -> &str {
             c["name"].as_str().unwrap()
         }
         let names: Vec<&str> = checks.iter().map(name).collect();
         assert_eq!(names, ["git", "one-area", "schemas"]);
+    }
+
+    #[test]
+    fn settings_prints_each_current_path_once_with_local_metadata() {
+        let request = json!({"tree": {
+            "units/demo/service-readers.tsv": "demo/main:Settings\t-",
+            "units/checks/settings.tsv": "demo\tlimit\t1\tservice\tno\tmove: legacy\tdemo/main:Settings",
+            "units/demo/src/main.rs": "struct Settings {\n/// setting: 4 | file | move: quota\nlimit: Option<u64> }"
+        }});
+        let done = Checks
+            .run(&req_ctx(&["checks", "settings"], request))
+            .unwrap();
+        let row = "demo\tlimit\t4\tservice\tfile\tmove: quota\tdemo/main:Settings";
+        assert_eq!(done.value["rows"], json!([row]));
+        assert_eq!(
+            done.text,
+            format!("# unit\tname\tdefault\tsource\tlive\treason\treader\n{row}")
+        );
     }
 
     #[test]
@@ -237,7 +271,7 @@ mod tests {
 
     #[test]
     fn health_matches_with_or_without_leading_checks_group_and_validates_schema() {
-        let stub = StubChecks(|| Ok("git version 2.47.0".into()));
+        let stub = StubChecks(|| Ok("git version 2.47.0".into()), VERSION.clone());
         let direct_run = stub.run(&ctx(&["health"])).unwrap();
         let grouped_run = stub.run(&ctx(&["checks", "health"])).unwrap();
         assert_eq!(grouped_run, direct_run);
@@ -247,7 +281,7 @@ mod tests {
         assert_eq!(checks[0]["level"], "ok");
         assert_eq!(checks[1]["level"], "ok");
         assert_eq!(checks[2]["level"], "ok");
-        let header = format!("checks {}\n", env!("CARGO_PKG_VERSION"));
+        let header = format!("checks {}\n", *VERSION);
         assert!(direct_run.text.starts_with(&header), "{}", direct_run.text);
         assert!(direct_run.text.contains("ok   git: git version 2.47.0"));
         assert!(direct_run.text.contains("ok   one-area:"));
@@ -271,8 +305,32 @@ mod tests {
     }
 
     #[test]
+    fn health_names_the_commit_of_a_stamped_build_alone() {
+        let package = env!("CARGO_PKG_VERSION");
+        let stamp = "0123456789abcdef0123456789abcdef01234567";
+        for (commit, expected) in [
+            (Some(stamp), format!("{package} (0123456789ab)")),
+            (None, package.to_owned()),
+        ] {
+            let stub = StubChecks(|| Ok("git version 2.47.0".into()), version(commit));
+            for args in [&["health"][..], &["checks", "health"]] {
+                let (code, text, _) = call(&stub, args, "");
+                assert_eq!(code, EXIT_OK);
+                assert_eq!(text.lines().next(), Some(&*format!("checks {expected}")));
+
+                let (code, out, _) = call(&stub, &[args, &["--json"]].concat(), "");
+                assert_eq!(code, EXIT_OK);
+                let value: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(value["version"], expected);
+            }
+        }
+        // The program itself names the stamp of its own build.
+        assert_eq!(Checks.version(), version(BUILD_COMMIT));
+    }
+
+    #[test]
     fn health_reports_git_failure_identically_in_both_forms() {
-        let stub = StubChecks(|| Err("cannot run git: not found".into()));
+        let stub = StubChecks(|| Err("cannot run git: not found".into()), VERSION.clone());
         let direct_json = call(&stub, &["health", "--json"], "");
         let grouped_json = call(&stub, &["checks", "health", "--json"], "");
         assert_eq!(grouped_json, direct_json);
@@ -317,7 +375,7 @@ mod tests {
              ok   git: git version 2.47.0\n\
              ok   one-area: 0 exception row(s)\n\
              ok   schemas: 6 schemas, 27 protocol literals",
-            env!("CARGO_PKG_VERSION")
+            *VERSION
         );
         assert_eq!(ok_done.text, expected_text);
 

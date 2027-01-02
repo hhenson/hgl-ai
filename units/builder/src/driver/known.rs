@@ -2,6 +2,7 @@
 //! touch, is a fault of main or of the program, and not of the change (hgl-ai#4453).
 use super::{read_log, step::StepContext};
 use crate::{
+    build::{StepStatus, StepSummary},
     exec::{Cancel, StepSpec},
     lane::Landed,
     recipe::Step,
@@ -10,6 +11,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write as _,
+    path::Path,
     sync::Mutex,
 };
 
@@ -17,7 +20,15 @@ use std::{
 /// each build, so the plan, which names the work, has this variable.
 pub const CHECKS_ENV: &str = "HGL_AI_CHECKS";
 /// "A gate is not met": the program judged, and found something (`cmd.checks.*.v1`).
-const FOUND: i32 = 3;
+pub(crate) const FOUND: i32 = 3;
+
+/// Why what `judge` finds is no fault of the change, where main has the version `newest`.
+pub(crate) fn no_verdict(judge: &str, newest: &str) -> String {
+    format!(
+        "no verdict on the change: {judge} judged, and main has units/checks at {newest:.12}. \
+         Update the checks program of this host"
+    )
+}
 
 /// What a check finds in main and no change is to blame for.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,8 +48,71 @@ pub struct Main {
     pub judge: String,
     /// It, unless it is the installed one.
     pub program: Option<Landed>,
+    /// The version of `units/checks` that main has, where the program is not known to be of
+    /// it. Its findings are no verdict on a change then (hgl-ai#8350).
+    pub outdated: Option<String>,
     /// What the steps of the build met.
     pub met: Mutex<Vec<Fault>>,
+}
+
+/// Whether `script` only runs a check with the program of the build, and that on the whole
+/// repository: one plain command, to which the comparison can add its options. The paths of
+/// its findings are then those of the change. Main has no change that `change` could judge.
+pub(super) fn guard(script: &str, cwd: &str) -> bool {
+    let blank = [' ', '\t'];
+    let plain = |c: char| c.is_ascii_alphanumeric() || " \t._/=-".contains(c);
+    let Some(args) = script
+        .trim()
+        .strip_prefix("\"$")
+        .and_then(|rest| rest.strip_prefix(CHECKS_ENV))
+        .and_then(|rest| rest.strip_prefix('"'))
+        .filter(|args| args.starts_with(blank) && args.chars().all(plain))
+    else {
+        return false;
+    };
+    let mut words = args.split(blank).filter(|word| !word.is_empty()).peekable();
+    // The program takes its group as a first word too.
+    words.next_if_eq(&"checks");
+    if words
+        .next()
+        .is_none_or(|check| check == "change" || check.starts_with('-'))
+    {
+        return false;
+    }
+    // Without `--root` the program takes the top of the checkout, wherever it runs.
+    while let Some(word) = words.next() {
+        // A request gives the tree itself, so no root can name that of main.
+        if word.starts_with("--request") {
+            return false;
+        }
+        let root = match word.strip_prefix("--root") {
+            Some("") => words.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None => continue,
+        };
+        if root != Some(".") || !matches!(cwd, "" | ".") {
+            return false;
+        }
+    }
+    true
+}
+
+/// The longest message of a finding: escaped, it still fits what an event may show.
+const MESSAGE: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES / 64;
+
+/// A finding as an event tells it.
+fn told(finding: &Value) -> Value {
+    let message = finding["message"].as_str().unwrap_or_default();
+    let mut message = crate::redact::redact(message);
+    while message.len() > MESSAGE {
+        message.pop();
+    }
+    let mut told =
+        serde_json::json!({"rule":finding["rule"],"file":finding["file"],"message":message});
+    if !finding["line"].is_null() {
+        told["line"] = finding["line"].clone();
+    }
+    told
 }
 
 /// What a finding is known by. Its line and the commit move while the fault stays.
@@ -49,6 +123,22 @@ pub(crate) fn key(finding: &Value) -> String {
 }
 
 impl Main {
+    /// Take what the steps met, each finding of one step alone: of the built-in check where
+    /// that met it, and else of the first step of the recipe by name, whichever ended first
+    /// (hgl-ai#8424). The findings are as an event tells them, which is how they are known.
+    pub(crate) fn take_met(&self) -> Vec<Fault> {
+        let mut met = std::mem::take(&mut *self.met.lock().unwrap());
+        met.sort_by_cached_key(|f| (!f.step.starts_with("checks-"), f.step.clone()));
+        let mut known = BTreeSet::new();
+        met.retain_mut(|fault| {
+            fault.findings = fault.findings.iter().map(told).collect();
+            fault.findings.retain(|f| !known.contains(&key(f)));
+            known.extend(fault.findings.iter().map(key));
+            !fault.findings.is_empty()
+        });
+        met
+    }
+
     /// The same check of the tree and of the main that it starts from, each as one line of
     /// JSON after one with its name. The checkout of main borrows the objects of the build's
     /// own, which a step cannot write.
@@ -138,6 +228,40 @@ pub(super) enum Compared {
 }
 
 impl StepContext<'_> {
+    /// Name the program at the end of a built-in check's log, where a reader of a failure
+    /// looks. A check that left no log gets none.
+    pub(super) fn name_judge(&self, step: &Step, log: &Path) {
+        let Some(main) = self.opts.main.as_ref() else {
+            return;
+        };
+        if !crate::lane::reserved_check(step) {
+            return;
+        }
+        let behind = main.outdated.as_ref().map(|newest| {
+            format!(", not known to be of the version of main, units/checks at {newest:.12}")
+        });
+        let line = format!("\njudged by {}{}\n", main.judge, behind.unwrap_or_default());
+        let file = std::fs::OpenOptions::new().append(true).open(log);
+        match file.and_then(|mut file| file.write_all(line.as_bytes())) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(step = %step.name, error = %e, "cannot name the checks program");
+            }
+            _ => {}
+        }
+    }
+
+    /// Why the findings of this step are no verdict on the change: the program that judged
+    /// can be older than the rules of main.
+    pub(super) fn outdated(&self, step: &Step, done: &StepSummary) -> Option<String> {
+        let main = self.opts.main.as_ref()?;
+        let newest = main.outdated.as_ref()?;
+        let found = crate::lane::reserved_check(step)
+            && done.status == StepStatus::Fail
+            && done.exit == Some(FOUND)
+            && done.limit.is_none();
+        found.then(|| no_verdict(&main.judge, newest))
+    }
+
     pub(super) fn of_main(
         &self,
         step: &Step,
@@ -148,8 +272,10 @@ impl StepContext<'_> {
         // Main has no change that `checks-change` could judge.
         let Some(main) = self.opts.main.as_ref().filter(|_| {
             exit == Some(FOUND)
-                && crate::lane::reserved_check(step)
-                && step.name != "checks-change"
+                && match crate::lane::reserved_check(step) {
+                    true => step.name != "checks-change",
+                    false => guard(&spec.script, &spec.cwd),
+                }
                 && !cancel.is_cancelled()
                 && !spec.time.is_zero()
         }) else {
@@ -157,7 +283,7 @@ impl StepContext<'_> {
         };
         let mut both = spec.clone();
         both.name.push_str("@main");
-        both.script = main.script(&spec.script);
+        both.script = main.script(spec.script.trim());
         let log = self.opts.log_dir.join(format!("{}.log", both.name));
         let run = self.exec.run_step(self.ws, &both, &log, cancel);
         if run.unreachable {

@@ -18,6 +18,7 @@ use crate::lock::FileLock;
 
 #[cfg(target_os = "macos")]
 mod macos;
+pub(in crate::exec::local) mod rust;
 
 const INDEX_LIMIT: u64 = 16 << 20;
 
@@ -25,7 +26,7 @@ const INDEX_LIMIT: u64 = 16 << 20;
 /// here, and a seed or a candidate is optional: it goes on without one.
 fn lock(path: &Path) -> io::Result<FileLock> {
     FileLock::try_lock(path)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "the C++ cache store is in use"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "the cache store is in use"))
 }
 
 pub struct CxxStore {
@@ -71,19 +72,36 @@ impl Local {
         if self.cxx_cache_bytes == 0 || ws.job.is_none() {
             return None;
         }
-        let fetch = self.fetch_dir()?;
-        // The mirror belongs to this generation. Only supervisors write
-        // the store, so a takeover can keep it across generations.
+        self.fetch_dir()?;
         let mut store = self.store_for(ws, repo);
-        let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
-        match self
-            .main_history(&mirror, url, cancel)
-            .and_then(|history| store.select(&history))
-        {
+        match self.choose(&store, repo, url, cancel) {
             Ok(seed) => store.seed = seed,
             Err(error) => tracing::warn!(%error, "building without a C++ seed"),
         }
         Some(store)
+    }
+
+    /// The seed of `store` that main's history proves.
+    fn choose(
+        &self,
+        store: &CxxStore,
+        repo: &str,
+        url: &str,
+        cancel: &Cancel,
+    ) -> io::Result<Option<Seed>> {
+        // The mirror belongs to this generation. Only supervisors write
+        // the store, so a takeover can keep it across generations.
+        let fetch = self
+            .fetch_dir()
+            .ok_or_else(|| io::Error::other("this lane fetches no history"))?;
+        let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
+        let mut held = None;
+        store.pages(|from| {
+            if held.is_none() {
+                held = Some(self.fetch_history(&mirror, url, cancel)?);
+            }
+            self.history_page(&mirror, from, cancel)
+        })
     }
 
     /// The store lies beside the checkouts, in tree's work root: a rename moves a build's
@@ -107,8 +125,8 @@ impl Local {
 
     // Neither the checkout nor its refs are evidence of landing. Keep this
     // bare mirror outside the step grants, using only the lane's transport.
-    fn main_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<String> {
-        let _lock = lock(&mirror.with_extension("lock"))?;
+    fn fetch_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<FileLock> {
+        let held = lock(&mirror.with_extension("lock"))?;
         fs::create_dir_all(mirror)?;
         let query = |args: &[&str]| {
             let cmd = self.git_command(mirror, args);
@@ -140,15 +158,42 @@ impl Local {
         if run.stopped || run.exit != Some(0) || run.limit.is_some() || run.error.is_some() {
             return Err(io::Error::other("C++ seed main fetch failed"));
         }
-        query(&[
-            "--no-replace-objects",
-            "log",
-            "--first-parent",
-            "--no-show-signature",
-            "--format=%H %T",
-            "refs/heads/input",
-            "--",
-        ])
+        Ok(held)
+    }
+
+    #[cfg(test)]
+    fn main_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<String> {
+        let _held = self.fetch_history(mirror, url, cancel)?;
+        self.history_page(mirror, "refs/heads/input", cancel)
+    }
+
+    fn history_page(&self, mirror: &Path, from: &str, cancel: &Cancel) -> io::Result<String> {
+        let rows = self
+            .operating
+            .read()
+            .cxx_history_rows
+            .unwrap_or(self.cxx_history_rows);
+        let cmd = self.git_command(
+            mirror,
+            &[
+                "--no-replace-objects",
+                "log",
+                "--first-parent",
+                "--no-show-signature",
+                "--format=%H %T",
+                &format!("--max-count={rows}"),
+                if from == "refs/heads/input" {
+                    "--skip=0"
+                } else {
+                    "--skip=1"
+                },
+                from,
+                "--",
+            ],
+        );
+        self.launcher
+            .start("git", &[mirror], &[])?
+            .capture_small_git(&cmd, INDEX_LIMIT, cancel)
     }
 }
 
@@ -183,12 +228,12 @@ impl CxxStore {
                 return Err(e);
             }
             let dir = at::open_pinned(path).map_err(|e| {
-                io::Error::other(format!("no C++ cache store without following a link: {e}"))
+                io::Error::other(format!("no cache store without following a link: {e}"))
             })?;
             let dir = File::from(dir);
             // SAFETY: geteuid has no preconditions.
             if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
-                return Err(io::Error::other("the C++ cache store is another user's"));
+                return Err(io::Error::other("the cache store is another user's"));
             }
             Ok(dir)
         };
@@ -313,6 +358,53 @@ impl CxxStore {
         self.limit = 0;
         let mut index = self.index()?;
         self.save(&mut index.records)
+    }
+
+    // Never hold store.lock over a fetch. Keep just the first match and
+    // the evidence that the previous seed is its ancestor. select checks
+    // both again under the lock, including any intervening promotion.
+    fn pages(&self, mut read: impl FnMut(&str) -> io::Result<String>) -> io::Result<Option<Seed>> {
+        let records = self.index()?.records;
+        let mut here = records.iter().filter(|r| r.repo == self.repo);
+        let trees: HashSet<_> = here.clone().map(|r| r.tree.as_str()).collect();
+        if trees.is_empty() {
+            return Ok(None);
+        }
+        let current = here.find_map(|r| r.main.as_deref());
+        let mut from = String::from("refs/heads/input");
+        let mut proof = String::new();
+        loop {
+            let page = read(&from)?;
+            if page.is_empty() {
+                return Ok(None);
+            }
+            for line in page.lines() {
+                let Some((commit, tree)) = line.split_once(' ') else {
+                    return Ok(None);
+                };
+                if crate::check_head(commit).is_err()
+                    || crate::check_head(tree).is_err()
+                    || commit == from
+                {
+                    return Ok(None);
+                }
+                from.clear();
+                from.push_str(commit);
+                if proof.is_empty() && trees.contains(tree) {
+                    proof.push_str(line);
+                    if current.is_none() {
+                        return self.select(&proof);
+                    }
+                }
+                if current == Some(commit) {
+                    if !proof.is_empty() {
+                        proof.push('\n');
+                    }
+                    proof.push_str(line);
+                    return self.select(&proof);
+                }
+            }
+        }
     }
 
     pub(crate) fn select(&self, history: &str) -> io::Result<Option<Seed>> {

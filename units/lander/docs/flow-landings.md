@@ -117,13 +117,16 @@ task of each member, so that the receiver can tell later events of other tasks
 | --- | --- |
 | a group, or one member, with a unit gate | v7 `units` instead of v4 |
 | a group of two or more with a repository gate, no build of it [compiled ahead](trains-compile.md#compiling-ahead) | v7 `repository` instead of v2 |
+| a group of one with a repository gate, no build of it compiled ahead, in a repository of `write_v9_repositories` | v9 instead of v1 |
 | one change outside a group, of a repository whose only row is `repository`, passed on the `main` that it lands on | v6 instead of v1 |
 | any other single change, any other group, a [stack](gates-ahead.md#gates-ahead), an override, a fence | as before |
 | a destination with a land step | v5, as before |
 
-Two of these keep the old mark as the receiver could not prove the new one. The
-gate of a group of one runs on its merge, and v6 needs work on the head of the
-PR. A build compiled ahead needs its events, and v7 `repository` cites none.
+A build compiled ahead keeps the old mark: it needs its events, and v7
+`repository` and v9 cite none. The gate of a group of one runs on its merge, and
+v6 needs work on the head of the PR. So it has a mark and a switch of its own
+(#7777): a host with `write_scoped` on writes no v9 before the repository is in
+`write_v9_repositories`.
 
 The task is the one that the change was judged for, or the PR where the ask
 names none. The exact mark is saved under the lease before its only push,
@@ -132,6 +135,10 @@ earlier landings compare or read the whole mark. The set-aside of a group does
 so too where the primary has its history. That of a single, v1 or v6, does not:
 it rests on the operator's outcome and on `main`. A `waiver` mark has no writer
 and is not read, as the receiver refuses it.
+
+For strict marks (v1, v2 and v4), the lander checks the final EVT interval
+against every member and advances all event bounds together. A later event
+on a bound subject can still refuse the push.
 
 **What passes is for the receiver.** The contract text lets only turns of other
 tasks pass. The receiver in this repository (`hub/scoped/others.rs` of
@@ -149,6 +156,17 @@ Order of the rollout, as the lander cannot check the first two steps:
    against the real receiver under turn traffic has passed and its result is
    recorded on #7138.
 3. Set `write_scoped = true` on every holder. It counts from the next look.
+4. For v9 deploy the receiver (#7776), the access window (#7811) and this lander in
+   both slots. `write_scoped` can stay on. Keep the repository out of
+   `write_v9_repositories` until a run of v9 against the real receiver has passed
+   and its result is recorded on #8347. The run on #7138 does not cover v9.
+5. Add the repository to the receiver's `repository_train_repositories`, and only then
+   to `write_v9_repositories` on every holder.
 
-To roll back set it to false first. Keep the readers while a saved attempt or
-a reachable mark can name v6 or v7: an older lander cannot settle one.
+Where the rules set `lander.group_proof` of a listed repository to `compile`, or its
+`lander.train_repositories` to false, a group of one keeps v1, as the receiver would
+refuse its v9 mark.
+
+To roll back set `write_scoped` to false first, or empty `write_v9_repositories` for
+v9 alone. Keep the readers while a saved attempt or a reachable mark can name v6, v7
+or v9: an older lander cannot settle one.

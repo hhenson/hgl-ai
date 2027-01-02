@@ -46,10 +46,6 @@ fn on(m: &Message) -> (Option<u64>, Option<u64>, Option<String>, Option<String>)
     let a = m.env.about.clone().unwrap();
     (a.issue, a.pr, a.head, a.step)
 }
-async fn standing(ctx: &Ctx) -> Value {
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    pool.unwrap().value["row"].clone()
-}
 /// The lander's queue holds these asks.
 pub(super) async fn queue(p: &Player, asks: impl IntoIterator<Item = &Message>) {
     let asks: Vec<_> = asks
@@ -203,14 +199,14 @@ async fn issue_12_asks_the_lander_for_pr_34_once_and_holds_its_place() {
     for _ in 0..2 {
         give(&ctx, &ready_now).await;
     }
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["state"], "Queued");
     assert_eq!(row["work"]["ended"], false);
     let mut done = landed(9);
     done.env.about.as_mut().unwrap().pr = Some(34);
     give(&ctx, &done).await;
     give(&ctx, &ready_now).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["state"], json!({"Landed":9}));
     assert_eq!(row["work"]["ended"], true);
     assert_eq!(asked(&p).len(), 1);
@@ -329,11 +325,7 @@ async fn candidates_freed_by_one_event_ask_by_priority_then_ready_order() {
 #[tokio::test]
 async fn a_restart_between_any_two_writes_finishes_one_step() {
     let mut cuts = 0;
-    for point in [
-        "doc.coordinator.pool",
-        "evt.coordinator.decision",
-        "req.lander.land",
-    ] {
+    for point in [POOL, "evt.coordinator.decision", "req.lander.land"] {
         for after in 0.. {
             let (p, unit, ctx, m) = issue_12().await;
             let answering = p.answer_requests(&unit).await;
@@ -353,7 +345,7 @@ async fn a_restart_between_any_two_writes_finishes_one_step() {
             assert!((1..=2).contains(&requests.len()), "{point} {after}");
             assert!(requests.iter().all(|r| r.env.id == requests[0].env.id));
             assert!(requests.iter().all(|r| on(r) == on(&requests[0])));
-            let land = standing(&ctx).await["routing"]["land"].clone();
+            let land = row::saved(&ctx).await["routing"]["land"].clone();
             assert_eq!(land["state"], "Queued");
             assert_eq!(land["request"], json!(requests.last().unwrap().env.id));
             assert!(answering.findings().is_empty());
@@ -411,7 +403,7 @@ async fn a_lost_reply_is_settled_by_the_landers_own_record() {
         }
         give(&ctx, &changed(10)).await;
         assert!(asked(&p).iter().all(|r| r.env.id == first.env.id), "{case}");
-        let state = standing(&ctx).await["routing"]["land"]["state"].clone();
+        let state = row::saved(&ctx).await["routing"]["land"]["state"].clone();
         match case {
             "refused" => assert!(state["Refused"].is_object()),
             "dropped" => assert_eq!(state, "Dropped"),
@@ -468,11 +460,11 @@ async fn a_drop_ends_a_renewal_that_waits_for_its_review() {
         give(&ctx, &clean).await;
         seq += 1;
     }
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert!(row["routing"]["review"].is_null(), "{}", row["routing"]);
     assert_eq!(asked(&p).len(), 1);
     assert_eq!(
-        standing(&ctx).await["routing"]["land"]["state"],
+        row::saved(&ctx).await["routing"]["land"]["state"],
         json!("Dropped")
     );
 }
@@ -501,7 +493,7 @@ async fn an_answer_about_another_ask_changes_nothing_here() {
         } else {
             give(&ctx, &names(m, "another-ask")).await;
         }
-        let land = standing(&ctx).await["routing"]["land"].clone();
+        let land = row::saved(&ctx).await["routing"]["land"].clone();
         assert_eq!(land["state"], "Queued", "{about}");
         assert_eq!(land["denied_at"], 0, "{about}");
         assert_eq!(asks(&p).len(), 1);
@@ -551,7 +543,7 @@ async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
     assert_eq!(decisions(&p, "land").len(), 2);
     give(&ctx, &names(dropped(48), &second.env.id)).await;
     assert_eq!(
-        standing(&ctx).await["routing"]["land"]["state"],
+        row::saved(&ctx).await["routing"]["land"]["state"],
         json!("Dropped")
     );
 }
@@ -570,7 +562,7 @@ async fn a_drop_while_a_gate_waits_to_run_is_never_undone() {
     give(&ctx, &re(&p, dropped(46))).await;
     give(&ctx, &changed(47)).await;
     assert_eq!((asked(&p).len(), decisions(&p, "land").len()), (1, 1));
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["state"], "Dropped");
 }
 
@@ -612,14 +604,14 @@ async fn an_entry_that_replaced_ours_is_not_ended_by_the_old_ones_refusal() {
     ] {
         give(&ctx, &names(late, &first.env.id)).await;
     }
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(
         (&land["state"], &land["denied_at"]),
         (&json!("Queued"), &json!(0))
     );
     assert!(decisions(&p, "escalate").is_empty());
     give(&ctx, &names(stands(46, LATER, "missing"), "console-ask")).await;
-    assert_eq!(standing(&ctx).await["routing"]["land"]["denied_at"], 46);
+    assert_eq!(row::saved(&ctx).await["routing"]["land"]["denied_at"], 46);
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
 }
 
@@ -673,8 +665,8 @@ async fn console_asked() -> (Player, UnitToml, Ctx, Answering) {
 async fn a_drop_of_the_entry_that_a_cut_step_saw_is_never_undone() {
     let mut seen = 0;
     for (point, own) in [
-        ("doc.coordinator.pool", true),
-        ("doc.coordinator.pool", false),
+        (POOL, true),
+        (POOL, false),
         ("evt.coordinator.decision", true),
     ] {
         for after in 0.. {
@@ -689,7 +681,7 @@ async fn a_drop_of_the_entry_that_a_cut_step_saw_is_never_undone() {
             if lands().handle(&ctx, &signed).await == Handled::Done {
                 break;
             }
-            let saw = !standing(&ctx).await["routing"]["land"].is_null();
+            let saw = !row::saved(&ctx).await["routing"]["land"].is_null();
             // The drop leaves the queue before its event is out.
             queue(&p, None).await;
             give(&ctx, &signed).await;
@@ -742,8 +734,8 @@ async fn an_entry_for_another_task_is_a_conflict_not_our_place() {
 }
 
 async fn legacy_alert(p: &Player) {
-    revise(p, "coordinator", "doc.coordinator.pool", |d| {
-        let routing = &mut d["row"]["routing"];
+    row::edit(p, |row| {
+        let routing = &mut row["routing"];
         let order = routing.as_object_mut().unwrap().remove("alert").unwrap();
         routing["review"] = order;
     })
@@ -768,7 +760,7 @@ async fn a_request_the_lander_refuses_at_once_goes_to_the_controller() {
     give(&ctx, &m).await;
     assert_eq!((asked(&p).len(), decisions(&p, "escalate").len()), (1, 1));
     assert_eq!(
-        standing(&ctx).await["routing"]["alert"]["id"],
+        row::saved(&ctx).await["routing"]["alert"]["id"],
         said[0].env.id
     );
     assert!(answering.findings().is_empty());
@@ -814,7 +806,7 @@ async fn a_broken_chain_of_turns_goes_to_the_controller_not_to_a_reviewer() {
     let first = decisions(&p, "escalate").pop().unwrap();
     for event in [&changed(43), &no] {
         give(&ctx, event).await;
-        let row = standing(&ctx).await;
+        let row = row::saved(&ctx).await;
         assert_eq!(row["routing"]["review"]["id"], first.env.id);
         assert!(row["routing"]["alert"].is_null());
     }
@@ -823,7 +815,7 @@ async fn a_broken_chain_of_turns_goes_to_the_controller_not_to_a_reviewer() {
     assert!(said[0].body["reason"].as_str().unwrap().contains(NEXT));
     // The missing turn arrives, and the ask goes on.
     give(&ctx, &re(&p, stands(44, MAIN, "holds"))).await;
-    let land = standing(&ctx).await["routing"]["land"].clone();
+    let land = row::saved(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["status"], json!([44, null]));
     assert_eq!((asked(&p).len(), decisions(&p, "escalate").len()), (1, 1));
     keeps_contracts(&mut p, &unit);
@@ -1053,15 +1045,61 @@ async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
 }
 
 #[tokio::test]
-async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
+async fn moving_the_architect_after_saving_asking_invalidates_the_signoff() {
+    for runtime in [false, true] {
+        let (p, unit, ctx, ready) = setup_route(14, true, true).await;
+        let mut signoff = arch(42, HEAD);
+        let key = "doc.rules.rules";
+        if runtime {
+            revise(&p, "rules", key, |r| {
+                r["seat"][1] = json!({"name":"arch","role":"architect","runtime":"claude",
+                    "profile":"architect-profile","family":"claude","tier":"frontier"});
+                r["fleet"]["bridge_hosts"] = json!({"host-a":["arch"]});
+            })
+            .await;
+            signoff.env.account = Some("architect-profile".into());
+            signoff.env.model = Some("claude-opus-5-5".into());
+        }
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &ready).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        let original = altered::change_rules_during(
+            &p,
+            &ctx,
+            &lands(),
+            &signoff,
+            |_, value| row::within(value)["routing"]["land"]["state"] == "Asking",
+            |r| {
+                if runtime {
+                    r["fleet"]["bridge_hosts"] = json!({"host-b":["arch"]});
+                } else {
+                    r["accounts"]["claude-a"]["host"] = json!("host-b");
+                }
+            },
+        )
+        .await;
+        assert!(decisions(&p, "land").is_empty());
+        assert!(asked(&p).is_empty());
+
+        // The saved ask can go out once the original signoff counts again.
+        revise(&p, "rules", key, |r| *r = original).await;
+        give(&ctx, &changed(43)).await;
+        assert_eq!(decisions(&p, "land").len(), 1);
+        assert_eq!(asked(&p).len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn landing_rechecks_its_join_requirements_and_ignores_the_task_cap() {
     // The rules were judged before the queue is read and the step saved.
     let queue_read = |name: &str, _: &Value| name == "doc.lander.queue.demo";
-    let step_saved = |_: &str, v: &Value| v["row"]["routing"]["land"]["state"] == "Asking";
+    let step_saved = |_: &str, v: &Value| row::within(v)["routing"]["land"]["state"] == "Asking";
     for (point, call) in [
         ("read", queue_read as fn(&str, &Value) -> bool),
         ("save", step_saved),
     ] {
-        for decided in [false, true] {
+        for (decided, blocks) in [(false, false), (true, false), (false, true), (true, true)] {
             if decided && point == "save" {
                 // A saved step is not saved again before its request.
                 continue;
@@ -1075,25 +1113,22 @@ async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
             let answering = p.answer_requests(&unit).await;
             assert_eq!(decisions(&p, "land").len(), usize::from(decided));
             let before = asked(&p).len();
-            let rules = p.connect("rules");
-            let raced = during(
-                &ctx,
-                call,
-                Box::pin(async move {
-                    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
-                    let mut value = doc.value;
+            altered::change_rules_during(&p, &ctx, &lands(), &m, call, |value| {
+                if blocks {
+                    value["flow"] =
+                        json!([{"id":"test-first","steps":{"join":{"needs":["tested"]}}}]);
+                } else {
                     value["tasks_in_hand"] = json!(9);
-                    rules
-                        .doc_update("doc.rules.rules", value, doc.revision)
-                        .await
-                        .unwrap();
-                }),
-            );
-            let outcome = lands().handle(&raced, &m).await;
-            assert!(matches!(outcome, Handled::Stuck(_)), "{point} {decided}");
-            assert_eq!(asked(&p).len(), before, "{point} {decided}");
-            give(&ctx, &m).await;
-            assert!(!asked(&p).is_empty());
+                }
+            })
+            .await;
+            if blocks {
+                assert_eq!(asked(&p).len(), before, "{point} {decided}");
+                assert_eq!(decisions(&p, "land").len(), usize::from(decided));
+            } else {
+                assert_eq!(decisions(&p, "land").len(), 1);
+                assert_eq!(row::saved(&ctx).await["routing"]["land"]["state"], "Queued");
+            }
             assert!(answering.findings().is_empty());
         }
     }
@@ -1109,7 +1144,7 @@ async fn a_move_of_main_alone_needs_no_new_ask_or_review() {
     ] {
         give(&ctx, &re(&p, m)).await;
         assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
-        assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+        assert_eq!(row::saved(&ctx).await["routing"]["land"]["state"], "Queued");
     }
     keeps_contracts(&mut p, &unit);
 }
@@ -1122,7 +1157,7 @@ async fn an_operator_can_repeat_a_cleared_review_after_the_lander_disagrees() {
     let (mut p, unit, ctx, answering) = queued(|_| ()).await;
     let first = asks(&p).pop().unwrap();
     seated(&p, &first).await;
-    assert!(standing(&ctx).await["routing"]["review"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["review"].is_null());
 
     let take = async |m: &Message| ask_again::take(&lands(), &ctx, m).await;
     let unrelated = ask_again::step("unrelated-missing-order", |_| ());
@@ -1173,8 +1208,8 @@ async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
     let first = asks(&p).pop().unwrap();
     seated(&p, &first).await;
     over(&p, &first).await;
-    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-        let routing = d["row"]["routing"].as_object_mut().unwrap();
+    row::edit(&p, |row| {
+        let routing = row["routing"].as_object_mut().unwrap();
         assert!(routing["review"].is_null());
         assert!(routing.remove("last_review").is_some());
     })
@@ -1187,7 +1222,7 @@ async fn a_legacy_row_with_a_cleared_review_backfills_the_order() {
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[1].body["review"], first.body["review"]);
     assert_eq!(
-        standing(&ctx).await["routing"]["last_review"]["id"],
+        row::saved(&ctx).await["routing"]["last_review"]["id"],
         first.env.about.unwrap().step.unwrap()
     );
     assert!(answering.findings().is_empty());
@@ -1217,8 +1252,7 @@ async fn a_late_receipt_stops_recovery_of_a_legacy_controller_repeat() {
     give(&ctx, &receipt(&second, 41, NEON, "clean")).await;
     queue(&p, asked(&p).first()).await;
 
-    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
-        let row = &mut d["row"];
+    row::edit(&p, |row| {
         assert!(row["routing"]["review"].is_null());
         row["routing"]
             .as_object_mut()
@@ -1420,7 +1454,7 @@ async fn an_authors_fault_and_a_drop_wait_for_a_new_head() {
         for drop in drops {
             assert_eq!(drop.body["supersedes"], json!(steps[0].env.id));
         }
-        assert_eq!(standing(&ctx).await["work"]["ended"], false);
+        assert_eq!(row::saved(&ctx).await["work"]["ended"], false);
         push(&ctx, 50).await;
         assert_eq!(on(&asked(&p)[1]).2.as_deref(), Some(NEXT));
         keeps_contracts(&mut p, &unit);
@@ -1504,7 +1538,7 @@ async fn a_changed_review_rule_reviews_again_without_another_ask() {
     .await;
     give(&ctx, &changed(42)).await;
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
-    assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+    assert_eq!(row::saved(&ctx).await["routing"]["land"]["state"], "Queued");
     keeps_contracts(&mut p, &unit);
 }
 
@@ -1567,7 +1601,7 @@ async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
     file.set("lander_text_bytes = 1000");
     play(&status(43, MAIN)).await;
     let kept = format!("[redacted] {}…", "x".repeat(50));
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(
         row["routing"]["land"]["state"]["Refused"]["line"],
         json!(kept)
@@ -1664,7 +1698,7 @@ async fn join_at_ready_keeps_the_review_and_sends_late_findings_back_once() {
     );
     queue(&p, asked(&p).first()).await;
     give(&ctx, &re(&p, stands(41, MAIN, "missing"))).await;
-    let row = standing(&ctx).await;
+    let row = row::saved(&ctx).await;
     assert_eq!(row["routing"]["land"]["denied_at"], 0);
     assert!(row["routing"]["land"]["confirmed_rejection"].is_null());
     assert!(decisions(&p, "escalate").is_empty());
@@ -1747,14 +1781,14 @@ async fn legacy_rejection(p: &Player, ctx: &Ctx, receipt: &str) -> Message {
     let seq = status.place.seq;
     give(ctx, &status).await;
     let request = status.body["request"].as_str().unwrap();
-    revise(p, "coordinator", "doc.coordinator.pool", |d| {
-        let land = &mut d["row"]["routing"]["land"];
+    row::edit(p, |row| {
+        let land = &mut row["routing"]["land"];
         assert_eq!(land["missing"], seq);
         assert_eq!(land["denied_at"], seq);
         assert_eq!(land["confirmed_rejection"].is_null(), receipt == "missing");
         land.as_object_mut().unwrap().remove("confirmed_rejection");
         land["review_rejection"] = json!({"seq":seq,"origin":land["origins"]["missing"]});
-        let heard = &mut d["row"]["refusals"]["heard"][request];
+        let heard = &mut row["refusals"]["heard"][request];
         assert_eq!(heard["seq"], seq);
         heard["what"]["Status"][0] = json!("Missing");
     })
@@ -1783,7 +1817,7 @@ async fn a_waiver_after_a_console_refusal_starts_one_first_ask() {
         give(&ctx, &m).await;
         let no = names(refusal(42, failure, kind, false), "console-ask");
         give(&ctx, &no).await;
-        assert!(standing(&ctx).await["routing"]["land"].is_null());
+        assert!(row::saved(&ctx).await["routing"]["land"].is_null());
         assert!(asked(&p).is_empty());
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["flow"] = json!([{"id":"quick","steps":{"join":{"needs":[need]}}}]);
@@ -1794,14 +1828,14 @@ async fn a_waiver_after_a_console_refusal_starts_one_first_ask() {
         for event in [&edit, &no, &edit] {
             give(&ctx, event).await;
             assert_eq!(asked(&p).len(), 1, "{need}");
-            let row = standing(&ctx).await;
+            let row = row::saved(&ctx).await;
             assert_eq!(row["routing"]["land"]["prior"], "console-ask");
         }
         keeps_contracts(&mut p, &unit);
     }
 }
 
-fn waive_join(r: &mut Value, need: &str) {
+pub(super) fn waive_join(r: &mut Value, need: &str) {
     r["waivers"] = json!({"once":{"repo":"demo","issue":12,"head":HEAD,
         "proof":need,"until":"20991230T120000Z",
         "set":{"rev":42,"at":"20261220T090000Z","by":"operator","reason":"urgent"}}});
@@ -1846,7 +1880,7 @@ async fn an_unpublished_ask_reselects_its_row_at_the_same_rules_revision() {
     p.hub.cut("evt.coordinator.decision", 1);
     assert!(matches!(lands().handle(&ctx, &m).await, Handled::Stuck(_)));
     assert_eq!(
-        standing(&ctx).await["routing"]["land"]["rule"]["id"],
+        row::saved(&ctx).await["routing"]["land"]["rule"]["id"],
         "first"
     );
     revise(&p, "state", "doc.state.task.ready", |d| {

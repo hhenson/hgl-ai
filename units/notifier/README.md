@@ -1,8 +1,8 @@
 # Notifier
 
-Part of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
-**at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
-at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
+Part of hgl-ai#2400: what is urgent, each release that is out, and each move, wait and end
+of a wait of a standing role goes to the owner **at once**, by push or email, and is tried again until a channel
+takes it. Only a row of `wakes` at the stage `instead` lets one wait, for some minutes ("An event that waits"). Urgent stalls are
 pushed at once and re-pushed on later `watch` ticks while they stay active ("Stalls"). The rest
 arrives in the scheduled digest on `evt.scheduler.tick` ("The digest"). It also keeps the owner's
 report ("The report") and times the gates ("Gate speed").
@@ -10,10 +10,10 @@ report ("The report") and times the gates ("Gate speed").
 - Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `doc.notifier.report.v1`,
   `doc.notifier.wakes.v1`, `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
-- Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
+- Consumes `evt.coordinator.decision.v2`, `evt.coordinator.place.v1`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
   `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v4`,
-  `evt.watcher.stall.v6`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
+  `evt.watcher.stall.v6`, `evt.watcher.stall.v9`, `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`
   and `doc.tester.run.v2`.
@@ -23,9 +23,9 @@ report ("The report") and times the gates ("Gate speed").
 
 ## What is sent
 
-Each release is sent ("A release", below). For every other event a row of `urgent` in the
-rules decides, and nothing in this unit. An event that matches no
-row sends nothing. The rows are read again for each event. The first rules document has
+Each release is sent ("A release", below), and each move, wait and end of a wait of a
+standing role ("A standing role"). For every other event a row of `urgent` in the rules decides,
+and nothing in this unit. An event that matches no row sends nothing. The rows are read again for each event. The first rules document has
 these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 
 ```json
@@ -59,15 +59,35 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   the deputy, no reminder goes out while the hold is active and the repeat wait starts after the
   hold ends.
 - **Turns at the time limit.** `turns_at_limit` (v6) is one message for a host, with the count,
-  the period and the tasks. Its key is the host and `turn`, the turn that reached the number. It
-  is told once for that key and has no reminder. `doc.notifier.stall-told.<digest>`, private to
-  this unit, records the key and the tasks. An event that the hub took more than 14 days after
+  the period and the tasks. Its key is the host and `turn`, the turn that reached the number. A
+  crossing is told once and has no reminder. `doc.notifier.stall-told.<digest>`, private to this
+  unit, records the key, `since` and the tasks. An event that the hub took more than 14 days after
   its `since` is not told: the hub no longer holds the end of that turn. It holds an event for 14
   days, so a start deletes a record after 28 days, when no event that could be told again is left.
-  A later crossing has another `turn`, and is told. Tasks that do not fit in `title_chars` go
-  whole on a second line, which leaves room for the deputy's message. The rest is counted, and
-  `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes is left out.
-- **Reader checks.** What the v6 schema cannot say is checked here, and an event that breaks it
+  A later crossing is told. It has another `turn`, or a later `since` where the watcher counted
+  the same turn again after its first end was no longer on record. The watcher may publish this
+  kind only once this version of the notifier runs: an earlier one wrote no `since`, so its
+  records cannot tell two crossings apart and are not read. Tasks that do not fit in
+  `title_chars` go whole on a second line, which leaves room for the deputy's message. The rest is
+  counted, and `hgl-ai notifier tasks ID`, named there, shows all. A link of more than 1000 bytes
+  is left out.
+- **Large buckets.** `bucket_size` (v9) is keyed by the unit and `limit.name`, so a bucket past
+  both limits is two stalls. It is pushed again after `doc.rules.stall_limits.bucket_alert_every`
+  (absent: one day), which neither doubles nor is cut to 7 days. Each report is judged by the
+  rules of that time. The watcher reports it once in each interval and no event says that it is
+  over, so it counts as over two intervals after its last report, pushed or not.
+- **The hub's store.** `hub_store` (v9) is keyed by `store` and `level`.
+  The title has the store, the level, the share used, the limit, the growth in an hour, the hours left and the three largest streams.
+  Each crossing is told once, by its key and `since`, and has no reminder: the watcher reports it once, and no document backs it.
+  It has a record in `doc.notifier.stall-told.<digest>` as `turns_at_limit` has, without tasks, for the same 28 days.
+  However late its event comes, it is told: one that waited in the watcher's outbox is the only alarm.
+  Streams that do not fit in `title_chars` go whole on a second line, as tasks do.
+  A crossing that no `urgent` row matches goes into the next digest, with its streams as in a message.
+  The record in `doc.notifier.stall-told.<digest>` is written when an urgent item is created or when a digest delivers the warning, so no later report of that crossing is told again.
+  Any crossing omitted from a digest by compaction or size limits gets no record yet (so a later urgent report still goes out at once) and carries forward via `hub_store_after` on `doc.notifier.digest` to the next digest.
+- **A held train.** `train_held` (v9) is keyed by `repo`, `since`, `spent`, `next` and
+  `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
+- **Reader checks.** What the schemas of v6 and v9 cannot say is checked here, and an event that breaks it
   is refused ([contracts](../../contracts/README.md)).
 - **Re-notification on ticks.** On each fresh `evt.scheduler.tick.v1` of schedule `watch` (not
   past `not_after`), each tracked stall is verified against its current `doc.state.*` document
@@ -79,7 +99,7 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   waits for a fresh `evt.watcher.stall` observation past the repeat wait rather than pushing
   from a pre-tick report.
 - **Resolution.** When `doc.state.*` shows a tracked stall has cleared (or, without a backing
-  state document, a full `watch` cycle passes with no report), every unsent reminder item
+  state document, a full `watch` cycle passes with no report, `bucket_size` aside), every unsent reminder item
   carrying that stall's key in `stall` is marked `dropped` before it is removed from
   `doc.notifier.stalls`. Pending unsent reminders also reconcile their title against live state
   on later ticks and at startup `restore` (and verify their own `stall.target` independently if
@@ -94,7 +114,7 @@ A hub that already has a rules document keeps its own rows. `hgl-ai rules set ur
 The health check `urgent` lists the events of the rows, and those that this version does not
 read.
 
-A title is one line, but for the tasks of `turns_at_limit`. It is bounded, with known secrets
+A title is one line, but for the tasks of `turns_at_limit`, the streams of `hub_store` and the command of `train_held`. It is bounded, with known secrets
 and home paths masked, since it leaves the fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
 
@@ -117,10 +137,24 @@ The text and its link have at most 4000 bytes together, since an ntfy server tak
 unless it is set otherwise. Where they would have more, the parts are cut shorter, down to
 100 characters; then fewer headlines are shown, and last fewer of the rest.
 
+### A standing role
+
+`evt.coordinator.place` needs no row either (hgl-ai#7268): each event is one line, sent once, with
+the reason last. Its link is the console.
+
+| `state` | The line says | Priority |
+| --- | --- | --- |
+| `moved` | The place that it left and the one that it goes to | normal |
+| `waits` | The place that has room first and when, or that the time is unknown; then where it is | high |
+| `room` | Where it serves again | normal |
+
+A place is its account, model and host. The places and the time are never cut. The reason has what
+they leave of `title_chars`, and at least 100 characters, so a line can be longer than that setting.
+
 ### The digest
 
 On each `evt.scheduler.tick` of the `digest` schedule (that has not passed its `not_after`),
-the notifier reads the `EVT` stream by place (`event_next`) from after the last settled
+the notifier reads the `EVT` stream by place in filtered batches (`event_batch`) from after the last settled
 digest through the tick's place, so events passed over earlier are not lost while the hub
 holds them. Events that already received an immediate `doc.notifier.item.<id>` when handled
 are skipped, preserving the routing decision made at handle time even if `urgent` rules
@@ -128,10 +162,16 @@ change later:
 
 - open `p2` questions (`evt.roles.question` of type `ask`), pruning any withdrawn by their
   seat, answered by `evt.owner.answer`, or no longer `open` in `doc.owner.thread.<id>`;
+- levels of the hub's store (`hub_store` of `evt.watcher.stall`), a line for each crossing, and no other stall;
 - landings (`evt.lander.landed`);
 - overrides (`evt.<unit>.override`), counted by unit and way;
 - currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and
   ignoring `withdrawn` documents).
+
+The queue keeps the digest scan and each urgent question's last checked place in memory
+across retries. After a restart these reads begin again at the settled boundary or the
+question. A skipped expired tick records its place in the `missed`
+field of `doc.notifier.digest`. Health warns until `through` reaches it.
 
 If nothing is in the window and nothing is set aside, the cursor advances and nothing is sent.
 Otherwise one `doc.notifier.item.<tick id>` is written (`high` priority when open `p2`
@@ -309,7 +349,7 @@ held. In both commands `HGL_AI_SEAT` does not stand in for `--from`.
 
 With `gate_speed` set, each tick of the schedule `gate-speed` asks for the UTC hour that is over:
 how long the gates of these repositories took on Linux and macOS, with the median, the p90 and the
-hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' reports.
+hour before it. `hgl-ai report list --gate-speed` shows the retained reports, up to 24 hours by default.
 
 - **A gate** is a build with the purpose `gate` that passed or failed, and the first release run of
   it that passed or failed. Its time is the `wall_ms` of both, without the waits between, and it
@@ -318,8 +358,10 @@ hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' repor
 - **An hour waits** while a gate that was asked by its end has no result, up to 6 hours after the
   gate was asked. Then the hours that ended in that time are reported as partial, and no later
   hour counts that gate as open. It is tried each minute, and no urgent event waits for it. Hours that were
-  missed are reported in their order at the next tick.
-- **The page.** The first hour in which the first repository has a median under 15 minutes on both
+  missed are reported in their order at the next tick. While an hour waits, the reporter
+  keeps the build and run names up to date from changes, reads new records and refreshes
+  outstanding gates. A restart or a change of repositories starts a fresh read.
+- **The page.** The first hour in which the first repository has a median under the target (15 minutes by default) on both
   platforms, and whose records are complete, sends the owner one urgent item,
   `doc.notifier.item.gate-speed-lift`, delivered as any other. No row of `urgent` covers it, and it
   is sent once for a hub.
@@ -381,7 +423,33 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `stall_repeat_min_seconds` | 3600 | 1 to 86400 | First wait before an active stall is pushed again |
 | `stall_repeat_max_seconds` | 28800 | 1 to 604800 | Up to which an active stall's repeat wait doubles |
 | `wake_most_minutes` | 1440 | 1 to 10080 | Caps `gather_minutes` and each row's `minutes` in `wakes`. Each write of `doc.notifier.wakes` has it as `most_minutes` |
+| `event_batch` | 256 | 1 to 4096 | EVT steps per read for digest and question scans |
 | `wake_row_bytes` | 1024 | 512 to 16384 | Bytes of a row of `wakes`, as JSON, that the record keeps whole |
+
+### Live rules
+
+The `notifier` section of `doc.rules.v2` overrides the tuning fields above except
+for `event_batch`, which follows the host file. It also overrides the ordered
+`gate_speed` repository list. Omitted fields inherit the host file
+or the defaults above. An empty `gate_speed` list disables the report. Retry
+and stall repeat minima must fit their effective maxima. The running service's
+`operating settings` health check shows effective values and warns when it keeps
+the last usable policy because an override is invalid or the record is unreadable.
+
+| Additional rules field | Default | Use |
+| --- | --- | --- |
+| `wake_gather_minutes` | 5 | Fallback when `wakes.gather_minutes` is absent, including zero as an explicit override. Capped by `wake_most_minutes`. The wakes record publishes both settings. |
+| `gate_speed_hours` | 24 | Maximum hourly reports retained within the hub document size limit |
+| `target_ms` | 900000 | Gate-speed median threshold in milliseconds |
+| `digest.questions` | 8 | Questions shown before counting the rest |
+| `digest.listed` | 10 | Entries shown per other digest section |
+| `release.listed` | 10 | Entries shown per release section apart from headlines |
+
+Channel and hub limits still apply. Changes take effect when the next relevant
+operation reads the rules. The first-start window is used when the hub has no
+start record. Existing retry deadlines and completed reports keep the values
+used to create them. Notification recipients, channel secrets, link destinations
+and hub credentials come from the host file.
 
 ## Health of a host
 
@@ -408,7 +476,7 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `crates/notify/src/{lib,http,email,secret,tests}.rs` | `src/notify/` | The attempt's time-out is a setting |
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
-| `crates/owner/src/digest.rs` and `p2_batch`, `p2_prune`, `p2_round` of `crates/console/src/service.rs` (at `825164c7a`) | `src/digest.rs`, `src/sender.rs`, `src/service.rs` | Triggered by `evt.scheduler.tick` (`digest`), reads `EVT` by place (`event_next`) and `doc.state.unit.*`, delivers through `doc.notifier.item.<tick id>`, advances `doc.notifier.digest` only after settlement |
+| `crates/owner/src/digest.rs` and `p2_batch`, `p2_prune`, `p2_round` of `crates/console/src/service.rs` (at `825164c7a`) | `src/digest.rs`, `src/sender.rs`, `src/service.rs` | Triggered by `evt.scheduler.tick` (`digest`), reads `EVT` by place in filtered batches (`event_batch`) and `doc.state.unit.*`, delivers through `doc.notifier.item.<tick id>`, advances `doc.notifier.digest` only after settlement |
 
 Copied at `825164c7a`, the commit that hgl-ai#5320 was checked at.
 

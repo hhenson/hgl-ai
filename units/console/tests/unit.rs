@@ -548,22 +548,23 @@ async fn the_turns_that_ended_at_the_time_limit_are_counted_once_each() {
         json!({ "kind": "evt.forge.issue", "id": "e-7", "place": 1 }),
     ];
     let turns = Turns::default();
-    let read = turns.count(&console, &rows).await.unwrap();
+    let live = Live::default();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
     assert_eq!(read, json!({ "ended": 4, "limited": 2, "unread": 0 }));
 
     // An event that was read is not asked for again: this hub has none of them.
     let empty = MemoryHub::scripted().0.connect("console");
-    assert_eq!(turns.count(&empty, &rows).await.unwrap(), read);
-    let anew = Turns::default().count(&empty, &rows).await.unwrap();
+    assert_eq!(turns.count(&empty, &rows, &live).await.unwrap(), read);
+    let anew = Turns::default().count(&empty, &rows, &live).await.unwrap();
     assert_eq!(anew, json!({ "ended": 0, "limited": 0, "unread": 8 }));
 
     // One that the hub no longer has, and one whose place has another event now.
     rows.push(json!({ "kind": "evt.bridge.turn", "id": "e-8", "place": 900 }));
     rows[1]["id"] = json!("e-9");
     rows[2]["id"] = json!("e-9");
-    let read = turns.count(&console, &rows).await.unwrap();
+    let read = turns.count(&console, &rows, &live).await.unwrap();
     assert_eq!(read, json!({ "ended": 3, "limited": 1, "unread": 3 }));
-    let none = turns.count(&console, &[]).await.unwrap();
+    let none = turns.count(&console, &[], &live).await.unwrap();
     assert_eq!(none, json!({ "ended": 0, "limited": 0, "unread": 0 }));
 }
 
@@ -718,6 +719,64 @@ async fn the_page_is_told_which_first_tests_failed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_page_is_told_up_to_which_commit_main_is_tested() {
+    let page = Page::new();
+    let (builder, tester) = (page.hub.connect("builder"), page.hub.connect("tester"));
+    let lander = page.hub.connect("lander");
+    let mut build = example("builder/doc.builder.build.v5.examples/ok/passed.json");
+    build["asked"]["request"]["body"]["matrix"] =
+        json!([{ "unit": "cli", "platform": "linux", "arch": "x86_64", "id": build["id"] }]);
+    let run = example("tester/doc.tester.run.v3.examples/ok/passed.json");
+    let waiting = example("tester/doc.tester.run.v3.examples/ok/main.json");
+    let id = |doc: &Value| doc["id"].as_str().unwrap().to_owned();
+    let name = format!("doc.builder.build.{}", id(&build));
+    builder.doc_create(&name, build.clone()).await.unwrap();
+    let tests = format!("doc.tester.run.{}", id(&run));
+    let at = tester.doc_create(&tests, waiting).await.unwrap();
+    let land = async |from: char, to: char| {
+        let sha = |c: char| c.to_string().repeat(40);
+        let example = example("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+        let mut body = example["body"].clone();
+        body["merge"] = json!({
+            "merge_commit": sha(to), "resulting_main": sha(to), "previous_main": sha(from),
+        });
+        let about = json!({ "repo": "demo", "issue": 7, "pr": 8, "head": sha('9') });
+        let event =
+            Draft::new("evt.lander.landed", body).about(serde_json::from_value(about).unwrap());
+        lander.publish(event).await.unwrap();
+    };
+    land('a', '1').await;
+    land('1', '2').await;
+
+    let head = &build["head"];
+    let tested = |later: u64| {
+        json!([{ "repo": "demo", "tested": [{
+            "head": head, "later": later, "more": false, "unordered": false,
+            "ran": [{ "unit": "cli", "platform": "linux-x86_64" }],
+        }], "others": [] }])
+    };
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let all = reader.reader().until(followed).await;
+        // A test run of main that waits is shown as any other, and none is refused.
+        assert_eq!(all["status"]["refused"], json!([]));
+        assert_eq!(all["docs"][&tests]["purpose"], "main");
+        let running = json!([{ "head": head, "state": "running", "of": [], "missing": [] }]);
+        let going = json!([{ "repo": "demo", "tested": [], "others": [], "newest": running }]);
+        assert_eq!(all["main_tests"], going);
+
+        tester.doc_update(&tests, run, at).await.unwrap();
+        let told = |u: &Value| u.get("main_tests").is_some();
+        assert_eq!(reader.until(told).await["main_tests"], tested(1));
+        // The next landing is counted without a change of a document.
+        land('2', '3').await;
+        assert_eq!(reader.until(told).await["main_tests"], tested(2));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_page_has_a_title_and_no_more_of_the_text() {
     let page = Page::new();
     let state = page.hub.connect("state");
@@ -760,12 +819,13 @@ async fn the_page_is_not_given_who_answered() {
     let mut reader = page.reader();
     page.beside(async {
         let all = reader.until(|u| u["docs"].get(name).is_some()).await;
-        // All else stays: the answer, and what each side wrote.
+        // Keep the answer and message metadata. Load the words on demand.
         let mut named = 0;
         let messages = thread["messages"].as_array_mut().unwrap();
         for said in messages.iter_mut() {
             let said = said.as_object_mut().unwrap();
             named += usize::from(said.remove("user").is_some());
+            said.remove("body");
             said.remove("handle");
         }
         let answer = thread["answer"].as_object_mut().unwrap();
@@ -798,7 +858,7 @@ async fn the_page_has_usual_step_durations() {
         assert_eq!(update["docs"], json!({ name: { "rows": usual["rows"] } }));
 
         // A document that breaks its contract is refused and removed from the page.
-        let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
+        let bad = example("state/doc.state.usual.v1.examples/bad/no-folded.json");
         let at = state.doc_update(name, bad, at).await.unwrap();
         let update = reader
             .until(|u| u["status"]["refused"] == json!([name]))
@@ -809,6 +869,38 @@ async fn the_page_has_usual_step_durations() {
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
         assert!(update["docs"][name]["rows"].is_array());
         assert_eq!(update["status"]["refused"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_of_either_version_gives_the_page_the_same() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let shown = json!({
+        "host": "host-a",
+        "units": [{ "unit": "bridge", "version": "3.0.1" }],
+    });
+    // Each is good as its own version alone.
+    for version in ["v1", "v2"] {
+        let mut host = example(&format!(
+            "state/doc.state.host.{version}.examples/ok/from-bridge-host.json"
+        ));
+        for field in ["host", "units"] {
+            host[field] = shown[field].clone();
+        }
+        let name = format!("doc.state.host.{version}");
+        state.doc_create(&name, host).await.unwrap();
+    }
+    let bad = example("state/doc.state.host.v2.examples/bad/tree-without-size.json");
+    state.doc_create("doc.state.host.bad", bad).await.unwrap();
+    page.beside(async {
+        let update = page.reader().until(followed).await;
+        assert_eq!(
+            update["docs"],
+            json!({ "doc.state.host.v1": shown, "doc.state.host.v2": shown })
+        );
+        assert_eq!(update["status"]["refused"], json!(["doc.state.host.bad"]));
     })
     .await;
 }
@@ -840,22 +932,23 @@ async fn usual_step_durations_enforce_reader_checks() {
             .await;
         assert_eq!(update["docs"], json!({ name: null }));
 
-        // Exactly 50 recent durations is accepted.
-        let mut fifty = valid.clone();
-        fifty["rows"][0]["recent_s"] = json!(vec![600; 50]);
-        let at = state.doc_update(name, fifty, at).await.unwrap();
+        let mut mixed = valid.clone();
+        mixed["rows"][0]["count"] = json!(51);
+        mixed["rows"][0]["recent_s"] = json!(vec![2400; 51]);
+        mixed["rows"][1]["count"] = json!(4);
+        mixed["rows"][2]["recent_s"] = json!([]);
+        mixed["rows"].as_array_mut().unwrap().push(json!({
+            "state": "WAITING", "usual_s": 600, "count": 1, "recent_s": [600]
+        }));
+        let expected = json!([mixed["rows"][0]]);
+        assert_eq!(
+            feed::read("doc.state.usual.v1", mixed.clone()).unwrap()["rows"],
+            expected
+        );
+        state.doc_update(name, mixed, at).await.unwrap();
         let update = reader.until(|u| u["docs"].get(name).is_some()).await;
-        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["docs"][name]["rows"], expected);
         assert_eq!(update["status"]["refused"], json!([]));
-
-        // More than 50 recent durations is refused.
-        let mut fifty_one = valid.clone();
-        fifty_one["rows"][0]["recent_s"] = json!(vec![600; 51]);
-        state.doc_update(name, fifty_one, at).await.unwrap();
-        let update = reader
-            .until(|u| u["status"]["refused"] == json!([name]))
-            .await;
-        assert_eq!(update["docs"], json!({ name: null }));
 
         // Duplicate repo-wide rows (without unit) are refused too, also via feed::read.
         let mut dup_repo = valid;

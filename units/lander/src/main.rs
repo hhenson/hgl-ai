@@ -155,6 +155,10 @@ impl command::Command for Land {
         env!("CARGO_PKG_VERSION")
     }
 
+    fn groups(&self) -> &[&str] {
+        &["land"]
+    }
+
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
         // The front passes its group word on. `land` alone never starts the service.
         let (front, args) = match ctx.args.as_slice() {
@@ -203,51 +207,55 @@ impl command::Command for Land {
         if let Some(why) = bad.filter(|_| !serve) {
             tracing::warn!(%why, "invalid figures, the defaults are in force for this command");
         }
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let hub = NatsHub::connect(
-                    &cfg.hub.url,
-                    &cfg.hub.credential_path()?,
-                    Arc::new(UtcClock),
-                )
-                .await?;
-                match action {
-                    Action::Serve => {
-                        let live = Live::open(&ctx.host_file()?)?;
-                        let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
-                        lander.run(self.version()).await?;
-                        Ok(command::Done::new(serde_json::Value::Null, ""))
-                    }
-                    Action::UpgradeDecisions => {
-                        History::upgrade_decisions(Arc::new(hub), &figures).await?;
-                        Ok(command::Done::new(
-                            serde_json::json!({"writer_decisions": true}),
-                            "Writer decisions are up to date.",
-                        ))
-                    }
-                    Action::Override(draft) => {
-                        let wait = seconds(figures.override_request_seconds);
-                        overrides::send(&hub, *draft, wait).await
-                    }
-                    Action::Status(repo) => {
-                        let rows = Journal::train_status(&hub, repo.as_deref()).await?;
-                        let text = if rows.is_empty() {
-                            "No running trains.".into()
-                        } else {
-                            rows.iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        };
-                        Ok(command::Done::new(serde_json::to_value(rows)?, text))
-                    }
-                    Action::Pending(filter) => {
-                        run_pending(&hub, &filter, figures.overdue_seconds).await
-                    }
+        let mut runtime = if serve {
+            tokio::runtime::Builder::new_multi_thread()
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+        };
+        runtime.enable_all().build()?.block_on(async {
+            let hub = NatsHub::connect(
+                &cfg.hub.url,
+                &cfg.hub.credential_path()?,
+                Arc::new(UtcClock),
+            )
+            .await?;
+            match action {
+                Action::Serve => {
+                    let live = Live::open(&ctx.host_file()?)?;
+                    let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
+                    lander.run(self.version()).await?;
+                    Ok(command::Done::new(serde_json::Value::Null, ""))
                 }
-            })
+                Action::UpgradeDecisions => {
+                    let figures = figures.for_command(&hub).await;
+                    History::upgrade_decisions(Arc::new(hub), &figures).await?;
+                    Ok(command::Done::new(
+                        serde_json::json!({"writer_decisions": true}),
+                        "Writer decisions are up to date.",
+                    ))
+                }
+                Action::Override(draft) => {
+                    let wait = seconds(figures.for_command(&hub).await.override_request_seconds);
+                    overrides::send(&hub, *draft, wait).await
+                }
+                Action::Status(repo) => {
+                    let rows = Journal::train_status(&hub, repo.as_deref()).await?;
+                    let text = if rows.is_empty() {
+                        "No running trains.".into()
+                    } else {
+                        rows.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    Ok(command::Done::new(serde_json::to_value(rows)?, text))
+                }
+                Action::Pending(filter) => {
+                    let overdue = figures.for_command(&hub).await.overdue_seconds;
+                    run_pending(&hub, &filter, overdue).await
+                }
+            }
+        })
     }
 }
 
@@ -340,6 +348,64 @@ mod tests {
             assert_eq!(
                 err,
                 "lander: expected land pending, status, override, upgrade-decisions or serve\n"
+            );
+        }
+    }
+
+    #[test]
+    fn land_handled_is_dispatched_by_the_kit() {
+        let call = |args: &[&str], relay: bool, stdin: &[u8]| {
+            let args = strings(args);
+            let mut input = stdin;
+            let parsed = command::parse(&args, &mut input).map(|mut ctx| {
+                if relay {
+                    ctx.env.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+                }
+                ctx
+            });
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(&args, parsed, &mut std::io::empty(), &mut out, &mut err);
+            let text = |b| String::from_utf8(b).unwrap();
+            (code, text(out), text(err))
+        };
+
+        // The kit intercepts `land handled` (and `lander handled`) before `Land::run`.
+        // The unusable relay fails inside the kit's `handled::run`, proving dispatch.
+        for args in [
+            &["land", "handled"][..],
+            &["land", "handled", "--unit", "builder", "--host", "host-w"],
+            &["lander", "handled"],
+        ] {
+            let (code, out, err) = call(args, true, b"");
+            assert_eq!((code, out.as_str()), (command::EXIT_FAIL, ""), "{args:?}");
+            assert!(err.contains("HGL_AI_RELAY"), "{args:?}: {err}");
+        }
+        let none = "/nonexistent/host.toml";
+        assert_eq!(
+            call(&["land", "handled", "--host-file", none], false, b""),
+            call(&["lander", "handled", "--host-file", none], false, b""),
+        );
+
+        // Usage errors for `land handled` come from the kit with exit code 2.
+        let usage = "lander: usage: hgl-ai land handled [--unit UNIT] [--host HOST] [--json]\n";
+        assert_eq!(
+            call(&["land", "handled", "--other", "x"], true, b""),
+            (command::EXIT_USAGE, String::new(), usage.to_string()),
+        );
+        assert_eq!(
+            call(&["land", "handled", "--request", "-"], true, b"{}"),
+            (command::EXIT_USAGE, String::new(), usage.to_string()),
+        );
+
+        // Bare `land` and non-group invocations still reach `Land::run` and are refused.
+        let expected =
+            "lander: expected land pending, status, override, upgrade-decisions or serve\n";
+        for args in [&["land"][..], &["handled"], &["land", "land", "handled"]] {
+            let (code, out, err) = call(args, true, b"");
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (command::EXIT_FAIL, "", expected),
+                "{args:?}"
             );
         }
     }

@@ -20,7 +20,9 @@ pub(crate) const PREFIX: &str = "doc.tester.run.";
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
 /// Keep the outcome, the build's plan and the resources supplied or missing.
-const KEPT: [&str; 7] = [
+const KEPT: [&str; 9] = [
+    "carried_from",
+    "tests",
     "name",
     "status",
     "flaky",
@@ -31,6 +33,8 @@ const KEPT: [&str; 7] = [
 ];
 /// What a row keeps beside it while there is room: a restart reserves by these.
 const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
+/// What the contract of a fixed main needs of a row besides.
+const MAIN: &str = "reason";
 
 /// Whether the run fits a message, if need be with only the kept part of its
 /// rows: every suite's identity and outcome, even for verbose recipes.
@@ -38,10 +42,14 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
         return Ok(true);
     }
+    let main = plan::fixed::is(run);
     for more in [&MEASURED[..], &[]] {
         for row in run["steps"].as_array_mut().into_iter().flatten() {
             if let Some(row) = row.as_object_mut() {
-                row.retain(|k, _| KEPT.contains(&k.as_str()) || more.contains(&k.as_str()));
+                row.retain(|k, _| {
+                    let k = k.as_str();
+                    KEPT.contains(&k) || more.contains(&k) || (main && k == MAIN)
+                });
             }
         }
         if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
@@ -93,6 +101,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
     if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
+        run["compacted_failure"] = plan::resume::failed(run).into();
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();
@@ -101,6 +110,9 @@ fn fit_result(run: &mut Value) -> Result<()> {
         }
         for field in ["errors", "warnings", "reused"] {
             run.as_object_mut().unwrap().remove(field);
+        }
+        if plan::fixed::is(run) {
+            plan::fixed::explain(run);
         }
     }
     ensure!(
@@ -114,7 +126,12 @@ fn key(id: &str) -> String {
     format!("{PREFIX}{id}")
 }
 fn judged(r: &Value) -> bool {
-    matches!(r["status"].as_str(), Some("pass" | "fail"))
+    // Only a fixed main is `skipped`: it has no test that applies.
+    matches!(r["status"].as_str(), Some("pass" | "fail" | "skipped"))
+}
+/// Whether a verdict is saved that is still to be published.
+fn owes_verdict(r: &Value) -> bool {
+    judged(r) && r["published"] != true && r["sent_verdict"] != true
 }
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
@@ -132,7 +149,9 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
             format!("{over} end {id} --reason TEXT")
         }
         "running" => format!("{over} end {id} --reason TEXT"),
-        _ if r["kind"] == "rehearsal" || r["kept_gate"].is_string() => return None,
+        _ if r["kind"] == "rehearsal" || r["kept_gate"].is_string() || plan::fixed::is(r) => {
+            return None;
+        }
         "not-run" if r["ready_rebuild"] == true => return None,
         "not-run" => format!("hgl-ai test again {id}"),
         _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
@@ -144,6 +163,9 @@ pub(crate) fn way_out(r: &Value) -> Option<String> {
 fn past(r: &Value) -> String {
     if r["kept_gate"].is_string() {
         return format!(": {}", kept::ONCE);
+    }
+    if plan::fixed::is(r) && !pending(r) {
+        return format!(": {}", plan::fixed::ONCE);
     }
     let way = match judged(r) && r["kind"] == "release" && r["replaced"].is_null() {
         true => r["id"]
@@ -262,12 +284,12 @@ async fn visible_after(h: &dyn Hub, name: &str, previous: Option<Revision>) -> R
     }
 }
 fn next_id(m: &Message, part: &str) -> String {
-    let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
-    format!(
-        "{}-{:06x}",
-        m.env.time.format("%Y%m%d-%H%M%S"),
-        hash & 0xffffff
-    )
+    run_id(&m.env.id, m.env.time, part)
+}
+
+fn run_id(event: &str, time: hgl_ai_kit::Time, part: &str) -> String {
+    let hash = crate::lane::digest(format!("{event}:{part}").as_bytes());
+    format!("{}-{:06x}", time.format("%Y%m%d-%H%M%S"), hash & 0xffffff)
 }
 
 pub struct Tester {
@@ -310,7 +332,10 @@ impl Tester {
             }
             "evt.builder.built" => {
                 // Validate the declared version without falling back to an older reader.
-                ensure!(matches!(m.env.v, 1..=4), "unsupported version");
+                ensure!(
+                    matches!(m.env.v, 1..=plan::fixed::BUILT),
+                    "unsupported version"
+                );
                 format!("evt.builder.built.v{}", m.env.v)
             }
             kind => format!("{kind}.v1"),
@@ -318,6 +343,11 @@ impl Tester {
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
         ensure!(errors.is_empty(), "{}", errors.join(", "));
         match m.env.kind.as_str() {
+            "evt.builder.built" if m.env.v == plan::fixed::BUILT => {
+                let mut contracts = self.contracts.lock().unwrap();
+                let errors = contracts.check_value("main-envelope.v1", &m.to_json()["env"]);
+                ensure!(errors.is_empty(), "{}", errors.join(", "));
+            }
             "evt.builder.built"
                 if m.body["status"] == "pass"
                     && !m.body["test"].is_null()
@@ -361,15 +391,15 @@ impl Unit for Tester {
             checks.push(lane.weight_check());
         }
         if self.jobs.serving.lock().unwrap().is_none() {
-            checks.push(Check::ok("standby", "no work until the other tester ends"));
+            checks.push(Check::ok(
+                "standby",
+                "no work until the other tester lets go",
+            ));
         } else {
             checks.extend(lane.scratch_check());
+            checks.extend(lane.memory_check());
         }
-        if lane.launcher.fenced() {
-            let why = "a cap ended without its result, and no test starts";
-            let fix = "restart this host with `hgl-ai restart HOST`";
-            checks.push(Check::warn("cap recovery", why, fix));
-        }
+        checks.extend(cap_check(lane));
         checks
     }
     async fn request_host(
@@ -408,7 +438,15 @@ impl Unit for Tester {
         } else {
             self.jobs.request(ctx.hub.as_ref(), m).await
         };
-        result.unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
+        result.unwrap_or_else(|e| {
+            if e.is::<cancel::Later>() {
+                let mut later = self.jobs.later.lock().unwrap();
+                later.insert(m.env.id.clone());
+                // Nobody gets this one, so the log does not call it a refusal either.
+                return Reply::refused(e.to_string());
+            }
+            Reply::refused(self.jobs.told(m, &e))
+        })
     }
     async fn answer_or_later(
         &self,
@@ -416,6 +454,9 @@ impl Unit for Tester {
         m: &Message,
         reply: Reply,
     ) -> hgl_ai_kit::hub::Result<bool> {
+        if self.jobs.later.lock().unwrap().remove(&m.env.id) {
+            return Ok(false);
+        }
         if m.env.kind == "req.tester.programs" && reply.state == hgl_ai_kit::State::Refused {
             // During drain a journal write may have been interrupted. Give
             // the delivery back even if replay itself is waiting on the hub.
@@ -462,6 +503,16 @@ impl Unit for Tester {
         ctx.hub.answer(m, reply.body(&m.env.id)).await
     }
 
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if ov.way == "end" && self.check(m).is_ok() {
+            match self.jobs.end_waits(ctx.hub.as_ref(), m).await {
+                Ok(false) => {}
+                Ok(true) => return None,
+                Err(e) => return Some(WayOutcome::Refused(self.jobs.told(m, &e))),
+            }
+        }
+        Some(self.way(ctx, m, ov).await)
+    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
             return WayOutcome::Refused(self.jobs.told(m, &e));
@@ -512,14 +563,19 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 use crate::client::summary::HUB_MESSAGE;
 use crate::{
     build::{BuildStatus, NotRunCause, ReuseKind, StepStatus, Summary},
-    exec::{Cancel, launch::RECOVERY},
+    exec::{Cancel, Why, launch::RECOVERY},
     lane::{self, Lane, field, task},
     plan,
 };
 mod admission;
 mod automatic;
+mod beside;
+#[cfg(all(test, unix))]
+mod beside_tests;
 mod cancel;
 mod closing;
+mod ends;
+mod fixed;
 mod gone;
 mod hosts;
 #[cfg(test)]
@@ -594,6 +650,13 @@ fn retry_ended(ended: std::result::Result<(), tokio::task::JoinError>) {
     }
 }
 
+async fn join_retries(set: &Mutex<tokio::task::JoinSet<()>>) {
+    let mut retries = std::mem::take(&mut *set.lock().unwrap());
+    while let Some(ended) = retries.join_next().await {
+        retry_ended(ended);
+    }
+}
+
 fn unreachable(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<HubError>(),
@@ -637,15 +700,23 @@ async fn retry_failed<T, F: Future<Output = Result<T>>>(
 // if the kit's later override record write is lost.
 async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Value> {
     let name = format!("doc.tester.override-before.{request}");
+    // A request that comes again has it, and needs no write that can be refused.
+    if let Some(saved) = h.doc_get(&name).await? {
+        return before_of(saved, run);
+    }
     match h.doc_create(&name, run.clone()).await {
         Ok(_) => Ok(run.clone()),
         Err(HubError::Conflict { .. }) => {
             let saved = h.doc_get(&name).await?.context("missing original run")?;
-            ensure!(saved.value["id"] == run["id"], "override names another run");
-            Ok(saved.value)
+            before_of(saved, run)
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn before_of(saved: Doc, run: &Value) -> Result<Value> {
+    ensure!(saved.value["id"] == run["id"], "override names another run");
+    Ok(saved.value)
 }
 
 // Only active callers retain a queue lock.
@@ -761,7 +832,22 @@ pub struct Worker {
     // Shutdown joins these. A send or write under way must end before the root
     // is released, or the successor repeats it.
     retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    /// Runs whose tester is still to be woken by one of `retries`.
+    waking: Arc<Mutex<BTreeSet<String>>>,
+    /// Requests that get no answer at this delivery, from `request` to `answer_or_later`.
+    later: Arc<Mutex<BTreeSet<String>>>,
+    // Those of runs whose files this process holds. They outlast its hold on the work.
+    finishing: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    // Set once this tester has no part in `root` but the runs whose files it holds.
     stop: tokio::sync::watch::Sender<bool>,
+    // Set by the shutdown, which ends those too.
+    over: tokio::sync::watch::Sender<bool>,
+    // The runs here that are past their preparation.
+    executing: tokio::sync::watch::Sender<BTreeSet<String>>,
+    // The runs that earlier testers of this host still have.
+    beside: Arc<Mutex<BTreeSet<String>>>,
+    // Whether this tester writes the resource row. Held during each write.
+    reports: Arc<tokio::sync::Mutex<bool>>,
     // Set by a stop: no run begins, and those that have begun go on.
     quiet: tokio::sync::watch::Sender<bool>,
     // Follows the step figures of the rules document.
@@ -769,6 +855,20 @@ pub struct Worker {
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
+}
+/// Why no test starts where a command may be left, and the way past that.
+fn cap_check(lane: &Lane) -> Option<hgl_ai_kit::Check> {
+    let (why, fix) = match lane.launcher.why()? {
+        Why::Unseen => (
+            "the launch records of an earlier tester cannot be read, and no test starts",
+            "the tester looks again each second: if this stays, read its log",
+        ),
+        Why::Unproven => (
+            "a cap ended without its result, and no test starts",
+            "restart this host with `hgl-ai restart HOST`",
+        ),
+    };
+    Some(hgl_ai_kit::Check::warn("cap recovery", why, fix))
 }
 /// `r` ends with no result. Its rows are the last ones stated, and nothing runs now.
 fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
@@ -782,9 +882,13 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
             row["status"] = "stopped".into();
         }
     }
+    if plan::fixed::is(r) {
+        plan::fixed::explain(r);
+    }
 }
 /// Send what is still to be said of a run that has ended.
 async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
+    worker.forget_end(h, field(&r, "id")?).await?;
     if r["starting"] == true && r["sent_start"] != true {
         publish::started(h, &r).await?;
         publish::mark(h, field(&r, "id")?, "sent_start").await?;
@@ -816,9 +920,16 @@ impl Worker {
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             retries: Default::default(),
+            waking: Default::default(),
+            later: Default::default(),
+            finishing: Default::default(),
+            executing: tokio::sync::watch::channel(BTreeSet::new()).0,
+            beside: Default::default(),
+            reports: Arc::new(tokio::sync::Mutex::new(true)),
             figures: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
+            over: tokio::sync::watch::channel(false).0,
             quiet: tokio::sync::watch::channel(false).0,
         }
     }
@@ -834,30 +945,48 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
         let held = self.root_cleanup.clone().lock_owned().await;
-        let local = tokio::task::spawn_blocking(move || {
+        // The work is held, so no earlier tester takes one more.
+        let (beside, local) = tokio::task::spawn_blocking(move || {
             let _held = held;
+            // This also removes the files that nobody holds: what a stop left, also of a
+            // run whose directory is gone.
+            let beside = lane.live.others().context("runs of an earlier tester")?;
+            let beside: BTreeSet<_> = beside.runs.into_keys().collect();
+            if let Err(e) = ends::sweep(lane.live.dir(), &beside) {
+                tracing::warn!(%e, "lock files of tasks are left for the next start");
+            }
             #[cfg(unix)]
             {
-                let survey = lane.launcher.take_over()?;
+                let survey = match beside.is_empty() {
+                    true => lane.launcher.take_over()?,
+                    false => lane.launcher.take_over_beside()?,
+                };
                 ensure!(
-                    survey.live == 0 && survey.unproven.is_empty(),
+                    (survey.live == 0 || !beside.is_empty()) && survey.unproven.is_empty(),
                     "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
                     survey.kept.join(" ")
                 );
             }
             #[cfg(windows)]
             lane.launcher.take_over()?;
-            lane.prepare_scratch();
-            // What a kill left: the commands of those runs have ended.
-            lane.clear_scratch(None);
-            Ok::<_, anyhow::Error>(lane::unmarked_runs(&lane.cfg.root))
+            // The runs of an earlier tester use the scratch. The next start that has the
+            // root alone does this.
+            if beside.is_empty() {
+                lane.prepare_scratch();
+                // What a kill left: the commands of those runs have ended.
+                lane.clear_scratch(None);
+            }
+            // Also beside an earlier tester, whose disk stays.
+            lane.count_memory_disk()?;
+            let local = lane::unmarked_runs(&lane.cfg.root);
+            Ok::<_, anyhow::Error>((beside, local))
         })
         .await??;
-        // This tester has the root alone and no run has begun, so a lock file that nobody
-        // holds is what a stop left, also of a run whose directory is gone.
-        if let Err(e) = self.lane.live.others() {
-            tracing::warn!(%e, "could not remove the lock files of ended runs");
+        if !beside.is_empty() {
+            let runs = beside.iter().cloned().collect::<Vec<_>>().join(" ");
+            tracing::info!(%runs, "an earlier tester finishes these");
         }
+        *self.beside.lock().unwrap() = beside.clone();
         let local = local.unwrap_or_else(|e| {
             tracing::warn!(%e,"local test output needs another scan");
             self.retry(h.clone(), "local test output".into(), Recovery::OutputScan);
@@ -874,6 +1003,7 @@ impl Worker {
         // Reserve promised replacements before recovery can create gate retries.
         let mut missing = Vec::new();
         let mut returns = Vec::new();
+        let mut owed = Vec::new();
         for r in rows.clone() {
             if let Ok(id) = field(r, "id") {
                 self.register(&mut intake, id, r);
@@ -887,7 +1017,23 @@ impl Worker {
             }
         }
         *self.intake.lock().await = intake;
+        self.count_beside(rows.clone());
+        // The tester before this one can have ended before it woke the one that has the run.
+        let unwoken: Vec<_> = rows
+            .clone()
+            .filter(|r| pending(r) && ends::asked(r))
+            .filter_map(|r| {
+                Some((
+                    r["id"].as_str()?.to_owned(),
+                    r["ending"].as_str()?.to_owned(),
+                ))
+            })
+            .filter(|(id, _)| beside.contains(id))
+            .collect();
         for r in rows.clone() {
+            if r["id"].as_str().is_some_and(|id| beside.contains(id)) {
+                continue;
+            }
             if !self.owns(r) {
                 if self.former(r)
                     && let Ok(id) = field(r, "id")
@@ -905,17 +1051,22 @@ impl Worker {
                 continue;
             }
             let Ok(id) = field(r, "id") else { continue };
-            if r["status"] == "queued" || r["published"] == true {
-                if r["published"] == true && Self::disposable(r) && local.contains(id) {
-                    self.schedule_cleanup(&h, id);
-                }
-                continue;
-            }
             if r["status"] == "running"
                 && crate::build::check_build_id(id).is_ok()
                 && self.return_marker(id).try_exists()?
             {
                 returns.push((id.to_owned(), self.for_run(r)));
+                continue;
+            }
+            // Its recovery and its removal are one piece of work, with one retry.
+            if self.owes_removal(r) {
+                owed.push(id.to_owned());
+                continue;
+            }
+            if r["status"] == "queued" || r["published"] == true {
+                if r["published"] == true && Self::disposable(r) && local.contains(id) {
+                    self.schedule_cleanup(&h, id);
+                }
                 continue;
             }
             if let Err(e) = self.for_run(r).recover(h.as_ref(), id).await {
@@ -943,6 +1094,15 @@ impl Worker {
             *self.serving.lock().unwrap() = Some(h.clone());
             let queued = intake.starting.take().unwrap();
             drop(intake);
+            for id in beside {
+                self.follow_former(h.clone(), id);
+            }
+            for (id, by) in unwoken {
+                self.wake_later(id, by);
+            }
+            for id in owed {
+                self.settle_later(h.clone(), id);
+            }
             self.resume(h, queued, known, returns);
         })
     }
@@ -970,7 +1130,7 @@ impl Worker {
                     watcher.watch_claims(&bus).await;
                 }
             };
-            tokio::join!(peers, watcher.watch_kept(&bus));
+            tokio::join!(peers, watcher.watch_builds(&bus));
         }));
         // A blocked queue write must not delay unrelated runs or startup.
         for (id, worker) in returns {
@@ -986,10 +1146,18 @@ impl Worker {
                     worker.retry(h.clone(), "nightly plans".into(), Recovery::Nights);
                 }
             };
-            tokio::join!(worker.restore_requests(&h, Arc::new(known)), nights);
+            let ends = async {
+                if let Err(e) = ends::clear_left(h.as_ref()).await {
+                    tracing::warn!(%e, "ends of earlier runs are left for the next start");
+                }
+            };
+            tokio::join!(worker.restore_requests(&h, Arc::new(known)), nights, ends);
         }));
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        if self.is_beside(id) {
+            return Ok(());
+        }
         let r = get(h, id).await?.value;
         if !self.current(&r) || r["status"] == "queued" {
             return Ok(());
@@ -1004,25 +1172,53 @@ impl Worker {
             };
             self.finish(h, id, &result).await
         } else {
-            if judged(&r)
-                && r["published"] != true
-                && r["sent_verdict"] != true
-                && kept::handed(h, &r).await?
-            {
-                self.recover_kept(h, &r).await?;
+            if owes_verdict(&r) {
+                let fault = if plan::fixed::is(&r) {
+                    plan::fixed::check_run(&r).err().map(|e| e.to_string())
+                } else if kept::handed(h, &r).await? {
+                    self.kept_fault(h, &r).await?
+                } else {
+                    None
+                };
+                if let Some(why) = fault {
+                    self.withdraw(h, id, &why).await?;
+                }
             }
             self.complete(h, id).await
         }
     }
 
+    /// End a run as not run whose saved verdict nobody was told and that proves nothing.
+    async fn withdraw(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+        amend(h, id, |r| {
+            let ours = self.current(r) && owes_verdict(r);
+            if ours {
+                not_run(r, why, None);
+            }
+            Ok(ours)
+        })
+        .await
+        .map(drop)
+    }
+
     // One failed delivery must not hold a slot or block other runs. Retry
     // from the durable flags, using the hub clock even in the scripted tier.
     fn retry(&self, h: Bus, id: String, work: Recovery) {
+        self.retry_held(h, id, work, None);
+    }
+
+    /// With the file of the run in `held` this goes on after the work is given up, and
+    /// the next tester leaves the run alone until it ends.
+    fn retry_held(&self, h: Bus, id: String, work: Recovery, held: beside::Held) {
         let worker = self.clone();
-        let mut stop = self.stop.subscribe();
+        let (mut stop, set) = match held {
+            Some(_) => (self.over.subscribe(), &self.finishing),
+            None => (self.stop.subscribe(), &self.retries),
+        };
         let clock = h.clock();
         let start = clock.now();
         let task = async move {
+            let _held = held;
             retry_on_clock(
                 clock,
                 start,
@@ -1051,7 +1247,7 @@ impl Worker {
             )
             .await
         };
-        let mut retries = self.retries.lock().unwrap();
+        let mut retries = set.lock().unwrap();
         // Those that have ended stay in the set until they are joined.
         while let Some(ended) = retries.try_join_next() {
             retry_ended(ended);
@@ -1116,13 +1312,31 @@ impl Worker {
     /// tester's launch records and scratch before releasing the root.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
+        self.over.send_replace(true);
         for cancel in self.findings.lock().unwrap().values() {
             cancel.cancel();
         }
         *self.serving.lock().unwrap() = None;
+        self.cancel_runs();
+        self.leave().await;
+        self.drained().await;
+        // `over` ends their waits too.
+        join_retries(&self.finishing).await;
+        // To the end of the last run, whose steps may wait for a figure.
+        if let Some(following) = self.figures.lock().unwrap().take() {
+            following.abort();
+        }
+        self.root_free().await;
+    }
+    pub(crate) fn cancel_runs(&self) {
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
         }
+    }
+    /// End all work for `root` but the runs that have begun.
+    async fn leave(&self) {
+        self.stop.send_replace(true);
+        *self.serving.lock().unwrap() = None;
         let rescue = self.rescue.lock().unwrap().take();
         if let Some(task) = rescue {
             task.abort();
@@ -1137,15 +1351,10 @@ impl Worker {
         }
         self.finish_discovery().await;
         // `stop` ends their waits. One that is added from here on makes no attempt.
-        let mut retries = std::mem::take(&mut *self.retries.lock().unwrap());
-        while let Some(ended) = retries.join_next().await {
-            retry_ended(ended);
-        }
-        self.drained().await;
-        // To the end of the last run, whose steps may wait for a figure.
-        if let Some(following) = self.figures.lock().unwrap().take() {
-            following.abort();
-        }
+        join_retries(&self.retries).await;
+    }
+    /// Wait for what still removes files on a thread of its own.
+    async fn root_free(&self) {
         if self.root_cleanup.try_lock().is_err() {
             tracing::info!("the exit waits for takeover or output cleanup");
             drop(self.root_cleanup.lock().await);
@@ -1368,9 +1577,12 @@ impl Worker {
         }
         self.activate(id, |worker, h, id, cancel| async move {
             let begun = AtomicBool::new(false);
-            let job = worker.run_job(h.clone(), &id, &cancel, &begun);
+            // Kept until the result is sent, also by a retry of that.
+            let mut held = None;
+            let job = worker.run_job(h.clone(), &id, &cancel, &begun, &mut held);
             match worker.unless_quiet(&begun, job).await {
                 None => {
+                    drop(held);
                     // Registration already saw a queued row. Count it even
                     // if the first job read stalled, then check for a later
                     // settlement or transfer without holding up the drain.
@@ -1378,9 +1590,9 @@ impl Worker {
                 }
                 Some(Err(e)) => {
                     tracing::warn!(%id,%e,"test run needs recovery");
-                    return worker.finish_job(h, &id, Err(e)).await;
+                    return worker.finish_job(h, &id, Err(e), held).await;
                 }
-                Some(Ok(())) => {}
+                Some(Ok(())) => drop(held),
             }
             // Includes returns from admission, reuse and interrupted fetches.
             if worker.line.borrow().returned.contains(&id) {
@@ -1408,6 +1620,7 @@ impl Worker {
         let work = work(self.clone(), h, id.clone(), cancel);
         tokio::spawn(async move {
             work.await;
+            worker.executing.send_if_modified(|runs| runs.remove(&id));
             worker.active.lock().unwrap().remove(&id);
             tx.send_replace(true);
         });
@@ -1430,7 +1643,18 @@ impl Worker {
         Ok(b)
     }
     /// Set `begun` before the record says that the run runs.
-    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
+    async fn run_job(
+        &self,
+        h: Bus,
+        id: &str,
+        cancel: &Cancel,
+        begun: &AtomicBool,
+        held: &mut beside::Held,
+    ) -> Result<()> {
+        // It is looked at again once that tester lets it go.
+        if self.is_beside(id) {
+            return Ok(());
+        }
         // We are registered in active. If end already looked there, wait
         // for its settlement before reading the queue. Otherwise it sees
         // us and can cancel us even while we wait for this permit.
@@ -1452,12 +1676,12 @@ impl Worker {
         {
             return Ok(());
         }
-        // A peer's claim transfer fences its writes. Never execute a kept
-        // handoff again if any previous owner could have started it.
+        // A peer's claim transfer fences its writes. Never execute a kept handoff or a
+        // fixed main again if any previous owner could have started it.
         if d.value["claims"]
             .as_array()
             .is_some_and(|claims| claims.iter().any(|c| c["state"] == "running"))
-            && kept::handed(h.as_ref(), &d.value).await?
+            && (plan::fixed::is(&d.value) || kept::handed(h.as_ref(), &d.value).await?)
         {
             bail!("tester restarted");
         }
@@ -1466,9 +1690,12 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
+        // The tester that had it was asked to end it, and let it go before it did.
+        ensure!(!ends::asked(&d.value), "ended");
         // A peer closed it. The task can be open again, and this run stays over.
         ensure!(d.value["closed"] != true, "ended");
-        let _live = self.lane.live.register(id, d.revision.0)?;
+        in_force::check_gate(h.as_ref(), &d.value).await?;
+        *held = Some(self.lane.live.register(id, d.revision.0)?);
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
         ensure!(self.lane.here.runs(r), "no tester for this platform");
@@ -1494,6 +1721,16 @@ impl Worker {
             r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
             "build leaves out other steps than its event says"
         );
+        let empty = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            result = self.lane.release_recipe(h.as_ref(), r, &b, false) => result?,
+        };
+        if let lane::ReleaseRecipe::Empty(steps, revision) = empty {
+            self.finish_empty(h, r, &b, (cancel, begun), (steps, revision), held)
+                .await?;
+            return Ok(());
+        }
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, self.claim(), |r| {
@@ -1511,17 +1748,54 @@ impl Worker {
                 };
                 let own: Summary = serde_json::from_value(d.value)?;
                 let answer = crate::admit::answer(own, &leader, how, h.clock().now());
-                self.finish_job(h, id, Ok(answer)).await;
+                self.finish_job(h, id, Ok(answer), held.take()).await;
                 return Ok(());
             }
         }
         let r = &d.value;
         let repo = r["repo"].as_str().unwrap_or_default();
-        let mut turn = self.enter_run(id, repo, crate::lane::landing(r));
+        let check_ready = Lane::needs_ready_recipe(r, &b);
+        let mut turn = self.enter_run_checking(
+            id,
+            repo,
+            crate::lane::landing(r),
+            check_ready,
+            plan::fixed::is(r),
+        );
+        let checked = if check_ready {
+            // A queued Ready needs this artifact for execution anyway. Keep its
+            // entry ineligible until the recipe establishes that it has work.
+            let empty = line::beside(
+                async {
+                    tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => bail!("ended"),
+                        result = self.lane.release_recipe(h.as_ref(), r, &b, true) => result,
+                    }
+                },
+                self.keep_stated(h.as_ref(), id),
+            )
+            .await?;
+            match empty {
+                lane::ReleaseRecipe::Empty(steps, revision) => {
+                    drop(turn);
+                    self.finish_empty(h, r, &b, (cancel, begun), (steps, revision), held)
+                        .await?;
+                    return Ok(());
+                }
+                lane::ReleaseRecipe::Runnable(recipe) => {
+                    turn.recipe_checked();
+                    Some(*recipe)
+                }
+                lane::ReleaseRecipe::Unchecked => bail!("Ready recipe was not checked"),
+            }
+        } else {
+            None
+        };
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel, checked.as_ref())
                     .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
@@ -1543,6 +1817,15 @@ impl Worker {
                     lane.take(&record)
                 })
                 .await??;
+                #[cfg(test)]
+                {
+                    let play = self.lane.play.lock().unwrap().clone();
+                    if let Some(play) = play {
+                        self.executes(id);
+                        let result = play(r.clone()).await;
+                        return self.end_job(h.clone(), id, result, held).await;
+                    }
+                }
                 // Stop preparation without cancelling the run itself on handover.
                 let fetch = Cancel::default();
                 let guard = fetch.clone();
@@ -1552,7 +1835,7 @@ impl Worker {
                     biased;
                     _ = self.quieted() => None,
                     result = line::beside(
-                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send),
+                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send, checked.map(|recipe| (&b, recipe))),
                         progress::fetching(h.as_ref(), id, self.claim(), updates.clone()),
                     ) => Some(result),
                 };
@@ -1565,6 +1848,8 @@ impl Worker {
                     // A failed fetch may still have a blocking sibling using work.
                     progress::stop_fetch(&fetch, updates).await;
                 }
+                // For a prepared run nothing waits between this and the look for a stop above.
+                self.executes(id);
                 let result = async {
                     let job = prepared?;
                     advance(h.as_ref(), id, self.claim(), |r| {
@@ -1577,14 +1862,29 @@ impl Worker {
                     self.execute(h.clone(), r, job, cancel.clone()).await
                 }
                 .await;
-                self.finish_job(h.clone(), id, result).await;
-                let (lane, id) = (self.lane.clone(), id.to_owned());
-                tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
-                Ok(())
+                self.end_job(h.clone(), id, result, held).await
             },
             follow,
         )
         .await
+    }
+
+    /// The run has its `result`. Its file is free once that is sent and the scratch is gone.
+    async fn end_job(
+        &self,
+        h: Bus,
+        id: &str,
+        result: Result<Summary>,
+        held: &mut beside::Held,
+    ) -> Result<()> {
+        self.note_ended(held);
+        let owed = self.try_finish(h.as_ref(), id, result).await;
+        let (lane, run) = (self.lane.clone(), id.to_owned());
+        let cleared = tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run))).await;
+        if let Some(result) = owed {
+            self.retry_held(h, id.into(), Recovery::Finish(result), held.take());
+        }
+        Ok(cleared?)
     }
 
     fn return_marker(&self, id: &str) -> std::path::PathBuf {
@@ -1715,7 +2015,7 @@ impl Worker {
             && self.return_marker(id).try_exists()?
         {
             d.value["status"] = "queued".into();
-            line::clear(&mut d.value);
+            line::clear_for_requeue(&mut d.value);
             d.value.as_object_mut().unwrap().remove("taking");
             d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         }
@@ -1792,6 +2092,31 @@ impl Worker {
         Ok(())
     }
 
+    async fn finish_empty(
+        &self,
+        h: Bus,
+        r: &Value,
+        b: &Value,
+        (cancel, begun): (&Cancel, &AtomicBool),
+        (steps, revision): (Vec<crate::build::StepSummary>, Option<u64>),
+        held: &mut beside::Held,
+    ) -> Result<()> {
+        let id = field(r, "id")?;
+        replaced::check(h.as_ref(), r, b).await?;
+        // It starts no command, so the fence of the launcher is nothing to it.
+        self.check_task(h.as_ref(), r, cancel).await?;
+        begun.store(true, Ordering::Relaxed);
+        if let Some(d) = self.begin(h.as_ref(), id, None).await? {
+            let mut summary: Summary = serde_json::from_value(d.value)?;
+            summary.status = BuildStatus::Pass;
+            summary.recipe_rev = revision;
+            summary.total_steps = Some(steps.len() as u32);
+            summary.steps = steps;
+            self.finish_job(h, id, Ok(summary), held.take()).await;
+        }
+        Ok(())
+    }
+
     /// A queued run starts: its record says so, and then its event. `None`
     /// when something else took the run on, or ended it.
     async fn begin(
@@ -1811,7 +2136,7 @@ impl Worker {
         let mut started = false;
         let mut result = amend(h, id, |r| {
             let waits = self.current(r) && r["status"] == "queued";
-            ensure!(!waits || r["closed"] != true, "ended");
+            ensure!(!waits || (r["closed"] != true && !ends::asked(r)), "ended");
             started = waits && !*self.quiet.borrow();
             if started {
                 line::clear(r);
@@ -1863,19 +2188,37 @@ impl Worker {
 
     // A failed write or release is not a new test outcome. Retry the same
     // result until the final record has committed and publication succeeds.
-    async fn finish_job(&self, h: Bus, id: &str, result: Result<Summary>) {
-        if self.finish(h.as_ref(), id, &result).await.is_err()
-            && let Err(e) = self.finish(h.as_ref(), id, &result).await
-        {
-            tracing::warn!(%id,%e,"publication needs recovery");
-            self.retry(h, id.into(), Recovery::Finish(Box::new(result)));
+    async fn finish_job(&self, h: Bus, id: &str, result: Result<Summary>, held: beside::Held) {
+        self.note_ended(&held);
+        if let Some(result) = self.try_finish(h.as_ref(), id, result).await {
+            self.retry_held(h, id.into(), Recovery::Finish(result), held);
         }
     }
+    /// The result again if it is still to be saved or sent.
+    async fn try_finish(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        result: Result<Summary>,
+    ) -> Option<Box<Result<Summary>>> {
+        if self.finish(h, id, &result).await.is_err()
+            && let Err(e) = self.finish(h, id, &result).await
+        {
+            tracing::warn!(%id,%e,"publication needs recovery");
+            return Some(Box::new(result));
+        }
+        None
+    }
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
+        self.check_task(h, r, cancel).await?;
+        Ok(self.lane.launcher.check()?)
+    }
+    async fn check_task(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
         if let Some(t) = task(r) {
             ensure!(!closing::is_closed(h, &t).await?, "ended");
+            // After the tombstone: once that is lifted, the gate run has its mark.
+            in_force::check_gate(h, r).await?;
         }
-        ensure!(!self.lane.launcher.fenced(), RECOVERY);
         ensure!(!cancel.is_cancelled(), "ended");
         Ok(())
     }
@@ -1914,6 +2257,8 @@ impl Worker {
             _ => None,
         };
         let replaced = replaced.map(anyhow::Error::msg);
+        // Up to the write: what another tester of this host decides comes before or after it.
+        let _fence = self.fence_run(&r).await?;
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
@@ -1925,6 +2270,7 @@ impl Worker {
         let stop = cancel::reason(h, &r).await?;
         let cancelled = r["closed"] == true
             || stop.is_some()
+            || ends::asked(&r)
             || was_closed
             || self
                 .active
@@ -1933,7 +2279,7 @@ impl Worker {
                 .get(id)
                 .is_some_and(|(c, _)| c.is_cancelled());
         // What it waited for is no reason of its end.
-        line::clear(&mut r);
+        line::clear_finished(&mut r);
         let ended = anyhow::anyhow!("ended");
         let void = match cancelled {
             true => Some(&ended),
@@ -1996,6 +2342,11 @@ impl Worker {
                         )
                         .into()
                 }
+                if plan::fixed::is(&r)
+                    && let Err(e) = plan::fixed::settle(&mut r, &bounded)
+                {
+                    not_run(&mut r, &e.to_string(), None);
+                }
             }
             Err(e) => {
                 let (error, cause) = self.logged(e);
@@ -2027,6 +2378,10 @@ impl Worker {
     }
 
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        // Its own tester sends it.
+        if self.is_beside(id) {
+            return Ok(());
+        }
         // Closure and recovery can complete the same run at the same time.
         let r = get(h, id).await?.value;
         if pending(&r) || !self.owns(&r) {
@@ -2036,7 +2391,9 @@ impl Worker {
             tracing::warn!(%id, %e, "could not retire queue return");
         }
         if r["published"] != true && r["taking"] == true {
-            ensure!(!self.lane.launcher.fenced(), "retaining claim, {RECOVERY}");
+            if let Err(e) = self.lane.launcher.check() {
+                bail!("retaining claim, {e}");
+            }
             if r["freed"] != true && task(&r).is_some() {
                 publish::mark(h, id, "freed").await?;
             }
@@ -2047,6 +2404,9 @@ impl Worker {
         let diagnostic = r["status"] != "pass";
         if r["published"] != true {
             announce(self, h, r).await?;
+        } else {
+            // One from before hgl-ai#7289 leaves it.
+            self.forget_end(h, id).await?;
         }
         if prune {
             // A job can publish from inside its own active registration.
@@ -2066,7 +2426,11 @@ impl Worker {
     fn disposable(r: &Value) -> bool {
         task(r).is_none()
             && (r["status"] == "pass"
-                || (lane::shared(r) && matches!(r["status"].as_str(), Some("not-run" | "stopped"))))
+                || (lane::shared(r)
+                    && matches!(
+                        r["status"].as_str(),
+                        Some("not-run" | "stopped" | "skipped")
+                    )))
     }
 
     async fn rescan_output(&self, h: &Bus) -> Result<()> {
@@ -2085,7 +2449,7 @@ impl Worker {
 
     async fn retire_output(&self, id: &str, diagnostic: bool) -> Result<()> {
         let held = self.root_cleanup.clone().lock_owned().await;
-        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        self.lane.launcher.check()?;
         let root = self.lane.cfg.root.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -2175,9 +2539,15 @@ impl Worker {
     // A closed run stays closed even after another assignment of its task.
     // Only its own directory and index belong to the former attempt.
     async fn clean_output(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        // Tried again until that tester lets the run go.
+        self.check_not_beside(field(r, "id")?)?;
         if self.former(r)
             && let Some(t) = task(r)
-            && (r["gone"] == true || r["closed"] == true || closing::is_closed(h, &t).await?)
+            && (r["gone"] == true
+                || r["closed"] == true
+                || closing::is_closed(h, &t).await?
+                // The peer may never mark the retry of a closed gate: its row is its own.
+                || in_force::closed_before(h, r).await?)
         {
             let id = field(r, "id")?;
             self.stop_local(id).await;
@@ -2201,7 +2571,7 @@ impl Worker {
 
     async fn remove_local(&self, task: Value, ids: Vec<String>) -> Result<()> {
         let held = self.root_cleanup.clone().lock_owned().await;
-        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        self.lane.launcher.check()?;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             let _held = held;
@@ -2219,6 +2589,14 @@ impl Worker {
     }
 
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        if self.is_beside(id) {
+            let d = get(h, id).await?;
+            ensure!(self.owns(&d.value), "only the owner can end a run");
+            if pending(&d.value) {
+                self.check_not_beside(id)?;
+            }
+            return Ok(d);
+        }
         // A late dispatch (including a restored fetch) cannot pass the
         // start check between this lookup and the terminal write.
         let _ending = self.ending.get(id.into()).acquire_owned().await?;
@@ -2440,53 +2818,25 @@ impl Worker {
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
+            "evt.builder.built" if m.env.v == plan::fixed::BUILT => {
+                if b["status"] == "pass" {
+                    self.take_main(h, m).await?;
+                }
+            }
             "evt.builder.built"
                 if b["compile_only"].is_null()
                     && b["status"] == "pass"
                     && b["test"].is_object() =>
             {
-                // Even a peer on another platform must be able to record a
-                // placed Ready if the chosen tester never saw the event.
-                let claims = self.claims(h, b);
-                if !claims && b["purpose"] != "ready" {
-                    return Ok(());
-                }
-                let build = field(b, "id")?;
-                let mut id = next_id(m, build);
-                let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
-                // No later try would make room for a result.
-                let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
-                let placed = match &asker {
-                    Some(asker) => self.check_asked(h, &r, asker).await?,
-                    None => false,
-                };
-                if placed {
-                    r["host"] = r["builder"].clone();
-                    closing::date(h, &mut r).await?;
-                } else if !claims {
-                    return Ok(());
-                }
-                // `unskip` gives the event once, so a lost answer is no refusal.
-                retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                // An event that is published again has a later time. Its run keeps the first.
-                id = retry_unreachable(h, &id, || self.bind(h, m, build)).await?;
-                r["id"] = id.clone().into();
-                if !placed
-                    && h.host().is_some()
-                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
-                    && !self.owns(&saved.value)
-                {
-                    Self::check_replay(&saved.value, &r)?;
-                } else {
-                    self.queue_checked(h, &r, &id, true).await?;
-                }
-                retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
+                self.automatic(h, b, &m.env.id, m.env.time, m.env.about.as_ref())
+                    .await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;
             }
             "evt.coordinator.decision" if closing::gives_work(m) => {
                 if let Some(t) = closing::decided(m) {
+                    let _fence = self.fence(&t).await?;
                     closing::open_again(h, &t, m.place.seq).await?;
                 }
             }
@@ -2495,6 +2845,7 @@ impl Worker {
                     && matches!(b["action"].as_str(), Some("landed" | "closed")) =>
             {
                 let t = closing::decided(m).context("no task")?;
+                let fence = self.fence(&t).await?;
                 let Some(mut lock) = self.intake_for_close(h, &t, m.place.seq).await? else {
                     return Ok(());
                 };
@@ -2515,11 +2866,24 @@ impl Worker {
                         .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
                         .collect()
                 };
-                let tombstone = self.close_task(h, &t, m.place.seq).await;
+                // One that an earlier tester still has is marked first, so that no result is
+                // saved and no step starts there after the closure. That tester then ends it.
+                // The rest follows once it is let go (`settle_former`), which reads the
+                // tombstone after it leaves this set.
+                let (beside, ids): (Vec<_>, Vec<_>) =
+                    ids.into_iter().partition(|id| self.is_beside(id));
+                let close = async {
+                    for id in &beside {
+                        self.close_beside(h, id).await?;
+                    }
+                    self.close_task(h, &t, m.place.seq).await
+                };
+                let tombstone = close.await;
                 if tombstone.is_ok() {
                     lock.creating.remove(&name);
                 }
                 drop(lock);
+                drop(fence);
                 for hook in hooks {
                     hook();
                 }
@@ -2539,28 +2903,43 @@ impl Worker {
                         self.complete(h, id).await?;
                     }
                 }
-                // Before the output goes: once the task is open again, this alone tells a
-                // run of its former life from one that has no output yet.
-                for id in &owned {
-                    publish::mark(h, id, "closed").await?;
-                }
-                if !ids.is_empty() {
-                    self.remove_local(t, ids.clone()).await?;
-                    for id in owned {
-                        amend(h, &id, |r| {
-                            r["gone"] = true.into();
-                            r["kept"] = false.into();
-                            Ok(true)
-                        })
-                        .await?;
-                    }
-                    let mut intake = self.intake.lock().await;
-                    for id in ids {
-                        intake.forget(&name, &id);
-                    }
-                }
+                self.retire(h, t, ids, owned).await?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// The task `t` is over: remove the output of its runs `ids`, all of which have ended.
+    /// This tester has the records of `owned`.
+    async fn retire(
+        &self,
+        h: &dyn Hub,
+        t: Value,
+        ids: Vec<String>,
+        owned: Vec<String>,
+    ) -> Result<()> {
+        // Before the output goes: once the task is open again, this alone tells a
+        // run of its former life from one that has no output yet.
+        for id in &owned {
+            publish::mark(h, id, "closed").await?;
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let name = t.to_string();
+        self.remove_local(t, ids.clone()).await?;
+        for id in owned {
+            amend(h, &id, |r| {
+                r["gone"] = true.into();
+                r["kept"] = false.into();
+                Ok(true)
+            })
+            .await?;
+        }
+        let mut intake = self.intake.lock().await;
+        for id in ids {
+            intake.forget(&name, &id);
         }
         Ok(())
     }
@@ -2783,7 +3162,7 @@ mod tests {
                 drop(w);
                 worker().start(hub.clone()).await.unwrap();
             } else {
-                w.finish_job(hub.clone(), id, Ok(summary)).await;
+                w.finish_job(hub.clone(), id, Ok(summary), None).await;
             }
             let expected = if restart { "fail" } else { "pass" };
             let record = get(hub.as_ref(), id).await.unwrap().value;

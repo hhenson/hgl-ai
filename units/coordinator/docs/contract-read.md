@@ -39,6 +39,8 @@ then one `forward` decision with the rule `contract-read` that names the note.
 The request is saved first, so a lost answer to either repeats neither. A new
 head or another pull request gets a new request, and what came of the old one
 counts no more. A change of the policy keeps the request.
+If another push of the same commit puts a completed read outside the lander's
+visit, a repeated Ready keeps the old request. Use the [operator's read step](operator.md#ask-the-designer-again).
 
 The read holds by two events of one bridge that is not revoked:
 
@@ -53,8 +55,8 @@ The read holds by two events of one bridge that is not revoked:
 | --- | --- |
 | has not finished | wait |
 | sends `evt.roles.blocked` with the same `about`, `ask` or not | `sendback` to the author once the turn is over, unless a later done of the same turn lifts it |
-| does so with a text that begins with `could not read` | `escalate` with its text, also once the turn is over |
-| does so again after the author had a send-back for an earlier read | `escalate` with its text |
+| begins with `could not read` or `needs a human decision` | `escalate` after the turn ends |
+| asks for more edits after `contract_rounds` completed author rounds | `escalate` with the round count |
 | ends the turn without that done, or the turn fails, also after a `blocked` | `escalate`, with the text of the `blocked` |
 | sends a `blocked` that is not from the bridge of that turn, or comes after its end | `escalate` with its text |
 | is not configured, or not alone in its role | `escalate` |
@@ -73,8 +75,7 @@ The note can extend past `sendback_note_bytes` to carry the designer's full text
 within the note limit. Other findings keep up to a quarter of the ordinary
 budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
 does not count as the author's. The send-back and escalation decisions name the
-EVT place of the text. An escalation whose reason cuts the designer's text starts
-with `Excerpt:`.
+EVT place of the text. An escalation that cuts the designer’s text marks it with `Excerpt:` after the round count.
 
 On the pull request, look for a comment beginning with `Designer contract read`.
 Match the head and `EVT N` on its first line to the designer's reply,
@@ -87,8 +88,7 @@ read opens the gate without a send-back or escalation. When either decision
 cites a reply, use that reply's EVT position to find its comment.
 
 Only a new head gets a new request. A Ready at the same one disputes nothing
-and records one wait. The next refusal on this pull request then goes to a
-person, until a read has held.
+and records one wait. Further refusals go to the author until the limit is reached. A successful read resets the count.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no

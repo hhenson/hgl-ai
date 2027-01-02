@@ -3,9 +3,7 @@
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 #[path = "../tests/inputs/mod.rs"]
@@ -37,7 +35,7 @@ fn cap(args: &[&str]) -> Command {
 /// a step that was admitted. The cases of the admission itself skip themselves there.
 #[cfg(target_os = "linux")]
 fn in_step(mut cmd: Command) -> Command {
-    if hgl_ai_cap::admission::confined() {
+    if hgl_ai_cap::host::confined() {
         cmd.env(hgl_ai_cap::POOLED_ENV, "1");
     }
     cmd
@@ -88,17 +86,11 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v1", "cmd.cap.run.v2"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v2"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
-    // A 125 without a result is v2's alone. A command's own 125 is in both.
-    let not_admitted = code == 125 && record.get("result").is_none();
     for id in &unit.provides {
         let errors = schemas.check(id, &record);
-        if not_admitted && id == "cmd.cap.run.v1" {
-            assert!(!errors.is_empty(), "{id} takes {record}");
-            continue;
-        }
         assert!(errors.is_empty(), "{id}: {errors:?} {record}");
     }
     record
@@ -1477,7 +1469,6 @@ if (echo x >> "$1/toolchain/bin/tool") 2>/dev/null; then exit 13; fi"#;
 }
 
 // The login's launcher stands in the home and starts the program in the unit's place.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_run_starts_a_program_from_its_protected_place_and_reads_nothing_beside_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -1559,7 +1550,9 @@ if "$2/tree/stage/tree" >/dev/null 2>&1; then exit 17; fi"#;
             .env("HGL_AI_HOST_FILE", host)
             .output()
             .unwrap();
-        assert!(checked_sandbox_run(&args, &out), "{profile}: {out:?}");
+        let ran = checked_sandbox_run(&args, &out);
+        // A confined Mac can only refuse the nested profile.
+        assert!(ran || cfg!(target_os = "macos"), "{profile}: {out:?}");
     }
 }
 
@@ -3764,7 +3757,7 @@ fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
 /// Whether this test is in a cap's sandbox, where a cap takes no share of the host.
 #[cfg(target_os = "linux")]
 fn confined() -> bool {
-    let confined = hgl_ai_cap::admission::confined();
+    let confined = hgl_ai_cap::host::confined();
     if confined {
         eprintln!("skipped: this test is in a cap's sandbox, which can take no share");
     }
@@ -4255,7 +4248,7 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
     ];
     // Without a slice the outer cap does not hold this one's share, and the sandbox lets it
     // take none. In a sandbox both are in the step that runs this test.
-    let confined = hgl_ai_cap::admission::confined();
+    let confined = hgl_ai_cap::host::confined();
     let loose = !confined && method() == "rlimit";
     let mut cmd = cap(&args);
     if !confined {

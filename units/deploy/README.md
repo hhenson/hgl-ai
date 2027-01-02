@@ -154,7 +154,13 @@ Use `hgl-ai deploy status [--host HOST] [--unit UNIT] [--waiting] [--stalled]`,
 `hgl-ai deploy status` prints a tabular summary of active and waiting flights,
 per-host unit versions (`installed`, `prior`, state and waiting reason), ways
 past stalls, and pending restarts; `--json` preserves the structured document
-output (filtered by any flags given). `--host HOST` narrows to one host,
+output (filtered by any flags given). `KIT` and `KIT-AGE` are the last commit
+that changed `kit/` in the installed build and how long ago it was made, from the
+`kit` of that build's record. They say `unknown` where the host names no build, or
+the record is gone, cannot be read, is of another version or names no kit, as one
+from an older builder. JSON has them in `kits`, by host and unit: `commit`, `time`
+and `age_seconds`, or the reason in `unknown`. They decide nothing.
+`--host HOST` narrows to one host,
 `--unit UNIT` narrows to one unit, `--waiting` limits output to active,
 behind, stalled, or pending items, and `--stalled` narrows further to items
 with an active stall, health fault (`missing-round`, unreadable host or set
@@ -348,7 +354,8 @@ same login, read at the start. Left out, it is where install stages that command
 
 The hub refuses a document above 1 MiB + 64 KiB. The figures down to
 `restarts` keep both documents below that, and the others are waits and counts. Each
-is a setting in `[deploy.limits]` of the host file:
+can be set in `deploy.limits` in `doc.rules.rules`. An omitted field uses
+`[deploy.limits]` from the host file, then the default below:
 
 | Setting | Default | Acts on |
 | --- | --- | --- |
@@ -387,10 +394,12 @@ Two sizes are no settings: an order needs 16 KiB of room below 1 MiB in the host
 follows from the hub's limit, and an answer of a helper or a health command is below
 128 KiB, as it is a few lines or one document.
 
-The service and each agent read their own host's file again at each use, so a
-change needs no restart. It counts from the next event or tick. A health check
-under way ends with the figures that it began with. All the figures are
-checked together: `0 < rest < retire < warn < pressure <= 0.926`,
+The service refreshes its limits on the next event or request that loads the
+set. The agent refreshes on a set or rules update. Removing a rule restores its
+file value or default. A health check under way keeps its starting limits.
+The rules writer can change waits and retention within the limits below.
+Signing keys, installation authority, credentials and document size ceilings
+are set independently of these rules. Effective values are checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
 `own_end_seconds`, `authorisation_seconds`, `inspect_seconds`, `ask_seconds`,
 `command_health_seconds` and `reboot_seconds` at most `helper_seconds`,
@@ -401,7 +410,7 @@ checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `ready_seconds` and `behind_seconds` at most 86400, `exit_poll_milliseconds` at most
 1000, each wait is above 0, each count is at
 least 1, and full request histories and queues must fit below
-`warn`. If the file is refused, the last good figures stay, also over a
+`warn`. If the effective limits are refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
 `limits`, with the reason in `refused`. `deploy status` shows both, and health
 has `set-limits` and `HOST-limits`.
@@ -557,8 +566,8 @@ that, or `command_health_seconds` well below it.
   fails. After a move from `units`, the version observed counts once the agent has
   forgotten its own (Host boundary, above).
 
-A command of the kit does not state its commit yet: its `health` has no `running_commit`,
-only that of a service on the hub has. Until it does, it cannot be observed.
+A command of the kit states the commit of a stamped build in its JSON `health`. One built
+without a stamp, or before the kit did so, cannot be observed.
 
 ### Deploy itself
 

@@ -1,20 +1,13 @@
 use super::*;
 use crate::sys::{Input as Stdin, Output};
+use crate::test_dirs::{linux_host_dirs, private_dir};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 
 fn hub(dir: &OwnedDir) -> Host {
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let home = dir.path().canonicalize().unwrap();
-    for name in ["bin", "logins", "bridge", "nats", "services"] {
-        let dir = home.join(".local/share/hgl-v3").join(name);
-        fs::create_dir_all(&dir).unwrap();
-    }
-    for dir in [".local", ".local/share", ".local/share/hgl-v3"] {
-        fs::set_permissions(home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    for name in ["bin", "logins", "bridge", "nats", "services"] {
-        let dir = home.join(".local/share/hgl-v3").join(name);
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let base = linux_host_dirs(&home).unwrap();
+    private_dir(&base.join("services")).unwrap();
     Host::open_at(home, false).unwrap()
 }
 
@@ -118,9 +111,13 @@ fn the_agent_of_a_pair_is_asked_and_not_its_staged_copy() {
     assert_eq!(asked, staged);
 
     let services = host.home.join(".config/systemd/user");
-    fs::create_dir_all(services.join("default.target.wants")).unwrap();
-    for dir in [".config", ".config/systemd", ".config/systemd/user"] {
-        fs::set_permissions(host.home.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in [
+        ".config",
+        ".config/systemd",
+        ".config/systemd/user",
+        ".config/systemd/user/default.target.wants",
+    ] {
+        private_dir(&host.home.join(dir)).unwrap();
     }
     let slot = "hgl-v3-deploy-agent-a.service";
     let text = "[Service]\nExecStart=/units/deploy/bin/deploy agent\n";
@@ -251,4 +248,65 @@ fn the_units_of_the_staged_agent_are_known_with_their_programs() {
     let wanted = BTreeMap::from([("lander".to_owned(), PathBuf::from("/b"))]);
     assert_eq!(rolled_here(&host, &settings).unwrap(), wanted);
     assert!(way_to_roll("lander").contains("deploy override roll lander@"));
+}
+
+#[test]
+fn a_refused_manifest_or_artifact_is_named_with_what_is_wrong() {
+    use crate::refusal::tests::why;
+    let (version, sha256) = ("a".repeat(40), "b".repeat(64));
+    let policy = Policy {
+        path: "rules/unit.toml".into(),
+        sha256,
+    };
+    let files = BTreeMap::from([("rules/unit.toml".to_owned(), policy)]);
+    let versions = BTreeMap::from([(version.clone(), files)]);
+    assert_eq!(
+        why(manifest_inputs(&versions)),
+        "absolute path required: rules/unit.toml"
+    );
+
+    let dir = OwnedDir::new("archive").unwrap();
+    let host = hub(&dir);
+    let mut settings = Settings::default();
+    let archive = host.base.join(MANIFESTS);
+    private_dir(&archive).unwrap();
+    let version = archive.join(version);
+    private_dir(&version).unwrap();
+    host.check_manifests(&settings).unwrap();
+    fs::set_permissions(&version, fs::Permissions::from_mode(0o770)).unwrap();
+    let said = format!(
+        "unsafe manifest archive entry {at}: unsafe directory {at}: its mode 0770 lets others \
+         write it",
+        at = version.display()
+    );
+    assert_eq!(why(host.check_manifests(&settings)), said);
+    // Doctor shows the cause too.
+    let row = crate::doctor::manifests_row(host.check_manifests(&settings));
+    assert_eq!(row.detail, said);
+
+    let path = host.base.join("services/rules.toml");
+    fs::write(&path, "new").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let pin = |text: &str| Pin {
+        sha: digest(text.as_bytes()),
+        executable: false,
+        next: None,
+    };
+    let key = path.strip_prefix(&host.home).unwrap().to_str().unwrap();
+    settings.files.insert(key.into(), pin("new"));
+    let check = || verify(&host.managed, &host.base, &host.home, &settings);
+    check().unwrap();
+    fs::write(&path, "other").unwrap();
+    assert_eq!(
+        why(check()),
+        format!("staged artifact drift: {}", path.display())
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(
+        why(check()),
+        format!(
+            "unsafe managed file {}: its mode is 0640, not 0600",
+            path.display()
+        )
+    );
 }

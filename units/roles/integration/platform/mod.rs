@@ -388,7 +388,7 @@ impl Fixture {
     }
 
     /// The builder's record of `build` with `more`, for a bridge to read.
-    fn built_as(&self, build: &Value, more: Value) {
+    pub(super) fn built_as(&self, build: &Value, more: Value) {
         let mut record = json!({"id":build["id"],"repo":"demo","head":self.head()});
         for (key, value) in more.as_object().unwrap() {
             record[key] = value.clone();
@@ -586,6 +586,49 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
         assert_eq!(sent[0]["kind"], "evt.roles.ready");
         assert!(sent[0]["about"]["head"] == json!(f.head()));
     }
+}
+
+/// The builder refuses a unit that the change is not of, which an older pass may not hide
+/// (hgl-ai#8336).
+#[test]
+fn a_ready_for_another_unit_at_a_passed_head_goes_to_the_builder() {
+    let f = agent(&format!(
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
+        unit(r#""linux-x86_64""#)
+    ));
+    let first = f.turn(&assign());
+    let build = &find(&first, "req.builder.run").unwrap()["body"];
+    assert_eq!(build["unit"], UNIT);
+    let mut pass = f.result_of(&first, build, "20261219T110000Z-host-a-impl-demo-12-1-2");
+    pass["notes"][0]["note"]["body"]["unit"] = json!(UNIT);
+    assert!(find(&f.turn(&pass), "evt.roles.ready").is_some());
+    for (n, unit, builds) in [(3, UNIT, false), (4, "repository", true)] {
+        f.model(&format!(
+            "hgl-ai note send --kind ready --headline Clearer. --unit {unit} --body Words. >../../../ack"
+        ));
+        let mut req = super::main_moved::said();
+        req["turn_id"] = json!(format!("20261219T120000Z-host-a-impl-demo-12-1-{n}"));
+        let r = f.turn(&req);
+        assert_eq!(r["round_end"]["head"], first["round_end"]["head"], "{r}");
+        assert_eq!(find(&r, "evt.roles.ready").is_none(), builds, "{r}");
+        let asked = find(&r, "req.builder.run").map(|m| &m["body"]["unit"]);
+        assert_eq!(asked, builds.then_some(&json!(unit)), "{r}");
+    }
+}
+
+/// What the coordinator waits for in the worker's place (hgl-ai#8336).
+#[test]
+fn a_blocked_note_goes_out_with_what_it_waits_for() {
+    let f = Fixture::new();
+    f.model(
+        "if hgl-ai note send --kind blocked --waits-for demo#12 --body x >../../../bad 2>&1; then exit 1; fi\n\
+         hgl-ai note send --kind blocked --waits-for demo#41 --waits-for 'operator:Sign in.' --body Waits. >../../../ack",
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let blocked = find(&r, "evt.roles.blocked").unwrap_or_else(|| panic!("{r}"));
+    let list = json!([{"issue":{"repo":"demo","issue":41}},{"operator":"Sign in."}]);
+    assert_eq!(blocked["body"], json!({"text":"Waits.","waits_for":list}));
 }
 
 /// No part of the farm starts a helper, so an ask for one is refused in the turn, and

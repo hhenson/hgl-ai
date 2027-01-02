@@ -18,6 +18,6 @@ time = "30m"
 name = "compile"
 run = "sh pack.sh"
 parser = "cargo"
-needs = ["tool:cargo", "tool:jq", "step:clippy"]
+needs = ["tool:cargo", "tool:jq", "tool:node", "step:clippy"]
 memcap_gb = 8
 time = "30m"

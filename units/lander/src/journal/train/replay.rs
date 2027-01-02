@@ -123,6 +123,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
         proofs,
         train: Some(Box::new(SavedTrain {
             stack: false,
+            mirror_refs: Vec::new(),
             attempt: train,
             prefix,
             overlaps: vec![],
@@ -288,6 +289,128 @@ fn a_scoped_repository_train_matches_only_a_gate_of_the_repository() -> Result<(
     Ok(())
 }
 
+/// A landed repository train of one, with its v9 mark and its gate on the merge.
+fn repository_of_one() -> Result<Kept> {
+    let mut kept = from_mark(include_str!(
+        "../../../../../contracts/lander/landing-attempt.v9.examples/ok/one-member.json"
+    ))?;
+    let platforms = vec!["linux-x86_64".to_owned()];
+    kept.train[0].targets.clear();
+    let gate = kept.train_gate.as_mut().unwrap();
+    gate.members[0].targets.clear();
+    gate.platforms.clone_from(&platforms);
+    let record = kept.attempt.as_mut().unwrap();
+    record.unit = GateUnit {
+        unit: crate::plan::REPOSITORY.into(),
+        platforms: platforms.clone(),
+    };
+    record.proofs = vec![Proved {
+        unit: crate::plan::REPOSITORY.into(),
+        platform: platforms[0].clone(),
+        build: 4001,
+        verdict: 4002,
+        main: None,
+        records: BTreeMap::from([
+            ("doc.builder.build.20261231-120000-ab0009".into(), 870),
+            ("doc.tester.run.20261231-120000-cd0009".into(), 513),
+        ]),
+    }];
+    Ok(kept)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repository_train_of_one_restarts_with_its_exact_mark_and_lands_once() -> Result<()> {
+    let raw = repository_of_one()?.value()?;
+    let mut kept = Journal::restore("demo", &raw)?;
+    assert_eq!(kept.value()?, raw);
+    let record = kept.attempt.clone().unwrap();
+    // Its merge never was on the mirror.
+    kept.remember_refs(&record);
+    assert!(kept.unstage.is_empty());
+    let events = record.events()?;
+    let [event] = &events[..] else {
+        panic!("not one event: {events:?}");
+    };
+    let land = &record.train.as_ref().unwrap().attempt.land;
+    assert_eq!(event.about.as_ref().unwrap().issue, Some(7));
+    assert!(event.body.get("train_remaining").is_none());
+    assert_eq!(event.body["units"], json!([]));
+    assert_eq!(
+        event.body["merge"],
+        json!({"previous_main":land.base,"merge_commit":land.tip,"resulting_main":land.tip})
+    );
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    for _ in 0..2 {
+        for event in Journal::restore("demo", &raw)?.attempt.unwrap().events()? {
+            state_once(&hub, event).await?;
+        }
+    }
+    assert_eq!(memory.stored().len(), 1);
+
+    let mark = "/attempt/train/attempt";
+    for (path, value) in [
+        ("/v", json!(7)),
+        ("/v", json!(2)),
+        ("/nonce", json!("another-attempt")),
+        ("/land/mode", json!("units")),
+        ("/land/repo", json!("other")),
+        ("/land/tree", json!("7".repeat(40))),
+        ("/land/members/0/issue", json!(99)),
+        ("/land/members/0/head", json!("7".repeat(40))),
+        ("/land/evidence/hub", json!([])),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(&format!("{mark}{path}")).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+    }
+    for (path, value) in [
+        ("/attempt/train/remaining", json!(false)),
+        ("/attempt/unit/unit", json!("alpha")),
+        ("/train_gate/platforms", json!(["macos-arm64"])),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(Journal::restore("demo", &bad).is_err(), "{path}");
+    }
+    Ok(())
+}
+
+const CONFIRMED: &str = "confirm-train";
+
+/// Take the attempt as the operator confirmed it on a replacement primary.
+async fn confirmed_elsewhere(kept: &mut Kept, hub: &dyn Hub) -> Result<Record> {
+    let mut record = kept.attempt.take().unwrap();
+    let by = CONFIRMED;
+    record.primary = "1".repeat(32);
+    record.train.as_mut().unwrap().aside = Some(by.into());
+    kept.drops.push(Dropped {
+        by: by.into(),
+        ask: record.ask.clone(),
+        aside: Some(json!({"attempt":record.nonce,"receiver":record.primary,
+            "outcome":Said::Landed.word(),"merge":record.staged.merge,
+            "decision":record.decision_digest()?})),
+        confirmed: Some(json!(record)),
+    });
+    record.validate("demo")?;
+    record.verify_aside(by, kept, hub).await?;
+    Ok(record)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_set_aside_binds_the_exact_mark_of_a_repository_train_of_one() -> Result<()> {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let mut kept = repository_of_one()?;
+    let mut record = confirmed_elsewhere(&mut kept, &hub).await?;
+    // Only a bound of the evidence differs.
+    let land = &mut record.train.as_mut().unwrap().attempt.land;
+    land.evidence.hub[0].after += 1;
+    record.validate("demo")?;
+    assert!(record.verify_aside(CONFIRMED, &kept, &hub).await.is_err());
+    Ok(())
+}
+
 #[test]
 fn a_scoped_single_restarts_only_with_the_mark_of_its_own_landing() -> Result<()> {
     let mut kept = dispatch(true)?;
@@ -334,25 +457,12 @@ async fn a_flow_set_aside_binds_the_original_waiver_on_the_replacement() -> Resu
     let mut kept = from_mark(include_str!(
         "../../../../../contracts/lander/landing-attempt.v5.examples/ok/train-tested-waiver.json"
     ))?;
-    let mut record = kept.attempt.take().unwrap();
-    let by = "confirm-train";
-    record.primary = "1".repeat(32);
-    record.train.as_mut().unwrap().aside = Some(by.into());
-    kept.drops.push(Dropped {
-        by: by.into(),
-        ask: record.ask.clone(),
-        aside: Some(json!({"attempt":record.nonce,"receiver":record.primary,
-            "outcome":Said::Landed.word(),"merge":record.staged.merge,
-            "decision":record.decision_digest()?})),
-        confirmed: Some(json!(record)),
-    });
-    record.validate("demo")?;
-    record.verify_aside(by, &kept, &hub).await?;
+    let mut record = confirmed_elsewhere(&mut kept, &hub).await?;
     let member = &mut record.train.as_mut().unwrap().attempt.land.members[1];
     // Changing only the waiver ID leaves the public exceptions identical.
     member.judged.as_mut().unwrap()["tested_waiver"]["id"] = json!("another-waiver");
     record.validate("demo")?;
-    assert!(record.verify_aside(by, &kept, &hub).await.is_err());
+    assert!(record.verify_aside(CONFIRMED, &kept, &hub).await.is_err());
     Ok(())
 }
 
@@ -374,6 +484,20 @@ fn a_confirmed_stack_replays_without_a_shared_gate_or_new_jobs() -> Result<()> {
     let mut raw = kept.value()?;
     let recovered = Journal::restore("demo", &raw)?.attempt.unwrap();
     assert_eq!(recovered.stack_prefix()[0].pr, 12);
+    // Old dispatches cannot identify any individual merge.
+    kept.remember_refs(&recovered);
+    assert!(kept.unstage.is_empty());
+    let pairs = [(12, "1".repeat(40)), (14, "2".repeat(40))];
+    let mut saved = raw.clone();
+    saved["attempt"]["train"]["mirror_refs"] = json!(pairs);
+    let mut restarted = Journal::restore("demo", &saved)?;
+    assert!(restarted.unstage.is_empty());
+    let stack = restarted.attempt.clone().unwrap();
+    restarted.remember_refs(&stack);
+    restarted.remember_refs(&stack);
+    assert_eq!(restarted.unstage, pairs);
+    saved["attempt"]["train"]["mirror_refs"][0][0] = json!(99);
+    assert!(Journal::restore("demo", &saved).is_err());
     let events = recovered.events()?;
     assert_eq!(events.len(), 2);
     for event in events {
@@ -604,7 +728,7 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     let mut work = TrainWork {
         gate,
         passes,
-        stack: false,
+        stack: None,
     };
     let [first, second] = [0, 1].map(|i| work.gate.members[i].staged.clone());
     assert_eq!(work.of(&first)?, (wide, work.passes.clone()));
@@ -639,11 +763,20 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
     assert_eq!(work.scope(), None);
     work.passes[0].kept = false;
     assert_eq!(work.scope(), Some(attempt::Mode::Repository));
-    work.stack = true;
+    work.stack = Some(vec![
+        (first.pr, first.merge.clone()),
+        (second.pr, second.merge.clone()),
+    ]);
     assert_eq!(work.scope(), None);
-    work.stack = false;
+    work.stack = None;
+    assert_eq!(attempt::Mode::Repository.version(2), 7);
     let last = work.gate.members.pop().unwrap();
+    assert_eq!(work.scope(), Some(attempt::Mode::Repository));
+    assert_eq!(attempt::Mode::Repository.version(1), 9);
+    assert_eq!(attempt::Mode::Units.version(1), 7);
+    work.passes[0].kept = true;
     assert_eq!(work.scope(), None);
+    work.passes[0].kept = false;
     work.gate.members.push(last);
     work.gate.platforms.clear();
     work.gate.members[0].targets = targets;
@@ -658,7 +791,7 @@ fn each_member_takes_its_own_share_of_one_proof_and_the_mark_takes_it_all() -> R
 }
 
 #[test]
-fn singleton_refusals_charge_the_waiting_queue_across_replay() -> Result<()> {
+fn each_refusal_of_a_single_member_counts_as_one_across_replay() -> Result<()> {
     let enqueue = |kept: &mut Kept, pr: u64| -> Result<()> {
         let mut req: Value = serde_json::from_str(include_str!(
             "../../../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
@@ -679,7 +812,7 @@ fn singleton_refusals_charge_the_waiting_queue_across_replay() -> Result<()> {
         gate.members[0].targets[0].platforms = vec!["linux-x86_64".into()];
         enqueue(&mut kept, 13)?;
         enqueue(&mut kept, 14)?;
-        for (index, expected) in [(0, (0, false)), (1, (0, true)), (2, (1, true))] {
+        for (index, expected) in [(0, (0, false)), (1, (1, false)), (2, (2, false))] {
             let ask = kept.queue.asks()[0].clone();
             let member = &mut gate.members[0];
             member.request = ask.request.clone();
@@ -688,18 +821,18 @@ fn singleton_refusals_charge_the_waiting_queue_across_replay() -> Result<()> {
             member.staged.merge = format!("{:040x}", ask.pr + 100);
             kept.train = gate.members.clone();
             if index == 1 {
-                // A real arrival, unlike the queued third member, gets a free gate.
+                // A real arrival gets a free gate too, and the count stays.
                 let mut joined = kept.clone();
                 enqueue(&mut joined, 15)?;
                 let mut fresh = gate.clone();
                 fresh.members[0].request = "ask-15".into();
                 joined.replace_gate(Some(fresh));
-                assert_eq!(joined.spent(), (0, false));
+                assert_eq!(joined.spent(), (1, false));
                 // Dropping the waiting member also frees the next gate.
                 let mut dropped = kept.clone();
                 dropped.queue.refuse(&kept.queue.asks()[1])?;
                 dropped.replace_gate(Some(gate.clone()));
-                assert_eq!(dropped.spent(), (0, false));
+                assert_eq!(dropped.spent(), (1, false));
             }
             kept.replace_gate(Some(gate.clone()));
             assert_eq!(kept.spent(), expected);
@@ -717,7 +850,8 @@ fn singleton_refusals_charge_the_waiting_queue_across_replay() -> Result<()> {
             )?;
             let cost = Cost::of(&kept.train_jobs, &kept.train_answers, expected.1);
             let more = cost.more(std::slice::from_ref(&draft));
-            if expected.0 + more > 1 {
+            assert_eq!((more, gate.unprobed(expected.1)), (0, 1));
+            if index == 2 {
                 assert_eq!(ask.pr, 14);
                 assert!(kept.train_jobs.is_empty());
                 let mut moved = gate.clone();
@@ -726,7 +860,6 @@ fn singleton_refusals_charge_the_waiting_queue_across_replay() -> Result<()> {
                 assert_eq!(kept.spent(), (0, false));
                 continue;
             }
-            assert!(index < 2);
             let id = draft.id.unwrap();
             kept.train_jobs.insert(
                 id.clone(),
@@ -810,8 +943,8 @@ fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
     let saved = json!({"train_red":kept.train_red});
     assert_eq!(part::<Red>(&saved, "train_red")?, kept.train_red);
 
-    // One that a refusal left is extra. One that a person made is not. A member that waits
-    // beside the gate, as it conflicts with what a refusal left, has not left the train.
+    // One that a refusal or a person left is not extra. A member that waits beside the gate, as
+    // it conflicts with what is left, has not left the train.
     let mut left = gate.clone();
     let gone = left.members.pop().context("no member")?.request;
     let asks = |kept: &Kept| kept.queue.asks().to_vec();
@@ -820,13 +953,8 @@ fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
     assert_eq!((waits.len(), others.len()), (1, 1));
     let mut dropped = kept.clone();
     dropped.queue.settle(&waits[0], true)?;
-    for (from, back, charged) in [
-        (&dropped, Some(gone), true),
-        (&dropped, None, false),
-        (&kept, None, true),
-    ] {
+    for (from, charged) in [(&dropped, false), (&kept, true)] {
         let mut kept = from.clone();
-        kept.train_red.as_mut().context("no count")?.back = back;
         kept.replace_gate(Some(left.clone()));
         assert_eq!(red(&kept), Some((3, charged)));
         // The one that waited comes in again by itself, and any other joins.
@@ -857,6 +985,217 @@ fn what_a_red_train_cost_is_kept_until_main_moves() -> Result<()> {
     moved.members[0].staged.main = "7".repeat(40);
     kept.replace_gate(Some(moved));
     assert_eq!(red(&kept), None);
+    Ok(())
+}
+
+/// hgl-ai#7960: 14 changes with 43 builds were left, and the figure is 24. Their first gate is
+/// free, also where it is formed again before anything of it was sent. Then it is a repeat.
+#[test]
+fn the_first_gate_of_what_a_search_left_is_no_extra_work() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    let gate = kept.train_gate.clone().context("no gate")?;
+    let back = kept.queue.asks().last().context("no ask")?.clone();
+    let mut probe = gate.clone();
+    probe.search = Some(Search {
+        good: 0,
+        bad: 1,
+        failure: serde_json::from_value(json!({
+            "unit":"alpha", "platform":"linux-x86_64", "request":"gate-0",
+            "build":"20261218-010000-000000", "build_revision":3, "run":null
+        }))?,
+        siblings: vec![],
+        passed: BTreeMap::new(),
+    });
+    kept.narrow(&gate, probe.clone());
+    assert_eq!(kept.spent(), (0, true));
+    let job = |n: usize| TrainJob {
+        unit: Some(format!("unit-{n}")),
+        build: format!("20261218-010000-{n:06x}"),
+        platform: "linux-x86_64".into(),
+        until: Time::UNIX_EPOCH,
+    };
+    kept.train_jobs.insert("gate-0".into(), job(0));
+    kept.refusal = Some(Refusal {
+        ask: back.clone(),
+        body: json!({"failure":"build_failed"}),
+        aside: None,
+    });
+    kept.narrow(&probe, gate.clone());
+    kept.queue.settle(&back, true)?;
+    kept.refusal = None;
+
+    let mut rest = gate.clone();
+    rest.members.pop();
+    let wanted: Vec<_> = (0..43)
+        .map(|n| {
+            let body = json!({"unit":format!("unit-{n}"), "platform":"linux", "arch":"x86_64"});
+            Draft::new("req.builder.run", body).id(format!("rest-{n}"))
+        })
+        .collect();
+    let more = |kept: &Kept| {
+        let (spent, charged) = kept.spent();
+        let cost = Cost::of(&kept.train_jobs, &kept.train_answers, charged);
+        (spent, cost.more(&wanted))
+    };
+    kept.replace_gate(Some(rest.clone()));
+    assert_eq!(more(&kept), (1, 0));
+    // The book still has the compile of the gate before, whose prefix was another one.
+    let compile = crate::ahead::Job {
+        id: "compile-0".into(),
+        about: Default::default(),
+        body: json!({}),
+        until: Time::UNIX_EPOCH,
+        sent: Time::UNIX_EPOCH,
+        accepted: true,
+        declined: false,
+        refusal: None,
+        hold: None,
+        retry: None,
+        retry_run: None,
+        gate: None,
+    };
+    kept.ahead.rows = vec![crate::ahead::Position {
+        member: rest.members[0].clone(),
+        stack: "old".into(),
+        jobs: vec![compile],
+        compiled: true,
+        waiting_slot: false,
+    }];
+    // A new compile of a lower member is work of this gate, also while the tip has none.
+    let mut tall = kept.clone();
+    let mut two = rest.clone();
+    two.members.push(gate.members[1].clone());
+    tall.train_gate = Some(two.clone());
+    tall.train_red.as_mut().context("no count")?.members =
+        two.members.iter().map(|m| m.request.clone()).collect();
+    for mut own in [kept.clone(), tall] {
+        let again = own.train_gate.clone();
+        own.replace_gate(again.clone());
+        assert_eq!(more(&own), (1, 43));
+        // That one is charged for good, and what it did not send itself changes nothing.
+        own.replace_gate(again);
+        assert_eq!(more(&own), (1, 43));
+    }
+    // One from before the gate is not, though its members still use it.
+    let mut shared = kept.clone();
+    shared.train_red.as_mut().context("no count")?.older = shared.ahead.ids();
+    let mut saved = json!({"train_red":shared.train_red});
+    shared.train_red = Red::saved(&saved, &shared.train_jobs, &Default::default())?;
+    // An earlier lander did not say which those are, and charged this gate.
+    let mut earlier = shared.clone();
+    let row = saved["train_red"].as_object_mut().context("no count")?;
+    row.retain(|key, _| key != "repeat" && key != "older");
+    row.insert("charged".into(), json!(true));
+    earlier.train_red = Red::saved(&saved, &earlier.train_jobs, &earlier.ahead)?;
+    for kept in [&mut shared, &mut earlier] {
+        kept.replace_gate(Some(rest.clone()));
+        assert_eq!(more(kept), (1, 0));
+    }
+    shared.ahead.rows[0].jobs[0].id = "compile-1".into();
+    shared.replace_gate(Some(rest.clone()));
+    assert_eq!(more(&shared), (1, 43));
+    rest.members[0].staged.merge = "6".repeat(40);
+    kept.train_gate = Some(rest.clone());
+    rest.restart();
+    kept.replace_gate(Some(rest.clone()));
+    assert_eq!(more(&kept), (1, 0));
+    kept.train_jobs.insert("rest-0".into(), job(0));
+    rest.restart();
+    // Also where there was no gate between the two.
+    let mut between = kept.clone();
+    between.replace_gate(None);
+    for mut kept in [kept, between] {
+        kept.replace_gate(Some(rest.clone()));
+        assert_eq!(more(&kept), (1, 43));
+    }
+    Ok(())
+}
+
+/// An earlier lander charged the first gate of what a refusal left, and held it back for good.
+#[test]
+fn a_rest_that_an_earlier_lander_held_back_goes_on() -> Result<()> {
+    let mut old = dispatch(false)?;
+    let gate = old.train_gate.clone().context("no gate")?;
+    old.attempt = None;
+    let back = old.queue.asks().last().context("no ask")?.clone();
+    old.queue.settle(&back, true)?;
+    let mut rest = gate.clone();
+    rest.members.pop();
+    old.train.truncate(1);
+    old.train_gate = Some(rest.clone());
+    let mut raw = old.value()?;
+    raw["train_red"] = json!({
+        "main": rest.members[0].staged.main, "builds": 3, "charged": true,
+        "members": [rest.members[0].request], "restack": [rest.members[0].request]
+    });
+    let mut kept = Journal::restore("demo", &raw)?;
+    assert_eq!(kept.spent(), (3, false));
+    // What this one saves as a repeat stays one.
+    kept.train_red.as_mut().context("no count")?.charged = true;
+    let kept = Journal::restore("demo", &kept.value()?)?;
+    assert_eq!(kept.spent(), (3, true));
+    Ok(())
+}
+
+/// A repeat that an earlier lander had under way is still one, and its builds stay in the count.
+#[test]
+fn a_repeat_that_an_earlier_lander_sent_stays_charged() -> Result<()> {
+    let mut old = dispatch(false)?;
+    let gate = old.train_gate.clone().context("no gate")?;
+    let request = gate.request()?;
+    let (tip, main) = (&gate.tip().merge, &gate.members[0].staged.main);
+    let (platform, after) = ("linux-x86_64", gate.after());
+    let of = (request.as_str(), tip.as_str());
+    let digest = crate::plan::request_digest(of, main, "alpha", platform, "", after, None);
+    let tag = crate::plan::request_tag(&request, after, None);
+    let id = format!("gate-{tag}-{}", &digest[..24]);
+    let job = TrainJob {
+        unit: Some("alpha".into()),
+        build: format!("20261218-010000-{}", &digest[..6]),
+        platform: platform.into(),
+        until: Time::UNIX_EPOCH,
+    };
+    old.train_jobs.insert(id, job);
+    let members: Vec<_> = gate.members.iter().map(|m| &m.request).collect();
+    let mut raw = old.value()?;
+    raw["train_red"] = json!({
+        "main": gate.members[0].staged.main, "builds": 3, "charged": true, "members": members
+    });
+    // `queue-renew` reads it from the rows that it could mend.
+    let mut renewed = old.clone();
+    let mut damaged = raw.clone();
+    damaged["train_jobs"] = json!({});
+    (renewed.train_gate, renewed.train_jobs) = repair_ownership(&damaged)?;
+    renewed.train_red = Red::saved(&damaged, &renewed.train_jobs, &renewed.ahead)?;
+    for mut kept in [Journal::restore("demo", &raw)?, renewed] {
+        assert_eq!(kept.spent(), (3, true));
+        kept.replace_gate(Some(gate.clone()));
+        assert_eq!(kept.spent(), (4, true));
+    }
+    // Without the mark it was the first gate.
+    raw["train_red"]["charged"] = json!(false);
+    assert_eq!(Journal::restore("demo", &raw)?.spent(), (3, false));
+    Ok(())
+}
+
+/// `land status` shows what holds the gate back, and another gate begins without it.
+#[test]
+fn what_holds_a_gate_back_is_saved_with_it() -> Result<()> {
+    let mut kept = dispatch(false)?;
+    kept.train_held = Some(Held::new(24, 1, 24));
+    let raw = kept.value()?;
+    assert_eq!(
+        raw["train_held"],
+        json!({"spent":24, "next":1, "figure":24,
+            "command":"hgl-ai rules set lander.figures.red_builds 25 --reason TEXT"})
+    );
+    let mut damaged = raw.clone();
+    damaged["train_held"] = json!(1);
+    assert_eq!(part::<Held>(&raw, "train_held")?, kept.train_held.clone());
+    assert!(part::<Held>(&damaged, "train_held").is_err());
+    kept.replace_gate(kept.train_gate.clone());
+    assert_eq!(kept.train_held, None);
+    assert!(kept.value()?["train_held"].is_null());
     Ok(())
 }
 

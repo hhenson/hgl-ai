@@ -6,6 +6,14 @@ The CLI comes from `crates/hgl-ai`, size formatting from `crates/output`, and
 macOS profile assembly from `crates/seatbelt` and `crates/seats/src/seatbelt.rs`.
 The builder keeps the remote helper, fetch and cache layout. There is no hub client.
 
+Cap has no rules record to follow, so the `cap` fields in `doc.rules.v2` have
+no effect on this command (#7615). The administrator's `[cap]` host settings
+and the built-in defaults still govern [Linux admission](ADMISSION.md),
+[author CPU weight and refresh](PROCESSORS.md), Linux socket calls and macOS
+process census. The command's internal sampling, cleanup and bounded-read
+limits are compiled in. Cap operates under the calling login's existing OS
+privileges and sandbox constraints.
+
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
@@ -44,7 +52,7 @@ already-confined macOS process where nested Seatbelt profiles are refused). With
 `health.v1` object on stdout; without it, human-readable check lines. It exits `0`
 when no check fails and `1` otherwise.
 
-`cmd.cap.run.v1` and `cmd.cap.run.v2` use stderr. Each soft threshold emits one JSON warning.
+`cmd.cap.run.v2` uses stderr. Each soft threshold emits one JSON warning.
 A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
@@ -54,8 +62,6 @@ even if stderr blocks or a write fails.
 
 On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
 with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
-A 125 without a result is v2's alone; a reader of v1 takes it as a failure. Cap provides
-v1 beside v2 until its last reader, installed or kept, has gone (hgl-ai#5003).
 
 All runs of author turns together have one share of the processors, below the builder's.
 `author_cpu_weight` in `[cap]` of the host file sets it, also for runs that have started:
@@ -150,15 +156,15 @@ compared, even if a parent is replaced meanwhile.
 
 `unit_places` in `[cap]` of the host file is the absolute path, with no link in it, of the
 directory with the units' protected places, where root and deploy's helper alone write
-(hgl-ai#7333). On
-Linux a run of every profile but `fetch` and `source` can then read and start what is in
-`PLACES/UNIT/bin`. It gets nothing else there, neither `stage` nor `private` nor a list of
-the units. Cap reads the setting and the places at each start. It leaves out names that
-begin with a dot, links, and a directory that is not root's or the account's own or that
-group or others can write. Without the setting, or where the places cannot be listed, the
-run starts without these grants. So does a cap with a profile inside a sandboxed run:
-such a run starts no program from a place. A bad value fails `cap health`. macOS does not
-use the setting yet.
+(hgl-ai#7333). A run of every profile but `fetch` and `source` can then read and start
+what is in `PLACES/UNIT/bin`. It gets nothing else there, neither `stage` nor `private`
+nor a list of the units. Cap reads the setting and the places at each start. It leaves
+out names that begin with a dot, links, and a directory that is not root's or the
+account's own or that group or others can write, on macOS also one with an ACL. Without
+the setting, or where the places cannot be listed, the run starts without these grants.
+So does a cap with a profile inside a sandboxed run: such a run starts no program from a
+place. A bad value fails `cap health`. On macOS the grant is by path, and the run can
+also read the metadata of the directories above each `bin` (hgl-ai#7986).
 
 `source` is for the listing and extraction of a recipe source (hgl-ai#3097). The
 caller names the run directory with `--writable`. The run writes there and in its
@@ -210,7 +216,7 @@ one that runs outside its sandbox and cap. What such an outside service starts i
 outside them too; a server that the run starts itself stays inside with its children.
 That is accepted (hgl-ai#3894) and left to the operator: run no service on such a host
 that starts what a client names. The builder's rule is the case of a compiler cache server
-([Compiler cache](../builder/README.md#compiler-cache)). On macOS the profiles'
+([Compiler cache](../builder/docs/cache.md#compiler-cache)). On macOS the profiles'
 port rules, below, still hold.
 
 `--sockets DIR` gives a sandboxed run on Linux named Unix sockets below that one

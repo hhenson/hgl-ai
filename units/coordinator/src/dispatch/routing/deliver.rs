@@ -39,7 +39,7 @@ impl Handling<'_> {
         }
         let mut evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
         if evidence == Evidence::Unknown {
-            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds().into());
             let answer = self.reading.ask(hub, step.void(), until).await?;
             evidence = reconcile((hub, &self.reading), &step, "", &mut None).await?;
             if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
@@ -78,7 +78,9 @@ impl Handling<'_> {
             // Its stage is not on record. Any that its reviewer could have by the
             // rules that it was picked by counts, and so do rules that are gone.
             None => {
-                let doc = PolicyDoc::read_at(hub, order.revision).await;
+                let doc = PolicyDoc::read_at(hub, order.revision)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
                 let rows = doc.as_ref().and_then(|d| d.rows().ok());
                 rows.is_none_or(|p| p.role_needs_effort(&w.role))
             }
@@ -114,16 +116,15 @@ impl Handling<'_> {
         j: &mut Journal,
         order: &Order,
         rev: &mut Revision,
-        rules: Revision,
+        (rules, step): (Revision, &inputs::Step),
         retry: bool,
     ) -> Result<Delivery> {
         let decision = order.decision(&j.row.task);
+        let task = j.row.task.clone();
         let check = async |rev: Revision| {
+            inputs::check(hub, &task, rules, None, step).await?;
             ensure!(
-                hub.doc_get(RULES)
-                    .await?
-                    .is_some_and(|d| d.revision == rules)
-                    && hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
+                hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
                 "routing inputs changed"
             );
             Ok::<_, anyhow::Error>(())
@@ -146,8 +147,8 @@ impl Handling<'_> {
                         if again::waits_for_host(hub, &j.row.task, &b.host).await? {
                             return Err(Unanswered::known(&step).into());
                         }
-                        let until =
-                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+                        let until = hub.clock().now()
+                            + chrono::Duration::seconds(self.bind_seconds().into());
                         let request = step.bind();
                         let id = request.id.clone().unwrap();
                         let answer = self.reading.ask(hub, request, until).await?;

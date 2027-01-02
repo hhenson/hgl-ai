@@ -4,7 +4,7 @@
 //! the fixed words of the helper that sudo lets it use. A unit without a service goes to its
 //! place the same way ([`command`]).
 use crate::{
-    client::{Host, Role, digest, installed_program, service_path},
+    client::{Host, Role, digest, installed_program, mac, service_path},
     sys::Output,
 };
 use anyhow::{Context, Result, ensure};
@@ -23,11 +23,12 @@ use std::{
 mod command;
 pub use command::{in_place, launched, launcher};
 
-/// Each unit's protected directory is here, by its name.
+/// Each unit's protected directory is here, by its name. Not on a Mac, see [`root`].
 pub const ROOT: &str = "/opt/hgl-v3/units";
 pub const SLOTS: [&str; 2] = ["a", "b"];
 /// Their old process works on beside the new one, for as long as its work takes.
-pub const HANDS_OVER: [&str; 3] = ["bridge", "builder", "tester"];
+/// State serves on until its standby has read the history (hgl-ai#8528).
+pub const HANDS_OVER: [&str; 4] = ["bridge", "builder", "tester", "state"];
 /// It hands nothing over, but ends the push in work before it releases its lease (hgl-ai#7337).
 const LANDER: &str = "lander";
 /// Seconds that systemd gives the lander's stop. It reads `[kit] stop_for` again at the signal,
@@ -136,6 +137,14 @@ impl Figures {
             wait_seconds: self.wait_seconds.unwrap_or(now.wait_seconds),
             unready_seconds: self.unready_seconds.unwrap_or(now.unready_seconds),
         }
+    }
+}
+
+/// Where root keeps the protected directories of this host.
+pub fn root(host: &Host) -> Result<PathBuf> {
+    match host.role {
+        Role::Seat => mac::units(&host.home),
+        _ => Ok(ROOT.into()),
     }
 }
 
@@ -449,11 +458,23 @@ pub struct Unit {
     copies: Vec<PathBuf>,
     hands_over: bool,
     home: PathBuf,
+    /// On a Mac deploy's agent has the unit from root's step on, also before the login starts it
+    /// from its place.
+    served: bool,
 }
 
 impl Unit {
     fn open(root: &Path, host: &Host, name: &str) -> Result<Self> {
-        ensure!(host.role == Role::Hub, "this is for the hub's host");
+        let served = host.role == Role::Seat;
+        ensure!(
+            served || host.role == Role::Hub,
+            "this is for the hub's host and the seat home of a Mac"
+        );
+        ensure!(
+            !served || COMMANDS.contains(&name),
+            "on a Mac this is for a unit without a service: {}. Root moves the services (install mac-pairs)",
+            COMMANDS.join(", ")
+        );
         known(name)?;
         let settings = host.settings()?;
         let apps = crate::hub::APPLICATIONS.iter().copied();
@@ -480,6 +501,7 @@ impl Unit {
             copies,
             hands_over: profile.lines().any(|l| l == "hands_over yes"),
             home: host.home.clone(),
+            served,
         })
     }
 
@@ -1274,7 +1296,7 @@ pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()
         let same = unit.staged().is_ok_and(|staged| staged == program);
         // Also if it is the same: a run that was cut off can have left some of the services
         // with it, or all of them and no record.
-        host.adopt_program(&unit.copies, &unit.program, &digest(&program))?;
+        host.adopt_program(&unit.copies, program)?;
         if !same {
             report!("{name}: the single service has {release} now");
         }

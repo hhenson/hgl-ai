@@ -2,6 +2,7 @@
 //! before the store can claim a revision.
 use crate::{
     dispatch_hold::{Hold, Holds, KEY, MAX_BY, MAX_HOLDS},
+    operating,
     redact::single_line,
     schema,
     screen::ScreenRule,
@@ -66,7 +67,7 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 20] = [
+const SETTERS: [(&str, &[Asker]); 22] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
@@ -87,6 +88,10 @@ const SETTERS: [(&str, &[Asker]); 20] = [
     // The same figures for the tester (hgl-ai#3117).
     ("tester", &[Owner, Operator]),
     ("roles", &[Owner, Operator]),
+    // What a turn may run (hgl-ai#7877).
+    ("turn_programs", &[Owner, Operator]),
+    // Places, closures and order (design/v3/hosts.md, hgl-ai#8599).
+    ("hosts", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
     ("accounts.*.user", &[Owner, Operator]),
     ("accounts.*.runtime", &[Owner, Operator]),
@@ -155,7 +160,17 @@ fn setters(key: &str) -> &'static [Asker] {
             key.strip_prefix(row)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         })
-        .map_or(ANYONE, |(_, who)| who)
+        .map_or_else(
+            || {
+                let section = key.split('.').next().unwrap_or_default();
+                if operating::SECTIONS.contains(&section) {
+                    &[Owner, Operator]
+                } else {
+                    ANYONE
+                }
+            },
+            |(_, who)| who,
+        )
 }
 
 /// Why `m` may not set `key`, which only `who` may. The owner may set every key, so unit
@@ -317,14 +332,14 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
-pub(crate) struct HostRepoField {
+struct HostRepoField {
     expected: &'static str,
     allow_host_row: bool,
 }
 
 /// Only these fields take HOST.REPO. Keep the existing whole-host writes
 /// for author_cargo, including clearing a row with null.
-pub(crate) fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
+fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
     Some(match (section, field) {
         ("builder", "test_slots") => HostRepoField {
             expected: "an integer from 0 to 4294967295",
@@ -398,6 +413,26 @@ fn host_repo_key<'a>(
     Ok(Some((host, repo)))
 }
 
+/// One figure of the lander's service, within the limits of the schema.
+fn lander_figure(doc: &mut Value, name: &str, value: &Value) -> Result<()> {
+    let figure = schema::sections()["lander"]["properties"]["figures"]["properties"]
+        .get(name)
+        .with_context(|| format!("unknown field in lander.figures: {name}"))?;
+    if value.is_null() {
+        if let Some(figures) = doc.pointer_mut("/lander/figures") {
+            replace(figures, name, value);
+        }
+        return Ok(());
+    }
+    ensure!(
+        schema::section("lander", &json!({"figures":{(name):value}})),
+        "lander.figures.{name} takes an integer from {} to {}",
+        figure["minimum"],
+        figure["maximum"]
+    );
+    replace(&mut doc["lander"]["figures"], name, value);
+    Ok(())
+}
 fn write(
     doc: &mut Value,
     key: &str,
@@ -424,21 +459,43 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
-        let repo = sub
-            .and_then(|s| s.strip_prefix("batch."))
-            .context("use lander.batch.REPO")?;
-        ensure!(hub::is_repo(repo), "invalid repository in lander.batch");
+        let (field, name) = sub
+            .and_then(|s| s.split_once('.'))
+            .filter(|(field, _)| matches!(*field, "batch" | "group_conflict" | "figures"))
+            .context(
+                "use lander.batch.REPO or lander.group_conflict.REPO, or lander.figures.FIELD",
+            )?;
+        if field == "figures" {
+            return lander_figure(doc, name, value);
+        }
+        ensure!(hub::is_repo(name), "invalid repository in lander.{field}");
     }
+    let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {
         // With no hold to clear, the section stays as it is, also in form.
         if section == KEY && value.is_null() && holds(doc)?.holds.is_empty() {
             return Ok(());
+        }
+        if operating {
+            operating::check_fields(shape, value, key)?;
         }
         replace(doc, section, value);
         return Ok(());
     };
     if section == KEY {
         return one_hold(doc, sub, value, deploy, name);
+    }
+    if operating
+        && shape["properties"].get(sub).is_some()
+        && shape["properties"][sub]
+            .get("additionalProperties")
+            .is_none()
+    {
+        operating::check_fields(&shape["properties"][sub], value, key)?;
+        if !value.is_null() || doc.get(section).is_some() {
+            replace(&mut doc[section], sub, value);
+        }
+        return Ok(());
     }
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
@@ -464,6 +521,13 @@ fn write(
         && (doc.get(section).is_none() || field.is_some_and(|f| doc[section].get(f).is_none()))
     {
         return Ok(());
+    }
+    if operating && let Some(field) = field {
+        operating::check_fields(
+            &shape["properties"][field]["additionalProperties"],
+            value,
+            key,
+        )?;
     }
     let mut map = &mut doc[section];
     if let Some(f) = field {
@@ -531,6 +595,8 @@ fn view(row: &str, doc: &Value, now: Time) -> Value {
     match row {
         // An empty reviewer group is a valid named selector. Never prune it.
         "review" => doc[row].clone(),
+        // An absent section has other defaults than an empty one (design/v3/hosts.md).
+        "hosts" => prune(&doc[row]),
         "waivers" => waiver::unexpired(&doc[row], now),
         "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
         "fleet.bridge_hosts" => {
@@ -542,6 +608,8 @@ fn view(row: &str, doc: &Value, now: Time) -> Value {
             Value::Null => json!(crate::fleet::default_owner_only()),
             v => v.clone(),
         },
+        // An empty list may switch off an operating feature.
+        _ if operating::SECTIONS.contains(&row) => prune(&doc[row]),
         _ => effective(Some(&field(doc, row))),
     }
 }
@@ -564,7 +632,8 @@ fn field(v: &Value, path: &str) -> Value {
 /// not set as it was, as its readers see it.
 pub fn authorize_change(m: &Message, old: &Value, doc: &Value, now: Time) -> Result<()> {
     let asker = asker(m)?;
-    for (row, may) in SETTERS {
+    let operating = operating::SECTIONS.iter().map(|&row| (row, setters(row)));
+    for (row, may) in SETTERS.into_iter().chain(operating) {
         let allowed = asker.is_some_and(|a| may.contains(&a));
         if !allowed && view(row, old, now) != view(row, doc, now) {
             return Err(refusal(m, row, may));

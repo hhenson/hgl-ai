@@ -28,7 +28,6 @@ impl Lander {
         repo: &str,
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
-        figures: &Figures,
         own: Own<'_>,
         unanswered: &mut BTreeSet<u64>,
         conflicts: &BTreeSet<u64>,
@@ -36,8 +35,7 @@ impl Lander {
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
-            let mut history = self.history.lock().await;
-            history.configure(figures);
+            let mut history = self.evidence.read();
             (history.told(repo, &known).await?, history.whole_through())
         };
         let known = self.visits(seen, repo).await?;
@@ -139,15 +137,30 @@ impl Lander {
         own: Own<'_>,
     ) -> Result<(String, Asked)> {
         let answer = remotes.ask(Some(about)).await?;
+        self.observe(seen, repo, about, told, own, answer, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn observe(
+        &self,
+        seen: &mut Option<Visits>,
+        repo: &str,
+        about: (u64, &[u64]),
+        told: u64,
+        own: Own<'_>,
+        answer: crate::attempt::Answer,
+        made: Option<Time>,
+    ) -> Result<(String, Asked)> {
         let source = answer.source.context("the receiver named no source")?;
         let known = self.visits(seen, repo).await?;
         // Use the receiver's live head, never an old push delivered again.
         // Save the visit only once all pending owners have been told.
         if !known.same_visit(about.0, &source.visit) || told > 0 {
-            let facts = self.history.lock().await.of_pull(repo, about.0).await?;
+            let facts = self.evidence.read().of_pull(repo, about.0).await?;
             self.cancellations
                 .replaced(
-                    self.hub.as_ref(),
+                    &self.hub,
                     repo,
                     about.0,
                     (&source.head, own.train_tip, own.sent),
@@ -157,7 +170,14 @@ impl Lander {
                 .await?;
         }
         let after = match known
-            .note_head(about.0, &source.visit, told, &source.head, source.moved)
+            .note_observed(
+                about.0,
+                &source.visit,
+                told,
+                &source.head,
+                source.moved,
+                made,
+            )
             .await
         {
             Ok(after) => after,
@@ -167,7 +187,11 @@ impl Lander {
             }
         };
         let began = known.began(about.0).context("missing visit")?;
-        let moved = known.move_bound(about.0, known.evt().await?.created);
+        let made = match made {
+            Some(made) => made,
+            None => known.evt().await?.created,
+        };
+        let moved = known.move_bound(about.0, made);
         let asked = Asked {
             receiver: answer.receiver,
             trail: known.trail(about.0).to_vec(),
@@ -188,49 +212,75 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&crate::journal::Survey>,
     ) -> Result<(Result<Asked, String>, View, Judged)> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // The task and the closing issues, whose labels and state count. The
         // receiver always covers the pull request itself.
         let full = s.full(&ask.repo);
-        let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
+        let (issues, own) = match survey {
+            Some(scan) => risk::subjects(scan.risks[&ask.pr].as_ref(), &full, ask.pr),
+            None => risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?,
+        };
         let named: Vec<_> = own.into_iter().collect();
         let own = Own {
             train_tip: lane.train_tip.as_deref(),
             sent: &lane.sent,
         };
-        let asked = match self
-            .asked(
-                &mut lane.visits,
-                &lane.repo,
-                remotes,
-                (ask.pr, &named),
-                0,
-                own,
-            )
-            .await
-        {
+        let answer = match survey {
+            Some(scan) => match &scan.answers[&ask.pr] {
+                Ok(answer) => {
+                    let made = self.evidence.read().made();
+                    self.observe(
+                        &mut lane.visits,
+                        &lane.repo,
+                        (ask.pr, &named),
+                        0,
+                        own,
+                        answer.clone(),
+                        Some(made),
+                    )
+                    .await
+                }
+                Err(why) => Err(anyhow::Error::msg(why.clone())),
+            },
+            None => {
+                self.asked(
+                    &mut lane.visits,
+                    &lane.repo,
+                    remotes,
+                    (ask.pr, &named),
+                    0,
+                    own,
+                )
+                .await
+            }
+        };
+        let asked = match answer {
             Ok((head, asked)) if head == ask.head => Ok(asked),
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
         let timed = asked.as_ref().is_ok_and(|a| a.moved.is_some());
-        let (view, task) = self.read_change(lane, s, ask, issues, timed).await?;
+        let (view, task) = self
+            .read_change(lane, ask, issues, timed, survey.map(|scan| &scan.selected))
+            .await?;
         let said = asked.as_ref().map_err(String::as_str);
         // Leave stack space for dispatch in the same round.
         let mut judged =
-            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure)).await?;
+            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure, survey)).await?;
         judged.batch = Some(lane.batch);
+        judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
     }
 
     pub(super) async fn read_change(
         &self,
         lane: &mut Lane,
-        s: &Settings,
         ask: &LandAsk,
         issues: risk::Issues,
         timed: bool,
+        selected: Option<&crate::history::Selection>,
     ) -> Result<(View, Option<u64>)> {
         let target = Target {
             repo: &ask.repo,
@@ -239,7 +289,7 @@ impl Lander {
             head: &ask.head,
             main: "",
         };
-        let lost = self.history.lock().await.lost();
+        let lost = self.evidence.read().lost();
         let turns = match lost {
             Some(lost) => {
                 let turns = loss::turns(self.hub.as_ref(), &lost, &ask.repo, ask.task()).await?;
@@ -248,9 +298,10 @@ impl Lander {
             None => None,
         };
         let (mut view, task, made) = {
-            let mut history = self.history.lock().await;
-            history.configure(&s.figures);
-            let view = history.view_past(target, issues, turns.as_ref()).await?;
+            let mut history = self.evidence.read();
+            let view = history
+                .view_past(target, issues, turns.as_ref(), selected)
+                .await?;
             (
                 view,
                 history.task_of(&ask.repo, ask.pr).await?,
@@ -260,8 +311,10 @@ impl Lander {
         if timed {
             view.restore_visit_times(self.hub.as_ref(), made).await?;
         }
-        let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
-        Box::pin(read).await?;
+        if selected.is_none() {
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+        }
         lane.unread |= !lane.mains.whole();
         Ok((view, task))
     }
@@ -333,6 +386,12 @@ impl Lander {
         why: &str,
     ) -> Result<bool> {
         let mut body = refused(ask, end, why, judged.main.as_deref());
+        if end.kind == "CONFLICT"
+            && end.failure == "blocked"
+            && let Some(member) = &judged.blocking_member
+        {
+            body["blocking_member"] = json!(member);
+        }
         let lacked = judged.standing.lacked();
         if !lacked.is_empty() {
             body["ids"] = json!(lacked);
@@ -354,7 +413,7 @@ impl Lander {
         ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
-        let (asked, mut view, mut judged) = self.look(lane, s, ask, None).await?;
+        let (asked, mut view, mut judged) = self.look(lane, s, ask, None, None).await?;
         if let Some(why) = self.unsure(lane, ask, &judged).await? {
             judged = Judged {
                 batch: judged.batch,
@@ -389,7 +448,7 @@ impl Lander {
             judged.stands = false;
         }
         if wide && judged.standing.end().is_none() && !begun && judged.gating {
-            let wide_cfg = self.settings.current().wide;
+            let wide_cfg = self.settings.for_repo(&lane.repo).wide;
             let now = self.now();
             let only_gate_pre = !judged.standing.holds() && judged.standing.join_gate();
             let defer = if wide_cfg.at_once == 0 {
@@ -431,7 +490,7 @@ impl Lander {
                 judged.stands = false;
             }
         }
-        let body = judged.status(ask, place)?;
+        let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
@@ -471,8 +530,12 @@ impl Lander {
         if let Some(change) = &change {
             let ready = judged.standing.can_join();
             if end.is_none() && ready && judged.stands && !untaken {
-                if lane.stack.most > 0 {
-                    ahead.eligible.insert(ask.request.clone(), ask.clone());
+                if lane.stack.most > 0
+                    && let Some(staged) = &judged.staged
+                {
+                    ahead
+                        .eligible
+                        .insert(ask.request.clone(), (ask.clone(), staged.merge.clone()));
                 }
                 lane.stack.add(&ask.request, ask.pr, &ask.head, change);
             }
@@ -506,8 +569,8 @@ impl Lander {
                 && let Some((_, under)) = &judged.base
                 && let Some(main) = &judged.main
                 && let Some(members) = ahead.members(under, &ask.request)
-                && lane.stack.can_land(&members, &lane.changes)
-                && Box::pin(self.land_stack(lane, r, s, &members, main, &tip)).await?
+                && lane.stack.can_land(&members.asks, &lane.changes)
+                && Box::pin(self.land_stack(lane, r, s, members, main, &tip)).await?
             {
                 return Ok(Next::Again);
             }
@@ -580,7 +643,7 @@ impl Lander {
 
     /// The copy of the events is of the EVT that the hub has now.
     pub(super) async fn same_evt(&self) -> Result<()> {
-        let made = self.history.lock().await.made();
+        let made = self.evidence.read().made();
         self.of_evt(crate::history::same_evt(self.hub.as_ref(), made).await)
     }
 
@@ -624,6 +687,7 @@ impl Lander {
 
     /// Read git, the settings, the evidence and the gate. It writes only the
     /// staged merge on the second host.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn judge(
         &self,
         lane: &mut Lane,
@@ -632,10 +696,14 @@ impl Lander {
         asked: Result<&Asked, &str>,
         (view, task): (&View, Option<u64>),
         path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&crate::journal::Survey>,
     ) -> Result<Judged> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let (ws, forge) = (&remotes.ws, &remotes.forge);
-        let main = ws.remote_ref(forge, MAIN).await;
+        let main = match survey {
+            Some(scan) => Ok(scan.refs.get(MAIN).cloned()),
+            None => ws.remote_ref(forge, MAIN).await,
+        };
         // What the record alone ends needs nothing of git: the pull ref of a
         // closed change can be gone, and its merge need not stage.
         if let Some(over) = over(ask, view, task) {
@@ -647,7 +715,13 @@ impl Lander {
             return Ok(j);
         }
         let main = main?.context("main is absent")?;
-        let head = ws.remote_ref(forge, &pull_ref(ask.pr)).await?;
+        let head = match survey {
+            Some(scan) if asked.is_ok() && scan.refs.get(&pull_ref(ask.pr)) == Some(&ask.head) => {
+                Some(ask.head.clone())
+            }
+            // A moved ref can end the request. Confirm it after the receiver answer.
+            _ => ws.remote_ref(forge, &pull_ref(ask.pr)).await?,
+        };
         let mut j = Judged {
             main: Some(main.clone()),
             ..Default::default()
@@ -702,12 +776,8 @@ impl Lander {
         let staged = match staged {
             Ok(staged) => staged,
             Err(ref e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
-                j.prefix_conflict = true;
-                // An included ancestor still needs its own flow judgement.
-                let ahead = matches!(conflict, train::PrefixConflict::Merge(_))
-                    && lane.train.as_ref().is_some_and(|t| t.compiling);
-                let why = train::ahead::conflict(ahead, &e.to_string());
-                j.standing.take::<()>(6, Err(why));
+                let enabled = lane.train.as_ref().is_some_and(|t| t.compiling);
+                train::ahead::conflict(&mut j, enabled, conflict);
                 return Ok(j);
             }
             Err(e) if e.is::<Unmet>() => {
@@ -825,7 +895,7 @@ impl Lander {
         let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
         let full = s.full(&ask.repo);
         let holds = || s.hold_labels.clone();
-        let judge = Self::decision_gate(
+        let mut judge = Self::decision_gate(
             s,
             asked,
             view,
@@ -838,6 +908,10 @@ impl Lander {
             &|| false,
             &|| Box::pin(async { Ok(()) }),
         );
+        judge.started = match lane.train {
+            Some(_) => lane.started.contains(&ask.request),
+            None => j.running || j.begun || !j.work.is_empty(),
+        };
         j.standing = judge
             .standing(
                 self.hub.as_ref(),
@@ -846,6 +920,7 @@ impl Lander {
                 &staged,
                 lane.mark.as_deref(),
                 stage,
+                survey,
             )
             .await;
         if let Err(e) = clean {

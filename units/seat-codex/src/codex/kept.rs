@@ -135,6 +135,12 @@ fn check_dir_meta(meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
 }
 
+fn safe_lock(meta: &fs::Metadata) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0
+}
+
 pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
     let f = fs::OpenOptions::new()
         .write(true)
@@ -143,10 +149,7 @@ pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)?;
-    let meta = f.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+    if !safe_lock(&f.metadata()?) {
         return Err(io::Error::other("unsafe kept settings lock file"));
     }
     Ok(f)
@@ -199,11 +202,56 @@ pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
     }
 }
 
+/// Why [`lock`], or a write of `file` under it, would fail in `logins`; it makes and locks
+/// nothing. A root that is not there yet is no obstacle where a command can make it.
+pub(super) fn obstacle(logins: &Logins, file: &str) -> Option<String> {
+    use rustix::fs::{Access, access};
+    let Some(dir) = safe_root(logins) else {
+        return Some("the logins' directory is not safe".into());
+    };
+    // The root, or what is there of the path to it: the rest is made in that.
+    for at in dir.ancestors() {
+        match at.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Some(format!("the logins' directory: {e}")),
+            Ok(_) => {}
+        }
+        let usable = at.metadata().and_then(|meta| {
+            if !meta.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(access(at, Access::WRITE_OK | Access::EXEC_OK)?)
+        });
+        match usable {
+            Err(e) if at == dir => return Some(format!("the logins' directory: {e}")),
+            Err(e) => return Some(format!("the logins' directory cannot be made: {e}")),
+            Ok(()) if at == dir => break,
+            Ok(()) => return None,
+        }
+    }
+    let lock = dir.join(LOCK);
+    match lock.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Some(format!("{LOCK}: {e}")),
+        Ok(meta) if !safe_lock(&meta) => return Some(format!("{LOCK} is not a safe file")),
+        Ok(_) => {
+            if let Err(e) = access(&lock, Access::WRITE_OK) {
+                return Some(format!("{LOCK}: {e}"));
+            }
+        }
+    }
+    // Any other kind of file gives way to the new one.
+    match dir.join(file).symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Some(format!("{file} is a directory")),
+        _ => None,
+    }
+}
+
 pub fn read(file: &Path) -> io::Result<Good> {
     Ok(serde_json::from_slice(&read_checked(file)?)?)
 }
 
-fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

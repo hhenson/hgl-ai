@@ -21,6 +21,9 @@ const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 pub(super) struct RepositoryGate {
     pub platforms: Names,
     pub recipes_changed: bool,
+    /// For v9, one release run for each platform beside those it reuses.
+    /// Older marks may bind more than one.
+    pub one_run: bool,
     pub root: plan::Root,
 }
 
@@ -145,17 +148,27 @@ impl Gate {
         cfg: &crate::receiver::Config,
         main: &crate::receiver::Update,
         land: &super::Landing,
-        tasks: &crate::receiver::hub::Tasks,
+        tasks: &mut crate::receiver::hub::Tasks,
     ) -> Result<Option<RepositoryGate>> {
         let (digest, bounds) = land.evidence().context("missing scoped evidence")?;
         let file = cfg
             .landing_settings
             .as_deref()
             .context("scoped landing requires local settings")?;
-        let (_, gate) = Self::settings(dir, file, digest)?;
+        let (repo, gate) = Self::settings(dir, file, digest)?;
+        if let Some(proof) = &mut tasks.compile {
+            // The mark may spell the name in another case. Recipes, rules and
+            // evidence have the one of the settings.
+            proof.repo = repo;
+        }
         let units = gate.units.keys().any(|u| u != "repository");
         ensure!(
-            !tasks.tested() || units == matches!(land, super::Landing::Units(..)),
+            !tasks.tested()
+                || units
+                    == tasks
+                        .compile
+                        .as_ref()
+                        .map_or_else(|| matches!(land, super::Landing::Units(..)), |c| c.units()),
             "wrong gate for protected settings"
         );
         let mut required = if units || !tasks.tested() {
@@ -168,6 +181,7 @@ impl Gate {
             Some(RepositoryGate {
                 platforms: gate.repository_platforms()?,
                 recipes_changed: false,
+                one_run: tasks.group_of_one,
                 root,
             })
         };
@@ -239,6 +253,32 @@ impl Gate {
                     parent = &m.merge;
                 }
             }
+        }
+        if let Some(proof) = &mut tasks.compile {
+            let super::Landing::Train(train) = land else {
+                anyhow::bail!("expected a compile train");
+            };
+            let targets = if let Some(repository) = &required {
+                proof.nightly = repository.root.nightly;
+                repository
+                    .platforms
+                    .iter()
+                    .map(|p| ("repository".into(), p.clone()))
+                    .collect()
+            } else {
+                let mut root = if proof.has_repository() {
+                    plan::Root::repository(
+                        &Objects(cfg).file(&train.tip, "tests.toml")?,
+                        train.members.len() > 1,
+                    )?
+                } else {
+                    plan::Root::default()
+                };
+                let targets = gate.targets(train, &Objects(cfg), &mut root)?;
+                proof.nightly = root.nightly;
+                targets
+            };
+            proof.targets(targets)?;
         }
         Ok(required)
     }
@@ -380,6 +420,23 @@ impl Gate {
         src: &impl Source,
     ) -> Result<plan::Root> {
         let mut root = plan::Root::read(src, train, gate)?;
+        let mut required = self.targets(train, src, &mut root)?;
+        ensure!(
+            gate.len() == required.len()
+                && gate
+                    .iter()
+                    .all(|pass| required.remove(&(pass.unit.clone(), pass.platform.clone()))),
+            "unit gate differs from the required targets"
+        );
+        Ok(root)
+    }
+
+    fn targets(
+        &self,
+        train: &Train,
+        src: &impl Source,
+        root: &mut plan::Root,
+    ) -> Result<BTreeSet<(String, String)>> {
         let mut required = BTreeSet::new();
         let mut parent = train.base.as_str();
         for m in &train.members {
@@ -427,14 +484,7 @@ impl Gate {
             }
             parent = &m.merge;
         }
-        ensure!(
-            gate.len() == required.len()
-                && gate
-                    .iter()
-                    .all(|pass| required.remove(&(pass.unit.clone(), pass.platform.clone()))),
-            "unit gate differs from the required targets"
-        );
-        Ok(root)
+        Ok(required)
     }
 }
 

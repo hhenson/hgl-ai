@@ -8,8 +8,13 @@ pub(crate) type Event = futures::future::BoxFuture<'static, ()>;
 /// value).
 pub(crate) type Call = fn(&str, &Value) -> bool;
 
-pub(super) struct Altered {
+pub(crate) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
+    pub fail_revision: bool,
+    pub interrupt_after: Option<u64>,
+    pub fail_document: Option<(String, hgl_ai_kit::HubError)>,
+    // A prefix whose names can be listed once, and not again.
+    pub fail_relist: Option<&'static str>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
@@ -25,6 +30,8 @@ pub(super) struct Altered {
     pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
+    // The same for single steps over the events.
+    pub steps: Arc<Mutex<(usize, usize)>>,
     // The same for reads of a document.
     pub gets: Arc<Mutex<(usize, usize)>>,
     // Told each time a reader of this document's watch has all there is and
@@ -38,12 +45,17 @@ impl Altered {
     pub fn new(ctx: &Ctx) -> Self {
         Self {
             hub: ctx.hub.clone(),
+            fail_revision: false,
+            interrupt_after: None,
+            fail_document: None,
+            fail_relist: None,
             race: Mutex::new(None),
             during: Mutex::new(None),
             expired: Default::default(),
             notes_expired: false,
             kept: Mutex::new(None),
             reads: Default::default(),
+            steps: Default::default(),
             gets: Default::default(),
             idle: None,
             calls: Default::default(),
@@ -74,14 +86,27 @@ impl Altered {
     }
 }
 
+/// A read in hand, until it is done or given up.
+struct Begun<'a>(&'a Mutex<(usize, usize)>);
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        // A failed assertion can have poisoned it, and a panic here would hide that one.
+        let mut reads = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        reads.0 -= 1;
+    }
+}
+
 /// Count a read, and let every one asked for beside it begin.
-async fn begin(reads: &Mutex<(usize, usize)>) {
+async fn begin(reads: &Mutex<(usize, usize)>) -> Begun<'_> {
     {
         let mut reads = reads.lock().unwrap();
         reads.0 += 1;
         reads.1 = reads.1.max(reads.0);
     }
+    let begun = Begun(reads);
     tokio::task::yield_now().await;
+    begun
 }
 
 /// The same unit, with this event during its first such call.
@@ -92,6 +117,44 @@ pub(crate) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
         ..Altered::new(&ctx)
     });
     ctx
+}
+
+/// Replace the rules at the first matching call while handling one message.
+/// Return the original rules so the test can restore them.
+pub(super) async fn change_rules_during(
+    p: &Player,
+    ctx: &Ctx,
+    dispatch: &Dispatch,
+    message: &Message,
+    call: Call,
+    edit: impl FnOnce(&mut Value),
+) -> Value {
+    let key = "doc.rules.rules";
+    let rules = p.connect("rules");
+    let original = rules.doc_get(key).await.unwrap().unwrap();
+    let mut replacement = original.value.clone();
+    edit(&mut replacement);
+    let revision = original.revision;
+    let raced = during(
+        ctx,
+        call,
+        Box::pin(async move {
+            rules.doc_update(key, replacement, revision).await.unwrap();
+        }),
+    );
+    let done = dispatch.handle(&raced, message).await;
+    assert_eq!(
+        done,
+        Handled::Done,
+        "{} {}",
+        message.env.kind,
+        message.place.seq
+    );
+    assert_ne!(
+        ctx.hub.doc_get(key).await.unwrap().unwrap().revision,
+        revision
+    );
+    original.value
 }
 
 /// The same unit, whose next request meets the kept reply to an earlier try.
@@ -266,10 +329,8 @@ impl hgl_ai_kit::Hub for Altered {
         if place.stream == hgl_ai_kit::hub::EVENTS {
             self.meet("read_at", &json!(place.seq)).await;
         }
-        begin(&self.reads).await;
-        let read = self.hub.read_at(place).await;
-        self.reads.lock().unwrap().0 -= 1;
-        read
+        let _begun = begin(&self.reads).await;
+        self.hub.read_at(place).await
     }
     async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
         self.hub.events_tail().await
@@ -285,7 +346,21 @@ impl hgl_ai_kit::Hub for Altered {
         through: &hgl_ai_kit::Place,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
         self.call("event_next", &filters.join(","));
+        if filters.len() > 1 && self.interrupt_after == Some(after.seq) {
+            return Err(hgl_ai_kit::HubError::Invalid("interrupted replay".into()));
+        }
+        let _begun = begin(&self.steps).await;
         self.hub.event_next(filters, after, through).await
+    }
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+        limit: std::num::NonZeroUsize,
+    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::EventStep>> {
+        self.call("event_batch", &filters.join(","));
+        self.hub.event_batch(filters, after, through, limit).await
     }
     async fn settled(
         &self,
@@ -297,11 +372,12 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get", name);
+        if let Some((_, e)) = self.fail_document.as_ref().filter(|(n, _)| n == name) {
+            return Err(e.clone());
+        }
         self.meet(name, &Value::Null).await;
-        begin(&self.gets).await;
-        let read = self.hub.doc_get(name).await;
-        self.gets.lock().unwrap().0 -= 1;
-        read
+        let _begun = begin(&self.gets).await;
+        self.hub.doc_get(name).await
     }
     async fn doc_get_at(
         &self,
@@ -309,6 +385,9 @@ impl hgl_ai_kit::Hub for Altered {
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get_at", name);
+        if self.fail_revision {
+            return Err(hgl_ai_kit::HubError::Invalid("revision read failed".into()));
+        }
         self.meet(name, &json!(revision.0)).await;
         self.hub.doc_get_at(name, revision).await
     }
@@ -340,6 +419,7 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.call("doc_watch", name);
         if let Some((_, idle)) = self.idle.as_ref().filter(|(n, _)| *n == name) {
             let idle = idle.clone();
             let mut docs = self.hub.doc_watch(name).await?;
@@ -377,6 +457,12 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.doc_hold(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+        let again = format!("doc_keys {prefix}");
+        if self.fail_relist == Some(prefix) && self.calls.lock().unwrap().contains(&again) {
+            return Err(hgl_ai_kit::HubError::Invalid(
+                "second listing failed".into(),
+            ));
+        }
         self.call("doc_keys", prefix);
         let keys = self.hub.doc_keys(prefix).await?;
         self.meet(prefix, &Value::Null).await;

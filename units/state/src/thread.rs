@@ -9,8 +9,14 @@ pub struct Thread {
     pub(super) comments: BTreeMap<u64, Value>,
     reviews: BTreeMap<u64, Value>,
     parts: usize,
+    // The issue's comments that were here and are deleted. An edit can come late.
+    deleted: BTreeSet<u64>,
 }
 impl Thread {
+    /// Whether an event of this comment was folded here, with no pull request.
+    pub fn has_known(&self, id: u64) -> bool {
+        self.comments.contains_key(&id) || self.deleted.contains(&id)
+    }
     pub fn title(&self) -> Option<&str> {
         self.issue["title"].as_str()
     }
@@ -65,6 +71,7 @@ impl Thread {
                     return;
                 };
                 piece["id"] = json!(id);
+                extend(&mut piece, pick(&e.about, &["pr"]));
                 if e.field("review").is_u64() {
                     piece["review"] = b["review"].clone();
                 }
@@ -79,7 +86,9 @@ impl Thread {
                 let Some(id) = b["comment"].as_u64() else {
                     return;
                 };
-                self.comments.remove(&id);
+                if self.comments.remove(&id).is_some() && e.about["pr"].is_null() {
+                    self.deleted.insert(id);
+                }
             }
             _ => return,
         }
@@ -104,7 +113,8 @@ impl Thread {
             if let Some(id) = v["review"].as_u64() {
                 if let Some(review) = reviews.get_mut(&id) {
                     let mut finding = v.clone();
-                    remove(&mut finding, &["review"]);
+                    // The review names the pull request.
+                    remove(&mut finding, &["review", "pr"]);
                     push(review, "findings", finding);
                 }
             } else if v["author"].is_string() {
@@ -194,7 +204,7 @@ fn update(v: &mut Value, piece: Value) {
     }
     if v.get("revision").is_some() && piece.get("revision").is_none() {
         // A delayed opening fills gaps without replacing edited fields.
-        for key in ["author", "at", "review", "thread", "path", "line"] {
+        for key in ["author", "at", "pr", "review", "thread", "path", "line"] {
             if v.get(key).is_none() {
                 extend(v, pick(&piece, &[key]));
             }

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::io::ErrorKind;
 
 const PUSHED_HEAD: &str = "pushed-head.json";
+/// The [`Place::suffix`] of a reader's own tree. No key has it.
+pub(crate) const READ: &str = "read";
 
 /// Whether the tree in `dir` keeps the proof that `head` was on the forge.
 pub fn kept_head(dir: &Path, head: &str) -> bool {
@@ -158,6 +160,26 @@ impl User {
     pub fn review(&self) -> bool {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
+    /// Whether both are turns of one seat: its role or name, and the task that it is of.
+    pub fn same_seat(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Turn { seat, .. }, Self::Turn { seat: its, .. }) if seat == its)
+    }
+    /// The end of the name of the tree that this turn reads in, where it has one of its own
+    /// (hgl-ai#8146). None: no reader.
+    fn reads_in(&self) -> Option<String> {
+        match self {
+            Self::Turn {
+                seat: Actor::Worker { role, .. },
+                ..
+            } if self.review() => Some(role.clone()),
+            // No role of a reviewer starts so.
+            Self::Turn {
+                seat: Actor::Topic { name, .. },
+                ..
+            } => Some(format!("topic-{name}")),
+            _ => None,
+        }
+    }
     /// What `tree override release --at` names it by.
     pub fn id(&self) -> &str {
         match self {
@@ -307,7 +329,92 @@ impl Place {
     pub fn primary(&self, t: &Trees) -> Result<Self> {
         Self::parse(t, self.key.rsplit_once('=').unwrap().0)
     }
-    /// The trees that the place can hold, whatever stands there.
+    /// Whether Git can make the tree again at any time, so that nothing in it is saved: the
+    /// builder's gate tree, and a reader's own.
+    pub fn scratch(&self) -> bool {
+        matches!(self.suffix, Some("gate" | READ))
+    }
+    fn reading(&self, name: &str) -> Self {
+        Self {
+            root: self.root.clone(),
+            dir: self.root.join(name),
+            key: self.key.clone(),
+            repo: self.repo.clone(),
+            task: self.task.clone(),
+            suffix: Some(READ),
+            salvage: self.salvage.clone(),
+        }
+    }
+    fn reading_prefix(&self) -> String {
+        let name = self.root.file_name().unwrap().to_string_lossy();
+        format!("{name}-{READ}-")
+    }
+    /// The tree of this task's place that `user` alone reads in, whether or not it stands. It
+    /// has the key of the task's tree, by which its reader asks for it: only `dir` differs.
+    pub fn reader(&self, user: &User) -> Option<Self> {
+        if self.task.is_none() || self.suffix.is_some() {
+            return None;
+        }
+        let name = format!("{}{}", self.reading_prefix(), user.reads_in()?);
+        Some(self.reading(&name))
+    }
+    /// The tree whose claim answers the reader `user`, for `make` and `free` alike: this one,
+    /// or the reader's `own`. First the one that it has, then the one that another turn of its
+    /// seat has, then `own` where anybody else has it or its claim cannot be read. None: no
+    /// claim stands in its way.
+    pub fn claim_for<'a>(&'a self, own: &'a Self, user: &User) -> Option<&'a Self> {
+        let first = self.owner();
+        match own.owner() {
+            Ok(Some(owner)) if owner == *user => Some(own),
+            _ if matches!(&first, Ok(Some(owner)) if owner.same_seat(user)) => Some(self),
+            Ok(None) => None,
+            _ => Some(own),
+        }
+    }
+    /// The readers' trees that stand in the place, in the order of their names.
+    pub fn readers(&self) -> Result<Vec<Self>> {
+        let names = self.reader_names(&self.root)?;
+        Ok(names.iter().map(|name| self.reading(name)).collect())
+    }
+    /// The names of the readers' trees in `root`, which is the place or what was retired.
+    pub fn reader_names(&self, root: &Path) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        if self.task.is_none() || self.suffix.is_some() || !real_dir(root)? {
+            return Ok(names);
+        }
+        let prefix = self.reading_prefix();
+        // Whole or an error: a removal trusts that no reader is missing.
+        let list = || -> std::io::Result<Vec<_>> { std::fs::read_dir(root)?.collect() };
+        for entry in list().map_err(|e| TreeError::io(root, e))? {
+            let kind = entry.file_type();
+            let kind = kind.map_err(|e| TreeError::io(&entry.path(), e))?;
+            let name = entry.file_name().into_string().ok();
+            names.extend(name.filter(|name| kind.is_dir() && name.starts_with(&prefix)));
+        }
+        names.sort();
+        Ok(names)
+    }
+    /// The tree that the claim named `at` is on: this one, or a reader's. Where no tree has
+    /// it, the reader's whose release is on record, so that a retry is told of it.
+    pub fn claimed(self, at: &str) -> Result<Self> {
+        let here = |p: &Self| match p.owner() {
+            Ok(user) => user.is_some_and(|user| user.id() == at),
+            Err(_) => at == crate::release::UNREADABLE,
+        };
+        if here(&self) {
+            return Ok(self);
+        }
+        if let Some(own) = self.readers()?.into_iter().find(here) {
+            return Ok(own);
+        }
+        let released = self.released_reader(at);
+        let released = released.filter(|name| name.starts_with(&self.reading_prefix()));
+        Ok(match released {
+            Some(name) => self.reading(&name),
+            None => self,
+        })
+    }
+    /// The trees with a key of their own that the place can hold, whatever stands there.
     pub fn every(&self, t: &Trees) -> Result<Vec<Self>> {
         let mut found = Vec::new();
         for tail in ["", "=test", "=debug", "=gate"] {
@@ -373,7 +480,7 @@ impl Place {
     /// Inspection and storage failures must never strand the user.
     pub fn remember_head(&self, trees: &Trees) {
         if let Some(task) = &self.task
-            && self.suffix != Some("gate")
+            && !self.scratch()
             && let Err(error) = self.record_pushed_head(trees, task)
         {
             if let TreeError::BranchBlocked(reason) = &error {

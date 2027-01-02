@@ -3,6 +3,8 @@
 //! Every operation runs with ambient Git config and hooks disabled so host-level URL
 //! rewrites or user credentials never leak between remotes.
 
+mod memo;
+pub(crate) use memo::preview;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -79,7 +81,7 @@ fn too_large(what: &str, limit: usize) -> anyhow::Error {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 enum StdoutLimit {
     /// Fail with [TooLarge] once stdout passes this many bytes.
     Exact(usize),
@@ -112,6 +114,14 @@ pub struct Pushed {
     pub output: String,
     /// Untrusted stderr, for receiver protocol parsing only.
     pub(crate) receiver: String,
+}
+
+#[cfg(feature = "integration")]
+impl Pushed {
+    /// The structured refusal for this attempt, if the receiver sent one.
+    pub fn refusal(&self, nonce: &str) -> Option<crate::attempt::Refusal> {
+        crate::attempt::Refusal::read(&self.receiver, nonce)
+    }
 }
 
 pub(super) enum PushStatus {
@@ -248,6 +258,7 @@ impl GitEndpoint {
 
 /// Isolated bare Git workspace used for forge landings and release-back Git operations.
 pub struct GitWorkspace {
+    memo: memo::Memo,
     dir: tempfile::TempDir,
     landing_urls: Option<(String, String)>,
     timeout: Duration,
@@ -261,6 +272,7 @@ impl GitWorkspace {
         let dir =
             tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
         let ws = Self {
+            memo: Default::default(),
             dir,
             landing_urls: None,
             timeout: GIT_TIMEOUT,
@@ -318,13 +330,17 @@ impl GitWorkspace {
             .await
     }
 
-    async fn exec_limited(
+    async fn execute(
         &self,
         cmd: tokio::process::Command,
         stdin: Option<&[u8]>,
         name: &str,
         limit: StdoutLimit,
     ) -> Result<Output> {
+        #[cfg(all(test, unix))]
+        if let Ok(result) = COUNTING.try_with(|run| run(&cmd, stdin, name)) {
+            return result;
+        }
         let done = exec_with_timeout(cmd, stdin, name, self.timeout, limit).await;
         if !done.as_ref().is_ok_and(|out| out.status.code().is_some()) {
             self.cut.store(true, Ordering::Relaxed);
@@ -470,23 +486,37 @@ impl GitWorkspace {
         remote_ref: &str,
         local_ref: &str,
     ) -> Result<Option<String>> {
+        self.fetch_ref(endpoint, remote_ref, local_ref, &[]).await
+    }
+
+    /// [Self::fetch_ref_history] without the history: only the files of its commit can be
+    /// read. For a workspace of its own, as a shallow one proves no ancestry.
+    pub(crate) async fn fetch_ref_files(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> Result<Option<String>> {
+        let shallow = ["--depth=1"];
+        self.fetch_ref(endpoint, remote_ref, local_ref, &shallow)
+            .await
+    }
+
+    async fn fetch_ref(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+        options: &[&str],
+    ) -> Result<Option<String>> {
         if self.remote_ref(endpoint, remote_ref).await?.is_none() {
             return Ok(None);
         }
         let refspec = format!("+{remote_ref}:{local_ref}");
-        self.run_checked(
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--",
-                &endpoint.url,
-                &refspec,
-            ],
-            Some(endpoint),
-            None,
-        )
-        .await?;
+        let mut args = vec!["fetch", "--quiet", "--no-tags"];
+        args.extend(options);
+        args.extend(["--", &endpoint.url, &refspec]);
+        self.run_checked(&args, Some(endpoint), None).await?;
         self.resolve_commit(local_ref).await.map(Some)
     }
 
@@ -638,13 +668,22 @@ impl GitWorkspace {
         endpoint: &GitEndpoint,
         pattern: &str,
     ) -> Result<Vec<(String, String)>> {
-        let ls = self
-            .run_checked(
-                &["ls-remote", "--", &endpoint.url, pattern],
-                Some(endpoint),
-                None,
-            )
-            .await?;
+        self.remote_refs_of(endpoint, &[pattern]).await
+    }
+
+    /// The same for several patterns in one question. Without a pattern there is none, as Git
+    /// would answer with every ref.
+    pub async fn remote_refs_of(
+        &self,
+        endpoint: &GitEndpoint,
+        patterns: &[&str],
+    ) -> Result<Vec<(String, String)>> {
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["ls-remote", "--", &endpoint.url];
+        args.extend(patterns);
+        let ls = self.run_checked(&args, Some(endpoint), None).await?;
         let mut out = Vec::new();
         for line in ls.lines() {
             let Some((sha, name)) = line.trim().split_once('\t') else {
@@ -1420,4 +1459,38 @@ pub fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<S
         }
     }
     Ok(found)
+}
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(crate) static COUNTING: fn(&tokio::process::Command,Option<&[u8]>,&str)->Result<Output>;
+}
+
+/// `ls-remote` without a pattern lists every ref, which can be more than is read.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn no_pattern_asks_the_remote_for_no_ref() {
+    fn git(cmd: &tokio::process::Command, _: Option<&[u8]>, name: &str) -> Result<Output> {
+        let last = cmd.as_std().get_args().last();
+        let stdout = match (name, last.and_then(|arg| arg.to_str())) {
+            ("ls-remote", Some("refs/pull/1/head")) => {
+                format!("{}\trefs/pull/1/head\n", "a".repeat(40))
+            }
+            ("ls-remote", _) => return Err(TooLarge(MOST_STDOUT).into()),
+            _ => String::new(),
+        };
+        Ok(Output {
+            status: Default::default(),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+    let asked = COUNTING.scope(git, async {
+        let ws = GitWorkspace::new().await?;
+        let forge = GitEndpoint::unauthenticated("forge");
+        let one = ws.remote_refs_of(&forge, &["refs/pull/1/head"]).await?;
+        assert_eq!(one, [("refs/pull/1/head".to_owned(), "a".repeat(40))]);
+        ws.remote_refs_of(&forge, &[]).await
+    });
+    assert!(asked.await.unwrap().is_empty());
 }

@@ -154,16 +154,17 @@ impl Program {
         Self::local(opts, "hgl-ai".into(), vec!["tree".into()])
     }
 
-    pub fn roles(opts: &Options) -> Command {
-        Self::local(opts, opts.roles.clone(), Vec::new()).command(&[])
+    pub fn roles(opts: &Options) -> Self {
+        Self::local(opts, opts.roles.clone(), Vec::new())
     }
 
-    fn command(&self, words: &[&str]) -> Command {
+    pub fn command(&self, words: &[&str]) -> Command {
         let mut cmd = Command::new(&self.executable);
         cmd.args(&self.args).args(words);
         if let Some(path) = &self.host_file {
             cmd.env(kit::settings::HOST_FILE_ENV, path);
         }
+        nofile::keep(&mut cmd);
         cmd
     }
 
@@ -217,7 +218,14 @@ impl Adaptor for Program {
     }
 }
 
+/// The user of each unit test of the gate, which looks up none.
+#[cfg(all(test, not(feature = "integration")))]
+pub fn own_user() -> Option<String> {
+    Some("played-user".into())
+}
+
 /// The user that this process runs as.
+#[cfg(any(not(test), feature = "integration"))]
 pub fn own_user() -> Option<String> {
     let mut buffer = vec![0; 16 * 1024];
     let mut found = std::ptr::null_mut();
@@ -245,9 +253,25 @@ struct Pace {
     beside: Vec<String>,
 }
 
+/// Whether the login's adaptor renews its sign-in within a window that it takes from the
+/// host file alone: no live interval reaches it.
+pub(super) fn renews_by_file(login: &Login) -> bool {
+    login.runtime == "claude"
+}
+
 impl Pace {
-    fn of(name: &str, logins: &BTreeMap<String, Login>, tuning: &Tuning, rules: &Value) -> Self {
+    /// `renewal`: the longest interval, in seconds, at which an adaptor that
+    /// [`renews_by_file`] still gets a reading within its window.
+    fn of(
+        name: &str,
+        logins: &BTreeMap<String, Login>,
+        tuning: &Tuning,
+        rules: &Value,
+        renewal: Option<u32>,
+    ) -> Self {
         let login = &logins[name];
+        let most = renewal.filter(|_| renews_by_file(login));
+        let most = most.map_or(i64::MAX, i64::from);
         let guards = rules["usage_dispatch"]["guards"].as_object();
         // Half of the least age that a turn's check or a guard takes: one
         // failed reading leaves time for the next.
@@ -258,8 +282,8 @@ impl Pace {
             .filter_map(|(_, g)| g["max_age_s"].as_i64())
             .chain([i64::from(tuning.usage_age_s)])
             .map(|age| age / 2);
-        let least = i64::from(tuning.usage_min_s);
-        let every = aged.fold(i64::from(tuning.usage_every_s), i64::min);
+        let least = i64::from(tuning.usage_min_s).min(most);
+        let every = aged.fold(i64::from(tuning.usage_every_s).min(most), i64::min);
         let beside = logins
             .iter()
             .filter(|(other, l)| {
@@ -778,6 +802,8 @@ pub(super) struct Accounts {
     /// Live adaptor list checked by `req.bridge.health`.
     programs: Option<program::Programs>,
     shown: Shown,
+    /// The interval of the host file, for [`Pace::of`].
+    renewal_pace: Option<u32>,
     /// What a bridge that leaves told last ([`tell`]).
     last: Value,
     /// The end of the last turn under each login that was taken from it.
@@ -848,6 +874,10 @@ impl Accounts {
         self.base_logins = logins;
     }
 
+    pub fn set_renewal_pace(&mut self, seconds: u32) {
+        self.renewal_pace = Some(seconds);
+    }
+
     pub fn base_logins(&self) -> &BTreeMap<String, Login> {
         &self.base_logins
     }
@@ -873,15 +903,20 @@ impl Accounts {
     /// Follow the logins registered on the host and flag any missing entries
     /// named by the rules. A local registration can be read before the rules name it.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
-        let own = own_user();
-        self.follow(bus, &opts.logins, tuning, rules, |login| {
-            match &opts.played {
+        let own = opts.own_user();
+        self.follow(
+            bus,
+            &opts.logins,
+            tuning,
+            rules,
+            own.as_deref(),
+            |login| match &opts.played {
                 Some(played) => {
                     Arc::new(Scripted(played.clone(), opts.host.clone(), login.clone()))
                 }
                 None => Arc::new(Program::of(opts, login, own.as_deref())),
-            }
-        });
+            },
+        );
         let missing: BTreeSet<_> = rules["accounts"]
             .as_object()
             .into_iter()
@@ -905,15 +940,15 @@ impl Accounts {
         logins: &BTreeMap<String, Login>,
         tuning: &Tuning,
         rules: &Value,
+        own: Option<&str>,
         adaptor: impl Fn(&Login) -> Arc<dyn Adaptor>,
     ) {
-        let own = own_user();
         self.logins
             .retain(|name, was| logins.get(name) == Some(&was.login));
         let mut seen = self.shown.0.lock().unwrap();
         seen.retain(|name, _| self.logins.contains_key(name));
         for (name, login) in logins {
-            let pace = Pace::of(name, logins, tuning, rules);
+            let pace = Pace::of(name, logins, tuning, rules, self.renewal_pace);
             let stamp = self.stamps.get(name).cloned();
             if let Some(following) = self.logins.get_mut(name) {
                 following.pace.send_if_modified(|was| {
@@ -938,7 +973,7 @@ impl Accounts {
                 }
                 continue;
             }
-            let own = own.as_deref() == Some(login.user.as_str());
+            let own = own == Some(login.user.as_str());
             seen.insert(name.clone(), Seen::new(login, own));
             let (pace, paced) = watch::channel(pace);
             let (turns, turned) = watch::channel(0);

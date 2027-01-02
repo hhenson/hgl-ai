@@ -207,6 +207,7 @@ impl Worker {
         let b = doc.value;
         self.lane.check_build(&doc.name, &b)?;
         ensure!(b["status"] == "pass", "build did not pass");
+        ensure!(b["purpose"] != plan::fixed::KIND, plan::fixed::ONCE);
         let keep = &b["compile_only"]["keep"];
         if m.env.v == 2 || keep.is_object() {
             let original = &b["asked"]["request"]["body"];
@@ -283,7 +284,7 @@ impl Worker {
             let slot = self.program_slots.acquire().await?;
             let mut place = self.enter_run(&id, field(&build, "repo")?, false);
             place.ordinary_only();
-            place.acquire(&cancel).await?;
+            self.take_place(h.clock().as_ref(), &place, &cancel).await?;
             let Some(current) = self.kept(h, m).await? else {
                 return Ok(None);
             };
@@ -418,7 +419,14 @@ impl Worker {
         let (send, _) = tokio::sync::watch::channel(Value::Null);
         let prepared = self
             .lane
-            .prepare_pack(h, &run, &build, dir.path().to_owned(), &cancel, send)
+            .prepare_pack(
+                h,
+                &run,
+                (&build, None),
+                dir.path().to_owned(),
+                &cancel,
+                send,
+            )
             .await;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {

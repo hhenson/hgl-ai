@@ -1,10 +1,17 @@
 //! Where an ask stands: v2's nine prerequisites (`crates/gh/src/land/check.rs`
 //! `NAMES`, `Line`, `Report`), filled by the same judge that dispatches.
 use crate::{
-    evidence::WriterConflict, git::full_head, journal::GateUnit, overrides::is_plain,
-    queue::LandAsk, redact::redact,
+    evidence::WriterConflict,
+    git::full_head,
+    history::View,
+    journal::GateUnit,
+    judgement::{self, Judgement, Line, Need, Needed, Told},
+    overrides::is_plain,
+    queue::LandAsk,
+    redact::redact,
+    risk::At,
 };
-use hgl_ai_kit::clock::utc_stamp;
+use hgl_ai_kit::Hub;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +35,16 @@ pub enum Status {
     Holds,
     Missing,
     Fails,
+}
+
+impl From<Status> for judgement::Status {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Holds => Self::Holds,
+            Status::Missing => Self::Missing,
+            Status::Fails => Self::Fails,
+        }
+    }
 }
 
 /// The two words of `evt.lander.refused` that end an ask.
@@ -220,24 +237,84 @@ pub(crate) fn line(text: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct Row {
+    stale: bool,
     status: Status,
     record: String,
     end: Option<End>,
     lacked: Option<String>,
 }
 
+/// The least tier of a change whose label is missing or below it, with what it rests on.
+#[derive(Debug, Clone)]
+pub(crate) struct Minimum {
+    pub tier: u8,
+    /// What the change was compared with: for a later train member no published `main`.
+    pub main: String,
+    pub risk: At,
+}
+
+impl Minimum {
+    /// Nothing about the change came up to `tail`, and the risk document is still the one
+    /// judged. That can change without an event. `view` ends where the judgement did.
+    pub(crate) async fn stands(
+        &self,
+        hub: &dyn Hub,
+        view: &mut View,
+        tail: u64,
+    ) -> anyhow::Result<bool> {
+        if view.extend(hub, tail).await? {
+            return Ok(false);
+        }
+        self.risk.verify(hub).await?;
+        Ok(true)
+    }
+}
+
+/// What the review stopped on, as data. The last one counts.
+enum Against {
+    Chain(String),
+    Writers(Vec<String>),
+}
+
 #[derive(Default)]
 pub struct Standing {
+    pub(crate) risk_complete: bool,
+    /// The risk document that the labels are of.
+    pub(crate) risk_at: Option<hgl_ai_kit::hub::Revision>,
+    /// The label that keeps a gate from starting, where its own has begun or passed, or where
+    /// it needs none.
+    pub(crate) waits: Option<String>,
+    /// The forge has not read its labels again since the last news.
+    pub(crate) unread: bool,
     pub(crate) flow: Option<crate::flow::Flow>,
+    pub(crate) minimum: Option<Minimum>,
     join_failed: bool,
     rows: BTreeMap<usize, Row>,
+    /// A tier that is missing or too low, also where another reason has its line.
+    /// Only the local alarm reads it.
+    shortfall: Option<String>,
     /// In the order judged, for a caller that needs every item to hold.
     pub(crate) first: Option<anyhow::Error>,
-    review: Option<Value>,
+    against: Option<Against>,
     /// Who brought the owner's word for the ask, and its thread.
     pub(crate) word: Option<String>,
     /// No override lands this head now, so none is named.
     pub(crate) gone: bool,
+}
+
+/// Classify the original proof before a join-only failure moves to line 9.
+/// A gate wait may mention an older build while its replacement is running.
+fn stale_proof(item: usize, error: &anyhow::Error) -> bool {
+    if error.is::<crate::contract_read::Rejected>() || error.is::<crate::tier::Shortfall>() {
+        return true;
+    }
+    if !matches!(item, 2 | 3) {
+        return false;
+    }
+    let why = error.to_string();
+    why.contains("present visit")
+        || why.contains("not asked for after the designer's read")
+        || why.contains("hub storage time unavailable")
 }
 
 impl Standing {
@@ -253,6 +330,7 @@ impl Standing {
         let e = match checked {
             Ok(v) => {
                 self.rows.entry(item).or_insert(Row {
+                    stale: false,
                     status: Status::Holds,
                     record: "ok".into(),
                     end: None,
@@ -262,9 +340,23 @@ impl Standing {
             }
             Err(e) => e,
         };
+        let stale = stale_proof(item, &e);
+        self.note_shortfall(&e, e.to_string());
+        self.record_error(item, e, stale);
+        None
+    }
+
+    fn note_shortfall(&mut self, e: &anyhow::Error, why: String) {
+        if e.is::<crate::tier::Shortfall>() {
+            self.shortfall.get_or_insert_with(|| line(&why));
+        }
+    }
+
+    fn record_error(&mut self, item: usize, e: anyhow::Error, stale: bool) {
         let unmet = e.downcast_ref::<Unmet>();
         self.gone |= unmet.is_some_and(|u| u.gone);
         let row = Row {
+            stale,
             status: unmet.map_or(Status::Missing, |u| u.status),
             record: line(&if item == 2 && e.is::<Broken>() {
                 format!("the chain of turns breaks at {e}")
@@ -277,9 +369,9 @@ impl Standing {
         if let Some(Broken(at)) = e.downcast_ref()
             && full_head(at)
         {
-            self.review = Some(json!({"breaks_at":at}));
+            self.against = Some(Against::Chain(at.clone()));
         } else if let Some(conflict) = e.downcast_ref::<WriterConflict>() {
-            self.review = Some(json!(conflict));
+            self.against = Some(Against::Writers(conflict.wrote.clone()));
         }
         let item = unmet.and_then(|u| u.item).unwrap_or(item);
         let old = self.rows.get(&item);
@@ -289,7 +381,6 @@ impl Standing {
         if item <= 7 {
             self.first.get_or_insert(e);
         }
-        None
     }
 
     pub(crate) fn apply(&mut self, flow: crate::flow::Flow) {
@@ -316,7 +407,10 @@ impl Standing {
                     .is_some_and(|u| u.status == Status::Fails);
             self.join_failed |= join || veto;
             if join && !land {
-                self.record::<()>(9, Err(on(9, format!("cannot join: {e}"))));
+                let why = format!("cannot join: {e}");
+                self.note_shortfall(e, why.clone());
+                let reason = on(9, why);
+                self.record_error(9, reason, stale_proof(item, e));
             }
         }
         if land {
@@ -358,6 +452,18 @@ impl Standing {
         self.flow.as_ref().is_none_or(|f| f.land(item))
     }
 
+    /// Whether it keeps out what depends on it, as no gate of its own protects that.
+    /// `rules`: the landing rules apply. Without their mark nothing tells what it has to prove.
+    pub(crate) fn blocks_dependants(&self, rules: bool) -> bool {
+        (rules && self.flow.as_ref().is_none_or(|f| f.mark.is_none()))
+            || (!self.needs(5) && !self.holds())
+    }
+
+    /// Whether the item counts for joining a train or for landing.
+    pub(crate) fn heeds(&self, item: usize) -> bool {
+        self.needs(item) || self.flow.as_ref().is_some_and(|f| f.join(item))
+    }
+
     pub(crate) fn can_join(&self) -> bool {
         !self.join_failed
             && (1..=7).all(|i| self.rows.contains_key(&i))
@@ -392,11 +498,20 @@ impl Standing {
 
     fn row(&self, item: usize) -> Row {
         self.rows.get(&item).cloned().unwrap_or(Row {
+            stale: false,
             status: Status::Missing,
             record: "not judged: an earlier prerequisite is unmet".into(),
             end: None,
             lacked: None,
         })
+    }
+
+    pub(crate) fn stale_evidence(&self) -> Option<&str> {
+        self.rows
+            .values()
+            .find(|row| row.status == Status::Missing && row.stale)
+            .map(|row| row.record.as_str())
+            .or(self.shortfall.as_deref())
     }
 
     pub fn holds(&self) -> bool {
@@ -447,6 +562,61 @@ impl Standing {
             .collect()
     }
 
+    /// What was judged of this head, as a value.
+    pub fn judgement(&self, head: &str, main: Option<&str>) -> Judgement {
+        // Only a reason not to join makes a line of its own.
+        let batch = self.rows.get(&9);
+        let batch = Line {
+            status: batch.map_or(judgement::Status::Holds, |row| row.status.into()),
+            needed: Needed {
+                join: true,
+                land: false,
+            },
+            record: batch.map_or("land singly".into(), |row| row.record.clone()),
+            exception: None,
+            needs: Vec::new(),
+        };
+        let wrote = match &self.against {
+            Some(Against::Writers(wrote)) => Some(wrote.clone()),
+            _ => None,
+        };
+        // The contract gives it for this head on the `main` that the status names.
+        let minimum = self.minimum.as_ref();
+        let minimum = minimum.filter(|minimum| main == Some(minimum.main.as_str()));
+        Judgement::new(
+            head.into(),
+            main.map(str::to_owned),
+            wrote,
+            std::array::from_fn(|i| self.judged(i + 1)),
+            batch,
+            self.gone,
+            minimum.map(|minimum| minimum.tier),
+        )
+    }
+
+    /// One of the seven prerequisites.
+    fn judged(&self, item: usize) -> Line {
+        let flow = self.flow.as_ref();
+        let row = self.rows.get(&item);
+        let needs = match &self.against {
+            Some(Against::Chain(at)) if item == 2 => vec![Need::Chain {
+                breaks_at: at.clone(),
+            }],
+            _ => Vec::new(),
+        };
+        Line {
+            status: row.map_or(judgement::Status::Unjudged, |row| row.status.into()),
+            needed: Needed {
+                // Without a flow a member needs everything but its own gate.
+                join: flow.map_or(item != 5, |f| f.join(item)),
+                land: self.needs(item),
+            },
+            record: self.row(item).record,
+            exception: flow.and_then(|f| f.exception(item)),
+            needs,
+        }
+    }
+
     /// `evt.lander.status.v1`, its body.
     pub fn status(
         &self,
@@ -455,98 +625,12 @@ impl Standing {
         units: &[GateUnit],
         place: (usize, usize),
     ) -> Value {
-        let mut asked = format!("asked {} by {}", utc_stamp(ask.asked_at), ask.request);
-        if let Some(word) = &self.word {
-            asked += &line(&format!(", at the owner's word from {word}"));
-        }
-        // The way out (#4306), where it can land this head.
-        if !self.holds() && !self.gone {
-            let (repo, pr, head) = (&ask.repo, ask.pr, &ask.head);
-            let way = format!(
-                ". Past what is unmet: hgl-ai land override merge {repo}#{pr} {head} --reason TEXT"
-            );
-            // The command stays whole. The end of the owner's thread goes first.
-            let room = LINE.saturating_sub(way.len());
-            asked = line(&asked).chars().take(room).collect();
-            asked += &way;
-        }
-        let asked = line(&asked);
-        let rows: Vec<_> = (1..=9)
-            .map(|n| match n {
-                8 => Row {
-                    status: Status::Holds,
-                    record: asked.clone(),
-                    end: None,
-                    lacked: None,
-                },
-                9 if !self.rows.contains_key(&9) => Row {
-                    status: Status::Holds,
-                    record: "land singly".into(),
-                    end: None,
-                    lacked: None,
-                },
-                n => {
-                    let mut row = self.row(n);
-                    if n <= 7
-                        && let Some(why) = self.flow.as_ref().and_then(|f| f.exception(n))
-                    {
-                        row.record = line(&if row.status == Status::Holds {
-                            why
-                        } else {
-                            format!("{why}. {}", row.record)
-                        });
-                    }
-                    row
-                }
-            })
-            .collect();
-        let named = |status| {
-            rows.iter()
-                .zip(NAMES)
-                .filter(|(r, _)| r.status == status)
-                .map(|(_, name)| name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let (fails, missing) = (named(Status::Fails), named(Status::Missing));
-        let (outcome, said) = match (fails.is_empty(), missing.is_empty()) {
-            (false, _) => ("fails", format!("fails: {fails}")),
-            (true, false) => ("not_ready", format!("missing: {missing}")),
-            (true, true) => ("ready", "all hold; land singly".into()),
-        };
-        // Include the result of the review check in the summary once the
-        // pull request is known and the review has actually been judged.
-        let said = match (&rows[0], self.rows.get(&2)) {
-            (first, _) if first.status != Status::Holds => format!("{said} ({})", first.record),
-            (_, Some(review)) if review.status != Status::Holds => {
-                format!("{said} ({})", review.record)
-            }
-            _ => said,
-        };
-        let lines: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| json!({"item":i + 1,"name":NAMES[i],"status":r.status,"record":r.record}))
-            .collect();
-        let mut body = json!({
-            "repo":ask.repo,
-            "pr":ask.pr,
-            "head":ask.head,
-            "main":main,
-            "outcome":outcome,
-            "summary":line(&format!("{}#{} at {}: {said}", ask.repo, ask.pr, &ask.head[..12])),
-            "ready_too":[],
-            "lines":lines,
-            "request":ask.request,
-            "queue":{"place":place.0,"of":place.1}
-        });
-        if !units.is_empty() {
-            body["units"] = json!(units);
-        }
-        if let Some(review) = &self.review {
-            body["review"] = review.clone();
-        }
-        body
+        self.judgement(&ask.head, main).status(&Told {
+            ask,
+            word: self.word.as_deref(),
+            units,
+            place,
+        })
     }
 }
 
@@ -585,6 +669,28 @@ mod tests {
         assert!(standing.train_recheck_pending());
         standing.take::<()>(1, Err(fails(1, "required release list is missing")));
         assert!(!standing.train_recheck_pending());
+    }
+
+    #[test]
+    fn a_minimum_tier_is_told_only_on_the_main_that_it_was_judged_on() -> anyhow::Result<()> {
+        let (ask, staged) = crate::plan::tests::staged_ask()?;
+        let mut standing = Standing::default();
+        let on = |standing: &Standing, main: Option<&str>| {
+            let body = standing.status(&ask, main, &[], (1, 1));
+            assert!(crate::schema::accepts("evt.lander.status.v1", &body));
+            body.get("minimum_tier").cloned()
+        };
+        assert_eq!(on(&standing, Some(&staged.main)), None);
+        standing.minimum = Some(Minimum {
+            tier: 3,
+            main: staged.main.clone(),
+            risk: At::with_closing_issue(),
+        });
+        assert_eq!(on(&standing, Some(&staged.main)), Some(json!(3)));
+        // Of a later train member, or of a `main` that has moved.
+        assert_eq!(on(&standing, Some(&staged.merge)), None);
+        assert_eq!(on(&standing, None), None);
+        Ok(())
     }
 
     /// Each name of the greatest length.

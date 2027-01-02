@@ -1,7 +1,9 @@
 //! The controller's turn for one `note.escalate` (hgl-ai#3642): what the coordinator could
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
-//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way.
+//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way, and so
+//! does the controller's for a failure of main ([`crate::main_failure`]) and for a seat's
+//! place ([`crate::place`]).
 use crate::{
     Env,
     bare::{Bare, stopped},
@@ -21,16 +23,26 @@ use std::io::Write;
 pub const NO_NOTE: &str = "a controller's turn sends no note. End with what you did, or what \
      you could not do and who can: that is the summary of the turn";
 
-/// The longest `text` of note.escalate.v1, in characters.
-const MAX_TEXT: usize = 8192;
+/// The longest `text` of the coordinator's notes to the controller, in characters.
+pub const MAX_TEXT: usize = 8192;
 
-/// The one note of the turn. [`Job::parse`] has checked the seat, its topic and the binding.
-pub fn check(j: &Job) -> Result<()> {
+/// As [`given`], of a note that names a decision. What else it is about is for the caller to
+/// check.
+pub fn sent<'a>(j: &'a Job, kind: &str) -> Result<&'a Value> {
+    let note = given(j, kind)?;
+    ensure!(
+        note["env"]["about"]["step"].as_str().is_some_and(id),
+        "expected the coordinator's {kind} with its decision"
+    );
+    Ok(note)
+}
+
+/// The one note of a controller's turn, where it is the coordinator's `kind` to this seat.
+pub fn given<'a>(j: &'a Job, kind: &str) -> Result<&'a Value> {
     let [item] = j.items() else {
-        anyhow::bail!("expected one escalation")
+        anyhow::bail!("expected one {kind}")
     };
     let env = &item.note["env"];
-    let about = &env["about"];
     let text = item.note["body"]["text"].as_str();
     ensure!(
         j.create.is_none()
@@ -38,16 +50,23 @@ pub fn check(j: &Job) -> Result<()> {
             && item.delivery > 0
             && item.seq > 0
             && env["id"].as_str().is_some_and(id)
-            && env["kind"] == "note.escalate"
+            && env["kind"] == kind
             && env["v"] == 1
             && env["sender"] == "coordinator"
             && env["to"] == j.seat["name"]
             && env.get("to_parts").is_none()
-            && about["repo"] == j.repo()
-            && about["issue"] == j.issue()
-            // The decision, which `coordinator again` names.
-            && about["step"].as_str().is_some_and(id)
             && text.is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= MAX_TEXT),
+        "expected the coordinator's {kind} to this seat, with a text"
+    );
+    Ok(&item.note)
+}
+
+/// The one note of the turn. [`Job::parse`] has checked the seat, its topic and the binding.
+/// `coordinator again` names its decision.
+pub fn check(j: &Job) -> Result<()> {
+    let about = &sent(j, "note.escalate")?["env"]["about"];
+    ensure!(
+        about["repo"] == j.repo() && about["issue"] == j.issue(),
         "a controller's turn takes the coordinator's escalation of its topic's task alone"
     );
     ensure!(
@@ -69,12 +88,19 @@ pub async fn turn(
     if let Some(result) = stopped(j, control, None) {
         return Ok(bare.finish(j, result, None));
     }
-    if let Some(result) = bare.refused(j, control, session(j)).await {
+    // A turn without a topic has no number of a binding, so there is nothing to prepare.
+    if !j.taskless()
+        && let Some(result) = bare.refused(j, control, session(j)).await
+    {
         return Ok(bare.finish(j, result, None));
     }
     let (limits, relay) = (Limits::read(env), control.bridge.is_some());
     let task = if j.owners_words() {
         prompt::said(j, &limits, relay)
+    } else if j.main_failed() {
+        prompt::main_failure(j, &limits, relay)
+    } else if j.placed() {
+        prompt::place(j, &limits, relay)
     } else {
         prompt::escalate(j, &limits, relay)
     };
@@ -83,7 +109,9 @@ pub async fn turn(
     base.state(env, j, &mut result, &run);
     if result["outcome"] == "clean" {
         let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
-        if let Some(why) = crate::said::owes(j, messages) {
+        let words = run.capture.as_ref().and_then(|c| c.summary.as_deref());
+        let owed = crate::said::owes(j, messages);
+        if let Some(why) = owed.or_else(|| crate::main_failure::owes(j, words)) {
             fail(j, &mut result, &why, None);
         }
     }

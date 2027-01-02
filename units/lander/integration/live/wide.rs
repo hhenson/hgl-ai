@@ -91,7 +91,7 @@ async fn start_wide(
 ) -> Result<(Run, Vec<Message>)> {
     let rig = rig(&[files[0]]).await?;
     let clock = ScriptedClock::new(stamp(at));
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
@@ -617,7 +617,7 @@ async fn mixed_fresh_wide_and_release_batch_preserves_order_with_stack_ahead() -
     ];
     let rig = rig_with(&release_files, &[("kit/src/lib.rs", "2\n")]).await?;
     let clock = ScriptedClock::new(stamp("20261218T020000Z"));
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
@@ -945,7 +945,7 @@ async fn contracts_and_release(
     at: &str,
     work: Work,
     figures: &str,
-) -> Result<(Fleet, MemoryHub, Arc<tokio::sync::Notify>, Draft)> {
+) -> Result<(Fleet, MemoryHub, Arc<Idle>, Draft)> {
     let release_files = [
         (
             "units/release/unit.toml",
@@ -957,7 +957,7 @@ async fn contracts_and_release(
     ];
     let rig = rig_with(&release_files, &[("contracts/a.json", "2\n")]).await?;
     let clock = ScriptedClock::new(stamp(at));
-    let idle = Arc::new(tokio::sync::Notify::new());
+    let idle = Arc::new(Idle::default());
     let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));

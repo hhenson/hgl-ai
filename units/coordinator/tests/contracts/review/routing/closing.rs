@@ -1,7 +1,7 @@
 //! One landing or one confirmed closure ends a task, once, for every seat.
 use super::*;
 
-fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
+pub(super) fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
     let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", seq);
     let a = m.env.about.as_mut().unwrap();
     a.repo = Some("demo".into());
@@ -12,20 +12,28 @@ fn landed(seq: u64, issue: Option<u64>, pr: Option<u64>) -> Message {
 }
 
 pub(super) fn issue(seq: u64, kind: &str) -> Message {
+    issue_of(seq, 12, kind)
+}
+
+pub(super) fn issue_of(seq: u64, number: u64, kind: &str) -> Message {
     let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
     m.env.about.as_mut().unwrap().repo = Some("demo".into());
-    m.body = json!({"kind":kind,"number":12});
+    m.body = json!({"kind":kind,"number":number});
     if kind == "issue-closed" {
         m.body["closed_at"] = json!("2026-12-20T09:00:00Z");
     }
     m
 }
 
-fn pull(seq: u64, number: u64, kind: &str) -> Message {
+pub(super) fn pull(seq: u64, number: u64, kind: &str) -> Message {
     let mut m = pr(seq, "merged", HEAD, None);
     m.env.about.as_mut().unwrap().pr = Some(number);
-    if kind == "pull-request-closed" {
-        m.body = json!({"kind":kind,"closed_at":"2026-12-20T09:00:00Z"});
+    match kind {
+        "pull-request-closed" => {
+            m.body = json!({"kind":kind,"closed_at":"2026-12-20T09:00:00Z"});
+        }
+        "pull-request-opened" => m.body = json!({"kind":kind}),
+        _ => (),
     }
     m
 }
@@ -100,8 +108,7 @@ fn sorted(seats: &[Value]) -> Vec<String> {
 }
 
 async fn ended(ctx: &Ctx) -> bool {
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let row = &pool.unwrap().value["row"];
+    let row = row::saved(ctx).await;
     assert_eq!(row["task"], json!({"repo":"demo","issue":12}));
     row["work"]["ended"] == true
 }
@@ -169,9 +176,7 @@ impl Notes for Away {
 async fn a_cut_after_any_write_of_the_end_repeats_no_note() {
     let notes = own().len();
     // The end itself, its decision, then one record for each note.
-    let mut cuts: Vec<_> = (0..=notes + 1)
-        .map(|n| ("doc.coordinator.pool", n))
-        .collect();
+    let mut cuts: Vec<_> = (0..=notes + 1).map(|n| (POOL, n)).collect();
     cuts.push(("evt.coordinator.decision", 0));
     cuts.extend((0..notes).map(|n| ("note", n)));
     for (point, after) in cuts {
@@ -189,7 +194,7 @@ async fn a_cut_after_any_write_of_the_end_repeats_no_note() {
         // From the first save on, the task holds nothing.
         assert_eq!(
             ended(&ctx).await,
-            (point, after) != ("doc.coordinator.pool", 0),
+            (point, after) != (POOL, 0),
             "{point} {after}"
         );
         play(&ctx, &m).await;
@@ -239,9 +244,9 @@ async fn close_by_word(ctx: &Ctx, id: &str) -> hgl_ai_kit::way::WayOutcome {
 async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
     for cut in [
         None,
-        Some(("doc.coordinator.pool", 0)),
-        Some(("doc.coordinator.pool", 1)),
-        Some(("doc.coordinator.pool", 2)),
+        Some((POOL, 0)),
+        Some((POOL, 1)),
+        Some((POOL, 2)),
         Some(("evt.coordinator.decision", 0)),
         Some(("evt.coordinator.decision", 1)),
     ] {
@@ -524,7 +529,7 @@ async fn a_seat_bound_after_the_end_is_told_and_a_reopening_waits_for_it() {
         assert!(told(&p, "note.landed").contains(&key(&s)));
     }
     assert_eq!(told(&p, "note.landed").len(), 3);
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     let opened = issue(30, "issue-opened");
     assert!(matches!(
         service().handle(&ctx, &opened).await,
@@ -1027,8 +1032,48 @@ async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
     let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
     play(&ctx, &due).await;
     assert_eq!(all(&p, "req.bridge.bind").len(), 1);
-    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
-    let end = &pool.unwrap().value["row"]["closing"]["end"];
+    let row = row::saved(&ctx).await;
+    let end = &row["closing"]["end"];
     assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+#[tokio::test]
+async fn interrupted_reopen_does_not_repeat_completed_unrelated_ranges() {
+    use super::altered::{Altered, counted};
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+    let opened = issue(30, "issue-opened");
+    let range = hgl_ai_coordinator::Tuning::default().history_reads as u64;
+    let mut other = issue(0, "issue-opened");
+    other.body["number"] = json!(99);
+    other.env.about.as_mut().unwrap().issue = Some(99);
+    for n in 0..(30 + 3 * range) {
+        other.env.id = format!("other-{n}");
+        if n % 2 == 0 {
+            let mut skipped = event("rules/evt.rules.changed.v1.examples/ok/set", 0);
+            skipped.env.id = other.env.id.clone();
+            inject(&p, &mut skipped);
+        } else {
+            inject(&p, &mut other);
+        }
+    }
+    let mut cut = ctx.clone();
+    cut.hub = Arc::new(Altered {
+        interrupt_after: Some(other.place.seq - 1),
+        ..Altered::new(&ctx)
+    });
+    let result = service().handle(&cut, &opened).await;
+    assert!(matches!(result, Handled::Stuck(_)), "{result:?}");
+    let (restart, calls) = counted(&ctx);
+    play(&restart, &opened).await;
+    assert!(!ended(&ctx).await);
+    let calls = calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|c| c.starts_with("event_next evt.forge.issue,"))
+        .count();
+    assert!(reads <= range as usize + 1, "{reads} reads after restart");
 }

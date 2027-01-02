@@ -18,6 +18,11 @@
     },
     "used": {"type": "integer", "minimum": 0},
     "waiting": {"type": "integer", "minimum": 0},
+    "oldest_author_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "Added (hgl-ai#8310). Since when, in UTC, the oldest queued build of an author waits on this host. Absent: none waits, or the builder does not report it."
+    },
     "owner": {
       "type": "integer",
       "description": "The epoch of the builder's start that wrote it. A former start writes it no more."

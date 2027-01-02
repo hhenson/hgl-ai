@@ -18,7 +18,14 @@ fn main() -> anyhow::Result<()> {
         cfg!(all(target_arch = "x86_64", target_env = "msvc")),
         "builder requires Windows x64 MSVC"
     );
+    hgl_ai_kit::log::init("warn");
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, action] = args.as_slice()
+        && command == "builder"
+        && action == "prepare-rollback"
+    {
+        return prepared::hub::prepare_rollback();
+    }
     if let [command, action, options @ ..] = args.as_slice()
         && command == "builder"
         && action == "serve"
@@ -49,7 +56,7 @@ fn main() -> anyhow::Result<()> {
         std::fs::File::create_new(version)?.write_all(value.as_bytes())?;
         return Ok(());
     }
-    if let [command, root, source, id, head, repo, unit, jobs] = args.as_slice()
+    if let [command, root, source, id, head, repo, unit, jobs, drain] = args.as_slice()
         && command == "__fetch-owner"
     {
         let name = |s: &std::ffi::OsString| {
@@ -58,13 +65,19 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("invalid name"))
         };
         let jobs = name(jobs)?.parse::<std::num::NonZeroU32>()?;
+        let drain = name(drain)?.parse()?;
         return prepared::own(
             Path::new(root),
             source,
             id,
             head,
             true,
-            Some((&name(repo)?, &name(unit)?, jobs.get() as usize)),
+            Some(prepared::HubRun {
+                repo: &name(repo)?,
+                unit: &name(unit)?,
+                step_jobs: jobs.get() as usize,
+                drain,
+            }),
         );
     }
     if let [command, tree, source, head] = args.as_slice()
@@ -85,7 +98,7 @@ fn main() -> anyhow::Result<()> {
             None,
         );
     }
-    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve [--service] | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
+    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder prepare-rollback | builder serve [--service] | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
     if let [command, tree, name, jobs] = args.as_slice()
         && command == "__prepared-step"
     {
