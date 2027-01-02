@@ -2,8 +2,8 @@
 //! cut models a disconnect, so delegate everything except one chosen call.
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, Time, hub::Result,
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, KeyPart, Message, Place, Revision,
+    Revisions, Seat, SendReceipt, Time, hub::Result,
 };
 use hgl_ai_state::Projector;
 use serde_json::Value;
@@ -101,6 +101,29 @@ impl RejectOnce {
         {
             log.lock().unwrap().push(format!("{who}: saved"));
         }
+    }
+
+    fn told_answer(&self, body: &Value) {
+        if let Some((name, log, of)) = &*self.answers.lock().unwrap() {
+            let checks = body["value"]["checks"].as_array().into_iter().flatten();
+            let picture = checks.filter(|check| check["name"] == "picture");
+            let told =
+                picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
+            let mut log = log.lock().unwrap();
+            log.push(format!("folds {}", of.folds()));
+            log.extend(told);
+        }
+    }
+
+    fn check_list(&self, prefix: &str) -> Result<()> {
+        self.reads.lock().unwrap().push(format!("list:{prefix}"));
+        if self.check(&format!("listing timeout:{prefix}")).is_err() {
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "opening the listing timed out".into(),
+            });
+        }
+        self.check(prefix)
     }
 
     pub fn hold_consumer(&self, durable: &str) -> Arc<Held> {
@@ -270,16 +293,12 @@ impl Hub for RejectOnce {
         self.hub.pass(request, host).await
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        if let Some((name, log, of)) = &*self.answers.lock().unwrap() {
-            let checks = body["value"]["checks"].as_array().into_iter().flatten();
-            let picture = checks.filter(|check| check["name"] == "picture");
-            let told =
-                picture.map(|check| format!("{name}: {}", check["detail"].as_str().unwrap()));
-            let mut log = log.lock().unwrap();
-            log.push(format!("folds {}", of.folds()));
-            log.extend(told);
-        }
+        self.told_answer(&body);
         self.hub.answer(request, body).await
+    }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.told_answer(&body);
+        self.hub.answer_once(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.wait(&self.consumer, durable).await;
@@ -371,14 +390,175 @@ impl Hub for RejectOnce {
         Ok(futures::stream::select(changes, failure).boxed())
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.reads.lock().unwrap().push(format!("list:{prefix}"));
-        if self.check(&format!("listing timeout:{prefix}")).is_err() {
-            return Err(HubError::Unreachable {
-                url: "memory".into(),
-                reason: "opening the listing timed out".into(),
-            });
-        }
-        self.check(prefix)?;
+        self.check_list(prefix)?;
         self.hub.doc_keys(prefix).await
+    }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.check_list(prefix)?;
+        self.hub.doc_keys_from(prefix, from).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Reply, hub::memory::MemoryHub};
+    use serde_json::json;
+
+    struct PagedSpy {
+        hub: Arc<dyn Hub>,
+        part: KeyPart,
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for PagedSpy {
+        fn identity(&self) -> &str {
+            self.hub.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.hub.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.hub.clock()
+        }
+        async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+            self.hub.publish(event).await
+        }
+        async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+            self.hub.send_note(seat, note).await
+        }
+        async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+            self.hub.send_note_to(seat, note).await
+        }
+        async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+            self.hub.request(request, until).await
+        }
+        async fn requests(&self, unit: &str) -> Result<Deliveries> {
+            self.hub.requests(unit).await
+        }
+        async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+            self.hub.pass(request, host).await
+        }
+        async fn answer(&self, _request: &Message, _body: Value) -> Result<()> {
+            Err(HubError::Invalid(
+                "answer called instead of answer_once".into(),
+            ))
+        }
+        async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+            self.hub.answer_once(request, body).await
+        }
+        async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+            self.hub.consume(durable, filters).await
+        }
+        async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+            self.hub.fetch(id).await
+        }
+        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+            self.hub.settled(identity, durable, place).await
+        }
+        async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+            self.hub.doc_get(name).await
+        }
+        async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+            self.hub.doc_get_at(name, revision).await
+        }
+        async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+            self.hub.doc_create(name, value).await
+        }
+        async fn doc_update(
+            &self,
+            name: &str,
+            value: Value,
+            revision: Revision,
+        ) -> Result<Revision> {
+            self.hub.doc_update(name, value, revision).await
+        }
+        async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+            self.hub.doc_watch(name).await
+        }
+        async fn doc_keys(&self, _prefix: &str) -> Result<Vec<String>> {
+            Err(HubError::Invalid(
+                "doc_keys called instead of doc_keys_from".into(),
+            ))
+        }
+        async fn doc_keys_from(&self, _prefix: &str, _from: Option<&str>) -> Result<KeyPart> {
+            Ok(self.part.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_once_forwards_doc_keys_from_and_answer_once_with_hooks() {
+        let (bus, clock) = MemoryHub::scripted();
+        bus.only("req.state.>", &["asker"]);
+        let asker = bus.connect("asker");
+        let expected = KeyPart {
+            names: vec!["doc.state.event.00000000000000000002".into()],
+            next: Some("doc.state.event.00000000000000000003".into()),
+        };
+        let hub = RejectOnce::new(Arc::new(PagedSpy {
+            hub: Arc::new(bus.connect("state")),
+            part: expected.clone(),
+        }));
+
+        hub.arm("listing timeout:doc.state.event.");
+        assert!(matches!(
+            hub.doc_keys_from("doc.state.event.", None).await,
+            Err(HubError::Unreachable { .. })
+        ));
+        hub.arm("doc.state.event.");
+        assert!(matches!(
+            hub.doc_keys_from("doc.state.event.", None).await,
+            Err(HubError::Invalid(_))
+        ));
+        let part = hub
+            .doc_keys_from(
+                "doc.state.event.",
+                Some("doc.state.event.00000000000000000002"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(part, expected);
+        assert_eq!(
+            hub.take_reads(),
+            vec![
+                "list:doc.state.event.",
+                "list:doc.state.event.",
+                "list:doc.state.event.",
+            ]
+        );
+
+        let answers = Log::default();
+        hub.tell_answers("writer", answers.clone(), Projector::default());
+        let mut requests = hub.requests("state").await.unwrap();
+        let id = "health-1";
+        let first = Reply::value(json!({
+            "checks": [{"name": "picture", "detail": "ready"}]
+        }))
+        .body(id);
+        let second = Reply::value(json!({
+            "checks": [{"name": "picture", "detail": "later"}]
+        }))
+        .body(id);
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let (answer, delivery) = tokio::try_join!(
+            asker.request(Draft::new("req.state.health", json!({})).id(id), until),
+            async {
+                let delivery = requests.next().await.unwrap()?;
+                let req = delivery.message.as_ref().unwrap();
+                hub.answer_once(req, first.clone()).await?;
+                hub.answer_once(req, second).await?;
+                Ok(delivery)
+            }
+        )
+        .unwrap();
+        delivery.ack().await.unwrap();
+        match answer {
+            Answer::Reply(reply) => assert_eq!(reply.body, first),
+            other => panic!("expected reply, got {other:?}"),
+        }
+        assert_eq!(
+            *answers.lock().unwrap(),
+            vec!["folds 0", "writer: ready", "folds 0", "writer: later",]
+        );
     }
 }

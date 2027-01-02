@@ -508,14 +508,23 @@ impl<'a> History<'a> {
     /// The hub lists names without values. The mark is read after that: a key that went
     /// before or during the listing is in a part that it names.
     pub async fn list(hub: &'a dyn Hub, reading: &'a Reading) -> Result<Self> {
-        let keys = match hub.doc_keys(INDEX).await {
-            Err(HubError::Unreachable { .. }) => hub.doc_keys(INDEX).await?,
-            result => result?,
-        };
         let mut index = Vec::new();
-        for key in keys {
-            if key != WRITER && key != MARK {
-                index.push(key.rsplit('.').next().unwrap().parse()?);
+        let mut from = None;
+        loop {
+            let part = match hub.doc_keys_from(INDEX, from.as_deref()).await {
+                Err(HubError::Unreachable { .. }) => {
+                    hub.doc_keys_from(INDEX, from.as_deref()).await?
+                }
+                result => result?,
+            };
+            for key in part.names {
+                if key != WRITER && key != MARK {
+                    index.push(key.rsplit('.').next().unwrap().parse()?);
+                }
+            }
+            from = part.next;
+            if from.is_none() {
+                break;
             }
         }
         index.sort_unstable();
@@ -930,5 +939,238 @@ mod tests {
         assert_eq!(Moved::of(&doc).unwrap(), Some(event(7)));
         doc.value["pending"] = json!(true);
         assert_eq!(Moved::of(&doc).unwrap(), None);
+    }
+
+    struct PagedHub {
+        hub: Arc<dyn Hub>,
+        page: usize,
+        calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        empty_cursor: Option<String>,
+        unreachable_on: std::sync::Mutex<VecDeque<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for PagedHub {
+        fn identity(&self) -> &str {
+            self.hub.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.hub.host()
+        }
+        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+            self.hub.clock()
+        }
+        async fn publish(
+            &self,
+            event: hgl_ai_kit::Draft,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+            self.hub.publish(event).await
+        }
+        async fn send_note(
+            &self,
+            seat: &str,
+            note: hgl_ai_kit::Draft,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+            self.hub.send_note(seat, note).await
+        }
+        async fn send_note_to(
+            &self,
+            seat: &hgl_ai_kit::Seat,
+            note: hgl_ai_kit::Draft,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+            self.hub.send_note_to(seat, note).await
+        }
+        async fn request(
+            &self,
+            request: hgl_ai_kit::Draft,
+            until: hgl_ai_kit::Time,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
+            self.hub.request(request, until).await
+        }
+        async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+            self.hub.requests(unit).await
+        }
+        async fn pass(
+            &self,
+            request: &Message,
+            host: &str,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+            self.hub.pass(request, host).await
+        }
+        async fn answer(&self, request: &Message, body: Value) -> hgl_ai_kit::hub::Result<()> {
+            self.hub.answer(request, body).await
+        }
+        async fn consume(
+            &self,
+            durable: &str,
+            filters: &[String],
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+            self.hub.consume(durable, filters).await
+        }
+        async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
+            self.hub.fetch(id).await
+        }
+        async fn settled(
+            &self,
+            identity: &str,
+            durable: &str,
+            place: &hgl_ai_kit::Place,
+        ) -> hgl_ai_kit::hub::Result<bool> {
+            self.hub.settled(identity, durable, place).await
+        }
+        async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<Doc>> {
+            self.hub.doc_get(name).await
+        }
+        async fn doc_get_at(
+            &self,
+            name: &str,
+            revision: hgl_ai_kit::Revision,
+        ) -> hgl_ai_kit::hub::Result<Option<Doc>> {
+            self.hub.doc_get_at(name, revision).await
+        }
+        async fn doc_create(
+            &self,
+            name: &str,
+            value: Value,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+            self.hub.doc_create(name, value).await
+        }
+        async fn doc_update(
+            &self,
+            name: &str,
+            value: Value,
+            revision: hgl_ai_kit::Revision,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+            self.hub.doc_update(name, value, revision).await
+        }
+        async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+            self.hub.doc_watch(name).await
+        }
+        async fn doc_keys(&self, _prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+            Err(HubError::Invalid("doc_keys must not be called".into()))
+        }
+        async fn doc_keys_from(
+            &self,
+            prefix: &str,
+            from: Option<&str>,
+        ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::KeyPart> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prefix.into(), from.map(str::to_owned)));
+            if self
+                .unreachable_on
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(false)
+            {
+                return Err(HubError::Unreachable {
+                    url: "memory".into(),
+                    reason: "listing page timed out".into(),
+                });
+            }
+            let mut keys = self.hub.doc_keys(prefix).await?;
+            keys.retain(|name| from.is_none_or(|from| name.as_str() >= from));
+            if let Some(cursor) = &self.empty_cursor
+                && from == Some(cursor.as_str())
+            {
+                return Ok(hgl_ai_kit::KeyPart {
+                    names: Vec::new(),
+                    next: keys.into_iter().next(),
+                });
+            }
+            let next = if keys.len() > self.page {
+                let first_rest = keys.split_off(self.page).into_iter().next().unwrap();
+                let cursor = self
+                    .empty_cursor
+                    .as_ref()
+                    .filter(|c| {
+                        keys.last().is_some_and(|last| last.as_str() < c.as_str())
+                            && c.as_str() < first_rest.as_str()
+                    })
+                    .cloned()
+                    .unwrap_or(first_rest);
+                Some(cursor)
+            } else {
+                None
+            };
+            Ok(hgl_ai_kit::KeyPart { names: keys, next })
+        }
+    }
+
+    #[tokio::test]
+    async fn history_list_pages_index_and_retries_unreachable_per_page() {
+        let (bus, _) = MemoryHub::scripted();
+        let inner = Arc::new(bus.connect("state"));
+        let (doc, row) = part("0.1", &[event(1)]).unwrap();
+        inner.doc_create(&row.key(), doc).await.unwrap();
+        inner
+            .doc_create(MARK, mark(vec![row], Vec::new(), Vec::new()).unwrap())
+            .await
+            .unwrap();
+        inner.doc_create(WRITER, json!({"epoch": 1})).await.unwrap();
+        for place in [2, 3, 5, 8, 10] {
+            let value = json!({"message": event(place).message});
+            inner.doc_create(&entry_key(place), value).await.unwrap();
+        }
+
+        // 7 keys total under INDEX (places 2, 3, 5, 8, 10 plus MARK and WRITER),
+        // paged 2 at a time:
+        // call 1 (from=None) -> Unreachable, retried as call 2 (from=None) -> [2, 3], next=4
+        // call 3 (from=4) -> empty intermediate page, next=5
+        // call 4 (from=5) -> [5, 8], next=10
+        // call 5 (from=10) -> Unreachable, retried as call 6 (from=10) -> [10, MARK], next=WRITER
+        // call 7 (from=WRITER) -> [WRITER], next=None
+        let paged = PagedHub {
+            hub: inner.clone(),
+            page: 2,
+            calls: std::sync::Mutex::default(),
+            empty_cursor: Some(entry_key(4)),
+            unreachable_on: std::sync::Mutex::new(VecDeque::from([
+                true, false, false, false, true, false, false,
+            ])),
+        };
+        let reading = Reading::default();
+        let past = History::list(&paged, &reading).await.unwrap();
+        let read: Vec<_> = past
+            .read(0..u64::MAX, "read")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.msg.place.seq)
+            .collect();
+        assert_eq!(read, vec![1, 2, 3, 5, 8, 10]);
+        assert_eq!(past.last(), Some(10));
+        assert_eq!(
+            *paged.calls.lock().unwrap(),
+            vec![
+                (INDEX.into(), None),
+                (INDEX.into(), None),
+                (INDEX.into(), Some(entry_key(4))),
+                (INDEX.into(), Some(entry_key(5))),
+                (INDEX.into(), Some(entry_key(10))),
+                (INDEX.into(), Some(entry_key(10))),
+                (INDEX.into(), Some(WRITER.into())),
+            ]
+        );
+
+        // Two consecutive unreachable errors on the same page fail rather than looping.
+        let failing = PagedHub {
+            hub: inner,
+            page: 2,
+            calls: std::sync::Mutex::default(),
+            empty_cursor: None,
+            unreachable_on: std::sync::Mutex::new(VecDeque::from([false, true, true])),
+        };
+        assert!(History::list(&failing, &reading).await.is_err());
+        assert_eq!(
+            *failing.calls.lock().unwrap(),
+            vec![
+                (INDEX.into(), None),
+                (INDEX.into(), Some(entry_key(5))),
+                (INDEX.into(), Some(entry_key(5))),
+            ]
+        );
     }
 }
