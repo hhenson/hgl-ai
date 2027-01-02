@@ -625,8 +625,8 @@ sequenceDiagram
   they are rolled one at a time.
 - Deploy rolls what runs: services and commands, but for **install**, **integration**,
   **console** and **release**, which a person renews. A change to **contracts**, the **kit**
-  or a library has nothing to roll. Its gate builds and tests the units that use it, and
-  rolls none of them. It reaches a host inside the next unit built with it, so by a landing
+  or a library has nothing to roll. Its gate builds and tests the units that use it, also
+  through another library, and rolls none of them. It reaches a host inside the next unit built with it, so by a landing
   of that unit, which is built with the kit and the libraries of its own commit (V4).
   [What a landing cannot roll out](#what-a-landing-cannot-roll-out) lists each such step.
 - A version that stops providing a contract is rolled only when no installed version of

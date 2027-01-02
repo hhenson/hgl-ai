@@ -360,7 +360,7 @@ async fn replaced_under_a_proven_reply(seat: &str, task: Value) {
     h.state("waiting", None).await;
     assert!(!taken(&h, &place));
     assert_eq!(ids(&h.record().await), json!(["ask-a"]));
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -489,7 +489,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
             })
             .await;
         assert_eq!(stated(&h, "of-a"), "ask-a", "{case}");
-        assert!(h.roles.runs().len() <= 1, "{case}");
+        assert!(h.ran() <= 1, "{case}");
         running.stop().await.unwrap();
         h.check();
     }

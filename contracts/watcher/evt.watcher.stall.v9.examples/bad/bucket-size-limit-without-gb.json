@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "stall-bucket-size-5f0c92ab71de",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20270101T080005Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "bucket_size",
+    "unit": "state",
+    "keys": 2021160,
+    "messages": 3644494,
+    "bytes": 41500000000,
+    "since": "20270101T080000Z",
+    "limit": {
+      "name": "bucket_gb"
+    }
+  }
+}

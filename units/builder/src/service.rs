@@ -76,6 +76,7 @@ mod landing;
 pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
+mod programs;
 pub(crate) use crate::waits::follow_waits;
 #[cfg(test)]
 pub(crate) use owner::replace;
@@ -125,7 +126,7 @@ impl Builder {
                 "evt.forge.issue",
                 "evt.forge.pr",
             ])
-            .read_only(&["artifact", "log"])
+            .read_only(&["artifact", "log", "program"])
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
             .ways(&[
@@ -285,7 +286,7 @@ impl Unit for Builder {
 fn deferred_request(m: &Message) -> bool {
     matches!(
         m.env.kind.as_str(),
-        "req.builder.artifact" | "req.builder.gate"
+        "req.builder.artifact" | "req.builder.gate" | "req.builder.program"
     ) || (m.env.kind == "req.builder.run" && m.env.v == 4)
 }
 
@@ -340,6 +341,8 @@ pub struct Worker {
     cleanup_warnings: Arc<Mutex<[Option<String>; 3]>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
+    /// The programs of landed main that the turns of authors run.
+    programs: Arc<programs::Programs>,
     beside: Arc<beside::Known>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
     signs: Arc<tokio::sync::Mutex<alive::Signs>>,
@@ -388,6 +391,7 @@ impl Worker {
             );
         Self {
             live: Arc::new(crate::live::Live::new(&lane.cfg.root)),
+            programs: Arc::new(programs::Programs::new(lane.clone())),
             beside: Default::default(),
             finished: Default::default(),
             shows: Default::default(),
@@ -751,6 +755,10 @@ impl Worker {
                 Some(gone) => Ok(gone),
                 None => self.read(h.as_ref(), m).await,
             },
+            "req.builder.program" => match self.replies.taken(h.as_ref(), m) {
+                Some(gone) => Ok(gone),
+                None => self.read_program(h.as_ref(), m).await,
+            },
             _ => bail!("unknown request"),
         }
     }
@@ -826,6 +834,7 @@ impl Worker {
                     self.retry_landing.notify_one();
                 }
             }
+            self.landed_programs(repo);
         } else if landing::is_end_decision(m) {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;

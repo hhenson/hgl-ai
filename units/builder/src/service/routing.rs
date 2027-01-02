@@ -1044,7 +1044,7 @@ impl Worker {
         self.check_identity(h)?;
         if matches!(
             m.env.kind.as_str(),
-            "req.builder.release-pack" | "req.builder.gate"
+            "req.builder.release-pack" | "req.builder.gate" | "req.builder.program"
         ) {
             return Ok(m.env.host.clone());
         }
