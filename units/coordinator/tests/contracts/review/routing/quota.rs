@@ -26,7 +26,7 @@ pub(super) async fn add_account(p: &Player, ctx: &Ctx, like: &str, name: &str) {
     usage.doc_create(&key, reading).await.unwrap();
 }
 
-pub(super) async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
+pub(in crate::review::routing) async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
     for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
         let doc = ctx.hub.doc_get(&key).await.unwrap().unwrap();
         if doc.value["login"] == login {

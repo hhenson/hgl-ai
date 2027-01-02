@@ -420,6 +420,7 @@ pub(super) async fn start(
         opts.file.clone(),
         &state.repositories,
         &shown,
+        opts.played_command.clone(),
     );
     let claims = claims::Claims::new(&opts, &shown, listed);
     let held = claims.shown();

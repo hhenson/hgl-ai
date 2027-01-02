@@ -413,39 +413,45 @@ impl Service {
             hub: self.hub.clone(),
         };
         let waits = keep::Waits::read(self.host_file.clone());
-        let requests = match self.addressed_only {
-            true => self.hub.addressed_requests(&self.unit),
-            false => self.hub.requests(&self.unit),
-        };
-        let requests = ack_wait::of(waits.ack_wait, requests).await?;
+        let timing = self.hub.kit_timing();
         let standby = self.standby.take();
         let standby = standby.map(|open| standby::Standby::new(open, self.host_file.clone()));
         let standby = standby.filter(|s| !s.is_open());
-        let requests = match &standby {
-            Some(standby) => standby.requests(&self.unit, requests),
-            None => requests,
-        };
         let former = Former::default();
-        let messages = match (&standby, self.filters.is_empty()) {
-            (_, true) => futures::stream::pending().boxed(),
-            // Opened on the runner's pull, which `former` covers too.
-            (Some(standby), false) => {
-                let (hub, unit) = (self.hub.clone(), self.unit.clone());
-                let (filters, start) = (self.filters.clone(), self.start_back.clone());
-                standby.messages(async move {
-                    hub.consume_with_start(&unit, &filters, start.as_ref())
-                        .await
-                })
-            }
-            (None, false) => {
-                let opened = self.hub.consume_with_start(
-                    &self.unit,
-                    &self.filters,
-                    self.start_back.as_ref(),
-                );
-                former.of(opened).await?
-            }
-        };
+        let (requests, messages) = settings::SERVICE_TIMING
+            .scope(timing.clone(), async {
+                let requests = match self.addressed_only {
+                    true => self.hub.addressed_requests(&self.unit),
+                    false => self.hub.requests(&self.unit),
+                };
+                let requests = ack_wait::of(waits.ack_wait, requests).await?;
+                let requests = match &standby {
+                    Some(standby) => standby.requests(&self.unit, requests),
+                    None => requests,
+                };
+                let messages = match (&standby, self.filters.is_empty()) {
+                    (_, true) => futures::stream::pending().boxed(),
+                    // Opened on the runner's pull, which `former` and the timing cover too.
+                    (Some(standby), false) => {
+                        let (hub, unit) = (self.hub.clone(), self.unit.clone());
+                        let (filters, start) = (self.filters.clone(), self.start_back.clone());
+                        standby.messages(async move {
+                            hub.consume_with_start(&unit, &filters, start.as_ref())
+                                .await
+                        })
+                    }
+                    (None, false) => {
+                        let opened = self.hub.consume_with_start(
+                            &self.unit,
+                            &self.filters,
+                            self.start_back.as_ref(),
+                        );
+                        former.of(opened).await?
+                    }
+                };
+                Ok::<_, HubError>((requests, messages))
+            })
+            .await?;
         let boot_id = self.boot_id.clone();
         let boot_id = boot_id.or_else(|| self.boot.is_none().then(way::boot_id)?);
         let boot = self
@@ -479,11 +485,21 @@ impl Service {
         let clock = hub.clock();
         let now = clock.now();
         let file = self.host_file.clone();
-        let stop_for = stopping::StopFor::new(file.clone());
+        let stop_for = stopping::StopFor::new(file.clone(), timing.clone());
         let bucket = bucket::Bucket::new(&self.unit, hub.clone(), file.clone(), status.clone());
-        let ready = self.notify.map(|to| ready::Ready::new(to, file, now));
+        let ready = self
+            .notify
+            .map(|to| ready::Ready::with_timing(to, file, now, timing.clone()));
         let not_ready = ready.as_ref().map(|r| r.trouble.clone());
-        let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
+        let beats = alive::start(
+            &self.unit,
+            &up,
+            hub.clone(),
+            self.host_file,
+            trouble.clone(),
+            timing.clone(),
+        );
+        let host = up.host.clone();
         let unit = Arc::new(unit);
         let telling = ready.map(|ready| Telling {
             ctx: ctx.clone(),
@@ -509,11 +525,18 @@ impl Service {
             not_ready,
             former: former.clone(),
             stop_for: stop_for.clone(),
+            timing: timing.clone(),
             standby,
             open_files,
             bucket: Arc::new(std::sync::Mutex::new(bucket)),
         };
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(settings::SERVICE_TIMING.scope(timing.clone(), async move {
+            #[cfg(windows)]
+            let _windows_timing = timing.for_windows_jobs();
+            let mut rules = tokio::task::JoinSet::new();
+            if let Some(host) = host {
+                rules.spawn(async move { timing.follow(hub.as_ref(), &host).await });
+            }
             // A dropped sender is no stop.
             let sent = async |by: oneshot::Receiver<()>| {
                 if by.await.is_err() {
@@ -562,7 +585,7 @@ impl Service {
                 beats.end().await;
             }
             ended
-        });
+        }));
         Ok(Running {
             filters,
             status: rx,
@@ -588,6 +611,11 @@ pub struct Running {
 }
 
 impl Running {
+    #[cfg(test)]
+    pub(crate) fn stop_seconds(&self) -> u64 {
+        self.stop_for.now().0
+    }
+
     /// The subjects the service consumes.
     pub fn filters(&self) -> &[String] {
         &self.filters
@@ -864,6 +892,7 @@ struct Runner<U> {
     /// What a former process of the unit still holds.
     former: Former,
     stop_for: stopping::StopFor,
+    timing: settings::Timing,
     /// It started as a standby.
     standby: Option<standby::Standby>,
     open_files: open_files::OpenFiles,
@@ -1131,6 +1160,7 @@ impl<U: Unit> Runner<U> {
                 not_ready: self.not_ready.clone(),
                 former: self.former.clone(),
                 stop_for: self.stop_for.clone(),
+                timing: self.timing.clone(),
                 standby: self.standby.clone(),
                 open_files: self.open_files.clone(),
                 bucket: self.bucket.clone(),
@@ -1966,6 +1996,9 @@ impl<U: Unit> Runner<U> {
         checks.extend(self.alive.check());
         checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks.extend(self.stop_for.check());
+        if let Some(why) = self.timing.refusal() {
+            checks.push(Check::warn("kit_rules", why, "mend the kit timing rules"));
+        }
         checks.extend(self.open_files.check());
         let mut bucket = (self.bucket.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         checks.push(bucket.check());

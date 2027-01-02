@@ -42,7 +42,7 @@ impl Waits {
             every.secs
         };
         Self {
-            ack_wait: Duration::from_secs(secs(ack_wait.least(LEAST_ACK_WAIT))),
+            ack_wait: Duration::from_secs(secs(ack_wait.at_least(LEAST_ACK_WAIT))),
             retry: chrono::Duration::from_std(Duration::from_secs(secs(retry)))
                 .expect("seconds of a setting"),
         }

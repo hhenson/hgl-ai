@@ -903,9 +903,9 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
 }
 
 /// A scripted clock that tells how long each wait is, once it is armed.
-struct Waits {
-    clock: hgl_ai_kit::clock::ScriptedClock,
-    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+pub(super) struct Waits {
+    pub(super) clock: hgl_ai_kit::clock::ScriptedClock,
+    pub(super) armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
 }
 
 #[async_trait]
@@ -948,7 +948,7 @@ impl Looks {
         let script = crate::lane::scripted::Script::default();
         script.tree.lock().unwrap().list = Some(json!([]));
         let file = root.path().join("host.toml");
-        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nrules_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
         std::fs::write(&file, others).unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
             "root":root.path(),"tree":"unused","checks":"unused",
