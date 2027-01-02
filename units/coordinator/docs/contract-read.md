@@ -67,6 +67,10 @@ due. The request asks the designer to begin with `could not read` (or `cannot
 read`) where that is so. The names of the runtime and the role can stand before it.
 Any other `blocked` asks for edits.
 
+One task, designer turn and reason give one escalation, whatever rules revision
+reads them. A task with a hold label gets no new one until another designer turn
+ends. If the refusal still stands when the hold goes, it is told once more.
+
 The edits go to the author as findings do (#6151, ["Send-backs"](sendbacks.md#send-backs)), with the rule
 `contract-read`, or `receipt-findings` where review findings or an architect's
 objection go with them. If a send-back for this head was out before the designer's

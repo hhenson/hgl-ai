@@ -136,6 +136,9 @@ pub(super) struct Routing {
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read: Option<Box<contract_read::Read>>,
+    // Whether a hold label kept back its escalation at the last look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_label_hold: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architect_rounds: Option<Box<sendback::ArchitectRounds>>,
     // The review request whose turn ran out of allowance or failed, until one
@@ -228,6 +231,7 @@ impl Row {
             unbound: None,
             land: None,
             read: None,
+            read_label_hold: _,
             architect_rounds: _,
             quota: None,
             pass: None,
@@ -531,6 +535,7 @@ impl Intent {
             recipient,
             reason,
             whole: String::new(),
+            cause: None,
             missing: None,
             waits: None,
             rule_frees: None,
@@ -700,13 +705,16 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        (want.waits == Some(For::Family) || revision.is_none_or(|r| self.revision == r))
+        let read = old.rule.as_deref() == Some(contract_read::RULE)
+            && want.rule.as_deref() == Some(contract_read::RULE);
+        (want.waits == Some(For::Family) || read || revision.is_none_or(|r| self.revision == r))
             && old.waits == want.waits
             && old.action == want.action
             && old.pr == want.pr
             && old.head == want.head
             && old.recipient == want.recipient
             && old.missing == want.missing
+            && old.cause == want.cause
             && (old.missing.is_some() || old.whole == want.whole)
     }
 
@@ -1361,6 +1369,7 @@ impl Handling<'_> {
         if held && !passes && rules.flow.is_null() && rules.waivers.is_null() {
             return Ok(ControlFlow::Break(None));
         }
+        let label_hold = rules.label_hold(&task.repo, j.row.review.labels());
         if rules.uses_labels() {
             let at = j.row.label_place(hub).await?;
             if !self.reading.task_docs(hub).await?.caught_up(task, at) {
@@ -1460,7 +1469,8 @@ impl Handling<'_> {
             // Failed work goes back, so nobody is asked to read it.
             let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
-            let read = boxed(|| self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
+            let read =
+                boxed(|| self.contract_read(hub, &mut j, &mut rev, c, by, at, label_hold)).await?;
             let ControlFlow::Break(read) = read else {
                 return Ok(ControlFlow::Continue(()));
             };
@@ -1858,7 +1868,8 @@ impl Handling<'_> {
                         .is_some_and(|through| j.row.asked_by(through));
             } else if holds && let Some(read) = read.filter(|r| !r.open()) {
                 // No review is due, and the landing waits for the read.
-                review = read.reason(c, &rules, &tuning);
+                let turn = j.row.routing.read.as_ref().and_then(|read| read.turn());
+                review = read.reason(c, &rules, &tuning, turn.map(|(id, _)| id));
             }
             // No single gate of the lander serves it, so do not ask.
             if evidence.is_some()
@@ -1979,6 +1990,21 @@ impl Handling<'_> {
                 by = j.row.routing.pass.take().map(|p| Box::new(p.asked));
                 let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
+            }
+            let read_escalation = reviewing
+                && want.as_ref().is_some_and(|i| {
+                    i.action == "escalate" && i.rule.as_deref() == Some(contract_read::RULE)
+                });
+            if read_escalation && label_hold {
+                let new_turn = j
+                    .row
+                    .routing
+                    .read
+                    .as_ref()
+                    .is_some_and(|read| read.turn().is_some_and(|(_, seq)| seq == trigger));
+                if !new_turn {
+                    continue;
+                }
             }
             let old = j.row.routing.slot(slot).as_deref().cloned();
             if reviewing && keep_review && want.is_none() {

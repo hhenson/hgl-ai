@@ -109,6 +109,20 @@ fn ended(note: &Message, seq: u64) -> Message {
     m
 }
 
+async fn hold_label(p: &Player, ctx: &Ctx, seq: u64, held: bool) {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
+    m.env.id = format!("hold-{seq}");
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body["number"] = json!(12);
+    let names = m.body["names"].as_array_mut().unwrap();
+    names.retain(|name| name != "hold");
+    if held {
+        names.push(json!("hold"));
+    }
+    fold(p, &m).await;
+    give(ctx, &m).await;
+}
+
 fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
     assert_eq!(p.check_published(unit), Vec::<String>::new());
 }
@@ -410,6 +424,42 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         assert!(answering.findings().is_empty());
         keeps_contracts(&mut p, &unit);
     }
+}
+
+#[tokio::test]
+async fn a_failed_read_escalates_once_per_turn_and_once_when_a_hold_ends() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["lander"]["hold_labels"] = json!({"demo":["hold"]});
+    })
+    .await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    for (seq, count) in [(41, 1), (42, 2)] {
+        let mut end = ended(&note, seq);
+        end.body["phase"] = json!("failed");
+        end.body["outcome"] = json!("failed");
+        end.body["ending"] = json!({"kind":"crashed"});
+        give(&ctx, &end).await;
+        assert_eq!(reasons(&p, "contract-read").len(), count);
+        assert_eq!(all(&p, "note.escalate").len(), count);
+    }
+
+    hold_label(&p, &ctx, 43, true).await;
+    for seq in 44..=46 {
+        revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(reasons(&p, "contract-read").len(), 2);
+        assert_eq!(all(&p, "note.escalate").len(), 2);
+    }
+    hold_label(&p, &ctx, 47, false).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert_eq!(all(&p, "note.escalate").len(), 3);
+    give(&ctx, &changed(48)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
 }
 
 /// The designer's word with this text, held by EVT at its place.

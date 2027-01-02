@@ -259,13 +259,20 @@ impl Gate {
     }
 
     /// The reason to show a person, if there is one.
-    pub(super) fn reason(&self, c: &Candidate, rules: &Rules, tuning: &Tuning) -> Option<Intent> {
+    pub(super) fn reason(
+        &self,
+        c: &Candidate,
+        rules: &Rules,
+        tuning: &Tuning,
+        turn: Option<&str>,
+    ) -> Option<Intent> {
         let Self::Refused(why) = self else {
             return None;
         };
         let why = why.clone().into();
         let mut intent = Intent::escalate(c, rules, why, tuning.escalation_bytes);
         intent.rule = Some(RULE.into());
+        intent.cause = turn.map(str::to_owned);
         Some(intent)
     }
 }
@@ -360,6 +367,10 @@ impl Read {
 
     pub(super) fn order_mut(&mut self) -> &mut Order {
         &mut self.order
+    }
+
+    pub(super) fn turn(&self) -> Option<(&str, u64)> {
+        self.end.as_ref().map(|end| (end.turn.as_str(), end.seq))
     }
 
     /// Find the EVT of what the designer said and of the turn's end, where an
@@ -791,9 +802,22 @@ impl Handling<'_> {
         c: &Candidate,
         (rules, at): (&Rules, Revision),
         trigger: Option<u64>,
+        label_hold: bool,
     ) -> Result<ControlFlow<Option<Gate>>> {
         if !c.area.needs_read() {
             return Ok(ControlFlow::Break(None));
+        }
+        let was_held = std::mem::replace(&mut j.row.routing.read_label_hold, label_hold);
+        let renew = was_held
+            && !label_hold
+            && j.row.routing.review.as_ref().is_some_and(|order| {
+                order.intent.action == "escalate" && order.intent.rule.as_deref() == Some(RULE)
+            });
+        if renew {
+            j.row.routing.review = None;
+        }
+        if renew || was_held != label_hold {
+            *rev = j.save(hub, Some(*rev)).await?;
         }
         let to = match reader(&j.row, c, rules) {
             Ok(to) => to,
