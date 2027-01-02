@@ -25,8 +25,8 @@ impl Default for Cleanup {
     }
 }
 
-// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 pub struct Cli {
+    // new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
     pub child: tokio::process::Child,
     group: Option<i32>,
     marker: Option<String>,
@@ -90,6 +90,7 @@ impl Cli {
     }
 
     /// Wait for the exit, end what is left of the tree, then collect the CLI.
+    // new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         if self.child.id().is_some() {
             self.exited().await?;

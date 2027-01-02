@@ -32,6 +32,7 @@ fn usable(duration: &Duration) -> bool {
     *duration <= LONGEST
 }
 
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 impl Kept {
     /// Take a duration; zero is allowed.
     // new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
