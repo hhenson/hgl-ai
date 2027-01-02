@@ -69,13 +69,17 @@ impl Gates {
         }
     }
 
-    pub(super) fn key(&self, id: &str) -> Option<String> {
+    pub(super) fn entry(&self, id: &str) -> Option<(String, String)> {
         self.0
             .lock()
             .unwrap()
             .iter()
             .find(|(_, c)| c.owner == id || c.users.contains(id))
-            .map(|(key, _)| key.clone())
+            .map(|(key, c)| (key.clone(), c.dir.clone()))
+    }
+
+    pub(super) fn dir(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).map(|c| c.dir.clone())
     }
 
     /// Called under the per-checkout release lock, after this build's writers
@@ -260,7 +264,7 @@ impl Lane {
             .iter()
             .find(|r| r["host"] == self.cfg.host && r["key"] == key)
         {
-            let dir = self.checkout_dir(&json!({"dir":row["path"]}))?;
+            let dir = self.checkout_path(&json!({"dir":row["path"]}))?;
             if !self.settled_for_use(&key, id, Some(&dir)) {
                 return Ok(Outcome::Kept);
             }
