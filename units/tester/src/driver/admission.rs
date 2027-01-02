@@ -894,7 +894,7 @@ impl Host {
             use crate::exec::launch::{DeadState, RECOVERY, inspect_dead};
             match inspect_dead(records)? {
                 DeadState::Clear => {}
-                DeadState::Pending => {
+                DeadState::Busy | DeadState::Pending => {
                     return Ok((
                         Capacity { bytes: 0 },
                         0,

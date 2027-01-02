@@ -385,17 +385,28 @@ impl Launcher {
         self.fenced.permit(|| Ok(()))
     }
 
-    /// Re-evaluate a `Pending` fence against on-disk launch records without modifying them.
-    /// Clears `Pending` once recovery has removed all dead records, or upgrades to `Unproven`
-    /// if any dead record cannot be proven exited.
+    /// Re-evaluate the fence against on-disk launch records without modifying them.
+    /// Clears `Pending` once recovery has removed all dead records, keeps claims/launches
+    /// blocked while any orphaned record exists, and upgrades to `Unproven` if any dead
+    /// record cannot be proven exited.
     pub fn recheck(&self) -> io::Result<()> {
-        if self.why() == Some(super::Why::Pending)
-            && let Some(r) = &self.recorder
-        {
+        if self.why() == Some(super::Why::Unproven) {
+            return Err(io::Error::other(RECOVERY));
+        }
+        if let Some(r) = &self.recorder {
             match inspect_dead(&r.records) {
-                Ok(DeadState::Clear) => self.fenced.look(Some(false)),
+                Ok(DeadState::Clear) => {
+                    if self.why() == Some(super::Why::Pending) {
+                        self.fenced.look(Some(false));
+                    }
+                }
                 Ok(DeadState::Pending) => {
                     return Err(io::Error::other(super::Why::Pending.text()));
+                }
+                Ok(DeadState::Busy) => {
+                    if self.why() == Some(super::Why::Pending) {
+                        return Err(io::Error::other(super::Why::Pending.text()));
+                    }
                 }
                 Ok(DeadState::Unproven) => {
                     self.fenced.look(Some(true));
@@ -425,6 +436,7 @@ impl Launcher {
                 Some(super::Why::Unproven)
             }
             Ok(DeadState::Pending) => self.why().or(Some(super::Why::Pending)),
+            Ok(DeadState::Busy) => self.why(),
             Ok(DeadState::Clear) => {
                 if self.why() == Some(super::Why::Pending) {
                     self.fenced.look(Some(false));
@@ -536,8 +548,9 @@ impl Launcher {
 pub(crate) enum DeadState {
     /// No orphaned launch records exist on disk.
     Clear,
-    /// At least one orphaned record exists (or the records gate is busy) and can still be
-    /// recovered without a host restart.
+    /// The records directory gate is held by a concurrent launch or recovery scan.
+    Busy,
+    /// At least one orphaned record exists and can still be recovered without a host restart.
     Pending,
     /// At least one orphaned record has exited without proof of drainage and requires a host
     /// restart.
@@ -552,7 +565,7 @@ pub(crate) fn inspect_dead(records: &Records) -> io::Result<DeadState> {
         return Ok(DeadState::Clear);
     }
     let Some(_gate) = FileLock::try_dir(dir)? else {
-        return Ok(DeadState::Pending);
+        return Ok(DeadState::Busy);
     };
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,

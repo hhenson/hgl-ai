@@ -684,14 +684,34 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
     }
 }
 
+async fn query_health(p: &Player, h: &Arc<dyn Hub>) -> Value {
+    let operator = p.connect("operator");
+    let until_at = h.clock().now() + chrono::Duration::minutes(1);
+    let ask = hgl_ai_kit::Draft::new("req.tester.health", json!({}));
+    let hgl_ai_kit::Answer::Reply(reply) = operator.request(ask, until_at).await.unwrap() else {
+        panic!("expected health reply");
+    };
+    reply.body["value"].clone()
+}
+
+fn has_restart_check(value: &Value) -> bool {
+    value["checks"].as_array().is_some_and(|checks| {
+        checks.iter().any(|c| {
+            c["name"] == "cap recovery" && c["fix"].as_str().is_some_and(|f| f.contains("restart"))
+        })
+    })
+}
+
 /// Proposal test 4: kill each tester in turn. Neither can launch past an unproven exit.
 /// After recovery the surviving run finishes once and the dead one's place returns.
 #[tokio::test]
 async fn handover_kill_each_tester_in_turn() {
     let e = Examples::new();
+    const PROVABLE_CAP: &[u8] = b"{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
+        \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n";
 
-    // Direction 1: kill the old tester while the new tester survives.
-    {
+    // Direction 1 (unproven + provable): kill the old tester while the new tester survives.
+    for unproven in [true, false] {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate_new = Gate::new();
@@ -706,7 +726,7 @@ async fn handover_kill_each_tester_in_turn() {
         let h = p.connect("tester");
         let res = json!({"slots": 2, "concurrency": 1, "step_reserve_gib": 0});
 
-        // Old tester holds GATE_RUN (Live + a real cap record with valid proof).
+        // Old tester holds GATE_RUN (Live + a cap record, unproven or provable).
         let old_cfg: crate::lane::Settings =
             serde_json::from_value(json!({"host":"test-a","root":dir.path(),"resources":res}))
                 .unwrap();
@@ -714,22 +734,15 @@ async fn handover_kill_each_tester_in_turn() {
         let dead_run = create_dead_run(&p, &h, GATE_RUN, 1).await;
         old_lane.take(&dead_run).unwrap();
         let _old_live = old_lane.live.register(GATE_RUN, 1).unwrap();
-        let old_rec = create_cap_record(
-            old_lane.launcher.records().unwrap(),
-            b"{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
-              \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n",
-        );
+        let evidence = if unproven { b"" as &[u8] } else { PROVABLE_CAP };
+        let old_rec = create_cap_record(old_lane.launcher.records().unwrap(), evidence);
 
         // New tester takes over beside old_live and runs b_surv in the second place.
         let mut row = h.doc_watch(ROW).await.unwrap();
         let mut new = spawn_slot(h.clone(), dir.path(), res, vec![gate_new.pipes()], None);
         until(&mut row, |r| r["used"] == 1).await;
-        (&mut new.looks)
-            .await
-            .unwrap()
-            .wait_for(|&n| n >= 1)
-            .await
-            .unwrap();
+        let mut new_looks = (&mut new.looks).await.unwrap();
+        new_looks.wait_for(|&n| n >= 1).await.unwrap();
 
         p.give_raw("evt.builder.built.v1", &built_surv).unwrap();
         until(&mut row, |r| r["used"] == 2).await;
@@ -742,12 +755,43 @@ async fn handover_kill_each_tester_in_turn() {
         // Third build waits because both places are occupied.
         p.give_raw("evt.builder.built.v1", &built_next).unwrap();
         until(&mut row, |r| r["waiting"] == 1).await;
+        let next_key = run_of(h.as_ref(), &json!(b_next)).await;
 
         // Kill old tester (drop its record lock and Live lock).
+        let before_look = *new_looks.borrow_and_update();
         drop(old_rec);
         drop(_old_live);
 
-        // New tester recovers the dead run and returns its place: b_next starts and passes.
+        if unproven {
+            // Surviving live `new` hits the unproven exit: reports restart in health,
+            // retains the dead run's claim, and cannot launch `b_next`.
+            new_looks.wait_for(|&n| n > before_look).await.unwrap();
+            let health = query_health(&p, &h).await;
+            assert!(
+                has_restart_check(&health),
+                "surviving new tester must report restart: {health}"
+            );
+            let dead_now = h
+                .doc_get(&format!("doc.tester.run.{GATE_RUN}"))
+                .await
+                .unwrap()
+                .unwrap()
+                .value;
+            assert_eq!(dead_now["status"], "running", "{dead_now}");
+            assert_ne!(dead_now["published"], true, "{dead_now}");
+            assert_eq!(
+                h.doc_get(&next_key).await.unwrap().unwrap().value["status"],
+                "queued"
+            );
+            assert!(events(&p, "evt.tester.verdict").is_empty());
+            gate_new.open();
+            new.stop();
+            new.end().await;
+            server.abort();
+            continue;
+        }
+
+        // Provable kill: new tester recovers the dead run and returns its place to b_next.
         let mut dead_watch = h
             .doc_watch(&format!("doc.tester.run.{GATE_RUN}"))
             .await
@@ -777,13 +821,18 @@ async fn handover_kill_each_tester_in_turn() {
         server.abort();
     }
 
-    // Direction 2: kill the new tester while the old tester survives, including unproven exit check.
-    {
+    // Direction 2 (unproven + provable): kill the new tester while the old tester survives.
+    for unproven in [true, false] {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate_old = Gate::new();
-        let (built_old, mut files) =
-            pack_two_steps(&p, b"#!/bin/sh\necho 'test second ... ok'\n".to_vec()).await;
+        let mark_dir = tempfile::tempdir().unwrap();
+        let step2_mark = mark_dir.path().join("step2-ran");
+        let step2_script = format!(
+            "#!/bin/sh\necho ran >'{}'\necho 'test second ... ok'\n",
+            step2_mark.display()
+        );
+        let (built_old, mut files) = pack_two_steps(&p, step2_script.into_bytes()).await;
         let b_old = built_old["body"]["id"].as_str().unwrap().to_owned();
         let b_next = "20261219-090532-ab12cd";
         let built_next = task_build(&p, &built_old, b_next, 3).await;
@@ -791,57 +840,58 @@ async fn handover_kill_each_tester_in_turn() {
         let server = builder(&p, files).await;
         let h = p.connect("tester");
         let res = json!({"slots": 2, "concurrency": 1, "step_reserve_gib": 0});
+        let pipes = vec![gate_old.pipes(), mark_dir.path().to_path_buf()];
 
-        // Old tester holds b_old at gate_old, hands over to a second tester that then dies.
-        let old = spawn_slot(
-            h.clone(),
-            dir.path(),
-            res.clone(),
-            vec![gate_old.pipes()],
-            None,
-        );
-        let _run_old = start_gated_run(&mut p, &h, &built_old, &mut gate_old).await;
+        // Old tester holds b_old step 1 at gate_old, hands over to a second tester that dies.
+        let old = spawn_slot(h.clone(), dir.path(), res.clone(), pipes.clone(), None);
+        let mut run_old = start_gated_run(&mut p, &h, &built_old, &mut gate_old).await;
 
-        let mut killed =
-            spawn_standby(&h, dir.path(), res.clone(), vec![gate_old.pipes()], None).await;
+        let mut killed = spawn_standby(&h, dir.path(), res.clone(), pipes.clone(), None).await;
         let _looks = roll_to(&h, &old, &mut killed, 1).await;
-
-        // Stop the second slot to simulate its death, leaving a dead run and unproven record.
         killed.stop();
         killed.end().await;
 
         let dead_id = "20261219-101509-dead01";
         let _dead_run = create_dead_run(&p, &h, dead_id, 2).await;
         let records = Records::new(dir.path().join("records"));
-        let bad_rec = create_cap_record(&records, b"");
-        let bad_cap = bad_rec.evidence();
+        let evidence = if unproven { b"" as &[u8] } else { PROVABLE_CAP };
+        let bad_rec = create_cap_record(&records, evidence);
         drop(bad_rec);
 
-        // Neither a replacement tester nor the surviving old tester can launch past the unproven exit.
-        let make_cfg = || -> crate::lane::Settings {
-            serde_json::from_value(json!({"host":"test-a","root":dir.path(),"resources":res}))
-                .unwrap()
-        };
-        let check_worker = Worker::new(Lane::new(make_cfg()).unwrap());
-        let err = check_worker.start(h.clone()).await.unwrap_err().to_string();
-        assert!(err.contains(RECOVERY), "{err}");
-        assert!(
-            Lane::new(make_cfg())
-                .unwrap()
-                .launcher
-                .health_why()
-                .is_some(),
-            "health must reflect unproven exit"
-        );
+        if unproven {
+            // Surviving live `old` finishes step 1 and attempts to launch step 2 against the
+            // unproven exit: step 2 must not launch, no verdict is sent, claim stays retained.
+            gate_old.open();
+            let stopped = until(&mut run_old, |r| r["status"] == "not-run").await;
+            assert!(
+                !step2_mark.exists(),
+                "old tester launched step 2 past unproven exit"
+            );
+            assert_ne!(stopped["published"], true, "{stopped}");
+            assert_ne!(stopped["freed"], true, "{stopped}");
+            assert!(events(&p, "evt.tester.verdict").is_empty());
 
-        // Provide a valid cap proof (as after cap exits cleanly), then start replacement tester.
-        std::fs::write(
-            &bad_cap,
-            b"{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
-              \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n",
-        )
-        .unwrap();
-        let replacement = spawn_slot(h.clone(), dir.path(), res, vec![gate_old.pipes()], None);
+            // A replacement tester cannot start past the unproven exit either.
+            let cfg: crate::lane::Settings =
+                serde_json::from_value(json!({"host":"test-a","root":dir.path(),"resources":res}))
+                    .unwrap();
+            let err = Worker::new(Lane::new(cfg).unwrap())
+                .start(h.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(RECOVERY), "{err}");
+
+            // Second signal ends the draining old tester so the test cleans up.
+            old.stop();
+            old.end().await;
+            server.abort();
+            continue;
+        }
+
+        // Provable kill: replacement recovers dead_id, returns its place to b_next, and the
+        // surviving old tester finishes step 1 + step 2 and publishes its pass verdict once.
+        let replacement = spawn_slot(h.clone(), dir.path(), res, pipes, None);
         let mut dead_watch = h
             .doc_watch(&format!("doc.tester.run.{dead_id}"))
             .await
@@ -850,16 +900,18 @@ async fn handover_kill_each_tester_in_turn() {
         assert_eq!(dead_ended["status"], "not-run");
         assert_eq!(dead_ended["reason"], "tester restarted");
 
-        // Dead run's place returned: b_next starts and passes while old tester's run still runs.
         p.give_raw("evt.builder.built.v1", &built_next).unwrap();
         p.hub
             .until(|_| events(&p, "evt.tester.verdict").len() == 1)
             .await;
         assert_eq!(events(&p, "evt.tester.verdict")[0].body["build"], b_next);
 
-        // Surviving old tester finishes step1 + step2 and publishes its verdict once.
         gate_old.open();
         old.end().await;
+        assert!(
+            step2_mark.exists(),
+            "surviving old tester must run step 2 after recovery"
+        );
         p.hub
             .until(|_| events(&p, "evt.tester.verdict").len() == 2)
             .await;

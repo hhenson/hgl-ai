@@ -1070,9 +1070,33 @@ async fn lost_replies_for_recorded_contracts_gate_keep_order_ahead_of_release() 
     // Restart still keeps #34 ahead of #35 until #34's contracts builds finish.
     let run = run.restarted().await?;
     let before = told(&run.hub, 35).len();
-    run.until(|hub| told(hub, 35).len() > before || !landings(hub).is_empty())
-        .await?;
+    let looked_35 = run.hub.gate("get:doc.lander.judgement.demo.35");
+    let after_restart = async {
+        for _ in 0..WAITS {
+            tokio::select! {
+                biased;
+                () = looked_35.reached() => {
+                    looked_35.open();
+                    // Let the round finish so any mistaken landing of #35 happens here.
+                    tokio::select! {
+                        biased;
+                        () = run.hub.until(|hub| !landings(hub).is_empty()) => {}
+                        () = run.idle.notified() => {}
+                    }
+                    return Ok::<_, anyhow::Error>(());
+                }
+                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+        anyhow::bail!("restarted lander did not look at #35")
+    };
+    tokio::select! {
+        biased;
+        done = after_restart => done?,
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
     assert!(landings(&run.hub).is_empty());
+    assert_eq!(told(&run.hub, 35).len(), before);
 
     finish_unit(&run, 34, "contracts").await?;
     run.until(|hub| landings(hub).len() == 2).await?;

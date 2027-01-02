@@ -254,12 +254,23 @@ pub(crate) fn step_home(scratch: &str) -> String {
 }
 /// Why no command may start, as one value: a reader never sees the change from one reason
 /// to another as none.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Fence {
     up: Arc<Mutex<Up>>,
-    notify: Arc<tokio::sync::Notify>,
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
     #[cfg(all(test, unix))]
     looks: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for Fence {
+    fn default() -> Self {
+        Self {
+            up: Default::default(),
+            changed: Arc::new(tokio::sync::watch::Sender::new(0)),
+            #[cfg(all(test, unix))]
+            looks: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -305,8 +316,14 @@ impl Up {
 }
 
 impl Fence {
-    fn change(&self, change: impl FnOnce(&mut Up)) {
-        change(&mut self.up.lock().unwrap());
+    fn change(&self, always_notify: bool, change: impl FnOnce(&mut Up)) {
+        let mut up = self.up.lock().unwrap();
+        let before = up.why();
+        change(&mut up);
+        let after = up.why();
+        if always_notify || after != before {
+            self.changed.send_modify(|n| *n += 1);
+        }
     }
     pub fn why(&self) -> Option<Why> {
         self.up.lock().unwrap().why()
@@ -315,8 +332,8 @@ impl Fence {
         self.why().is_some()
     }
     #[cfg(unix)]
-    pub(crate) fn waiter(&self) -> Arc<tokio::sync::Notify> {
-        self.notify.clone()
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
     #[cfg(all(test, unix))]
     pub(crate) fn looks(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -331,21 +348,19 @@ impl Fence {
         }
     }
     pub fn raise(&self) {
-        self.change(|up| {
+        self.change(true, |up| {
             up.unproven = true;
             up.pending = false;
         });
-        self.notify.notify_waiters();
     }
     /// A command lost its result here and was handed to recovery under the records lock.
     /// Recovery clears this if the saved cap result proves exit, or raises `Unproven`.
     pub fn mark_pending(&self) {
-        self.change(|up| up.pending = true);
-        self.notify.notify_waiters();
+        self.change(true, |up| up.pending = true);
     }
     /// After a look with the root alone: nothing else counts.
     pub fn reset(&self, unproven: bool) {
-        self.change(|up| {
+        self.change(false, |up| {
             *up = Up {
                 unproven,
                 pending: false,
@@ -357,7 +372,7 @@ impl Fence {
     /// where it failed. It lifts `pending` and `unseen` when clear, and never lifts what is
     /// already `unproven`.
     pub fn look(&self, unproven: Option<bool>) {
-        self.change(|up| {
+        self.change(false, |up| {
             up.unseen = unproven.is_none();
             if let Some(bad) = unproven {
                 up.pending = false;

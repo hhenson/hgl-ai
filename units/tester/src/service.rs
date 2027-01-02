@@ -1925,13 +1925,13 @@ impl Worker {
         held: &mut beside::Held,
     ) -> Result<()> {
         self.note_ended(held);
-        let owed = self.try_finish(h.as_ref(), id, result).await;
-        let (lane, run) = (self.lane.clone(), id.to_owned());
-        let cleared = tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run))).await;
-        if let Some(result) = owed {
+        if let Some(result) = self.try_finish(h.as_ref(), id, result).await {
             self.retry_held(h, id.into(), Recovery::Finish(result), held.take());
+            return Ok(());
         }
-        Ok(cleared?)
+        let (lane, run) = (self.lane.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&run))).await?;
+        Ok(())
     }
 
     fn return_marker(&self, id: &str) -> std::path::PathBuf {
@@ -2257,8 +2257,27 @@ impl Worker {
         None
     }
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
-        self.check_task(h, r, cancel).await?;
-        Ok(self.lane.launcher.check()?)
+        loop {
+            self.check_task(h, r, cancel).await?;
+            #[cfg(unix)]
+            if self.lane.launcher.why() == Some(Why::Pending) {
+                let mut changes = self.lane.launcher.fenced.changes();
+                if self.lane.launcher.recheck().is_ok() {
+                    return Ok(());
+                }
+                if self.lane.launcher.why() == Some(Why::Pending) {
+                    let clock = h.clock();
+                    tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => bail!("ended"),
+                        _ = changes.changed() => {}
+                        () = beside::pause(clock.as_ref()) => {}
+                    }
+                    continue;
+                }
+            }
+            return Ok(self.lane.launcher.recheck()?);
+        }
     }
     async fn check_task(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
         if let Some(t) = task(r) {

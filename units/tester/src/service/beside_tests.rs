@@ -569,7 +569,7 @@ async fn a_look_that_failed_is_made_again_after_the_steps_of_the_run() {
     let clock = site.h.clock();
     let mut line = w.line.subscribe();
     tokio::select! {
-        () = w.free_place(clock.as_ref(), RUN) => {}
+        _ = async { tokio::join!(w.free_place(clock.as_ref(), RUN), w.watch_host_commands(&site.h)) } => {}
         lifted = line.wait_for(|l| !l.fenced) => drop(lifted.unwrap()),
     }
     assert!(!w.lane.launcher.fenced() && w.line.borrow().running().is_empty());
@@ -1923,4 +1923,98 @@ async fn an_unproven_cap_loss_blocks_and_reports_restart_in_all_three_testers() 
     first.shutdown().await;
     second.shutdown().await;
     third.shutdown().await;
+}
+
+/// An idle `watch_host_commands` (with `beside` empty) must not lose a wakeup when a local
+/// step marks `Pending` or when `health_why` / `recheck` sees an unproven record; and a busy
+/// `records/` directory gate must not trigger a false `cap recovery` health warning.
+#[tokio::test(start_paused = true)]
+async fn idle_watcher_wakes_without_losing_pending_and_busy_gate_is_healthy() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let active = Worker::new(site.lane());
+    let mut looks = active.lane.launcher.fenced.looks();
+    active.start(site.h.clone()).await.unwrap();
+
+    // Holding the records directory gate (as during a normal launch) must not warn in health.
+    let dir = active.lane.launcher.records().unwrap().dir().to_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = FileLock::try_dir(&dir).unwrap().unwrap();
+    assert!(cap_check(&active.lane).is_none());
+    drop(gate);
+
+    // Local recoverable cap loss while `beside` is empty wakes the idle watcher immediately
+    // without advancing the clock, clearing `Pending` and removing the cap record.
+    let before = *looks.borrow_and_update();
+    let cap = lose_cap_record(
+        &active,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    looks.wait_for(|&n| n > before).await.unwrap();
+    assert!(!cap.exists());
+    assert!(!active.lane.launcher.fenced());
+    assert!(cap_check(&active.lane).is_none());
+
+    // A transition to `Unproven` observed by `health_why` also wakes the idle watcher and
+    // raises `line.fenced`.
+    let mut line = active.line.subscribe();
+    let bad = active
+        .lane
+        .launcher
+        .records()
+        .unwrap()
+        .create(crate::exec::record::Record {
+            nonce: crate::exec::launch::new_nonce().unwrap(),
+            what: "step".into(),
+            owner: std::process::id(),
+            container: crate::exec::record::Container::Cap { pid: 1, leader: 1 },
+            roots: vec![],
+            boot: hgl_ai_kit::way::boot_id(),
+        })
+        .unwrap();
+    std::fs::write(bad.evidence(), b"").unwrap();
+    drop(bad);
+    assert_eq!(active.lane.launcher.health_why(), Some(Why::Unproven));
+    line.wait_for(|l| l.fenced).await.unwrap();
+    active.shutdown().await;
+}
+
+/// During a transient `Why::Pending` cap loss with `beside` empty, `none_lost` recovers
+/// instead of bypassing the fence, `check_open` waits for recovery instead of failing
+/// `not-run`, and `note_ended` clears stale `Pending` once recovery removes the dead record.
+#[tokio::test(start_paused = true)]
+async fn pending_cap_loss_waits_for_recovery_without_failing_sibling_runs() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let w = Worker::new(site.lane());
+    let run = example(&site.p, "doc.tester.run.v2", "ready-worker.json");
+    let cancel = Cancel::default();
+
+    // Mark a recoverable Pending cap loss on an unstarted worker (watcher not running).
+    let cap = lose_cap_record(
+        &w,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    assert_eq!(w.lane.launcher.why(), Some(Why::Pending));
+
+    // `check_open` waits while Pending rather than failing immediately as `not-run`.
+    let open = w.check_open(site.h.as_ref(), &run, &cancel);
+    tokio::pin!(open);
+    assert!(futures::poll!(&mut open).is_pending());
+
+    // Once recovery clears the record (as `none_lost` or `watch_host_commands` does),
+    // `check_open` succeeds and `note_ended` clears stale `Pending` on a draining slot.
+    assert!(w.none_lost(&cancel).await);
+    assert!(!cap.exists());
+    open.await.unwrap();
+
+    // Stale `Pending` on a draining tester clears via `recheck()` inside `note_ended`.
+    let draining = Worker::new(site.lane());
+    let held = Some(site.former(&draining.lane).await);
+    draining.executes(RUN);
+    draining.lane.launcher.fenced.mark_pending();
+    draining.note_ended(&held);
+    assert!(draining.lane.live.has_ended(RUN));
+    assert!(!draining.lane.launcher.fenced());
+    drop(held);
 }

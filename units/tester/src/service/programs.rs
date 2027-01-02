@@ -470,7 +470,7 @@ impl Worker {
             };
             let result = execute();
             lane.clear_scratch(Some(&id));
-            if lane.launcher.fenced() {
+            if lane.launcher.recheck().is_err() {
                 let _ = dir.keep();
             }
             result
