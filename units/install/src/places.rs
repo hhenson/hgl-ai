@@ -2,8 +2,8 @@
 //! registry and work in task directories, without access to either home.
 use crate::{
     client::Host,
-    refusal::{Found, above},
-    sys::{Cmd, System},
+    refusal::{Cause, Found, Part, Told, above, part},
+    sys::{Cmd, Output, System},
 };
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
@@ -40,7 +40,11 @@ fn group() -> Result<u32> {
                 &mut found
             ) == 0
                 && found == record.as_mut_ptr(),
-            "missing places group"
+            Told::new(
+                "missing places group",
+                "missing places group",
+                Cause::Missing
+            )
         );
         Ok((*found).gr_gid)
     }
@@ -112,7 +116,7 @@ const DIR: OFlags = OFlags::DIRECTORY
 pub(crate) fn check_source(dir: &File, at: &Path, gid: u32, content: &[u8]) -> Result<()> {
     let m = dir.metadata()?;
     let found = Found::new(&m).group(gid).exactly(TASK_MODE);
-    found.accept("unshared directory", at)?;
+    part(Part::Shared, found.accept("unshared directory", at))?;
     let at = at.join("source");
     let file = openat(
         dir,
@@ -120,18 +124,32 @@ pub(crate) fn check_source(dir: &File, at: &Path, gid: u32, content: &[u8]) -> R
         OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     );
-    let file = File::from(file.with_context(|| format!("cannot open {}", at.display()))?);
+    let file = file.with_context(|| format!("cannot open {}", at.display()));
+    let file = File::from(part(Part::Source, file)?);
     let m = file.metadata()?;
     let found = Found::new(&m).file().group(gid).exactly(0o660).one_link();
-    found.accept("unshared source", &at)?;
+    part(Part::Source, found.accept("unshared source", &at))?;
     let mut bytes = Vec::new();
     file.take(64).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes == content,
-        "handoff mismatch: {} has other bytes",
-        at.display()
-    );
-    Ok(())
+    let same = bytes == content;
+    let wrong = || Told::of("handoff mismatch:", &at, "it has other bytes", Cause::Bytes);
+    part(Part::Source, same.then_some(()).ok_or_else(wrong))
+}
+
+/// Why the helper of the further user refused the probe, by its codes, or else how it ended.
+/// No text of its stderr is shown.
+fn answered(out: &Output) -> Result<()> {
+    if out.ok() && out.stdout == "shared\n" {
+        return Ok(());
+    }
+    let why = match (out.code, crate::further::heard(&out.stderr)) {
+        (Some(0), _) => "its helper gave another answer".into(),
+        (_, Some(why)) => why,
+        (Some(code), None) => format!("its helper gave no reason, and ended with exit code {code}"),
+        (None, None) if out.timed_out => "its helper ran out of time".into(),
+        (None, None) => "its helper gave no reason, and was ended by a signal".into(),
+    };
+    anyhow::bail!("further user cannot share task places: {why}")
 }
 
 // Both logins must be able to reopen the other's work for editing.
@@ -151,36 +169,38 @@ pub fn check(host: &Host, cmd: &Cmd) -> Result<()> {
         source.write_all(b"bridge")?;
         source.set_permissions(fs::Permissions::from_mode(0o660))?;
         dir.set_permissions(fs::Permissions::from_mode(TASK_MODE))?;
-        let out = host.system().run(&cmd.clone().args(["places", &name]))?;
-        ensure!(
-            out.ok() && out.stdout == "shared\n",
-            "further user cannot share task places"
-        );
+        let ask = cmd.clone().args(["places", &name]).keep_stderr();
+        let out = host.system().run(&ask);
+        answered(&out.context("cannot run the helper of the further user")?)?;
         let nested = File::from(openat(&dir, "nested", DIR, Mode::empty())?);
         check_source(&nested, &path.join("nested"), group()?, b"turn")
     })();
-    fs::remove_dir_all(path)?;
-    result
+    let removed = fs::remove_dir_all(path);
+    // Why the probe failed says more than what it left.
+    result?;
+    removed.context("cannot remove the probe of the task places")
 }
 
 pub fn probe(name: &str) -> Result<()> {
     ensure!(
         name.strip_prefix(".check-")
             .is_some_and(|id| id.len() == 32 && id.bytes().all(|v| v.is_ascii_hexdigit())),
-        "invalid probe"
+        Told::from(Cause::Probe)
     );
     let path = Path::new(ROOT).join(".tasks").join(name);
-    let dir = File::from(open(&path, DIR, Mode::empty())?);
-    check_source(&dir, &path, group()?, b"bridge")?;
-    mkdirat(&dir, "nested", Mode::RWXU | Mode::RWXG)?;
-    let nested = openat(&dir, "nested", DIR, Mode::empty())?;
-    let mut file = File::from(openat(
+    let dir = File::from(part(Part::Shared, open(&path, DIR, Mode::empty()))?);
+    check_source(&dir, &path, part(Part::Group, group())?, b"bridge")?;
+    let made = mkdirat(&dir, "nested", Mode::RWXU | Mode::RWXG);
+    let nested = made.and_then(|()| openat(&dir, "nested", DIR, Mode::empty()));
+    let nested = part(Part::New, nested)?;
+    let file = openat(
         &nested,
         "source",
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP,
-    )?);
-    file.write_all(b"turn")?;
+    );
+    let mut file = File::from(part(Part::NewSource, file)?);
+    part(Part::NewSource, file.write_all(b"turn"))?;
     println!("shared");
     Ok(())
 }
@@ -190,6 +210,37 @@ mod tests {
     use super::*;
     use crate::refusal::tests::{chmod, file, place, why};
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_failed_probe_says_the_helpers_reason_or_how_it_ended() {
+        let said = |code, stdout: &str, stderr: &str| {
+            let (stdout, stderr) = (stdout.into(), stderr.into());
+            let out = Output {
+                code,
+                stdout,
+                stderr,
+                ..Output::default()
+            };
+            why(answered(&out))
+        };
+        let what = "further user cannot share task places";
+        let reason = "hgl-v3-seat: refused bin mode: s3cret";
+        assert_eq!(
+            said(Some(1), "", &format!("sudo: s3cret\n{reason}\n")),
+            format!("{what}: bin of the account home: its mode is wrong")
+        );
+        let none = format!("{what}: its helper gave no reason, and ended with exit code 1");
+        for other in ["", "sudo: s3cret\n", "hgl-v3-seat: refused s3cret mode\n"] {
+            assert_eq!(said(Some(1), "shared\n", other), none, "{other}");
+        }
+        assert_eq!(
+            said(Some(0), "s3cret\n", reason),
+            format!("{what}: its helper gave another answer")
+        );
+        assert!(said(None, "", "").ends_with("was ended by a signal"));
+        assert!(why(answered(&Output::expired())).ends_with("ran out of time"));
+        answered(&Output::success("shared\n")).unwrap();
+    }
 
     #[test]
     fn a_refused_place_is_named_with_what_is_wrong() {
@@ -223,7 +274,7 @@ mod tests {
         chmod(&source, 0o660);
         assert_eq!(
             check(),
-            format!("handoff mismatch: {source_at} has other bytes")
+            format!("handoff mismatch: {source_at}: it has other bytes")
         );
         fs::remove_file(&source).unwrap();
         let said = check();

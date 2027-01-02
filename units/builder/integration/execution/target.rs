@@ -34,11 +34,16 @@ impl Home {
         let (memory, clock) = fleet();
         let mut site = Site::new(&memory, LINUX).await;
         let root = site.root.path().canonicalize().unwrap();
-        // A test can leave the answer of a link's program beside it.
-        let checks = root.join("checks");
+        // A test can leave the answer of a link's program beside it. A build runs a copy of
+        // the installed program, so that one only starts the link.
+        let link = root.join("played-checks");
         let played = Path::new("tests/support/checks").canonicalize().unwrap();
-        std::os::unix::fs::symlink(played, &checks).unwrap();
+        std::os::unix::fs::symlink(played, &link).unwrap();
+        let checks = root.join("checks");
+        let text = format!("#!/bin/sh\nexec '{}' \"$@\"\n", link.display());
+        crate::program::executable(&checks, &text);
         site.set_checks(checks).await;
+        site.set_judge(Some(HOME)).await;
         // A builder that starts asks tree for its list before a build is asked for.
         site.install_tree();
         let origin = place.path().join(HOME);
@@ -162,22 +167,28 @@ impl Home {
     }
 
     /// What a build of it would run, without the run.
-    fn prepare(&self, purpose: &str, unit: &str, head: &str) -> anyhow::Result<Prepared> {
-        self.prepare_with(purpose, unit, head, |_| {})
-    }
-
-    fn prepare_with(
+    pub(super) fn prepare(
         &self,
         purpose: &str,
         unit: &str,
         head: &str,
+    ) -> anyhow::Result<Prepared> {
+        self.prepare_with(purpose, unit, head, &[], |_| {})
+    }
+
+    pub(super) fn prepare_with(
+        &self,
+        purpose: &str,
+        unit: &str,
+        head: &str,
+        programs: &[crate::lane::Landed],
         edit: impl FnOnce(&mut Value),
     ) -> anyhow::Result<Prepared> {
         let mut asked = self.asked(purpose, unit, FIRST, head);
         edit(&mut asked["request"]["body"]);
         let worker = &self.site.worker;
         let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
-        let job = worker.lane.prepare(&row, &[], &Default::default());
+        let job = worker.lane.prepare(&row, programs, &Default::default());
         assert!(worker.lane.free_owned(FIRST).unwrap());
         job
     }
@@ -420,7 +431,8 @@ async fn the_kit_and_the_contracts_have_the_plan_of_the_pinned_main() {
             assert_eq!(job.reviewed.unwrap().tests, recipe(unit, &step("test")));
             assert_eq!(job.ready_key.is_some(), purpose == "ready");
             // No narrower proof, and no artifact.
-            let narrow = home.prepare_with(purpose, unit, &head, |b| b["steps"] = json!(["suite"]));
+            let narrow =
+                home.prepare_with(purpose, unit, &head, &[], |b| b["steps"] = json!(["suite"]));
             let why = narrow.err().unwrap().to_string();
             assert_eq!(
                 why,
@@ -492,7 +504,7 @@ async fn the_work_follows_the_plan_of_main_and_not_the_branch() {
     let job = home.prepare("ready", "kit", &head).unwrap();
     assert_eq!(job.recipe.steps[4].name, "other");
     // An older revision of the plan than main's cannot be asked for.
-    let stale = home.prepare_with("ready", "kit", &head, |b| b["recipe_rev"] = 1.into());
+    let stale = home.prepare_with("ready", "kit", &head, &[], |b| b["recipe_rev"] = 1.into());
     assert_eq!(stale.err().unwrap().to_string(), "stale recipe");
 }
 
@@ -806,7 +818,8 @@ async fn an_activation_installs_the_plan_until_the_unit_has_a_recipe() {
 async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_linux() {
     let home = Home::new().await;
     home.approve();
-    let mac = Site::new(&home.memory, MAC).await;
+    let mut mac = Site::new(&home.memory, MAC).await;
+    mac.set_judge(Some(HOME)).await;
     let main = home.main();
     for (site, host) in [(&home.site, LINUX), (&mac, MAC)] {
         let lane = &site.worker.lane;
@@ -1038,7 +1051,7 @@ async fn a_train_is_of_the_units_of_its_members() {
 
 impl Home {
     /// Its lane works over SSH, with the commands of the stand-in counted.
-    async fn over_ssh(&mut self) {
+    pub(super) async fn over_ssh(&mut self) {
         use crate::exec::ssh::{Conn, Dialect, Ssh};
         let root = self.site.root.path().canonicalize().unwrap();
         let support = Path::new("tests/support").canonicalize().unwrap();
@@ -1052,7 +1065,7 @@ impl Home {
             .await
             .unwrap();
         let remote = json!({"alias":at,"root":at,"platform":"linux","arch":"x86_64",
-            "dialect":"sh","ssh":ssh,"tree":root.join("tree"),"checks":root.join("checks"),
+            "dialect":"sh","ssh":ssh,"tree":root.join("tree"),"checks":lane.cfg.checks,
             "cap":support.join("cap")});
         lane.cfg.remote = Some(serde_json::from_value(remote).unwrap());
         lane.arch = self.site.worker.lane.arch.clone();
@@ -1093,7 +1106,7 @@ async fn the_remote_commands_of_a_gate_do_not_grow_with_its_group() {
     });
     // The first gate also reads the unit's recipe.
     // Each asks once for the versions of the checks program on main, which has none here,
-    // and for that of the installed one (hgl-ai#8350).
+    // and copies the installed one before reading its health (hgl-ai#8350, hgl-ai#8601).
     assert_eq!(counts, [[34, 28], [33, 28]]);
 }
 

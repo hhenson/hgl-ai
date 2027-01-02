@@ -24,6 +24,10 @@ mod thread;
 mod timeline;
 mod usual;
 
+#[cfg(test)]
+#[path = "../tests/support/forward.rs"]
+mod forward;
+
 use anyhow::{Context, Result, ensure};
 pub use beside::Round;
 use hgl_ai_kit::{

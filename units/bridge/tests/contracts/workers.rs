@@ -860,9 +860,10 @@ async fn a_turn_starts_while_no_listing_says_who_has_its_tree() {
         .await;
     }
     running.stop().await.unwrap();
-    // Two questions, in the name of no turn that ever was, and one free.
+    // Two questions, in the name of no turn that ever was, one free, and one re-probe
+    // confirming the reader's other tree has no second stale claim (hgl-ai#8711).
     let asks = asks.borrow().clone();
-    let [unknown, asked, freed] = asks.as_slice() else {
+    let [unknown, asked, freed, again] = asks.as_slice() else {
         panic!("{asks:?}");
     };
     assert_eq!(unknown["key"], asked["key"]);
@@ -873,6 +874,71 @@ async fn a_turn_starts_while_no_listing_says_who_has_its_tree() {
     );
     assert!(asked["user"]["turn"].as_str().unwrap().contains("-nobody-"));
     assert_eq!(*freed, json!({"key":key,"user":dead}));
+    assert_eq!(
+        (&again["key"], &again["user"]["seat"]),
+        (&key, &dead["seat"])
+    );
+    assert!(again["user"]["turn"].as_str().unwrap().contains("-nobody-"));
+}
+
+/// hgl-ai#8711: while no listing answers, reviewer 12 holds the task tree and reviewer 13
+/// holds the separate review tree at the same key (`units/tree/integration/live/reading.rs`).
+/// Neither is in a seat document. The bridge frees 12, probes again, frees 13, and probes
+/// once more before starting 12's turn.
+#[tokio::test(start_paused = true)]
+async fn a_readers_probe_frees_a_second_stale_claim_before_starting() {
+    let mut w = W::new().await;
+    let file = w.h.opts.data_dir.join("host.toml");
+    std::fs::write(&file, "[tree]\nhost = 'one'\n").unwrap();
+    w.h.opts.file = Some(file);
+    let key = format!("{PLAYED_HOST}=demo=12");
+    let seat12 = json!(worker("review"));
+    let mut seat13 = seat12.clone();
+    seat13["issue"] = json!(13);
+    let dead12 = json!({"kind":"turn","seat":seat12,
+        "turn":format!("20261216T220800Z-{PLAYED_HOST}-review-demo-12-1-1")});
+    let dead13 = json!({"kind":"turn","seat":seat13,
+        "turn":format!("20261216T220801Z-{PLAYED_HOST}-review-demo-13-1-1")});
+    let held = |holder: &Value| {
+        (
+            1,
+            json!({"code":"in-use","error":"another turn has it","holder":holder}),
+        )
+    };
+    let cleared = |freed: bool| (0, json!({"key":key,"freed":freed}));
+    let (tree, asks) = frees(vec![
+        held(&dead12),
+        cleared(true),
+        held(&dead13),
+        cleared(true),
+        cleared(false),
+    ]);
+    w.h.opts.played_tree = Some(tree);
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    w.note("review", "first", "note.assign", json!({"text":"read"}))
+        .await;
+    w.until("doc.bridge.seat.worker.review.demo.12", |d| {
+        d.get("turn").is_none()
+            && d["turns"].as_array().is_some_and(|all| all.len() == 1)
+            && d["turns"][0]["published"] == true
+    })
+    .await;
+    running.stop().await.unwrap();
+    assert_eq!(w.roles.runs().len(), 1);
+    let asks = asks.borrow().clone();
+    let [probe1, free12, probe2, free13, probe3] = asks.as_slice() else {
+        panic!("{asks:?}");
+    };
+    for probe in [probe1, probe2, probe3] {
+        assert_eq!(
+            (&probe["key"], &probe["user"]["seat"]),
+            (&json!(key), &seat12)
+        );
+        assert!(probe["user"]["turn"].as_str().unwrap().contains("-nobody-"));
+    }
+    assert_eq!(*free12, json!({"key":key,"user":dead12}));
+    assert_eq!(*free13, json!({"key":key,"user":dead13}));
 }
 
 /// The place in EVT at which the task's issue was opened again.

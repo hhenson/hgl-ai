@@ -7,6 +7,40 @@ use serde_json::{Map, Value, json};
 use super::capture::Captured;
 use super::proc::{Ended, Run};
 
+/// The adaptor's prompt allocation bound and configuration ceiling, in bytes.
+pub const MAX_PROMPT: usize = 16 << 20;
+
+/// Read a turn's prompt from `stdin`, bounded to [`MAX_PROMPT`] bytes, and refuse prompts
+/// over `limit` bytes without echoing prompt bytes in the error. Does not require UTF-8;
+/// callers that need UTF-8 or a character limit check the returned bytes themselves.
+// new-copy: exception: hgl-ai#8745 removes seat-codex's copy in a separate change.
+pub fn read_prompt(
+    stdin: &mut dyn std::io::BufRead,
+    vendor: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let limit = limit.min(MAX_PROMPT);
+    let mut prompt = Vec::new();
+    stdin
+        .take(MAX_PROMPT as u64 + 1)
+        .read_to_end(&mut prompt)
+        .map_err(|e| format!("reading the prompt: {e}"))?;
+    if prompt.len() > limit {
+        let bound = if prompt.len() > MAX_PROMPT {
+            "at least "
+        } else {
+            ""
+        };
+        return Err(format!(
+            "{vendor} prompt is {bound}{} bytes, over the max_prompt limit of {limit} bytes",
+            prompt.len()
+        ));
+    }
+    Ok(prompt)
+}
+
 /// What a turn's output said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Parsed {
@@ -188,6 +222,108 @@ mod tests {
         assert_eq!(
             ended(&Ended::CannotStart("x".into())),
             json!({ "kind": "cannot-start", "why": "x" })
+        );
+    }
+
+    #[test]
+    fn read_prompt_allows_exact_limit_and_refuses_one_byte_over() {
+        let mut empty = &b""[..];
+        assert_eq!(read_prompt(&mut empty, "Agy", 0).unwrap(), b"");
+        let mut one = &b"x"[..];
+        assert_eq!(
+            read_prompt(&mut one, "Agy", 0).unwrap_err(),
+            "Agy prompt is 1 bytes, over the max_prompt limit of 0 bytes"
+        );
+
+        let mut exact = &b"abcd"[..];
+        assert_eq!(read_prompt(&mut exact, "Agy", 4).unwrap(), b"abcd");
+        let mut over = &b"abcde"[..];
+        assert_eq!(
+            read_prompt(&mut over, "Agy", 4).unwrap_err(),
+            "Agy prompt is 5 bytes, over the max_prompt limit of 4 bytes"
+        );
+
+        let raw: &[u8] = &[0xff, 0xfe, 0x00];
+        let mut raw_at = raw;
+        assert_eq!(read_prompt(&mut raw_at, "Agy", 3).unwrap(), raw);
+        let mut raw_over = &[0xff, 0xfe, 0x00, 0x01][..];
+        assert_eq!(
+            read_prompt(&mut raw_over, "Agy", 3).unwrap_err(),
+            "Agy prompt is 4 bytes, over the max_prompt limit of 3 bytes"
+        );
+    }
+
+    #[test]
+    fn read_prompt_counts_utf8_bytes() {
+        let mut at = "é".as_bytes();
+        assert_eq!(read_prompt(&mut at, "Codex", 2).unwrap(), "é".as_bytes());
+        let mut under = "é".as_bytes();
+        assert_eq!(
+            read_prompt(&mut under, "Codex", 1).unwrap_err(),
+            "Codex prompt is 2 bytes, over the max_prompt limit of 1 bytes"
+        );
+        let mut over = "é!".as_bytes();
+        assert_eq!(
+            read_prompt(&mut over, "Codex", 2).unwrap_err(),
+            "Codex prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+        );
+    }
+
+    #[test]
+    fn read_prompt_uses_lower_bound_wording_above_max_prompt() {
+        let mut endless = std::io::BufReader::new(std::io::repeat(b'x'));
+        assert_eq!(
+            read_prompt(&mut endless, "Agy", MAX_PROMPT).unwrap_err(),
+            format!(
+                "Agy prompt is at least {} bytes, over the max_prompt limit of {MAX_PROMPT} bytes",
+                MAX_PROMPT + 1
+            )
+        );
+
+        let mut endless = std::io::BufReader::new(std::io::repeat(b'x'));
+        assert_eq!(
+            read_prompt(&mut endless, "Codex", 10).unwrap_err(),
+            format!(
+                "Codex prompt is at least {} bytes, over the max_prompt limit of 10 bytes",
+                MAX_PROMPT + 1
+            )
+        );
+
+        let mut endless = std::io::BufReader::new(std::io::repeat(b'x'));
+        assert_eq!(
+            read_prompt(&mut endless, "Agy", MAX_PROMPT + 10).unwrap_err(),
+            format!(
+                "Agy prompt is at least {} bytes, over the max_prompt limit of {MAX_PROMPT} bytes",
+                MAX_PROMPT + 1
+            )
+        );
+    }
+
+    #[test]
+    fn read_prompt_keeps_prompt_bytes_out_of_errors_and_surfaces_io_errors() {
+        let secret = "confidential-prompt-payload-xyz";
+        let mut over = secret.as_bytes();
+        let err = read_prompt(&mut over, "Agy", 8).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "Agy prompt is {} bytes, over the max_prompt limit of 8 bytes",
+                secret.len()
+            )
+        );
+        assert!(!err.contains("confidential"));
+        assert!(!err.contains("payload"));
+
+        struct BrokenReader;
+        impl std::io::Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("pipe broken"))
+            }
+        }
+        let mut broken = std::io::BufReader::new(BrokenReader);
+        assert_eq!(
+            read_prompt(&mut broken, "Agy", 16).unwrap_err(),
+            "reading the prompt: pipe broken"
         );
     }
 }

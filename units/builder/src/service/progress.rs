@@ -181,11 +181,27 @@ pub(super) struct Row<'a> {
     pub(super) doc: &'a mut Doc,
     /// The last write failed, so the hub may have it or not.
     unsure: bool,
+    /// The rank with which the build got its place, which the hub does not have yet.
+    pub(super) granted: Option<Rank>,
+}
+
+impl Row<'_> {
+    fn reread(&mut self, mut now: Doc) {
+        if let Some(rank) = &self.granted {
+            now.value["rank"] = json!(rank);
+        }
+        *self.doc = now;
+        self.unsure = false;
+    }
 }
 
 impl<'a> Row<'a> {
     pub(super) fn of(doc: &'a mut Doc) -> Self {
-        Self { doc, unsure: false }
+        Self {
+            doc,
+            unsure: false,
+            granted: None,
+        }
     }
 }
 
@@ -239,8 +255,8 @@ impl Worker {
     /// After a write that failed, read what the hub has. A successor's record is not ours.
     pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
         if row.unsure {
-            *row.doc = self.stated(h, &row.doc.name).await?;
-            row.unsure = false;
+            let now = self.stated(h, &row.doc.name).await?;
+            row.reread(now);
         }
         Ok(())
     }
@@ -249,8 +265,7 @@ impl Worker {
     pub(super) async fn settle_done(&self, h: &dyn Hub, id: &str, row: &mut Row<'_>) -> Result<()> {
         if row.unsure {
             let now = self.insist(h, id, || self.stated(h, &row.doc.name)).await?;
-            *row.doc = now;
-            row.unsure = false;
+            row.reread(now);
         }
         Ok(())
     }

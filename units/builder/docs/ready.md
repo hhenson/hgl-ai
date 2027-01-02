@@ -3,8 +3,12 @@
 ## Ready builds on current main
 
 Each repository defaults to `head`. To opt in, set the same live host-file
-setting on all builders that serve the repository once its testers accept
-`evt.builder.built.v4` and its coordinator handles Ready conflicts.
+setting on all builders that serve the repository once every reader is
+deployed ([Ready on current main](../../../contracts/README.md#ready-on-current-main)):
+testers accept `evt.builder.built.v4`, state, release and deploy accept both
+`evt.builder.built.v4` and `evt.tester.verdict.v2`, and the coordinator
+handles Ready conflicts and `evt.tester.verdict.v2`. The gate proof readers
+in lander and the forge receiver also have version checks.
 
 ```toml
 [builder.waits.ready_mode]
@@ -47,12 +51,12 @@ shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base
 (#5687).
 
-In `hgl-ai`, a Ready build at a Batch tip stores no Ready key. Its gate
+In `[builder].judge_repository`, a Ready build at a Batch tip stores no Ready key. Its gate
 must prove the chain and routing PR first. Other repositories also omit
 the key at a Batch tip when the Ready pass could answer a full gate.
-Those repositories use `ready.v6` for all units except `repository`,
-which uses it only for full plans. Non-full `repository` plans and all
-Ready builds in `hgl-ai` keep `ready.v5`. A gate accepts only keys from
+Every non-`repository` unit uses `ready.v7`. For `repository`, unjudged
+full plans use `ready.v6`, while non-full plans and
+`[builder].judge_repository` keep `ready.v5`. A gate accepts only keys from
 the policy that applies to it.
 
 ## The steps of a whole repository

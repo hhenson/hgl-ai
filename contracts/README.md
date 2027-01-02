@@ -1513,6 +1513,8 @@ every main run, and after its step below the new one for every main run.
    v2 out of `provides`, and only after that a change of the contracts deletes them.
 
 They replace build v6 and run v3, which held a landing's runs alone and which no unit named.
+Run v3 is gone. Build v6 stays while a test of the kit loads its example (hgl-ai#8777), and the
+next change of the contracts after that deletes it. No unit writes or reads it.
 Builds and runs that are not of main keep their own versions, by the exception in
 [when a version goes](#when-a-version-goes), until hgl-ai#8517 brings all to one.
 Each version's description says which builds or runs carry it.

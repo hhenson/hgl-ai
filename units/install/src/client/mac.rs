@@ -33,8 +33,20 @@ fn private(root: &File, home: &Path, name: &str) -> Result<File> {
     files::child_dir(root, &home.join(name), false).with_context(|| format!("{name} of this home"))
 }
 
+/// What a refused queue of a home does to the command that opens it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Queues {
+    /// It refuses the home.
+    Checked,
+    /// Doctor shows it in a row ([`rows`], [`seat_rows`], [`refused_queues`]).
+    Shown,
+}
+
+/// The queues without which the bootstrap left no home. Those of an older one can lack the others.
+const NEEDED: [&str; 3] = ["bridge", "builder", "tester"];
+
 /// Which role the home has, which is open as `root`. The other role's directories refuse it.
-pub(super) fn adopt(root: &File, home: &Path) -> Result<Role> {
+pub(super) fn adopt(root: &File, home: &Path, queues: Queues) -> Result<Role> {
     let any = |names: &[&str]| -> Result<bool> {
         for name in names {
             match statat(root, *name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -57,14 +69,18 @@ pub(super) fn adopt(root: &File, home: &Path) -> Result<Role> {
             for name in PRIVATE {
                 private(root, home, name)?;
             }
-            for job in WORKERS {
-                requested(root, home, job)?;
+            if queues == Queues::Checked {
+                for job in WORKERS {
+                    requested(root, home, job)?;
+                }
             }
             Ok(Role::Build)
         }
         _ => {
             files::child_dir(root, &home.join("logins"), false)?;
-            queue(root, home, "bridge")?;
+            if queues == Queues::Checked {
+                queue(root, home, "bridge")?;
+            }
             Ok(Role::Seat)
         }
     }
@@ -198,15 +214,30 @@ fn requested(root: &File, home: &Path, job: &str) -> Result<bool> {
         match entry.file_name().to_bytes() {
             b"." | b".." => continue,
             b"ready" => {}
-            other => anyhow::bail!(
-                "unexpected entry in {}: {}",
-                home.join(&name).display(),
-                String::from_utf8_lossy(other).escape_debug()
-            ),
+            other => {
+                let at = home.join(&name);
+                let entry = String::from_utf8_lossy(other);
+                anyhow::bail!(Told::new(
+                    format!(
+                        "unexpected entry in {}: {}",
+                        at.display(),
+                        entry.escape_debug()
+                    ),
+                    "it has an entry that is no request",
+                    Cause::Unsaid,
+                ))
+            }
         }
         let at = home.join(&name).join("ready");
         let request = files::open_at(&queue, "ready".as_ref());
-        let request = request.with_context(|| format!("cannot open {}", at.display()))?;
+        let request = request.map_err(|e| {
+            let why = std::io::Error::from(e);
+            Told::new(
+                format!("cannot open {}: {why}", at.display()),
+                format!("its request ready cannot be opened: {why}"),
+                Cause::Unsaid,
+            )
+        })?;
         let m = request.metadata()?;
         let request = Found::new(&m).file().owner(unsafe { libc::geteuid() });
         request.closed().accept("unsafe request", &at)?;
@@ -1152,13 +1183,13 @@ fn only_tried(sys: &dyn System, host: &Host, user: &str, app: &str) -> Option<Jo
     (queue_stamp(host, app).ok()? == before).then_some(job)
 }
 
-/// Whether `app` runs on this Mac. A job that runs on after its request was
-/// removed is not stopped, nor is one whose request is still there. One that launchd only
+/// Whether `app` runs on this Mac, and whether its queue asks for it, or why that is not known.
+/// A job that runs on after its request was removed is not stopped, nor is one whose request is still there. One that launchd only
 /// tries to start is stopped. It is `Active` here if launchd still does so at the end.
-fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<bool>, Local) {
+fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Result<bool>, Local) {
     let job = job(sys, host, user, app);
-    let asked = waits(host, app).ok();
-    let state = match (job, asked) {
+    let asked = waits(host, app);
+    let state = match (job, asked.as_ref().ok()) {
         (Job::Active, Some(true)) => Local::Running,
         (Job::Dormant | Job::Unregistered, Some(false)) => Local::Stopped,
         (Job::Active, Some(false)) => match only_tried(sys, host, user, app) {
@@ -1200,6 +1231,56 @@ pub(crate) fn say_stopped(sys: &dyn System, host: &Host, user: &str, app: &str) 
     Ok(())
 }
 
+/// Why the queue of `app` is refused. One that the home of an older bootstrap lacks is not.
+fn queue_fault(host: &Host, app: &str) -> Option<anyhow::Error> {
+    let e = waits(host, app).err()?;
+    (NEEDED.contains(&app) || !no_queue(host, app)).then_some(e)
+}
+
+/// The queues that [`rows`] checks for this home.
+fn row_apps(role: Role, s: &Settings) -> &'static [&'static str] {
+    if role == Role::Build {
+        &WORKERS
+    } else if role == Role::Seat && s.program.contains_key(SCHEDULER) {
+        &[SCHEDULER]
+    } else {
+        &[]
+    }
+}
+
+/// The services whose queues [`seat_rows`] checks on a seat home.
+const SEAT_ROWS: [&str; 2] = ["bridge", crate::hub::DEPLOY];
+
+/// Whether [`rows`] or [`seat_rows`] inspects the queue of `app` for these settings.
+fn service_checks_queue(host: &Host, s: &Settings, app: &str) -> bool {
+    let listed = row_apps(host.role, s).contains(&app)
+        || (host.role == Role::Seat && SEAT_ROWS.contains(&app));
+    listed && matches!(handed_over(host, app), Ok(false))
+}
+
+/// Doctor's rows of the refused queues where no row of a service says so: each of them if
+/// nothing is staged, and else those that neither [`rows`] nor [`seat_rows`] inspects (an
+/// unstaged scheduler, or a service that has moved to root's directory).
+pub(crate) fn refused_queues(host: &Host, settings: Option<&Settings>) -> Vec<Check> {
+    let apps = host.role.queues().iter();
+    let apps = apps.filter(|app| settings.is_none_or(|s| !service_checks_queue(host, s, app)));
+    apps.filter_map(|app| {
+        let e = queue_fault(host, app)?;
+        Some(queue_row(format!("{app} queue"), app, &e))
+    })
+    .collect()
+}
+
+/// Doctor's row of a service whose queue is refused. The queue and the failed check are named, and
+/// neither a path nor what somebody put there.
+fn queue_row(name: String, app: &str, e: &anyhow::Error) -> Check {
+    Check::fail(
+        name,
+        format!("state unsure: queue-{app} is refused: {}", told(e)),
+        format!("make queue-{app} a directory of this login, mode 0700, with no entry but ready"),
+    )
+}
+
 /// Doctor's row of a job that launchd only tries to start.
 fn tried(name: String) -> Check {
     Check::warn(
@@ -1213,14 +1294,7 @@ fn tried(name: String) -> Check {
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
-    let apps: &[&str] = if host.role == Role::Build {
-        &WORKERS
-    } else if s.program.contains_key(SCHEDULER) {
-        &[SCHEDULER]
-    } else {
-        &[]
-    };
-    for &app in apps {
+    for &app in row_apps(host.role, s) {
         let worker = WORKERS.contains(&app);
         let name = format!("{app} service");
         match handed_over(host, app) {
@@ -1236,6 +1310,13 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         }
         let (job, asked, state) = local(sys, host, &s.user, app);
         let staged = s.program.contains_key(app);
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(e) => {
+                out.push(queue_row(name, app, &e));
+                continue;
+            }
+        };
         out.push(match (state, staged) {
             (Local::Stopped, _) if job == Job::Active => tried(name),
             (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
@@ -1262,7 +1343,6 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
             ),
             (Local::Unsure | Local::Failed, _) => {
                 let why = match (job, asked) {
-                    (_, None) => "its queue cannot be read",
                     (Job::Active, _) => "running without a request in its queue",
                     (Job::Dormant, _) => "requested, but not running",
                     (Job::Unregistered, _) => "requested, but its launchd job is not registered",
@@ -1283,17 +1363,27 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     out
 }
 
+/// Whether nothing at all is at the queue of `app`.
+fn no_queue(host: &Host, app: &str) -> bool {
+    let at = host.base.join(format!("queue-{app}"));
+    matches!(crate::refusal::seen(&at), Ok(None))
+}
+
 /// Doctor's rows of what root's step moved to its own directory from a seat home
 /// (`install mac-pairs`). Before that there is a row only for a job that launchd keeps trying
-/// to start.
+/// to start, and for a queue that is refused.
 pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    let services = ["bridge", crate::hub::DEPLOY]
+    let services = SEAT_ROWS
         .into_iter()
         .filter_map(|app| match handed_over(host, app) {
             Ok(false) => {
-                let (job, _, state) = local(sys, host, &s.user, app);
-                (job == Job::Active && state == Local::Stopped)
-                    .then(|| tried(format!("{app} service")))
+                let (job, asked, state) = local(sys, host, &s.user, app);
+                let name = format!("{app} service");
+                match asked {
+                    Err(_) if !NEEDED.contains(&app) && no_queue(host, app) => None,
+                    Err(e) => Some(queue_row(name, app, &e)),
+                    Ok(_) => (job == Job::Active && state == Local::Stopped).then(|| tried(name)),
+                }
             }
             there => Some(rolled(sys, host, &s.user, app, there).0),
         });
@@ -1786,6 +1876,123 @@ mod tests {
         put(&home.path.join("queue-scheduler/ready"), "", 0o600)?;
         assert_eq!(level("not running"), Level::Fail);
         assert_eq!(level("running\npid = 41"), Level::Ok);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_names_a_refused_queue_and_the_cause_without_what_is_in_it() -> Result<()> {
+        use crate::refusal::tests::chmod;
+        for (dirs, app) in [
+            (BUILD_DIRS, "builder"),
+            (BUILD_DIRS, "tester"),
+            (SEAT_DIRS, SCHEDULER),
+            (SEAT_DIRS, "bridge"),
+            (SEAT_DIRS, crate::hub::DEPLOY),
+        ] {
+            let home = Home::new(dirs)?;
+            let queue = home.path.join(format!("queue-{app}"));
+            files::directory(&queue, true)?;
+            let parent = home.path.parent().context("parent")?;
+            let job = Output::success(format!(
+                "x = {{\n\tstate = not running\n\tprogram = {}/launch-{app}\n\tusername = me\n}}\n",
+                parent.display()
+            ));
+            let mac = Tries {
+                says: vec![job],
+                looks: Cell::new(0),
+                waited: Cell::new(0),
+                ps: &|_| Output::success("0 /sbin/launchd\n"),
+                script: ROOTS,
+                acl: "",
+            };
+            let mut s = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
+            s.program.insert(app.into(), "0".into());
+            let mut without = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
+            without.program.insert("bridge".into(), "0".into());
+            // The fault is there before doctor opens the home.
+            let row = || {
+                let host = Host::to_diagnose(home.path.clone(), true).unwrap();
+                let mut out = rows(&mac, &host, &s);
+                if host.role == Role::Seat {
+                    out.extend(seat_rows(&mac, &host, &s));
+                }
+                assert!(refused_queues(&host, Some(&s)).is_empty());
+                out.into_iter().find(|r| r.name == format!("{app} service"))
+            };
+            let refused = |cause: &str| {
+                // What changes the home refuses it as before.
+                let open = home.open();
+                assert!(open.is_err() || !["builder", "tester"].contains(&app));
+                drop(open);
+                let host = Host::to_diagnose(home.path.clone(), true).unwrap();
+                let alone = refused_queues(&host, None);
+                assert_eq!(alone.len(), 1, "{app}");
+                assert_eq!(alone[0].name, format!("{app} queue"));
+                assert_eq!(local(&mac, &host, "me", app).2, Local::Unsure, "{app}");
+                if app == SCHEDULER {
+                    assert!(rows(&mac, &host, &without).is_empty());
+                    assert!(seat_rows(&mac, &host, &without).is_empty());
+                    let fallback = refused_queues(&host, Some(&without));
+                    assert_eq!(fallback.len(), 1);
+                    assert_eq!(fallback[0].name, "scheduler queue");
+                    assert_eq!(fallback[0].level, Level::Fail);
+                    assert_eq!(fallback[0].detail, alone[0].detail);
+                }
+                drop(host);
+                let row = row().unwrap();
+                assert_eq!(row.detail, alone[0].detail);
+                assert_eq!(row.level, Level::Fail, "{app}");
+                let said = format!("state unsure: queue-{app} is refused: {cause}");
+                assert_eq!(row.detail, said);
+            };
+            chmod(&queue, 0o750);
+            refused("unsafe queue: its mode is 0750, not 0700");
+            chmod(&queue, 0o700);
+            let other = queue.join("s3cret");
+            put(&other, "", 0o600)?;
+            refused("it has an entry that is no request");
+            fs::remove_file(&other)?;
+            let ready = queue.join("ready");
+            put(&ready, "", 0o620)?;
+            refused("unsafe request: its mode 0620 lets others write it");
+            fs::remove_file(&ready)?;
+            std::os::unix::fs::symlink("s3cret", &ready)?;
+            let link = std::io::Error::from(Errno::LOOP);
+            refused(&format!("its request ready cannot be opened: {link}"));
+            fs::remove_file(&ready)?;
+            assert!(row().is_none_or(|row| !row.detail.contains("refused")));
+            // Once root has moved the service, its own row says nothing of the queue.
+            let moved = units(&home.path)?.join(app);
+            fs::create_dir_all(&moved)?;
+            chmod(&queue, 0o750);
+            let host = Host::to_diagnose(home.path.clone(), true)?;
+            let out = refused_queues(&host, Some(&s));
+            assert_eq!(out.len(), 1, "{app}");
+            assert_eq!(out[0].name, format!("{app} queue"));
+            drop(host);
+            fs::remove_dir(&moved)?;
+            chmod(&queue, 0o700);
+            if app == SCHEDULER {
+                let host = Host::to_diagnose(home.path.clone(), true)?;
+                assert!(refused_queues(&host, Some(&without)).is_empty());
+                drop(host);
+                fs::remove_dir(&queue)?;
+                let host = Host::to_diagnose(home.path.clone(), true)?;
+                assert!(refused_queues(&host, Some(&without)).is_empty());
+                drop(host);
+                assert!(row().unwrap().detail.contains("os error 2"));
+            }
+            if app == "bridge" {
+                fs::remove_dir(&queue)?;
+                assert!(home.open().is_err());
+                assert!(row().unwrap().detail.contains("os error 2"));
+            }
+            // No queue of the agent is that of an older home, and no fault.
+            if app == crate::hub::DEPLOY {
+                fs::remove_dir(&queue)?;
+                assert!(row().is_none());
+            }
+        }
         Ok(())
     }
 
