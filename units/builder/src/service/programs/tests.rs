@@ -24,6 +24,7 @@ struct Main {
     fails: Mutex<Option<&'static str>>,
     /// The next build tells the one and waits for the other.
     hold: Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+    stopped: Arc<Notify>,
     ended: Notify,
 }
 
@@ -61,6 +62,8 @@ impl Maker for Main {
 
     fn build(&self, ask: &Ask, cancel: &Cancel) -> Result<Built> {
         self.built.lock().unwrap().push(ask.main_sha.clone());
+        let stopped = self.stopped.clone();
+        let _hook = cancel.hook(move || stopped.notify_one());
         let hold = self.hold.lock().unwrap().take();
         if let Some((started, resume)) = hold {
             let _ = started.send(());
@@ -99,6 +102,7 @@ impl Site {
         let (memory, h) = on(memory);
         let root = tempfile::tempdir().unwrap();
         let worker = worker(root.path()).await;
+        worker.admit();
         let main = Arc::new(Main {
             root: worker.lane.cfg.root.clone(),
             ..Default::default()
@@ -481,20 +485,113 @@ async fn a_build_that_main_or_its_row_has_left_behind_names_no_program() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_build_and_its_claim_and_says_nothing_of_the_commit() {
-    let mut site = Site::new().await;
+    let site = Site::new().await;
     let (started, go) = site.main.hold();
-    let (worker, main) = (site.worker.clone(), site.main.clone());
-    let stop = async {
-        started.await.unwrap();
-        worker.quiesce();
-    };
-    tokio::join!(stop, site.look());
+    let (worker, h) = (site.worker.clone(), site.h.clone());
+    let mut ownership = tokio::spawn(async move {
+        worker.follow_programs(&h).await;
+        Ok(())
+    });
+    started.await.unwrap();
+    // While the blocking build runs, its live build file is held for any successor to see.
+    let other = crate::live::Live::new(&site.worker.lane.cfg.root);
+    assert_eq!(other.others().unwrap().builds.len(), 1);
+    assert!(!site.doc().await.unwrap()["trying"].is_null());
+
+    // Handover must wait until the blocking build finishes and `end_program` clears `trying`.
+    let mut handing = Box::pin(site.worker.hand_over(site.h.as_ref(), &mut ownership));
+    assert!(futures::poll!(&mut handing).is_pending());
+    // Wait until `run_program` cancels the build on `none_starts()`.
+    site.main.stopped.notified().await;
+    assert!(futures::poll!(&mut handing).is_pending());
+    assert_eq!(other.others().unwrap().builds.len(), 1);
+    assert!(!site.doc().await.unwrap()["trying"].is_null());
+
+    go.send(()).unwrap();
+    site.main.ended.notified().await;
+    assert!(handing.await);
+    assert!(ownership.is_finished());
     let doc = site.doc().await.unwrap();
     assert!(doc["trying"].is_null() && doc["failed"].is_null() && doc["kept"].is_null());
-    // Its thread has the checkout until it is done.
-    go.send(()).unwrap();
-    main.ended.notified().await;
-    assert!(!worker.slots.written().await);
+    assert!(other.others().unwrap().builds.is_empty());
+    assert!(!site.worker.slots.written().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drained_or_unadmitted_builder_does_not_claim_or_build_programs() {
+    let site = Site::new().await;
+    let control = "doc.builder.control.host-a";
+    owner::replace(site.h.as_ref(), control, json!({"state":"draining"}))
+        .await
+        .unwrap();
+    let drained_read = site.memory.gate(&format!("get:{control}"));
+    let follow = site.follow();
+    // Wait until `build_programs` reads `draining` from the control document.
+    drained_read.reached().await;
+    drained_read.open();
+    tokio::task::yield_now().await;
+    assert!(site.doc().await.is_none());
+    assert!(site.main.built().is_empty());
+
+    // A landing while drained still neither claims `trying` nor builds.
+    let look_rules = site.memory.gate(&format!("get:{RULES}"));
+    site.main.land('b');
+    site.worker.landed_programs(DEMO);
+    look_rules.reached().await;
+    look_rules.open();
+    tokio::task::yield_now().await;
+    assert!(site.doc().await.is_none());
+    assert!(site.main.built().is_empty());
+
+    // Resuming lets the queued program build start immediately.
+    owner::replace(site.h.as_ref(), control, json!({"state":"active"}))
+        .await
+        .unwrap();
+    let doc = site.kept('b').await;
+    assert_eq!(doc["kept"]["main_sha"], commit('b'));
+    follow.abort();
+
+    // Draining while waiting for a slot cancels the claim once the slot comes free.
+    let site = Site::new().await;
+    let end = Cancel::default();
+    let busy = {
+        let first = json!({"id":"first","repo":DEMO,"purpose":"ready","issue":1});
+        site.worker.slots.for_build(&first, &end).await.unwrap()
+    };
+    let row = rows_of(DEMO, &json!([rule()])).unwrap().remove(0);
+    let program = (DEMO.to_owned(), "democ".to_owned());
+    let due = Due { row, again: false };
+    let mut made = Box::pin(site.worker.make_program(&site.h, program, due));
+    assert!(futures::poll!(&mut made).is_pending());
+    owner::replace(site.h.as_ref(), control, json!({"state":"draining"}))
+        .await
+        .unwrap();
+    drop(busy);
+    assert!(!made.await.unwrap());
+    assert!(site.doc().await.is_none());
+    assert!(site.main.built().is_empty());
+
+    // Before `admit()` (`can_start` false), `make_program` also refuses to claim or build.
+    let (memory, _clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let main = Arc::new(Main {
+        root: root.path().join("builder"),
+        ..Default::default()
+    });
+    main.land('a');
+    let worker = worker(root.path()).await.with_programs(main.clone());
+    let rules = memory.connect("rules");
+    owner::replace(&rules, RULES, json!({"turn_programs":{DEMO:[rule()]}}))
+        .await
+        .unwrap();
+    let row = rows_of(DEMO, &json!([rule()])).unwrap().remove(0);
+    let started = worker
+        .make_program(&h, (DEMO.into(), "democ".into()), Due { row, again: false })
+        .await
+        .unwrap();
+    assert!(!started);
+    assert!(main.built().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

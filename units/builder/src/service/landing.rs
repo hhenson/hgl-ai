@@ -1629,6 +1629,13 @@ impl Worker {
         let mut cursor = self.end_scan.lock().await;
         let evt = h.stream_state(EVT).await?;
         let history = self.history(h).await?;
+        let prefix = prefix(h);
+        let retirements = self
+            .retirements
+            .get_or_try_init(|| h.doc_hold(&prefix))
+            .await?
+            .newest()
+            .await?;
         let host = self.lane.cfg.host.as_str();
         let mut tasks = BTreeMap::new();
         let mut openings = BTreeSet::new();
@@ -1649,6 +1656,15 @@ impl Worker {
             let Some(seen) = opening_seen(opening, evt.created) else {
                 continue;
             };
+            if retirements
+                .get(&landing(h, repo, issue))
+                .is_some_and(|row| {
+                    settled(&row.value)
+                        && Ending::of(&row.value).is_some_and(|end| end.follows(opening))
+                })
+            {
+                continue;
+            }
             let key = (repo.to_owned(), issue, id.to_owned(), seen);
             if previous.is_none_or(|scan| !scan.openings.contains(&key)) {
                 after = after.min(seen);

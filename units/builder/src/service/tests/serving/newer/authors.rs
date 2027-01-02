@@ -352,6 +352,74 @@ async fn a_replaced_build_owes_no_note() {
     site.worker.drained().await;
 }
 
+/// A refused `override end` must not leave `doc.builder.end.<id>` on the hub or cancel a
+/// beside build when the successor is already stopping or the build moved to another host.
+#[tokio::test(start_paused = true)]
+async fn a_refused_end_override_leaves_no_wish_behind() {
+    // Case 1: predecessor runs `OLD` while successor is already stopping (`end_running`).
+    let site = Site::answering(WAIT).await;
+    let h = site.h.as_ref();
+    let old = crate::live::Live::new(&site.worker.lane.cfg.root);
+    assert!(old.take(OLD).unwrap());
+    let mut row = site.row(&ask(OLD, HEAD, |_| {})).await;
+    row["status"] = "running".into();
+    h.doc_create(&key(OLD), row).await.unwrap();
+    let _beside = site.worker.look_beside(h).await.unwrap();
+    site.worker.end_running();
+    let end = json!({"way":"end","item":{"id":OLD},"reason":"stop"});
+    site.over(OLD, end.clone()).await.unwrap_err();
+    assert!(!site.worker.end_asked(h, OLD).await.unwrap());
+    assert_eq!(site.saved(OLD).await["status"], "running");
+    old.release(OLD);
+    drop(old);
+
+    // Case 2: build moves to `host-b` between `place_wish` and `end`.
+    let site = Site::answering(WAIT).await;
+    let h = site.h.as_ref();
+    let row = site.row(&ask(OLD, HEAD, |_| {})).await;
+    h.doc_create(&key(OLD), row).await.unwrap();
+    let end_write = site.memory.gate(&format!("create:{}", end_doc(OLD)));
+    let mover = async {
+        end_write.reached().await;
+        let mut d = get(h, OLD).await.unwrap();
+        d.value["host"] = "host-b".into();
+        h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+        end_write.open();
+    };
+    let (res, ()) = tokio::join!(site.over(OLD, end.clone()), mover);
+    res.unwrap_err();
+    assert!(!site.worker.end_asked(h, OLD).await.unwrap());
+    let mut row = site.saved(OLD).await;
+    row["status"] = "not-run".into();
+    row["reason"] = "host fault".into();
+    site.worker.obey_wish(h, &mut row).await.unwrap();
+    assert_eq!(row["reason"], "host fault");
+    assert!(row["note_owed"].is_null());
+
+    // Case 3: successor begins stopping while waiting for predecessor after writing the wish.
+    let site = Site::answering(WAIT).await;
+    let h = site.h.as_ref();
+    let old = crate::live::Live::new(&site.worker.lane.cfg.root);
+    assert!(old.take(OLD).unwrap());
+    let mut row = site.row(&ask(OLD, HEAD, |_| {})).await;
+    row["status"] = "running".into();
+    h.doc_create(&key(OLD), row).await.unwrap();
+    let beside = site.worker.look_beside(h).await.unwrap();
+    let mut follows = Box::pin(site.worker.follow_beside(&site.h, beside));
+    let mut watches = h.doc_watch(&end_doc(OLD)).await.unwrap();
+    let stop_after_wish = async {
+        while watches.next().await.unwrap().unwrap().value.is_null() {}
+        site.worker.end_running();
+    };
+    let override_res = tokio::select! {
+        ended = &mut follows => panic!("{ended:?}"),
+        (res, ()) = async { tokio::join!(site.over(OLD, end), stop_after_wish) } => res,
+    };
+    override_res.unwrap_err();
+    assert!(!site.worker.end_asked(h, OLD).await.unwrap());
+    old.release(OLD);
+}
+
 #[tokio::test(start_paused = true)]
 async fn health_shows_the_age_of_the_oldest_and_warns_when_it_is_late() {
     let site = Site::answering(Duration::ZERO).await;
