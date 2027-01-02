@@ -576,3 +576,75 @@ async fn an_idle_builder_lets_the_lock_go_while_the_hub_is_away() {
     let mut task = no_owner_task();
     assert!(site.worker.hand_over(away.as_ref(), &mut task).await);
 }
+
+/// hgl-ai#8800 (1): a follower waiting on a queued leader leaves the build queued on handover
+/// even when the reply to the put-back write is lost, disarms its deadline, and does not add
+/// `gate_place: null` to a non-gate build.
+#[tokio::test(start_paused = true)]
+async fn a_follower_of_a_queued_leader_stays_queued_on_handover_when_save_reply_is_lost() {
+    let mut site = Site::new(LINT).await;
+    site.submit(FIRST).await;
+    let old = site.ended(FIRST).await;
+    assert_eq!(old["status"], "pass", "{old}");
+    site.worker.drained().await;
+    let inputs = field(&old, "fingerprint").unwrap().to_owned();
+    owner::replace(site.h.as_ref(), &inputs, json!({"id": THIRD}))
+        .await
+        .unwrap();
+    let mut leader = site.ask(THIRD);
+    leader["host"] = "host-a".into();
+    leader["status"] = "queued".into();
+    leader["fingerprint"] = inputs.clone().into();
+    site.h.doc_create(&key(THIRD), leader).await.unwrap();
+
+    let (watched_tx, watched_rx) = oneshot::channel();
+    let watched_tx = Mutex::new(Some(watched_tx));
+    let lose = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lost = lose.clone();
+    site.h = Faulty::picked(&site.h, move |call, name, row| {
+        if call == "watch" && name == key(THIRD) {
+            if let Some(tx) = watched_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            return Fault::No;
+        }
+        let again = call == "put" && name == key(SECOND) && row["status"] == "queued";
+        if again && lost.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            Fault::Lost
+        } else {
+            Fault::No
+        }
+    });
+
+    site.submit(SECOND).await;
+    watched_rx.await.unwrap();
+    assert_eq!(site.worker.slots.available_permits(), 1);
+
+    lose.store(true, std::sync::atomic::Ordering::SeqCst);
+    let none = tokio::sync::mpsc::unbounded_channel().1;
+    let mut armed = std::mem::replace(&mut site.armed, none);
+    let landing = site.worker.cleanup.lock().await;
+    let mut task = no_owner_task();
+    let mut handing = Box::pin(site.worker.hand_over(site.h.as_ref(), &mut task));
+    assert!(handing.as_mut().now_or_never().is_none());
+    let retry = crate::waits::Waits::default().result_retry;
+    let retry = chrono::Duration::from_std(retry).unwrap();
+    tokio::select! {
+        () = async { while armed.recv().await.unwrap() != retry {} } => {}
+        row = site.ended(SECOND) => panic!("ended and not queued again: {row}"),
+    }
+    assert!(!lose.load(std::sync::atomic::Ordering::SeqCst));
+    // Advance past the build limit to confirm the job budget was disarmed.
+    site.clock.advance(chrono::Duration::hours(1));
+    site.worker.drained().await;
+    drop(landing);
+    assert!(handing.await);
+
+    let row = site.saved(SECOND).await;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert!(
+        row.get("gate_place").is_none(),
+        "non-gate build must not gain gate_place: null: {row}"
+    );
+    assert!(!site.worker.live.holds(SECOND));
+}

@@ -476,8 +476,8 @@ fn summary(value: &Value) -> Value {
 struct State {
     at: u64,
     docs: BTreeMap<String, Entry>,
-    /// The latest ended record evicted for each source and host, restored if a shown one goes.
-    reserve: BTreeMap<(&'static str, String), (String, Entry)>,
+    /// Ended records evicted for each source and host, by end and name; the latest returns first.
+    reserve: BTreeMap<(&'static str, String), BTreeMap<(String, String), Entry>>,
     changes: VecDeque<(u64, String)>,
     /// Readers before this change must start again.
     discarded: u64,
@@ -573,15 +573,26 @@ impl State {
         let excess = ended.len().saturating_sub(RECENT_ACTIVITY);
         let left = ended.len() - excess;
         let reserve = (source.of, host.to_owned());
-        for (_, name) in ended.into_iter().take(excess) {
+        for (ended_at, name) in ended.into_iter().take(excess) {
             let entry = self.docs.remove(&name).expect("an ended record");
             self.record(at, name.clone(), None);
-            self.reserve.insert(reserve.clone(), (name, entry));
+            self.reserve
+                .entry(reserve.clone())
+                .or_default()
+                .insert((ended_at, name), entry);
         }
-        if left < RECENT_ACTIVITY
-            && let Some((name, entry)) = self.reserve.remove(&reserve)
-        {
+        for _ in left..RECENT_ACTIVITY {
+            let restored = self
+                .reserve
+                .get_mut(&reserve)
+                .and_then(|ended| ended.pop_last());
+            let Some(((_, name), entry)) = restored else {
+                break;
+            };
             self.record(at, name, Some(entry));
+        }
+        if self.reserve.get(&reserve).is_some_and(BTreeMap::is_empty) {
+            self.reserve.remove(&reserve);
         }
     }
 
@@ -788,7 +799,6 @@ impl Feed {
         let accepted = |value: &Value| schema::accepts(source.contract, value);
         let fact = first::read(&doc.name, &doc.value, accepted);
         let console = (doc.name == RULES).then(|| doc.value["console"].clone());
-        let activity_host = doc.value["host"].as_str().map(str::to_owned);
         let read = if console.is_some()
             && !doc.is_deleted()
             && (!doc.value.is_object() || doc.value["withdrawn"] == true)
@@ -823,7 +833,10 @@ impl Feed {
                 Err(_) if doc.name == RULES => return refused || found,
                 Err(_) => None,
             };
-            state.reserve.retain(|_, (name, _)| name != &doc.name);
+            for ended in state.reserve.values_mut() {
+                ended.retain(|(_, name), _| name != &doc.name);
+            }
+            state.reserve.retain(|_, ended| !ended.is_empty());
             // Nothing that a page was told of has changed: it does not hear of a comment
             // on an issue, or of fields that the page does not show.
             let told = state.docs.get(&doc.name).map(|e| &e.value);
@@ -833,9 +846,9 @@ impl Feed {
             let host = state
                 .docs
                 .get(&doc.name)
+                .or(value.as_ref())
                 .and_then(|entry| entry.value["host"].as_str())
-                .map(str::to_owned)
-                .or(activity_host);
+                .map(str::to_owned);
             state.record(at, doc.name.clone(), value);
             state.trim_activity(at, source, host.as_deref());
             true
@@ -894,9 +907,12 @@ impl Feed {
         self.change(|state, at| {
             state.tests.keep(source.of, &unread);
             state.mains.keep(source.of, &unread);
-            state
-                .reserve
-                .retain(|(of, _), (name, _)| *of != source.of || unread.contains(name));
+            state.reserve.retain(|(of, _), ended| {
+                if *of == source.of {
+                    ended.retain(|(_, name), _| unread.contains(name));
+                }
+                !ended.is_empty()
+            });
             let gone: Vec<_> = state
                 .docs
                 .keys()
@@ -1366,62 +1382,90 @@ mod tests {
         assert_eq!((left, kept.order.len()), (vec![2, 3, 4], 3));
     }
 
+    fn finished_build(source: &Source, n: usize) -> Doc {
+        let inputs: BTreeMap<String, String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
+                .unwrap();
+        let example = &inputs["builder/doc.builder.build.v2.examples/ok/ready-test-plan.json"];
+        let id = format!("20261223-090000-{n:06}");
+        let mut value: Value = serde_json::from_str(example).unwrap();
+        value["id"] = json!(id);
+        value["ended_at"] = json!(format!("20261223T{n:02}0000Z"));
+        Doc {
+            name: format!("{}{id}", source.of),
+            value,
+            revision: hgl_ai_kit::Revision(1),
+            created: Time::UNIX_EPOCH,
+        }
+    }
+
+    fn withdrawn_build(source: &Source, n: usize) -> Doc {
+        Doc {
+            name: format!("{}20261223-090000-{n:06}", source.of),
+            value: json!({"withdrawn": true}),
+            revision: hgl_ai_kit::Revision(2),
+            created: Time::UNIX_EPOCH,
+        }
+    }
+
+    fn activity_names(feed: &Feed) -> Vec<String> {
+        feed.since(0, Time::UNIX_EPOCH).1["docs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     #[test]
     fn machine_activity_keeps_the_last_five_finished_builds() {
         let feed = Feed::default();
         let live = Live::default();
         let source = sources().find(|s| s.of == first::BUILD).unwrap();
-        let inputs: BTreeMap<String, String> =
-            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contracts.json")))
-                .unwrap();
-        let example = &inputs["builder/doc.builder.build.v2.examples/ok/ready-test-plan.json"];
-        let put = |n: usize| {
-            let id = format!("20261223-090000-{n:06}");
-            let mut value: Value = serde_json::from_str(example).unwrap();
-            value["id"] = json!(id);
-            value["ended_at"] = json!(format!("20261223T{n:02}0000Z"));
-            feed.put(
-                &source,
-                Doc {
-                    name: format!("{}{id}", source.of),
-                    value,
-                    revision: hgl_ai_kit::Revision(1),
-                    created: Time::UNIX_EPOCH,
-                },
-                &live,
-            );
-        };
+        let put = |n| feed.put(&source, finished_build(&source, n), &live);
         for n in [0, 6, 1, 5, 2, 4, 3] {
             put(n);
         }
         put(7);
-        let names: Vec<_> = feed.state().docs.keys().cloned().collect();
         assert_eq!(
-            names,
+            activity_names(&feed),
             (3..=7)
                 .map(|n| format!("{}20261223-090000-{n:06}", source.of))
                 .collect::<Vec<_>>()
         );
 
         let (at, _) = feed.since(0, Time::UNIX_EPOCH);
-        feed.put(
-            &source,
-            Doc {
-                name: format!("{}20261223-090000-000007", source.of),
-                value: json!({"withdrawn": true}),
-                revision: hgl_ai_kit::Revision(2),
-                created: Time::UNIX_EPOCH,
-            },
-            &live,
-        );
+        feed.put(&source, withdrawn_build(&source, 7), &live);
         let update = feed.since(at, Time::UNIX_EPOCH).1;
         assert!(update["docs"][format!("{}20261223-090000-000002", source.of)].is_object());
         assert!(update["docs"][format!("{}20261223-090000-000007", source.of)].is_null());
-
-        let fresh = feed.since(0, Time::UNIX_EPOCH).1;
-        let names: Vec<_> = fresh["docs"].as_object().unwrap().keys().cloned().collect();
         assert_eq!(
-            names,
+            activity_names(&feed),
+            (2..=6)
+                .map(|n| format!("{}20261223-090000-{n:06}", source.of))
+                .collect::<Vec<_>>()
+        );
+
+        feed.put(&source, withdrawn_build(&source, 6), &live);
+        assert_eq!(
+            activity_names(&feed),
+            (1..=5)
+                .map(|n| format!("{}20261223-090000-{n:06}", source.of))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn machine_activity_restores_the_latest_evicted_after_out_of_order_arrivals() {
+        let feed = Feed::default();
+        let live = Live::default();
+        let source = sources().find(|s| s.of == first::BUILD).unwrap();
+        for n in [3, 4, 5, 6, 7, 2, 1] {
+            feed.put(&source, finished_build(&source, n), &live);
+        }
+        feed.put(&source, withdrawn_build(&source, 7), &live);
+        assert_eq!(
+            activity_names(&feed),
             (2..=6)
                 .map(|n| format!("{}20261223-090000-{n:06}", source.of))
                 .collect::<Vec<_>>()
