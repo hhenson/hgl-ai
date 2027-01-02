@@ -12,7 +12,7 @@ const SAMPLE: usize = 20;
 pub(super) struct Tests(BTreeMap<String, (u64, u64)>);
 
 /// Where the pending build `r` is or will be. One that was accepted has a host once it is chosen.
-fn host_of(r: &Value) -> Option<&str> {
+pub(super) fn host_of(r: &Value) -> Option<&str> {
     match accepted::is_unplaced(r) {
         true => r["placing"]["choice"]["host"].as_str(),
         false => r["host"].as_str(),
@@ -114,6 +114,29 @@ impl Worker {
         let shown = shown.filter(|d| d.value["owner"] == owner);
         let slots = shown.and_then(|d| d.value["in_force"]["set"]["test_slots"][repo].as_u64());
         Ok(slots.unwrap_or(0))
+    }
+
+    /// The TEST slots for `repo` that are in force at `host`, by its current owner epoch.
+    pub(super) async fn in_force_test_slots(
+        &self,
+        h: &dyn Hub,
+        host: &str,
+        repo: &str,
+    ) -> Result<u64> {
+        if host == self.lane.cfg.host {
+            return Ok(self.slots.test_slots(repo).into());
+        }
+        let epoch = match h.doc_get(&owner::owner_doc(host)).await? {
+            Some(owner) => owner.value["epoch"].as_i64(),
+            None => h
+                .doc_get(&format!("doc.builder.sign.{host}"))
+                .await?
+                .and_then(|sign| sign.value["owner"].as_i64()),
+        };
+        let Some(epoch) = epoch else {
+            return Ok(0);
+        };
+        self.test_slots_of(h, host, epoch, repo).await
     }
 
     /// The choice of a host among `candidates` that holds compiled files for the build `of`,

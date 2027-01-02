@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 14] = [
+pub(super) const KEPT: [&str; 18] = [
     "asked_order",
     "reservation_parent",
     "reservation_ended",
@@ -25,6 +25,10 @@ pub(super) const KEPT: [&str; 14] = [
     "again_of",
     "without",
     "replaces",
+    "batch",
+    "main_head",
+    "main_place",
+    "ask",
 ];
 
 /// The commit of main and the recipe revision that an attempt of the build `r` had chosen,
