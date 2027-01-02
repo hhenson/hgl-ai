@@ -8,7 +8,7 @@ fn demo(f: &Fixture) -> Value {
     fs::write(dir.join("bin/beside"), "beside").unwrap();
     script(
         &dir.join("bin/demo-check"),
-        r#"printf '%s\n' "$HOME" "$TMPDIR" "${XDG_CONFIG_HOME:-none}" "$#" "$1" "$(cat "$(dirname "$0")/beside")"
+        r#"printf '%s\n' "$HOME" "$TMPDIR" "$CARGO_HOME" "${XDG_CONFIG_HOME:-none}" "$#" "$1" "$(cat "$(dirname "$0")/beside")"
 echo kept >"$HOME/cache""#,
     );
     json!([{"name":"demo-check","for":"Checks a file.","dir":dir,"file":"bin/demo-check",
@@ -20,7 +20,12 @@ fn ran(f: &Fixture) {
     let said = fs::read_to_string(f.root.join("said")).unwrap();
     let lines: Vec<_> = said.lines().collect();
     assert_eq!(lines[0], format!("{}/programs-home", lines[1]), "{said}");
-    assert_eq!(lines[2..], ["none", "2", "a  b", "beside"], "{said}");
+    assert_eq!(
+        lines[2],
+        format!("{}/programs-home/.cargo", lines[1]),
+        "{said}"
+    );
+    assert_eq!(lines[3..], ["none", "2", "a  b", "beside"], "{said}");
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     assert!(prompt.contains("- `demo-check` (Checks a file.): built from main at 4f1d2c3b4a59, "));
     assert!(prompt.contains("- `democ` (Compiles.): not there: none was built yet."));

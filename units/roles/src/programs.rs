@@ -1,16 +1,16 @@
 //! The programs of landed main that an implementor or a reviewer can run (hgl-ai#7877).
-//! `docs/programs.md` says what the turn gets.
+//! `contracts/README.md` ("Programs of landed main in a turn") says what the turn gets.
 use crate::{Env, job::Job, launch::author_cargo_home, limits::Limits, redact::single_line};
 use anyhow::{Context as _, Result, ensure};
-use hgl_ai_kit::clock::{Time, parse_stamp};
+use hgl_ai_kit::{
+    adaptor::{login::plain_absolute, proc::executable},
+    clock::{Time, parse_stamp},
+};
 use serde::Deserialize;
 use std::{
     ffi::{OsStr, OsString},
     io::Write as _,
-    os::unix::{
-        ffi::OsStrExt as _,
-        fs::{OpenOptionsExt as _, PermissionsExt as _},
-    },
+    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
 };
 
@@ -57,27 +57,28 @@ struct Entries {
     path: OsString,
 }
 
-/// Make the entries for the rows of `j`. `own` has the task's directories: what is there can
-/// be the work of a turn. Nothing here stops the turn.
-pub fn prepare(env: &Env, j: &Job, limits: &Limits, own: [&Path; 2], now: Time) -> Programs {
+/// Make the entries for the rows of `j`. `own` has the task, checkout and session directories:
+/// what is there can be written by a turn. Nothing here stops the turn.
+pub fn prepare(env: &Env, j: &Job, limits: &Limits, own: [&Path; 3], now: Time) -> Programs {
     let mut programs = Programs::default();
     let rows = j.programs.as_deref().unwrap_or_default();
     if rows.is_empty() || !matches!(j.role.as_str(), "implementor" | "reviewer") {
         return programs;
     }
-    let before = search_path(env, j, limits, own[0]);
-    let entries = Entries::new(&before, &own)
-        .inspect_err(|e| tracing::warn!("no directory for the turn's programs: {e:#}"))
-        .ok();
+    let own = own.map(canonical_or_self);
+    let cwd = &own[1];
+    let before = search_path(env, j, limits, &own[0]);
+    let entries = Entries::new(env, &before, &own)
+        .inspect_err(|e| tracing::warn!("no directory for the turn's programs: {e:#}"));
     for row in rows {
         let said = if let Some(why) = &row.missing {
             format!("not there: {}", single_line(why, 1200))
-        } else if on_path(&before, &row.name) {
+        } else if on_path(&before, cwd, &row.name) {
             "left out, because your PATH has a command of that name already".into()
         } else {
             let made = entries
                 .as_ref()
-                .context("the turn has no directory for it")
+                .map_err(|e| anyhow::anyhow!("{e}"))
                 .and_then(|entries| entries.add(row, &own, now));
             match made {
                 Ok((dir, built)) => {
@@ -96,26 +97,20 @@ pub fn prepare(env: &Env, j: &Job, limits: &Limits, own: [&Path; 2], now: Time) 
         let line = format!("- `{}` ({purpose}): {said}.", row.name);
         programs.lines.push(line);
     }
-    programs.entries = entries.filter(|_| !programs.dirs.is_empty());
+    programs.entries = entries.ok().filter(|_| !programs.dirs.is_empty());
     programs
 }
 
 impl Programs {
     /// The directories that cap lets the run read, and its PATH. None without a program.
-    /// `session` is the one directory that the run can write and that was not known when the
-    /// entries were made.
-    pub fn sandbox(&self, session: &Path) -> Option<(Vec<&Path>, &OsStr)> {
+    pub fn sandbox(&self) -> Option<(Vec<&Path>, &OsStr)> {
         let entries = self.entries.as_ref()?;
-        let all = [&entries.at].into_iter().chain(&self.dirs);
-        let readable = all.map(PathBuf::as_path).filter(|dir| {
-            // Cap would refuse the whole run.
-            let inside = overlap(dir, session);
-            if inside {
-                tracing::warn!("a program of the turn is in its session and cannot be granted");
-            }
-            !inside
-        });
-        Some((readable.collect(), &entries.path))
+        let readable = [&entries.at]
+            .into_iter()
+            .chain(&self.dirs)
+            .map(PathBuf::as_path)
+            .collect();
+        Some((readable, &entries.path))
     }
 
     /// The part of the prompt, and nothing for a turn without rows.
@@ -132,15 +127,16 @@ impl Programs {
 }
 
 impl Entries {
-    fn new(before: &[PathBuf], own: &[&Path]) -> Result<Self> {
+    fn new(env: &Env, before: &[PathBuf], own: &[PathBuf]) -> Result<Self> {
+        let parent = env_path(env, "TMPDIR").unwrap_or_else(std::env::temp_dir);
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir_in(parent)?;
         // Cap takes no path with a link in it.
         let at = dir.path().canonicalize()?;
         ensure!(
             !own.iter().any(|own| overlap(&at, own)),
-            "the directory for temporary files is in the task's"
+            "the directory for temporary files is where a turn can write"
         );
         let path = std::env::join_paths(before.iter().chain([&at]))?;
         let _dir = dir;
@@ -148,7 +144,7 @@ impl Entries {
     }
 
     /// Make the entry of `row`. Its directory, and what the prompt says of the build.
-    fn add(&self, row: &Row, own: &[&Path], now: Time) -> Result<(PathBuf, String)> {
+    fn add(&self, row: &Row, own: &[PathBuf], now: Time) -> Result<(PathBuf, String)> {
         let (Some(dir), Some(file), Some(sha), Some(at)) =
             (&row.dir, &row.file, &row.main_sha, &row.built_at)
         else {
@@ -164,20 +160,12 @@ impl Entries {
             program.starts_with(&dir),
             "its file is outside its directory"
         );
-        ensure!(runs(&program), "its file is no program");
+        ensure!(executable(&program), "its file is no program");
         ensure!(
             !own.iter().any(|own| overlap(&dir, own)),
             "its files are where a turn can write"
         );
-        let mut entry = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o500)
-            .open(self.at.join(&row.name))
-            .context("its entry cannot be made")?;
-        entry
-            .write_all(&script(&program))
-            .context("its entry cannot be written")?;
+        publish(&self.at, &row.name, |f| f.write_all(&script(&program)))?;
         let said = format!(
             "built from main at {}, {}, without the change of this task",
             &sha[..12],
@@ -187,15 +175,38 @@ impl Entries {
     }
 }
 
+/// Write a wrapper to a temporary file first and publish it only once complete and
+/// executable, so a failed write or duplicate name leaves no partial command on PATH.
+fn publish(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".entry-")
+        .tempfile_in(dir)
+        .context("its entry cannot be made")?;
+    write(tmp.as_file_mut()).context("its entry cannot be written")?;
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o500))
+        .context("its entry cannot be made")?;
+    tmp.persist_noclobber(dir.join(name))
+        .map_err(|e| e.error)
+        .context("its entry cannot be made")?;
+    Ok(())
+}
+
 /// Start `program` by its own path, so that it finds what is beside it. Cap gives the run a
-/// private TMPDIR, but on Linux, and for Agy, the HOME of the account, which the run cannot
-/// write. The login's XDG directories are as closed, and without them the caches follow HOME.
+/// private TMPDIR, but on Linux, and for Agy and Kimi, the HOME of the account, which the run
+/// cannot write. Author Cargo sets CARGO_HOME to a persistent directory across turns. Keep the
+/// program's HOME, CARGO_HOME and XDG caches inside the turn's private scratch.
 fn script(program: &Path) -> Vec<u8> {
     let mut text = br#"#!/bin/sh
 HOME=${TMPDIR:?names no directory for this program}/programs-home
-export HOME
+CARGO_HOME=$HOME/.cargo
+export HOME CARGO_HOME
 unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
-mkdir -p "$HOME" || exit 1
+mkdir -p "$CARGO_HOME" || exit 1
 exec '"#
         .to_vec();
     for &b in program.as_os_str().as_bytes() {
@@ -208,18 +219,21 @@ exec '"#
     text
 }
 
-/// The turn's PATH without the programs. A seat adaptor puts Cargo's directory last where it
-/// is not there yet, so it is added here, before the programs. On macOS only Agy's adaptor
-/// has the HOME of the account. That of the others is new and empty.
+/// The turn's PATH without the programs. Each seat adaptor appends its Cargo bin directory
+/// when it is not already on PATH, so put that directory before the programs here. On macOS
+/// without author Cargo, Codex and Claude receive a per-run scratch HOME created inside cap
+/// after launch, whose `.cargo/bin` is empty and unknown here.
 fn search_path(env: &Env, j: &Job, limits: &Limits, task: &Path) -> Vec<PathBuf> {
-    let get = |key: &str| env.get(OsStr::new(key)).filter(|v| !v.is_empty());
-    let mut dirs: Vec<PathBuf> = get("PATH")
+    let mut dirs: Vec<PathBuf> = env
+        .get(OsStr::new("PATH"))
         .map(|path| std::env::split_paths(path).collect())
         .unwrap_or_default();
     let cargo = if j.role == "implementor" && j.author_cargo(limits) {
         Some(author_cargo_home(task))
-    } else if cfg!(target_os = "linux") || j.binding.runtime == "agy" {
-        get("HOME").map(|home| Path::new(home).join(".cargo"))
+    } else if matches!(j.binding.runtime.as_str(), "agy" | "kimi") {
+        seat_home(env, &j.binding.runtime).map(|home| home.join(".cargo"))
+    } else if cfg!(target_os = "linux") {
+        env_path(env, "HOME").map(|home| home.join(".cargo"))
     } else {
         None
     };
@@ -230,15 +244,101 @@ fn search_path(env: &Env, j: &Job, limits: &Limits, task: &Path) -> Vec<PathBuf>
     dirs
 }
 
-/// Whether the turn has a command `name` without the programs.
-fn on_path(dirs: &[PathBuf], name: &str) -> bool {
-    dirs.iter()
-        .any(|dir| dir.is_absolute() && runs(&dir.join(name)))
+fn env_path(env: &Env, key: &str) -> Option<PathBuf> {
+    env.get(OsStr::new(key))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
-fn runs(file: &Path) -> bool {
-    file.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+/// The HOME that `seat-agy` or `seat-kimi` uses to locate its `.cargo/bin`: `[seat-<runtime>]
+/// home` from the host file when set, else the account home for Kimi on macOS, else `$HOME`.
+fn seat_home(env: &Env, runtime: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let account = (runtime == "kimi").then(account_home).flatten();
+    #[cfg(not(target_os = "macos"))]
+    let account: Option<PathBuf> = None;
+    seat_home_with(env, runtime, account)
+}
+
+fn seat_home_with(env: &Env, runtime: &str, account: Option<PathBuf>) -> Option<PathBuf> {
+    let unit = format!("seat-{runtime}");
+    if let Some(home) = configured_home(env, &unit) {
+        return Some(home);
+    }
+    let env_home = env_path(env, "HOME");
+    if let Some(account) = account
+        && env_home
+            .as_deref()
+            .is_none_or(|home| same_dir(home, &account))
+    {
+        return Some(account);
+    }
+    env_home
+}
+
+fn configured_home(env: &Env, unit: &str) -> Option<PathBuf> {
+    let table = crate::limits::host_table(env, unit).ok()?;
+    let home = PathBuf::from(table.get("home")?.as_str()?);
+    let ok = plain_absolute(&home)
+        && home.parent().is_some()
+        && home.components().collect::<PathBuf>().as_os_str() == home.as_os_str();
+    ok.then_some(home)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    canonical_or_self(a) == canonical_or_self(b)
+}
+
+#[cfg(target_os = "macos")]
+fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut buf = [0u8; 16 * 1024];
+    let mut row: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: `row` is plain data and `buf` outlives the copied `pw_dir` bytes.
+    let ok = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut row,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if ok != 0 || found.is_null() || row.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(row.pw_dir) }
+        .to_bytes()
+        .to_vec();
+    Some(PathBuf::from(OsString::from_vec(dir))).filter(|dir| dir.is_absolute())
+}
+
+/// Whether the turn has a command `name` without the programs. Relative and empty PATH
+/// components are searched relative to `cwd`, as the shell does.
+fn on_path(dirs: &[PathBuf], cwd: &Path, name: &str) -> bool {
+    dirs.iter().any(|dir| executable(&cwd.join(dir).join(name)))
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    let mut rest = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            rest.push(name.to_os_string());
+        }
+        if let Ok(mut real) = parent.canonicalize() {
+            for part in rest.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {

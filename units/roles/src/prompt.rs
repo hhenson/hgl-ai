@@ -104,6 +104,29 @@ pub(crate) fn task_class<'a>(job: &'a Job, file: &'a Value) -> Option<&'a str> {
     class
 }
 
+/// Build an implementor prompt with plain defaults for unit tests.
+#[cfg(test)]
+pub(crate) fn plain(job: &Job) -> String {
+    build(Context {
+        job,
+        file: &json!({}),
+        held: None,
+        refresh: None,
+        formatted: None,
+        format_errors: None,
+        unsent: None,
+        passed: None,
+        pass: None,
+        elsewhere: &Default::default(),
+        build: None,
+        merge: None,
+        ready: &Ask::Plain,
+        given: None,
+        limits: &Limits::default(),
+        relay: false,
+    })
+}
+
 pub fn build(c: Context<'_>) -> String {
     let j = c.job;
     let b = &j.binding;

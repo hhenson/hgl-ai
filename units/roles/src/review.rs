@@ -859,7 +859,7 @@ fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfil
     Ok(file)
 }
 
-fn check_prompt(prompt: &str, limit: PromptLimit) -> Result<()> {
+pub(crate) fn check_prompt(prompt: &str, limit: PromptLimit) -> Result<()> {
     let size = PromptSize::of(prompt);
     ensure!(
         limit.accepts(size),

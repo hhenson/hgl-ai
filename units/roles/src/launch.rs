@@ -260,7 +260,7 @@ fn cap(
     if let Some(dir) = reads {
         cmd.arg("--readable").arg(dir);
     }
-    if let Some((dirs, path)) = j.runnable.get().and_then(|p| p.sandbox(session)) {
+    if let Some((dirs, path)) = j.runnable.get().and_then(|p| p.sandbox()) {
         cmd.env("PATH", path);
         for dir in dirs {
             cmd.arg("--readable").arg(dir);
@@ -623,17 +623,26 @@ fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn launch(
+/// The binding's session directory and temporary binding file, resolved before the prompt
+/// so `programs` can reject any overlap with the real session directory.
+pub struct Session {
+    dir: PathBuf,
+    binding: tempfile::NamedTempFile,
+}
+
+impl Session {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+pub async fn session(
     env: &Env,
     handler: &TurnHandler<'_>,
     dir: &Path,
-    prompt: String,
-    idle: crate::run_lock::Idle,
-    out: &mut dyn Write,
     control: &mut soft_limit::Control<'_>,
     run: &mut Run,
-) -> Result<()> {
+) -> Result<Session> {
     let j = handler.job;
     let copy = j.copy();
     let stop = control.stop.clone();
@@ -683,6 +692,41 @@ pub async fn launch(
             "reviewer session overlaps the task tree"
         );
     }
+    Ok(Session {
+        dir: session,
+        binding,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn launch(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    prompt: String,
+    idle: crate::run_lock::Idle,
+    out: &mut dyn Write,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<()> {
+    let session = session(env, handler, dir, control, run).await?;
+    run_with(env, handler, dir, session, prompt, idle, out, control, run).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    session: Session,
+    prompt: String,
+    idle: crate::run_lock::Idle,
+    out: &mut dyn Write,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<()> {
+    let j = handler.job;
+    let cwd = &handler.trees.checkout;
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
     #[cfg(target_os = "linux")]
     let record = Some(idle.slice_record()?);
@@ -693,8 +737,8 @@ pub async fn launch(
         j,
         dir,
         (cwd.as_path(), output.as_deref()),
-        &session,
-        binding.path(),
+        &session.dir,
+        session.binding.path(),
         record.as_deref(),
     )?;
     let endpoint = Endpoint::bind().await?;
@@ -831,7 +875,7 @@ pub async fn launch(
         json!({"session":session,"result_ok":run.result["result_ok"]})
     });
     run.model_outcome(code)?;
-    run.capture = crate::record::capture(&session, &run.result);
+    run.capture = crate::record::capture(&session.dir, &run.result);
     Ok(())
 }
 

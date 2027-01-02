@@ -118,8 +118,8 @@ enum Unmade {
 
 impl Checkout {
     /// Make the programs of landed main ready, before the prompt says which are there.
-    fn programs(&self, env: &Env, j: &Job, limits: &Limits) {
-        let own = [self.dir.as_path(), self.trees.checkout.as_path()];
+    fn programs(&self, env: &Env, j: &Job, limits: &Limits, session: &std::path::Path) {
+        let own = [self.dir.as_path(), self.trees.checkout.as_path(), session];
         let _ = j
             .runnable
             .set(programs::prepare(env, j, limits, own, UtcClock.now()));
@@ -1958,7 +1958,8 @@ async fn run_held(
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
-            ck.programs(env, j, &limits);
+            let session = launch::session(env, &handler, &ck.dir, control, &mut run).await?;
+            ck.programs(env, j, &limits, session.dir());
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -1978,7 +1979,10 @@ async fn run_held(
                 relay: control.bridge.is_some(),
             });
             let prompt = prompt::start(&base) + &task;
-            launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
+            launch::run_with(
+                env, &handler, &ck.dir, session, prompt, idle, out, control, &mut run,
+            )
+            .await
         };
         if let Err(e) = launched.await {
             run.failed(e);
@@ -2370,8 +2374,8 @@ async fn review_turn(
     };
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
-    ck.programs(env, j, &limits);
-    let task = match review.kind {
+    let base_prompt = prompt::start(&base);
+    let task_prompt = || match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());
             prompt::review(j, review, &scope, given, &limits, relay)
@@ -2379,9 +2383,11 @@ async fn review_turn(
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
-    let mut prompt = prompt::start(&base) + &task;
+    let mut prompt = base_prompt.clone() + &task_prompt();
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    let diff_start = prompt.len();
     scope.append_diff(&ck.trees, review, &mut prompt, limit)?;
+    let diff = prompt[diff_start..].to_owned();
     let prepared = prepared::request(
         (&j.turn_id, j.binding.number),
         false,
@@ -2395,9 +2401,19 @@ async fn review_turn(
     }
     ck.forget_given(j)?;
     let mut run = Run::default();
-    if let Err(e) =
-        launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
-    {
+    let launched = async {
+        let session = launch::session(env, &handler, &ck.dir, control, &mut run).await?;
+        if review.kind == Kind::Review && j.programs.as_ref().is_some_and(|rows| !rows.is_empty()) {
+            ck.programs(env, j, &limits, session.dir());
+            prompt = base_prompt + &task_prompt() + &diff;
+            crate::review::check_prompt(&prompt, limit)?;
+        }
+        launch::run_with(
+            env, &handler, &ck.dir, session, prompt, idle, out, control, &mut run,
+        )
+        .await
+    };
+    if let Err(e) = launched.await {
         run.failed(e);
     }
     // What is left of the run can still write, so the checkout is looked at after its end.

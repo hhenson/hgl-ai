@@ -1,5 +1,5 @@
 use super::*;
-use crate::{job::example, prompt, review::tests::scope, target::Ask};
+use crate::{job::example, prompt, review::tests::scope};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::symlink};
 
@@ -9,10 +9,11 @@ struct Place {
     _keep: tempfile::TempDir,
     root: PathBuf,
     task: PathBuf,
+    session: PathBuf,
     env: Env,
 }
 
-fn executable(path: &Path) {
+fn make_executable(path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, "").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -23,7 +24,9 @@ impl Place {
         let keep = tempfile::tempdir().unwrap();
         let root = keep.path().canonicalize().unwrap();
         let task = root.join("task");
+        let session = root.join("session");
         fs::create_dir_all(task.join("src")).unwrap();
+        fs::create_dir(&session).unwrap();
         fs::create_dir(root.join("scratch")).unwrap();
         let env = [
             ("PATH".into(), root.join("bin").into()),
@@ -36,6 +39,7 @@ impl Place {
             _keep: keep,
             root,
             task,
+            session,
             env,
         }
     }
@@ -43,7 +47,7 @@ impl Place {
     /// A row that is there, with its program in a directory of its own.
     fn row(&self, name: &str) -> Value {
         let dir = self.root.join("programs").join(name);
-        executable(&dir.join("bin").join(name));
+        make_executable(&dir.join("bin").join(name));
         json!({"name":name,"for":format!("Runs {name}."),"dir":dir,
             "file":format!("bin/{name}"),"main_sha":SHA,"built_at":"20261219T070000Z"})
     }
@@ -59,7 +63,11 @@ impl Place {
     }
 
     fn prepared(&self, job: &Job) -> Programs {
-        let own = [self.task.as_path(), &self.task.join("src")];
+        self.prepared_with_session(job, &self.session)
+    }
+
+    fn prepared_with_session(&self, job: &Job, session: &Path) -> Programs {
+        let own = [self.task.as_path(), &self.task.join("src"), session];
         let now = parse_stamp("20261219T123000Z").unwrap();
         prepare(&self.env, job, &Limits::read(&self.env), own, now)
     }
@@ -69,8 +77,8 @@ impl Place {
     }
 
     /// What the run may read, and its PATH where the programs changed it.
-    fn sandbox(&self, job: &Job, session: &Path) -> (Vec<PathBuf>, Option<Vec<PathBuf>>) {
-        let Some((readable, path)) = job.runnable.get().unwrap().sandbox(session) else {
+    fn sandbox(&self, job: &Job) -> (Vec<PathBuf>, Option<Vec<PathBuf>>) {
+        let Some((readable, path)) = job.runnable.get().unwrap().sandbox() else {
             return (vec![], None);
         };
         let readable = readable.into_iter().map(Path::to_owned).collect();
@@ -84,35 +92,14 @@ fn told(job: &Job) -> String {
     s
 }
 
-fn author_prompt(job: &Job) -> String {
-    prompt::build(prompt::Context {
-        job,
-        file: &json!({}),
-        held: None,
-        refresh: None,
-        formatted: None,
-        format_errors: None,
-        unsent: None,
-        passed: None,
-        pass: None,
-        elsewhere: &Default::default(),
-        build: None,
-        merge: None,
-        ready: &Ask::Plain,
-        given: None,
-        limits: &Limits::default(),
-        relay: false,
-    })
-}
-
 #[test]
 fn a_program_is_readable_and_last_on_path_and_nothing_beside_it_is_a_command() {
     let p = Place::new();
     let (one, two) = (p.row("demo-check"), p.row("democ"));
     let dirs = [&one, &two].map(|row| PathBuf::from(row["dir"].as_str().unwrap()));
-    executable(&dirs[0].join("bin/helper"));
+    make_executable(&dirs[0].join("bin/helper"));
     let job = p.given(json!([one, two]));
-    let (readable, path) = p.sandbox(&job, &p.root.join("session"));
+    let (readable, path) = p.sandbox(&job);
     let entries = &readable[0];
     assert_eq!(readable[1..], dirs);
     let cargo = author_cargo_home(&p.task).join("bin");
@@ -124,8 +111,10 @@ fn a_program_is_readable_and_last_on_path_and_nothing_beside_it_is_a_command() {
     names.sort();
     assert_eq!(names, ["demo-check", "democ"]);
     let entry = entries.join("democ");
-    assert!(runs(&entry));
+    assert!(executable(&entry));
     let text = fs::read_to_string(&entry).unwrap();
+    assert!(text.contains("CARGO_HOME=$HOME/.cargo\n"), "{text}");
+    assert!(text.contains("export HOME CARGO_HOME\n"), "{text}");
     let start = format!("exec '{}' \"$@\"\n", dirs[1].join("bin/democ").display());
     assert!(text.ends_with(&start), "{text}");
 
@@ -138,7 +127,7 @@ fn a_program_is_readable_and_last_on_path_and_nothing_beside_it_is_a_command() {
 #[test]
 fn the_prompt_has_a_line_for_each_row() {
     let p = Place::new();
-    executable(&p.root.join("bin/taken"));
+    make_executable(&p.root.join("bin/taken"));
     let job = p.given(json!([p.row("demo-check"), p.row("taken"),
         {"name":"democ","for":"Compiles.","missing":"none was built yet"}]));
     let s = told(&job);
@@ -151,30 +140,111 @@ fn the_prompt_has_a_line_for_each_row() {
             "- `democ` (Compiles.): not there: none was built yet.",
         ]
     );
-    let (readable, _) = p.sandbox(&job, &p.root.join("session"));
+    let (readable, _) = p.sandbox(&job);
     assert_eq!(readable.len(), 2, "the entries and one program");
     assert!(!readable[0].join("taken").exists());
-    assert!(author_prompt(&job).contains(&s));
+    assert!(prompt::plain(&job).contains(&s));
 }
 
 #[test]
 fn a_program_of_the_author_s_own_cargo_directory_is_on_path_already() {
     let p = Place::new();
-    executable(&author_cargo_home(&p.task).join("bin/democ"));
+    make_executable(&author_cargo_home(&p.task).join("bin/democ"));
     let job = p.given(json!([p.row("democ")]));
     assert!(told(&job).contains("`democ` (Runs democ.): left out"));
-    assert_eq!(p.sandbox(&job, &p.root.join("session")), (vec![], None));
+    assert_eq!(p.sandbox(&job), (vec![], None));
+}
+
+#[test]
+fn kimi_and_agy_configured_homes_precede_programs_and_block_collisions() {
+    for runtime in ["kimi", "agy"] {
+        let p = Place::new();
+        let configured = p.root.join(format!("configured-{runtime}"));
+        fs::write(
+            p.root.join("host.toml"),
+            format!("[seat-{runtime}]\nhome = \"{}\"\n", configured.display()),
+        )
+        .unwrap();
+        make_executable(&configured.join(".cargo/bin/taken"));
+        let mut request = example("review-with-effort");
+        request["binding"]["runtime"] = json!(runtime);
+        request["programs"] = json!([p.row("taken"), p.row("democ")]);
+        let job = Job::parse(&request).unwrap();
+        assert!(job.runnable.set(p.prepared(&job)).is_ok());
+
+        let s = told(&job);
+        assert!(
+            s.contains("`taken` (Runs taken.): left out"),
+            "{runtime}: {s}"
+        );
+        assert!(
+            s.contains("`democ` (Runs democ.): built from main"),
+            "{runtime}: {s}"
+        );
+        let (readable, path) = p.sandbox(&job);
+        assert_eq!(
+            path.unwrap(),
+            [
+                p.root.join("bin"),
+                configured.join(".cargo/bin"),
+                readable[0].clone()
+            ],
+            "{runtime}"
+        );
+        assert!(!readable[0].join("taken").exists(), "{runtime}");
+    }
+}
+
+#[test]
+fn seat_home_uses_resolved_account_home_when_matching_env_home() {
+    let p = Place::new();
+    let real = p.root.join("real-account");
+    fs::create_dir(&real).unwrap();
+    let alias = p.root.join("alias-account");
+    symlink(&real, &alias).unwrap();
+    let mut env = p.env.clone();
+    env.insert("HOME".into(), alias.into());
+    assert_eq!(
+        seat_home_with(&env, "kimi", Some(real.clone())),
+        Some(real.clone())
+    );
+    // An unrelated test HOME does not pick up a different account home.
+    assert_eq!(
+        seat_home_with(&p.env, "kimi", Some(real)),
+        Some(p.root.join("login"))
+    );
+}
+
+#[test]
+fn relative_and_empty_path_components_check_against_the_checkout() {
+    let mut p = Place::new();
+    let cwd = p.task.join("src");
+    make_executable(&cwd.join("in-root"));
+    make_executable(&cwd.join("tools/in-rel"));
+    p.env.insert(
+        "PATH".into(),
+        format!(":tools:{}", p.root.join("bin").display()).into(),
+    );
+    let job = p.given(json!([p.row("in-root"), p.row("in-rel"), p.row("democ")]));
+    let s = told(&job);
+    assert!(s.contains("`in-root` (Runs in-root.): left out"), "{s}");
+    assert!(s.contains("`in-rel` (Runs in-rel.): left out"), "{s}");
+    assert!(s.contains("`democ` (Runs democ.): built from main"), "{s}");
+    let (readable, _) = p.sandbox(&job);
+    assert!(!readable[0].join("in-root").exists());
+    assert!(!readable[0].join("in-rel").exists());
+    assert!(readable[0].join("democ").exists());
 }
 
 #[test]
 fn a_companion_with_the_name_of_a_missing_row_is_no_command() {
     let p = Place::new();
     let row = p.row("democ");
-    executable(&Path::new(row["dir"].as_str().unwrap()).join("bin/demo-check"));
+    make_executable(&Path::new(row["dir"].as_str().unwrap()).join("bin/demo-check"));
     let missing = json!({"name":"demo-check","for":"Checks.","missing":"none was built yet"});
     let job = p.given(json!([row, missing]));
-    let (_, path) = p.sandbox(&job, &p.root.join("session"));
-    assert!(!on_path(&path.unwrap(), "demo-check"));
+    let (_, path) = p.sandbox(&job);
+    assert!(!on_path(&path.unwrap(), &p.task.join("src"), "demo-check"));
 }
 
 #[test]
@@ -189,8 +259,8 @@ fn a_row_that_cannot_be_used_has_its_reason_and_the_others_stay() {
     fs::create_dir_all(plain.parent().unwrap()).unwrap();
     fs::write(&plain, "").unwrap();
     symlink(p.root.join("bin/out"), p.root.join("programs/bad/out")).unwrap();
-    executable(&p.root.join("bin/out"));
-    executable(&p.task.join("src/bin/bad"));
+    make_executable(&p.root.join("bin/out"));
+    make_executable(&p.task.join("src/bin/bad"));
     for (row, why) in [
         (with("dir", json!(p.root.join("gone"))), "not on this host"),
         (with("file", json!("bin/gone")), "not on this host"),
@@ -205,27 +275,69 @@ fn a_row_that_cannot_be_used_has_its_reason_and_the_others_stay() {
         let s = told(&job);
         let line = s.lines().find(|l| l.starts_with("- `bad`")).unwrap();
         assert!(line.contains("not there: ") && line.contains(why), "{line}");
-        let (readable, _) = p.sandbox(&job, &p.root.join("session"));
+        let (readable, _) = p.sandbox(&job);
         assert_eq!(readable[1..], [p.root.join("programs/democ")], "{why}");
     }
 }
 
 #[test]
-fn a_program_in_the_session_is_not_granted_since_cap_would_refuse_the_run() {
+fn a_program_or_entries_dir_overlapping_the_session_is_omitted_with_a_reason() {
     let p = Place::new();
-    let job = p.given(json!([p.row("democ")]));
-    let (readable, _) = p.sandbox(&job, &p.root.join("programs"));
-    assert_eq!(readable.len(), 1, "the entries alone");
+    let mut request = example("assign");
+    request["programs"] = json!([p.row("in-session"), p.row("democ")]);
+    let job = Job::parse(&request).unwrap();
+    let in_session = p.root.join("programs/in-session");
+    assert!(
+        job.runnable
+            .set(p.prepared_with_session(&job, &in_session))
+            .is_ok()
+    );
+    let s = told(&job);
+    let line = s.lines().find(|l| l.starts_with("- `in-session`")).unwrap();
+    assert!(
+        line.contains("not there: ") && line.contains("can write"),
+        "{line}"
+    );
+    let (readable, _) = p.sandbox(&job);
+    assert_eq!(readable[1..], [p.root.join("programs/democ")]);
+    assert!(!readable[0].join("in-session").exists());
+
+    // When the entries directory itself overlaps the session, no PATH change or grant stays.
+    let mut request = example("assign");
+    request["programs"] = json!([p.row("democ")]);
+    let job = Job::parse(&request).unwrap();
+    assert!(
+        job.runnable
+            .set(p.prepared_with_session(&job, &p.root.join("scratch")))
+            .is_ok()
+    );
+    let s = told(&job);
+    assert!(s.contains("not there: ") && s.contains("can write"), "{s}");
+    assert_eq!(p.sandbox(&job), (vec![], None));
+}
+
+#[test]
+fn a_failed_entry_write_leaves_no_partial_executable_behind() {
+    let p = Place::new();
+    let dir = p.root.join("entries");
+    fs::create_dir(&dir).unwrap();
+    let err = publish(&dir, "broken", |f| {
+        f.write_all(b"#!/bin/sh\n")?;
+        Err(std::io::Error::other("write failed"))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot be written"), "{err}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
 
 #[test]
 fn without_rows_the_prompt_and_the_sandbox_are_as_before() {
     let p = Place::new();
-    let plain = author_prompt(&Job::parse(&example("assign")).unwrap());
+    let plain = prompt::plain(&Job::parse(&example("assign")).unwrap());
     for rows in [None, Some(json!([]))] {
         let job = p.job("assign", rows);
-        assert_eq!(author_prompt(&job), plain);
-        assert_eq!(p.sandbox(&job, &p.root.join("session")), (vec![], None));
+        assert_eq!(prompt::plain(&job), plain);
+        assert_eq!(p.sandbox(&job), (vec![], None));
     }
     assert!(!plain.contains("Programs of landed main"));
 }
@@ -239,7 +351,7 @@ fn a_reviewer_gets_them_and_keeps_its_restrictions_and_no_other_role_does() {
     let s = prompt::review(&job, review, &scope(), None, &Limits::default(), false);
     assert!(s.contains(&told(&job)) && s.contains("- `democ` (Runs democ.): built from main"));
     assert!(s.contains("Do not edit, build, test, push or write to the forge."));
-    assert_eq!(p.sandbox(&job, &p.root.join("session")).0.len(), 2);
+    assert_eq!(p.sandbox(&job).0.len(), 2);
 
     let mut request = example("assign");
     request["programs"] = rows;
