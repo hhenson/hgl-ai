@@ -2,7 +2,6 @@
 //! to the processes that take deliveries.
 use anyhow::{Result, ensure};
 use async_nats::jetstream::{
-    Context,
     consumer::{AckPolicy, Info},
     context::ConsumerInfoErrorKind,
     stream::Stream,

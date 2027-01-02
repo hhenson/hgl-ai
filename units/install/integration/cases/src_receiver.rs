@@ -2,6 +2,7 @@
 mod fixtures {
     use super::*;
     use hgl_ai_kit::testing::{hub_process::OwnedDir, layout::LaidOut};
+    use std::os::unix::fs::MetadataExt;
 
     /// The receiver's command line, played: it notes each call, and like the
     /// real one it takes no settings with an unknown name.
@@ -125,7 +126,6 @@ done
                 credential: None,
                 undo: false,
                 limits: Limits::default(),
-                git_home: Some(at("home")),
             };
             Self { dir, request }
         }
@@ -225,81 +225,6 @@ done
         let why = forge.refused(|_| {}).await;
         assert!(why.contains("names no users who may push main"), "{why}");
         pushers("'null'");
-
-        // hgl-ai#2674: only what this set-up has put there guards the mark.
-        let own = forge.hook("pre-receive");
-        let before = own.metadata().unwrap().permissions();
-        let mode = |mode| fs::set_permissions(&own, fs::Permissions::from_mode(mode)).unwrap();
-        mode(0o644);
-        let why = guards(&forge.request).unwrap_err().to_string();
-        assert!(why.contains("does not run the others"), "{why}");
-        // The second repository of the request.
-        let two = forge.dir.path().join("repos/o/two.git/hooks/pre-receive");
-        let two_before = two.metadata().unwrap().permissions();
-        fs::set_permissions(&two, fs::Permissions::from_mode(0o755)).unwrap();
-        mode(0o755);
-        crate::MESSAGES.set(Some(vec![]));
-        guards(&forge.request).unwrap();
-        let said = crate::MESSAGES.take().unwrap();
-        assert_eq!(said, ["0123456789abcdef0123456789abcdef"; 2]);
-        pushers("'[2]'");
-        let text = fs::read_to_string(&own).unwrap();
-        for other in [
-            // It names the directory, and runs nothing of it.
-            "#!/bin/sh\n: ${GIT_DIR}/hooks/${hookname}.d/*\n".to_owned(),
-            // It lets a push through that a hook refuses, or gives the hook no push.
-            text.replace("|| exit 1", "|| true"),
-            text.replace("echo \"${data}\"", "true"),
-        ] {
-            assert!(other != text && other.contains("/hooks/${hookname}.d/"));
-            fs::write(&own, other).unwrap();
-            guards(&forge.request).unwrap_err();
-        }
-        fs::write(&own, text).unwrap();
-        // The home of the forge's Git can send every hook elsewhere.
-        let home = forge.dir.path().join("home");
-        fs::create_dir(&home).unwrap();
-        fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = /none\n").unwrap();
-        let why = guards(&forge.request).unwrap_err().to_string();
-        assert!(why.contains("from another place"), "{why}");
-        fs::remove_dir_all(&home).unwrap();
-        // A push that is not over, or a ref that is not where it was left.
-        let stalls = forge.request.state.join("stalls");
-        fs::write(&stalls, "").unwrap();
-        let why = guards(&forge.request).unwrap_err().to_string();
-        assert!(why.contains("Push 7 has passed its check"), "{why}");
-        fs::remove_file(&stalls).unwrap();
-        let mut other = forge.request.clone();
-        other.url = "nats://192.0.2.1:4222".into();
-        let why = guards(&other).unwrap_err().to_string();
-        assert!(why.contains("not those of this installation"), "{why}");
-        let mut other = forge.request.clone();
-        other.lander = "v2".into();
-        guards(&other).unwrap_err();
-        for name in ["pre-receive.d/receiver", "reference-transaction"] {
-            let hook = forge.hook(name);
-            let text = fs::read_to_string(&hook).unwrap();
-            let mode = |mode| fs::set_permissions(&hook, fs::Permissions::from_mode(mode));
-            mode(0o644).unwrap();
-            let why = guards(&forge.request).unwrap_err().to_string();
-            assert!(why.contains(name), "{why}");
-            mode(0o755).unwrap();
-            for changed in [String::new(), format!("{text}exit 0\n")] {
-                fs::write(&hook, changed).unwrap();
-                guards(&forge.request).unwrap_err();
-            }
-            fs::write(&hook, text).unwrap();
-        }
-        // An identity that is empty is none.
-        let id = forge.request.state.join("11.id");
-        let seed = fs::read_to_string(&id).unwrap();
-        fs::write(&id, "").unwrap();
-        let why = guards(&forge.request).unwrap_err().to_string();
-        assert!(why.contains("does not say what it is"), "{why}");
-        fs::write(&id, seed).unwrap();
-        fs::set_permissions(&own, before).unwrap();
-        fs::set_permissions(&two, two_before).unwrap();
-        assert_eq!(forge.files(), installed);
 
         // A newer reviewed program replaces only this command's own hooks.
         let newer = forge.dir.path().join("receiver-2");

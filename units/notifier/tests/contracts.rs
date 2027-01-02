@@ -249,6 +249,38 @@ fn the_state_examples_are_accepted_and_bad_ones_refused() {
 }
 
 #[test]
+fn the_lander_held_examples_match_schema_and_reader_checks() {
+    let id = "doc.lander.held.v1";
+    let prefix = format!("lander/{id}.examples/");
+    let (mut ok, mut bad, mut reader_bad) = (0, 0, 0);
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        if rest.starts_with("ok/") {
+            assert!(schema::accepts(id, &value), "{name}");
+            assert!(
+                hgl_ai_notifier::stall::check_train_held(&value).is_ok(),
+                "{name}"
+            );
+            ok += 1;
+        } else if rest.starts_with("bad/") {
+            assert!(!schema::accepts(id, &value), "{name}");
+            bad += 1;
+        } else if rest.starts_with("reader-bad/") {
+            assert!(schema::accepts(id, &value), "{name}");
+            assert!(
+                hgl_ai_notifier::stall::check_train_held(&value).is_err(),
+                "{name}"
+            );
+            reader_bad += 1;
+        }
+    }
+    assert!(ok > 0 && bad > 0 && reader_bad > 0);
+}
+
+#[test]
 fn the_ways_match_their_contract() {
     let dir = staged();
     let mut schemas = Schemas::new(&roots(dir.path()));

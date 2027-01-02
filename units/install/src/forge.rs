@@ -48,20 +48,6 @@ pub(crate) fn webhook_hosts(text: &str) -> Result<Option<String>> {
     Ok(ini.get("webhook", "ALLOWED_HOST_LIST").map(str::to_owned))
 }
 
-/// The address under which the forge gives out its repositories, where its settings say it.
-pub(crate) fn root_url(text: &str) -> Result<Option<String>> {
-    let ini = ini::Ini::parse(text)?;
-    Ok(ini.get("server", "ROOT_URL").map(str::to_owned))
-}
-
-/// The home that the forge gives to each Git that it runs, and so to its hooks. The forge
-/// works in `work`.
-pub(crate) fn git_home(text: &str, work: &std::path::Path) -> Result<std::path::PathBuf> {
-    let ini = ini::Ini::parse(text)?;
-    let data = work.join(ini.get("server", "APP_DATA_PATH").unwrap_or("data"));
-    Ok(data.join(ini.get("git", "HOME_PATH").unwrap_or("home")))
-}
-
 /// The same settings with webhooks to this host allowed besides what is there.
 pub(crate) fn with_loopback(text: &str) -> Result<String> {
     const KEY: &str = "ALLOWED_HOST_LIST";

@@ -227,21 +227,6 @@ fn live(
     Ok(None)
 }
 
-/// Whether anything of `app` runs or is about to: either slot, enabled or not, or the single
-/// service. One that its manager says nothing of is an error.
-pub fn runs(app: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
-    let [a, b] = SLOTS.map(|s| slot(app, s));
-    let mut any = false;
-    for name in [a, b, single(app)] {
-        // With its LoadState, by which `control` knows one that is not installed.
-        let shown = control(&["show", "-p", "LoadState,ActiveState", &name])?;
-        let state = shown.lines().find_map(|l| l.strip_prefix("ActiveState="));
-        let state = state.filter(|s| !s.is_empty());
-        any |= !idle(state.with_context(|| format!("the state of {name} is not shown"))?);
-    }
-    Ok(any)
-}
-
 /// Whether a slot of `app` is enabled, runs or is about to.
 pub fn busy(home: &Path, app: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
     Ok(SLOTS.iter().any(|s| enabled(home, &slot(app, s))) || live(home, app, control)?.is_some())

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -56,9 +56,6 @@ pub struct Request {
     pub undo: bool,
     #[serde(default)]
     pub limits: Limits,
-
-    #[serde(default)]
-
 }
 
 struct Repository {
@@ -237,7 +234,6 @@ impl Request {
         }
         Ok(())
     }
-
 
     fn main(&self) -> &str {
         let main = self.settings.get("main").and_then(|v| v.as_str());
@@ -423,7 +419,6 @@ fn private(path: &Path) -> Result<fs::File> {
         .mode(0o600)
         .open(path)?)
 }
-
 
 /// True if the file changed. A reader sees the old or the new one whole.
 fn put(state: &Managed, path: &Path, text: &str) -> Result<bool> {

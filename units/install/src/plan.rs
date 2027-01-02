@@ -1256,7 +1256,6 @@ fn unread(journal: &str, name: &str) -> bool {
     names.next() != Some(name) || names.any(|n| n == name)
 }
 
-
 // A fixture exercises the complete transition with real ephemeral NATS servers.
 pub trait Manager {
     fn server(&self) -> &Path;
@@ -1341,6 +1340,12 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
 fn lock(paths: &Paths) -> Result<crate::files::DirectoryLock> {
     let root = paths.managed.dir(&paths.root)?;
     crate::files::DirectoryLock::after_shared(root).context("another installer owns the hub")
+}
+
+pub fn per_host_workers(layout: &Layout) -> bool {
+    crate::requests::WORKERS
+        .iter()
+        .all(|unit| layout.units.iter().any(|u| u.unit == *unit && u.per_host))
 }
 
 /// `rights` is the record of rights that `layout` comes from, after the text of the one here.
@@ -1513,12 +1518,27 @@ async fn carry_out(
                         let (seconds, ms) = (p.reload_seconds, p.reload_check_ms);
                         plan.keys.known(&host.url(), seconds, ms, read).await?;
                     }
-                }
-
+                } else {
                     host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
                 }
             }
-Mode::Verify => {             ensure!(                 plan.dirs.is_empty()                     && plan.files.is_empty()                     && !plan.config_changed                     && current                     && !plan.initializing                     && plan.sweep.is_none()                     && plan.adding.is_empty(),                 service drift             );             ensure!(plan.retiring.is_empty(), pending host removal);             ensure!(                 plan.revoking.is_empty(),                 pending removal of a deploy agent: run install apply             );         }
+        }
+        Mode::Verify => {
+            ensure!(
+                plan.dirs.is_empty()
+                    && plan.files.is_empty()
+                    && !plan.config_changed
+                    && current
+                    && !plan.initializing
+                    && plan.sweep.is_none()
+                    && plan.adding.is_empty(),
+                "service drift"
+            );
+            ensure!(plan.retiring.is_empty(), "pending host removal");
+            ensure!(
+                plan.revoking.is_empty(),
+                "pending removal of a deploy agent: run install apply"
+            );
         }
     }
     ensure!(

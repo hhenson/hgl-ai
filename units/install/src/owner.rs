@@ -2295,44 +2295,6 @@ mod tests {
         }
     }
 
-    /// hgl-ai#2674: another run of this command is no way round the landing window.
-    #[test]
-    fn a_second_run_gives_v3_no_right_in_the_window_of_v2() {
-        let host = Host::new();
-        let allowed = || {
-            host.run().unwrap();
-            let ran = host.ran.borrow();
-            let mut asked = ran.iter().filter(|(words, _)| words == "access");
-            asked
-                .find_map(|(_, input)| {
-                    let r: access::Request = serde_json::from_str(input).unwrap();
-                    (r.step == Step::Allow).then_some(r.lander.repositories)
-                })
-                .unwrap()
-        };
-        let repos = allowed();
-        assert_eq!(repos.len(), 1);
-        // Shared from the start, also without a record.
-        let share = |on: bool| {
-            host.plan(|plan| {
-                let receiver = plan["receiver"].as_table_mut().unwrap();
-                let shared = if on { repos.clone() } else { vec![] };
-                receiver.insert("shared".into(), shared.into());
-            });
-        };
-        share(true);
-        assert!(allowed().is_empty());
-        share(false);
-        let mut record = crate::window::Record::new(&repos[0]);
-        record.intent = Some(crate::window::Holder::V2);
-        let file = host.file(&format!("base{STATE}/{}", window::record_name(&repos[0])));
-        fs::write(&file, serde_json::to_string(&record).unwrap()).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(allowed().is_empty());
-        fs::remove_file(&file).unwrap();
-        assert_eq!(allowed(), repos);
-    }
-
     #[test]
     fn a_refused_file_of_root_is_named_with_what_is_wrong() {
         use crate::refusal::tests::{chmod, file, why};

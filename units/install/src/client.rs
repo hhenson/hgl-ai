@@ -297,16 +297,6 @@ impl Limits {
         Ok(seconds)
     }
 
-    pub async fn connected_health(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<u32> {
-        let row = client_rules(hub, host).await?;
-        let seconds = rule_figure(&row, host, "health_seconds", self.health_seconds)?;
-        ensure!(
-            seconds > 0,
-            "install.client.{host}.health_seconds must be at least 1"
-        );
-        Ok(seconds)
-    }
-
     /// Effective figures for doctor, with the host file as the fallback.
     pub async fn connected(self, hub: &dyn hgl_ai_kit::Hub, host: &str) -> Result<Self> {
         let row = client_rules(hub, host).await?;
@@ -2165,11 +2155,6 @@ mod tests {
                 .unwrap(),
             120
         );
-        assert_eq!(
-            staged.connected_health(&operator, "here").await.unwrap(),
-            40
-        );
-
         rev = writer
             .doc_update(key, rule(json!({"store_fail_percent": 95})), rev)
             .await
@@ -2202,10 +2187,6 @@ mod tests {
                 .unwrap(),
             90
         );
-        assert_eq!(
-            staged.connected_health(&operator, "here").await.unwrap(),
-            25
-        );
         rev = writer
             .doc_update(
                 key,
@@ -2220,7 +2201,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(staged.connected_health(&operator, "here").await.is_err());
         writer.doc_update(key, json!({}), rev).await.unwrap();
         assert_eq!(staged.connected(&operator, "here").await.unwrap(), staged);
     }

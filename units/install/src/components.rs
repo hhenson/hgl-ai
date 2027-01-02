@@ -276,11 +276,6 @@ pub fn stopped(units: &Units, app: &str) -> bool {
     units.get(&service(app)).is_some_and(|u| u.stopped)
 }
 
-/// Whether `app` is known to be stopped, and nothing starts it by itself.
-pub fn off(units: &Units, app: &str) -> bool {
-    stopped(units, app) && units[&service(app)].file == File::Disabled
-}
-
 /// Reads the state of an application again at each question. Once a read was
 /// unsure, every later answer of this run is, for the service may have
 /// restarted between two that agree.
