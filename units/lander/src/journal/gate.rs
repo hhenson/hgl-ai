@@ -635,6 +635,7 @@ impl<M: Borrow<Message>> Gate<'_, M> {
             st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
         };
+        st.settings = (!settings.is_empty()).then(|| settings.clone());
         // Under other rows the paths can need another gate.
         if self
             .rows
@@ -680,6 +681,12 @@ impl<M: Borrow<Message>> Gate<'_, M> {
         } else {
             policy
         };
+        st.rules = policy
+            .as_ref()
+            .ok()
+            .filter(|doc| doc.rows().is_ok())
+            .map(PolicyDoc::revision)
+            .filter(|&r| r > 0);
         let rules = policy.as_ref().map_err(String::as_str);
         // On line 1: the coordinator asks for the read itself, and would take
         // another line for a missing review or sign-off.

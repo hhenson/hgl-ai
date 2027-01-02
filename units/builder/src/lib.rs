@@ -9,7 +9,7 @@ pub(crate) mod examples;
 pub mod exec;
 pub mod git;
 pub mod lan;
-pub mod live;
+pub use hgl_ai_kit::standby::live;
 pub mod lock;
 pub mod log;
 mod operating;

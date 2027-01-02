@@ -879,7 +879,7 @@ impl Worker {
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
-        let mut portable = crate::summary::bounded(&summary);
+        let mut portable = crate::summary::bounded_with(&summary, self.lane.artifacts_listed.get());
         portable.started_at = field(r, "started_at")?.to_owned();
         portable.ended_at = Some(utc_stamp(h.clock().now()));
         portable.tests = Default::default();

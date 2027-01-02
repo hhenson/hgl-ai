@@ -1943,7 +1943,7 @@ async fn a_refusal_that_names_the_wait_for_git_is_not_a_held_up_commit() {
         assert_eq!(shown.contains(&why), v == 3, "{shown}");
         // The request that went out again answers the escalation.
         p.clock.advance(chrono::Duration::days(2));
-        play(&ctx, &follow_up_tick(&p, "refused")).await;
+        play_aged(&ctx, &follow_up_tick(&p, "refused")).await;
         assert!(reminders(&p).is_empty(), "{v}");
     }
 }

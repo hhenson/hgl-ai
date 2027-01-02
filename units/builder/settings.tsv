@@ -24,6 +24,8 @@ builder	builder.source.*.depth	32	rules	yes	rules: doc.rules.v2	doc.rules.v2#bui
 builder	builder.source.*.entries	200000	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source.*.entries
 builder	builder.source_cache_bytes	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source_cache_bytes
 builder	builder.source_cache_bytes.*	8 << 30	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.source_cache_bytes.*
+builder	builder.step_artifacts_listed	20	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.step_artifacts_listed
+builder	builder.step_artifacts_listed.*	20 (0 means no cut)	rules	yes	rules: by host	doc.rules.v2#builder.step_artifacts_listed.*
 builder	builder.waits	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits
 builder	builder.waits.*	empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*
 builder	builder.waits.*.absent_for	45 * 60s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.absent_for
@@ -60,7 +62,7 @@ builder	builder.waits.*.reply_sweep_floor	1000	rules	yes	rules: doc.rules.v2	doc
 builder	builder.waits.*.reread	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.reread
 builder	builder.waits.*.result_retry	15s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.result_retry
 builder	builder.waits.*.rules_retry	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.rules_retry
-builder	builder.waits.*.standby_return	2s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.standby_return
+builder	builder.waits.*.standby_return	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.waits.*.standby_return
 builder	builder.waits.*.step_output	5s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.step_output
 builder	builder.waits.*.transfer_idle	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.transfer_idle
 builder	builder.waits.*.warm_wait	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.warm_wait

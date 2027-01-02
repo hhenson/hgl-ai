@@ -7,9 +7,7 @@
 mod app_server;
 pub mod auth;
 pub mod capture;
-pub mod child;
 pub mod command;
-pub mod kept;
 pub mod login;
 pub mod parser;
 pub mod run;
@@ -23,6 +21,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use hgl_ai_kit::adaptor::child;
+use hgl_ai_kit::adaptor::frame::NotInstalled;
+use hgl_ai_kit::adaptor::kept;
 use hgl_ai_kit::adaptor::login::Logins;
 use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
 use hgl_ai_kit::adaptor::unattended;
@@ -72,9 +73,6 @@ const UNATTENDED: &[(&str, &str)] = &[
     #[cfg(target_os = "macos")]
     ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
 ];
-
-/// Codex places its file login under CODEX_HOME on both targets.
-pub const LOGIN_DIR: bool = true;
 
 /// Login and binding homes must both use the selected file, regardless of platform defaults.
 const FILE_STORE: &str = r#"cli_auth_credentials_store="file""#;
@@ -192,22 +190,22 @@ impl Kept {
 
     /// Say without a write whether [`Kept::save`] would fail.
     fn foresee(&mut self, logins: &Logins) {
-        if self.unsaved().is_some()
-            && let Some(why) = kept::obstacle(logins, LAST_KEPT)
-        {
-            self.unsure = Some(format!("keep_transcripts cannot be kept: {why}"));
+        if self.unsaved().is_some() {
+            let err = match kept::safe_root(logins) {
+                None => Some("the logins' directory is not safe".into()),
+                Some(dir) => kept::foresee(&dir, LAST_KEPT).err().map(|e| e.to_string()),
+            };
+            if let Some(why) = err {
+                self.unsure = Some(format!("keep_transcripts cannot be kept: {why}"));
+            }
         }
     }
 
     /// Keep a good value, read under the lock of the settings in `root`.
     fn save(&mut self, root: &std::path::Path, _lock: &kept::Lock) {
-        use std::io::Write as _;
         let Some(time) = self.unsaved() else { return };
-        let saved = tempfile::NamedTempFile::new_in(root).and_then(|mut part| {
-            write!(part, "{}s", time.as_secs())?;
-            Ok(part.persist(root.join(LAST_KEPT))?)
-        });
-        if let Err(e) = saved {
+        let bytes = format!("{}s", time.as_secs());
+        if let Err(e) = kept::write_atomic(root, LAST_KEPT, bytes.as_bytes()) {
             self.unsure = Some(format!("keep_transcripts cannot be kept: {e}"));
         }
     }
@@ -217,7 +215,6 @@ impl Kept {
 #[derive(Clone)]
 pub struct Config {
     pub env: Vec<(OsString, OsString)>,
-    pub login_dir: bool,
     pub logins: Logins,
     pub program: PathBuf,
     pub host: String,
@@ -301,7 +298,6 @@ impl Config {
         );
         Ok(Config {
             env: LOGIN_ENV.inherited(ctx),
-            login_dir: LOGIN_DIR,
             logins,
             program: match &s.program {
                 Some(p) => expand(p)?,
@@ -326,10 +322,10 @@ impl Config {
     fn resolve_kept(s: &Settings) -> kept::Kept {
         let default = child::Cleanup::default();
         let mut kept = kept::Kept::default();
-        kept.set(USAGE, s.usage_timeout.as_ref(), USAGE_TIMEOUT);
-        kept.set(LOGIN, s.login_timeout.as_ref(), login::TIMEOUT);
-        kept.set(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
-        kept.set(DRAIN, s.drain_timeout.as_ref(), default.drain);
+        kept.set_positive(USAGE, s.usage_timeout.as_ref(), USAGE_TIMEOUT);
+        kept.set_positive(LOGIN, s.login_timeout.as_ref(), login::TIMEOUT);
+        kept.set_positive(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
+        kept.set_positive(DRAIN, s.drain_timeout.as_ref(), default.drain);
         kept
     }
 
@@ -389,48 +385,35 @@ impl Config {
     }
 }
 
-/// Why there is no version: the CLI is not installed (`not-installed`), or another
-/// failure, which has no code of the contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoVersion {
-    pub not_installed: bool,
-    pub why: String,
-}
-
-impl NoVersion {
-    fn other(why: impl Into<String>) -> Self {
-        NoVersion {
-            not_installed: false,
-            why: why.into(),
-        }
-    }
-}
-
 /// The most of `codex --version`'s output read.
 const MAX_VERSION_OUTPUT: usize = 4096;
 
 /// The CLI's version (`codex --version`: `codex-cli 0.172.0`).
-pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
+pub async fn version(cfg: &Config) -> Result<String, NotInstalled> {
     use child::Failure;
+    let other = |why: String| NotInstalled {
+        not_installed: false,
+        why,
+    };
     let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
-        .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
+        .map_err(|e| other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
-    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout(), cfg.cleanup())
+    let out = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout(), cfg.cleanup())
         .await
         .map_err(|e| match e {
-            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NotInstalled {
                 not_installed: true,
                 why: "the CLI is not installed".into(),
             },
-            Failure::Start(e) => NoVersion::other(format!("could not start the CLI: {e}")),
-            Failure::Read(e) => NoVersion::other(format!("reading the CLI's version: {e}")),
-            Failure::Wait(e) => NoVersion::other(format!("waiting for the CLI: {e}")),
-            Failure::TooLarge => NoVersion::other("the CLI gave no version"),
-            Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
+            Failure::Start(e) => other(format!("could not start the CLI: {e}")),
+            Failure::Read(e) => other(format!("reading the CLI's version: {e}")),
+            Failure::Wait(e) => other(format!("waiting for the CLI: {e}")),
+            Failure::TooLarge => other("the CLI gave no version".into()),
+            Failure::TimedOut => other("the CLI's version was not given in time".into()),
         })?;
-    version_of(&String::from_utf8_lossy(&bytes))
-        .filter(|_| ok)
-        .ok_or_else(|| NoVersion::other("the CLI gave no version"))
+    version_of(&String::from_utf8_lossy(&out.stdout))
+        .filter(|_| out.ok)
+        .ok_or_else(|| other("the CLI gave no version".into()))
 }
 
 /// The version in `codex --version`'s text: the word after codex-cli, which begins with a digit

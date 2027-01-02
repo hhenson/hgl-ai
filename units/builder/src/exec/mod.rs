@@ -671,6 +671,27 @@ impl ArtifactLimit {
     }
 }
 
+/// How many artifact paths each step lists in hub records, `step_artifacts_listed` (hgl-ai#8916).
+/// `usize::MAX` means no cut.
+#[derive(Clone, Debug)]
+pub struct ArtifactsListed(Arc<std::sync::atomic::AtomicUsize>);
+impl Default for ArtifactsListed {
+    fn default() -> Self {
+        Self::of(crate::build::DEFAULT_ARTIFACTS_LISTED)
+    }
+}
+impl ArtifactsListed {
+    pub fn of(limit: usize) -> Self {
+        Self(Arc::new(limit.into()))
+    }
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(&self, limit: usize) {
+        self.0.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What [`Executor::collect`] made of the files that match.
 #[derive(Debug, Default)]
 pub struct Collected {
@@ -1130,6 +1151,10 @@ pub trait Executor: Send + Sync {
     fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for checkout `key` when `dir` could not be resolved on disk.
+    fn settle_for(&self, dir: Option<&str>, _key: Option<&str>) -> Result<(), HostError> {
+        self.settle(dir)
+    }
     /// Retry every former command, including those with no writable roots.
     fn sweep_commands(&self) -> Result<(), HostError> {
         self.settle(None)
@@ -1137,6 +1162,10 @@ pub trait Executor: Send + Sync {
     /// The same for every command that may write outside each of the directories `others`.
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
         Ok(())
+    }
+    /// The same for a new checkout `key` (or any new checkout of the host, for `None`).
+    fn settle_outside_for(&self, others: &[String], _key: Option<&str>) -> Result<(), HostError> {
+        self.settle_outside(others)
     }
     /// The local unit command launcher, absent on a proxy.
     fn unit_launcher(&self) -> Option<&launch::Launcher> {
@@ -1164,6 +1193,10 @@ pub trait Executor: Send + Sync {
     /// proven gone. An error: a process of it still runs.
     fn keeps(&self, _nonce: &str) -> Result<bool, HostError> {
         Ok(false)
+    }
+    /// Whether this executor currently holds a kept record `nonce` (without probing processes).
+    fn has_kept(&self, _nonce: &str) -> bool {
+        self.unsettled()
     }
     /// Set aside the missing proof for that record: it holds no checkout any more.
     fn set_aside(&self, _nonce: &str) -> Result<(), HostError> {

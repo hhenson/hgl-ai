@@ -1,0 +1,524 @@
+//! One `wait.v1` record for each open task the coordinator holds.
+
+use anyhow::Result;
+use chrono::SubsecRound;
+use hgl_ai_kit::{
+    Hub, HubError, Time,
+    wait::{self, Debtor, Item, Limits, Then, Wait},
+};
+
+use crate::{
+    For,
+    again::{Retry, RetryKind},
+    dispatch::{Reading, Row},
+    redact::single_line,
+    waits_for::{self, Entry, Waiting},
+};
+
+const UNIT: &str = "coordinator";
+const MAX_SAYS: usize = 400;
+
+/// External coordinator lists read alongside a task's row.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lists {
+    pub retry: Option<Retry>,
+    pub declared: Option<Waiting>,
+}
+
+fn unit(name: &str, host: Option<String>) -> Debtor {
+    let host = host.filter(|h| !h.is_empty() && h.chars().count() <= 64);
+    Debtor::Unit {
+        name: name.to_owned(),
+        host,
+    }
+}
+
+fn bounded(text: &str, fallback: &str) -> String {
+    let line = single_line(text, MAX_SAYS);
+    if line.is_empty() {
+        fallback.to_owned()
+    } else {
+        line
+    }
+}
+
+/// Pure derivation of the single `wait.v1` record for a task, or `None` when
+/// the task has ended. The first match wins:
+/// 1. an entry in a retry list (`until` is its `at`, `Then::Retry`);
+/// 2. an open land step (owed by `lander`);
+/// 3. `awaits` (`state`);
+/// 4. an open question (`Owner`);
+/// 5. the `parked` word;
+/// 6. an order sent and not answered (that seat);
+/// 7. a `doc.coordinator.waiting` document (`on: "declared"`);
+/// 8. else `on: "unnamed"`.
+///
+/// All but the first are `Then::Alarm` with `until` from `Limits::until`.
+pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option<Wait> {
+    if row.work.ended {
+        return None;
+    }
+    let item = Item::Task {
+        repo: row.task.repo.clone(),
+        issue: row.task.issue,
+    };
+    if let Some(retry) = lists.retry.as_ref().filter(|r| r.at.trunc_subsecs(0) > now) {
+        let (on, owed_by, default_says) = match retry.kind {
+            RetryKind::Land => {
+                let default_says = if retry.not_run {
+                    "The gate was not run; retrying the land ask."
+                } else if retry.unanswered {
+                    "No answer from the lander; retrying the land ask."
+                } else if retry.failing {
+                    "The lander could not take the land ask; retrying."
+                } else {
+                    "Retrying the land ask."
+                };
+                ("landing", unit("lander", None), default_says)
+            }
+            RetryKind::Step => {
+                let owed = if retry.unanswered || retry.host.is_some() {
+                    unit("bridge", retry.host.clone())
+                } else {
+                    unit(UNIT, None)
+                };
+                ("step", owed, "Retrying an open step.")
+            }
+            RetryKind::Bind => {
+                let (owed, default_says) = if retry.unread {
+                    (
+                        Debtor::Operator,
+                        "A seat document of the task cannot be read.",
+                    )
+                } else {
+                    (
+                        unit("bridge", retry.host.clone()),
+                        "Retrying an unanswered bind.",
+                    )
+                };
+                ("bind", owed, default_says)
+            }
+            RetryKind::Run => (
+                "run",
+                unit(UNIT, None),
+                "Retrying a worker build, test run, or turn that was not run.",
+            ),
+        };
+        let says = retry
+            .reason
+            .as_deref()
+            .map(|r| bounded(r, default_says))
+            .unwrap_or_else(|| default_says.to_owned());
+        return Some(Wait {
+            item,
+            on: on.into(),
+            says,
+            owed_by,
+            since: retry.since,
+            until: retry.at,
+            then: Then::Retry,
+            tries: 0,
+            way: None,
+        });
+    }
+
+    let alarm = |on: &str, says: String, owed_by: Debtor| Wait {
+        item: item.clone(),
+        on: on.into(),
+        says: bounded(&says, "Waiting."),
+        owed_by,
+        since: now,
+        until: limits.until(on, now),
+        then: Then::Alarm,
+        tries: 0,
+        way: None,
+    };
+
+    if let Some(pr) = row.open_land() {
+        return Some(alarm(
+            "landing",
+            format!("Waiting for the lander on PR #{pr}."),
+            unit("lander", None),
+        ));
+    }
+
+    if let Some(through) = row.awaits {
+        return Some(alarm(
+            "state-document",
+            format!("Waiting for state to fold the task document through EVT {through}."),
+            unit("state", None),
+        ));
+    }
+    if let Some(through) = row.awaits_timeline() {
+        return Some(alarm(
+            "state-document",
+            format!("Waiting for state to fold the task timeline through EVT {through}."),
+            unit("state", None),
+        ));
+    }
+
+    if !row.questions.is_empty() {
+        return Some(alarm(
+            "owner-question",
+            format!("The task {}.", crate::question::waits(&row.questions)),
+            Debtor::Owner,
+        ));
+    }
+
+    if let Some(word) = row.parked {
+        let (on, owed_by, says) = match word {
+            For::Room => (
+                "room",
+                unit(UNIT, None),
+                if row.repo_full {
+                    "Waiting for room under the repository pull request limit."
+                } else {
+                    "Waiting for a task slot to come free."
+                },
+            ),
+            For::Allowance => (
+                "allowance",
+                unit(UNIT, None),
+                "Waiting for an account allowance to reset.",
+            ),
+            For::Hold => ("hold", Debtor::Operator, "Parked under a dispatch hold."),
+            For::Pause => (
+                "pause",
+                Debtor::Operator,
+                "Parked while fleet dispatch is paused.",
+            ),
+            For::Family => (
+                "family",
+                Debtor::Operator,
+                "Waiting for an independent review family account.",
+            ),
+            For::Owner => (
+                "owner",
+                Debtor::Owner,
+                "Parked until the owner resolves a configuration or account block.",
+            ),
+        };
+        return Some(alarm(on, says.into(), owed_by));
+    }
+
+    if let Some((on, says, seat)) = row.unanswered_order() {
+        return Some(alarm(on, says, Debtor::Seat(seat)));
+    }
+
+    if let Some(declared) = &lists.declared {
+        let entries = declared.entries();
+        let owed_by = if entries.iter().any(|e| matches!(e, Entry::Operator(_))) {
+            Debtor::Operator
+        } else if entries.iter().any(|e| matches!(e, Entry::Thread(_))) {
+            Debtor::Owner
+        } else {
+            unit(UNIT, None)
+        };
+        return Some(alarm("declared", declared.shown(), owed_by));
+    }
+
+    Some(alarm(
+        "unnamed",
+        "Open task with no named wait.".into(),
+        unit(UNIT, None),
+    ))
+}
+
+/// Write or clear `doc.coordinator.wait.task.<task>` for `row`.
+pub(crate) async fn sync(hub: &dyn Hub, reading: &Reading, row: &Row) -> Result<()> {
+    let now = hub.clock().now();
+    if row.work.ended {
+        if reading.wait_cleared(&row.task) {
+            return Ok(());
+        }
+        let item = Item::Task {
+            repo: row.task.repo.clone(),
+            issue: row.task.issue,
+        };
+        clear_retry(hub, &item).await?;
+        reading.mark_wait_cleared(&row.task);
+        return Ok(());
+    }
+    reading.unmark_wait_cleared(&row.task);
+    let limits = match reading.rules_for_wait(hub).await {
+        Some(rules) => Limits::of(&rules.doc.value),
+        None => Limits::default(),
+    };
+    let retry = reading.retry_for(hub, &row.task, now).await?;
+    let mut lists = Lists {
+        retry,
+        declared: None,
+    };
+    let mut wait = of(row, &lists, &limits, now);
+    // `declared` is branch 7 (right before `unnamed`), so only read
+    // `doc.coordinator.waiting.<task>` when branches 1..6 did not match.
+    if wait.as_ref().is_some_and(|w| w.on == "unnamed") {
+        lists.declared = match waits_for::of(hub, &row.task).await? {
+            Some(Ok(waiting)) => Some(waiting),
+            Some(Err(_)) | None => None,
+        };
+        if lists.declared.is_some() {
+            wait = of(row, &lists, &limits, now);
+        }
+    }
+    match wait {
+        Some(wait) => put_retry(hub, &wait).await,
+        None => {
+            let item = Item::Task {
+                repo: row.task.repo.clone(),
+                issue: row.task.issue,
+            };
+            clear_retry(hub, &item).await
+        }
+    }
+}
+
+async fn put_retry(hub: &dyn Hub, wait: &Wait) -> Result<()> {
+    loop {
+        match wait::put(hub, UNIT, wait).await {
+            Ok(()) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+async fn clear_retry(hub: &dyn Hub, item: &Item) -> Result<()> {
+    loop {
+        match wait::clear(hub, UNIT, item).await {
+            Ok(()) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Task;
+    use chrono::Duration;
+    use hgl_ai_kit::{Clock, ScriptedClock, Seat};
+    use serde_json::json;
+
+    fn task() -> Task {
+        Task {
+            repo: "demo".into(),
+            issue: 12,
+        }
+    }
+
+    fn now() -> Time {
+        ScriptedClock::at_epoch().now()
+    }
+
+    #[test]
+    fn ended_task_has_no_wait_record() {
+        let mut row = Row::new(&task());
+        row.work.ended = true;
+        row.awaits = Some(5);
+        assert_eq!(of(&row, &Lists::default(), &Limits::default(), now()), None);
+    }
+
+    #[test]
+    fn unnamed_when_nothing_matches() {
+        let row = Row::new(&task());
+        let limits = Limits::default();
+        let t = now();
+        let wait = of(&row, &Lists::default(), &limits, t).unwrap();
+        assert_eq!(wait.on, "unnamed");
+        assert_eq!(wait.then, Then::Alarm);
+        assert_eq!(wait.until, limits.until("unnamed", t));
+        assert_eq!(
+            wait.owed_by,
+            Debtor::Unit {
+                name: "coordinator".into(),
+                host: None
+            }
+        );
+    }
+
+    #[test]
+    fn priority_order_matches_specification() {
+        let t = now();
+        let limits = Limits::default();
+        let mut row = Row::new(&task());
+
+        // 7. declared waiting doc
+        let declared = Waiting {
+            task: task(),
+            since: "20261218T000000Z".into(),
+            waits_for: vec![json!({"operator": "sign in"})],
+            said: json!({"sender": "worker", "role": "impl"}),
+        };
+        let mut lists = Lists {
+            retry: None,
+            declared: Some(declared),
+        };
+        let w = of(&row, &lists, &limits, t).unwrap();
+        assert_eq!(w.on, "declared");
+        assert_eq!(w.owed_by, Debtor::Operator);
+        assert_eq!(w.then, Then::Alarm);
+
+        // 5. parked beats declared
+        row.parked = Some(For::Room);
+        let w = of(&row, &lists, &limits, t).unwrap();
+        assert_eq!(w.on, "room");
+        assert_eq!(w.then, Then::Alarm);
+
+        // 4. open question beats parked
+        row.questions.push(crate::question::Question {
+            id: "q-0123abcd".into(),
+            text: false,
+        });
+        let w = of(&row, &lists, &limits, t).unwrap();
+        assert_eq!(w.on, "owner-question");
+        assert_eq!(w.owed_by, Debtor::Owner);
+        assert_eq!(w.then, Then::Alarm);
+
+        // 3. awaits beats open question
+        row.awaits = Some(42);
+        let w = of(&row, &lists, &limits, t).unwrap();
+        assert_eq!(w.on, "state-document");
+        assert_eq!(
+            w.owed_by,
+            Debtor::Unit {
+                name: "state".into(),
+                host: None
+            }
+        );
+        assert_eq!(w.then, Then::Alarm);
+
+        // 1. retry list beats everything else
+        let retry_at = t + Duration::seconds(120);
+        lists.retry = Some(Retry {
+            kind: RetryKind::Bind,
+            since: t - Duration::seconds(30),
+            at: retry_at,
+            reason: Some("bridge silent".into()),
+            host: Some("host-a".into()),
+            unread: false,
+            not_run: false,
+            unanswered: true,
+            failing: false,
+        });
+        let w = of(&row, &lists, &limits, t).unwrap();
+        assert_eq!(w.on, "bind");
+        assert_eq!(w.then, Then::Retry);
+        assert_eq!(w.until, retry_at);
+        assert_eq!(w.since, t - Duration::seconds(30));
+        assert_eq!(
+            w.owed_by,
+            Debtor::Unit {
+                name: "bridge".into(),
+                host: Some("host-a".into())
+            }
+        );
+    }
+
+    #[test]
+    fn past_retry_entry_falls_through_to_alarm() {
+        let t = now();
+        let limits = Limits::default();
+        let mut row = Row::new(&task());
+        row.parked = Some(For::Hold);
+        let lists = Lists {
+            retry: Some(Retry {
+                kind: RetryKind::Land,
+                since: t - Duration::seconds(60),
+                at: t,
+                reason: None,
+                host: None,
+                unread: false,
+                not_run: false,
+                unanswered: true,
+                failing: false,
+            }),
+            declared: None,
+        };
+        let w = of(&row, &lists, &limits, t).unwrap();
+        assert_eq!(w.on, "hold");
+        assert_eq!(w.owed_by, Debtor::Operator);
+        assert_eq!(w.then, Then::Alarm);
+        assert!(w.until > t);
+    }
+
+    #[test]
+    fn declared_debtor_follows_entry_kinds() {
+        let t = now();
+        let limits = Limits::default();
+        let row = Row::new(&task());
+        for (entries, want) in [
+            (
+                vec![json!({"issue": {"repo": "demo", "issue": 1}})],
+                Debtor::Unit {
+                    name: "coordinator".into(),
+                    host: None,
+                },
+            ),
+            (vec![json!({"thread": "q-0123abcd"})], Debtor::Owner),
+            (
+                vec![json!({"thread": "q-0123abcd"}), json!({"operator": "fix"})],
+                Debtor::Operator,
+            ),
+        ] {
+            let lists = Lists {
+                retry: None,
+                declared: Some(Waiting {
+                    task: task(),
+                    since: "20261218T000000Z".into(),
+                    waits_for: entries,
+                    said: json!({"sender": "worker"}),
+                }),
+            };
+            let w = of(&row, &lists, &limits, t).unwrap();
+            assert_eq!(w.on, "declared");
+            assert_eq!(w.owed_by, want);
+        }
+    }
+
+    #[test]
+    fn all_parked_words_map_to_valid_wait_records() {
+        let t = now();
+        let limits = Limits::default();
+        for word in [
+            For::Room,
+            For::Allowance,
+            For::Hold,
+            For::Pause,
+            For::Family,
+            For::Owner,
+        ] {
+            let mut row = Row::new(&task());
+            row.parked = Some(word);
+            let w = of(&row, &Lists::default(), &limits, t).unwrap();
+            let value = serde_json::to_value(&w).unwrap();
+            hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+        }
+    }
+
+    #[test]
+    fn seat_debtor_serializes_cleanly() {
+        let seat = Seat::Worker {
+            role: "review".into(),
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let wait = Wait {
+            item: Item::Task {
+                repo: "demo".into(),
+                issue: 12,
+            },
+            on: "review".into(),
+            says: "Waiting for review of PR #40.".into(),
+            owed_by: Debtor::Seat(seat),
+            since: now(),
+            until: now() + Duration::hours(1),
+            then: Then::Alarm,
+            tries: 0,
+            way: None,
+        };
+        let value = serde_json::to_value(&wait).unwrap();
+        hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+    }
+}

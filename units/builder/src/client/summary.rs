@@ -5,6 +5,29 @@ use crate::utc_now_stamp;
 
 /// Bound on one message in the hub's copy.
 pub const HUB_MESSAGE: usize = 300;
+
+/// Truncate each step's and failed attempt's `artifacts` to `limit` and set `artifacts_total`
+/// when cut (hgl-ai#8916, hgl-ai#8918). `0` and `usize::MAX` leave lists uncut.
+pub fn bound_artifacts(s: &mut Summary, limit: usize) {
+    if limit == 0 || limit == usize::MAX {
+        return;
+    }
+    for step in &mut s.steps {
+        cut_artifacts(&mut step.artifacts, &mut step.artifacts_total, limit);
+        if let Some(first) = &mut step.first_attempt {
+            cut_artifacts(&mut first.artifacts, &mut first.artifacts_total, limit);
+        }
+    }
+}
+
+fn cut_artifacts(artifacts: &mut Vec<String>, total: &mut Option<usize>, limit: usize) {
+    let full = total.unwrap_or(artifacts.len()).max(artifacts.len());
+    if full > limit {
+        artifacts.truncate(limit);
+        *total = Some(full);
+    }
+}
+
 /// Remove paths that only have meaning on the host that ran the build.
 pub fn portable(s: &Summary) -> Summary {
     let mut copy = s.clone();
@@ -15,9 +38,22 @@ pub fn portable(s: &Summary) -> Summary {
     copy
 }
 
-/// The hub's copy: the first [`SHOWN`] errors and failures, messages shortened.
+/// [`portable`] with each step's and failed attempt's artifact list bounded to `artifacts_listed`.
+pub fn portable_with(s: &Summary, artifacts_listed: usize) -> Summary {
+    let mut copy = portable(s);
+    bound_artifacts(&mut copy, artifacts_listed);
+    copy
+}
+
+/// The hub's copy: the first [`SHOWN`] errors and failures, messages shortened,
+/// and artifact lists bounded to the default limit.
 pub fn bounded(s: &Summary) -> Summary {
-    let mut b = portable(s);
+    bounded_with(s, crate::build::DEFAULT_ARTIFACTS_LISTED)
+}
+
+/// [`bounded`] with an explicit per-step artifact list bound (`0` or `usize::MAX` = uncut).
+pub fn bounded_with(s: &Summary, artifacts_listed: usize) -> Summary {
+    let mut b = portable_with(s, artifacts_listed);
     // A record that is no longer running waits for nothing (hgl-ai#2904).
     if b.status != BuildStatus::Running {
         b.admission = None;
@@ -125,5 +161,134 @@ mod tests {
         let mut stopped = waiting;
         stopped.status = BuildStatus::Stopped;
         assert!(json(&bounded(&stopped)).get("admission").is_none());
+    }
+
+    /// hgl-ai#8916, hgl-ai#8918: artifact lists are cut only when longer than the limit,
+    /// `artifacts_total` is present only when cut, and `0` / `usize::MAX` leave lists whole.
+    #[test]
+    fn bound_artifacts_cuts_steps_and_first_attempts_only_above_limit() {
+        use crate::build::{FailedAttempt, StepStatus, StepSummary};
+        let mut s: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "20261221-124032-5d415f", "repo": "hgl-ai", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261221T124201Z", "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        let make = |prefix: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{prefix}/f{i:04}.json")).collect()
+        };
+        let mut exact = StepSummary::new("exact", StepStatus::Pass);
+        exact.artifacts = make("artifacts/exact", 3);
+        let mut cut = StepSummary::new("pack", StepStatus::Pass);
+        cut.artifacts = make("artifacts/pack", 5);
+        cut.first_attempt = Some(Box::new(FailedAttempt {
+            exit: Some(1),
+            reason: Some("flaky".into()),
+            wall_ms: 10,
+            log_bytes: 20,
+            errors: 1,
+            warnings: 0,
+            artifacts: make("artifacts/pack@first", 4),
+            artifacts_total: None,
+        }));
+        s.steps = vec![exact, cut];
+
+        // 0 and usize::MAX mean no cut.
+        for uncut_limit in [0, usize::MAX] {
+            let uncut = bounded_with(&s, uncut_limit);
+            assert_eq!(uncut.steps[0].artifacts.len(), 3);
+            assert_eq!(uncut.steps[0].artifacts_total, None);
+            assert_eq!(uncut.steps[1].artifacts.len(), 5);
+            assert_eq!(uncut.steps[1].artifacts_total, None);
+            let first = uncut.steps[1].first_attempt.as_ref().unwrap();
+            assert_eq!(first.artifacts.len(), 4);
+            assert_eq!(first.artifacts_total, None);
+        }
+
+        // Limit 3 leaves exact (3) uncut and cuts pack (5 -> 3, total 5) and first_attempt (4 -> 3, total 4).
+        let b = bounded_with(&s, 3);
+        assert_eq!(b.steps[0].artifacts.len(), 3);
+        assert_eq!(b.steps[0].artifacts_total, None);
+        assert_eq!(b.steps[1].artifacts.len(), 3);
+        assert_eq!(b.steps[1].artifacts_total, Some(5));
+        let first = b.steps[1].first_attempt.as_ref().unwrap();
+        assert_eq!(first.artifacts.len(), 3);
+        assert_eq!(first.artifacts_total, Some(4));
+
+        // Cutting again to a smaller limit preserves the true full total.
+        let smaller = bounded_with(&b, 2);
+        assert_eq!(smaller.steps[1].artifacts.len(), 2);
+        assert_eq!(smaller.steps[1].artifacts_total, Some(5));
+        assert_eq!(
+            smaller.steps[1]
+                .first_attempt
+                .as_ref()
+                .unwrap()
+                .artifacts
+                .len(),
+            2
+        );
+        assert_eq!(
+            smaller.steps[1]
+                .first_attempt
+                .as_ref()
+                .unwrap()
+                .artifacts_total,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn check_artifacts_total_validates_contract_examples() {
+        let ok: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/builder/summary.v1.examples/ok/bounded-artifacts.json"
+        ))
+        .unwrap();
+        assert!(crate::build::check_artifacts_total(&ok["steps"]).unwrap());
+        let bad: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/builder/summary.v1.examples/reader-bad/artifacts-total-not-greater.json"
+        ))
+        .unwrap();
+        assert!(crate::build::check_artifacts_total(&bad["steps"]).is_err());
+    }
+
+    /// hgl-ai#8916: a contracts-scale pack (6,746 files) shrinks from ~600 KB to a few KB.
+    #[test]
+    fn contracts_scale_summary_is_bounded_and_matches_schema() {
+        use crate::build::{DEFAULT_ARTIFACTS_LISTED, StepStatus, StepSummary};
+        let mut s: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "20270102-104346-20f2be", "repo": "hgl-ai", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20270102T104346Z", "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        let mut pack = StepSummary::new("pack", StepStatus::Pass);
+        pack.artifacts = (0..6745)
+            .map(|i| {
+                format!(
+                    "artifacts/pack/contracts/builder/doc.builder.build.v2.examples/ok/item-{i:04}.json"
+                )
+            })
+            .collect();
+        pack.artifacts.push("artifacts/pack/tests.toml".into());
+        s.steps.push(pack);
+
+        let before = serde_json::to_vec(&bounded_with(&s, usize::MAX)).unwrap();
+        let after_summary = bounded_with(&s, DEFAULT_ARTIFACTS_LISTED);
+        let after = serde_json::to_vec(&after_summary).unwrap();
+        assert!(before.len() > 500_000, "before={}", before.len());
+        assert!(after.len() < 4_000, "after={}", after.len());
+        assert_eq!(
+            after_summary.steps[0].artifacts.len(),
+            DEFAULT_ARTIFACTS_LISTED
+        );
+        assert_eq!(after_summary.steps[0].artifacts_total, Some(6746));
+
+        let mut val = serde_json::to_value(&after_summary).unwrap();
+        val.as_object_mut().unwrap().remove("tests");
+        let issues = hgl_ai_kit::testing::player::Contracts::built()
+            .unwrap()
+            .check_value("summary.v1", &val);
+        assert!(issues.is_empty(), "{issues:?}");
     }
 }

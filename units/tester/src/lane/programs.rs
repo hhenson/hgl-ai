@@ -104,7 +104,7 @@ impl Lane {
 
     pub(super) async fn program_pack(
         &self,
-        pieces: Pieces<'_>,
+        mut pieces: Pieces<'_>,
         dest: &Path,
         inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
         cancel: &Cancel,
@@ -115,11 +115,14 @@ impl Lane {
             .as_str()
             .and_then(hgl_ai_kit::clock::parse_stamp);
         let h = pieces.hub;
-        let mut files = inventory(b)?;
-        ensure!(!files.is_empty(), MissingPack);
-        let slot = if let Some(until) = until {
+        if let Some(until) = until {
             ensure!(h.clock().now() < until, MissingPack);
-            files.sort_unstable();
+        }
+        let items = pieces.inventory(Some(cancel)).await?;
+        ensure!(!items.is_empty(), MissingPack);
+        let slot = if let Some(until) = until {
+            let mut sorted = items.clone();
+            sorted.sort_unstable();
             let maker = b["reused"]["from"].as_str().unwrap_or(field(b, "id")?);
             let identity = json!([
                 maker,
@@ -128,7 +131,7 @@ impl Lane {
                 b["unit"],
                 b["platform"],
                 b["arch"],
-                files
+                sorted
             ]);
             let key = Sha256::digest(serde_json::to_vec(&identity)?).into();
             self.packs.slot(key, until, h.clock())
@@ -140,7 +143,7 @@ impl Lane {
             .get_or_try_init(|| async {
                 let dir = self.program_dir()?;
                 let mut files = BTreeMap::new();
-                fetch(pieces, dir.path(), &mut files, cancel, send).await?;
+                fetch_items(pieces, dir.path(), &mut files, cancel, send, items).await?;
                 if let Some(end) = until {
                     copied(h, b, end).await?;
                 }

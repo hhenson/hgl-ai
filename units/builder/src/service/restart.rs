@@ -282,7 +282,9 @@ impl Worker {
             if let Some(crate::lane::Unsupervised(last)) = error.and_then(|e| e.downcast_ref()) {
                 progress::save_final_progress(&mut d.value, self.lane.platform(), last)?;
                 if !last.steps.is_empty() {
-                    d.value["steps"] = json!(crate::summary::portable(last).steps);
+                    d.value["steps"] = json!(
+                        crate::summary::portable_with(last, self.lane.artifacts_listed.get()).steps
+                    );
                 }
             }
             cut_short(&mut d.value);
@@ -295,7 +297,8 @@ impl Worker {
                 {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
-                self.finish(h, d, Some(&error.to_string())).await
+                let reason = error.to_string();
+                self.finish(h, d, Some(&reason)).await
             } else {
                 self.finish(h, d, Some("builder restarted")).await
             }

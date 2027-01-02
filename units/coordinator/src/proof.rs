@@ -1058,6 +1058,20 @@ impl Proofs {
             .map(|(&seq, _)| seq)
     }
 
+    /// Whether any recorded review or signoff from `seat` for `(pr, head)` arrived after `after`.
+    pub fn has_answer(&self, pr: u64, head: &str, seat: &Seat, after: At) -> bool {
+        let expected = match seat {
+            Seat::Topic { name, .. } => Seat::Control { name: name.clone() },
+            other => other.clone(),
+        };
+        self.seen.values().any(|s| {
+            s.pr == pr
+                && s.head == head
+                && s.reviewer.as_ref() == Some(&expected)
+                && s.at().newer(&after)
+        })
+    }
+
     /// How many receipts of this reviewer answer the request NOTEs at these
     /// places, with those that earn no credit. With `target`, only those for
     /// that PR and head.

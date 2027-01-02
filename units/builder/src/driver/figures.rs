@@ -12,7 +12,7 @@ const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(crate) const MOST_CPU_WEIGHT: u32 = 10_000;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 24] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 25] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_idle_min_percent", 1, 100),
@@ -36,6 +36,7 @@ pub(crate) const FIGURES: [(&str, u32, u32); 24] = [
     ("step_poll_ms", 100, 60_000),
     ("resource_store_mib", 0, 1 << 20),
     ("step_artifacts_mib", 0, 1 << 20),
+    ("step_artifacts_listed", 0, 1 << 20),
     ("step_wait_report_gib", 0, 65_536),
     ("build_cpu_weight", 1, MOST_CPU_WEIGHT),
     ("gate_cpu_weight", 1, MOST_CPU_WEIGHT),
@@ -87,6 +88,8 @@ pub(crate) struct Rules {
     pub poll: Duration,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
+    /// See [`artifacts_listed`]. Admission does not use it.
+    pub artifacts_listed: usize,
     pub resource_store: u64,
     /// How far a memory figure of the pool, in bytes, moves before a
     /// waiting build shows them again ([`Rules::wait_moved`]).
@@ -128,6 +131,7 @@ impl Rules {
             parallel: 8,
             poll: Duration::from_secs(1),
             artifacts: ARTIFACT_LIMIT,
+            artifacts_listed: crate::build::DEFAULT_ARTIFACTS_LISTED,
             resource_store: resource_store(&Builder::default()),
             report_bytes: 4 << 30,
             // systemd's own default. All author runs together have 25 (hgl-ai#6632).
@@ -201,6 +205,7 @@ impl Rules {
             parallel: most(cfg.step_max_parallel, was.parallel),
             poll: ms(cfg.step_poll_ms, was.poll),
             artifacts: artifacts(cfg)?,
+            artifacts_listed: artifacts_listed(cfg)?,
             resource_store: resource_store(cfg),
             report_bytes: (cfg.step_wait_report_gib)
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
@@ -270,6 +275,7 @@ impl Rules {
             "step_poll_ms": self.poll.as_millis() as u64,
             "resource_store_mib": artifacts_mib(self.resource_store),
             "step_artifacts_mib": artifacts_mib(self.artifacts),
+            "step_artifacts_listed": artifacts_listed_setting(self.artifacts_listed),
             "step_wait_report_gib": self.report_bytes >> 30,
             "build_cpu_weight": self.build_cpu_weight,
             "gate_cpu_weight": self.gate_cpu_weight,
@@ -290,6 +296,22 @@ pub(crate) fn artifacts(cfg: &Builder) -> Result<u64, String> {
         Some(0) => u64::MAX,
         Some(mib) => u64::from(mib) << 20,
     })
+}
+
+/// How many artifact paths each step and failed attempt lists in hub records (hgl-ai#8916).
+/// `usize::MAX`: no cut (setting `0`).
+pub(crate) fn artifacts_listed(cfg: &Builder) -> Result<usize, String> {
+    check(cfg)?;
+    Ok(match cfg.step_artifacts_listed {
+        None => crate::build::DEFAULT_ARTIFACTS_LISTED,
+        Some(0) => usize::MAX,
+        Some(n) => n as usize,
+    })
+}
+
+/// That limit as its setting has it (`0` means no cut).
+pub(crate) fn artifacts_listed_setting(limit: usize) -> usize {
+    if limit == usize::MAX { 0 } else { limit }
 }
 
 pub(crate) fn resource_store(cfg: &Builder) -> u64 {
@@ -522,7 +544,7 @@ mod tests {
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
                 "step_peak_runs":10,"step_peaks_kept":50,"slots":1,"step_jobs":8,
                 "step_max_parallel":8,
-                "step_poll_ms":1000,"step_artifacts_mib":256,"resource_store_mib":1024,
+                "step_poll_ms":1000,"step_artifacts_mib":256,"step_artifacts_listed":20,"resource_store_mib":1024,
                 "step_wait_report_gib":4,"build_cpu_weight":100,"gate_cpu_weight":400})
         );
     }
@@ -562,6 +584,7 @@ mod tests {
         );
         assert_eq!(rules.parallel, usize::MAX);
         assert_eq!(rules.artifacts, u64::MAX);
+        assert_eq!(rules.artifacts_listed, usize::MAX);
         // The share of a large peak, and at least the set amount of a small one.
         let usual = Rules::of(RAM);
         assert_eq!(above(20 << 30, usual.margin, usual.least_margin), 22 << 30);

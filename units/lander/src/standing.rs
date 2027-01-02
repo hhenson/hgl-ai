@@ -5,7 +5,7 @@ use crate::{
     git::full_head,
     history::View,
     journal::GateUnit,
-    judgement::{self, Judgement, Line, Need, Needed, Told},
+    judgement::{self, Basis, Judgement, Line, Need, Needed, Told},
     overrides::is_plain,
     queue::LandAsk,
     redact::redact,
@@ -286,6 +286,10 @@ pub struct Standing {
     pub(crate) waits: Option<String>,
     /// The forge has not read its labels again since the last news.
     pub(crate) unread: bool,
+    /// The retained `doc.rules` revision used for review policy and flow rows.
+    pub(crate) rules: Option<u64>,
+    /// The landing settings text used for tier, bar, disjointness and platform selection.
+    pub(crate) settings: Option<String>,
     pub(crate) flow: Option<crate::flow::Flow>,
     pub(crate) minimum: Option<Minimum>,
     join_failed: bool,
@@ -564,6 +568,11 @@ impl Standing {
 
     /// What was judged of this head, as a value.
     pub fn judgement(&self, head: &str, main: Option<&str>) -> Judgement {
+        self.judgement_at(head, 0, main)
+    }
+
+    /// What was judged of this head through EVT place `through`, as a value.
+    pub fn judgement_at(&self, head: &str, through: u64, main: Option<&str>) -> Judgement {
         // Only a reason not to join makes a line of its own.
         let batch = self.rows.get(&9);
         let batch = Line {
@@ -583,9 +592,15 @@ impl Standing {
         // The contract gives it for this head on the `main` that the status names.
         let minimum = self.minimum.as_ref();
         let minimum = minimum.filter(|minimum| main == Some(minimum.main.as_str()));
+        let basis = Basis {
+            through,
+            rules: self.rules.filter(|&r| r > 0),
+            settings: self.settings.clone().filter(|s| !s.is_empty()),
+            main: main.map(str::to_owned),
+        };
         Judgement::new(
             head.into(),
-            main.map(str::to_owned),
+            basis,
             wrote,
             std::array::from_fn(|i| self.judged(i + 1)),
             batch,

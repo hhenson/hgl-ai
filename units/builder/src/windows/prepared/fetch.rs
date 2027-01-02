@@ -301,6 +301,10 @@ impl Build<'_> {
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("invalid artifact name"))?;
+                ensure!(
+                    !name.contains(['\n', '\r']),
+                    "artifact name has a line break"
+                );
                 if !wildcard(leaf, &name) {
                     continue;
                 }
@@ -359,6 +363,10 @@ fn copy_all(dest: &Directory, step: &str, selected: Vec<Selected>) -> Result<Vec
             .map(|s| s.to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+        ensure!(
+            !path.contains(['\n', '\r']),
+            "artifact name has a line break"
+        );
         files.push(format!("artifacts/{step}/{path}"));
     }
     Ok(files)
@@ -470,6 +478,21 @@ fn publish(
     };
     publish_logs(&mut build.log, &build.ranges, &stage)?;
     build.files.sort();
+    if outcome.status == BuildStatus::Pass {
+        let mut inventory = String::new();
+        for path in &build.files {
+            ensure!(
+                !path.contains(['\n', '\r']),
+                "artifact name has a line break"
+            );
+            inventory.push_str(path);
+            inventory.push('\n');
+        }
+        save(
+            &build.artifacts.path().join("@artifacts.txt"),
+            inventory.as_bytes(),
+        )?;
+    }
     let result = json!({
         "id":id, "head":head, "verified":build.verified,"version":build.version, "status":outcome.status,
         "code":outcome.code, "step":build.step, "reason":reason,

@@ -371,6 +371,9 @@ async fn pinned_copy_reaches_only_its_own_host() {
     let (memory, _) = fleet();
     let linux = Site::new(&memory, LINUX).await;
     let mac = Site::new(&memory, MAC).await;
+    mac.worker
+        .slots
+        .resize(mac.worker.slots.limit(), [("demo".into(), 1)].into());
     mac.control("draining").await;
     let mut first = linux.serve().await;
     let bridge = memory.connect("bridge.host-b");

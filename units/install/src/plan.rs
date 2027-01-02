@@ -254,7 +254,7 @@ fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()>
                 .and_then(|hub| hub.get("credential"))
                 .and_then(|v| v.as_str())
                 == credential.to_str(),
-            "staged {unit} credential incompatible with requested grants. Before the grants give each host a worker: install migrate-workers"
+            "staged {unit} credential incompatible with requested grants"
         );
     }
     Ok(())
@@ -662,9 +662,8 @@ impl Plan {
         mode: Mode,
     ) -> Result<Self> {
         let takes = mode == Mode::Rights;
-        // Only apply gives a hub the sweep. Its lack keeps no right back, nor the end of a
-        // removal that an installer from before it began.
-        let without_sweep = matches!(mode, Mode::Rights | Mode::RecoverRemoval);
+        // Only apply gives a hub the sweep. Its lack keeps no right back.
+        let without_sweep = mode == Mode::Rights;
         let root = &paths.root;
         let managed = &paths.managed;
         for dest in [
@@ -1256,12 +1255,6 @@ fn unread(journal: &str, name: &str) -> bool {
     names.next() != Some(name) || names.any(|n| n == name)
 }
 
-pub fn per_host_workers(layout: &Layout) -> bool {
-    crate::requests::WORKERS
-        .iter()
-        .all(|unit| layout.units.iter().any(|u| u.unit == *unit && u.per_host))
-}
-
 // A fixture exercises the complete transition with real ephemeral NATS servers.
 pub trait Manager {
     fn server(&self) -> &Path;
@@ -1346,6 +1339,12 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
 fn lock(paths: &Paths) -> Result<crate::files::DirectoryLock> {
     let root = paths.managed.dir(&paths.root)?;
     crate::files::DirectoryLock::after_shared(root).context("another installer owns the hub")
+}
+
+pub fn per_host_workers(layout: &Layout) -> bool {
+    crate::requests::WORKERS
+        .iter()
+        .all(|unit| layout.units.iter().any(|u| u.unit == *unit && u.per_host))
 }
 
 /// `rights` is the record of rights that `layout` comes from, after the text of the one here.
@@ -1523,9 +1522,7 @@ async fn carry_out(
                 }
             }
         }
-        // Recovery can only finish cleanup on a matching running
-        // generation. It cannot write a new configuration or revoke access.
-        Mode::Verify | Mode::Switch | Mode::RecoverRemoval => {
+        Mode::Verify => {
             ensure!(
                 plan.dirs.is_empty()
                     && plan.files.is_empty()
@@ -1536,15 +1533,11 @@ async fn carry_out(
                     && plan.adding.is_empty(),
                 "service drift"
             );
-            if mode == Mode::RecoverRemoval {
-                ensure!(!plan.retiring.is_empty(), "no matching pending removal");
-            } else {
-                ensure!(plan.retiring.is_empty(), "pending host removal");
-                ensure!(
-                    plan.revoking.is_empty(),
-                    "pending removal of a deploy agent: run install apply"
-                );
-            }
+            ensure!(plan.retiring.is_empty(), "pending host removal");
+            ensure!(
+                plan.revoking.is_empty(),
+                "pending removal of a deploy agent: run install apply"
+            );
         }
     }
     ensure!(
@@ -1566,7 +1559,7 @@ async fn carry_out(
         .context("lost generation record")?;
     if recorded != name {
         ensure!(
-            matches!(mode, Mode::Apply | Mode::Rights | Mode::RecoverRemoval),
+            matches!(mode, Mode::Apply | Mode::Rights),
             "pending activation"
         );
         let expected = if plan.config_changed {
@@ -1636,7 +1629,7 @@ async fn carry_out(
         }
     }
     let req = js.get_stream("REQ").await?;
-    if matches!(mode, Mode::Apply | Mode::RecoverRemoval) {
+    if mode == Mode::Apply {
         for intent in &plan.retiring {
             let removed = &intent.host;
             let record = paths.root.join(format!("retiring-{removed}"));
@@ -1647,7 +1640,7 @@ async fn carry_out(
             intent.validate(paths, None)?;
             // Revoke first, including any running generation. Keep the key
             // until the purge succeeds so interruption can be retried.
-            let n = crate::requests::forget(&req, removed, mode == Mode::RecoverRemoval).await?;
+            let n = crate::requests::forget(&req, removed).await?;
             report!("removed {n} addressed requests for {removed}");
             for (id, key) in &intent.keys {
                 if let Some(found) = intent.read_key(paths, id)? {
@@ -1671,22 +1664,6 @@ async fn carry_out(
         // Its program can still be missing, so nothing waits for it. It waits for our lock.
         host.control(&["enable", sweep::SERVICE])?;
         host.control(&["start", "--no-block", sweep::SERVICE])?;
-    }
-    if mode == Mode::Switch {
-        ensure!(
-            per_host_workers(&layout),
-            "singleton contracts still installed"
-        );
-        // The readers that go belong to these keys.
-        for unit in crate::requests::WORKERS {
-            let path = paths.root.join(format!("credentials/{unit}.cred"));
-            if let Some(text) = paths.managed.read(&path)? {
-                let key = hub::credential(&text, "invalid identity file", &path)?;
-                hub::refused(&host.url(), &key).await?;
-                report!("the hub refuses the key of the fleet's one {unit}");
-            }
-        }
-        crate::requests::retire(&js, &req).await?;
     }
     Ok(())
 }

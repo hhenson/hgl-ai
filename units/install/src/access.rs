@@ -18,7 +18,6 @@ use std::{
 };
 
 pub mod release;
-pub mod window;
 
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";

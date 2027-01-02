@@ -91,6 +91,32 @@ fn the_second_run_record_accepts_the_history_of_the_first() {
     }
 }
 
+#[test]
+fn summary_artifacts_total_reader_bad_example_is_refused() {
+    let schemas = Schemas::built().unwrap();
+    let ok: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/summary.v1.examples/ok/bounded-artifacts.json"
+    ))
+    .unwrap();
+    schemas.check("summary.v1", &ok).unwrap();
+
+    let bad: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/summary.v1.examples/reader-bad/artifacts-total-not-greater.json"
+    ))
+    .unwrap();
+    assert!(schemas.check("summary.v1", &bad).is_err());
+
+    let mut build = bad;
+    build["purpose"] = json!("artifact");
+    build["unit"] = json!("deploy");
+    build["head"] = json!("1111111111111111111111111111111111111111");
+    build["base_sha"] = json!("2222222222222222222222222222222222222222");
+    build["version"] = json!("1111111111111111111111111111111111111111");
+    build["arch"] = json!("x86_64");
+    build["recipe_rev"] = json!(1);
+    assert!(schemas.check("doc.builder.build.v2", &build).is_err());
+}
+
 // Player::give_example changes env.id, invalidating the order signature.
 // Deliver the original envelope with unknown fields, including its signed id.
 #[tokio::test(start_paused = true)]

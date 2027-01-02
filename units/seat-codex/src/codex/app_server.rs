@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
-use super::child::Cli;
 use super::{Config, UNIT, VARIABLE};
+use hgl_ai_kit::adaptor::child::Cli;
 use hgl_ai_kit::adaptor::unattended;
 
 /// The most time for an answer, under `usage_timeout`: install ends a whole `usage`

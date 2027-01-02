@@ -138,6 +138,9 @@ pub(crate) struct UnknownBuild;
 
 pub const BUILDS: &str = "doc.builder.build.";
 const TESTS: &str = "artifacts/pack/tests.toml";
+const INVENTORY: &str = "artifacts/@artifacts.txt";
+/// Bound a remote or local inventory file read into memory.
+const MAX_INVENTORY_BYTES: u64 = 64 << 20;
 /// Builders can change during a transfer. Accept either bound on each reply.
 const CHUNK: u64 = 64 << 10;
 const LARGE: u64 = 512 << 10;
@@ -316,7 +319,7 @@ struct Pieces<'a> {
     reported: BTreeSet<String>,
 }
 
-type RecipeCheck<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
+type RecipeCheck<'a> = Box<dyn Fn(&Path, &[&str]) -> Result<()> + Send + Sync + 'a>;
 
 impl<'a> Pieces<'a> {
     fn of(hub: &'a dyn Hub, lane: &'a Lane, build: &'a Value) -> Self {
@@ -488,6 +491,98 @@ impl<'a> Pieces<'a> {
         );
         Ok(Part::Data(size, mode, data))
     }
+
+    async fn read_bytes(
+        &mut self,
+        path: &str,
+        max_bytes: u64,
+        mut offer: bool,
+        cancel: Option<&Cancel>,
+    ) -> Result<(Vec<u8>, u64)> {
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let _hook = cancel.map(|c| {
+            let wake = stop.clone();
+            c.hook(move || wake.notify_one())
+        });
+        let mut bytes = Vec::new();
+        let mut expected = None;
+        loop {
+            ensure!(cancel.is_none_or(|c| !c.is_cancelled()), "ended");
+            let at = bytes.len() as u64;
+            let part = if cancel.is_some() {
+                tokio::select! {
+                    part = self.range(path, at, offer) => part?,
+                    _ = stop.notified() => bail!("ended"),
+                }
+            } else {
+                self.range(path, at, offer).await?
+            };
+            offer = false;
+            let (size, mode, data) = match part {
+                #[cfg(unix)]
+                Part::File(source) => {
+                    ensure!(source.size <= max_bytes, "inconsistent or oversized {path}");
+                    match source.read_bytes(max_bytes) {
+                        Ok(data) => (source.size, u64::from(source.mode), data),
+                        Err(e) if self.local_only => return Err(e),
+                        Err(e) => {
+                            self.refused(e);
+                            continue;
+                        }
+                    }
+                }
+                Part::Data(size, mode, data) => (size, mode, data),
+            };
+            ensure!(
+                size <= max_bytes
+                    && mode <= 0o777
+                    && *expected.get_or_insert((size, mode)) == (size, mode),
+                "inconsistent or oversized {path}"
+            );
+            bytes.extend(data);
+            if bytes.len() as u64 == size {
+                return Ok((bytes, mode));
+            }
+        }
+    }
+
+    async fn inventory(&mut self, cancel: Option<&Cancel>) -> Result<Vec<String>> {
+        check_artifacts_total(self.build)?;
+        if !has_cut_artifacts(self.build) {
+            return inline_inventory(self.build);
+        }
+        let (bytes, _) = self
+            .read_bytes(INVENTORY, MAX_INVENTORY_BYTES, true, cancel)
+            .await?;
+        parse_inventory(&bytes)
+    }
+
+    async fn offers_recipe(&mut self, cancel: Option<&Cancel>) -> Result<bool> {
+        check_artifacts_total(self.build)?;
+        if !has_cut_artifacts(self.build) {
+            return Ok(inline_offers_recipe(self.build));
+        }
+        Ok(self
+            .inventory(cancel)
+            .await?
+            .iter()
+            .any(|path| path == TESTS))
+    }
+
+    /// The bytes and mode of the packed `tests.toml`, and the last piece taken.
+    async fn read_tests(
+        &mut self,
+        known_offer: Option<bool>,
+    ) -> Result<(Vec<u8>, u64, Option<String>)> {
+        let offer = match known_offer {
+            Some(offer) => offer,
+            None => self.offers_recipe(None).await?,
+        };
+        let (bytes, mode) = self
+            .read_bytes(TESTS, crate::recipe::MAX_BYTES, offer, None)
+            .await?;
+        Ok((bytes, mode, self.taken.take()))
+    }
 }
 
 /// A recipe decides nothing for a unit that it does not name. `v` is a build or a run.
@@ -548,21 +643,90 @@ impl Progress {
     }
 }
 
-fn inventory(build: &Value) -> Result<Vec<&str>> {
+fn check_artifacts_total_in(obj: &Value) -> Result<()> {
+    if let Some(total) = obj.get("artifacts_total") {
+        let total = total
+            .as_u64()
+            .context("artifacts_total must be an integer")?;
+        let count = match obj.get("artifacts") {
+            None => 0,
+            Some(v) => v.as_array().context("artifacts must be an array")?.len() as u64,
+        };
+        ensure!(
+            total > count,
+            "artifacts_total ({total}) must exceed artifacts length ({count})"
+        );
+    }
+    Ok(())
+}
+
+/// Validate `artifacts_total` on every step and `first_attempt` of a summary.
+pub(crate) fn check_artifacts_total(summary: &Value) -> Result<()> {
+    if let Some(steps) = summary.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            check_artifacts_total_in(step)?;
+            if let Some(first) = step.get("first_attempt")
+                && !first.is_null()
+            {
+                check_artifacts_total_in(first)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_cut_artifacts(build: &Value) -> bool {
     build["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["status"] == "pass" && row.get("artifacts_total").is_some())
+}
+
+fn valid_artifact_path(path: &str) -> bool {
+    path.starts_with("artifacts/")
+        && !path.contains(['\\', '\0', '\r', '\n'])
+        && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+/// Failed attempts and reserved resource archives never enter the writable test pack.
+fn excluded_pack_artifact(path: &str) -> bool {
+    path.starts_with("artifacts/@resource/")
+        || path
+            .strip_prefix("artifacts/")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|step| step.ends_with("@first"))
+}
+
+fn inline_inventory(build: &Value) -> Result<Vec<String>> {
+    check_artifacts_total(build)?;
+    let mut items = Vec::new();
+    for row in build["steps"]
         .as_array()
         .context("missing inventory")?
         .iter()
         .filter(|row| row["status"] == "pass")
-        .flat_map(|row| row["artifacts"].as_array().into_iter().flatten())
-        // Reserved resource archives never enter the writable test pack.
-        .filter(|item| {
-            !item
-                .as_str()
-                .is_some_and(|p| p.starts_with("artifacts/@resource/"))
-        })
-        .map(|item| item.as_str().context("invalid artifact"))
-        .collect()
+    {
+        for item in row["artifacts"].as_array().into_iter().flatten() {
+            let path = item.as_str().context("invalid artifact")?;
+            if !excluded_pack_artifact(path) {
+                items.push(path.to_owned());
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn parse_inventory(bytes: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(bytes).context("artifact inventory is not UTF-8")?;
+    let mut items = Vec::new();
+    for line in text.lines() {
+        ensure!(valid_artifact_path(line), "invalid artifact path");
+        if !excluded_pack_artifact(line) {
+            items.push(line.to_owned());
+        }
+    }
+    Ok(items)
 }
 
 /// Give `recipe` a step for each of `names` that it lacks and whose program is in the
@@ -594,16 +758,22 @@ fn add_packed(
     Ok(added)
 }
 
-/// Whether the recipe at `path`, with the programs that `b` lists, has the tests that `r`
+/// Whether the recipe at `path`, with the programs in `listed`, has the tests that `r`
 /// names. What is wrong with them needs no other file (hgl-ai#7431).
-fn check_named(r: &Value, b: &Value, names: &[String], path: &Path) -> Result<()> {
+fn check_named(r: &Value, listed: &[&str], names: &[String], path: &Path) -> Result<()> {
     // The pack goes to the same volume. One that ignores case finds a program under
     // another spelling, as the look at the unpacked files will.
     let any_case = path.with_file_name("TESTS.TOML").try_exists()?;
-    check_listed(r, b, names, path, any_case)
+    check_listed(r, listed, names, path, any_case)
 }
 
-fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: bool) -> Result<()> {
+fn check_listed(
+    r: &Value,
+    listed: &[&str],
+    names: &[String],
+    path: &Path,
+    any_case: bool,
+) -> Result<()> {
     let text = crate::recipe::read(path).context("unusable packed tests.toml")?;
     let mut recipe = Recipe::parse(&text)?;
     check_owner(&recipe, r)?;
@@ -611,7 +781,7 @@ fn check_listed(r: &Value, b: &Value, names: &[String], path: &Path, any_case: b
         true => path.to_lowercase(),
         false => path.to_owned(),
     };
-    let listed: BTreeSet<_> = inventory(b)?.into_iter().map(spelled).collect();
+    let listed: BTreeSet<_> = listed.iter().copied().map(spelled).collect();
     add_packed(&mut recipe, names, |file| {
         listed.contains(&format!("artifacts/pack/tests/{file}"))
     })?;
@@ -678,7 +848,7 @@ fn skipped_rows(plan: &driver::Plan<'_>, opts: &driver::Options) -> Vec<crate::b
         .collect()
 }
 
-fn offers_recipe(b: &Value) -> bool {
+fn inline_offers_recipe(b: &Value) -> bool {
     b["steps"]
         .as_array()
         .into_iter()
@@ -695,13 +865,24 @@ async fn fetch(
     cancel: &Cancel,
     send: &tokio::sync::watch::Sender<Value>,
 ) -> Result<u64> {
-    let build = pieces.build;
-    let mut items = inventory(build)?;
+    let items = pieces.inventory(Some(cancel)).await?;
+    fetch_items(pieces, dest, inputs, cancel, send, items).await
+}
+
+async fn fetch_items(
+    mut pieces: Pieces<'_>,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+    send: &tokio::sync::watch::Sender<Value>,
+    mut items: Vec<String>,
+) -> Result<u64> {
     if pieces.check.is_some() {
-        items.sort_by_key(|path| *path != TESTS);
+        items.sort_by_key(|path| path != TESTS);
     }
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
     let most = u64::from(pieces.lane.figures().build_artifacts_gib) << 30;
-    fetch_paths(&mut pieces, dest, inputs, cancel, send, &items, most).await
+    fetch_paths(&mut pieces, dest, inputs, cancel, send, &refs, most).await
 }
 
 async fn fetch_paths(
@@ -730,12 +911,7 @@ async fn fetch_paths(
             files,
         };
         send.send_replace(json!({"file":index+1,"files":files}));
-        ensure!(
-            path.starts_with("artifacts/")
-                && !path.contains(['\\', '\0'])
-                && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
-            "invalid artifact path"
-        );
+        ensure!(valid_artifact_path(path), "invalid artifact path");
         let target = dest.join(path);
         #[cfg(windows)]
         let _parent = {
@@ -824,7 +1000,7 @@ async fn fetch_paths(
         if path == TESTS
             && let Some(check) = &pieces.check
         {
-            check(&target)?;
+            check(&target, items)?;
         }
         inputs.insert(target, digest);
     }
@@ -924,7 +1100,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "2 pool={} scratch={}",
+            "3 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -1273,10 +1449,6 @@ impl Lane {
     pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
         self.apple.check()
     }
-    /// After how long the hub gives a request again that a standby returned.
-    pub(crate) fn standby_return(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.figures().standby_return_seconds.into())
-    }
     pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
     }
@@ -1287,6 +1459,7 @@ impl Lane {
             .unwrap()
             .check("evt.builder.built.v3", &m.to_json());
         ensure!(errors.is_empty(), "{}", errors.join(", "));
+        check_artifacts_total(&m.body)?;
         Ok(())
     }
     /// What the builder's contract has against `record`.
@@ -1327,6 +1500,7 @@ impl Lane {
                 name.strip_prefix(BUILDS) == Some(id),
                 "build document names another build"
             );
+            check_artifacts_total(record)?;
             if record["purpose"] == crate::plan::fixed::KIND {
                 crate::plan::fixed::check_record(record)?;
             }
@@ -1372,11 +1546,23 @@ impl Lane {
     }
 
     /// A Ready release may leave every step for the train without a recorded plan.
-    pub(crate) fn needs_ready_recipe(r: &Value, b: &Value) -> bool {
-        r["kind"] == "release"
-            && r["purpose"] == "ready"
-            && crate::plan::test_plan(r, b).is_none()
-            && offers_recipe(b)
+    pub(crate) async fn needs_ready_recipe(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        b: &Value,
+    ) -> Result<bool> {
+        if r["kind"] != "release"
+            || r["purpose"] != "ready"
+            || crate::plan::test_plan(r, b).is_some()
+        {
+            return Ok(false);
+        }
+        let mut pieces = Pieces {
+            local_only: crate::plan::placed_ready(r, b),
+            ..Pieces::of(h, self, b)
+        };
+        pieces.offers_recipe(None).await
     }
 
     /// Verify a release selection without fetching the rest of the pack.
@@ -1432,8 +1618,9 @@ impl Lane {
         }
         if rows.is_empty() {
             let mut revision = None;
-            if offers_recipe(b) {
-                let (text, ..) = self.read_tests(h, b, false, false).await?;
+            let mut pieces = Pieces::of(h, self, b);
+            if pieces.offers_recipe(None).await? {
+                let (text, ..) = pieces.read_tests(Some(true)).await?;
                 let recipe = Recipe::parse_empty(std::str::from_utf8(&text)?)
                     .context("the handoff has no test step, and tests.toml does not say so")?;
                 check_run_recipe(&recipe, r)?;
@@ -1477,41 +1664,12 @@ impl Lane {
         local_only: bool,
         once: bool,
     ) -> Result<(Vec<u8>, u64, Option<String>)> {
-        let mut text = Vec::new();
-        let mut expected = None;
         let mut pieces = Pieces {
             once,
             local_only,
             ..Pieces::of(h, self, b)
         };
-        // Unlike fetch, this read does not iterate the build's inventory.
-        let mut offer = offers_recipe(b);
-        loop {
-            let at = text.len() as u64;
-            let part = pieces.range(TESTS, at, offer).await?;
-            offer = false;
-            let (size, mode, data) = match part {
-                #[cfg(unix)]
-                Part::File(source) => match source.recipe() {
-                    Ok(data) => (source.size, u64::from(source.mode), data),
-                    Err(e) => {
-                        pieces.refused(e);
-                        continue;
-                    }
-                },
-                Part::Data(size, mode, data) => (size, mode, data),
-            };
-            ensure!(
-                size <= crate::recipe::MAX_BYTES
-                    && mode <= 0o777
-                    && *expected.get_or_insert((size, mode)) == (size, mode),
-                "inconsistent or oversized tests.toml"
-            );
-            text.extend(data);
-            if text.len() as u64 == size {
-                return Ok((text, mode, pieces.taken));
-            }
-        }
+        pieces.read_tests(None).await
     }
     pub(crate) fn check_placement(&self, r: &Value, b: &Value) -> Result<()> {
         if crate::plan::placed_ready(r, b) {
@@ -1536,7 +1694,12 @@ impl Lane {
     }
     /// Refuse a build whose work is replaced: its own, or that of the build it reuses. That
     /// one must be of the same unit and platform too, as `b` alone says whose work it is.
-    pub(crate) async fn in_force(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+    pub(crate) async fn in_force(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        cancel: Option<&Cancel>,
+    ) -> Result<()> {
         if let Some(why) = replaced(b) {
             bail!(why);
         }
@@ -1548,10 +1711,19 @@ impl Lane {
             ensure!(
                 maker["tree"] == b["tree"]
                     && maker["host"] == b["reused"]["host"]
-                    && maker["reused"].is_null()
-                    && inventory(&maker)? == inventory(b)?,
+                    && maker["reused"].is_null(),
                 "different kept pack producer"
             );
+            let mut maker_pieces = Pieces::of(h, self, &maker);
+            let mut maker_inv = maker_pieces.inventory(cancel).await?;
+            let mut build_pieces = Pieces {
+                taken: maker_pieces.taken.take(),
+                ..Pieces::of(h, self, b)
+            };
+            let mut build_inv = build_pieces.inventory(cancel).await?;
+            maker_inv.sort_unstable();
+            build_inv.sort_unstable();
+            ensure!(maker_inv == build_inv, "different kept pack producer");
         }
         if b["ready_placement"].is_string() {
             ensure!(
@@ -1578,7 +1750,7 @@ impl Lane {
         }
     }
     /// The build under test of the run `r`, where that is not the one with its tests.
-    async fn under_test(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+    async fn under_test(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<Option<Value>> {
         let Some(id) = r["for"].as_str() else {
             return Ok(None);
         };
@@ -1587,7 +1759,7 @@ impl Lane {
             source["unit"] == r["unit"] && source["repo"] == r["repo"],
             "wrong artifact under test"
         );
-        self.in_force(h, &source).await?;
+        self.in_force(h, &source, Some(cancel)).await?;
         Ok(Some(source))
     }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
@@ -1817,7 +1989,7 @@ impl Lane {
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
-        self.in_force(h, &b).await?;
+        self.in_force(h, &b, Some(cancel)).await?;
         // If the builder record changed while we waited, use its current pack.
         let recipe = checked
             .filter(|(before, _)| **before == b)
@@ -1840,7 +2012,7 @@ impl Lane {
         let under_test = if diagnostic {
             None
         } else {
-            self.under_test(h, r).await?
+            self.under_test(h, r, cancel).await?
         };
         let place = self.place(id)?;
         let base = place.as_ref().map_or(&dir, |place| &place.dir);
@@ -1859,7 +2031,7 @@ impl Lane {
             recipe,
             local_only: crate::plan::placed_ready(r, b),
             check: named.map(|names| -> RecipeCheck<'_> {
-                Box::new(move |path| check_named(r, b, &names, path))
+                Box::new(move |path, listed| check_named(r, listed, &names, path))
             }),
             ..Pieces::of(h, self, b)
         };
@@ -2194,7 +2366,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
             let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
                 continue;
             };
-            let Ok(Some(_idle)) = live.try_idle(id) else {
+            let Ok(_idle) = live.try_idle(id) else {
                 continue;
             };
             let gone = |r: std::io::Result<()>| match r {
@@ -2203,16 +2375,17 @@ pub fn prune_logs(root: &Path, keep: usize) {
             };
             // The next prune finds a run by its directory with the marker, so the directory
             // goes last, and under another name first: a removal cut short can take the marker
-            // before the rest. Taking the lock made its file anew.
+            // before the rest. `_idle` releases and removes the run's live file on drop.
             let pruned = logs.join(format!("{id}{PRUNED}"));
-            if gone(fs::remove_file(live.dir().join(id)))
-                && gone(fs::remove_file(root.join("index").join(id)))
+            if gone(fs::remove_file(root.join("index").join(id)))
                 && fs::rename(dir, &pruned).is_ok()
             {
                 remove_pruned(&pruned);
             }
         }
     }
+    drop(live);
+    Live::new(&logs).forget_own_idle();
 }
 
 fn remove_pruned(dir: &Path) {
@@ -2592,9 +2765,11 @@ fn the_check_before_the_fetch_finds_a_program_as_the_volume_does() {
         "artifacts/pack/other".into(),
     ];
     let b = json!({"steps":[{"name":"pack","status":"pass","artifacts":listed}]});
+    let resolved = inline_inventory(&b).unwrap();
+    let refs: Vec<&str> = resolved.iter().map(String::as_str).collect();
     let check = |names: &[&str], any_case| {
         let names: Vec<_> = names.iter().map(|n| (*n).to_owned()).collect();
-        check_listed(&r, &b, &names, &recipe, any_case)
+        check_listed(&r, &refs, &names, &recipe, any_case)
     };
     check(&["unit", "suite"], true).unwrap();
     // What is told is certain: a name in another spelling is a step or is refused too.
@@ -2612,7 +2787,7 @@ fn the_check_before_the_fetch_finds_a_program_as_the_volume_does() {
     fs::write(dir.path().join("Probe"), "").unwrap();
     let ignores_case = dir.path().join("probe").exists();
     let names = ["suite".to_owned()];
-    let found = check_named(&r, &b, &names, &recipe).is_ok();
+    let found = check_named(&r, &refs, &names, &recipe).is_ok();
     assert_eq!(found, ignores_case);
 }
 
@@ -2676,20 +2851,33 @@ mod piece_tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn a_reused_file_is_private_and_a_changed_offer_restarts_at_zero() {
-        use std::os::unix::fs::MetadataExt;
+    async fn local_pair() -> (
+        MemoryClient,
+        MemoryClient,
+        hgl_ai_kit::Deliveries,
+        tempfile::TempDir,
+        PathBuf,
+        Lane,
+    ) {
         let (memory, _) = MemoryHub::scripted();
         memory
             .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
         memory.unit("tester", "tester", true);
         let h = memory.connect("tester.test-a");
         let builder = memory.connect("builder.test-a");
-        let mut asks = builder.requests("builder").await.unwrap();
+        let asks = builder.requests("builder").await.unwrap();
         let root = tempfile::tempdir().unwrap();
         let trusted = root.path().canonicalize().unwrap().join("build");
         let cfg = json!({"host":"test-a","root":root.path().join("tester"),"builder_root":trusted});
         let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        (h, builder, asks, root, trusted, lane)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_file_is_private_and_a_changed_offer_restarts_at_zero() {
+        use std::os::unix::fs::MetadataExt;
+        let (h, builder, mut asks, root, trusted, lane) = local_pair().await;
         let build = json!({"id":"20261219-120000-abcdef","host":"test-b",
             "reused":{"from":BUILD,"host":"test-a","how":"pass"},
             "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
@@ -3340,6 +3528,573 @@ mod piece_tests {
         assert!(check_dir.join(&seeded_key).join("lib").is_file());
         assert!(!check_dir.join(&fresh_key).exists());
         check.finish(false, &cancel);
+    }
+
+    #[test]
+    fn artifacts_total_must_be_an_integer_strictly_greater_than_artifacts_len() {
+        let bad_summary: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/reader-bad/artifacts-total-not-greater.json"
+        ))
+        .unwrap();
+        assert!(check_artifacts_total(&bad_summary).is_err());
+
+        let ok_summary: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/ok/bounded-artifacts.json"
+        ))
+        .unwrap();
+        check_artifacts_total(&ok_summary).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let lane = Lane::with_method(
+            serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap(),
+            Method::Rlimit,
+        )
+        .unwrap();
+        let mut record: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/doc.builder.build.v2.examples/ok/gate-pass-replaced.json"
+        ))
+        .unwrap();
+        let name = format!("{BUILDS}{}", record["id"].as_str().unwrap());
+
+        record["steps"] = ok_summary["steps"].clone();
+        assert_eq!(lane.judge_build(&name, &record), None);
+
+        record["steps"] = bad_summary["steps"].clone();
+        assert!(lane.judge_build(&name, &record).is_some());
+
+        // Less than length, non-integer spelling, and invalid first_attempt totals are refused.
+        for bad_steps in [
+            json!([{"name":"pack","status":"pass","artifacts":["a","b"],"artifacts_total":1}]),
+            json!([{"name":"pack","status":"pass","artifacts":["a","b"],"artifacts_total":3.0}]),
+            json!([{"name":"pack","status":"fail","artifacts":["a"],"artifacts_total":1}]),
+            json!([{"name":"pack","status":"pass","artifacts":[],"artifacts_total":0}]),
+            json!([{
+                "name":"pack","status":"pass","artifacts":["a"],
+                "first_attempt":{
+                    "exit":1,"wall_ms":10,"log_bytes":10,"errors":1,"warnings":0,
+                    "artifacts":["artifacts/pack@first/a"],"artifacts_total":1
+                }
+            }]),
+            json!([{
+                "name":"pack","status":"pass","artifacts":["a"],
+                "first_attempt":{
+                    "exit":1,"wall_ms":10,"log_bytes":10,"errors":1,"warnings":0,
+                    "artifacts":["artifacts/pack@first/a"],"artifacts_total":2.0
+                }
+            }]),
+        ] {
+            record["steps"] = bad_steps.clone();
+            assert!(
+                lane.judge_build(&name, &record).is_some(),
+                "expected refusal for {bad_steps}"
+            );
+        }
+
+        // Omitted artifacts has length 0, so artifacts_total >= 1 is valid.
+        record["steps"] = json!([{"name":"pack","status":"pass","artifacts_total":1}]);
+        assert_eq!(lane.judge_build(&name, &record), None);
+
+        // Compiled built events enforce the same rule.
+        let mut compiled: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/evt.builder.built.v3.examples/ok/compiled-kept.json"
+        ))
+        .unwrap();
+        compiled["body"]["steps"] = bad_summary["steps"].clone();
+        let msg = crate::examples::message(&compiled);
+        assert!(lane.check_compiled_event(&msg).is_err());
+    }
+
+    const SUITE_RECIPE: &str = "repo='demo'\nunit='kit'\n[[step]]\nname='unit'\nrun='tests/unit'\n";
+
+    fn suite_program_path() -> &'static str {
+        if cfg!(windows) {
+            "artifacts/pack/tests/suite.exe"
+        } else {
+            "artifacts/pack/tests/suite"
+        }
+    }
+
+    async fn check_ready_and_recipe(h: &dyn Hub, lane: &Lane, build: &Value) {
+        let ready = json!({"kind": "release", "purpose": "ready"});
+        assert!(lane.needs_ready_recipe(h, &ready, build).await.unwrap());
+        let (read_text, _, _) = lane.read_tests(h, build, false, false).await.unwrap();
+        assert_eq!(read_text, SUITE_RECIPE.as_bytes());
+    }
+
+    async fn fetch_checked(
+        h: &dyn Hub,
+        lane: &Lane,
+        build: &Value,
+        dest: &Path,
+        names: &[&str],
+    ) -> Result<()> {
+        let mut inputs = BTreeMap::new();
+        let (send, _) = tokio::sync::watch::channel(Value::Null);
+        let cancel = Cancel::default();
+        let run = json!({"repo": "demo", "unit": "kit", "kind": "custom"});
+        let owned: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        let pieces = Pieces {
+            check: Some(Box::new(move |path, listed| {
+                check_named(&run, listed, &owned, path)
+            })),
+            ..Pieces::of(h, lane, build)
+        };
+        fetch(pieces, dest, &mut inputs, &cancel, &send).await?;
+        Ok(())
+    }
+
+    async fn answer_range(
+        builder: &MemoryClient,
+        d: hgl_ai_kit::Delivery,
+        total: usize,
+        data: &[u8],
+    ) {
+        let m = d.message.as_ref().unwrap();
+        let value = json!({
+            "size": total,
+            "mode": 0o644,
+            "data": STANDARD.encode(data),
+        });
+        builder
+            .answer(m, Reply::value(value).body(&m.env.id))
+            .await
+            .unwrap();
+        d.ack().await.unwrap();
+    }
+
+    async fn answer_bytes(builder: &MemoryClient, d: hgl_ai_kit::Delivery, data: &[u8]) {
+        answer_range(builder, d, data.len(), data).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncut_record_reads_steps_directly_without_fetching_inventory() {
+        let mut s = Scripted::new().await;
+        let program_path = suite_program_path();
+        s.build["repo"] = "demo".into();
+        s.build["unit"] = "kit".into();
+        // A cut first_attempt alone does not mean the passed step's own list is cut.
+        s.build["steps"] = json!([
+            {
+                "name": "pack",
+                "status": "pass",
+                "first_attempt": {
+                    "exit": 1,
+                    "wall_ms": 10,
+                    "log_bytes": 10,
+                    "errors": 1,
+                    "warnings": 0,
+                    "artifacts": ["artifacts/pack@first/partial"],
+                    "artifacts_total": 2
+                },
+                "artifacts": [
+                    TESTS,
+                    program_path,
+                    "artifacts/@resource/lib/plain.tar"
+                ]
+            }
+        ]);
+        let files: BTreeMap<&str, &[u8]> = BTreeMap::from([
+            (TESTS, SUITE_RECIPE.as_bytes()),
+            (program_path, b"suite-bin".as_slice()),
+        ]);
+        let serve = async {
+            while let Some(d) = s.asks.next().await {
+                let d = d.unwrap();
+                let step = d.message.as_ref().unwrap().body["step"].as_str().unwrap();
+                assert_ne!(step, INVENTORY, "uncut build must not fetch {INVENTORY}");
+                let data = files[step];
+                answer_bytes(&s.builder, d, data).await;
+            }
+        };
+        let test = async {
+            check_ready_and_recipe(&s.h, &s.lane, &s.build).await;
+
+            let dest = s.dir.path().join("work");
+            fetch_checked(&s.h, &s.lane, &s.build, &dest, &["unit", "suite"])
+                .await
+                .unwrap();
+            assert!(dest.join(TESTS).is_file());
+            assert!(dest.join(program_path).is_file());
+            assert!(!dest.join("artifacts/@resource/lib/plain.tar").exists());
+        };
+        tokio::select! {
+            () = test => {}
+            () = serve => panic!("builder stream closed"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cut_record_resolves_inventory_filters_excluded_and_finds_recipe_and_programs() {
+        let mut s = Scripted::new().await;
+        let empty_recipe = "repo='demo'\nunit='kit'\nstep=[]\n";
+        let program_path = suite_program_path();
+        s.build["repo"] = "demo".into();
+        s.build["unit"] = "kit".into();
+        // Neither tests.toml nor tests/suite appears before the cut.
+        s.build["steps"] = json!([
+            {
+                "name": "pack",
+                "status": "pass",
+                "artifacts": ["artifacts/pack/early"],
+                "artifacts_total": 6
+            }
+        ]);
+        let inventory_text = format!(
+            "artifacts/pack/early\n\
+             artifacts/pack@first/partial.tar\n\
+             artifacts/@resource/lib/plain.tar\n\
+             {TESTS}\n\
+             {program_path}\n\
+             artifacts/pack/sub@first/kept\n"
+        );
+        let serve_recipe = Arc::new(Mutex::new(SUITE_RECIPE.to_owned()));
+        let seen_steps = Arc::new(Mutex::new(Vec::<String>::new()));
+        let serve = async {
+            while let Some(d) = s.asks.next().await {
+                let d = d.unwrap();
+                let step = d.message.as_ref().unwrap().body["step"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                seen_steps.lock().unwrap().push(step.clone());
+                let data: Vec<u8> = match step.as_str() {
+                    INVENTORY => inventory_text.as_bytes().to_vec(),
+                    TESTS => serve_recipe.lock().unwrap().as_bytes().to_vec(),
+                    "artifacts/pack/early" => b"early".to_vec(),
+                    "artifacts/pack/sub@first/kept" => b"kept".to_vec(),
+                    p if p == program_path => b"suite".to_vec(),
+                    other => panic!("unexpected artifact request: {other}"),
+                };
+                answer_bytes(&s.builder, d, &data).await;
+            }
+        };
+        let test = async {
+            // needs_ready_recipe and read_tests discover tests.toml beyond the cut.
+            check_ready_and_recipe(&s.h, &s.lane, &s.build).await;
+
+            // fetch resolves @artifacts.txt, checks named programs beyond the cut before the
+            // rest, and excludes @first/ and @resource/.
+            let dest = s.dir.path().join("work");
+            let before_fetch = seen_steps.lock().unwrap().len();
+            fetch_checked(&s.h, &s.lane, &s.build, &dest, &["unit", "suite"])
+                .await
+                .unwrap();
+            let fetched_order = seen_steps.lock().unwrap()[before_fetch..].to_vec();
+            assert_eq!(fetched_order[0], INVENTORY);
+            assert_eq!(fetched_order[1], TESTS);
+            assert!(dest.join("artifacts/pack/early").is_file());
+            assert!(dest.join(TESTS).is_file());
+            assert!(dest.join(program_path).is_file());
+            assert!(dest.join("artifacts/pack/sub@first/kept").is_file());
+            assert!(!dest.join("artifacts/pack@first/partial.tar").exists());
+            assert!(!dest.join("artifacts/@resource/lib/plain.tar").exists());
+
+            // program_pack also resolves the cut inventory and skips excluded entries.
+            let prog_dest = s.dir.path().join("programs");
+            let (send, _) = tokio::sync::watch::channel(Value::Null);
+            let mut prog_inputs = BTreeMap::new();
+            s.lane
+                .program_pack(
+                    Pieces::of(&s.h, &s.lane, &s.build),
+                    &prog_dest,
+                    &mut prog_inputs,
+                    &Cancel::default(),
+                    &send,
+                )
+                .await
+                .unwrap();
+            assert!(prog_dest.join(program_path).is_file());
+            assert!(!prog_dest.join("artifacts/pack@first/partial.tar").exists());
+            assert!(!prog_dest.join("artifacts/@resource/lib/plain.tar").exists());
+
+            // main_recipe with empty plan checks @artifacts.txt once and reads tests.toml.
+            *serve_recipe.lock().unwrap() = empty_recipe.to_owned();
+            let before_main = seen_steps.lock().unwrap().len();
+            let main_run = json!({
+                "repo": "demo",
+                "unit": "kit",
+                "kind": "main",
+                "asked": {"event": {"body": {"handoff": {"test_plan": []}}}}
+            });
+            let empty = s.lane.main_recipe(&s.h, &main_run, &s.build).await.unwrap();
+            match empty {
+                ReleaseRecipe::Empty(steps, rev) => {
+                    assert!(steps.is_empty());
+                    assert_eq!(rev, Some(digest(empty_recipe.as_bytes())));
+                }
+                _ => panic!("expected empty main release recipe"),
+            }
+            assert_eq!(
+                &seen_steps.lock().unwrap()[before_main..],
+                &[INVENTORY.to_owned(), TESTS.to_owned()]
+            );
+        };
+        tokio::select! {
+            () = test => {}
+            () = serve => panic!("builder stream closed"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_cut_inventory_reads_across_byte_ranges() {
+        let mut s = Scripted::new().await;
+        s.build["steps"] = json!([{
+            "name": "pack",
+            "status": "pass",
+            "artifacts": ["artifacts/pack/0000"],
+            "artifacts_total": 10000
+        }]);
+        let mut lines = String::new();
+        let mut count = 0usize;
+        while lines.len() <= LARGE as usize {
+            lines.push_str(&format!(
+                "artifacts/pack/item-{count:05}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+            ));
+            count += 1;
+        }
+        lines.push_str(&format!("{TESTS}\n"));
+        let raw = lines.as_bytes().to_vec();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let serve = async {
+            while let Some(d) = s.asks.next().await {
+                let d = d.unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], INVENTORY);
+                requests.lock().unwrap().push(m.body.clone());
+                let range = m.body["bytes"].as_str().unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start: usize = start.parse().unwrap();
+                let end: usize = end.parse::<usize>().unwrap().min(raw.len());
+                answer_range(&s.builder, d, raw.len(), &raw[start..end]).await;
+            }
+        };
+        let mut pieces = Pieces::of(&s.h, &s.lane, &s.build);
+        let items = tokio::select! {
+            items = pieces.inventory(None) => items.unwrap(),
+            () = serve => panic!("builder stream closed"),
+        };
+        assert_eq!(items.len(), count + 1);
+        assert_eq!(items.last().map(String::as_str), Some(TESTS));
+        let asked = requests.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].get("taken").is_none());
+        assert!(asked[1].get("taken").is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn cut_inventory_uses_verified_local_read_with_byte_range_fallback() {
+        use std::os::unix::fs::MetadataExt;
+        let (h, builder, mut asks, _root, trusted, lane) = local_pair().await;
+        let build = json!({
+            "id": "20261219-120000-abcdef",
+            "host": "test-a",
+            "repo": "demo",
+            "unit": "kit",
+            "reused": {"from": BUILD, "host": "test-a", "how": "pass"},
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "steps": [{
+                "name": "pack",
+                "status": "pass",
+                "artifacts": ["artifacts/pack/early"],
+                "artifacts_total": 2
+            }]
+        });
+        let inv_bytes = format!("artifacts/pack/early\n{TESTS}\n");
+        let recipe_bytes = b"repo='demo'\nunit='kit'\n[[step]]\nname='u'\nrun='tests/u'\n";
+        let inv_file = trusted.join("artifacts").join(BUILD).join("@artifacts.txt");
+        let recipe_file = trusted
+            .join("artifacts")
+            .join(BUILD)
+            .join("pack/tests.toml");
+        fs::create_dir_all(recipe_file.parent().unwrap()).unwrap();
+        fs::write(&inv_file, &inv_bytes).unwrap();
+        fs::write(&recipe_file, recipe_bytes).unwrap();
+        fs::set_permissions(&inv_file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&recipe_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let inv_meta = inv_file.metadata().unwrap();
+        let recipe_meta = recipe_file.metadata().unwrap();
+        let inv_offer = json!({
+            "path": inv_file, "mode": 0o644, "size": inv_bytes.len(),
+            "dev": inv_meta.dev(), "ino": inv_meta.ino()
+        });
+        let recipe_offer = json!({
+            "path": recipe_file, "mode": 0o644, "size": recipe_bytes.len(),
+            "dev": recipe_meta.dev(), "ino": recipe_meta.ino()
+        });
+
+        // 1. Placed Ready (local_only = true) reads @artifacts.txt and tests.toml locally.
+        let serve_local = async {
+            for (step, offer) in [(INVENTORY, &inv_offer), (TESTS, &recipe_offer)] {
+                let d = asks.next().await.unwrap().unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], step);
+                assert_eq!(m.body["local"], true);
+                builder
+                    .answer(m, Reply::value(offer.clone()).body(&m.env.id))
+                    .await
+                    .unwrap();
+                d.ack().await.unwrap();
+            }
+            asks.next().await
+        };
+        tokio::select! {
+            read = lane.read_tests(&h, &build, true, false) => {
+                let (bytes, mode, _) = read.unwrap();
+                assert_eq!(bytes, recipe_bytes);
+                assert_eq!(mode, 0o644);
+            }
+            _ = serve_local => panic!("unexpected extra request in local_only read"),
+        }
+
+        // 2. A refused local offer for @artifacts.txt falls back to byte ranges when allowed.
+        let mut bad_offer = inv_offer.clone();
+        bad_offer["ino"] = 0.into();
+        let serve_fallback = async {
+            for n in 0..2 {
+                let d = asks.next().await.unwrap().unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], INVENTORY);
+                assert_eq!(m.body["local"] == true, n == 0);
+                let reply = if n == 0 {
+                    bad_offer.clone()
+                } else {
+                    json!({
+                        "size": inv_bytes.len(),
+                        "mode": 0o644,
+                        "data": STANDARD.encode(&inv_bytes),
+                    })
+                };
+                builder
+                    .answer(m, Reply::value(reply).body(&m.env.id))
+                    .await
+                    .unwrap();
+                d.ack().await.unwrap();
+            }
+            asks.next().await
+        };
+        let mut pieces = Pieces::of(&h, &lane, &build);
+        tokio::select! {
+            inv = pieces.inventory(None) => {
+                assert_eq!(inv.unwrap(), vec!["artifacts/pack/early", TESTS]);
+            }
+            _ = serve_fallback => panic!("unexpected extra request in fallback"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_force_compares_resolved_inventories_for_kept_gate_reuse() {
+        let Scripted {
+            builder,
+            h,
+            lane,
+            mut asks,
+            ..
+        } = Scripted::new().await;
+        let base_doc: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/doc.builder.build.v4.examples/ok/gate-accepted.json"
+        ))
+        .unwrap();
+        let maker_id = "20261218-164110-a70101";
+        let reuse_id = "20261218-164114-a70105";
+        let mut maker = base_doc.clone();
+        maker["id"] = maker_id.into();
+        maker["host"] = "test-a".into();
+        maker.as_object_mut().unwrap().remove("gate");
+        maker.as_object_mut().unwrap().remove("reused");
+        let mut reused = base_doc;
+        reused["id"] = reuse_id.into();
+        reused["host"] = "test-a".into();
+        reused["reused"] = json!({"from": maker_id, "host": "test-a", "how": "pass"});
+
+        let inv_by_id = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let inv_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let serve = async {
+            while let Some(d) = asks.next().await {
+                let d = d.unwrap();
+                let m = d.message.as_ref().unwrap();
+                assert_eq!(m.body["step"], INVENTORY);
+                let id = m.body["id"].as_str().unwrap().to_owned();
+                inv_requests.lock().unwrap().push(id.clone());
+                let text = inv_by_id.lock().unwrap()[&id].clone();
+                answer_bytes(&builder, d, text.as_bytes()).await;
+            }
+        };
+
+        let key = format!("{BUILDS}{maker_id}");
+        let mut rev = builder.doc_create(&key, maker.clone()).await.unwrap();
+
+        let test = async {
+            // 1. Both uncut and matching: passes with no inventory fetch.
+            maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a","artifacts/pack/b"]}]);
+            reused["steps"] = maker["steps"].clone();
+            rev = builder.doc_update(&key, maker.clone(), rev).await.unwrap();
+            lane.in_force(&h, &reused, None).await.unwrap();
+            assert!(inv_requests.lock().unwrap().is_empty());
+
+            // 2. Both cut and matching after filtering @first/ and @resource/: passes.
+            maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a"],"artifacts_total":2}]);
+            reused["steps"] = maker["steps"].clone();
+            rev = builder.doc_update(&key, maker.clone(), rev).await.unwrap();
+            {
+                let mut map = inv_by_id.lock().unwrap();
+                map.insert(
+                    maker_id.into(),
+                    "artifacts/pack/a\nartifacts/pack@first/old\nartifacts/pack/b\n".into(),
+                );
+                map.insert(
+                    reuse_id.into(),
+                    "artifacts/pack/a\nartifacts/@resource/lib/plain.tar\nartifacts/pack/b\n"
+                        .into(),
+                );
+            }
+            lane.in_force(&h, &reused, None).await.unwrap();
+            assert_eq!(inv_requests.lock().unwrap().len(), 2);
+
+            // 3. Uncut maker matches cut reused build regardless of line order.
+            maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/b","artifacts/pack/a"]}]);
+            rev = builder.doc_update(&key, maker.clone(), rev).await.unwrap();
+            lane.in_force(&h, &reused, None).await.unwrap();
+            assert_eq!(inv_requests.lock().unwrap().len(), 3);
+
+            // 4. Cut builds whose inventories differ beyond the cut are refused.
+            maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a"],"artifacts_total":2}]);
+            rev = builder.doc_update(&key, maker.clone(), rev).await.unwrap();
+            inv_by_id.lock().unwrap().insert(
+                reuse_id.into(),
+                "artifacts/pack/a\nartifacts/pack/c\n".into(),
+            );
+            let err = lane
+                .in_force(&h, &reused, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("different kept pack producer"), "{err}");
+
+            // 5. Cut maker vs uncut reused build missing items beyond the cut is refused.
+            reused["steps"] =
+                json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a"]}]);
+            let err = lane
+                .in_force(&h, &reused, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("different kept pack producer"), "{err}");
+        };
+        tokio::select! {
+            () = test => {}
+            () = serve => panic!("builder stream closed"),
+        }
+
+        // 6. Cancellation ends an unresponsive inventory fetch in in_force immediately.
+        let cancel = Cancel::default();
+        let fut = lane.in_force(&h, &reused, Some(&cancel));
+        tokio::pin!(fut);
+        assert!(futures::poll!(&mut fut).is_pending());
+        cancel.cancel();
+        let err = fut.await.unwrap_err().to_string();
+        assert_eq!(err, "ended");
     }
 }
 

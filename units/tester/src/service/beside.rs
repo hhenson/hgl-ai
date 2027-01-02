@@ -4,7 +4,7 @@
 //! gone. The next tester counts those runs, leaves them alone, and looks at each one once
 //! its file is free.
 use super::*;
-use crate::{live, lock::FileLock};
+use crate::live;
 
 /// Why the next tester does nothing to such a run itself. It asks for its end (`ends`).
 const HELD: &str = "the tester that this one replaced still runs it and will send its result";
@@ -100,18 +100,44 @@ impl Worker {
                     continue;
                 }
             };
-            let runs = others.runs.into_keys();
-            let left: Vec<_> = runs
-                .filter(|id| !self.fits(others.beside.get(id)))
+            let left: Vec<_> = others
+                .held
+                .into_iter()
+                .filter(|held| !self.fits(others.beside.get(&held.build)))
                 .collect();
-            if left.is_empty() {
+            let legacy = others.legacy;
+            if left.is_empty() && legacy.is_empty() {
                 return;
             }
-            tracing::info!(runs = %left.join(" "), "no work until these have ended");
-            for id in left {
-                let path = self.lane.live.dir().join(id);
-                let free = released(clock.as_ref(), &path).await;
-                unlink(&path, free);
+            let names: Vec<_> = left
+                .iter()
+                .map(|held| held.build.as_str())
+                .chain(legacy.iter().map(String::as_str))
+                .collect();
+            tracing::info!(runs = %names.join(" "), "no work until these have ended");
+            for held in left {
+                let id = held.build.clone();
+                match held.released().await {
+                    Ok(Some(left)) => {
+                        let process = left.process.clone();
+                        self.lane.live.clear_sidecars(&id);
+                        if let Err(e) = left.remove() {
+                            tracing::warn!(%id, %e, "cannot remove stale run file");
+                        }
+                        self.lane.live.forget(&process);
+                    }
+                    Ok(None) => self.lane.live.clear_sidecars(&id),
+                    Err(e) => {
+                        tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
+                        pause(clock.as_ref()).await;
+                    }
+                }
+            }
+            for id in legacy {
+                if let Err(e) = self.lane.live.wait_legacy(&id).await {
+                    tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
+                    pause(clock.as_ref()).await;
+                }
             }
         }
     }
@@ -145,21 +171,52 @@ impl Worker {
         });
     }
 
-    /// Take the run `id` over once the tester that has it lets it go, also by its death.
-    pub(super) fn follow_former(&self, h: Bus, id: String) {
+    /// Take the run `held` over once the tester that has it lets it go, also by its death.
+    pub(super) fn follow_former(&self, h: Bus, held: hgl_ai_kit::standby::live::Held) {
         let worker = self.clone();
         let mut stop = self.stop.subscribe();
         let work = async move {
             let mut stopped = std::pin::pin!(async {
                 let _ = stop.wait_for(|s| *s).await;
             });
-            let path = worker.lane.live.dir().join(&id);
+            let id = held.build.clone();
             let clock = h.clock();
-            let free = tokio::select! {
-                biased;
-                () = &mut stopped => return,
-                free = released(clock.as_ref(), &path) => free,
-                () = worker.free_place(clock.as_ref(), &id) => unreachable!(),
+            let mut current = Some(held);
+            let left = loop {
+                let held = match current.take() {
+                    Some(held) => held,
+                    None => match worker.lane.live.others() {
+                        Ok(others) => match others.held.into_iter().find(|h| h.build == id) {
+                            Some(held) => held,
+                            None => break None,
+                        },
+                        Err(e) => {
+                            tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
+                            tokio::select! {
+                                biased;
+                                () = &mut stopped => return,
+                                () = pause(clock.as_ref()) => continue,
+                            }
+                        }
+                    },
+                };
+                let released = tokio::select! {
+                    biased;
+                    () = &mut stopped => return,
+                    released = held.released() => released,
+                    () = worker.free_place(clock.as_ref(), &id) => unreachable!(),
+                };
+                match released {
+                    Ok(left) => break left,
+                    Err(e) => {
+                        tracing::warn!(%id, %e, "cannot see whether a former tester's run has ended");
+                        tokio::select! {
+                            biased;
+                            () = &mut stopped => return,
+                            () = pause(clock.as_ref()) => {}
+                        }
+                    }
+                }
             };
             let cleared = loop {
                 let next = clock.now() + chrono::Duration::seconds(1);
@@ -178,8 +235,15 @@ impl Worker {
                 // No test starts any more, `health` says why, and the claim stays.
                 return tracing::error!(%id, "{RECOVERY}");
             }
+            worker.lane.live.clear_sidecars(&id);
             // Before the run can start here: its start takes the file.
-            unlink(&path, free);
+            if let Some(left) = left {
+                let process = left.process.clone();
+                if let Err(e) = left.remove() {
+                    tracing::warn!(%id, %e, "cannot remove stale run file");
+                }
+                worker.lane.live.forget(&process);
+            }
             // Before the look at its record: a closure from here on ends the run itself.
             worker.beside.lock().unwrap().remove(&id);
             worker.line.send_modify(|line| line.leave(&id));
@@ -449,27 +513,6 @@ impl Drop for Ended {
     fn drop(&mut self) {
         self.0.cancel();
     }
-}
-
-/// Wait until no process holds the run file `path`, and hold it.
-async fn released(clock: &dyn hgl_ai_kit::Clock, path: &std::path::Path) -> FileLock {
-    loop {
-        match FileLock::wait(path.to_owned()).await {
-            Ok(lock) if lock.is_at(path) => return lock,
-            // Its holder removed the file that this wait had open.
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(%e, "cannot see whether a former tester's run has ended");
-                pause(clock).await;
-            }
-        }
-    }
-}
-
-/// Remove the run file `path` that `lock` holds, and let it go.
-fn unlink(path: &std::path::Path, lock: FileLock) {
-    let _ = std::fs::remove_file(path);
-    drop(lock);
 }
 
 pub(super) async fn pause(clock: &dyn hgl_ai_kit::Clock) {

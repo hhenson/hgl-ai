@@ -13,6 +13,7 @@ pub mod adaptor;
 pub mod admission;
 #[cfg(unix)]
 pub mod apple;
+pub mod cap;
 pub mod clock;
 pub mod command;
 pub mod command_path;
@@ -24,6 +25,7 @@ mod drain;
 pub mod failure_log;
 #[cfg(unix)]
 pub mod files;
+pub mod fleet;
 mod glob;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod host_memory;

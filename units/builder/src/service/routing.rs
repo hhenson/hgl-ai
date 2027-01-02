@@ -263,6 +263,66 @@ impl Worker {
         Ok((builders, why, refusing))
     }
 
+    /// When every non-retired host that could serve an unplaced TEST build has confirmed 0
+    /// or missing `builder.test_slots.<host>.<repo>`, return the settings fault.
+    pub(super) async fn no_test_slot_anywhere(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+    ) -> Result<Option<String>> {
+        let Some(repo) = queue::test_repo(r) else {
+            return Ok(None);
+        };
+        let b = asked_body(&r["asked"]);
+        let (rows, _, _) = self.inventory(h, &Target::Later).await?;
+        let mut matching: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                row.platform.as_str() != "windows"
+                    && row
+                        .arch
+                        .as_deref()
+                        .is_some_and(|cpu| ready::allows(b, row.platform.as_str(), cpu, true))
+            })
+            .collect();
+        if matching.is_empty() {
+            return Ok(None);
+        }
+        matching.sort_by(|a, b| a.label.cmp(&b.label));
+        let mut details = Vec::with_capacity(matching.len());
+        for row in &matching {
+            if row.label == self.lane.cfg.host
+                && self.slots.test_slot_setting(repo) == queue::TestSlotSetting::Unknown
+            {
+                return Ok(None);
+            }
+            match self.in_force_test_slots(h, &row.label, repo).await? {
+                own::TestSlots::Unavailable => return Ok(None),
+                own::TestSlots::InForce(Some(1..)) => return Ok(None),
+                own::TestSlots::InForce(Some(0)) => details.push((row.label.as_str(), Some(0u32))),
+                own::TestSlots::InForce(None) => details.push((row.label.as_str(), None)),
+            }
+        }
+        if let [(host, configured)] = details.as_slice() {
+            return Ok(queue::no_test_slot(host, repo, *configured));
+        }
+        let keys: Vec<_> = details
+            .iter()
+            .map(|(host, configured)| {
+                let state = match configured {
+                    Some(0) => "0",
+                    _ => "not set",
+                };
+                format!("builder.test_slots.{host}.{repo} ({state})")
+            })
+            .collect();
+        Ok(Some(format!(
+            "{}no TEST slot on any eligible host for {repo}: {}",
+            queue::SETTINGS_FAULT,
+            keys.join(", ")
+        )))
+    }
+
     /// Whether some builder may still run the ended build `r` when it is asked again: one
     /// that is away or comes back later too, but no retired one.
     pub(super) async fn can_retry(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
@@ -671,7 +731,7 @@ impl Worker {
             test_limits
                 .get(host)
                 .copied()
-                .unwrap_or(own::TestSlots::InForce(0))
+                .unwrap_or(own::TestSlots::InForce(None))
         };
         let has_test_slot = |row: &BuilderRecord| test_slots(&row.label).confirmed();
         let may_have_test_slot = |row: &BuilderRecord| test_slots(&row.label).may_have_slot();

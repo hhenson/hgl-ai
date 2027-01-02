@@ -1785,18 +1785,29 @@ fn context_draft(
 }
 
 /// A package of `contracts/` names several thousand files in its step, 600 KB of text. The turn
-/// gets the first names and how many there are.
+/// gets the first names and how many there are, keeping a larger `artifacts_total` already written
+/// by the builder (hgl-ai#8918, hgl-ai#8980).
 fn few_artifacts(body: &mut Value) {
-    const SHOWN: usize = 10;
     let steps = body.get_mut("steps").and_then(Value::as_array_mut);
     for step in steps.into_iter().flatten() {
-        let Some(files) = step.get_mut("artifacts").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let all = files.len();
-        if all > SHOWN {
-            files.truncate(SHOWN);
-            step["artifacts_total"] = json!(all);
+        shorten_artifacts(step);
+        if let Some(first) = step.get_mut("first_attempt") {
+            shorten_artifacts(first);
+        }
+    }
+}
+
+fn shorten_artifacts(entry: &mut Value) {
+    const SHOWN: usize = 10;
+    let existing = entry.get("artifacts_total").and_then(Value::as_u64);
+    let Some(files) = entry.get_mut("artifacts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let all = files.len();
+    if all > SHOWN {
+        files.truncate(SHOWN);
+        if existing.is_none_or(|total| total <= all as u64) {
+            entry["artifacts_total"] = json!(all);
         }
     }
 }
@@ -2074,6 +2085,136 @@ mod tests {
         assert_eq!(s.matches("artifacts_total").count(), 1, "{s}");
         assert_eq!(s.matches("artifacts/pack/f9.json").count(), 2, "{s}");
         assert!(!s.contains("artifacts/pack/f10.json"), "{s}");
+    }
+
+    #[test]
+    fn few_artifacts_preserves_builder_totals_and_shortens_first_attempt() {
+        use crate::job::contract;
+
+        let files = |prefix: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{prefix}/f{i}.json")).collect()
+        };
+        let mut body = json!({
+            "steps": [
+                {
+                    "name": "builder-cut-long",
+                    "status": "pass",
+                    "artifacts": files("artifacts/long", 25),
+                    "artifacts_total": 6746,
+                    "first_attempt": {
+                        "wall_ms": 100, "log_bytes": 10, "errors": 1, "warnings": 0,
+                        "artifacts": files("artifacts/long@first", 14),
+                        "artifacts_total": 500
+                    }
+                },
+                {
+                    "name": "builder-cut-short",
+                    "status": "pass",
+                    "artifacts": files("artifacts/short", 10),
+                    "artifacts_total": 120,
+                    "first_attempt": {
+                        "wall_ms": 100, "log_bytes": 10, "errors": 1, "warnings": 0,
+                        "artifacts": files("artifacts/short@first", 3),
+                        "artifacts_total": 9
+                    }
+                },
+                {
+                    "name": "uncut-long",
+                    "status": "pass",
+                    "artifacts": files("artifacts/uncut", 15)
+                },
+                {
+                    "name": "uncut-short",
+                    "status": "pass",
+                    "artifacts": files("artifacts/small", 10),
+                    "first_attempt": {
+                        "wall_ms": 100, "log_bytes": 10, "errors": 1, "warnings": 0,
+                        "artifacts": files("artifacts/small@first", 4)
+                    }
+                },
+                {
+                    "name": "first-attempt-only",
+                    "status": "pass",
+                    "first_attempt": {
+                        "wall_ms": 100, "log_bytes": 10, "errors": 1, "warnings": 0,
+                        "artifacts": files("artifacts/retry@first", 18)
+                    }
+                }
+            ]
+        });
+
+        few_artifacts(&mut body);
+        let steps = body["steps"].as_array().unwrap();
+
+        // Builder-cut > 10: truncated to 10, builder's larger total kept.
+        assert_eq!(steps[0]["artifacts"].as_array().unwrap().len(), 10);
+        assert_eq!(steps[0]["artifacts"][9], "artifacts/long/f9.json");
+        assert_eq!(steps[0]["artifacts_total"], 6746);
+        assert_eq!(
+            steps[0]["first_attempt"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(
+            steps[0]["first_attempt"]["artifacts"][9],
+            "artifacts/long@first/f9.json"
+        );
+        assert_eq!(steps[0]["first_attempt"]["artifacts_total"], 500);
+
+        // Builder-cut <= 10: list and builder's total kept unchanged.
+        assert_eq!(steps[1]["artifacts"].as_array().unwrap().len(), 10);
+        assert_eq!(steps[1]["artifacts_total"], 120);
+        assert_eq!(
+            steps[1]["first_attempt"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(steps[1]["first_attempt"]["artifacts_total"], 9);
+
+        // Uncut > 10: truncated to 10, total set to original length.
+        assert_eq!(steps[2]["artifacts"].as_array().unwrap().len(), 10);
+        assert_eq!(steps[2]["artifacts_total"], 15);
+
+        // Uncut <= 10: unchanged and no artifacts_total added.
+        assert_eq!(steps[3]["artifacts"].as_array().unwrap().len(), 10);
+        assert!(steps[3].get("artifacts_total").is_none());
+        assert_eq!(
+            steps[3]["first_attempt"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(steps[3]["first_attempt"].get("artifacts_total").is_none());
+
+        // Step without its own artifacts still shortens first_attempt.artifacts.
+        assert!(steps[4].get("artifacts").is_none());
+        assert!(steps[4].get("artifacts_total").is_none());
+        assert_eq!(
+            steps[4]["first_attempt"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(steps[4]["first_attempt"]["artifacts_total"], 18);
+
+        // Contract example with bounded step and first_attempt artifacts preserves both totals.
+        let mut turn = example("assign");
+        let mut note = contract("roles/note.build.v1.examples/ok/fail-with-excerpts.json");
+        note["env"]["sender"] = json!("builder.lab1");
+        let mut bounded = contract("builder/summary.v1.examples/ok/bounded-artifacts.json");
+        bounded["repo"] = note["body"]["repo"].clone();
+        note["body"] = bounded;
+        turn["notes"][0]["note"] = note;
+        let s = told(&turn, &Limits::default());
+        assert!(s.contains(r#""artifacts_total":3"#), "{s}");
+        assert!(s.contains(r#""artifacts_total":2"#), "{s}");
+        assert!(s.contains("artifacts/pack@first/partial.tar"), "{s}");
     }
 
     #[test]

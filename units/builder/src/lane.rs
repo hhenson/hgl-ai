@@ -221,6 +221,8 @@ impl Drop for Fence {
 struct ListedCheckout {
     key: String,
     dir: Result<String>,
+    /// Normalized path even when the directory no longer exists on disk.
+    path: Option<String>,
     user: Value,
 }
 
@@ -259,6 +261,7 @@ pub struct Lane {
     unproven: std::sync::Mutex<Option<bool>>,
     pub(crate) resource_limit: crate::exec::ArtifactLimit,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
+    pub(crate) artifacts_listed: crate::exec::ArtifactsListed,
     pub(crate) operating: crate::operating::Live,
 }
 
@@ -442,6 +445,8 @@ impl Lane {
         let mut admission = None;
         let operating = crate::operating::Live::default();
         let artifacts = driver::figures::artifacts(&cfg.resources).map_err(anyhow::Error::msg)?;
+        let artifacts_listed =
+            driver::figures::artifacts_listed(&cfg.resources).map_err(anyhow::Error::msg)?;
         let exec: Arc<dyn Executor> = if let Some(remote) = &cfg.remote {
             let dialect = Dialect::parse(&remote.dialect).context("unknown remote shell")?;
             ensure!(
@@ -530,6 +535,7 @@ impl Lane {
             looking: Default::default(),
             unproven: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
+            artifacts_listed: crate::exec::ArtifactsListed::of(artifacts_listed),
         };
         lane.check_site().await?;
         Ok(lane)

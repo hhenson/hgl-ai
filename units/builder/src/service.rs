@@ -87,6 +87,7 @@ pub(crate) use owner::{restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
+pub(crate) use queue::{SETTINGS_FAULT, no_test_slot, test_repo};
 use routing::ready;
 mod rebuild;
 pub(crate) mod replies;
@@ -202,6 +203,7 @@ impl Unit for Builder {
                 checks.extend(self.jobs.placement_check());
             }
             checks.extend(self.jobs.left_check());
+            checks.extend(self.jobs.kept_records_check());
             checks.push(self.jobs.authors_check(ctx.hub.clock().now()));
             checks
         }
@@ -344,6 +346,7 @@ pub struct Worker {
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
+    refusals: Arc<stalls::Refusals>,
     cleanup_warnings: Arc<Mutex<[Option<String>; 3]>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
@@ -433,6 +436,7 @@ impl Worker {
             cleanup: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
+            refusals: Default::default(),
             cleanup_warnings: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
@@ -461,6 +465,15 @@ impl Worker {
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
         self.admin = admin;
+        self
+    }
+    pub fn with_test_slots(self, tests: BTreeMap<String, u32>) -> Self {
+        self.slots.configure(
+            self.slots.limit(),
+            tests,
+            BTreeMap::new(),
+            rank::Order::default(),
+        );
         self
     }
     /// The record of a build for what was `asked`. Its `rank` is made here, as if asked now.
@@ -744,6 +757,20 @@ impl Worker {
                         tree.split('=').next() == Some(&self.lane.cfg.host),
                         "foreign builder tree"
                     );
+                }
+                if let Some(why) = self.no_test_slot_here(&r) {
+                    if authors::answerable(&r) {
+                        if let Some(by) = self.superseded(h.as_ref(), &r).await? {
+                            let reason = superseded::reason(&by);
+                            r["superseded_by"] = by.into();
+                            not_run(h.as_ref(), &mut r, &reason, Some("ended"));
+                        } else {
+                            not_run(h.as_ref(), &mut r, &why, None);
+                            r["note_owed"] = true.into();
+                        }
+                        return self.submit(h, r).await;
+                    }
+                    bail!(why);
                 }
                 self.submit(h, r).await
             }

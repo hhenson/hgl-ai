@@ -2055,4 +2055,185 @@ impl Journal {
         self.save(kept).await?;
         self.state_refusal().await
     }
+
+    /// Write `doc.lander.judgement.<repo>.<pr>` under this repository's lease by
+    /// put-if-revision, only where it differs from the saved document (apart from
+    /// `serial`). Returns `Ok(Some(serial))` when a new revision was written, or
+    /// `Ok(None)` when the saved document already says the same.
+    ///
+    /// Read the saved judgement *before* confirming the private lease: if a newer
+    /// holder took over and moved the revision, either `confirm` or `doc_update`
+    /// fails and never overwrites it.
+    pub async fn write_judgement(&self, pr: u64, mut doc: Value) -> Result<Option<u64>> {
+        ensure!(pr > 0, "invalid pull request");
+        ensure!(
+            doc.get("repo").and_then(Value::as_str) == Some(self.repo.as_str())
+                && doc.get("pr").and_then(Value::as_u64) == Some(pr),
+            "judgement does not match repository or pull request"
+        );
+        doc["serial"] = json!(1);
+        ensure!(
+            crate::schema::accepts("doc.lander.judgement.v1", &doc),
+            "invalid land judgement"
+        );
+        let key = queue::judgement_key(&self.repo, pr)?;
+        let previous = self.hub.doc_get(&key).await?;
+        let serial = match &previous {
+            None => 1,
+            Some(old) => match old.value.get("serial").and_then(Value::as_u64) {
+                Some(s) if s >= 1 => {
+                    doc["serial"] = json!(s);
+                    if old.value == doc {
+                        return Ok(None);
+                    }
+                    s.checked_add(1).context("judgement serial overflow")?
+                }
+                _ => 1,
+            },
+        };
+        self.confirm().await?;
+        doc["serial"] = json!(serial);
+        match previous {
+            None => {
+                self.hub.doc_create(&key, doc).await?;
+            }
+            Some(old) => {
+                if old
+                    .value
+                    .get("serial")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|s| s == 0)
+                {
+                    self.mend(&old, Some(doc), "written anew from the current judgement")
+                        .await?;
+                } else {
+                    self.hub.doc_update(&key, doc, old.revision).await?;
+                }
+            }
+        }
+        Ok(Some(serial))
+    }
+}
+
+#[cfg(test)]
+mod judgement_write_tests {
+    use super::*;
+    use crate::judgement::Ask;
+    use crate::standing::{Standing, on};
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const KEY: &str = "doc.lander.judgement.demo.40";
+
+    fn sample(through: u64, note: Option<&str>) -> Value {
+        let mut st = Standing::default();
+        st.rules = Some(17);
+        st.settings = Some("[github.gate.demo]\n".into());
+        for item in 1..=7 {
+            st.take(item, Ok(()));
+        }
+        if let Some(why) = note {
+            st.replace(2, on(2, why));
+        }
+        let ask = Ask {
+            request: "land-40-1",
+            place: 1,
+            of: 1,
+        };
+        st.judgement_at(HEAD, through, Some(MAIN))
+            .document("demo", 40, Some(12), Some(ask), 1)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writes_once_per_change_continues_serial_after_restart_and_fences_former_holder()
+    -> Result<()> {
+        let (hub, clock) = MemoryHub::scripted();
+        let ttl = crate::settings::seconds(60);
+        let client = Arc::new(hub.connect("lander"));
+        let j1 = Journal::acquire(client.clone(), "demo", "h1", ttl).await?;
+
+        let first = sample(10, Some("waiting for review"));
+        assert_eq!(j1.write_judgement(40, first.clone()).await?, Some(1));
+        assert_eq!(j1.write_judgement(40, first.clone()).await?, None);
+        assert_eq!(
+            hub.writes().iter().filter(|w| w.name == KEY).count(),
+            1,
+            "unchanged judgement must not write a second revision"
+        );
+
+        // Even with the same answer and lines, a newer `through` writes serial 2.
+        let newer = sample(11, Some("waiting for review"));
+        assert_eq!(j1.write_judgement(40, newer.clone()).await?, Some(2));
+        assert_eq!(j1.write_judgement(40, newer.clone()).await?, None);
+        assert_eq!(hub.writes().iter().filter(|w| w.name == KEY).count(), 2);
+
+        // Restart: new holder reads the saved document, skips an identical write,
+        // and continues the serial on the next change.
+        j1.release().await?;
+        let j2 = Journal::acquire(client.clone(), "demo", "h2", ttl).await?;
+        assert_eq!(j2.write_judgement(40, newer.clone()).await?, None);
+        let lands = sample(12, None);
+        assert_eq!(j2.write_judgement(40, lands.clone()).await?, Some(3));
+        let saved = client.doc_get(KEY).await?.expect("saved judgement");
+        assert_eq!(saved.value["serial"], 3);
+        assert_eq!(saved.value["answer"], "lands");
+        assert_eq!(hub.writes().iter().filter(|w| w.name == KEY).count(), 3);
+
+        // Former holder whose lease expired is stopped by confirm().
+        clock.advance(ttl);
+        let j3 = Journal::acquire(client.clone(), "demo", "h3", ttl).await?;
+        let stale = sample(13, Some("from old holder"));
+        assert!(
+            j2.write_judgement(40, stale)
+                .await
+                .unwrap_err()
+                .is::<LeaseError>()
+        );
+        assert_eq!(hub.writes().iter().filter(|w| w.name == KEY).count(), 3);
+
+        // A delayed write that already passed confirm() fails on put-if-revision
+        // once a newer holder advances the judgement document.
+        let gate = hub.gate(&format!("put:{KEY}"));
+        let delayed_doc = sample(14, Some("delayed"));
+        let mut delayed = Box::pin(j3.write_judgement(40, delayed_doc));
+        assert!(futures::poll!(&mut delayed).is_pending());
+        gate.reached().await;
+        clock.advance(ttl);
+        let j4 = Journal::acquire(client.clone(), "demo", "h4", ttl).await?;
+        let current_doc = sample(15, None);
+        assert_eq!(j4.write_judgement(40, current_doc).await?, Some(4));
+        gate.open();
+        let err = delayed.await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<HubError>(),
+            Some(HubError::Conflict { .. })
+        ));
+        let saved = client.doc_get(KEY).await?.expect("saved judgement");
+        assert_eq!(saved.value["serial"], 4);
+        assert_eq!(saved.value["judged"]["through"], 15);
+        j4.release().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn corrupt_judgement_document_is_mended_and_replaced() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let ttl = crate::settings::seconds(60);
+        let client = Arc::new(hub.connect("lander"));
+        client.doc_create(KEY, json!({"broken": true})).await?;
+        let j = Journal::acquire(client.clone(), "demo", "h1", ttl).await?;
+        let doc = sample(10, Some("waiting"));
+        assert_eq!(j.write_judgement(40, doc).await?, Some(1));
+        let saved = client.doc_get(KEY).await?.expect("mended");
+        assert_eq!(saved.value["serial"], 1);
+        assert!(crate::schema::accepts(
+            "doc.lander.judgement.v1",
+            &saved.value
+        ));
+        let kept = client.doc_keys("doc.lander.unread.").await?;
+        assert_eq!(kept.len(), 1);
+        j.release().await?;
+        Ok(())
+    }
 }

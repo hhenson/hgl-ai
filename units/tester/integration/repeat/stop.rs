@@ -878,20 +878,28 @@ async fn a_stop_keeps_the_lock_until_startup_scratch_cleanup_has_ended() {
     assert!(fresh.dir().is_dir());
 }
 
-/// What the kit is given while another tester has the lock, and after it.
+/// What the kit's standby does while another tester has the lock, and after it opens.
 #[tokio::test]
 async fn a_standby_is_given_health_alone_until_it_is_opened() {
+    use hgl_ai_kit::hub::memory::Ev;
+    use std::time::Duration;
+
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (built, server) = pack(&p).await;
     let h = p.connect("tester");
-    let (hub, open) = worker(dir.path()).standby(h.clone()).unwrap();
-    let filters = ["evt.builder.built".to_owned()];
-    let mut events = hub.consume("tester", &filters).await.unwrap();
-    let mut requests = hub.requests("tester").await.unwrap();
+    let w = worker(dir.path());
+    let (open, live) = tokio::sync::watch::channel(false);
+    let mut service = Tester::service(h.clone())
+        .boot(h.clock().now(), Some("test-a"))
+        .host_file(&dir.path().join("host.toml"))
+        .standby(live)
+        .start(Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone()))
+        .await
+        .unwrap();
 
-    p.give_raw("evt.builder.built.v1", &built).unwrap();
+    let built_place = p.give_raw("evt.builder.built.v1", &built).unwrap();
     let log = fixture(&p, "req.tester.log.v1", "step.json");
     let log = p.give_raw("req.tester.log.v1", &log).unwrap();
     let (asker, until) = (
@@ -899,26 +907,31 @@ async fn a_standby_is_given_health_alone_until_it_is_opened() {
         h.clock().now() + chrono::Duration::minutes(5),
     );
     let health = hgl_ai_kit::Draft::new("req.tester.health", json!({}));
-    let asked = tokio::spawn(async move { asker.request(health, until).await });
-
-    let given = requests.next().await.unwrap().unwrap();
-    assert_eq!(given.subject, "req.tester.health");
-    given.ack().await.unwrap();
-    assert!(futures::poll!(requests.next()).is_pending());
-    assert!(futures::poll!(events.next()).is_pending());
+    let answer = asker.request(health, until).await.unwrap();
+    let hgl_ai_kit::Answer::Reply(reply) = answer else {
+        panic!("expected health reply");
+    };
+    assert!(reply.body["value"].to_string().contains("standby"));
+    p.hub
+        .until(|hub| hub.events(&log) == [Ev::Nak(Duration::from_secs(2))])
+        .await;
+    assert!(service.status().handled.is_empty());
     // The other tester would still be given the event.
+    let filters = ["evt.builder.built".to_owned()];
     let mut other = h.consume("tester", &filters).await.unwrap();
     drop(other.next().await.unwrap().unwrap());
     drop(other);
 
+    w.start(h.clone()).await.unwrap();
     open.send_replace(true);
-    let given = events.next().await.unwrap().unwrap();
-    assert_eq!(given.message.as_ref().unwrap().body, built["body"]);
-    // The hub has the returned request again after `standby_return_seconds`.
-    assert!(futures::poll!(requests.next()).is_pending());
+    service
+        .wait(|s| s.handled.iter().any(|(place, _, _)| place == &built_place))
+        .await;
+    // The hub has the returned request again after `[kit] return_after_s` (default 2 s).
+    assert!(!service.status().settled.contains(&log));
     p.clock.advance(chrono::Duration::seconds(2));
-    let given = requests.next().await.unwrap().unwrap();
-    assert_eq!((given.place(), given.delivered), (&log, 2));
-    asked.abort();
+    service.wait(|s| s.settled.contains(&log)).await;
+    service.stop().await.unwrap();
+    w.shutdown().await;
     server.abort();
 }

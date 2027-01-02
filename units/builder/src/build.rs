@@ -241,6 +241,42 @@ pub struct CxxUncacheable {
     pub ccache: u32,
 }
 
+/// Complete artifact inventory file in the build's artifact directory (hgl-ai#8918).
+pub const ARTIFACT_INVENTORY: &str = "artifacts/@artifacts.txt";
+/// Default maximum number of artifact paths listed per step and failed attempt (hgl-ai#8981).
+pub const DEFAULT_ARTIFACTS_LISTED: usize = 20;
+
+/// Check `artifacts_total` on every step and `first_attempt` of a summary's `steps` array.
+/// Returns whether any step or failed attempt is cut.
+pub fn check_artifacts_total(steps: &serde_json::Value) -> anyhow::Result<bool> {
+    let mut any_cut = false;
+    for step in steps.as_array().into_iter().flatten() {
+        any_cut |= check_row_artifacts_total(step)?;
+        if let Some(first) = step.get("first_attempt").filter(|v| !v.is_null()) {
+            any_cut |= check_row_artifacts_total(first)?;
+        }
+    }
+    Ok(any_cut)
+}
+
+fn check_row_artifacts_total(row: &serde_json::Value) -> anyhow::Result<bool> {
+    let Some(total) = row.get("artifacts_total").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let total = total
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("invalid artifacts_total"))?;
+    let shown = row
+        .get("artifacts")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len) as u64;
+    anyhow::ensure!(
+        total > shown,
+        "artifacts_total must exceed listed artifacts"
+    );
+    Ok(true)
+}
+
 /// The failed execution preceding a retry. Its log is addressed as STEP@first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedAttempt {
@@ -251,6 +287,9 @@ pub struct FailedAttempt {
     pub errors: u64,
     pub warnings: u64,
     pub artifacts: Vec<String>,
+    /// Full count of kept artifacts when `artifacts` is cut (hgl-ai#8918).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_total: Option<usize>,
 }
 
 /// One step of a run. Status and diagnostics describe the final attempt.
@@ -344,6 +383,9 @@ pub struct StepSummary {
     /// Artifacts kept, relative to the run's log directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
+    /// Full count of kept artifacts when `artifacts` is cut (hgl-ai#8918).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_total: Option<usize>,
 }
 
 pub const HOST_OOM: &str = "host out of memory";
@@ -385,6 +427,7 @@ impl StepSummary {
             test_counts: None,
             cargo_pack_empty: false,
             artifacts: Vec::new(),
+            artifacts_total: None,
         }
     }
 }
