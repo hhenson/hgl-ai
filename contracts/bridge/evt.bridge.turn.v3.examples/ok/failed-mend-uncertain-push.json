@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "evt-6597-7c1e",
+    "id": "evt-8866-7c1e",
     "kind": "evt.bridge.turn",
     "v": 3,
-    "time": "20261219T131500Z",
+    "time": "20261219T132600Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
@@ -11,7 +11,7 @@
     }
   },
   "body": {
-    "id": "20261219T124000Z-host-a-impl-demo-16-1-2",
+    "id": "20261219T132500Z-host-a-impl-demo-16-1-4",
     "host": "host-a",
     "seat": {
       "kind": "worker",
@@ -27,16 +27,16 @@
       "issue": 16,
       "review": false
     },
-    "started_at": "20261219T124000Z",
+    "started_at": "20261219T132500Z",
     "phase": "failed",
-    "ended_at": "20261219T131500Z",
+    "ended_at": "20261219T132600Z",
     "outcome": "failed",
     "ending": {
       "kind": "crashed",
       "why": "Ready mend refused: push of work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b to claimed branch v3/q16-task is uncertain; the bridge keeps the debt privately and states no forge_has or owed_host."
     },
     "notes": [],
-    "mend": "refused-8865-7c1e",
+    "mend": "refused-8866-7c1e",
     "task": {
       "repo": "demo",
       "issue": 16
