@@ -99,10 +99,10 @@ fn judged(list: &str, risk: &str, events: &[Message], asked: &Asked) -> Judgemen
     let writers = Writers::from_originals(&t, &events, |s| s == BASE).unwrap();
     let limits = Limits::default();
     let rule = judge_with(Ok(&doc), &facts.change, &[], &limits);
-    if let Some(path) = steps.to_review(NEXT, &events)
+    if let Some(path) = steps.to_review(t, &events)
         && let Some(found) = answered(t, &path, &events, &writers, |_, _| false, asked)
     {
-        let all = candidates(steps, &path, found, &writers, Ok(&doc), &rule, None, &facts);
+        let all = candidates(&path, found, &writers, Ok(&doc), &rule, None, &facts);
         facts.receipts.extend(all.into_iter().map(|(r, _)| r));
     }
     judge_with(Ok(&doc), &facts.change, &facts.receipts, &limits)
@@ -171,4 +171,28 @@ fn an_unconfirmed_receipt_counts_as_p1() {
     assert_eq!(facts.receipts[0].worst, Worst::P1);
     let facts = check(&[writer(), finding(6, Some("P3"))], true);
     assert_eq!(facts.receipts[0].worst, Worst::P3);
+}
+
+/// Another change can have a review at a head that this one passed through.
+#[test]
+fn the_walk_stops_only_at_a_review_of_this_change() {
+    let last = "c".repeat(40);
+    let t = Target {
+        head: &last,
+        ..target()
+    };
+    let author = BTreeMap::from([(&*last, NEXT), (NEXT, HEAD)]);
+    let none = BTreeMap::new();
+    let steps = Steps {
+        author: &author,
+        merges: &none,
+    };
+    let mut between = at(finding(7, Some("P2")), 7, NEXT);
+    between.body["head"] = json!(NEXT);
+    let first = finding(6, Some("P2"));
+    let path = |between: &Message| steps.to_review(t, &[&first, between]);
+    assert_eq!(path(&between), Some(vec![&*last, NEXT]));
+    between.body["pr"] = json!(41);
+    between.env.about.as_mut().unwrap().pr = Some(41);
+    assert_eq!(path(&between), Some(vec![&*last, NEXT, HEAD]));
 }

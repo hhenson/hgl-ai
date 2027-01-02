@@ -24,12 +24,25 @@ pub(crate) struct Steps<'s> {
 }
 
 impl<'s> Steps<'s> {
-    /// The heads from `head` back to the last one before it that has a review. `None`
-    /// where there is none, or where the author did nothing since.
-    pub(super) fn to_review(self, head: &'s str, events: &[&Message]) -> Option<Vec<&'s str>> {
-        let mut path = vec![head];
+    /// The heads from the target's back to the last one before it that has a review of this
+    /// change. `None` where there is none, or where the author did nothing since.
+    pub(super) fn to_review(self, t: Target<'s>, events: &[&Message]) -> Option<Vec<&'s str>> {
+        let reviewed = |head: &str| {
+            events.iter().any(|m| {
+                m.env.kind == "evt.roles.receipt"
+                    && m.body["repo"] == t.repo
+                    && m.body["pr"] == t.pr
+                    && m.body["head"] == head
+                    && m.env.about.as_ref().is_some_and(|a| {
+                        a.repo.as_deref() == Some(t.repo)
+                            && a.pr == Some(t.pr)
+                            && a.issue.unwrap_or(t.pr) == t.issue
+                    })
+            })
+        };
+        let mut path = vec![t.head];
         let mut authored = false;
-        let mut at = head;
+        let mut at = t.head;
         loop {
             let mended = self.author.get(at);
             authored |= mended.is_some();
@@ -38,56 +51,69 @@ impl<'s> Steps<'s> {
                 return None;
             }
             path.push(at);
-            if events
-                .iter()
-                .any(|m| m.env.kind == "evt.roles.receipt" && m.body["head"] == at)
-            {
+            if reviewed(at) {
                 return authored.then_some(path);
             }
         }
     }
 
-    fn merged(self, path: &[&str]) -> bool {
-        path[..path.len() - 1]
-            .iter()
-            .any(|at| !self.author.contains_key(at))
-    }
-
-    /// Whether the author's own commits, and merges that leave the change as it was, are
-    /// all that came since the last head of `path`.
+    /// How a review of the last head of `path` reaches the first: `None` unless the author's
+    /// own commits, and merges of main that leave the change as it was, are all that came
+    /// since, with at least one such commit. `published`: the main that a merge can take in.
     async fn proved(
         self,
         ws: &GitWorkspace,
         path: &[&str],
+        published: &str,
         target: &str,
         global: &[String],
-    ) -> Result<bool> {
+    ) -> Result<Option<Carry>> {
+        let mut carry = Carry::Exact;
+        let mut mended = false;
         for pair in path.windows(2) {
             let (at, parent) = (pair[0], pair[1]);
-            let holds = if self.author.contains_key(at) {
-                // The author resolves a conflict with main in a merge of their own.
-                ws.is_ancestor(parent, at).await?
-                    && ws
-                        .run_checked_limited(
-                            &[
-                                "rev-list",
-                                "--min-parents=2",
-                                "--max-count=1",
-                                &format!("{parent}..{at}"),
-                            ],
-                            "the change's commit list",
-                            MOST_LIST,
-                        )
-                        .await?
-                        .is_empty()
-            } else {
-                merged::unchanged(ws, pair, target, global).await?
-            };
-            if !holds {
-                return Ok(false);
+            if !self.author.contains_key(at) {
+                if !merged::unchanged(ws, pair, target, global).await? {
+                    return Ok(None);
+                }
+                carry = Carry::Merge;
+                continue;
+            }
+            let range = format!("{parent}..{at}");
+            let commits = ws
+                .run_checked_limited(
+                    &["rev-list", "--first-parent", "--parents", &range],
+                    "the change's commit list",
+                    MOST_LIST,
+                )
+                .await?;
+            let mut next = at;
+            for line in commits.lines() {
+                let ids: Vec<_> = line.split_whitespace().collect();
+                next = match ids[..] {
+                    [id, before] if id == next => {
+                        mended = true;
+                        before
+                    }
+                    // One that settles a conflict, or changes more, is not made again.
+                    [id, before, main] if id == next => {
+                        if !ws.is_ancestor(main, published).await?
+                            || ws.merge_tree(before, main).await? != Some(ws.tree_of(id).await?)
+                            || !merged::unchanged(ws, &[id, before], target, global).await?
+                        {
+                            return Ok(None);
+                        }
+                        carry = Carry::Merge;
+                        before
+                    }
+                    _ => return Ok(None),
+                };
+            }
+            if next != parent {
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(mended.then_some(carry))
     }
 }
 
@@ -131,7 +157,6 @@ pub(super) fn answered<'m>(
 /// with the main that it reviewed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn candidates<'m>(
-    steps: Steps<'_>,
     path: &[&str],
     found: Reviews<'m>,
     writers: &Writers,
@@ -161,15 +186,9 @@ pub(super) fn candidates<'m>(
     if all.iter().all(|r| r.verdict == "clean") || !rows.settles(&current.change.risk, &all) {
         return Vec::new();
     }
-    let carry = if steps.merged(path) {
-        Carry::Merge
-    } else {
-        Carry::Exact
-    };
     all.into_iter()
         .filter(|r| r.carry == Carry::Exact && matches!(r.proof, ProofFact::Proven { .. }))
         .filter_map(|mut r| {
-            r.carry = carry;
             r.mended = Some(source.to_owned());
             let clean = Receipt {
                 verdict: "clean".into(),
@@ -203,15 +222,13 @@ pub(crate) async fn extend(
     if current.finding_here.is_some() {
         return;
     }
-    let Some(path) = steps.to_review(t.head, events) else {
+    let Some(path) = steps.to_review(t, events) else {
         return;
     };
     let Some(found) = answered(t, &path, events, writers, revoked, asked) else {
         return;
     };
-    let receipts = candidates(
-        steps, &path, found, writers, policy, rule, published, current,
-    );
+    let receipts = candidates(&path, found, writers, policy, rule, published, current);
     if receipts.is_empty() {
         return;
     }
@@ -219,9 +236,13 @@ pub(crate) async fn extend(
         // A contract is read again whatever was found.
         let (_, files) = carry::comparison(ws, t.main, t.head).await?;
         let contract = |path: &String| path.split('/').next() == Some(CONTRACTS);
-        if files.iter().any(contract) || !steps.proved(ws, &path, t.main, global).await? {
+        if files.iter().any(contract) {
             return Ok(Vec::new());
         }
+        let base = published.unwrap_or(t.main);
+        let Some(carry) = steps.proved(ws, &path, base, t.main, global).await? else {
+            return Ok(Vec::new());
+        };
         let mut facts = BTreeMap::new();
         for (_, main) in &receipts {
             if !facts.contains_key(main) {
@@ -235,6 +256,8 @@ pub(crate) async fn extend(
         }
         let proved = receipts.into_iter().map(|(mut r, main)| {
             r.main = facts[main].clone();
+            // The stage says whether a merge can carry its review.
+            r.carry = carry;
             r
         });
         anyhow::Ok(proved.collect())

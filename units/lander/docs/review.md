@@ -100,9 +100,10 @@ After findings whose worst (`worst` of the receipt, `P1` where it says none) is 
 second review (#9094). The reviews of the last reviewed head then count as clean here, and
 line 2 says `reviewed at HEAD, small points mended since`. Builds and tests are needed as ever.
 
-- Each step since is a turn of the task's author without a merge commit, or a merge of
-  main that Git makes again and that leaves the change as it was. The receiver saw each
-  of these heads, without a return.
+- All that came since are commits in turns of the task's author, at least one that is no
+  merge, and merges of main that Git makes again and that leave the change as it was. With
+  such a merge the stage has to take the carry `merge`. The receiver saw each of these
+  heads, without a return.
 - Each finding came before the author's push. One at the new head needs its own answer.
 - The last stage still has to be asked for after the designer's read, where that is needed.
 - Read again all the same: a change below `contracts/`, and a task labelled `risk:sensitive`

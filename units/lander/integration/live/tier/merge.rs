@@ -908,7 +908,8 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
 }
 
 /// #9094: a real commit of the author after small findings lands with the earlier review.
-/// A merge of main by the author, or a contract, needs a review of its own.
+/// So does one with a merge of main that Git makes again. A merge alone mends nothing, and
+/// an edited one or a contract needs a review of its own.
 #[tokio::test]
 async fn small_findings_that_the_author_mended_need_no_second_review() -> Result<()> {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -917,11 +918,22 @@ async fn small_findings_that_the_author_mended_need_no_second_review() -> Result
         Serious,
         Unsaid,
         MainTakenIn,
+        MendedAndMerged,
+        EditedMerge,
         Contract,
         NoCommit,
     }
     use Case::*;
-    for case in [Small, Serious, Unsaid, MainTakenIn, Contract, NoCommit] {
+    for case in [
+        Small,
+        Serious,
+        Unsaid,
+        MainTakenIn,
+        MendedAndMerged,
+        EditedMerge,
+        Contract,
+        NoCommit,
+    ] {
         let mut r = Rig::new().await?;
         let old = sibling(&r, Sibling::Unrelated).await?;
         let ws = &r.primary;
@@ -933,10 +945,22 @@ async fn small_findings_that_the_author_mended_need_no_second_review() -> Result
         let mended = leaf(ws, "base.rs", "1\n2\n3\n4\n5\n6\n7\n8\nmended\n").await?;
         let units = subtree(ws, "units", &subtree(ws, "demo", &mended).await?).await?;
         let mut files = vec!["units/demo/base.rs"];
+        let mend = ws
+            .commit_tree(&units, &[&old.head], "mend", &author, Time::UNIX_EPOCH)
+            .await?;
         let mut parents = vec![old.head.as_str()];
         let tree = match case {
             MainTakenIn => {
                 parents.push(&old.main);
+                ws.merge_tree(&old.head, &old.main).await?.unwrap()
+            }
+            MendedAndMerged => {
+                parents = vec![&mend, &old.main];
+                ws.merge_tree(&mend, &old.main).await?.unwrap()
+            }
+            // The merge takes the mending out again.
+            EditedMerge => {
+                parents = vec![&mend, &old.main];
                 ws.merge_tree(&old.head, &old.main).await?.unwrap()
             }
             Contract => {
@@ -974,8 +998,10 @@ async fn small_findings_that_the_author_mended_need_no_second_review() -> Result
             .await?;
         let (hub, _) = MemoryHub::scripted();
         let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let mut policy: Value = serde_json::from_str(DEC14)?;
+        policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["merge"]);
         hub.connect("rules")
-            .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+            .doc_create("doc.rules.rules", policy)
             .await?;
         let h = Arc::new(hub.connect("lander"));
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
@@ -1031,7 +1057,7 @@ async fn small_findings_that_the_author_mended_need_no_second_review() -> Result
         }
         peers.events.extend(gates);
         let attempt = scoped_attempt(&r, &mut journal, &peers, &["units/", "contracts/"]).await;
-        if case != Small {
+        if !matches!(case, Small | MendedAndMerged) {
             let err = attempt.unwrap_err().to_string();
             assert!(err.contains("first missing"), "{case:?}: {err}");
             assert!(journal.record().is_none());
@@ -1042,10 +1068,8 @@ async fn small_findings_that_the_author_mended_need_no_second_review() -> Result
         journal.finish(&r.remote).await?;
         let landed = h.fetch(&id).await?.unwrap();
         let stage = &landed.body["review"]["stages"][0];
-        assert_eq!(
-            (&stage["seq"], &stage["carry"]),
-            (&json!(6), &json!("exact"))
-        );
+        let carry = if case == Small { "exact" } else { "merge" };
+        assert_eq!((&stage["seq"], &stage["carry"]), (&json!(6), &json!(carry)));
         assert!(stage.get("mended").is_none());
     }
     Ok(())
