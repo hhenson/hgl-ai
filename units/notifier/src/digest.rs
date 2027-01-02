@@ -1528,20 +1528,18 @@ struct QuestionScan {
     gapped: bool,
 }
 
-/// Re-scan only the `p2` questions in `(after_seq, through_seq]` (fallback for pre-upgrade
-/// items without sharded overflow documents).
-async fn assemble_questions(
+async fn scan_window(
     hub: &dyn Hub,
+    filters: &[String],
     after_seq: u64,
     through_seq: u64,
     from: Time,
     limit: std::num::NonZeroUsize,
-) -> hub::Result<QuestionScan> {
-    let filters = [QUESTION.to_owned(), ANSWER.to_owned()];
+) -> hub::Result<(Scan, bool)> {
     let mut at = after_seq;
     let mut scan = Scan::default();
     let mut gapped = false;
-    walk_events(hub, &filters, &mut at, through_seq, limit, |step| {
+    walk_events(hub, filters, &mut at, through_seq, limit, |step| {
         match step {
             EventStep::Gap { .. } => gapped = true,
             EventStep::Event(m) if after_seq != 0 || m.accepted_at().is_none_or(|t| t >= from) => {
@@ -1552,6 +1550,21 @@ async fn assemble_questions(
         false
     })
     .await?;
+    Ok((scan, gapped))
+}
+
+/// Re-scan only the `p2` questions in `(after_seq, through_seq]` (fallback for pre-upgrade
+/// items without sharded overflow documents).
+async fn assemble_questions(
+    hub: &dyn Hub,
+    after_seq: u64,
+    through_seq: u64,
+    from: Time,
+    limit: std::num::NonZeroUsize,
+) -> hub::Result<QuestionScan> {
+    let filters = [QUESTION.to_owned(), ANSWER.to_owned()];
+    let (mut scan, gapped) =
+        scan_window(hub, &filters, after_seq, through_seq, from, limit).await?;
     let mut questions = Vec::new();
     for id in scan.p2_order {
         let Some((event_id, seat, title)) = scan.p2_map.remove(&id) else {
@@ -1604,20 +1617,7 @@ async fn assemble_hub_stores(
     limit: std::num::NonZeroUsize,
 ) -> hub::Result<HubStoreScan> {
     let filters = [stall::KIND.to_owned()];
-    let mut at = after_seq;
-    let mut scan = Scan::default();
-    let mut gapped = false;
-    walk_events(hub, &filters, &mut at, through_seq, limit, |step| {
-        match step {
-            EventStep::Gap { .. } => gapped = true,
-            EventStep::Event(m) if after_seq != 0 || m.accepted_at().is_none_or(|t| t >= from) => {
-                scan.take(m)
-            }
-            _ => {}
-        }
-        false
-    })
-    .await?;
+    let (scan, gapped) = scan_window(hub, &filters, after_seq, through_seq, from, limit).await?;
     let hub_stores = filter_hub_stores(hub, &scan.hub_stores).await?;
     Ok(HubStoreScan { hub_stores, gapped })
 }
