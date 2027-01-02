@@ -43,6 +43,8 @@ pub struct Diff {
     pub modified: BTreeSet<String>,
     /// The modified paths that are no regular file before or after: a link or a submodule.
     pub irregular: BTreeSet<String>,
+    /// The modified paths whose Git file mode changed (for example `100644` to `100755`).
+    pub mode_changed: BTreeSet<String>,
 }
 
 impl Diff {
@@ -120,6 +122,9 @@ pub fn parse_raw(output: &str) -> Result<Diff> {
             Some(b'M' | b'T') => {
                 if !regular {
                     diff.irregular.insert(old.clone());
+                }
+                if then.strip_prefix(':') != Some(now) {
+                    diff.mode_changed.insert(old.clone());
                 }
                 diff.modified.insert(old);
             }
@@ -217,6 +222,7 @@ mod tests {
         assert_eq!(diff.modified, set(&["link", "m"]));
         assert_eq!(diff.added, set(&["to", "new.txt"]));
         assert_eq!(diff.irregular, set(&["link"]));
+        assert_eq!(diff.mode_changed, set(&["link", "m"]));
         assert!(parse_raw(":100644 100644 1 2 C75\0from\0").is_err());
         assert!(parse_raw("M\0m\0").is_err());
     }

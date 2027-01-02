@@ -15,13 +15,7 @@ use std::ops::Range;
 
 use anyhow::Result;
 
-use crate::{
-    change::owner,
-    diff::Diff,
-    finding::Finding,
-    source::Source,
-    test_code::{test_code, test_directory},
-};
+use crate::{diff::Diff, finding::Finding, source::Source};
 use pieces::{Side, pieces};
 
 const RULE: &str = "new-copy";
@@ -110,8 +104,6 @@ struct File {
     /// Whether each line is moved: it was elsewhere, in a run of `RUN` lines or more that is
     /// there no more. An old line gives one new line.
     moved: Vec<bool>,
-    /// The lines that only tests compile or run, where that was needed.
-    test: BTreeSet<usize>,
 }
 
 impl File {
@@ -140,21 +132,12 @@ struct Tree {
     places: HashMap<Window, Vec<Place>>,
 }
 
-/// Why a copy is reported and does not fail the run, after the one that does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Weight {
-    Fails,
-    Test,
-    OtherUnit,
-}
-
 /// A run at `place` that is longest as it stands: the line before it, or after it, is not in
 /// both.
 struct Copy {
     place: Place,
     of: Place,
     lines: usize,
-    weight: Weight,
 }
 
 /// The first of `start..start + lines` and what follows the last.
@@ -195,13 +178,6 @@ impl Copy {
             && shared(&self.here(), &other.there()) == self.lines
             && (self.lines, self.place) < (other.lines, other.place)
     }
-}
-
-/// Whether one change can share the code of both files: one unit, the kit, or both.
-fn shares(a: &str, b: &str) -> bool {
-    let (a, b) = (owner(a), owner(b));
-    let shared = |owner: &str| owner == "kit" || owner.starts_with("units/");
-    shared(&a) && shared(&b) && (a == b || a == "kit" || b == "kit")
 }
 
 impl Tree {
@@ -250,7 +226,6 @@ impl Tree {
                 kept,
                 new,
                 moved: Vec::new(),
-                test: BTreeSet::new(),
             };
             tree.files.insert(file, file_);
         }
@@ -261,7 +236,6 @@ impl Tree {
             tree.find_places(file, head, &texts)?;
         }
         tree.find_moves();
-        tree.find_tests(head)?;
         Ok(Some(tree))
     }
 
@@ -297,7 +271,6 @@ impl Tree {
                 kept: Vec::new(),
                 new: Vec::new(),
                 moved: Vec::new(),
-                test: BTreeSet::new(),
             };
             self.files.insert(file, read);
         }
@@ -341,65 +314,14 @@ impl Tree {
         }
     }
 
-    /// Which lines are test code, in the units and the kit where a copy could fail.
-    fn find_tests(&mut self, head: &dyn Source) -> Result<()> {
-        let mut targets = BTreeSet::new();
-        for (&file, read) in &self.files {
-            for (start, window) in read.lines.windows().filter(|(at, _)| read.is_new(*at)) {
-                for of in &self.places[&window] {
-                    let (a, b) = (&self.paths[file], &self.paths[of.file]);
-                    if *of != (Place { file, start }) && shares(a, b) {
-                        targets.extend([owner(a), owner(b)]);
-                    }
-                }
-            }
-        }
-        let mut texts = BTreeMap::new();
-        for path in &self.paths {
-            if targets.contains(&owner(path))
-                && let Some(raw) = head.read(path)?
-            {
-                texts.insert(path.clone(), raw);
-            }
-        }
-        let tests = test_code(&texts);
-        for (&file, read) in &mut self.files {
-            let path = &self.paths[file];
-            if test_directory(path) {
-                read.test = read.lines.at.iter().copied().collect();
-            } else if let Some(test) = tests.get(path) {
-                let lines = test.lines().enumerate();
-                read.test = lines
-                    .filter(|(_, line)| !line.trim().is_empty())
-                    .map(|(at, _)| at + 1)
-                    .collect();
-            }
-        }
-        Ok(())
-    }
-
-    /// The weight of the window at `place` as a copy of the one at `of`, or `None` where it is
-    /// none.
-    fn weight(&self, place: Place, of: Place) -> Option<Weight> {
+    /// Whether the window at `place` is a new copy of the window at `of`.
+    fn matches(&self, place: Place, of: Place) -> bool {
         let (file, other) = (&self.files[&place.file], &self.files[&of.file]);
         let apart = place.file != of.file || place.start.abs_diff(of.start) >= RUN;
         let text =
             |file: &File, start: usize| file.lines.text.get(start..start + RUN)?.try_into().ok();
         let (here, there): (Option<Window>, _) = (text(file, place.start), text(other, of.start));
-        if !apart || !file.is_new(place.start) || here != there {
-            return None;
-        }
-        let test = |file: &File, start: usize| {
-            let mut at = file.lines.at[start..start + RUN].iter();
-            at.any(|line| file.test.contains(line))
-        };
-        Some(if !shares(&self.paths[place.file], &self.paths[of.file]) {
-            Weight::OtherUnit
-        } else if test(file, place.start) || test(other, of.start) {
-            Weight::Test
-        } else {
-            Weight::Fails
-        })
+        apart && file.is_new(place.start) && here == there
     }
 
     /// Each copy that the change makes in one file.
@@ -411,20 +333,20 @@ impl Tree {
         for (start, window) in read.lines.windows().filter(|(at, _)| read.is_new(*at)) {
             let place = Place { file, start };
             for &of in &self.places[&window] {
-                let Some(weight) = self.weight(place, of) else {
+                if !self.matches(place, of) {
                     continue;
-                };
+                }
                 let pair = (of.file, of.start as isize - start as isize);
                 if found.get(&pair).is_some_and(|&last| start <= last) {
                     continue;
                 }
                 let more = (1..)
-                    .take_while(|&n| self.weight(place.on(n), of.on(n)) == Some(weight))
+                    .take_while(|&n| self.matches(place.on(n), of.on(n)))
                     .count();
                 found.insert(pair, start + more);
                 // The list of places may leave out the one that the run begins with.
                 let back = (1..=start.min(of.start))
-                    .take_while(|&n| self.weight(place.back(n), of.back(n)) == Some(weight))
+                    .take_while(|&n| self.matches(place.back(n), of.back(n)))
                     .count();
                 let (place, of, more) = (place.back(back), of.back(back), back + more);
                 // In one file a run ends where its other place begins.
@@ -439,7 +361,6 @@ impl Tree {
                         place: place.on(done),
                         of: of.on(done),
                         lines: (RUN + more - done).min(most),
-                        weight,
                     };
                     done += copy.lines;
                     let moved = read.moved[copy.here()].iter().all(|&line| line);
@@ -507,10 +428,9 @@ impl Tree {
             .collect();
         let mut mirrored = mirrored.into_iter();
         copies.retain(|_| mirrored.next() == Some(false));
-        // First those that fail, so that no longer copy of another unit hides one.
         copies.sort_by_key(|copy| {
             let longest = std::cmp::Reverse(copy.lines);
-            (copy.place.file, copy.weight, longest, copy.place, copy.of)
+            (copy.place.file, longest, copy.place, copy.of)
         });
         let mut findings = Vec::new();
         for copies in copies.chunk_by(|a, b| a.place.file == b.place.file) {
@@ -591,25 +511,14 @@ impl Tree {
         let (path, of) = (&self.paths[copy.place.file], &self.paths[copy.of.file]);
         let (first, here) = self.told(copy.place, copy.lines);
         let (_, there) = self.told(copy.of, copy.lines);
-        let what = match copy.weight {
-            Weight::Fails => format!(
-                "Use that code, or move it to where both reach it. A copy that has to stay is \
-                 marked `// {RULE}: exception: <why>` above its first line or above the \
-                 function that it starts in"
-            ),
-            Weight::Test => "Test code: a shared helper may serve both".into(),
-            Weight::OtherUnit => {
-                "One change does not touch both: the kit may be the place for it".into()
-            }
-        };
+        let what = format!(
+            "Use that code, or move it to where both reach it. A copy that has to stay is \
+             marked `// {RULE}: exception: <why>` above its first line or above the \
+             function that it starts in"
+        );
         let lines = copy.lines;
         let message = format!("{lines} lines of Rust, {here}, also stand at {of}:{there}. {what}");
-        let finding = Finding::new(RULE, path, message).at(first);
-        if copy.weight == Weight::Fails {
-            finding
-        } else {
-            finding.advisory()
-        }
+        Finding::new(RULE, path, message).at(first)
     }
 }
 

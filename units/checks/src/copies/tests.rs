@@ -124,38 +124,34 @@ fn old_copies_are_not_reported_where_a_change_edits_them() {
 }
 
 #[test]
-fn a_unit_and_the_kit_fail_and_another_unit_is_advisory() {
+fn a_copy_fails_wherever_the_two_places_are() {
     let old = function("judge", "part", 12);
     let new = function("decide", "part", 12);
-    let (kit, cap) = ("kit/src/a.rs", "units/cap/src/a.rs");
-    for (from, to, advisory) in [
-        (kit, A, false),
-        (A, kit, false),
-        (kit, "kit/src/b.rs", false),
-        (cap, A, true),
-        ("integration/landing/src/a.rs", A, true),
+    let (kit, cap, lib) = ("kit/src/a.rs", "units/cap/src/a.rs", "libs/recipe/src/a.rs");
+    for (from, to) in [
+        (kit, A),
+        (A, kit),
+        (kit, "kit/src/b.rs"),
+        (cap, A),
+        (lib, A),
+        (A, lib),
+        ("integration/landing/src/a.rs", A),
     ] {
         let found = found(&[(from, &old)], &[(from, &old), (to, &new)]);
         assert_eq!(found.len(), 1, "{from} {to}: {found:?}");
-        assert_eq!((found[0].0.as_str(), found[0].2), (to, advisory), "{from}");
+        assert_eq!((found[0].0.as_str(), found[0].2), (to, false), "{from}");
     }
-    // The longer copy of another unit does not hide the one that fails.
-    let short = function("short", "part", 11);
-    let base = [(cap, old.as_str()), (kit, &short)];
-    let found = found(&base, &[base[0], base[1], (A, &new)]);
-    let told: Vec<_> = found.iter().map(|f| (f.2, f.3.contains(kit))).collect();
-    assert_eq!(told, [(false, true), (true, false)], "{found:?}");
 }
 
 #[test]
-fn a_test_copy_is_advisory() {
+fn a_test_copy_also_fails() {
     let old = function("judge", "part", 12);
     let new = function("decide", "part", 12);
     let inline = format!("#[cfg(test)]\nmod tests {{\n{new}}}\n");
     for (path, text) in [("units/tree/tests/all.rs", &new), (B, &inline)] {
         let found = found(&[(A, &old)], &[(A, &old), (path, text)]);
         assert_eq!(found.len(), 1, "{path}: {found:?}");
-        assert!(found[0].2 && found[0].3.contains("Test code"), "{found:?}");
+        assert!(!found[0].2, "{found:?}");
     }
 }
 
