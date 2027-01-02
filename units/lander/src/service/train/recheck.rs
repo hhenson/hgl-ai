@@ -4,13 +4,40 @@
 //!
 //! The read is short: one question to the forge for all heads, what EVT has past the look,
 //! once for all, and the risk document of each. A member without news whose document has the
-//! revision of the look is as it was judged.
+//! revision of the look is as it was judged, unless the settings list other labels by now
+//! (hgl-ai#8630).
 use super::*;
 use crate::{
     journal::{ReviewWait, require_no_wait, require_unheld},
     standing::fails,
     tier,
 };
+
+/// The labels that hold a change and those that delay its gate, as the settings list them.
+#[derive(Clone, PartialEq)]
+pub(super) struct Listed {
+    hold: Vec<String>,
+    wait: Vec<String>,
+}
+
+impl Listed {
+    pub(super) fn of(s: &Settings) -> Self {
+        Self {
+            hold: s.hold_labels.clone(),
+            wait: s.wait_labels.clone(),
+        }
+    }
+
+    fn held(&self, labels: &[String], untested: bool) -> Option<Why> {
+        let held = require_unheld(labels, &self.hold);
+        // The group is not saved, so its gate has not started either.
+        let held = held.and_then(|()| match untested {
+            true => Ok(()),
+            false => require_no_wait(labels, &self.wait),
+        });
+        held.err().map(|why| (7, why))
+    }
+}
 
 /// The group that the look chose. `ready` goes on with the admissions behind it.
 pub(super) struct Group<'g, 'a> {
@@ -22,6 +49,8 @@ pub(super) struct Group<'g, 'a> {
     pub(super) reviews: &'g mut ReviewWait,
     pub(super) order: &'g [Admission],
     pub(super) queued: &'g [&'a LandAsk],
+    /// Those of the look. Each read sets those that it judged by.
+    pub(super) listed: &'g mut Listed,
 }
 
 /// What EVT has past the look, each place read once.
@@ -181,12 +210,16 @@ impl Lander {
         self.read_tail(lane, r, s, group, tail).await?;
         // Without a gate no label keeps one from starting.
         let untested = gate_free(group.candidates);
+        // One list for all members. The caller compares it once more before it saves the group.
+        let listed = Listed::of(&self.settings.for_repo(&lane.repo));
+        let relisted = listed != Listed::of(s);
+        group.listed.clone_from(&listed);
         let mut all = Vec::new();
         for i in 0..group.candidates.len() {
             let ask = group.candidates[i].ask;
             let standing = &group.judged(ask)?.standing;
             let (risk_at, heeds) = (standing.risk_at, standing.heeds(7));
-            let waits = standing.waits.clone().filter(|_| !untested);
+            let waits = standing.waits.clone().filter(|_| !untested && !relisted);
             let looked = &group.candidates[i].view;
             let mut found = Reread {
                 view: looked.with_news(&tail.events),
@@ -211,14 +244,14 @@ impl Lander {
                 // No answer of the hub is no evidence: the look fails then.
                 let doc = risk::document(self.hub.as_ref(), &ask.repo, ask.pr).await?;
                 let same = doc.as_ref().is_some_and(|d| Some(d.revision) == risk_at);
-                if found.view.is_some() || !same {
+                if found.view.is_some() || !same || relisted {
                     let view = found.view.as_ref().unwrap_or(looked);
                     match current_labels(ask, &s.full(&ask.repo), view, doc.as_ref()) {
-                        Ok(labels) => why = self.held(ask, &labels, untested).filter(|_| heeds),
+                        Ok(labels) => why = listed.held(&labels, untested).filter(|_| heeds),
                         // Nothing shows that it is not held, as in the look.
                         Err(e) => {
                             let told = told_labels(&view.events, &ask.repo, ask.pr);
-                            let held = told.and_then(|labels| self.held(ask, &labels, untested));
+                            let held = told.and_then(|labels| listed.held(&labels, untested));
                             why = held.filter(|_| heeds).or(Some((1, e)));
                             found.unknown = true;
                         }
@@ -238,17 +271,6 @@ impl Lander {
             all.push(found);
         }
         Ok(all)
-    }
-
-    fn held(&self, ask: &LandAsk, labels: &[String], untested: bool) -> Option<Why> {
-        let settings = self.settings.for_repo(&ask.repo);
-        let held = require_unheld(labels, &settings.hold_labels);
-        // The group is not saved, so its gate has not started either.
-        let held = held.and_then(|()| match untested {
-            true => Ok(()),
-            false => require_no_wait(labels, &settings.wait_labels),
-        });
-        held.err().map(|why| (7, why))
     }
 
     /// Under landing rules a change that lacks a proof and has no gate of its own keeps out all
