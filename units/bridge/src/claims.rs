@@ -7,6 +7,10 @@
 //! which does not run here. Nothing starts in the tree until its claim is settled, as
 //! the round end of the turn runs under another id.
 //!
+//! The listing reads every place of the host, and waits for each that a command of tree has.
+//! Until it has told, a turn that is to start has its own tree alone asked for
+//! ([`Holders`], hgl-ai#8586).
+//!
 //! A run can outlive its role, and goes on writing. A claim is freed only once the locks
 //! of roles show that nothing of the turn is left ([`ended`]). That takes the lock that a
 //! role needs, so it is done only while no turn that can need it is in the tree, nor is
@@ -51,17 +55,116 @@ pub(super) enum Freed {
 }
 
 pub(super) enum Step {
-    /// The users in the first listing, each with the key of its tree.
+    /// The users in the first good listing, each with the key of its tree.
     Listed(Vec<Value>),
     Freed(Claim, Freed),
+    /// Who has the tree that a start asked for.
+    Holder(Ask, Has),
+}
+
+/// None: nobody. The error says why tree did not tell.
+type Has = std::result::Result<Option<Value>, String>;
+
+/// A tree by its key, and a seat that is to start in it: a reader can have one of its own.
+#[derive(Clone, Debug)]
+pub(super) struct Ask {
+    key: String,
+    seat: kit::hub::Seat,
+}
+
+impl Ask {
+    /// Its row in [`Shown`]. It names no turn, so no claim covers it.
+    fn row(&self) -> Claim {
+        Claim {
+            key: self.key.clone(),
+            users: vec![json!({"seat":self.seat})],
+        }
+    }
+
+    /// The seats that write share one answer, and each reader has its own.
+    fn name(&self) -> (String, String) {
+        (self.key.clone(), of(&task(&self.key), &json!(self.seat)))
+    }
+}
+
+/// What starts know of who has their trees while no listing has told. Without a listing to
+/// come, as with no host file, nobody is asked for.
+#[derive(Default)]
+pub(super) struct Holders(Mutex<Option<Asks>>);
+
+#[derive(Default)]
+struct Asks {
+    /// For the next pass of the loop to ask.
+    new: Vec<Ask>,
+    /// Each that was asked for, and whether tree told and that was acted on.
+    asked: BTreeMap<(String, String), bool>,
+}
+
+impl Holders {
+    /// Whether `seat` may start in the tree `key`. If not, the loop asks who has it.
+    pub fn known(&self, key: &str, seat: &kit::hub::Seat) -> bool {
+        let mut asks = self.0.lock().unwrap();
+        let Some(asks) = asks.as_mut() else {
+            return true;
+        };
+        let ask = Ask {
+            key: key.into(),
+            seat: seat.clone(),
+        };
+        let name = ask.name();
+        if let Some(known) = asks.asked.get(&name) {
+            return *known;
+        }
+        asks.asked.insert(name, false);
+        asks.new.push(ask);
+        false
+    }
+
+    fn take(&self) -> Vec<Ask> {
+        let mut asks = self.0.lock().unwrap();
+        asks.as_mut()
+            .map(|a| std::mem::take(&mut a.new))
+            .unwrap_or_default()
+    }
+
+    /// No listing has told yet, so an answer counts.
+    fn asks(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    fn told(&self, ask: &Ask) {
+        if let Some(asks) = self.0.lock().unwrap().as_mut() {
+            asks.asked.insert(ask.name(), true);
+        }
+    }
 }
 
 /// For health: the claims that are held for longer than one try, and why. A tree can have
-/// two, and is named until the last is settled.
+/// two, and is named until the last is settled. So is one of which tree did not tell who
+/// has it ([`Ask::row`]).
 #[derive(Clone, Default)]
 pub(super) struct Shown(Arc<Mutex<Vec<(Claim, String)>>>);
 
 impl Shown {
+    /// What is wrong with `claim`, in place of what was before. It is logged once.
+    fn set(&self, claim: &Claim, wrong: Option<&str>) {
+        let mut shown = self.0.lock().unwrap();
+        let row = shown.iter().position(|(held, _)| held == claim);
+        let before = row.map(|at| shown.swap_remove(at).1);
+        if let Some(why) = wrong {
+            if before.as_deref() != Some(why) {
+                tracing::warn!("nothing starts in {}: {why}", claim.key);
+            }
+            shown.push((claim.clone(), why.to_owned()));
+        }
+    }
+
+    /// Leave out each [`Ask::row`], also of one that is being asked again. A claim names a turn.
+    fn end_asks(&self) {
+        let turn = |(claim, _): &(Claim, String)| claim.users.iter().any(|u| identity(u).is_some());
+        self.0.lock().unwrap().retain(turn);
+    }
+
     pub fn check(&self) -> kit::Check {
         const NAME: &str = "claims";
         let held = self.0.lock().unwrap();
@@ -76,7 +179,7 @@ impl Shown {
             NAME,
             rows.into_iter().collect::<Vec<_>>().join("; "),
             "it is tried again every 30 s; if it stays, look at the processes of that task \
-             and at `hgl-ai tree list --local --json` on the host",
+             and at `hgl-ai tree list --local --no-size --json` on the host",
         )
     }
 }
@@ -95,6 +198,9 @@ pub(super) struct Claims {
     /// Successful frees while the first listing could still name an old holder.
     before_list: Vec<Claim>,
     frees: tokio::task::JoinSet<(Claim, Freed)>,
+    holders: tokio::task::JoinSet<(Ask, Has)>,
+    /// Tree did not tell who has them. Asked again at the next beat.
+    unknown: Vec<Ask>,
     /// By task: its claims are freed one after the other, as each takes the same locks.
     places: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Tried again at the next beat.
@@ -105,10 +211,14 @@ pub(super) struct Claims {
 
 impl Claims {
     pub fn new(
+        bus: &Bus,
         opts: &Options,
         tuning: &tuning::Shown,
         listed: oneshot::Receiver<Vec<Value>>,
     ) -> Self {
+        if opts.file.is_some() {
+            *bus.bound.holders.0.lock().unwrap() = Some(Asks::default());
+        }
         Self {
             tree: Some(ways::tree(opts)),
             locks: locks(),
@@ -147,11 +257,69 @@ impl Claims {
         }
     }
 
+    /// It has told of every tree, so no start asks any longer.
     fn listed(&mut self, bus: &Bus, mut claims: Vec<Claim>) {
-        claims.retain(|claim| !self.before_list.iter().any(|done| done.covers(claim)));
+        *bus.bound.holders.0.lock().unwrap() = None;
+        self.unknown.clear();
+        self.shown.end_asks();
+        self.unsettled(&mut claims);
         self.before_list.clear();
         for claim in claims {
             self.end(bus, claim);
+        }
+    }
+
+    /// What tree said can be older than a free.
+    fn unsettled(&self, claims: &mut Vec<Claim>) {
+        claims.retain(|claim| !self.before_list.iter().any(|done| done.covers(claim)));
+    }
+
+    /// Tree told who has the tree of `ask`, here the claims of it that have ended, or why it
+    /// did not. Then the start waits on: a stale claim would end its turn busy.
+    fn answered(&mut self, bus: &Bus, ask: Ask, has: std::result::Result<Vec<Claim>, String>) {
+        // The listing came first, and what it named can be settled since.
+        if !bus.bound.holders.asks() {
+            return;
+        }
+        match has {
+            Err(why) => {
+                let why = format!("who has it is not known: {why}");
+                self.shown.set(&ask.row(), Some(&why));
+                self.unknown.push(ask);
+            }
+            Ok(mut claims) => {
+                self.unsettled(&mut claims);
+                // Held before the start that waits for it is looked at again.
+                for claim in claims {
+                    self.end(bus, claim);
+                }
+                self.shown.set(&ask.row(), None);
+                bus.bound.holders.told(&ask);
+            }
+        }
+    }
+
+    /// Ask tree for each tree that a start of the last pass needs to know of.
+    pub fn ask_holders(&mut self, bus: &Bus) {
+        self.ask(bus, bus.bound.holders.take());
+    }
+
+    fn ask(&mut self, bus: &Bus, asks: Vec<Ask>) {
+        for ask in asks {
+            let Some(tree) = self.tree.clone() else {
+                return;
+            };
+            let (bus, limit) = (bus.clone(), self.tuning.tuning().tree_limit_s);
+            self.holders.spawn(async move {
+                let clock = bus.hub.clock();
+                let until = clock.now() + chrono::Duration::seconds(limit.into());
+                let said = tokio::select! {
+                    biased;
+                    said = holder(&bus, &*tree, &ask) => said,
+                    () = clock.until(until) => Err(anyhow::anyhow!("no result in {limit} s")),
+                };
+                (ask, said.map_err(|error| format!("{error:#}")))
+            });
         }
     }
 
@@ -182,7 +350,12 @@ impl Claims {
 
     /// The next thing to act on. It can be dropped and asked again.
     pub async fn next(&mut self) -> Result<Step> {
-        let Self { listed, frees, .. } = self;
+        let Self {
+            listed,
+            frees,
+            holders,
+            ..
+        } = self;
         let first = async {
             match listed.as_mut() {
                 Some(rows) => rows.await.ok(),
@@ -193,6 +366,10 @@ impl Claims {
             Some(freed) = frees.join_next() => {
                 let (claim, freed) = freed?;
                 Ok(Step::Freed(claim, freed))
+            }
+            Some(said) = holders.join_next() => {
+                let (ask, has) = said?;
+                Ok(Step::Holder(ask, has))
             }
             rows = first => {
                 *listed = None;
@@ -240,6 +417,8 @@ impl Claims {
 
     /// At a beat: try again what is not settled yet.
     pub fn again(&mut self, bus: &Bus) {
+        let unknown = std::mem::take(&mut self.unknown);
+        self.ask(bus, unknown);
         for claim in std::mem::take(&mut self.waiting) {
             self.free(bus, claim);
         }
@@ -506,6 +685,33 @@ async fn free(
     Ok(Freed::Yes)
 }
 
+/// Who has the tree of `ask`, by the one command that looks at no other place: a free in the
+/// name of a turn that never was. It frees nothing, and tree's refusal names who is there
+/// (cmd.tree.free.v1).
+async fn holder(bus: &Bus, tree: &dyn Adaptor, ask: &Ask) -> Result<Option<Value>> {
+    let turn = format!("{}-nobody-{}", utc_stamp(bus.hub.clock().now()), new_id());
+    let user = json!({"kind":"turn","seat":ask.seat,"turn":turn});
+    let request = json!({"key":ask.key,"user":user});
+    let said = ways::tree_request(bus, tree, "free", &request, |fault| {
+        anyhow::anyhow!("tree free {}", fault.why)
+    })
+    .await?;
+    if said.exit == 0 {
+        return Ok(None);
+    }
+    let code = said.result["code"].as_str().unwrap_or("no code");
+    if code == "bad-request" {
+        // Tree takes no such request, now or later: roles has the last word on the turn.
+        tracing::warn!("who has {} is not known: tree free: {code}", ask.key);
+        return Ok(None);
+    }
+    ensure!(code == "in-use", "tree free failed: {code}");
+    let has = said.result.get("holder").and_then(|has| other(has, &user));
+    Ok(Some(
+        has.context("tree free: in-use, and no other user named")?,
+    ))
+}
+
 /// What the turns of the seat document `value` may have left on `host`, the newest
 /// first: its turn, with the round end alone that runs under an id of its own, each end
 /// that is owed here, and the last ones where a restart cut them. A turn that is there
@@ -548,6 +754,11 @@ fn named(rows: &[Value]) -> Vec<Claim> {
     claims.collect()
 }
 
+/// The same for the answer to `ask`.
+fn has_tree(ask: &Ask, user: Option<Value>) -> Vec<Claim> {
+    named(&[json!({"key":ask.key,"user":user})])
+}
+
 impl Bridge {
     /// Before anything starts: free what the recoveries since the last pass found.
     pub(super) fn free_left(&mut self) {
@@ -581,6 +792,10 @@ impl Bridge {
     pub(super) fn claim_step(&mut self, step: Step) {
         let rows = match step {
             Step::Freed(claim, freed) => return self.claims.settle(claim, freed),
+            Step::Holder(ask, has) => {
+                let has = has.map(|user| self.ended_claims(has_tree(&ask, user)));
+                return self.claims.answered(&self.bus, ask, has);
+            }
             Step::Listed(rows) => rows,
         };
         let claims = self.ended_claims(named(&rows));
@@ -694,6 +909,8 @@ mod tests {
         claims: Claims,
         dir: tempfile::TempDir,
         asked: Arc<Mutex<usize>>,
+        /// Of a listing that waits for another place.
+        listing: Option<oneshot::Sender<Vec<Value>>>,
     }
 
     impl T {
@@ -727,6 +944,7 @@ mod tests {
                 claims,
                 dir,
                 asked,
+                listing: None,
             }
         }
 
@@ -736,6 +954,34 @@ mod tests {
                 panic!("a listing");
             };
             self.claims.settle(claim, freed);
+        }
+
+        /// A start asks who has the tree, as no listing has told yet.
+        fn asks(&mut self) {
+            let (tx, rx) = oneshot::channel();
+            (self.listing, self.claims.listed) = (Some(tx), Some(rx));
+            *self.bus.bound.holders.0.lock().unwrap() = Some(Asks::default());
+            assert!(!self.known());
+            self.claims.ask_holders(&self.bus);
+        }
+
+        /// Whether the start may go on.
+        fn known(&self) -> bool {
+            let seat = serde_json::from_value(user(CUT)["seat"].clone()).unwrap();
+            self.bus.bound.holders.known(KEY, &seat)
+        }
+
+        /// What tree answers to the start, not acted on yet.
+        async fn holder(&mut self) -> (Ask, Has) {
+            let Step::Holder(ask, has) = self.claims.next().await.unwrap() else {
+                panic!("no answer on a holder");
+            };
+            (ask, has)
+        }
+
+        fn answered(&mut self, (ask, has): (Ask, Has)) {
+            let has = has.map(|user| has_tree(&ask, user));
+            self.claims.answered(&self.bus, ask, has);
         }
 
         fn state(&self) -> (usize, usize) {
@@ -975,6 +1221,95 @@ mod tests {
             t.claims.again(&t.bus);
             assert_eq!(t.state(), (2, 0));
             assert!(t.claims.frees.is_empty());
+        }
+        // Nor can the answer to a start that tree gave before the free, whether the listing
+        // or a document named the turn.
+        for listed in [true, false] {
+            let mut t = T::new(vec![has(&user(CUT), KEY), freed(true)]);
+            t.asks();
+            let late = t.holder().await;
+            if listed {
+                t.claims.listed = None;
+                t.claims.listed(&t.bus, vec![claim(&[CUT])]);
+            } else {
+                t.claims.end(&t.bus, claim(&[CUT]));
+            }
+            t.step().await;
+            t.answered(late);
+            assert!(t.known());
+            assert_eq!(t.state(), (2, 0), "{listed}");
+            assert!(t.claims.frees.is_empty());
+        }
+    }
+
+    /// Else its turn can end busy, with its note spent, as a stale claim has the tree.
+    #[tokio::test]
+    async fn a_start_waits_until_tree_tells_who_has_its_tree() {
+        let failed = (1, json!({"code":"tree","error":"private words"}));
+        let busy = in_use("another command holds the place lock");
+        let stale = has(&user(CUT), KEY);
+        let mut t = T::new(vec![failed, busy, stale, freed(true)]);
+        t.asks();
+        for tried in 1..3 {
+            let said = t.holder().await;
+            t.answered(said);
+            assert!(!t.known());
+            assert_eq!(t.state(), (tried, 0));
+            let line = t.claims.shown().check().line();
+            assert!(line.starts_with("warn") && line.contains(KEY), "{line}");
+            assert!(!line.contains("private"), "{line}");
+            // Only a beat asks again.
+            t.claims.ask_holders(&t.bus);
+            assert!(t.claims.holders.is_empty());
+            t.claims.again(&t.bus);
+        }
+        let said = t.holder().await;
+        t.answered(said);
+        // The claim holds the tree before the start is let go.
+        assert!(t.known());
+        assert_eq!(t.state().1, 1);
+        t.step().await;
+        assert_eq!(t.state(), (4, 0));
+        assert!(t.claims.shown().check().line().starts_with("ok"));
+    }
+
+    /// A good listing ends the wait of a start that tree never told, and its warning, also
+    /// while tree is asked again. The warning of a claim stays.
+    #[tokio::test]
+    async fn a_listing_lets_a_start_go_that_tree_did_not_tell() {
+        let busy = || in_use("another command holds the place lock");
+        for retried in [false, true] {
+            let mut t = T::new(vec![busy(), busy()]);
+            t.asks();
+            let said = t.holder().await;
+            t.answered(said);
+            assert!(!t.known());
+            let mut other = claim(&[CUT]);
+            other.key = "host-a=demo=13".into();
+            t.claims.held.push(other.clone());
+            t.claims.settle(other, Freed::Later("locked".into()));
+            let waiting = std::mem::take(&mut t.claims.waiting);
+            if retried {
+                t.claims.again(&t.bus);
+            }
+            t.claims.listed = None;
+            t.claims.listed(&t.bus, vec![]);
+            assert!(t.known());
+            let shows_the_claim_alone = |t: &T| {
+                let line = t.claims.shown().check().line();
+                assert!(line.contains("host-a=demo=13: locked"), "{line}");
+                assert!(!line.contains(KEY), "{line}");
+            };
+            shows_the_claim_alone(&t);
+            if retried {
+                let late = t.holder().await;
+                t.answered(late);
+                shows_the_claim_alone(&t);
+            }
+            t.claims.again(&t.bus);
+            assert!(t.claims.holders.is_empty());
+            t.claims.settle(waiting[0].clone(), Freed::Yes);
+            assert!(t.claims.shown().check().line().starts_with("ok"));
         }
     }
 
