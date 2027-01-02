@@ -605,6 +605,54 @@ mod tests {
         assert_eq!(now, Some((page(&format!("{copy}\n\n{two}")), true)));
     }
 
+    #[test]
+    fn a_fence_that_is_indented_as_code_ends_no_example() {
+        let two = part(2, "Two.");
+        for (open, inner) in [
+            ("~~~md", "    ~~~"),
+            ("```md", "    ```"),
+            ("~~~md", "\t~~~"),
+            ("~~~md", "  \t~~~"),
+            ("   ~~~md", "    ~~~"),
+            ("- One:\n\n  ~~~md", "      ~~~"),
+            ("- One:\n\nText.\n\n  ~~~md", "    ~~~"),
+        ] {
+            let mark = if open.contains('~') { "~~~" } else { "```" };
+            let example = format!("{open}\n{inner}\n{MARKER}\n{mark}");
+            for ends in ["\n", "\r\n"] {
+                let body = page(&example).replace('\n', ends);
+                let (now, _) = write(&mut wrote(1, &page("")), &body, "Two.").unwrap();
+                let expected = page(&format!("{example}\n\n{two}"));
+                assert_eq!(now.replace("\r\n", "\n"), expected);
+                // Without the real marker nothing is changed, the closing lines neither.
+                let body = format!("Closes #12\n\n{example}").replace('\n', ends);
+                assert_eq!(intent().placed(&body, "Two."), None, "{body}");
+                let edited = intent().edited(&json!({"body":body}), Some("Part of #12\n\n"), None);
+                assert!(edited.is_err(), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fence_ends_its_example_as_far_in_as_its_list_allows() {
+        for example in [
+            "~~~md\n   ~~~",
+            "   ~~~md\n~~~",
+            "- One:\n  ~~~md\n  a\n    ~~~",
+            "- One:\n\n  ~~~md\n     ~~~",
+            "10. One:\n\n    ~~~md\n    ~~~",
+            "1. One:\n   - Two:\n\n     ~~~md\n       ~~~",
+            "- 1. One:\n\n     ~~~md\n        ~~~",
+            "-\tOne:\n\n\t~~~md\n\t~~~",
+            // Code by its indent alone, in pairs.
+            "    ~~~\n    ~~~",
+        ] {
+            let now = write(&mut intent(), &page(example), "One.");
+            let expected = page(&format!("{example}\n\n{}", part(1, "One.")));
+            assert_eq!(now, Some((expected, false)), "{example}");
+        }
+    }
+
     const MODEL: &str = "Family claude, model claude-opus-5-6. ";
 
     fn said(headline: Option<&str>, text: &str) -> Option<String> {

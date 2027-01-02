@@ -27,7 +27,34 @@ pub(super) struct Change {
 pub(super) struct Scan<'a> {
     /// The open block's mark, its width and what stands before it.
     fence: Option<(u8, usize, &'a str)>,
+    /// The most columns before the line that ends the block. With more it is code.
+    reach: usize,
+    /// The columns at which the text of each open list item starts, the outer one first.
+    items: Vec<usize>,
     comment: bool,
+}
+
+/// The column at which `line` has its first character after `from` columns.
+fn column(line: &str, from: usize) -> usize {
+    let blank = line.bytes().take_while(|byte| matches!(byte, b' ' | b'\t'));
+    blank.fold(from, |at, byte| match byte {
+        b'\t' => at / 4 * 4 + 4,
+        _ => at + 1,
+    })
+}
+
+/// The characters of the list mark that `text` starts with.
+fn list_mark(text: &str) -> Option<usize> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let mark = text.as_bytes().get(digits)?;
+    let marks = match digits {
+        0 => matches!(mark, b'-' | b'+' | b'*'),
+        1..=9 => matches!(mark, b'.' | b')'),
+        _ => false,
+    };
+    let rest = &text.as_bytes()[digits..];
+    let apart = matches!(rest.get(1), None | Some(b' ' | b'\t'));
+    (marks && apart).then_some(digits + 1)
 }
 
 impl<'a> Scan<'a> {
@@ -45,9 +72,16 @@ impl<'a> Scan<'a> {
                     None => {
                         let indent = &line[..line.len() - line.trim_start().len()];
                         self.fence = Some((mark, len, indent));
+                        let at = column(line, 0);
+                        self.leave(at);
+                        // A fence that is itself too far in still ends at its own indent.
+                        self.reach = at.max(self.items.last().unwrap_or(&0) + 3);
                     }
                     Some((open, width, _))
-                        if open == mark && len >= width && trimmed.len() == len =>
+                        if open == mark
+                            && len >= width
+                            && trimmed.len() == len
+                            && column(line, 0) <= self.reach =>
                     {
                         self.fence = None;
                     }
@@ -67,7 +101,36 @@ impl<'a> Scan<'a> {
             }
             return false;
         }
+        self.list(line);
         true
+    }
+
+    /// Text at this column ends the list items whose own text starts further in.
+    fn leave(&mut self, at: usize) {
+        self.items.retain(|&item| item <= at);
+    }
+
+    /// Follows the list items through a line of text.
+    fn list(&mut self, line: &str) {
+        let mut text = line.trim();
+        if text.is_empty() {
+            return;
+        }
+        let mut at = column(line, 0);
+        self.leave(at);
+        while let Some(mark) = list_mark(text) {
+            let rest = &text[mark..];
+            at += mark;
+            let next = column(rest, at);
+            text = rest.trim_start();
+            // Five columns or more are one and code.
+            if text.is_empty() || next > at + 4 {
+                self.items.push(at + 1);
+                return;
+            }
+            at = next;
+            self.items.push(at);
+        }
     }
 
     /// Whether the next line stands in a code block.
