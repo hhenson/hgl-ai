@@ -951,22 +951,34 @@ impl PolicyDoc {
             .await
             .map_err(|_| "rules unavailable")?
             .ok_or("no rules")?;
-        Self::verified(hub, &current).await
+        Self::verified(hub, &current)
+            .await
+            .map_err(|e| format!("{e:#}"))
     }
 
-    pub(crate) async fn verified(hub: &dyn Hub, current: &Doc) -> Result<Self, String> {
+    pub(crate) async fn verified(hub: &dyn Hub, current: &Doc) -> anyhow::Result<Self> {
         let kept = Self::revision_doc(hub, current.revision).await?;
         Ok(Self::retained(current, kept.as_ref()))
     }
 
-    async fn revision_doc(hub: &dyn Hub, revision: Revision) -> Result<Option<Doc>, String> {
+    async fn revision_doc(hub: &dyn Hub, revision: Revision) -> anyhow::Result<Option<Doc>> {
+        use anyhow::Context;
         hub.doc_get_at(Self::RULES, revision)
             .await
-            .map_err(|e| format!("{} revision {}: {e}", Self::RULES, revision.0))
+            .with_context(|| format!("{} revision {}", Self::RULES, revision.0))
     }
 
     /// The rules as they were at this revision, if the hub still gives them.
     pub async fn read_at(hub: &dyn Hub, revision: Revision) -> Result<Option<Self>, String> {
+        Self::read_at_hub(hub, revision)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) async fn read_at_hub(
+        hub: &dyn Hub,
+        revision: Revision,
+    ) -> anyhow::Result<Option<Self>> {
         let kept = Self::revision_doc(hub, revision).await?;
         Ok(kept.map(|doc| Self::retained(&doc, Some(&doc))))
     }

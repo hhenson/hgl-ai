@@ -1045,7 +1045,14 @@ pub(crate) fn shares_dir(home: &Path, role: Role) -> Result<Option<PathBuf>> {
 
 /// Doctor's row for the shared `cap-shares` directory of a dedicated Mac.
 pub(crate) fn shares_row(host: &Host) -> Check {
+    shares_row_for(host, unsafe { libc::getegid() })
+}
+
+fn shares_row_for(host: &Host, gid: u32) -> Check {
     let name = "cap shares";
+    if !matches!(host.role, Role::Build | Role::Seat) {
+        return Check::ok(name, "not used on this role");
+    }
     let fix = "run the Mac bootstrap or install mac-pairs as root";
     let path = match shares_dir(&host.home, host.role) {
         Ok(Some(path)) => path,
@@ -1062,10 +1069,13 @@ pub(crate) fn shares_row(host: &Host) -> Check {
         }
     };
     let mode = meta.mode() & 0o7777;
-    let found = Found::new(&meta).folder().owner(host.root.uid).also(
+    let mut found = Found::new(&meta).folder().owner(host.root.uid).also(
         matches!(mode, 0o1770 | 0o1777),
         format!("its mode is {mode:04o}, not 1770 or 1777"),
     );
+    if mode == 0o1770 {
+        found = found.group(gid);
+    }
     match found.accept("unsafe cap shares", &path) {
         Ok(()) => Check::ok(name, format!("{} ({mode:04o})", path.display())),
         Err(e) => Check::fail(name, format!("{e:#}"), fix),
@@ -2686,17 +2696,34 @@ mod tests {
         assert_eq!(shares_row(&host).level, Level::Fail);
         fs::remove_file(&path)?;
 
-        // Sticky 1770 and 1777 pass; non-sticky 0770 fails.
+        // Sticky 1770 and 1777 pass; wrong group on 1770 and non-sticky 0770 fail.
         fs::create_dir(&path)?;
+        let dir_gid = path.metadata()?.gid();
+        let other_gid = dir_gid.wrapping_add(1);
         for mode in [0o1770, 0o1777] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-            let row = shares_row(&host);
+            let row = shares_row_for(&host, dir_gid);
             assert_eq!(row.level, Level::Ok, "{mode:04o}: {row:?}");
         }
+        // Mode 1777 accepts any group, while 1770 requires the caller's GID.
+        assert_eq!(shares_row_for(&host, other_gid).level, Level::Ok);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o1770))?;
+        let row = shares_row_for(&host, other_gid);
+        assert_eq!(row.level, Level::Fail);
+        assert!(row.detail.contains("its group is GID"), "{}", row.detail);
+
         fs::set_permissions(&path, fs::Permissions::from_mode(0o770))?;
-        let row = shares_row(&host);
+        let row = shares_row_for(&host, dir_gid);
         assert_eq!(row.level, Level::Fail);
         assert!(row.detail.contains("not 1770 or 1777"), "{}", row.detail);
+
+        // Single-user Mac checks cap-shares in single_user::Login::layout (0700), not here.
+        let single = Home::new(SINGLE_DIRS)?;
+        let single_host = single.open()?;
+        assert_eq!(single_host.role, Role::Single);
+        let row = shares_row(&single_host);
+        assert_eq!(row.level, Level::Ok);
+        assert_eq!(row.detail, "not used on this role");
         Ok(())
     }
 }

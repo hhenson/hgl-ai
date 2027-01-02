@@ -438,7 +438,7 @@ gives the files.
 
 | Read | Who refuses it |
 | --- | --- |
-| A document | The hub, by bucket and by the contract's keys. The names of a bucket's keys are not hidden from a unit that reads some of them. |
+| A document | The hub, by bucket and by the contract's keys. Common per-unit document contracts map across every unit's bucket: `alive.v1` to `doc.*.alive.>`, `work-pass.v1` to `doc.*.pass.>`, and `wait.v1` to `doc.*.wait.>`. The names of a bucket's keys are not hidden from a unit that reads some of them. |
 | A note | The hub: all notes, for a unit that consumes one or `envelope.v1`, or none. |
 | An event | The kit's client, by the marks that the hub has on the unit's key. The hub gives each unit with a `unit.toml` the whole stream: JetStream checks no right against the filters of a consumer with several, nor against the subject behind a sequence. So a client that is not the kit's can read every event. |
 

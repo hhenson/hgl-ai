@@ -1030,7 +1030,11 @@ async fn a_signoff_request_is_recovered_before_its_answer_is_judged() {
     impl Notes for Unheard {
         async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
             Inbox.send(hub, seat, note).await?;
-            anyhow::bail!("the reply was lost")
+            Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: "the reply was lost".into(),
+            }
+            .into())
         }
     }
     let (p, unit, ctx, m) = signoff_requested().await;

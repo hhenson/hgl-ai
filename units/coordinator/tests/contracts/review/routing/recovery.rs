@@ -276,7 +276,11 @@ impl Notes for LostReviewAck {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
         assert_eq!(note.kind, "note.review");
         Inbox.send(hub, seat, note).await?;
-        anyhow::bail!("lost review acknowledgement")
+        Err(hgl_ai_kit::HubError::Unreachable {
+            url: "memory".into(),
+            reason: "lost review acknowledgement".into(),
+        }
+        .into())
     }
 }
 

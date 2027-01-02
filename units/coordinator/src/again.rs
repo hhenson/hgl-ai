@@ -131,6 +131,10 @@ struct Wait {
     repeated: bool,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Ask {
     #[serde(flatten)]
@@ -160,12 +164,23 @@ struct Ask {
     /// The host whose bridge gave no answer. New picks pass it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    /// Consecutive failed route tries for a non-hub error.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    fault_tries: u32,
+    /// The route fault has reached `step_tries`, so its wait record carries `Alarm`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fault_alarm: bool,
 }
 
 impl Ask {
+    /// It waits for a failed route to be tried again.
+    fn fault(&self) -> bool {
+        self.fault_tries > 0
+    }
+
     /// It waits for a seat document that can be read, and for no answer.
     fn unread(&self) -> bool {
-        self.step_after.is_none() && !self.unanswered && self.reason.is_some()
+        self.step_after.is_none() && !self.unanswered && !self.fault() && self.reason.is_some()
     }
 }
 
@@ -249,6 +264,8 @@ impl Asks {
             waits,
             reason: None,
             host: None,
+            fault_tries: 0,
+            fault_alarm: false,
         };
         match old {
             Some(i) => {
@@ -281,7 +298,9 @@ impl Asks {
                 a.at.timestamp_millis(),
                 crate::review::scope(&a.task)
             );
-            let why = if a.unread() {
+            let why = if a.fault() {
+                "a route of the task failed, so the task is tried again"
+            } else if a.unread() {
                 "a seat document of the task could not be read, so the task is tried again"
             } else {
                 list.why
@@ -430,6 +449,45 @@ pub(crate) async fn unread(
     .await
 }
 
+/// A task whose route failed with a non-hub error, with the one-line text for
+/// its wait record and health check. Counts consecutive tries and switches to
+/// `Alarm` once `step_tries` tries have failed.
+pub(crate) async fn fault(
+    hub: &dyn Hub,
+    task: &Task,
+    trigger: u64,
+    at: Time,
+    reason: &str,
+    step_tries: usize,
+) -> Result<bool> {
+    let now = hub.clock().now();
+    update(&BIND, hub, |asks| {
+        let previous = asks
+            .asks
+            .iter()
+            .find(|a| a.task == *task)
+            .map_or(0, |a| a.fault_tries);
+        let tries = previous.saturating_add(1);
+        if let Some(ask) = asks.set(task, trigger, &[Later::Record(at)], now, None) {
+            if previous == 0 {
+                ask.since = now;
+            }
+            ask.reason = Some(reason.to_owned());
+            ask.fault_tries = tries;
+            ask.fault_alarm = tries as usize >= step_tries;
+        }
+    })
+    .await
+}
+
+/// Remove a route fault entry for `task` once a route succeeds.
+pub(crate) async fn clear_fault(hub: &dyn Hub, task: &Task) -> Result<bool> {
+    update(&BIND, hub, |asks| {
+        asks.asks.retain(|a| !(a.task == *task && a.fault()));
+    })
+    .await
+}
+
 /// A listed bind has its outcome. Its entry stays for one wake, which offers
 /// the room to the tasks that were refused for the host. The others that wait
 /// for the host are due as well. Returns each task whose entry changed.
@@ -507,6 +565,8 @@ pub(crate) struct Retry {
     pub reason: Option<String>,
     pub host: Option<String>,
     pub unread: bool,
+    pub fault: bool,
+    pub alarm: bool,
     pub not_run: bool,
     pub unanswered: bool,
     pub failing: bool,
@@ -542,6 +602,7 @@ impl RetryLists {
             };
             for ask in asks.asks {
                 let unread = ask.unread();
+                let fault = ask.fault();
                 entries.entry(ask.task).or_default().push(Retry {
                     kind,
                     since: ask.since,
@@ -549,6 +610,8 @@ impl RetryLists {
                     reason: ask.reason,
                     host: ask.host,
                     unread,
+                    fault,
+                    alarm: ask.fault_alarm,
                     not_run: ask.not_run,
                     unanswered: ask.unanswered,
                     failing: ask.failing,
@@ -558,16 +621,23 @@ impl RetryLists {
         Ok(Self { entries })
     }
 
-    /// Earliest future retry entry for `task`, if any.
+    /// Earliest future retry entry for `task`, if any. A route fault entry takes
+    /// precedence so another retry list cannot mask it.
     pub(crate) fn for_task(&self, task: &Task, now: Time) -> Option<Retry> {
         use chrono::SubsecRound;
         self.entries
             .get(task)?
             .iter()
             .filter(|r| r.at.trunc_subsecs(0) > now)
-            .min_by_key(|r| r.at)
+            .min_by_key(|r| (!r.fault, r.at))
             .cloned()
     }
+}
+
+/// Whether the list has an entry of this task, and whether it is a route fault.
+pub(crate) async fn listed(list: &List, hub: &dyn Hub, task: &Task) -> Result<Option<bool>> {
+    let (asks, _) = Asks::read(list, hub).await?;
+    Ok(asks.asks.iter().find(|a| a.task == *task).map(Ask::fault))
 }
 
 /// Whether the list has an entry of this task.
@@ -722,6 +792,9 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
     } else if let Some(found) = first(|a| a.unread()) {
         fix = "put the named seat document right";
         ("a seat document cannot be read", found)
+    } else if let Some(found) = first(|a| a.fault()) {
+        fix = "check the route error and the hub";
+        ("a route failed", found)
     } else {
         return Check::ok(list.check, format!("{} to try again", asks.len()));
     };
@@ -863,4 +936,68 @@ async fn a_replacement_starts_its_own_wait_even_with_the_same_cause() {
             clock.advance(retry);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn route_fault_tracks_tries_switches_to_alarm_and_clears() {
+    use hgl_ai_kit::Level;
+    let (bus, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = bus.connect("coordinator");
+    let task = Task {
+        repo: "demo".into(),
+        issue: 7,
+    };
+    let retry = chrono::Duration::seconds(300);
+    let first_since = hub.clock().now();
+
+    // Another retry list with an earlier due time must not mask a route fault.
+    set(
+        &LAND,
+        &hub,
+        &task,
+        1,
+        Some(Later::Record(
+            hub.clock().now() + chrono::Duration::seconds(60),
+        )),
+    )
+    .await
+    .unwrap();
+
+    for (try_num, expect_alarm) in [(1, false), (2, false), (3, true)] {
+        let due = hub.clock().now() + retry;
+        assert!(
+            fault(&hub, &task, try_num, due, "land reply id mismatch", 3)
+                .await
+                .unwrap()
+        );
+        let lists = RetryLists::read(&hub).await.unwrap();
+        let entry = lists.for_task(&task, hub.clock().now()).unwrap();
+        assert_eq!(entry.kind, RetryKind::Bind);
+        assert!(entry.fault);
+        assert!(!entry.unread);
+        assert_eq!(entry.alarm, expect_alarm, "try {try_num}");
+        assert_eq!(entry.since, first_since);
+        assert_eq!(entry.at, due);
+        assert_eq!(entry.reason.as_deref(), Some("land reply id mismatch"));
+        assert_eq!(listed(&BIND, &hub, &task).await.unwrap(), Some(true));
+        let health = check(&BIND, &hub).await;
+        assert_eq!(health.level, Level::Warn);
+        assert!(
+            health.detail.contains("a route failed"),
+            "{}",
+            health.detail
+        );
+        assert!(
+            health.detail.contains("demo#7: land reply id mismatch"),
+            "{}",
+            health.detail
+        );
+        clock.advance(retry);
+    }
+
+    assert!(clear_fault(&hub, &task).await.unwrap());
+    assert!(!clear_fault(&hub, &task).await.unwrap());
+    assert_eq!(listed(&BIND, &hub, &task).await.unwrap(), None);
+    assert_eq!(check(&BIND, &hub).await.level, Level::Ok);
 }

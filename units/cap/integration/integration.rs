@@ -5204,3 +5204,113 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
     assert!(missing.stdout.is_empty());
     assert!(err(&missing).contains("command not found"));
 }
+
+#[test]
+fn grant_read_opens_only_the_named_regular_files_and_refuses_unsafe_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let login = root.join("login");
+    let work = root.join("work");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let token_a = login.join("token-a");
+    let token_b = login.join("token-b");
+    let sibling = login.join("sibling");
+    let missing = login.join("absent");
+    std::fs::write(&token_a, "alpha").unwrap();
+    std::fs::write(&token_b, "beta").unwrap();
+    std::fs::write(&sibling, "secret").unwrap();
+    let [a_s, b_s, sib_s, miss_s, login_s, work_s] =
+        [&token_a, &token_b, &sibling, &missing, &login, &work].map(|p| p.to_str().unwrap());
+
+    // Repeatable --grant-read works alone (selecting the seat sandbox) and across profiles,
+    // skips missing files, and exposes neither writes nor siblings nor directory listings.
+    for profile in [
+        vec![],
+        vec!["--profile", "seat"],
+        vec!["--profile", "build"],
+        vec!["--profile", "source"],
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(&profile);
+        args.extend([
+            "--grant-read",
+            a_s,
+            "--grant-read",
+            miss_s,
+            "--grant-read",
+            b_s,
+            "--",
+            "sh",
+            "-ec",
+            r#"cat "$1" "$2"
+            if (echo no > "$1") 2>/dev/null; then exit 11; fi
+            if rm "$1" 2>/dev/null; then exit 12; fi
+            if cat "$3" 2>/dev/null; then exit 13; fi
+            if ls "$4" >/dev/null 2>&1; then exit 14; fi"#,
+            "sh",
+            a_s,
+            b_s,
+            sib_s,
+            login_s,
+        ]);
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let ran = checked_sandbox_run(&args, &out);
+        if ran {
+            assert_eq!(out.stdout, b"alphabeta", "{profile:?}");
+        }
+    }
+
+    // Refusals fail before exec with exit 1 and no command output.
+    let link_file = login.join("link");
+    std::os::unix::fs::symlink(&token_a, &link_file).unwrap();
+    let link_dir = root.join("link-dir");
+    std::os::unix::fs::symlink(&login, &link_dir).unwrap();
+    let hard_link = login.join("hard-link");
+    std::fs::hard_link(&sibling, &hard_link).unwrap();
+    let in_work = work.join("key");
+    std::fs::write(&in_work, "writable").unwrap();
+    let link_dir_token = link_dir.join("token-a");
+
+    let assert_refused = |grant: &str, expected: Option<&str>| {
+        let args = [
+            "1G",
+            "--profile",
+            "seat",
+            "--writable",
+            work_s,
+            "--grant-read",
+            grant,
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{grant}");
+        assert!(out.stdout.is_empty(), "{grant}");
+        if let Some(expected) = expected {
+            assert_eq!(
+                record["error"],
+                format!("hgl-ai cap: {expected}"),
+                "{grant}"
+            );
+        }
+    };
+
+    assert_refused("login/token-a", None);
+    assert_refused(
+        in_work.to_str().unwrap(),
+        Some("a granted file is inside a writable one"),
+    );
+    assert_refused(link_file.to_str().unwrap(), None);
+    assert_refused(link_dir_token.to_str().unwrap(), None);
+    assert_refused(login_s, None);
+    assert_refused(hard_link.to_str().unwrap(), None);
+    if rustix::process::geteuid().as_raw() != 0
+        && let Ok(hosts) = std::path::Path::new("/etc/hosts").canonicalize()
+        && hosts.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        assert_refused(hosts.to_str().unwrap(), None);
+    }
+}

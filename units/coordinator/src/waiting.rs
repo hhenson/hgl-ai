@@ -63,7 +63,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
         issue: row.task.issue,
     };
     if let Some(retry) = lists.retry.as_ref().filter(|r| r.at.trunc_subsecs(0) > now) {
-        let (on, owed_by, default_says) = match retry.kind {
+        let (on, owed_by, default_says, then) = match retry.kind {
             RetryKind::Land => {
                 let default_says = if retry.not_run {
                     "The gate was not run; retrying the land ask."
@@ -74,7 +74,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                 } else {
                     "Retrying the land ask."
                 };
-                ("landing", unit("lander", None), default_says)
+                ("landing", unit("lander", None), default_says, Then::Retry)
             }
             RetryKind::Step => {
                 let owed = if retry.unanswered || retry.host.is_some() {
@@ -82,8 +82,18 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                 } else {
                     unit(UNIT, None)
                 };
-                ("step", owed, "Retrying an open step.")
+                ("step", owed, "Retrying an open step.", Then::Retry)
             }
+            RetryKind::Bind if retry.fault => (
+                "fault",
+                Debtor::Operator,
+                "A route of the task failed.",
+                if retry.alarm {
+                    Then::Alarm
+                } else {
+                    Then::Retry
+                },
+            ),
             RetryKind::Bind => {
                 let (owed, default_says) = if retry.unread {
                     (
@@ -96,12 +106,13 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
                         "Retrying an unanswered bind.",
                     )
                 };
-                ("bind", owed, default_says)
+                ("bind", owed, default_says, Then::Retry)
             }
             RetryKind::Run => (
                 "run",
                 unit(UNIT, None),
                 "Retrying a worker build, test run, or turn that was not run.",
+                Then::Retry,
             ),
         };
         let says = retry
@@ -116,7 +127,7 @@ pub(crate) fn of(row: &Row, lists: &Lists, limits: &Limits, now: Time) -> Option
             owed_by,
             since: retry.since,
             until: retry.at,
-            then: Then::Retry,
+            then,
             tries: 0,
             way: None,
         });
@@ -398,6 +409,8 @@ mod tests {
             reason: Some("bridge silent".into()),
             host: Some("host-a".into()),
             unread: false,
+            fault: false,
+            alarm: false,
             not_run: false,
             unanswered: true,
             failing: false,
@@ -430,6 +443,8 @@ mod tests {
                 reason: None,
                 host: None,
                 unread: false,
+                fault: false,
+                alarm: false,
                 not_run: false,
                 unanswered: true,
                 failing: false,
@@ -520,5 +535,40 @@ mod tests {
         };
         let value = serde_json::to_value(&wait).unwrap();
         hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+    }
+
+    #[test]
+    fn route_fault_wait_is_operator_owned_and_switches_to_alarm() {
+        let t = now();
+        let limits = Limits::default();
+        let row = Row::new(&task());
+        for (alarm, want) in [(false, Then::Retry), (true, Then::Alarm)] {
+            let lists = Lists {
+                retry: Some(Retry {
+                    kind: RetryKind::Bind,
+                    since: t - Duration::seconds(60),
+                    at: t + Duration::seconds(300),
+                    reason: Some("land reply id mismatch\nextra line".into()),
+                    host: None,
+                    unread: false,
+                    fault: true,
+                    alarm,
+                    not_run: false,
+                    unanswered: false,
+                    failing: false,
+                }),
+                declared: None,
+            };
+            let w = of(&row, &lists, &limits, t).unwrap();
+            assert_eq!(w.on, "fault");
+            assert_eq!(w.owed_by, Debtor::Operator);
+            assert_eq!(w.then, want);
+            assert_eq!(w.since, t - Duration::seconds(60));
+            assert_eq!(w.until, t + Duration::seconds(300));
+            assert!(!w.says.contains('\n'));
+            assert!(w.says.contains("land reply id mismatch"));
+            let value = serde_json::to_value(&w).unwrap();
+            hgl_ai_kit::contract::read::<Wait>(&value).unwrap();
+        }
     }
 }

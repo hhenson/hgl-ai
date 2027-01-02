@@ -191,9 +191,18 @@ shares_expect() {
 
 known_shares() {
     shares_expect
-    [ -d "$shares" ] && [ ! -L "$shares" ] &&
-        [ "$(stat -f '%u %g %Lp' "$shares")" = "0 $shares_gid $shares_mode" ] ||
-        fail "$shares is no cap shares directory of root with group $shares_gid and mode $shares_mode"
+    [ -d "$shares" ] && [ ! -L "$shares" ] ||
+        fail "$shares is no cap shares directory"
+    actual=$(stat -f '%u %g %Lp' "$shares")
+    if [ -z "$build" ]; then
+        case "$actual" in
+            "0 $seat_gid 1770"|"0 0 1777") ;;
+            *) fail "$shares is no cap shares directory of root with group $seat_gid mode 1770 or group 0 mode 1777" ;;
+        esac
+    else
+        [ "$actual" = "0 $shares_gid $shares_mode" ] ||
+            fail "$shares is no cap shares directory of root with group $shares_gid and mode $shares_mode"
+    fi
     no_acl "$shares"
 }
 

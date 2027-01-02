@@ -1211,5 +1211,27 @@ fi
             "0"
         );
         split.call(&["check"]).unwrap();
+
+        // A seat-only plan (no build role) accepts an existing 0:0 1777 directory created by
+        // bootstrap.sh for distinct role GIDs, while still refusing wrong group/mode combinations.
+        let seat_only = Mac::new();
+        let seat_shares = seat_only.root.join("cap-shares");
+        fs::create_dir(&seat_shares).unwrap();
+        fs::set_permissions(&seat_shares, fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::write(seat_only.root.join("state/shares-gid"), "0").unwrap();
+        seat_only.call(&["check"]).unwrap();
+        seat_only.run().unwrap();
+        seat_only.call(&["back"]).unwrap();
+        assert!(seat_shares.is_dir());
+        assert_eq!(seat_shares.metadata().unwrap().mode() & 0o7777, 0o1777);
+
+        // Wrong group for 1777 or wrong group for 1770 is still refused on a seat-only plan.
+        fs::write(seat_only.root.join("state/shares-gid"), "20").unwrap();
+        let e = seat_only.call(&["check"]).unwrap_err().to_string();
+        assert!(e.contains("cap shares directory"), "{e}");
+        fs::set_permissions(&seat_shares, fs::Permissions::from_mode(0o1770)).unwrap();
+        fs::write(seat_only.root.join("state/shares-gid"), "99").unwrap();
+        let e = seat_only.call(&["check"]).unwrap_err().to_string();
+        assert!(e.contains("cap shares directory"), "{e}");
     }
 }

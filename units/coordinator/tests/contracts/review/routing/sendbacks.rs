@@ -419,10 +419,20 @@ impl Notes for Lost {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
         let lost = note.kind == self.kind;
         if lost && !self.written {
-            anyhow::bail!("inbox unavailable");
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: "inbox unavailable".into(),
+            }
+            .into());
         }
         let seq = Inbox.send(hub, seat, note).await?;
-        anyhow::ensure!(!lost, "lost acknowledgement");
+        if lost {
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost acknowledgement".into(),
+            }
+            .into());
+        }
         Ok(seq)
     }
 }
@@ -1303,7 +1313,11 @@ async fn a_refused_takeover_is_tried_again_or_told() {
             let reply = Reply::refused(why).body(&bind.env.id);
             bridge.answer(&bind, reply).await.unwrap();
         });
-        assert_eq!(matches!(first, Handled::Stuck(_)), tries_again, "{first:?}");
+        assert_eq!(first, Handled::Done, "{why}");
+        let fault = crate::waiting::wait_of(&ctx, "demo", 12)
+            .await
+            .is_some_and(|w| w.on == "fault");
+        assert_eq!(fault, tries_again, "{why}");
         assert!(all(&p, "note.sendback").is_empty());
         let told = || {
             let mut said = decisions(&p, "escalate");
