@@ -13,6 +13,7 @@ macro_rules! report {
 }
 
 mod access;
+mod applications;
 mod change;
 mod client;
 mod components;

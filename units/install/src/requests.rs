@@ -28,7 +28,7 @@ fn owned(c: &Info, unit: &str, suffix: &str, filter: &str) -> bool {
         && cfg.filter_subjects.is_empty()
         && cfg.deliver_subject.is_none()
         && cfg.ack_policy == AckPolicy::Explicit
-        && cfg.ack_wait == ACK_WAIT
+        && (std::time::Duration::from_secs(90)..=ACK_WAIT).contains(&cfg.ack_wait)
         && cfg.max_deliver == -1
 }
 

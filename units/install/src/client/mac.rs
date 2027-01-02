@@ -63,7 +63,9 @@ pub(super) fn adopt(root: &File, home: &Path, queues: Queues) -> Result<Role> {
         }
         return Ok(Role::Single);
     }
-    match (any(&SEAT)?, any(&BUILD)?) {
+    let seat = any(&SEAT)?;
+    let build = any(&BUILD)? || !seat && any(&["cargo", "toolchain"])?;
+    match (seat, build) {
         (true, true) => anyhow::bail!("this home has directories of both the seat and build roles"),
         (false, true) => {
             for name in PRIVATE {
@@ -1717,6 +1719,30 @@ mod tests {
         fs::remove_file(queue.join("ready"))?;
         std::os::unix::fs::symlink("/dev/null", queue.join("ready"))?;
         assert!(build.open().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_each_missing_worker_queue() -> Result<()> {
+        let home = Home::new(BUILD_DIRS)?;
+        for job in WORKERS {
+            fs::remove_dir(home.path.join(format!("queue-{job}")))?;
+        }
+        let host = Host::to_diagnose(home.path.clone(), true)?;
+        assert_eq!(host.role, Role::Build);
+        let (rows, _) = crate::doctor::run(&host).await?;
+        let queues: Vec<_> = rows
+            .iter()
+            .filter(|row| row.name.ends_with(" queue"))
+            .collect();
+        assert_eq!(
+            queues
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["builder queue", "tester queue"]
+        );
+        assert!(queues.iter().all(|row| row.level == Level::Fail));
         Ok(())
     }
 
