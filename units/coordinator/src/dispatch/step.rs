@@ -595,19 +595,28 @@ impl Handling<'_> {
                 }
                 Err(e) if !e.is::<Unanswered>() => {
                     let reason = single_line(&e.to_string(), tuning.step_reason_bytes);
-                    return again::failed_step(hub, task, rev, trigger, self.step_due(hub), reason)
-                        .await;
+                    if again::failed_step(hub, task, rev, trigger, self.step_due(hub), reason)
+                        .await?
+                    {
+                        self.sync_wait(hub, task).await?;
+                    }
+                    return Ok(());
                 }
                 Err(_) => {
                     let later = Later::Unanswered(self.step_due(hub));
-                    return again::step(hub, task, rev, trigger, Some(later)).await;
+                    if again::step(hub, task, rev, trigger, Some(later)).await? {
+                        self.sync_wait(hub, task).await?;
+                    }
+                    return Ok(());
                 }
             },
             Some(rev) if again::lists(&STEP, hub, task).await? => {
                 // A stop between listing and saving can leave just the timer.
                 // Fence that save before removing its entry.
                 let saved = j.save(hub, Some(rev)).await?;
-                again::step(hub, task, saved, trigger, None).await?;
+                if again::step(hub, task, saved, trigger, None).await? {
+                    self.sync_wait(hub, task).await?;
+                }
             }
             _ => (),
         }
@@ -1042,8 +1051,11 @@ impl Handling<'_> {
         *rev = j.save(hub, Some(*rev)).await?;
         j.row.renew_wait(hub).await?;
         let task = &j.row.task;
-        again::step(hub, task, *rev, 0, None).await?;
+        let changed = again::step(hub, task, *rev, 0, None).await?;
         self.bind_over(hub, task).await?;
+        if changed {
+            self.sync_wait(hub, task).await?;
+        }
         Ok(Ok(()))
     }
 
@@ -1060,7 +1072,9 @@ impl Handling<'_> {
         // Listed before anything goes out, so that no stop leaves it open for good.
         let tail = hub.events_tail().await?.seq;
         let later = Later::Record(self.step_due(hub));
-        again::step(hub, &j.row.task, rev, tail, Some(later)).await?;
+        if again::step(hub, &j.row.task, rev, tail, Some(later)).await? {
+            self.reading.invalidate_retries();
+        }
         let rev = j.save(hub, Some(rev)).await?;
         let (outcome, _) = self.carry_out(hub, &mut j, rev, false, None).await?;
         Ok(match outcome {
@@ -1146,8 +1160,11 @@ impl Handling<'_> {
         // An earlier publication could be consumed with the bind still open.
         // Keep the timer until the saved refusal's wake is out.
         j.row.renew_wait(hub).await?;
-        again::step(hub, &j.row.task, rev, 0, None).await?;
+        let changed = again::step(hub, &j.row.task, rev, 0, None).await?;
         self.bind_over(hub, &j.row.task).await?;
+        if changed {
+            self.sync_wait(hub, &j.row.task).await?;
+        }
         Ok((outcome, rev))
     }
 

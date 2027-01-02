@@ -328,6 +328,9 @@ struct Current {
     began: Option<u64>,
     /// The pool's revision, as this message read or saved it last.
     pool: Option<Revision>,
+    /// Last rules document seen in this message, preserved across `end()` so
+    /// wait-record writes after a bind do not re-read `doc.rules.rules`.
+    last_rules: Option<Arc<RulesAt>>,
     once: Arc<Once>,
 }
 
@@ -338,6 +341,7 @@ impl Default for Current {
             step: 0,
             began: None,
             pool: None,
+            last_rules: None,
             once: Default::default(),
         }
     }
@@ -362,6 +366,10 @@ struct Once {
     served: OnceCell<BTreeMap<String, allowance::Offered>>,
     /// The policy of the newest rules that a pick went by.
     review_policy: Mutex<Option<Arc<PolicyDoc>>>,
+    /// Cached snapshot of the four retry lists, invalidated when any list is written.
+    retries: Mutex<Option<Arc<again::RetryLists>>>,
+    /// Tasks whose wait record was already cleared in this reading.
+    cleared_waits: Mutex<BTreeSet<Task>>,
 }
 
 /// The text of an issue and the edit that it stands at, from one read.
@@ -651,14 +659,68 @@ impl Reading {
     /// The rules for this reading if published, read once per reading and parsed
     /// once per revision. Does not advance `began`, which tracks when the seats
     /// and questions snapshot was read relative to `Journal::load`.
-    pub(super) async fn rules_opt(&self, hub: &dyn Hub) -> Result<Option<Arc<RulesAt>>> {
+    pub(crate) async fn rules_opt(&self, hub: &dyn Hub) -> Result<Option<Arc<RulesAt>>> {
         let once = lock(&self.state).once.clone();
         if let Some(read) = lock(&once.rules).clone() {
             return Ok(read);
         }
         let read = self.kept.rules(hub).await?;
+        if let Some(rules) = &read {
+            lock(&self.state).last_rules = Some(rules.clone());
+        }
         *lock(&once.rules) = Some(read.clone());
         Ok(read)
+    }
+
+    /// Rules for deriving wait limits without forcing an extra hub read after
+    /// `end()` in the same message.
+    pub(crate) async fn rules_for_wait(&self, hub: &dyn Hub) -> Option<Arc<RulesAt>> {
+        if let Some(rules) = lock(&self.state).last_rules.clone() {
+            return Some(rules);
+        }
+        self.rules_opt(hub).await.ok().flatten()
+    }
+
+    /// Earliest future retry entry for `task`, reading the four retry lists at
+    /// most once per reading (until invalidated).
+    pub(crate) async fn retry_for(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        now: Time,
+    ) -> Result<Option<again::Retry>> {
+        let once = lock(&self.state).once.clone();
+        let cached = lock(&once.retries).clone();
+        let lists = match cached {
+            Some(lists) => lists,
+            None => {
+                let lists = Arc::new(again::RetryLists::read(hub).await?);
+                *lock(&once.retries) = Some(lists.clone());
+                lists
+            }
+        };
+        Ok(lists.for_task(task, now))
+    }
+
+    /// Drop the cached retry lists after writing to one of them.
+    pub(crate) fn invalidate_retries(&self) {
+        let once = lock(&self.state).once.clone();
+        *lock(&once.retries) = None;
+    }
+
+    pub(crate) fn wait_cleared(&self, task: &Task) -> bool {
+        let once = lock(&self.state).once.clone();
+        lock(&once.cleared_waits).contains(task)
+    }
+
+    pub(crate) fn mark_wait_cleared(&self, task: &Task) {
+        let once = lock(&self.state).once.clone();
+        lock(&once.cleared_waits).insert(task.clone());
+    }
+
+    pub(crate) fn unmark_wait_cleared(&self, task: &Task) {
+        let once = lock(&self.state).once.clone();
+        lock(&once.cleared_waits).remove(task);
     }
 
     /// A newer rules document was read directly (such as by `inputs::check`).
@@ -667,6 +729,9 @@ impl Reading {
     pub(super) fn seen_rules(&self, doc: Doc) {
         let once = lock(&self.state).once.clone();
         let next = self.kept.parse_rules(doc).ok().map(Some);
+        if let Some(Some(rules)) = &next {
+            lock(&self.state).last_rules = Some(rules.clone());
+        }
         *lock(&once.rules) = next;
     }
 

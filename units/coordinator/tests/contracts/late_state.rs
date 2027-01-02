@@ -71,8 +71,11 @@ async fn a_label_before_its_document_stops_no_other_task_and_starts_when_it_come
         waits(&ctx).await,
         json!([{"repo":"hgl-ai","issue":2385,"through":place,"on":"task"}])
     );
-    let waiting = format!("waiting for state: hgl-ai#2385 to EVT {place}");
-    assert_eq!(shown(&ctx).await, (Level::Ok, waiting));
+    let waiting = format!("waiting for state: hgl-ai#2385 to EVT {place} for 0s");
+    assert_eq!(shown(&ctx).await, (Level::Warn, waiting));
+    p.clock.advance(chrono::Duration::seconds(45));
+    let aged = format!("waiting for state: hgl-ai#2385 to EVT {place} for 45s");
+    assert_eq!(shown(&ctx).await, (Level::Warn, aged));
     // Nothing is due yet, and the label again changes nothing.
     hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
     assert!(wakes(&p).is_empty());
