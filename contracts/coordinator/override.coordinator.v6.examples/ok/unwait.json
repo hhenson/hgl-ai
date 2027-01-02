@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "ov-20270101-8003-v6",
+    "kind": "req.coordinator.override",
+    "v": 6,
+    "time": "20270101T140000Z",
+    "sender": "operator",
+    "until": "20270101T140500Z",
+    "reply": "_INBOX.operator.ov-20270101-8003-v6"
+  },
+  "body": {
+    "way": "unwait",
+    "item": {
+      "repo": "demo",
+      "issue": 12,
+      "at": 7
+    },
+    "reason": "demo#41 is no longer needed"
+  }
+}

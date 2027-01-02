@@ -158,13 +158,15 @@ async fn a_check_reads_the_host_examples_of_v1_and_v2_under_one_key() {
 }
 
 /// The examples of each provided stall version pass or fail the embedded schema checker as
-/// marked. Each `ok` one of v2 and v4 passes v6 too, which the watcher writes for every kind.
+/// marked. Each `ok` one of an older version passes v9 too, which the watcher writes for
+/// every kind.
 #[test]
 fn the_stall_examples_match_the_embedded_schema() {
     for id in [
         "evt.watcher.stall.v2",
         "evt.watcher.stall.v4",
         "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
     ] {
         let (mut ok, mut bad) = (0, 0);
         for (name, text) in CONTRACTS.iter() {
@@ -175,7 +177,7 @@ fn the_stall_examples_match_the_embedded_schema() {
             let body = &value["body"];
             if rest.starts_with("ok/") {
                 assert!(schema::accepts(id, body), "{name}");
-                assert!(schema::accepts("evt.watcher.stall.v6", body), "{name}");
+                assert!(schema::accepts("evt.watcher.stall.v9", body), "{name}");
                 ok += 1;
             } else if rest.starts_with("bad/") {
                 assert!(!schema::accepts(id, body), "{name}");

@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "main-failure-2e954b7eba11dad3caaddace2028cbfa01776736056bb075ca72e09dd92590f5",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20270101T150500Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "trigger": 130690,
+    "candidates": [],
+    "state": "applied",
+    "to": "controller",
+    "rule": "main-failure",
+    "action": "alert",
+    "reason": "[coord] Main failed: demo at 1111111111111111111111111111111111111111, unit cli, linux-x86_64, build 20270101-150000-aa0002, named steps.\n- Step clippy. No earlier pass known.\nHeld: demo#22 (build 20270101-143000-cc0004), demo#25 (build 20270101-144000-cc0005), demo#31 (build 20270101-145000-cc0006).\nLandings not listed: no earlier pass known.\n"
+  }
+}

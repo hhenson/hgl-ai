@@ -2,8 +2,14 @@
 //! number but cannot report its generation outside the caller's sandbox.
 //! Only use this to match observations across lists, never to signal.
 
-use super::Entry;
-use std::{collections::HashMap, io};
+use super::{Entry, Listing};
+use std::{
+    cell::{OnceCell, RefCell},
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    io,
+    rc::Rc,
+};
 
 // LP64 kinfo_proc starts with extern_proc (Darwin sys/sysctl.h and
 // sys/proc.h). Read p_starttime, p_stat and p_pid. Check the record stride
@@ -57,38 +63,133 @@ pub(super) fn table_births(table: &[u8], own: (u32, u128)) -> Option<Births> {
     Some(births)
 }
 
-pub(super) fn mark_before(entries: &mut [Entry], births: &Births) {
-    for entry in entries {
-        entry.before = births.get(&entry.pid).and_then(|&(id, _)| id);
-    }
+/// The birth in the single record of `pid`, and whether it is a zombie.
+pub(super) fn row_birth(pid: u32, row: &[u8]) -> Option<(u128, bool)> {
+    let (found, id, zombie) = record(row.try_into().ok()?);
+    (found == pid).then_some((id?, zombie))
 }
 
-pub(super) fn supplement(entries: &mut [Entry], births: &Births) {
-    for entry in entries {
-        if entry.identity.is_none()
-            && let Some(&(Some(id), zombie)) = births.get(&entry.pid)
-        {
-            entry.identity = Some(id);
-            entry.zombie = zombie;
+/// What the lists read of the host. An identity or a birth comes with whether its
+/// process is a zombie.
+pub(super) trait Host {
+    fn pids(&self) -> io::Result<Vec<u32>>;
+    /// From libproc, which can refuse: the unique ID, or the birth of a zombie.
+    fn identity(&self, pid: u32) -> Option<(u128, bool)>;
+    /// From the process table, for one process.
+    fn birth(&self, pid: u32) -> Option<(u128, bool)>;
+    /// From the process table, for all of about `count` processes.
+    fn births(&self, count: usize) -> Option<Births>;
+}
+
+/// A process as it was before a list. What still has this birth after the list held its
+/// PID in between, so it is the process listed.
+#[derive(Clone, Copy, Default)]
+struct Sighting {
+    round: usize,
+    birth: Option<u128>,
+    dead: bool,
+    // The last identity given out for the PID while it was alive.
+    identity: Option<u128>,
+}
+
+/// The lists of one sweep. On a busy host processes start and end all the time, and one
+/// that does so between the sighting, the list and its inspection spoils the pass. So
+/// sight only what is new, right before the list, and inspect the newest first: the
+/// short-lived are among them. Each process is read only when it is asked for.
+pub(super) fn lists<'a>(host: impl Host + 'a) -> impl FnMut() -> io::Result<Listing<'a>> {
+    let host = Rc::new(host);
+    let seen = Rc::new(RefCell::new(HashMap::<u32, Sighting>::new()));
+    let mut round = 0;
+    move || {
+        round += 1;
+        let mut sightings = seen.borrow_mut();
+        // The first pass verifies nothing, so it needs no evidence from before its list.
+        if round > 1 {
+            for pid in host.pids()? {
+                sightings.entry(pid).or_insert_with(|| {
+                    let found = host.birth(pid);
+                    Sighting {
+                        round,
+                        birth: found.map(|(id, _)| id),
+                        dead: found.is_some_and(|(_, zombie)| zombie),
+                        identity: None,
+                    }
+                });
+            }
         }
+        let mut pids = host.pids()?;
+        let listed: HashSet<_> = pids.iter().copied().collect();
+        sightings.retain(|pid, _| listed.contains(pid));
+        if round == 1 {
+            sightings.extend(pids.iter().map(|&pid| (pid, Sighting::default())));
+        }
+        // Those without a sighting started last.
+        pids.sort_by_key(|pid| Reverse(sightings.get(pid).map_or(usize::MAX, |s| s.round)));
+        drop(sightings);
+
+        let (host, seen, count) = (host.clone(), seen.clone(), pids.len());
+        let table = OnceCell::new();
+        Ok(Listing(Box::new(pids.into_iter().map(move |pid| {
+            let mut seen = seen.borrow_mut();
+            let sighting = seen.get(&pid).copied();
+            let fresh = sighting.is_none_or(|s| s.round == round);
+            let sighting = sighting.unwrap_or_default();
+            // Seatbelt permits listpids and sysctl-read but can restrict pidinfo to the
+            // same sandbox. One record is quick, and the whole table is for the many.
+            let from_table = || {
+                if fresh || sighting.dead {
+                    return host.birth(pid);
+                }
+                let births = table.get_or_init(|| host.births(count)).as_ref()?;
+                let &(id, zombie) = births.get(&pid)?;
+                Some((id?, zombie))
+            };
+            let libproc = if sighting.dead {
+                None
+            } else {
+                host.identity(pid)
+            };
+            // Keep the PID without an identity: a verified member is still signalled, and
+            // missing evidence leaves the pass inconclusive.
+            let mut entry = Entry {
+                before: sighting.birth,
+                ..Entry::unidentified(pid)
+            };
+            if let Some((id, zombie)) = libproc.or_else(from_table) {
+                entry.identity = Some(id);
+                entry.zombie = zombie;
+            }
+            if !entry.zombie {
+                if let Some(s) = seen.get_mut(&pid) {
+                    s.identity = entry.identity;
+                }
+            } else if entry.identity == sighting.birth {
+                // The same process since the sighting, so the identity given out in
+                // between was its own, and what that settled still holds.
+                entry.dead_before = sighting.dead;
+                entry.identity = sighting.identity.or(entry.identity);
+            }
+            Ok(entry)
+        }))))
     }
 }
 
-// The first birth predates proc_listallpids. The single record is read
+// The sighting predates proc_listallpids. The single record is read
 // after getsid, so a match covers both operations, even outside Seatbelt.
 pub(super) fn unchanged(entry: Entry, after: &[u8]) -> bool {
-    let Ok(row) = after.try_into() else {
-        return false;
-    };
-    let (pid, id, _) = record(row);
-    pid == entry.pid && id.is_some() && id == entry.before
+    same_birth(entry, row_birth(entry.pid, after))
+}
+
+// Two missing births are no match.
+fn same_birth(entry: Entry, after: Option<(u128, bool)>) -> bool {
+    after.is_some_and(|(id, _)| Some(id) == entry.before)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{PASSES, Seen, census, outside};
-    use std::collections::HashSet;
+    use crate::session::{PASSES, Seen, census, dead, outside};
+    use std::cell::Cell;
 
     fn record(pid: u32, seconds: u64, status: u8) -> [u8; RECORD] {
         let mut bytes = [0; RECORD];
@@ -100,18 +201,11 @@ mod tests {
     }
 
     fn unknown(pid: u32) -> Entry {
-        Entry {
-            pid,
-            identity: None,
-            zombie: false,
-            before: None,
-        }
+        Entry::unidentified(pid)
     }
 
     #[test]
     fn lost_child_blocks_delivery_and_empty_verification() {
-        use std::cell::Cell;
-
         for replacement in [None, birth(3, 123)] {
             let current = Cell::new(birth(2, 123));
             let read = || current.get().ok_or_else(|| io::Error::other("reaped"));
@@ -167,7 +261,7 @@ mod tests {
                     let mut entries = lists.next().unwrap();
                     entries[0].identity = Some(42);
                     if entries[1].pid == 9 {
-                        mark_before(&mut entries, &births);
+                        entries[1].before = births[&9].0;
                     }
                     Ok(entries)
                 },
@@ -208,7 +302,8 @@ mod tests {
                     let mut entries = vec![unknown(7), unknown(pid)];
                     entries[0].identity = Some(42);
                     let table = if pid == 10 && fresh { &new } else { &old };
-                    mark_before(&mut entries, &table_births(table, own).unwrap());
+                    let births = table_births(table, own).unwrap();
+                    entries[1].before = births.get(&pid).and_then(|b| b.0);
                     Ok(entries)
                 },
                 |entry, verifying| {
@@ -225,6 +320,198 @@ mod tests {
         }
     }
 
+    // A host at the moment of each read: `at` counts them. A process is listed from its
+    // start until it is reaped, and is a zombie from its end.
+    struct Fake {
+        at: Cell<u64>,
+        processes: Vec<Life>,
+        // Seatbelt refuses libproc's reads of other processes.
+        refused: bool,
+    }
+
+    struct Life {
+        pid: u32,
+        start: u64,
+        end: u64,
+        reaped: u64,
+    }
+
+    impl Fake {
+        fn new(processes: Vec<Life>, refused: bool) -> Self {
+            Self {
+                at: Cell::new(10),
+                processes,
+                refused,
+            }
+        }
+
+        fn now(&self) -> impl Iterator<Item = &Life> {
+            let at = self.at.get();
+            self.at.set(at + 1);
+            let listed = move |p: &&Life| p.start <= at && at < p.reaped;
+            self.processes.iter().rev().filter(listed)
+        }
+
+        fn find(&self, pid: u32) -> Option<(u64, bool)> {
+            let at = self.at.get();
+            let p = self.now().find(|p| p.pid == pid)?;
+            Some((p.start, p.end <= at))
+        }
+
+        // As `member` does for a process of session 2: getsid is one read, and the birth
+        // after it another.
+        fn inspect(&self, entry: Entry, verifying: bool) -> Seen<()> {
+            if entry.zombie {
+                return dead(entry);
+            }
+            match self.find(entry.pid) {
+                None => Seen::Missing,
+                Some((_, true)) => Seen::NewlyDead,
+                Some(_) => outside(entry.pid, 2, || {
+                    verifying && same_birth(entry, Host::birth(&self, entry.pid))
+                }),
+            }
+        }
+    }
+
+    impl Host for &Fake {
+        fn pids(&self) -> io::Result<Vec<u32>> {
+            Ok(self.now().map(|p| p.pid).collect())
+        }
+
+        fn identity(&self, pid: u32) -> Option<(u128, bool)> {
+            let (start, zombie) = self.find(pid)?;
+            if self.refused {
+                None
+            } else if zombie {
+                Some((birth(start, 0)?, true))
+            } else {
+                Some((start.into(), false))
+            }
+        }
+
+        fn birth(&self, pid: u32) -> Option<(u128, bool)> {
+            let (start, zombie) = self.find(pid)?;
+            Some((birth(start, 0)?, zombie))
+        }
+
+        fn births(&self, _: usize) -> Option<Births> {
+            let at = self.at.get();
+            let row = |p: &Life| (p.pid, (birth(p.start, 0), p.end <= at));
+            Some(self.now().map(row).collect())
+        }
+    }
+
+    const EVER: u64 = u64::MAX;
+
+    fn life(pid: u32, start: u64, end: u64, reaped: u64) -> Life {
+        Life {
+            pid,
+            start,
+            end,
+            reaped,
+        }
+    }
+
+    #[test]
+    fn processes_that_start_and_end_all_the_time_do_not_block_verification() {
+        for refused in [false, true] {
+            // The leader of session 7 is a zombie, and nobody else is in it.
+            let mut processes = vec![life(7, 1, 2, EVER)];
+            processes.extend((100..400).map(|pid| life(pid, 1, EVER, EVER)));
+            // One starts every 61 reads, and a pass has over 300.
+            processes.extend((0..1000).map(|n| {
+                let start = 5 + 61 * u64::from(n);
+                life(2000 + n, start, start + 183, start + 193)
+            }));
+            let fake = &Fake::new(processes, refused);
+            let empty = census(
+                PASSES,
+                7,
+                &mut HashSet::new(),
+                lists(fake),
+                |entry, verifying| Ok(fake.inspect(entry, verifying)),
+                || Ok(()),
+                |_| panic!("no live member"),
+            );
+            assert!(empty.unwrap());
+            assert!(fake.at.get() < 61_000, "the launches had stopped");
+        }
+    }
+
+    // The entry of 9 in the second list. The first list is read 10, and its entries are
+    // 11 and 12. The sighting is the list 13 and the birth 14, the second list is 15, and
+    // 9 is read at 16. If 9 starts at 14 it has no sighting, and each comes one read earlier.
+    fn second(nine: Life) -> Entry {
+        let others = [life(7, 1, 2, EVER), life(8, 1, EVER, EVER)];
+        let fake = Fake::new(others.into_iter().chain([nine]).collect(), false);
+        let mut lists = lists(&fake);
+        assert_eq!(lists().unwrap().0.count(), 2);
+        let entry = lists().unwrap().0.next().unwrap().unwrap();
+        assert_eq!(entry.pid, 9, "the newest is read first");
+        entry
+    }
+
+    #[test]
+    fn only_evidence_from_before_the_list_counts() {
+        let covered = |nine| matches!(dead::<()>(second(nine)), Seen::DeadBefore);
+        assert!(covered(life(9, 13, 14, EVER)));
+        // It was alive at its sighting, or started later, and can have forked after the list.
+        assert!(!covered(life(9, 13, 15, EVER)));
+        assert!(!covered(life(9, 14, 15, EVER)));
+        assert!(second(life(9, 13, EVER, EVER)).before.is_some());
+        assert!(second(life(9, 14, EVER, EVER)).before.is_none());
+    }
+
+    #[test]
+    fn an_outsider_needs_a_birth_on_both_sides_of_the_list() {
+        for (start, reaped, inherited) in [
+            (13, EVER, true),
+            // Sighted at 14, listed at 15 and read at 16. getsid is 17, and the birth after
+            // it fails at 18.
+            (13, 18, false),
+            // Not sighted, so each comes one read earlier. The birth is there, or fails.
+            (14, EVER, false),
+            (14, 17, false),
+        ] {
+            let others = [life(7, 1, 2, EVER), life(8, 1, EVER, EVER)];
+            let nine = life(9, start, reaped, reaped);
+            let fake = Fake::new(others.into_iter().chain([nine]).collect(), false);
+            let mut lists = lists(&fake);
+            assert_eq!(lists().unwrap().0.count(), 2);
+            let entry = lists().unwrap().0.next().unwrap().unwrap();
+            assert_eq!((entry.pid, entry.before.is_some()), (9, start == 13));
+            match fake.inspect(entry, true) {
+                Seen::Inherited => assert!(inherited),
+                Seen::Outside => assert!(!inherited),
+                _ => panic!("getsid found 9 alive"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_zombie_keeps_the_identity_that_it_had_alive() {
+        for replaced in [false, true] {
+            // 9 is read alive at 16, and two more reads end that pass. The third list has
+            // it dead, or has a later process dead at its PID.
+            let mut processes = vec![life(7, 1, 2, EVER), life(8, 1, EVER, EVER)];
+            if replaced {
+                processes.extend([life(9, 13, 18, 18), life(9, 18, 19, EVER)]);
+            } else {
+                processes.push(life(9, 13, 18, EVER));
+            }
+            let fake = Fake::new(processes, false);
+            let mut lists = lists(&fake);
+            let mut nine = Vec::new();
+            for _ in 0..3 {
+                let entries = lists().unwrap().0.map(Result::unwrap);
+                nine.extend(entries.filter(|e| e.pid == 9));
+            }
+            assert!(!nine[0].zombie && nine[1].zombie);
+            assert_eq!(nine[0].identity == nine[1].identity, !replaced);
+        }
+    }
+
     #[test]
     fn hidden_outsider_needs_the_same_birth_across_the_list() {
         for second in [100, 101] {
@@ -235,16 +522,6 @@ mod tests {
                 7,
                 &mut HashSet::new(),
                 || {
-                    let mut entries = vec![
-                        Entry {
-                            pid: 7,
-                            identity: Some(42),
-                            zombie: false,
-                            before: None,
-                        },
-                        unknown(8),
-                        unknown(9),
-                    ];
                     let table = [
                         record(6, 1, 2),
                         record(7, 2, 2),
@@ -253,10 +530,13 @@ mod tests {
                     ]
                     .concat();
                     let births = table_births(&table, (6, birth(1, 123).unwrap())).unwrap();
-                    supplement(&mut entries, &births);
-                    assert_eq!(entries[0].identity, Some(42));
+                    let entries = [7, 8, 9].map(|pid| Entry {
+                        identity: births[&pid].0,
+                        zombie: births[&pid].1,
+                        ..unknown(pid)
+                    });
                     assert!(entries[2].zombie);
-                    Ok(entries)
+                    Ok(Vec::from(entries))
                 },
                 |entry, _| {
                     Ok(if entry.pid == 7 || entry.zombie {
@@ -286,11 +566,8 @@ mod tests {
             [ours, other, other].concat(),
             [ours, record(8, 0, 2)].concat(),
         ] {
-            let mut entries = [unknown(8)];
-            if let Some(births) = table_births(&table, (6, birth(1, 123).unwrap())) {
-                supplement(&mut entries, &births);
-            }
-            assert!(entries[0].identity.is_none());
+            let births = table_births(&table, (6, birth(1, 123).unwrap()));
+            assert!(births.is_none_or(|births| births[&8].0.is_none()));
         }
     }
 }

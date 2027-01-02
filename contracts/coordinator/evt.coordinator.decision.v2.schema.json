@@ -43,7 +43,7 @@
         "block",
         "unblock"
       ],
-      "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat: where it is applied, its note is note.escalate, which is sent after this decision and names it in about.step. Added (hgl-ai#8024): `alert` with the rule `main-failure` is a failure of a full run of a fixed main. Its about has `repo` and `head`, and no issue or pull request. Its note is note.main-failure, sent after it, with this decision's id in about.step, so this decision has no `note`. Its `to` is the controller seat and its `reason` has at most 8192 characters (reader check). It is no escalation: req.coordinator.again does not take it."
+      "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat: where it is applied, its note is note.escalate, which is sent after this decision and names it in about.step. Added (hgl-ai#8024): `alert` with the rule `main-failure` is a failure of a full run of a fixed main or, added (hgl-ai#8327), of a run of named steps on main for which tasks are held. Its about has `repo` and `head`, and no issue or pull request. Its note is note.main-failure, sent after it, with this decision's id in about.step, so this decision has no `note`. Its `to` is the controller seat and its `reason` has at most 8192 characters (reader check). It is no escalation: req.coordinator.again does not take it."
     },
     "to": {
       "type": [

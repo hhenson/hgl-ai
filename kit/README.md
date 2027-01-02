@@ -41,7 +41,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
 | `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
@@ -82,8 +82,14 @@ Programs of both kinds run side by side while hosts are upgraded, in any order.
 A reply with a request sequence is held to it. One without, from an older
 program, is taken by its content binding, so it can still be an earlier
 record's. A pass or saved target without the sequence is answered without it.
-There `answer_once` keeps a reply stored since the record was. A sequence that
-cannot be read is not a missing one: the reply is skipped, the pass malformed.
+There `answer_once` keeps a reply stored since the record was. A sequence-tagged
+pass also carries the original request's acceptance time (`Hgl-Request-Accepted-At`)
+so an untagged reply to that same record is preserved even if a router upgrades
+between a lost ack and redelivery and stores a sequence-tagged pass beside the
+older `pass:<kind>:<id>` pass. A sequence that cannot be read is not a missing one: the reply is skipped,
+the pass malformed.
+On a pass, an acceptance time that cannot be read makes the pass malformed
+too.
 Refusing those without is a change of its own, for when no host runs an older
 version.
 
@@ -342,8 +348,10 @@ neither `request-claim` nor `request-host`.
 - With no `request-claim`, another body under a used id is not refused for the id.
 - With no host named, the service calls `Unit::request_host` at each delivery.
   The hub stores one pass per original request record within the `REQ` duplicate
-  window (24 h, at least 600 s where set). A later record with the same kind and
-  id can have its own pass while the first pass is still in that window.
+  window (24 h, at least 600 s where set) among routers of the same pass ID format;
+  during a rolling upgrade from an older router, a lost ack before upgrade can
+  store one legacy pass and one sequence-tagged pass. A later record with the same
+  kind and id can have its own pass while the first pass is still in that window.
   A delivery comes again after 300 s. A passed copy names its host, so it is
   not passed on. A redelivered original may also be answered, and a pass
   repeated after its window is one more read.
@@ -827,6 +835,8 @@ health with the check `standby` and the unit's own, gives every other request ba
 hub, and opens no consumer of events. Then it takes work as any service, and stays open
 whatever `open` says later. Open it once `standby::post` says that this process has the post.
 Where `open` is true already as it starts, it is no standby but an ordinary service.
+`Service::standby` leaves the `health.v1` `standby` field out: only a unit that implements
+`Unit::standby` sets it, for same-host takeover.
 
 ```toml
 [kit]
@@ -840,7 +850,7 @@ return_after_s = 2   # when the hub gives a returned request again: the default;
 - The running service of a standby opens the events' consumer, once `open` is true. Where that
   fails, the service ends with the error: `Running::join` and the stops return it. Where
   `open` was true as it started, `start` opens the consumer and returns the error.
-- The unit is asked for its checks meanwhile, and for nothing else. A request that the kit
+- The unit is asked for its checks and `standby` meanwhile, and for nothing else. A request that the kit
   cannot read is acknowledged, as by any service.
 
 ## Stopped by SIGTERM
@@ -1065,6 +1075,14 @@ refused. `tests/sample_unit` shows both
 tiers. The test target `contracts` checks every example under `contracts/`, and fails
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
+
+A wait that never ends hangs the test, and with it the step.
+`testing::waits::until(&mut rows, what, is)` waits for a record of a `doc_watch`, and `testing::waits::ends(what, wait)` for anything else.
+At a limit they fail with `what`, the test and the line, and `until` also with the last record that it saw.
+The first limit is a day of Tokio's time: with `start_paused` a wait fails at once when no task can run and no timer is left, and a wait that needs more than a day of paused time fails too.
+The second is 50 seconds of real time, for where a task that can always run or a `spawn_blocking` holds paused time still.
+Where the test's thread is not over 5 seconds after that, as with a `spawn_blocking` that never returns, the whole test program exits with a failure.
+On paused time neither function is for a wait on a thread or a process.
 
 See [Contract fixtures in unit tests](contract-fixtures.md) for tests that run from
 an executable-only pack.

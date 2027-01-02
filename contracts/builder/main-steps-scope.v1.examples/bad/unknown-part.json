@@ -1,0 +1,13 @@
+{
+  "repo": "demo",
+  "head": "1111111111111111111111111111111111111111",
+  "unit": "cli",
+  "platform": "linux",
+  "arch": "x86_64",
+  "named": {
+    "part": "both",
+    "steps": [
+      "unit"
+    ]
+  }
+}

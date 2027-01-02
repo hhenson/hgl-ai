@@ -7,6 +7,7 @@ pub mod command;
 mod disk;
 mod fleet_health;
 mod heartbeat;
+mod hub_store;
 pub mod ledger;
 mod readers;
 mod rules;
@@ -19,4 +20,5 @@ mod tests;
 mod turns;
 pub mod way;
 
+pub use hub_store::{Absent, Monitor, Port};
 pub use readers::Placements;
