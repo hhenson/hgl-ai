@@ -1,0 +1,55 @@
+{
+  "env": {
+    "id": "evt-8865-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 3,
+    "time": "20261219T091100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "id": "20261219T091000Z-host-a-impl-demo-12-1-7",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "family": null,
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12,
+      "review": false
+    },
+    "started_at": "20261219T091000Z",
+    "phase": "failed",
+    "ended_at": "20261219T091100Z",
+    "outcome": "failed",
+    "ending": {
+      "kind": "crashed",
+      "why": "Ready mend refused: work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b does not contain claimed branch v3/q12-task at head c0ea2788a5dae72f06120952a7891a478fe0bcc5."
+    },
+    "notes": [],
+    "mend": "refused-8865-7c1e",
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "binding": 1,
+    "start_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+    "can_write": false,
+    "end_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+    "forge_has": true,
+    "error": "Ready mend refused: work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b does not contain claimed branch v3/q12-task at head c0ea2788a5dae72f06120952a7891a478fe0bcc5.",
+    "ready_refused": {
+      "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
+      "reason": "Ready mend refused: work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b does not contain claimed branch v3/q12-task at head c0ea2788a5dae72f06120952a7891a478fe0bcc5."
+    }
+  }
+}

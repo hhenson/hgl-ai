@@ -21,7 +21,13 @@
         "closed",
         "forge"
       ],
-      "description": "Why. not-served: the adaptor's settings have no row for this repository. unbound: the worker has no binding on the host that sent the Ready. no-scope: no label of the issue has a row that allows paths. outside: a changed path is outside what the issue's labels allow. branch: the branch is `main` or another task's, or it has a pull request that is not this task's. moved: the branch is no longer at the Ready's head. comparison: the change against its base is empty, or it cannot be compared whole. closed: the issue is not open. forge: the forge refused the write."
+      "description": "Why. not-served: the adaptor's settings have no row for this repository. unbound: the worker has no binding on the host that sent the Ready. no-scope: no label of the issue has a row that allows paths. outside: a changed path is outside what the issue's labels allow. branch: the branch is `main` or another task's, it has a pull request that is not this task's, or the Ready's work branch differs from the task's claimed branch. expected_branch distinguishes only the last case. moved: the branch is no longer at the Ready's head. comparison: the change against its base is empty, or it cannot be compared whole. closed: the issue is not open. forge: the forge refused the write."
+    },
+    "expected_branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "Added (hgl-ai#8865): only where the sole refusal is that the Ready's `branch` differs from the branch in doc.forge.branch.v1 for this task and life, the claimed branch. `to` is `worker`, and the worker's bridge may start the no-model mend of cmd.roles.turn.v5. It matches this field to the Ready and to doc.forge.branch, never to `line`. Absent for every other cause `branch`, including main, another task's branch, a pull-request mismatch, a closed pull request, and a pull request still open from before the task was opened again; those start no mend. The coordinator sends no hand-back and starts no AI turn for a refusal with expected_branch. After any mend that does not end clean, identified by evt.bridge.turn.v3 `mend` whether or not `ready_refused` is present, it tells the controller once and starts no further turn. A busy mend is not retried automatically. Rollout: first the forge writes doc.forge.branch and reconciles saved claims at start; then tree accepts active-holder set-branch; then state accepts a mend turn's `phase` `started` event (and does not treat it as a repeated close); then bridge and roles support mend; then the coordinator stops this hand-back and handles every non-clean mend; last the forge writes expected_branch. Reader checks: cause is `branch`, `to` is `worker`, and expected_branch is not the repository's main branch. reader-bad/expected-branch-for-main violates the last two."
     },
     "to": {
       "type": "string",
@@ -29,7 +35,7 @@
         "worker",
         "operator"
       ],
-      "description": "Who can put it right: the worker that sent the Ready, or the operator."
+      "description": "Who can put it right: the worker that sent the Ready, or the operator. A wrong-branch refusal with expected_branch goes to the worker so its bridge can mend it without a model turn; other branch refusals keep their existing routing. Despite `worker`, the coordinator sends no hand-back for expected_branch: the bridge starts the mend directly from the refusal, and the coordinator acts only if that mend fails."
     },
     "line": {
       "type": "string",

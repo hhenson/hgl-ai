@@ -1,0 +1,36 @@
+{
+  "args": [
+    "--request",
+    "set-branch.json",
+    "--json"
+  ],
+  "request": {
+    "key": "host-a=demo=12",
+    "branch": "v3/q12-task",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20270102T101500Z-host-a-impl-demo-12-1-2"
+    }
+  },
+  "exit": 1,
+  "result": {
+    "error": "host-a=demo=12 is in use by another turn",
+    "code": "in-use",
+    "holder": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20270102T101400Z-host-a-review-demo-12-1-1"
+    }
+  }
+}

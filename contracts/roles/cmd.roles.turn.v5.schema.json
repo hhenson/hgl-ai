@@ -1,0 +1,1814 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn's own work, and launches, mutates or removes only after a matching `accepted`. The recovery of the old writer's debt comes first, and a turn that stops after the owed round end sends none. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "turn_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2 Job.turn_id."
+        },
+        "notes_stream": {
+          "type": "integer",
+          "description": "v2's HGL_NOTES generation (i128)."
+        },
+        "seat": {
+          "$ref": "../bridge/seat-parts.v1.schema.json"
+        },
+        "role": {
+          "type": "string",
+          "description": "Added (card): the seat's role, from the rules document."
+        },
+        "binding": {
+          "type": "object",
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "v2 Job.binding_idx: 0 the seat's primary binding, i its fallback[i - 1] (PROTO-17)."
+            },
+            "runtime": {
+              "enum": [
+                "claude",
+                "codex",
+                "agy",
+                "kimi"
+              ],
+              "description": "v2 Runtime: the seat adaptor that runs."
+            },
+            "profile": {
+              "type": "string",
+              "minLength": 1,
+              "description": "v2 Binding.profile: the account (login profile) the run uses; absent, the runtime's own login."
+            },
+            "family": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,22}$",
+              "description": "A model family."
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "effort": {
+              "type": "string",
+              "minLength": 1
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Added (#2445): the binding's number (doc.bridge.seat), the one in force. A worker's and a topic's binding has one; a control seat's turn that has no topic (a `distil` note's) has none."
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "Added (#2445): the account, one login on this host; the run is under its login."
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Added (#2445): the session to continue, `<model>-[<worker>]`; absent: a new session, which starts with the context layers and then the topic."
+            },
+            "level": {
+              "enum": [
+                "full",
+                "replay",
+                "task-only"
+              ],
+              "description": "Added (#2445): the level at which the session was carried to this binding."
+            },
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+              "description": "Added (#2445): the binding's host. The pin updater's worker is bound to the host alone: roles runs no seat adaptor for it."
+            }
+          },
+          "required": [
+            "host"
+          ],
+          "description": "v2 Resolved (crates/config/src/lib.rs) of the binding, with the worker's binding (#2445): its number (none for a control seat's turn that has no topic), account, session and level, or for the pin updater's worker the host alone. Roles runs this binding and chooses none. v2's `index` (Job.binding_idx) and `profile` are kept for v2; a v3 binding is one account, chosen by the coordinator.",
+          "oneOf": [
+            {
+              "required": [
+                "runtime",
+                "family",
+                "model",
+                "account"
+              ],
+              "description": "A role that runs a model: its runtime, family, model and account."
+            },
+            {
+              "properties": {
+                "runtime": {
+                  "type": "null"
+                },
+                "model": {
+                  "type": "null"
+                },
+                "account": {
+                  "type": "null"
+                }
+              },
+              "description": "The pin updater's worker: the host alone."
+            }
+          ]
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "inbox",
+                "tree"
+              ]
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "review": {
+              "type": "boolean"
+            },
+            "resume_head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Added (hgl-ai#7013): the full commit H for a reassigned implementor's or pin updater's writable task tree, when no round end is owed. Reader check: this is a task tree target for one of those writers and the request has no `owed`. If the request supplies `create`, its kind must be `implement`. Roles rejects any other create kind, including `pull-request`, before invoking Tree, so the named branch and verdict heads of that form cannot be discarded. Roles passes H unchanged as cmd.tree.make.v1 `create.head` with `create.kind` set to `implement`. Use the delivery stamp from the turn where supplied and never invent a stream generation. After tree make, Roles checks that the checkout's HEAD is H before sending `prepared` or starting the writer's work. A Tree from before this change ignores `head` for `implement`, so Roles treats any other checkout HEAD as a refusal. On a Tree refusal or a mismatched HEAD, Roles ends with outcome `prep-failed` and puts the Tree error or the head mismatch in `why`. A Roles from before this change ignores `resume_head`. Before accepting preparation, Bridge compares `prepared.start_head` with H and answers `error` if the head is missing or different. Absent: use ordinary tree selection and debt recovery."
+            },
+            "tree": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$",
+              "description": "Added (card): the tree the worker's turn runs in, where it is not the task's: the debug tree for a debugger, the test tree for a test writer, by the worker's role, which the bridge sets (tree card). Absent: the task's tree, where the implementor and every reviewer take their turns; a reviewer writes its own test code in the test tree (cap)."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "v2 Target / TurnTarget. A tree target names its task (v2 Target::Tree's TaskKey).",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "inbox"
+                }
+              }
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "tree"
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
+            }
+          ]
+        },
+        "create": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "implement",
+                "pull-request",
+                "review"
+              ],
+              "description": "v2 Create, by variant."
+            },
+            "title": {
+              "type": "string",
+              "description": "v2 Create::Implement.title: the branch's title, which may be `\"\"` (v2 writes it where the note's text starts with a newline, crates/roles/src/turn.rs)."
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "verdict_heads": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "A full commit."
+              }
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "stamp": {
+              "type": "object",
+              "description": "v2 ReviewStamp."
+            },
+            "delivery": {
+              "type": "object",
+              "properties": {
+                "stream_created": {
+                  "type": "integer",
+                  "description": "v2 DeliveryStamp.stream_created: v2's HGL_NOTES generation (i128) of the note's stream."
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "v2 DeliveryStamp.seq: the note's stream sequence."
+                }
+              },
+              "required": [
+                "stream_created",
+                "seq"
+              ],
+              "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. In task.json a legacy tree is one with no `notes_stream` (and so no `created_stream`), which `unfinished_assign` and `effective_seq` treat apart (crates/proto/src/task_tree.rs); a tree made from this stamp always writes both, so it is never taken for a legacy one."
+            }
+          },
+          "required": [
+            "kind",
+            "delivery"
+          ],
+          "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs. Added: `delivery`.",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "implement"
+                }
+              },
+              "required": [
+                "title"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "pull-request"
+                }
+              },
+              "required": [
+                "branch",
+                "verdict_heads"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "review"
+                }
+              },
+              "required": [
+                "head"
+              ]
+            }
+          ]
+        },
+        "life": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (hgl-ai#4464): the life of the task that the turn is of, by the place in EVT of the event that opened its issue again (the coordinator's). The task is `target`'s, or for a control seat `topic.seat`'s. Roles gives it to `hgl-ai tree make` as `life` (cmd.tree.make.v1) in every turn that takes the tree, a reviewer's at a head too. Absent: the task's first life. Not `binding.number`, which each worker counts for itself."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "delivery": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "object",
+                "properties": {
+                  "env": {
+                    "type": "object"
+                  },
+                  "body": {}
+                },
+                "required": [
+                  "env",
+                  "body"
+                ],
+                "description": "The note itself, as the hub holds it."
+              },
+              "matched": {
+                "$ref": "../bridge/doc.bridge.seat.v3.schema.json#/properties/asks/items",
+                "properties": {
+                  "result": {
+                    "$ref": "../bridge/doc.bridge.seat.v3.schema.json#/properties/turn/properties/matched/additionalProperties/properties/result"
+                  }
+                },
+                "description": "From doc.bridge.seat turn.matched[note.env.id]. Copy only id, kind, ref, ref_kind, turn, head, purpose, platform, arch and ready_alternatives as recorded, plus the optional result snapshot for build and direct test matches. The bridge omits the snapshot whole where it does not fit, and Roles then takes the match without it. Refuse a snapshot on any other match kind. Never expose a retry draft or token. Other deliveries need no match. Before admission and on replay verify the authenticated sender, task and id equal to note.env.about.ask regardless of spelling. Match the original stamped recipient: seat_parts requires identical to_parts, seat requires the same to. A pre-topic control ask may wake only that control's topic for the same task. Keep env.to on the note and the actual topic in request.topic.seat, including on replay. Never substitute one address form for the other. For a build compare the verified active ref to the builder's note.build body.id or the tester's note.test body.build. For a direct test compare ref to the tester's note.test body.id. Check the requested head, purpose and expected reply kind (note.test.v1) before retiring the wait. Only the bridge checks the private plan and source records. An empty release pass step list supplies no names. In that case the bridge always checks the saved run for a clean pass, also where it omits the snapshot. Where it includes the snapshot, it copies the rows of that run into it. Nonempty note rows must agree with the run. Roles checks the supplied note and match against the turn request without hub access. Pass the verified actual platform and arch in the note summary, keeping the original scope in matched. For a Ready build with alternatives the bridge and Roles each require both fields together to equal the default pair or one listed pair. For example linux/x86_64 plus macos/aarch64 accepts macos/aarch64 and refuses linux/aarch64. A mismatch leaves the wait pending. With no alternatives each requested field must be present and equal in the summary. An omitted arch then imposes no CPU restriction. For note.report.v1 verify the helper, body.of equal to kind and body.ask equal to the original evt.roles.asked id. Require exactly the original reference field (debug uses ref_kind, tests uses build) with value ref. Helper completion alone answers nothing. A note.report of v 2 is the bridge's own word that no report came (note.report.v2): its sender is a bridge's identity and it names no role. Verify body.of, body.ask and, where the body names the work, that field alone with value ref; it retires the matched id. A note.report.v3 is a refusal by `coordinator` alone. Require no role, seat or seat_parts, the same task and recipient checks, body.ask equal to the matched id and body.of equal to its kind. Work may be absent. If given, require only the original field and value as for v1. Retire only that matched wait on admission. The refusal proves no work. A note.build or a note.test of v 2 says that an implementor's own `iterate` build, or its tests, did not run (hgl-ai#7373). Require the builder or the tester as sender, a worker of role `impl`, a match of kind build with purpose iterate, and body.id of note.build or body.build of note.test equal to ref. Check head, platform and arch as above. note.build.v2 answers also where tests were planned. Retire only that matched wait on admission. It is no pass and no failure, and it never makes Ready. The bridge omits `result`, since `body.reason` says why. For any other match refuse it and keep the wait."
+              }
+            },
+            "required": [
+              "seq",
+              "delivery",
+              "note"
+            ],
+            "description": "v2 Job.notes with optional matched. A valid terminal pass or failure, or a valid note.build.v2 or note.test.v2, retires only the matched id. A mismatch leaves the wait outstanding. Automatic Ready requires a matched build for purpose ready with the requested full head and build ref. Apply the release pass checks in note.test.v1."
+          },
+          "description": "The notes the turn delivers. The architect's turn for layer lines has one or more, all `distil` (note.distil); the most that it may have is a setting, which this contract does not fix."
+        },
+        "set_trees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                    "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                  },
+                  "issue": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "repo",
+                  "issue"
+                ]
+              },
+              "create": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "implement",
+                      "pull-request",
+                      "review"
+                    ],
+                    "description": "v2 Create, by variant."
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "v2 Create::Implement.title: the branch's title, which may be `\"\"` (v2 writes it where the note's text starts with a newline, crates/roles/src/turn.rs)."
+                  },
+                  "base": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "branch": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "verdict_heads": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{40}$",
+                      "description": "A full commit."
+                    }
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "A full commit."
+                  },
+                  "stamp": {
+                    "type": "object",
+                    "description": "v2 ReviewStamp."
+                  },
+                  "delivery": {
+                    "type": "object",
+                    "properties": {
+                      "stream_created": {
+                        "type": "integer",
+                        "description": "v2 DeliveryStamp.stream_created: v2's HGL_NOTES generation (i128) of the note's stream."
+                      },
+                      "seq": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "v2 DeliveryStamp.seq: the note's stream sequence."
+                      }
+                    },
+                    "required": [
+                      "stream_created",
+                      "seq"
+                    ],
+                    "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. In task.json a legacy tree is one with no `notes_stream` (and so no `created_stream`), which `unfinished_assign` and `effective_seq` treat apart (crates/proto/src/task_tree.rs); a tree made from this stamp always writes both, so it is never taken for a legacy one."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "delivery"
+                ],
+                "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs. Added: `delivery`.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "implement"
+                      }
+                    },
+                    "required": [
+                      "title"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "pull-request"
+                      }
+                    },
+                    "required": [
+                      "branch",
+                      "verdict_heads"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "review"
+                      }
+                    },
+                    "required": [
+                      "head"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "task",
+              "create"
+            ]
+          },
+          "description": "v2 Job.set_trees: the review trees of a review set's other members."
+        },
+        "sequence_start": {
+          "type": "object",
+          "properties": {
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "A stream sequence."
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "seq",
+            "message_id"
+          ],
+          "description": "v2 SequenceAdmission."
+        },
+        "hold": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2 Job.hold."
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2 Job.mode."
+        },
+        "rules": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A document's revision on the hub."
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "revision",
+            "text"
+          ],
+          "description": "Added (card): the controller role's text rules at the current revision."
+        },
+        "override": {
+          "type": "object",
+          "properties": {
+            "request": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            },
+            "way": {
+              "const": "ready"
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            }
+          },
+          "required": [
+            "request",
+            "way",
+            "repo",
+            "issue",
+            "head"
+          ],
+          "description": "Added (card): a turn the bridge's `ready` override starts; no model runs."
+        },
+        "mend": {
+          "type": "object",
+          "description": "Added (hgl-ai#8865): a wrong-branch Ready for the implementor's service to mend at round end, with no note and no model. The bridge supplies the original Ready, its structured refusal and the current doc.forge.branch value; roles reads no hub. Reader checks before any mutation: the role is implementor and target is that task's writable tree; the two env.kind and env.v pairs identify evt.roles.ready.v1 and evt.forge.refused.v1; ready.env.id equals refusal.body.ready; ready.env.about.head is present; refusal.body.cause is `branch` and refusal.body.to is `worker`; refusal.body.expected_branch and branch.branch are equal and differ from ready.body.branch; ready, refusal and branch all name the same repo and issue; their head and pull request agree where both name one; branch.life equals the request's life, with an absent request life meaning 0; and the request has no notes, override, probe or owed. Any mismatch ends with prep-failed and changes no branch. At round end roles verifies that the checkout is clean and that its HEAD equals ready.env.about.head, then fetches the claimed branch and requires its head to be contained in ready.env.about.head. A clean checkout at ready.env.about.head that contains the claimed branch is pushed to branch.branch, switched to it and registered through cmd.tree.set-branch.v1 with the turn's own active user. It then emits one evt.roles.ready with the original body and about, except body.branch is branch.branch, under a new envelope id. In particular text, headline, env.about.head, rule and tested are unchanged, so the same passing run and build make this Ready and no tests are selected anew. No other message and no model session is produced. If the checkout's HEAD differs from ready.env.about.head, roles switches nothing, pushes nothing and emits no Ready: outcome is `failed`, `round_end.head` is the checkout's HEAD, `round_end.pushed` is false, `ending.kind` is `crashed`, and `failure.ready_refused` names both the checkout's HEAD and ready.env.about.head (`head` is `round_end.head`). If the claimed branch is not contained in the work, roles emits no Ready and fails once with outcome `failed` and failure.ready_refused; its head is the work head and its reason names both that head and the claimed branch's head. As for every ready_refused, `ending.kind` is `crashed`, not `refused`, and `ending.why` has the same reason: no model ran, so this is no provider refusal. The bridge does not start another mend for that refusal, no new Ready exists to trigger one, and the coordinator tells the controller without starting a further turn. A dirty checkout switches nothing and pushes nothing: outcome is `failed`, `round_end.pushed` is false, and no Ready is sent. A set-branch refusal gives outcome `failed` and sends no Ready; `round_end.pushed` reports the actual push, true where the push completed before registration failed and false where it was not proven, and `round_end.refusal` names the registration error. An uncertain push gives outcome `failed`, `round_end.pushed` false, no Ready and the ordinary round-end debt. Since the mend is no writer's turn, no `round-end-done` is published for it; the bridge keeps and settles that debt in its own document. Each of these failures has `ending.kind` `crashed` and failure.ready_refused so the coordinator can tell the failed mend from another failed turn. For every mend that does not end clean, including prep-failed, busy and restart, the coordinator tells the controller once and starts no AI turn; neither bridge nor coordinator retries a busy mend automatically. The original refusal is never parsed for these facts.",
+          "properties": {
+            "ready": {
+              "type": "object",
+              "description": "The complete refused evt.roles.ready.v1 message, including its envelope. Its body is the source of the new draft; only body.branch changes.",
+              "properties": {
+                "env": {
+                  "type": "object"
+                },
+                "body": {
+                  "$ref": "evt.roles.ready.v1.schema.json"
+                }
+              },
+              "required": [
+                "env",
+                "body"
+              ]
+            },
+            "refusal": {
+              "type": "object",
+              "description": "The complete evt.forge.refused.v1 message that selected this mend. Its expected_branch, ready id, cause and recipient are reader checks, not text to parse.",
+              "properties": {
+                "env": {
+                  "type": "object"
+                },
+                "body": {
+                  "$ref": "../forge/evt.forge.refused.v1.schema.json"
+                }
+              },
+              "required": [
+                "env",
+                "body"
+              ]
+            },
+            "branch": {
+              "$ref": "../forge/doc.forge.branch.v1.schema.json",
+              "description": "The forge's current claimed branch document at the bridge's read. A later turn request carries a fresh value rather than reusing this one."
+            }
+          },
+          "required": [
+            "ready",
+            "refusal",
+            "branch"
+          ]
+        },
+        "handoff": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The revision of doc.bridge.handoff.<seat> that the worker's document names as in force."
+            },
+            "record": {
+              "$ref": "handoff.v1.schema.json"
+            }
+          },
+          "required": [
+            "revision",
+            "record"
+          ],
+          "description": "Added (#2445): the handoff record in force, which every turn request carries; none before the first round end."
+        },
+        "thread": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "text": {
+              "type": "object",
+              "description": "doc.state.thread.<repo>.<n> at that revision, as state's contract has it (hgl-ai#2448): the issue with its thread, and the reviews with their findings."
+            }
+          },
+          "required": [
+            "revision",
+            "text"
+          ],
+          "description": "Added (#2445): the task's text, for a turn that starts a new session (a first binding, `task-only`, `replay`, a control seat's new topic). A document, which does not expire as notes do. Added (#2964): for a reviewer the bridge supplies it also when the binding has a saved session; roles uses it only on a fresh launch (a first round, a retry included)."
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "env": {
+                "type": "object"
+              },
+              "body": {}
+            },
+            "required": [
+              "env",
+              "body"
+            ],
+            "description": "The note itself, as notes[].note has it."
+          },
+          "description": "Added (#2445), for a new session: the notes of the worker's earlier turns that the hub still holds, each whole ({env, body}), added where it holds them; the role never reads the hub, so the bridge gives them. None is needed, since what a note asked for is on the thread or in the handoff record. Added (#2964): supplied beside a reviewer's saved session too; roles uses it only on a fresh launch, so a resumed session never repeats earlier notes."
+        },
+        "probe": {
+          "type": "object",
+          "properties": {
+            "expect": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The note of the last turn of that session in which a model ran, from the worker's document. Roles keeps it out of the prompt and compares."
+            }
+          },
+          "required": [
+            "expect"
+          ],
+          "description": "Added (#2445): a probe turn of a handover, with no note: the role asks the session which note started the last turn in which its model ran. It has no round end and writes no commit and no handoff record."
+        },
+        "owed": {
+          "type": "object",
+          "properties": {
+            "turn": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The end id E of the turn that owes its round end: the id of its end's envelope, not its turn id, which is `writer`."
+            },
+            "writer": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+              "description": "Added (hgl-ai#2976): the turn id W of the turn that owes the round end, its original writer, beside its end id E in `turn`. The bridge takes W from its own record of that turn (doc.bridge.seat `turns[].body.id`, or `turn.id` where a restart cut the turn short) and never derives it from E. Reader checks: W is not this request's `turn_id`. Roles sends W as `prepared.checkpoint.handoff.role.turn`, and E as `prepared.checkpoint.turn` and `owed_end.turn`; every `from_turn` is E. W holds also where the journal has lost its writer, as after a push whose handoff was lost. A journal checkpoint under E that names another writer is a conflict, and Roles prepares nothing; one that names E itself as the writer is an earlier Roles' fallback, and W replaces it. Absent, as from an older bridge: Roles takes the writer from its journal and, where that names no turn id, ends after the owed round end with no `prepared`. It never sends E as the writer. An older Roles ignores this field."
+            },
+            "refusal": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The forge's refusal, where it refused."
+            },
+            "committed": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40,
+              "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+              "description": "Added (#2964): the explicit committed head of the owing turn, for an exact retry: the owing end's `end_head` H1, or, where that end had none, the first commit that a recovery made, kept even where its push was refused. Roles verifies the checkout is at it, retries that checkpoint and never commits again over it; only the successor writer owns what follows. Absent: nothing was committed for the turn, and any head is a fallback, which fixes no boundary. `turn` stays the original end envelope id, the key of the done and of every `from_turn`."
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "description": "Added (#2445): a round end alone, with no note and no model: the role commits what is there for the turn that owes, pushes, and forms its own part of the handoff record. With `notes`: the next turn, which runs that round end first and is given the refusal in its prompt."
+        },
+        "topic": {
+          "type": "object",
+          "properties": {
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "seat"
+          ],
+          "description": "Added (#2445), for a control seat: the topic that the note's task opens or continues, and its session; absent for a note that names no task (a `distil` note runs in a session of its own, from the base, forgotten when the turn ends)."
+        },
+        "topics": {
+          "type": "array",
+          "items": {
+            "$ref": "../bridge/seat-parts.v1.schema.json"
+          },
+          "description": "Added (#2445), for a control seat: the list of its open topics, which a new session is given after the base, from its own document."
+        },
+        "layers": {
+          "type": "object",
+          "properties": {
+            "core": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "project": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          },
+          "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers). Where the session goes on, the versions that it has, from its binding (doc.bridge.seat `layers`)."
+        },
+        "owner_thread": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The document's revision on the hub. At least 1 (reader check)."
+            },
+            "record": {
+              "$ref": "../owner/doc.owner.thread.v1.schema.json"
+            }
+          },
+          "required": [
+            "revision",
+            "record"
+          ],
+          "description": "Added (hgl-ai#3953), for the deputy: the thread that the note's words are in, doc.owner.thread at that revision, read when the turn starts. Not `thread`, which is the task's. Only for the deputy (reader check)."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (hgl-ai#3953), for the deputy: when the seat's last turn started, UTC. What was done since then is what the turn is told of. Absent: it had none. Only for the deputy (reader check)."
+        },
+        "ways": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The revision of doc.rules that they are from."
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "description": "The row of `ways` in doc.rules.",
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                  },
+                  "text": {
+                    "description": "The way of working, in one line.",
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text"
+                ]
+              }
+            },
+            "since": {
+              "type": "object",
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The revision of doc.rules whose lines the session was given last (doc.bridge.seat, the binding's `ways`). Absent: it was given none."
+                },
+                "changed": {
+                  "type": "array",
+                  "items": {
+                    "description": "The `id` of a line in `lines`.",
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                  },
+                  "description": "The lines that are new to the session or reworded. Empty: none is."
+                },
+                "gone": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "description": "The row of `ways` in doc.rules that the line was from.",
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                      },
+                      "text": {
+                        "description": "The line as the session was given it last.",
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "text"
+                    ]
+                  },
+                  "description": "The lines that the session was given and that hold no more: taken back, or no longer for this role. Empty: none is."
+                }
+              },
+              "required": [
+                "changed",
+                "gone"
+              ],
+              "description": "Added (hgl-ai#5065): what changed since the session was given its lines. Only for a session that goes on, and only where its lines changed; `lines` is whole all the same. A new session has none. Require `binding.session`, a role other than deputy and at least one entry in `changed` or `gone` (reader check)."
+            }
+          },
+          "required": [
+            "revision",
+            "lines"
+          ],
+          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn, and `since` says what changed. After the last line is taken back, `lines` is empty in one request, with `since`. Empty `lines` requires a nonempty `since.gone` and empty `since.changed` (reader check). Absent: there is none."
+        },
+        "flow": {
+          "$ref": "./evt.roles.ready.v1.schema.json#/properties/rule",
+          "description": "Added (hgl-ai#6694), for an implementor: the matching doc.rules.v2 `flow` row at turn start, with `rev` and `needs` as defined by evt.roles.ready.v1 `rule`, including the default needs when the row omits `ready`. It holds for the whole turn, and the Ready repeats it as `rule`. If no row matches, omit `flow` and use today's needs."
+        },
+        "silent_turn_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Added in v4 (hgl-ai#5886, v2 #5709): initial silent-turn alert threshold in minutes from doc.rules.v2 `stall_limits.silent_turn_minutes`. Absent uses 15. Applies to any role that runs a model; live updates arrive on `control.in`."
+        },
+        "programs": {
+          "type": "array",
+          "description": "Added (hgl-ai#7877), for an implementor or a reviewer: one row for each row of `turn_programs` (doc.rules.v2) of the target's repository, in its order. Roles puts each that is there on the turn's PATH by its `name` alone, never a directory of its tar, and says one line for every row in the prompt (contracts/README.md, \"Programs of landed main in a turn\"). None of them stops a turn's start. Absent: the repository names none.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/name"
+              },
+              "for": {
+                "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/for"
+              },
+              "dir": {
+                "type": "string",
+                "pattern": "^/",
+                "description": "The directory on this host with the unpacked tar, which the bridge checked and nobody writes. Roles gives the turn read access to it and no more."
+              },
+              "file": {
+                "$ref": "../rules/doc.rules.v2.schema.json#/properties/turn_programs/additionalProperties/items/properties/file",
+                "description": "The program below `dir`."
+              },
+              "main_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "The commit of landed main that it was built from."
+              },
+              "built_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "For its age in the prompt."
+              },
+              "missing": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300,
+                "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+                "description": "Why it is not there, in one line for the prompt, such as none built yet, too old, or not fetched."
+              }
+            },
+            "required": [
+              "name",
+              "for"
+            ],
+            "oneOf": [
+              {
+                "description": "It is there.",
+                "required": [
+                  "dir",
+                  "file",
+                  "main_sha",
+                  "built_at"
+                ],
+                "properties": {
+                  "missing": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "It is not there.",
+                "required": [
+                  "missing"
+                ],
+                "properties": {
+                  "dir": {
+                    "enum": []
+                  },
+                  "file": {
+                    "enum": []
+                  },
+                  "main_sha": {
+                    "enum": []
+                  },
+                  "built_at": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "turn_id",
+        "seat",
+        "role",
+        "binding",
+        "target"
+      ],
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`. Added (hgl-ai#4464): `life`.",
+      "oneOf": [
+        {
+          "required": [
+            "notes"
+          ],
+          "description": "A note's turn (an owed round end of the turn before, `owed`, is run first).",
+          "properties": {
+            "notes": {
+              "items": {
+                "properties": {
+                  "matched": {
+                    "$ref": "../bridge/doc.bridge.seat.v3.schema.json#/oneOf/0/properties/turn/properties/matched/additionalProperties"
+                  }
+                }
+              }
+            },
+            "probe": {
+              "type": "null"
+            },
+            "mend": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "override"
+          ],
+          "description": "A `ready` override's turn: no model.",
+          "properties": {
+            "notes": {
+              "$ref": "#/properties/request/oneOf/0/properties/notes"
+            },
+            "probe": {
+              "type": "null"
+            },
+            "owed": {
+              "type": "null"
+            },
+            "mend": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "probe"
+          ],
+          "properties": {
+            "notes": {
+              "type": "null"
+            },
+            "owed": {
+              "type": "null"
+            },
+            "mend": {
+              "type": "null"
+            }
+          },
+          "description": "A probe turn: no note."
+        },
+        {
+          "required": [
+            "owed"
+          ],
+          "properties": {
+            "notes": {
+              "type": "null"
+            },
+            "mend": {
+              "type": "null"
+            }
+          },
+          "description": "A round end alone: no note and no model."
+        },
+        {
+          "required": [
+            "mend"
+          ],
+          "properties": {
+            "notes": {
+              "type": "null"
+            },
+            "override": {
+              "type": "null"
+            },
+            "probe": {
+              "type": "null"
+            },
+            "owed": {
+              "type": "null"
+            }
+          },
+          "description": "A wrong-branch Ready mend: no note, no model and no other kind of turn. Its result is an ordinary clean or failed turn result. On success its one Ready draft preserves the original head and test evidence; on a non-containing branch it has no Ready draft."
+        }
+      ]
+    },
+    "control": {
+      "type": "object",
+      "properties": {
+        "out": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "oneOf": [
+              {
+                "description": "A checked evt.roles.limit for the bridge to stamp under this `id` and publish at once.",
+                "required": [
+                  "warning"
+                ],
+                "properties": {
+                  "warning": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
+                        "description": "The warning: its evt.roles.limit envelope id (v2 Event::for_soft_limit_warning)."
+                      },
+                      "kind": {
+                        "const": "evt.roles.limit"
+                      },
+                      "body": {
+                        "$ref": "evt.roles.limit.v2.schema.json"
+                      },
+                      "about": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind",
+                      "body"
+                    ]
+                  },
+                  "silent": {
+                    "enum": []
+                  },
+                  "child_result": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added in v4 (hgl-ai#5886): a checked evt.roles.silent for the bridge to stamp under this `id` and publish at once while the turn continues.",
+                "required": [
+                  "silent"
+                ],
+                "properties": {
+                  "silent": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^silent-[A-Za-z0-9_-]{1,153}$",
+                        "description": "The silent-turn alert envelope id, unique per quiet period and reused on retry."
+                      },
+                      "kind": {
+                        "const": "evt.roles.silent"
+                      },
+                      "body": {
+                        "$ref": "evt.roles.silent.v1.schema.json"
+                      },
+                      "about": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind",
+                      "body"
+                    ]
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "child_result": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added in v4 (hgl-ai#5886): the outcome of one `kill_child` control line, reported back to the bridge so it can finish the override record and reply while the turn continues. The bridge accepts a result only if its request, turn, pid and start all match the pending override. It ignores a result that fails this correlation.",
+                "required": [
+                  "child_result"
+                ],
+                "properties": {
+                  "child_result": {
+                    "type": "object",
+                    "required": [
+                      "request",
+                      "turn",
+                      "pid",
+                      "start",
+                      "outcome"
+                    ],
+                    "properties": {
+                      "request": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                        "description": "The `req.bridge.override` envelope id from `kill_child.request`."
+                      },
+                      "turn": {
+                        "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
+                        "description": "The turn id as `kill_child.turn` gave it, also where roles refuses it as another turn's."
+                      },
+                      "pid": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
+                        "description": "The targeted descendant PID."
+                      },
+                      "start": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
+                        "description": "The targeted OS process start token."
+                      },
+                      "outcome": {
+                        "enum": [
+                          "signalled",
+                          "already_signalled",
+                          "refused"
+                        ],
+                        "description": "`signalled`: verified live descendant below the agent received SIGKILL through its process handle; `already_signalled`: `(pid, start)` was already signalled earlier in this turn under another `request`; `refused`: target did not match active turn, failed live ancestry verification below the agent, had a mismatched start token (recycled PID), exited before signalling, or the signal through the verified process handle failed."
+                      },
+                      "signal": {
+                        "const": "SIGKILL",
+                        "description": "Present on `signalled` only."
+                      },
+                      "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f/\\\\]+$",
+                        "description": "Optional executable basename of the signalled process (never argv)."
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Why no signal was sent (`already_signalled` or `refused`). For a signal failure, report why the handle rejected it."
+                      }
+                    },
+                    "oneOf": [
+                      {
+                        "properties": {
+                          "outcome": {
+                            "const": "signalled"
+                          },
+                          "reason": {
+                            "enum": []
+                          }
+                        },
+                        "required": [
+                          "signal"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "outcome": {
+                            "enum": [
+                              "already_signalled",
+                              "refused"
+                            ]
+                          },
+                          "signal": {
+                            "enum": []
+                          }
+                        },
+                        "required": [
+                          "reason"
+                        ]
+                      }
+                    ]
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "silent": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Lines on stdout before the result, `{\"warning\": ...}`: one per soft limit the run passes (v2 soft_limit::beside, crates/roles/src/soft_limit.rs). A go-on that is applied makes the next warning a new id. Stdout also carries `{\"silent\": ...}` for silent-turn alerts and `{\"child_result\": ...}` for kill-child outcomes while the turn continues."
+        },
+        "in": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "oneOf": [
+              {
+                "description": "The v3 soft-limit decision, with the v4 live controls ruled out of this branch.",
+                "properties": {
+                  "v": {
+                    "const": 1
+                  },
+                  "turn": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._@-]{1,256}$",
+                    "description": "The request's turn_id (v2 SoftLimitAnswer.turn)."
+                  },
+                  "warning": {
+                    "type": "string",
+                    "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
+                    "description": "A warning-scoped answer: the warning's evt.roles.limit envelope id (v2 Event::for_soft_limit_warning). Absent: a turn-level end."
+                  },
+                  "decision": {
+                    "type": "object",
+                    "properties": {
+                      "action": {
+                        "enum": [
+                          "go-on",
+                          "end"
+                        ]
+                      },
+                      "after_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "go-on: the next soft deadline, this many seconds after the answer is applied."
+                      }
+                    },
+                    "required": [
+                      "action"
+                    ],
+                    "description": "v2 SoftLimitDecision.",
+                    "oneOf": [
+                      {
+                        "properties": {
+                          "action": {
+                            "const": "go-on"
+                          }
+                        },
+                        "required": [
+                          "after_secs"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "action": {
+                            "const": "end"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  "by": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                    "description": "Added (card): the hub identity that sent the req.bridge.run, as the hub checked it: the coordinator, the controller's bridge (bridge.<host>) or the operator."
+                  },
+                  "silent_turn_minutes": {
+                    "enum": []
+                  },
+                  "kill_child": {
+                    "enum": []
+                  }
+                },
+                "required": [
+                  "turn",
+                  "decision",
+                  "reason"
+                ],
+                "oneOf": [
+                  {
+                    "required": [
+                      "warning"
+                    ],
+                    "description": "A warning-scoped answer, go-on or end (v2 SoftLimitAnswer): applied only where `warning` is the turn's newest warning, not yet answered, before the hard limit."
+                  },
+                  {
+                    "properties": {
+                      "warning": {
+                        "maxLength": 0,
+                        "description": "Absent: a present warning is never empty."
+                      },
+                      "decision": {
+                        "properties": {
+                          "action": {
+                            "const": "end"
+                          }
+                        }
+                      }
+                    },
+                    "description": "A turn-level end (req.bridge.run `end` with `turn` and no `warning`): applied whenever the turn runs, before its first warning or after any, from any sender that req.bridge.run admits. Added (card): v2 ends a turn only from a warning."
+                  }
+                ]
+              },
+              {
+                "description": "Added in v4 (hgl-ai#5886, v2 #5709): live update to the silent-turn alert threshold from doc.rules.v2 `stall_limits.silent_turn_minutes`. Shifts the deadline relative to the last agent event without manufacturing another event.",
+                "required": [
+                  "turn",
+                  "silent_turn_minutes"
+                ],
+                "properties": {
+                  "turn": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+                    "description": "The running turn's turn_id."
+                  },
+                  "silent_turn_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295,
+                    "description": "New positive threshold in minutes."
+                  },
+                  "decision": {
+                    "enum": []
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "kill_child": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "description": "Added in v4 (hgl-ai#5886, v2 #5709): authorized operator request from `override.bridge.v4` `kill-child` to signal one verified live descendant strictly below the active turn's agent process while the turn continues. The bridge records the override claim before sending this line.",
+                "required": [
+                  "kill_child"
+                ],
+                "properties": {
+                  "kill_child": {
+                    "type": "object",
+                    "required": [
+                      "request",
+                      "turn",
+                      "pid",
+                      "start",
+                      "reason",
+                      "by"
+                    ],
+                    "properties": {
+                      "request": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                        "description": "Envelope id of the `req.bridge.override` request. If roles has already answered this `request` in this turn, it sends the same `child_result` again without signalling."
+                      },
+                      "turn": {
+                        "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
+                        "description": "Active turn id (v2 turns::check_id); roles refuses if it does not match its own turn_id. Before accepting the request, roles must establish the live agent identity against the active launch as specified by cmd.seat.run.v2. If it cannot, roles refuses without signalling."
+                      },
+                      "pid": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
+                        "description": "Target descendant OS PID (> 1, <= i32::MAX)."
+                      },
+                      "start": {
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
+                        "description": "Target OS process start token (`Process::start_token()`), preventing action on a recycled PID."
+                      },
+                      "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\\x00-\\x1f\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$",
+                        "description": "Recorded single-line non-blank operator reason. Reader check: at most 512 UTF-8 bytes."
+                      },
+                      "by": {
+                        "const": "operator",
+                        "description": "Authenticated hub sender checked by the hub and bridge (`operator` only)."
+                      }
+                    }
+                  },
+                  "turn": {
+                    "enum": []
+                  },
+                  "decision": {
+                    "enum": []
+                  },
+                  "warning": {
+                    "enum": []
+                  },
+                  "silent_turn_minutes": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Lines on stdin, one JSON object each: the bridge writes each req.bridge.run decision for a turn, after the hub checked its sender (req.bridge.run's senders), to the one running `roles turn` whose request has that turn_id, and to no other. Roles ignores a soft-limit decision or silence threshold update whose `turn` is not its turn_id. For a mismatched `kill_child.turn`, roles sends a refused `child_result` echoing the request identity. A warning-scoped answer applies only to its newest warning, not yet answered, before the hard limit, and is otherwise ignored, as v2 does; go-on moves only the next soft deadline. A turn-level end applies at once. An applied end stops the run, which fails with the ending controller-ended and the reason. The bridge also sends live `silent_turn_minutes` updates and authorized operator `kill_child` requests to the matching turn."
+        }
+      },
+      "description": "Added (card): the live control exchange of a running turn, on the command's stdio and keyed by the turn id: soft-limit warnings and decisions, silent-turn alerts and live threshold updates, and operator kill-child requests with their outcomes. It ends with the result."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.roles.turn.v5: `roles turn --request FILE --json`: one turn. Level: the task's. The turn request in (`request`, the file's contents); soft-limit warnings, silent-turn alerts and kill-child outcomes out, and controller decisions and live controls in, while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v5 stands alone and carries every field and way of v3 and v4: v3's turn record, ready_refused, flow, matched result snapshots, last_message, resume_head, owed writer and programs, and v4's silent_turn_minutes, silent and kill_child controls (hgl-ai#4960, #6597, #6694, #6827, #6957, #7013, #2976, #7877, #5886). It adds request.mend for a no-model wrong-branch Ready repair (hgl-ai#8865). The new request oneOf branch is why this takes the next major version: an older reader must not ignore mend and publish an ordinary Ready. cmd.roles.turn.v3 and v4 stay while a unit.toml or schema names them. This schema references no other version of cmd.roles.turn.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "clean",
+                "quota",
+                "failed",
+                "stopped",
+                "shutdown",
+                "blocked",
+                "busy",
+                "prep-failed",
+                "cannot-start"
+              ],
+              "description": "v2 Outcome, by variant."
+            },
+            "why": {
+              "type": "string",
+              "description": "quota, blocked, busy, prep-failed, cannot-start: v2's text."
+            },
+            "failure": {
+              "type": "object",
+              "properties": {
+                "why": {
+                  "type": "string"
+                },
+                "ending": {
+                  "type": "object",
+                  "description": "v2 EventEnding."
+                },
+                "cause": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "progress": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "note": {
+                  "type": "object",
+                  "properties": {
+                    "seq": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "kind": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "from": {
+                      "$ref": "../bridge/seat-ref.v1.schema.json",
+                      "description": "v2 EventNoteRef.from: the note's sender. v3 writes a seat by its parts (seat-ref.v1); a bare string is v2's written name, legacy only."
+                    }
+                  },
+                  "required": [
+                    "seq",
+                    "kind",
+                    "from"
+                  ]
+                },
+                "task": {
+                  "type": "object",
+                  "properties": {
+                    "repo": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                      "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                    },
+                    "issue": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "repo",
+                    "issue"
+                  ]
+                },
+                "ready_refused": {
+                  "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/ready_refused",
+                  "description": "Added (hgl-ai#6597): the turn asked for a Ready build, brought an order again to send the Ready that an earlier turn of it asked for, or is a wrong-branch Ready mend (request.mend). In the first two cases roles refused the Ready or could not make the request at the turn's end, with the work pushed. A mend also uses this field when the checkout's HEAD differs from `ready.env.about.head`, its work does not contain the claimed branch, its checkout is dirty, set-branch is refused or its push is uncertain; no Ready is sent, and `round_end.pushed` says whether the work was pushed. `head` is `round_end.head`. The bridge states it in the turn's end (evt.bridge.turn.v3)."
+                },
+                "turn_id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "why",
+                "ending",
+                "turn_id"
+              ],
+              "description": "v2 Failure."
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|note\\.[a-z][a-z0-9_-]*|req\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_-]*)$",
+                    "description": "The message's kind: a role event, a note, or a request that the role may send."
+                  },
+                  "body": {
+                    "description": "Check the body against the contract selected by kind before publishing. Only evt.roles.ready selects ready-draft.v1. In landed-distil, note.distil ignores an extra body.branch even when empty."
+                  },
+                  "about": {
+                    "type": "object"
+                  },
+                  "to": {
+                    "$ref": "../bridge/seat-parts.v1.schema.json",
+                    "description": "A note: the seat it is for, by its parts."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "body"
+                ],
+                "description": "Added (card): a checked message for the bridge to stamp and publish."
+              },
+              "description": "Added (card): the checked messages, in order, for the bridge to stamp and publish. A debugger's or a test writer's build names its own tree (req.builder.run `tree`, the worker's debug or test tree); the bridge publishes a kind or a request only where the role of that seat may."
+            },
+            "record": {
+              "$ref": "../bridge/evt.bridge.turn.v3.schema.json",
+              "description": "The turn record, as evt.bridge.turn has it (v2 TurnRecord, which roles writes in crates/roles/src/record.rs)."
+            },
+            "last_message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Added (hgl-ai#6827): the complete redacted final visible assistant message of this worker turn, with line breaks preserved. Redact before deriving the legacy summary or splitting any text. Roles sets result.record.summary_truncated when it knows whether it cut the summary for length. The bridge carries this flag onto the matching end, including when it cannot store the complete message. The bridge alone sets last_message_parts. Omit where no complete message was captured or where the turn ran no model. Older producers omit it. This result-only field is for the bridge to preserve as doc.bridge.turn-message, for display only."
+            },
+            "handoff": {
+              "$ref": "handoff.v1.schema.json",
+              "description": "Added (#2445): the handoff draft at round end. The bridge completes role.asked and writes the record (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
+            },
+            "round_end": {
+              "type": "object",
+              "properties": {
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The head that the round end committed. For a mend, which commits nothing, the checkout's unchanged HEAD."
+                },
+                "branch": {
+                  "enum": [
+                    "task",
+                    "probe"
+                  ],
+                  "description": "Pushed to the task's branch (an implementor) or to a probe branch of the task (a debugger, a test writer, and a reviewer's own test code from the test tree)."
+                },
+                "pushed": {
+                  "type": "boolean",
+                  "description": "The forge took the push. false: the round end is owed, and the turn fails, or ends `blocked` where the check of the commit refused its files (hgl-ai#4242: evt.roles.blocked.v1 `commit_refused`), or `busy` where another git process still held the checkout after the role's own tries. For a mend it reports the actual push: false for a dirty checkout or an uncertain push, and true where set-branch was refused only after the push completed."
+                },
+                "refusal": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The forge's refusal. For a mend whose set-branch registration fails after a push, tree's set-branch error instead; for a dirty checkout or an uncertain push, why nothing more can safely be done."
+                },
+                "commits": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  }
+                }
+              },
+              "required": [
+                "head",
+                "pushed"
+              ],
+              "description": "Added (#2445): this turn's own round end, the role's step and not the model's: it commits what the turn left and pushes it, after a clean turn and after a failed one. A reviewer writes nothing in the task's tree; its own test code goes from the test tree to a probe branch. None for a probe, or a turn with no tree. An owed round end that the turn ran first is `owed_end`, apart."
+            },
+            "probe": {
+              "type": "object",
+              "properties": {
+                "proven": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "proven"
+              ],
+              "description": "Added (#2445): a probe turn's answer: whether the session named the note to expect."
+            },
+            "place_removed": {
+              "type": "boolean",
+              "description": "Added (#2445): the turn that a `landed` or `closed` note starts at a worker had tree remove the task's place on this host."
+            },
+            "owed_end": {
+              "type": "object",
+              "properties": {
+                "turn": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                  "description": "The end id of the turn that owed (request `owed.turn`)."
+                },
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The head committed for the owing turn: the head of that turn's link, which the bridge states in round-end-done."
+                },
+                "commits": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  }
+                },
+                "pushed": {
+                  "type": "boolean",
+                  "description": "The forge took the push."
+                },
+                "refusal": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The forge's refusal."
+                },
+                "committed": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "Added (#2964): the explicit committed head of the owing turn that this round end settled (request `owed.committed`, or the first recovery commit, even if its push was refused). `head` without it is a fallback and no checkpoint. The role sends it again in `prepared.checkpoint.committed`."
+                }
+              },
+              "required": [
+                "turn",
+                "head"
+              ],
+              "description": "Added (#2445): a round end alone, or a turn that ran an owed round end first: the turn that owed and the head committed for it, apart from this turn's own round end (`round_end`), so each writer's link has its own head."
+            },
+            "run": {
+              "type": "object",
+              "properties": {
+                "session": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The session that the run left, as the seat adaptor's result names it: the bridge writes it in the binding."
+                },
+                "result_ok": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "Whether the model gave a result (the seat adaptor's result_ok): a `task-only` binding is proven by its first turn with true."
+                }
+              },
+              "required": [
+                "session",
+                "result_ok"
+              ],
+              "description": "Added (#2445): what the seat adaptor's run left: the session and whether the model gave a result. None where no model ran."
+            },
+            "layers": {
+              "type": "object",
+              "properties": {
+                "core": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "project": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "role": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                }
+              },
+              "description": "Added (#2445): the versions of the three base layers that the session now has, which the bridge writes in the binding (doc.bridge.seat `layers`)."
+            }
+          },
+          "required": [
+            "outcome",
+            "messages"
+          ],
+          "description": "The turn result: v2 TurnOut.outcome, with the checked messages. Left out of `TurnOut`: `binding_idx` (the request's `binding` names it) and `audit_tree` (the review registration captured before the run), the bridge's own.",
+          "oneOf": [
+            {
+              "properties": {
+                "outcome": {
+                  "const": "failed"
+                }
+              },
+              "required": [
+                "failure"
+              ]
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "clean",
+                    "stopped",
+                    "shutdown"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "quota",
+                    "blocked",
+                    "busy",
+                    "prep-failed",
+                    "cannot-start"
+                  ]
+                }
+              },
+              "required": [
+                "why"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

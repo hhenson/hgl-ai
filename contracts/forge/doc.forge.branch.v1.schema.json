@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.forge.branch.v1, at doc.forge.branch.<repo>.<issue>: the branch that the forge adaptor has claimed for one task, and the pull request bound to that claim where one is known. `<repo>` is key-token.v1 and `<issue>` is its decimal number. The forge adaptor alone writes it, by revision. It is the public source of the task's branch for roles, bridge and tree reopen callers; none reads or derives the private binding's digest key. At start, before serving a Ready, the adaptor examines every saved private doc.forge.binding claim and creates this document where it is absent or replaces it where it differs. The same order holds at every later change: the private binding is written first and this document second. A stop between the two is made good at the next start. The document stands before any refusal with expected_branch is published. A reader matches repo and issue to the task and life to the turn or tree life, and treats a missing document or a mismatch as no branch it may use, never as permission to invent one. `pr` is omitted until a pull request is known. An open pull request continues into a later life with its branch: branch and pr stay, and life changes only once a Ready of that later life is published. Until then a reader of the later life sees the mismatch and does not use the document. Only a life that starts a new claim replaces branch, pr and life together. No v2 source (hgl-ai#8865). Level: the task's.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "The task's repository, as envelope.v1 about.repo; the key names its key-token.v1 form."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The task's issue, also named by the key."
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The active claimed branch, in the form that evt.roles.ready.v1 `branch` and the tree commands take. The forge checks that it is a valid non-main branch and that no other active task claims it."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The pull request of this claim, where the forge has verified or created one. Absent while none is known. It is never taken from the issue number."
+    },
+    "life": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The task life of this claim: 0 for the first, and also where a binding that named no EVT life began a later one; otherwise the reopening's EVT place, as cmd.roles.turn.v3 `life` and the tree's life records have it. A binding's own number never stands in this field. A reader of another life does not use this branch for its own."
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "branch",
+    "life"
+  ]
+}
