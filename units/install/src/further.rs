@@ -176,24 +176,14 @@ fn start(cmd: &mut Command) -> Result<ExitCode> {
     part(Part::Start, Err(cmd.exec()))
 }
 
-fn request(
-    home: &Path,
-    cmd: &mut Command,
-    words: &[&str],
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> Result<ExitCode> {
-    let path = home.join(format!(".handover-{}", new_id()));
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let dir = Temporary(path);
-    let bundle = dir.0.join("bundle");
-    let mut payload = match words {
+fn payload(home: &Path, words: &[&str], input: &mut impl BufRead) -> Result<serde_json::Value> {
+    match words {
         ["login", name, by @ ("device" | "pasted")] if account_ok(name) => {
             let root = files::directory(home, false)?;
             let at = home.join("logins");
             let logins = files::child_dir(&root, &at, false)?;
             files::child_dir(&logins, &at.join(name), true)?;
-            serde_json::json!({"account":name,"by":by})
+            Ok(serde_json::json!({"account":name,"by":by}))
         }
         [
             "export" | "accepts" | "import" | "where" | "forget",
@@ -208,10 +198,24 @@ fn request(
             // The parser's own text can quote the input.
             let value = value.map_err(|_| Told::from(Cause::Json))?;
             ensure!(value.is_object(), Told::from(Cause::Object));
-            value
+            Ok(value)
         }
         _ => anyhow::bail!(Told::from(Cause::Operation)),
-    };
+    }
+}
+
+fn request(
+    home: &Path,
+    cmd: &mut Command,
+    words: &[&str],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<ExitCode> {
+    let path = home.join(format!(".handover-{}", new_id()));
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let dir = Temporary(path);
+    let bundle = dir.0.join("bundle");
+    let mut payload = payload(home, words, input)?;
     // A session travels over the pipes, never through a caller-chosen
     // path. Only the adaptor sees the private path in its request.
     let limit = 256 << 20;
@@ -308,8 +312,7 @@ mod tests {
     fn a_malformed_request_is_refused_without_its_text() {
         let (_dir, home, _) = place();
         let said = |words: &[&str], line: &[u8]| {
-            let mut cmd = Command::new("none");
-            let done = request(&home, &mut cmd, words, &mut &*line, &mut vec![]);
+            let done = payload(&home, words, &mut &*line);
             let e = part(Part::Request, done).unwrap_err();
             assert!(!format!("{e:#}").contains("s3cret"));
             known(&e)
