@@ -19,15 +19,33 @@ fn copy(from: &Path, to: &Path) {
 
 #[test]
 fn a_turn_hands_in_after_the_staged_program_was_exchanged() {
+    static CLI: OnceLock<PathBuf> = OnceLock::new();
+    let cli = CLI.get_or_init(|| built("cli", "hgl-ai"));
+    assert!(cli.is_file(), "missing built cli at {}", cli.display());
+
     let f = Fixture::new();
-    // The fixture's `hgl-ai` starts the client that the turn names, as the front does
-    // (hgl-ai#8575), and the staged one where none is named.
-    let staged = f.root.join("staged/hgl-ai-roles");
+    // Install the real `hgl-ai` front with roles as its one unit. The fixture's own
+    // `bin/hgl-ai` still stands in for unrelated units and routes roles' groups to it.
+    let install = f.root.join("install");
+    copy(cli, &install.join("bin/hgl-ai"));
+    let unit = install.join("units/roles");
+    fs::create_dir_all(unit.join("bin")).unwrap();
+    fs::write(
+        unit.join("unit.toml"),
+        concat!(
+            "name = \"roles\"\n",
+            "job = \"Roles\"\n",
+            "platforms = [\"linux-x86_64\", \"macos-arm64\"]\n",
+            "commands = [\"roles\", \"note\", \"ask\", \"act\", \"issue\", \"record\"]\n",
+        ),
+    )
+    .unwrap();
+    let staged = unit.join("bin/hgl-ai-roles");
     copy(&program(), &staged);
     let front = f.root.join("bin/hgl-ai");
     let text = fs::read_to_string(&front).unwrap();
-    let client = r#"exec "${HGL_AI_ROLES_CLIENT:-staged/hgl-ai-roles}" "$@""#;
-    let named = text.replace(r#"exec roles "$@""#, client);
+    let real = r#"HGL_AI_ROOT="$PWD/install" exec install/bin/hgl-ai "$@""#;
+    let named = text.replace(r#"exec roles "$@""#, real);
     assert_ne!(named, text);
     fs::write(&front, named).unwrap();
     script(&f.root.join("later"), LATER);
@@ -37,9 +55,9 @@ fn a_turn_hands_in_after_the_staged_program_was_exchanged() {
 if [ "$1" = where ]; then exec location/program "$@"; fi
 cat >prompt
 echo change >>"$9/file"
-staged=staged/hgl-ai-roles
-mv later $staged
-if $staged direct >refused; then exit 1; fi
+staged=install/units/roles/bin/hgl-ai-roles
+mv later "$staged"
+if (unset HGL_AI_ROLES_CLIENT; hgl-ai note send --kind ready --headline Sooner. --body done --json) >refused; then exit 1; fi
 echo "$HGL_AI_ROLES_CLIENT" >client
 hgl-ai note send --kind ready --headline Sooner. --body done --json >ack
 exec run/program "$@""#,
@@ -60,9 +78,13 @@ exec run/program "$@""#,
     assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
 
-    // The later program ran once, by its own path, and the server did not know its request.
+    // Without HGL_AI_ROLES_CLIENT the real front ran the staged later program, and the server
+    // did not know its request. With it the turn's Ready ran the serving program instead.
     let ran = fs::read_to_string(f.root.join("later-ran")).unwrap();
-    assert_eq!(ran, "direct\n");
+    assert_eq!(
+        ran,
+        "note send --kind ready --headline Sooner. --body done --json\n"
+    );
     assert_eq!(read(f.root.join("refused"))["error"], "not a turn request");
     assert_eq!(read(f.root.join("ack"))["deferred"], true);
     let build = find(&r, "req.builder.run").unwrap();
