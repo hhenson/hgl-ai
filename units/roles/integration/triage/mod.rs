@@ -1,13 +1,127 @@
-//! hgl-ai#4555: a triage pass over one repository's issues, with the bridge played. Its
-//! turn has no topic, so the bridge gives no `--prepared-v1`.
+//! hgl-ai#4555, hgl-ai#8826: a triage pass over one repository's issues, with the bridge
+//! played. Its turn has no topic, so the bridge gives no `--prepared-v1`.
 use super::ended::HOLD;
-use super::prepared::{Wake, serve};
-use super::relay::{answer, error};
+use super::prepared::{TOKEN, Wake};
+use super::relay::{Taken, answer, error};
 use super::*;
-use std::{net::TcpListener, thread};
+use std::{
+    io::BufReader,
+    net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+struct Done {
+    ended: Arc<AtomicBool>,
+    _wake: Wake,
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+}
 
 pub const PLAIN: [&str; 3] = ["--request", "request", "--json"];
 const COUNT: &str = "1 bundle, 4 members, 2 closed, 3 left alone.\n";
+
+/// Answer the pre-pass `req.forge.find` calls (open list with one new issue `#99`, empty
+/// closed bundles, and whole issue `#99`) on a played bridge listener.
+pub fn answer_prepass(bridge: &TcpListener) {
+    let open = json!({
+        "issues": [{
+            "repo": "demo",
+            "issue": 99,
+            "title": "Sample new issue",
+            "state": "open",
+            "labels": ["unit:roles"],
+            "created_at": "20261225T150000Z",
+            "updated_at": "20261225T150000Z"
+        }],
+        "as_of": "20261225T150000Z"
+    });
+    let closed = json!({"issues": [], "as_of": "20261225T150000Z"});
+    let whole = json!({
+        "issue": {
+            "repo": "demo",
+            "issue": 99,
+            "title": "Sample new issue",
+            "state": "open",
+            "labels": ["unit:roles"],
+            "created_at": "20261225T150000Z",
+            "updated_at": "20261225T150000Z",
+            "texts": [{"by": "v3-forge", "at": "20261225T150000Z", "text": "Ready-made body of #99."}]
+        },
+        "as_of": "20261225T150000Z"
+    });
+    for value in [open, closed, whole] {
+        let taken = Taken::next(bridge);
+        assert_eq!(taken.1["send"]["kind"], "req.forge.find", "{}", taken.1);
+        let ok = json!({"id": "req-prepass", "state": "done", "value": value});
+        taken.answer(&json!({"ok": ok}).to_string());
+    }
+}
+
+/// Serve `doc.rules` and `req.forge.find` on a played bridge listener until `ended` says the
+/// role finished and a wake connection arrives (hgl-ai#6134).
+fn serve_triage(listener: &TcpListener, ended: impl Fn() -> bool) {
+    loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        if line.is_empty() {
+            if ended() {
+                return;
+            }
+            continue;
+        }
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["token"], TOKEN);
+        let answer = match request["read"]["doc"].as_str() {
+            Some("doc.rules") => json!({"ok":{"revision":7,"value":{"context":{}}}}),
+            _ => default_find_reply(&request),
+        };
+        writeln!(stream, "{answer}").unwrap();
+    }
+}
+
+fn default_find_reply(request: &Value) -> Value {
+    let body = &request["send"]["body"];
+    let value = if body.get("issue").is_some() {
+        json!({
+            "issue": {
+                "repo": "demo",
+                "issue": 99,
+                "title": "Sample new issue",
+                "state": "open",
+                "labels": ["unit:roles"],
+                "created_at": "20261225T050000Z",
+                "updated_at": "20261225T050000Z",
+                "texts": [{"by": "v3-forge", "at": "20261225T050000Z", "text": "Ready-made body of #99."}]
+            },
+            "as_of": "20261225T060000Z"
+        })
+    } else if body["state"] == "closed" {
+        json!({"issues": [], "as_of": "20261225T060000Z"})
+    } else {
+        json!({
+            "issues": [{
+                "repo": "demo",
+                "issue": 99,
+                "title": "Sample new issue",
+                "state": "open",
+                "labels": ["unit:roles"],
+                "created_at": "20261225T050000Z",
+                "updated_at": "20261225T050000Z"
+            }],
+            "as_of": "20261225T060000Z"
+        })
+    };
+    json!({"ok":{"id":"req-triage","state":"done","value":value}})
+}
 
 /// The played adaptor. Its run is the seat's: it reads its directory and gives its count.
 const SEAT: &str = r#"
@@ -93,13 +207,18 @@ impl Fixture {
         self.with_rules(req, turn)
     }
 
-    /// Run the role of `req` by `turn`, with a bridge that has the rules and nothing else.
+    /// Run the role of `req` by `turn`, with a bridge serving rules and a default open issue.
     fn with_rules(&self, req: &Value, turn: impl FnOnce(Command) -> Value) -> Value {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let flag = ended.clone();
         thread::scope(|s| {
-            s.spawn(|| serve(&bridge, |p| panic!("a pass prepares nothing: {p}")));
-            let _wake = Wake(address);
+            s.spawn(|| serve_triage(&bridge, || flag.load(Ordering::SeqCst)));
+            let _done = Done {
+                ended,
+                _wake: Wake(address),
+            };
             turn(self.bridged(req, &bridge, &PLAIN))
         })
     }
@@ -153,6 +272,8 @@ fn a_pass_reads_main_as_the_forge_has_it_and_gives_its_count() {
         "3 issues were opened since then",
         "Start with 3 to 6 issues",
         "hgl-ai issues close",
+        "Sample new issue",
+        "Ready-made body of #99.",
     ] {
         assert!(prompt.contains(part), "{part}: {prompt}");
     }
@@ -172,111 +293,126 @@ fn a_pass_reads_main_as_the_forge_has_it_and_gives_its_count() {
         read(f.root.join("forgotten")),
         json!({"account":req["binding"]["account"],"binding":binding})
     );
+
+    // A second pass with the same unchanged issue #99 remembers it was left alone and finishes
+    // automatically without launching the model.
+    let r2 = f.passed(&req);
+    assert_eq!(r2["outcome"], "clean", "{r2}");
+    f.no_task(&r2, &["evt.roles.done"]);
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 #[test]
 fn a_pass_finds_and_writes_through_its_bridge() {
     let f = Fixture::triage();
     let req = f.pass("new-issues");
-    let r = f.held(&req, &PLAIN, |held| {
-        let send = |kind: &str, body: Value| json!({"send":{"kind":kind,"body":body}});
-        let write = |op: &str| {
-            send(
-                "req.forge.write",
-                json!({"op":op,"key":"k-1","repo":"demo","number":31}),
-            )
-        };
-        let mut foreign = write("close_issue");
-        foreign["send"]["body"]["repo"] = json!("example-repo");
-        // Refused here: the bridge next takes the requests below.
-        for (asked, why) in [
-            (write("set_dependency"), "may not set_dependency"),
-            (write("rename_label"), "may not rename_label"),
-            (foreign, "writes to demo alone"),
-            (
-                send("req.rules.set", json!({})),
-                "may not send req.rules.set",
-            ),
-            (send("evt.roles.done", json!({})), "hgl-ai note send"),
-        ] {
-            let refused = error(held.ask(asked));
-            assert!(refused.contains(why), "{refused}");
-        }
-        // Each request and result is one of the version that the bridge sends for triage.
-        let example =
-            |id: &str, name: &str| contract(&format!("forge/{id}.examples/ok/{name}.json"));
-        let (find, write) = ("req.forge.find.v2", "req.forge.write.v3");
-        let (found, written) = ("forge-find-result.v2", "forge-write-result.v2");
-        let mut label_gone = example(written, "label-added");
-        // A key names one write, so the removal has its own.
-        label_gone["op"] = json!("remove_label");
-        label_gone["key"] = json!("tri-1:2385:risk-gone");
-        for (id, name, op, result, value) in [
-            (find, "list", None, found, example(found, "list")),
-            (find, "issue", None, found, example(found, "issue")),
-            (
-                write,
-                "create-issue",
-                None,
-                written,
-                example(written, "issue-created"),
-            ),
-            (
-                write,
-                "comment",
-                None,
-                written,
-                example(written, "comment-posted"),
-            ),
-            (
-                write,
-                "add-label",
-                None,
-                written,
-                example(written, "label-added"),
-            ),
-            (
-                write,
-                "add-label",
-                Some("remove_label"),
-                written,
-                label_gone,
-            ),
-            (
-                write,
-                "close-issue",
-                None,
-                written,
-                example(written, "issue-closed"),
-            ),
-        ] {
-            let mut whole = example(id, name);
-            if id == write {
-                whole["body"]["repo"] = json!("demo");
+    let r = f.while_held_with(
+        &req,
+        &PLAIN,
+        |bridge| {
+            super::lines::rules(bridge, &json!({}));
+            answer_prepass(bridge);
+        },
+        |held| {
+            let send = |kind: &str, body: Value| json!({"send":{"kind":kind,"body":body}});
+            let write = |op: &str| {
+                send(
+                    "req.forge.write",
+                    json!({"op":op,"key":"k-1","repo":"demo","number":31}),
+                )
+            };
+            let mut foreign = write("close_issue");
+            foreign["send"]["body"]["repo"] = json!("example-repo");
+            // Refused here: the bridge next takes the requests below.
+            for (asked, why) in [
+                (write("set_dependency"), "may not set_dependency"),
+                (write("rename_label"), "may not rename_label"),
+                (foreign, "writes to demo alone"),
+                (
+                    send("req.rules.set", json!({})),
+                    "may not send req.rules.set",
+                ),
+                (send("evt.roles.done", json!({})), "hgl-ai note send"),
+            ] {
+                let refused = error(held.ask(asked));
+                assert!(refused.contains(why), "{refused}");
             }
-            if let Some(op) = op {
-                whole["body"]["op"] = json!(op);
-                whole["body"]["key"] = value["key"].clone();
+            // Each request and result is one of the version that the bridge sends for triage.
+            let example =
+                |id: &str, name: &str| contract(&format!("forge/{id}.examples/ok/{name}.json"));
+            let (find, write) = ("req.forge.find.v2", "req.forge.write.v3");
+            let (found, written) = ("forge-find-result.v2", "forge-write-result.v2");
+            let mut label_gone = example(written, "label-added");
+            // A key names one write, so the removal has its own.
+            label_gone["op"] = json!("remove_label");
+            label_gone["key"] = json!("tri-1:2385:risk-gone");
+            for (id, name, op, result, value) in [
+                (find, "list", None, found, example(found, "list")),
+                (find, "issue", None, found, example(found, "issue")),
+                (
+                    write,
+                    "create-issue",
+                    None,
+                    written,
+                    example(written, "issue-created"),
+                ),
+                (
+                    write,
+                    "comment",
+                    None,
+                    written,
+                    example(written, "comment-posted"),
+                ),
+                (
+                    write,
+                    "add-label",
+                    None,
+                    written,
+                    example(written, "label-added"),
+                ),
+                (
+                    write,
+                    "add-label",
+                    Some("remove_label"),
+                    written,
+                    label_gone,
+                ),
+                (
+                    write,
+                    "close-issue",
+                    None,
+                    written,
+                    example(written, "issue-closed"),
+                ),
+            ] {
+                let mut whole = example(id, name);
+                if id == write {
+                    whole["body"]["repo"] = json!("demo");
+                }
+                if let Some(op) = op {
+                    whole["body"]["op"] = json!(op);
+                    whole["body"]["key"] = value["key"].clone();
+                }
+                let body = whole["body"].take();
+                let stream = held.ask(send(whole["env"]["kind"].as_str().unwrap(), body));
+                let taken = held.taken();
+                whole["body"] = taken.1["send"]["body"].clone();
+                assert_eq!(whole["env"]["kind"], taken.1["send"]["kind"]);
+                for (id, value) in [(id, &whole), (result, &value)] {
+                    let errors = check(id, value);
+                    assert!(errors.is_empty(), "{id} {name}: {errors:?}");
+                }
+                if id == write {
+                    assert_eq!(value["key"], whole["body"]["key"], "{name}");
+                    assert_eq!(value["op"], whole["body"]["op"], "{name}");
+                }
+                let ok = json!({"id":"req-0101-7c1e","state":"done","value":value});
+                let reply = json!({ "ok": ok }).to_string();
+                taken.answer(&reply);
+                assert_eq!(answer(stream), format!("{reply}\n"));
             }
-            let body = whole["body"].take();
-            let stream = held.ask(send(whole["env"]["kind"].as_str().unwrap(), body));
-            let taken = held.taken();
-            whole["body"] = taken.1["send"]["body"].clone();
-            assert_eq!(whole["env"]["kind"], taken.1["send"]["kind"]);
-            for (id, value) in [(id, &whole), (result, &value)] {
-                let errors = check(id, value);
-                assert!(errors.is_empty(), "{id} {name}: {errors:?}");
-            }
-            if id == write {
-                assert_eq!(value["key"], whole["body"]["key"], "{name}");
-                assert_eq!(value["op"], whole["body"]["op"], "{name}");
-            }
-            let ok = json!({"id":"req-0101-7c1e","state":"done","value":value});
-            let reply = json!({ "ok": ok }).to_string();
-            taken.answer(&reply);
-            assert_eq!(answer(stream), format!("{reply}\n"));
-        }
-    });
+        },
+    );
     assert_eq!(r["outcome"], "clean", "{r}");
     f.no_task(&r, &["evt.roles.run", "evt.roles.done"]);
 }
@@ -298,6 +434,8 @@ fn a_pass_sends_its_count_alone_and_fails_without_it() {
     assert_eq!(r["outcome"], "clean", "{r}");
     f.no_task(&r, &["evt.roles.run", "evt.roles.done"]);
 
+    // Remove saved memory so the second run launches the model and tests missing count.
+    let _ = fs::remove_dir_all(f.root.join("state/hgl-ai/roles/triage"));
     fs::remove_file(f.root.join("count")).unwrap();
     let r = f.passed(&f.pass("daily"));
     assert_eq!(r["outcome"], "failed", "{r}");

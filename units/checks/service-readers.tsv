@@ -44,7 +44,6 @@ install/owner/console:Plan	console
 install/owner/console:Program	release.program
 install/owner/pairs:Plan	pairs
 install/owner/release:Plan	release
-install/owner/window:File	window
 install/owner:Plan	owner
 install/pair:Limits	client.limits.pair
 kit/login_file:Keys	login

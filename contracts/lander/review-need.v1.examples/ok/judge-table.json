@@ -1,0 +1,41 @@
+{
+  "rule": "gpt-only-complex",
+  "path": "sol-then-astra",
+  "stage": "final",
+  "role": "review-final",
+  "last": true,
+  "accepts": {
+    "who": {
+      "seat": ["worker.review*"],
+      "family": ["gpt", "gemini"],
+      "model": ["*-astra"],
+      "effort": ["high", "xhigh"],
+      "runtime": ["codex"]
+    },
+    "proof": ["bridge", "sender"],
+    "writers_count": false,
+    "wrote": {"known": ["gpt"]},
+    "family_not": [
+      {"by": "authors", "names": {"known": ["gpt"]}},
+      {"by": "stage:first", "names": {"known": ["gpt"]}}
+    ],
+    "seat_not": [
+      {"by": "contributors", "names": {"known": ["worker.review.demo.12"]}},
+      {"by": "stage:first", "names": {"known": ["worker.review.demo.12"]}}
+    ],
+    "main": "stacked",
+    "carry": ["same-patch", "delta"],
+    "after": [{"stage": "first", "seq": 41}],
+    "after_finding": {"known": 39},
+    "early": [31, 40, 42]
+  },
+  "refused": [
+    {"seq": 30, "seat": "worker.review.demo.12", "cause": {"verdict": "findings"}},
+    {"seq": 31, "seat": "worker.review.demo.12", "cause": "early"},
+    {"seq": 32, "seat": "worker.review.demo.12", "cause": {"writer": "gpt"}},
+    {"seq": 33, "seat": "worker.review.demo.12", "cause": {"proof": {"proven": {"kind": "stamp", "note": "no review registry configured"}}}},
+    {"seq": 34, "seat": "worker.review.demo.12", "cause": {"who": {"key": "model", "value": {"known": "gemini-3-neon"}}}},
+    {"seq": 35, "seat": "worker.review.demo.12", "cause": {"main": {"not_carried": "main changed a reviewed file"}}},
+    {"seq": 38, "seat": "worker.review.demo.12", "cause": {"seat": {"seat": "worker.review.demo.12", "by": "contributors"}}}
+  ]
+}

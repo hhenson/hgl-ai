@@ -14,3 +14,8 @@ note = "owner and the operator at the owner's word; every one goes through the s
 name = "req.lander.check-rules"
 senders = ["rules"]
 note = "compare two rules snapshots before publication, without starting work"
+
+[[request]]
+name = "req.lander.needs"
+senders = ["coordinator"]
+note = "read-only review forecasts at a retained rules revision; the request id is a digest of the body"
