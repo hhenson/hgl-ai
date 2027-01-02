@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::lock::{self, FileLock};
+use super::lock::{self, FileLock};
 
 /// How the name of a process's file begins; its pid and a number follow.
 const PROCESS: &str = "process.";
@@ -28,11 +28,26 @@ fn dir(root: &Path) -> PathBuf {
 }
 
 /// The pid in the name of a process's file.
-pub(crate) fn pid(process: &str) -> Option<u32> {
+pub fn pid(process: &str) -> Option<u32> {
     let (pid, number) = process.strip_prefix(PROCESS)?.split_once('.')?;
     // The name can come from a file, and becomes a path.
     number.parse::<u64>().ok()?;
     pid.parse().ok()
+}
+
+fn check_job(id: &str) -> Result<(), String> {
+    let b = id.as_bytes();
+    let ok = b.len() == 22
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 15 => *c == b'-',
+            0..=14 => c.is_ascii_digit(),
+            _ => c.is_ascii_hexdigit() && !c.is_ascii_uppercase(),
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid job id {id:?}"))
+    }
 }
 
 /// The files that this process holds.
@@ -50,16 +65,16 @@ struct Own {
 
 /// What other processes hold.
 #[derive(Default)]
-pub(crate) struct Others {
-    pub(crate) processes: Vec<String>,
+pub struct Others {
+    pub processes: Vec<String>,
     /// The processes that are gone and whose commands nobody has ended yet.
-    pub(crate) gone: Vec<String>,
-    pub(crate) builds: Vec<Held>,
+    pub gone: Vec<String>,
+    pub builds: Vec<Held>,
 }
 
 /// A build that another process runs.
-pub(crate) struct Held {
-    pub(crate) build: String,
+pub struct Held {
+    pub build: String,
     path: PathBuf,
     // Open from the first look on: a file that another reader removes later still says
     // how its process let it go.
@@ -68,16 +83,16 @@ pub(crate) struct Held {
 
 /// The file of a build whose process is gone, or is going, and did not let it go itself.
 /// Dropped, it stays for the next look.
-pub(crate) struct Left {
+pub struct Left {
     /// The name of that process.
-    pub(crate) process: String,
+    pub process: String,
     path: PathBuf,
     lock: FileLock,
 }
 
 impl Left {
     /// Remove the file. Only once the commands of the process are ended.
-    pub(crate) fn remove(self) -> io::Result<()> {
+    pub fn remove(self) -> io::Result<()> {
         drop_stale(&self.path, &self.lock)
     }
 }
@@ -85,7 +100,7 @@ impl Left {
 impl Held {
     /// Wait until no process holds it. `None`: its process has let it go, and the file is
     /// removed.
-    pub(crate) async fn released(self) -> io::Result<Option<Left>> {
+    pub async fn released(self) -> io::Result<Option<Left>> {
         lock::apart(move || {
             let lock = FileLock::lock_open(self.file)?;
             let process = lock.read(NAME_BYTES)?.trim().to_owned();
@@ -144,7 +159,7 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Whether a builder of another process has `root` too.
-pub(crate) fn shared(root: &Path) -> io::Result<bool> {
+pub fn shared(root: &Path) -> io::Result<bool> {
     let dir = dir(root);
     for name in names(&dir)? {
         let other = pid(&name).is_some_and(|pid| pid != std::process::id());
@@ -191,7 +206,7 @@ impl Live {
 
     fn take_locked(&self, id: &str, own: &mut Own) -> io::Result<bool> {
         // The ID becomes a file name, and `others` sees no other names.
-        crate::build::check_build_id(id).map_err(io::Error::other)?;
+        check_job(id).map_err(io::Error::other)?;
         if own.builds.contains_key(id) {
             return Ok(true);
         }
@@ -212,7 +227,7 @@ impl Live {
 
     /// A sweep after restart can have no original build lock. Cover its
     /// filesystem work too, without releasing an active job's lock.
-    pub(crate) fn recovery<'a>(&'a self, id: &'a str) -> io::Result<impl Drop + 'a> {
+    pub fn recovery<'a>(&'a self, id: &'a str) -> io::Result<impl Drop + 'a> {
         struct Guard<'a>(&'a Live, Option<&'a str>);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
@@ -246,13 +261,13 @@ impl Live {
     }
 
     /// Whether this process holds the build `id`.
-    pub(crate) fn holds(&self, id: &str) -> bool {
+    pub fn holds(&self, id: &str) -> bool {
         self.own().builds.contains_key(id)
     }
 
     /// Let the file of the build `id` go as the system does for a process that is killed.
-    #[cfg(test)]
-    pub(crate) fn lose(&self, id: &str) {
+    #[doc(hidden)]
+    pub fn lose(&self, id: &str) {
         drop(self.own().builds.remove(id).expect("it is held"));
     }
 
@@ -260,7 +275,7 @@ impl Live {
     /// nobody holds is removed, unless its process still held its own file: the system lets
     /// the files of a killed process go one after the other, and the look can come between.
     /// Such a build counts as held, so that its process is waited for first.
-    pub(crate) fn others(&self) -> io::Result<Others> {
+    pub fn others(&self) -> io::Result<Others> {
         let own = self.own();
         let mut others = Others::default();
         let mut stale = Vec::new();
@@ -270,7 +285,7 @@ impl Live {
                 Some((own, _)) if process => *own == name,
                 _ => own.builds.contains_key(&name),
             };
-            if mine || !process && crate::build::check_build_id(&name).is_err() {
+            if mine || !process && check_job(&name).is_err() {
                 continue;
             }
             let path = self.dir.join(&name);
@@ -303,7 +318,7 @@ impl Live {
     }
 
     /// Remove the file of `process`, which is gone and whose commands are ended.
-    pub(crate) fn forget(&self, process: &str) {
+    pub fn forget(&self, process: &str) {
         if pid(process).is_none() {
             return;
         }
@@ -317,7 +332,7 @@ impl Live {
     }
 
     /// Wait until the process whose file has the name `process` is gone.
-    pub(crate) async fn ended(&self, process: &str) -> io::Result<()> {
+    pub async fn ended(&self, process: &str) -> io::Result<()> {
         // From a file, so not every name is a process's.
         if pid(process).is_none() {
             return Ok(());
@@ -330,6 +345,7 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::hub_process::OwnedDir;
 
     const A: &str = "20261205-100000-aaaaaa";
     const B: &str = "20261205-100001-bbbbbb";
@@ -342,7 +358,7 @@ mod tests {
     /// Two registries on one root stand for two processes.
     #[test]
     fn each_process_sees_only_what_the_others_hold() {
-        let d = tempfile::tempdir().unwrap();
+        let d = OwnedDir::new("kit-live").unwrap();
         let (old, new) = (Live::new(d.path()), Live::new(d.path()));
         assert!(new.others().unwrap().processes.is_empty());
         assert!(old.take(A).unwrap() && old.take(A).unwrap());
@@ -364,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_build_file_that_nobody_holds_is_removed_and_any_other_stays() {
-        let d = tempfile::tempdir().unwrap();
+        let d = OwnedDir::new("kit-live").unwrap();
         let place = |name: &str| dir(d.path()).join(name);
         let live = Live::new(d.path());
         live.begin().unwrap();
@@ -395,7 +411,7 @@ mod tests {
     /// The look comes between the two files of a process that is being killed.
     #[tokio::test]
     async fn a_build_counts_as_held_until_its_dying_process_is_gone() {
-        let d = tempfile::tempdir().unwrap();
+        let d = OwnedDir::new("kit-live").unwrap();
         let (old, new) = (Live::new(d.path()), Live::new(d.path()));
         assert!(old.take(A).unwrap() && old.take(B).unwrap());
         old.lose(A);
@@ -428,7 +444,7 @@ mod tests {
 
     #[test]
     fn only_the_id_of_a_build_names_a_file() {
-        let d = tempfile::tempdir().unwrap();
+        let d = OwnedDir::new("kit-live").unwrap();
         let live = Live::new(d.path());
         std::fs::write(d.path().join("other"), "data").unwrap();
         for id in ["../other", "notes", "process.1.0", ""] {
@@ -440,7 +456,7 @@ mod tests {
 
     #[test]
     fn only_the_whole_name_of_a_process_names_its_file() {
-        let d = tempfile::tempdir().unwrap();
+        let d = OwnedDir::new("kit-live").unwrap();
         let live = Live::new(d.path());
         assert_eq!(pid("process.12.3"), Some(12));
         let other = d.path().join("other");
@@ -463,7 +479,7 @@ mod tests {
     /// that wait: the first one removes the file.
     #[tokio::test]
     async fn a_wait_for_a_build_says_whether_its_process_let_it_go() {
-        let d = tempfile::tempdir().unwrap();
+        let d = OwnedDir::new("kit-live").unwrap();
         let old = Live::new(d.path());
         assert!(old.take(A).unwrap() && old.take(B).unwrap());
         let mut waits = Vec::new();

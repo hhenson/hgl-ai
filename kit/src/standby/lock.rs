@@ -74,15 +74,114 @@ impl FileLock {
     /// Whether nobody has it. It makes no file. For the moment of the look it has the lock
     /// itself, so a [`Self::try_lock`] just then finds it taken.
     pub fn is_free(path: &Path) -> io::Result<bool> {
-        match Self::acquire(path, false, false) {
+        match Self::acquire(path, false, false, false) {
             Ok(lock) => Ok(lock.is_some()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e),
         }
     }
 
-    fn acquire(path: &Path, create: bool, wait: bool) -> io::Result<Option<Self>> {
-        let (file, parent) = Self::open(path, create)?;
+    pub(crate) fn look(path: &Path) -> io::Result<Look> {
+        let (file, parent) = match Self::open(path, false, true) {
+            Ok(open) => open,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Look::Nothing),
+            Err(e) => return Err(e),
+        };
+        let lock = Lock::acquire(file.try_clone()?, false)?;
+        Ok(match lock {
+            Some(_lock) => Look::Free(Self {
+                _lock,
+                _parent: parent,
+            }),
+            None => Look::Held(file),
+        })
+    }
+
+    pub(crate) fn try_lock_removable(path: &Path) -> io::Result<Option<Self>> {
+        Self::acquire(path, true, false, true)
+    }
+
+    pub(crate) fn try_lock_existing(path: &Path) -> io::Result<Option<Self>> {
+        Self::acquire(path, false, false, true)
+    }
+
+    pub(crate) fn lock_file(path: &Path) -> io::Result<Self> {
+        loop {
+            let held = Self::acquire(path, true, true, true)?.expect("waited for");
+            if held.is_at(path) {
+                return Ok(held);
+            }
+        }
+    }
+
+    pub(crate) fn lock_existing(path: &Path) -> io::Result<Option<Self>> {
+        Self::acquire(path, false, true, true)
+    }
+
+    pub(crate) fn lock_open(file: File, path: &Path) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let parent = Parent;
+        #[cfg(windows)]
+        let parent = Parent::open(
+            path.parent()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no path of a lock"))?,
+            false,
+        )?;
+        Ok(Self {
+            _lock: Lock::acquire(file, true)?.expect("waited for"),
+            _parent: parent,
+        })
+    }
+
+    pub(crate) fn into_file(self) -> io::Result<File> {
+        self._lock.file().try_clone()
+    }
+
+    pub(crate) fn rewrite(&self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::{Seek, Write};
+        let mut file = self._lock.file();
+        file.set_len(0)?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        file.write_all(bytes)
+    }
+
+    pub(crate) fn read(&self, limit: u64) -> io::Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = self._lock.file();
+        file.seek(SeekFrom::Start(0))?;
+        let mut text = String::new();
+        file.take(limit).read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (self._lock.file().metadata(), std::fs::metadata(path)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path);
+            match (file, crate::windows::identity(self._lock.file())) {
+                (Ok(file), Ok(own)) => crate::windows::identity(&file).is_ok_and(|at| at == own),
+                _ => false,
+            }
+        }
+    }
+
+    fn acquire(path: &Path, create: bool, wait: bool, removable: bool) -> io::Result<Option<Self>> {
+        let (file, parent) = Self::open(path, create, removable)?;
         Ok(Lock::acquire(file, wait)?.map(|lock| Self {
             _lock: lock,
             _parent: parent,
@@ -90,7 +189,7 @@ impl FileLock {
     }
 
     #[cfg(not(windows))]
-    fn open(path: &Path, create: bool) -> io::Result<(File, Parent)> {
+    fn open(path: &Path, create: bool, _removable: bool) -> io::Result<(File, Parent)> {
         if create && let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
