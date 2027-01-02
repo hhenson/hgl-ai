@@ -105,6 +105,39 @@ fn the_second_run_record_accepts_the_history_of_the_first() {
     }
 }
 
+fn test_options(keys: HostKeys) -> Options {
+    Options {
+        repo: "hgl-ai".into(),
+        host: "demo".into(),
+        keys,
+        manifests: PathBuf::new(),
+        taken: None,
+        hub: String::new(),
+        credential: PathBuf::new(),
+        agent: None,
+        held: false,
+        signer: None,
+        installer: None,
+        file: None,
+    }
+}
+
+async fn check_all_units(hub: &dyn hgl_ai_kit::Hub, c: &mut Contracts) {
+    for key in hub.doc_keys("doc.deploy.unit.").await.unwrap() {
+        let d = hub.doc_get(&key).await.unwrap().unwrap();
+        let errors = c.check_value("doc.deploy.unit.v1", &d.value);
+        assert!(errors.is_empty(), "{key} {errors:?}: {}", d.value);
+    }
+}
+
+async fn read_unit(hub: &dyn hgl_ai_kit::Hub, c: &mut Contracts, unit: &str) -> UnitConclusion {
+    let key = format!("doc.deploy.unit.{unit}");
+    let val = hub.doc_get(&key).await.unwrap().unwrap().value;
+    let errors = c.check_value("doc.deploy.unit.v1", &val);
+    assert!(errors.is_empty(), "{key} {errors:?}: {val}");
+    serde_json::from_value(val).unwrap()
+}
+
 // Player::give_example changes env.id, invalidating the order signature.
 // Deliver the original envelope with unknown fields, including its signed id.
 #[tokio::test(start_paused = true)]
@@ -125,21 +158,7 @@ async fn every_contract_of_the_service() {
             .unwrap()
             .into(),
     );
-    let options = Options {
-        repo: "hgl-ai".into(),
-        host: "demo".into(),
-        keys,
-        manifests: PathBuf::new(),
-        taken: None,
-        hub: String::new(),
-        credential: PathBuf::new(),
-        agent: None,
-        held: false,
-        signer: None,
-        installer: None,
-        file: None,
-    };
-    let deploy = Deploy::new(options, signer).unwrap();
+    let deploy = Deploy::new(test_options(keys), signer).unwrap();
     let mut seq = 0;
     for id in u.provides.iter().chain(&u.consumes) {
         let (ok, bad) = c.examples(id).unwrap();
@@ -220,11 +239,7 @@ async fn every_contract_of_the_service() {
                 if let Some(d) = ctx.hub.doc_get("doc.deploy.set").await.unwrap() {
                     assert!(c.check_value("doc.deploy.set.v1", &d.value).is_empty());
                 }
-                for key in ctx.hub.doc_keys("doc.deploy.unit.").await.unwrap() {
-                    let d = ctx.hub.doc_get(&key).await.unwrap().unwrap();
-                    let errors = c.check_value("doc.deploy.unit.v1", &d.value);
-                    assert!(errors.is_empty(), "{key} {errors:?}");
-                }
+                check_all_units(ctx.hub.as_ref(), &mut c).await;
             }
         }
     }
@@ -245,24 +260,11 @@ async fn service_rounds_write_valid_unit_conclusions() {
 
     let mut c = Contracts::open(&[root()]).unwrap();
     let signer = KeyPair::new_user();
-    let options = Options {
-        repo: "hgl-ai".into(),
-        host: "demo".into(),
-        keys: HostKeys {
-            install: vec![signer.public_key()],
-            ..Default::default()
-        },
-        manifests: PathBuf::new(),
-        taken: None,
-        hub: String::new(),
-        credential: PathBuf::new(),
-        agent: None,
-        held: false,
-        signer: None,
-        installer: None,
-        file: None,
+    let keys = HostKeys {
+        install: vec![signer.public_key()],
+        ..Default::default()
     };
-    let deploy = Deploy::new(options, signer).unwrap();
+    let deploy = Deploy::new(test_options(keys), signer).unwrap();
     let (mem, _clock) = MemoryHub::scripted();
     let hub: Arc<dyn Hub> = Arc::new(mem.connect("deploy"));
     let ctx = Ctx {
@@ -381,33 +383,14 @@ async fn service_rounds_write_valid_unit_conclusions() {
 
     let m = send_tick(&mut seq);
     assert!(matches!(deploy.handle(&ctx, &m).await, Handled::Done));
+    check_all_units(hub.as_ref(), &mut c).await;
 
-    for key in hub.doc_keys("doc.deploy.unit.").await.unwrap() {
-        let d = hub.doc_get(&key).await.unwrap().unwrap();
-        let errors = c.check_value("doc.deploy.unit.v1", &d.value);
-        assert!(errors.is_empty(), "{key} {errors:?}: {}", d.value);
-    }
-
-    let bridge: UnitConclusion = serde_json::from_value(
-        hub.doc_get("doc.deploy.unit.bridge")
-            .await
-            .unwrap()
-            .unwrap()
-            .value,
-    )
-    .unwrap();
+    let bridge = read_unit(hub.as_ref(), &mut c, "bridge").await;
     assert_eq!(bridge.state, RollState::Rolled);
     assert_eq!(bridge.wanted.as_deref(), Some(v1));
     assert_eq!(bridge.hosts["host-a"].state, RollState::Rolled);
 
-    let tester: UnitConclusion = serde_json::from_value(
-        hub.doc_get("doc.deploy.unit.tester")
-            .await
-            .unwrap()
-            .unwrap()
-            .value,
-    )
-    .unwrap();
+    let tester = read_unit(hub.as_ref(), &mut c, "tester").await;
     assert_eq!(tester.state, RollState::Waiting);
     assert_eq!(tester.wanted.as_deref(), Some(v2));
     assert!(
@@ -417,14 +400,7 @@ async fn service_rounds_write_valid_unit_conclusions() {
             .is_some_and(|r| r.contains("waiting for artifact"))
     );
 
-    let watcher: UnitConclusion = serde_json::from_value(
-        hub.doc_get("doc.deploy.unit.watcher")
-            .await
-            .unwrap()
-            .unwrap()
-            .value,
-    )
-    .unwrap();
+    let watcher = read_unit(hub.as_ref(), &mut c, "watcher").await;
     assert_eq!(watcher.state, RollState::Waiting);
     assert!(watcher.wanted.is_none());
 
@@ -488,42 +464,35 @@ async fn service_rounds_write_valid_unit_conclusions() {
     // Active healthy flight -> bridge is rolling.
     let m = send_tick(&mut seq);
     assert!(matches!(deploy.handle(&ctx, &m).await, Handled::Done));
-    let bridge_val = hub
-        .doc_get("doc.deploy.unit.bridge")
-        .await
-        .unwrap()
-        .unwrap()
-        .value;
-    assert!(c.check_value("doc.deploy.unit.v1", &bridge_val).is_empty());
-    let bridge: UnitConclusion = serde_json::from_value(bridge_val).unwrap();
+    let bridge = read_unit(hub.as_ref(), &mut c, "bridge").await;
     assert_eq!(bridge.state, RollState::Rolling);
     assert_eq!(bridge.order.as_deref(), Some("order-0001-a1b2c3"));
     assert_eq!(bridge.hosts["host-a"].state, RollState::Rolling);
 
     // Mark bridge broken on host-a -> bridge becomes blocked with `end` way.
-    let host_doc_cur = hub
-        .doc_get("doc.deploy.host.host-a")
-        .await
-        .unwrap()
-        .unwrap();
-    let broken_host = host_doc(json!({
+    let update_host = |units: serde_json::Value| {
+        let hub = hub.clone();
+        let doc = host_doc(units);
+        async move {
+            let cur = hub
+                .doc_get("doc.deploy.host.host-a")
+                .await
+                .unwrap()
+                .unwrap();
+            hub.doc_update("doc.deploy.host.host-a", doc, cur.revision)
+                .await
+                .unwrap();
+        }
+    };
+    update_host(json!({
         "bridge": unit_rec(v1, b1, "broken", Some("switch failed")),
         "tester": unit_rec(v1, b1, "idle", None),
         "watcher": unit_rec(v1, b1, "idle", None),
-    }));
-    hub.doc_update("doc.deploy.host.host-a", broken_host, host_doc_cur.revision)
-        .await
-        .unwrap();
+    }))
+    .await;
     let m = send_tick(&mut seq);
     assert!(matches!(deploy.handle(&ctx, &m).await, Handled::Done));
-    let bridge_val = hub
-        .doc_get("doc.deploy.unit.bridge")
-        .await
-        .unwrap()
-        .unwrap()
-        .value;
-    assert!(c.check_value("doc.deploy.unit.v1", &bridge_val).is_empty());
-    let bridge: UnitConclusion = serde_json::from_value(bridge_val).unwrap();
+    let bridge = read_unit(hub.as_ref(), &mut c, "bridge").await;
     assert_eq!(bridge.state, RollState::Blocked);
     assert_eq!(bridge.order.as_deref(), Some("order-0001-a1b2c3"));
     assert!(
@@ -537,33 +506,15 @@ async fn service_rounds_write_valid_unit_conclusions() {
     let (mut plan_clear, rev_clear) = Plan::load(hub.as_ref()).await.unwrap();
     plan_clear.flight = None;
     plan_clear.save(hub.as_ref(), rev_clear).await.unwrap();
-    let host_doc_cur = hub
-        .doc_get("doc.deploy.host.host-a")
-        .await
-        .unwrap()
-        .unwrap();
-    let healed_host = host_doc(json!({
+    update_host(json!({
         "bridge": unit_rec(v1, b1, "idle", None),
         "tester": unit_rec(v1, b1, "idle", None),
-    }));
-    hub.doc_update("doc.deploy.host.host-a", healed_host, host_doc_cur.revision)
-        .await
-        .unwrap();
+    }))
+    .await;
     let m = send_tick(&mut seq);
     assert!(matches!(deploy.handle(&ctx, &m).await, Handled::Done));
-    for key in hub.doc_keys("doc.deploy.unit.").await.unwrap() {
-        let d = hub.doc_get(&key).await.unwrap().unwrap();
-        let errors = c.check_value("doc.deploy.unit.v1", &d.value);
-        assert!(errors.is_empty(), "{key} {errors:?}: {}", d.value);
-    }
-    let tester: UnitConclusion = serde_json::from_value(
-        hub.doc_get("doc.deploy.unit.tester")
-            .await
-            .unwrap()
-            .unwrap()
-            .value,
-    )
-    .unwrap();
+    check_all_units(hub.as_ref(), &mut c).await;
+    let tester = read_unit(hub.as_ref(), &mut c, "tester").await;
     assert_eq!(tester.state, RollState::Stalled);
     assert!(
         tester
