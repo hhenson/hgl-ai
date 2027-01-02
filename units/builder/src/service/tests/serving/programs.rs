@@ -10,6 +10,7 @@ const RECIPE: &str = "[[step]]\nname='lint'\nrun='lint'\n\
 async fn site() -> Site {
     use std::os::unix::fs::PermissionsExt;
     let site = Site::new(RECIPE).await;
+    site.worker.admit();
     let unit = site.root.path().join("task/src/units/demo");
     fs::write(unit.join("tests.toml"), "repo='hgl-ai'\nstep=[]\n").unwrap();
     for file in ["out/bin/democ", "out/bin/other", "out/lib/core"] {

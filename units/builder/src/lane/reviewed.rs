@@ -175,6 +175,55 @@ fn is_lib_manifest(path: &str) -> bool {
         .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
+/// Populate real blob contents for `libs/<name>/lib.toml` entries so `checks change`
+/// can validate user-list edits against `base` and `tree`. Keep `"before"`/`"after"`
+/// placeholders when either side is not a readable blob (e.g. a gitlink) or both sides
+/// have identical text (e.g. a mode-only change), so `checks change` keeps the path in
+/// `areas` and refuses invalid changes cleanly.
+fn apply_lib_manifests(
+    base: &str,
+    tree: &str,
+    change: &mut Value,
+    mut read_blob: impl FnMut(&str, &str) -> Result<Option<String>>,
+) -> Result<()> {
+    let mut paths = BTreeSet::new();
+    for side in ["base", "tree"] {
+        for (path, _) in change[side].as_object().into_iter().flatten() {
+            if is_lib_manifest(path) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    for path in paths {
+        let in_base = change["base"].get(&path).is_some();
+        let in_tree = change["tree"].get(&path).is_some();
+        match (in_base, in_tree) {
+            (true, true) => {
+                let before = read_blob(base, &path)?;
+                let after = read_blob(tree, &path)?;
+                if let (Some(b), Some(t)) = (before, after)
+                    && b != t
+                {
+                    change["base"][&path] = b.into();
+                    change["tree"][&path] = t.into();
+                }
+            }
+            (true, false) => {
+                if let Some(b) = read_blob(base, &path)? {
+                    change["base"][&path] = b.into();
+                }
+            }
+            (false, true) => {
+                if let Some(t) = read_blob(tree, &path)? {
+                    change["tree"][&path] = t.into();
+                }
+            }
+            (false, false) => {}
+        }
+    }
+    Ok(())
+}
+
 const DIFF: [&str; 7] = [
     "--no-replace-objects",
     "diff-tree",
@@ -391,8 +440,16 @@ impl Lane {
         Ok(of.into_iter().map(|at| units[at].clone()).collect())
     }
 
-    /// Populate real blob contents for `libs/<name>/lib.toml` entries so `checks change`
-    /// can validate user-list edits against `base` and `tree`.
+    /// Read a blob tolerantly: `Ok(None)` when the path is not a readable blob (e.g. a
+    /// gitlink/submodule), propagating host/transport errors.
+    fn try_blob(&self, src: &str, object: &str) -> Result<Option<String>> {
+        let out = self
+            .exec
+            .git(src, &["cat-file", "blob", object])
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(out.ok.then_some(out.stdout))
+    }
+
     fn fill_lib_manifests(
         &self,
         src: &str,
@@ -400,21 +457,9 @@ impl Lane {
         tree: &str,
         change: &mut Value,
     ) -> Result<()> {
-        for (side, rev) in [("base", base), ("tree", tree)] {
-            let paths: Vec<String> = change[side]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(path, _)| path)
-                .filter(|path| is_lib_manifest(path))
-                .cloned()
-                .collect();
-            for path in paths {
-                let text = self.blob(src, &format!("{rev}:{path}"))?;
-                change[side][path] = text.into();
-            }
-        }
-        Ok(())
+        apply_lib_manifests(base, tree, change, |rev, path| {
+            self.try_blob(src, &format!("{rev}:{path}"))
+        })
     }
 
     /// The change between two trees as `cmd.checks.change.v1` takes it. Git names every

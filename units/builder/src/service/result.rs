@@ -91,17 +91,33 @@ impl Worker {
     pub(super) async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
         deadline::clear(&mut d.value);
         let mut stop = cancel::reason(h, &d.value).await?;
-        if stop.is_none()
-            && let Some(by) = self.superseded(h, &d.value).await?
-        {
-            stop = Some(superseded::reason(&by));
-            d.value["superseded_by"] = by.into();
+        // A stop, or the end of an author's wait or of the task, stands also while the list of
+        // builds cannot be read. Else a build that another one replaces could be made again.
+        let known =
+            matches!(why, Some("ended" | absent::TASK_OVER)) || d.value["note_owed"] == true;
+        let unlisted = |error: &anyhow::Error| known && error.is::<listed::Unlisted>();
+        if stop.is_none() {
+            let by = match self.superseded(h, &d.value).await {
+                Err(error) if unlisted(&error) => {
+                    let active = self.active.lock().unwrap();
+                    let cancel = active.get(field(&d.value, "id")?);
+                    cancel.and_then(|cancel| cancel.replaced_by())
+                }
+                by => by?,
+            };
+            if let Some(by) = by {
+                stop = Some(superseded::reason(&by));
+                d.value["superseded_by"] = by.into();
+            }
         }
         let mut replaced = None;
         if stop.is_none() && why == Some("ended") {
             let by = match self.stopped_for(h, &d.value).await? {
                 Some(by) => Some(by),
-                None => self.replaced_landing(h, &d.value).await?,
+                None => match self.replaced_landing(h, &d.value).await {
+                    Err(error) if unlisted(&error) => None,
+                    by => by?,
+                },
             };
             if let Some(by) = by {
                 replaced = Some(landing::replaced_reason(&by));

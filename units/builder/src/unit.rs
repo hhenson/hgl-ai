@@ -38,7 +38,6 @@ pub(crate) fn lib_dir(unit: &str) -> String {
 }
 
 /// Whether `dir` is a shared library directory (`libs/<name>`).
-#[cfg(any(unix, test))]
 pub(crate) fn is_lib_dir(dir: &str) -> bool {
     dir.starts_with("libs/")
 }
