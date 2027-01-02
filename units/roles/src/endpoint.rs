@@ -337,6 +337,9 @@ mod tests {
         let act = serde_json::json!({"thread":"t","sentence":"s","replaces":null,"later":1,
             "what":{"build":{"id":"b","later":null}}});
         given::<crate::act::Act>(act).unwrap();
+        let record = serde_json::json!({"repo":"demo","path":"a.md","find":null,
+            "lines":{"start":1,"end":2,"later":true},"later":1});
+        given::<Wanted>(record).unwrap();
         // One that it needs is still needed.
         let lacks = given::<Draft>(serde_json::json!({"kind":"ready","text":"done"}));
         assert_eq!(lacks.err().unwrap(), NO_REQUEST);

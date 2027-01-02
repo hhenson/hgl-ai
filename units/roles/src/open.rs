@@ -26,7 +26,6 @@ fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
 
 /// 1-indexed inclusive line range (`1 <= start <= end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Lines {
     start: usize,
     end: usize,
