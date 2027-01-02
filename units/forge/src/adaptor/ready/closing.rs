@@ -31,7 +31,27 @@ pub(super) struct Scan<'a> {
     reach: usize,
     /// The columns at which the text of each open list item starts, the outer one first.
     items: Vec<usize>,
+    last: Last,
     comment: bool,
+}
+
+/// What the line before is for a list mark that follows it.
+#[derive(Default)]
+enum Last {
+    /// A paragraph can go on, and not each mark interrupts it.
+    Text,
+    /// A list item without text yet, which a blank line ends.
+    Empty,
+    #[default]
+    Other,
+}
+
+/// Whether `text` is a thematic break, such as `- - -`, and no list item.
+fn thematic(text: &str) -> bool {
+    let mut marks = text.bytes().filter(|byte| !matches!(byte, b' ' | b'\t'));
+    let first = marks.next();
+    matches!(first, Some(b'-' | b'*' | b'_'))
+        && marks.try_fold(1, |n, byte| (Some(byte) == first).then_some(n + 1)) >= Some(3)
 }
 
 /// The column at which `line` has its first character after `from` columns.
@@ -57,6 +77,13 @@ fn list_mark(text: &str) -> Option<usize> {
     (marks && apart).then_some(digits + 1)
 }
 
+/// Whether the item that `text` starts with a list mark of this length can follow a line of
+/// a paragraph: it has text, and a number is 1.
+fn interrupts(text: &str, mark: usize) -> bool {
+    let number = &text[..mark - 1];
+    text.len() > mark && (number.is_empty() || number.parse() == Ok(1))
+}
+
 impl<'a> Scan<'a> {
     pub(super) fn plain(&mut self, line: &'a str) -> bool {
         let trimmed = line.trim();
@@ -74,6 +101,7 @@ impl<'a> Scan<'a> {
                         self.fence = Some((mark, len, indent));
                         let at = column(line, 0);
                         self.leave(at);
+                        self.last = Last::Other;
                         // A fence that is itself too far in still ends at its own indent.
                         self.reach = at.max(self.items.last().unwrap_or(&0) + 3);
                     }
@@ -94,6 +122,12 @@ impl<'a> Scan<'a> {
             return false;
         }
         if self.comment || line.contains("<!--") {
+            match self.comment {
+                // A mark in a comment starts no item, but its text can end one.
+                true if !trimmed.is_empty() => self.leave(column(line, 0)),
+                true => (),
+                false => self.list(line),
+            }
             let mut rest = line;
             while let Some((_, tail)) = rest.split_once(if self.comment { "-->" } else { "<!--" }) {
                 self.comment = !self.comment;
@@ -113,12 +147,25 @@ impl<'a> Scan<'a> {
     /// Follows the list items through a line of text.
     fn list(&mut self, line: &str) {
         let mut text = line.trim();
+        let last = std::mem::take(&mut self.last);
         if text.is_empty() {
+            if matches!(last, Last::Empty) {
+                self.items.pop();
+            }
             return;
         }
         let mut at = column(line, 0);
+        let open = self.items.len();
         self.leave(at);
-        while let Some(mark) = list_mark(text) {
+        // In the paragraph of the same item not each mark starts a list.
+        let inside = matches!(last, Last::Text) && self.items.len() == open;
+        if inside && list_mark(text).is_some_and(|mark| !interrupts(text, mark)) {
+            self.last = Last::Text;
+            return;
+        }
+        while !thematic(text)
+            && let Some(mark) = list_mark(text)
+        {
             let rest = &text[mark..];
             at += mark;
             let next = column(rest, at);
@@ -126,10 +173,16 @@ impl<'a> Scan<'a> {
             // Five columns or more are one and code.
             if text.is_empty() || next > at + 4 {
                 self.items.push(at + 1);
+                if text.is_empty() {
+                    self.last = Last::Empty;
+                }
                 return;
             }
             at = next;
             self.items.push(at);
+        }
+        if !thematic(text) {
+            self.last = Last::Text;
         }
     }
 

@@ -614,7 +614,14 @@ mod tests {
             ("~~~md", "\t~~~"),
             ("~~~md", "  \t~~~"),
             ("   ~~~md", "    ~~~"),
-            ("- One:\n\n  ~~~md", "      ~~~"),
+            // None of these is a list item around the fence.
+            ("- - -\n\n  ~~~md", "    ~~~"),
+            ("* * *\n\n  ~~~md", "    ~~~"),
+            ("Text.\n2. More.\n\n   ~~~md", "     ~~~"),
+            ("Text.\n*\n\n  ~~~md", "    ~~~"),
+            ("-\n\n  ~~~md", "    ~~~"),
+            ("- <!--\nText.\n-->\n  ~~~md", "    ~~~"),
+            ("<!--\n- One:\n-->\n  ~~~md", "    ~~~"),
             ("- One:\n\nText.\n\n  ~~~md", "    ~~~"),
         ] {
             let mark = if open.contains('~') { "~~~" } else { "```" };
@@ -634,6 +641,26 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_in_a_list_ends_only_within_reach_of_its_item() {
+        for (open, inner, end) in [
+            ("- One:\n\n  ~~~md", "      ~~~", "  ~~~"),
+            ("- One:\n\n  ~~~md", "\t  ~~~", "     ~~~"),
+            ("- - -\n- One:\n\n  ~~~md", "      ~~~", "     ~~~"),
+            ("- * * *\n\n  ~~~md", "      ~~~", "     ~~~"),
+            ("1. One:\n2. Two:\n\n   ~~~md", "       ~~~", "      ~~~"),
+        ] {
+            let mut scan = Scan::default();
+            for line in open.lines() {
+                scan.plain(line);
+            }
+            for (line, fenced) in [(inner, true), ("  Text.", true), (end, false)] {
+                assert!(!scan.plain(line), "{open}\n{line}");
+                assert_eq!(scan.fenced(), fenced, "{open}\n{line}");
+            }
+        }
+    }
+
+    #[test]
     fn a_fence_ends_its_example_as_far_in_as_its_list_allows() {
         for example in [
             "~~~md\n   ~~~",
@@ -644,6 +671,10 @@ mod tests {
             "1. One:\n   - Two:\n\n     ~~~md\n       ~~~",
             "- 1. One:\n\n     ~~~md\n        ~~~",
             "-\tOne:\n\n\t~~~md\n\t~~~",
+            "- One <!-- note -->\n  ~~~md\n     ~~~",
+            "- One:\n  <!-- note -->\n  ~~~md\n     ~~~",
+            "1. One:\n2. Two:\n\n   ~~~md\n      ~~~",
+            "-\n  One:\n\n  ~~~md\n     ~~~",
             // Code by its indent alone, in pairs.
             "    ~~~\n    ~~~",
         ] {
