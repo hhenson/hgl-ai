@@ -38,9 +38,9 @@ struct PlaceSettings {
     unit_places: Option<PathBuf>,
 }
 
-fn absolute_places(set: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+fn absolute_dir(key: &str, set: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
     if set.as_ref().is_some_and(|path| !path.is_absolute()) {
-        return Err("cap.unit_places must be an absolute path".into());
+        return Err(format!("cap.{key} must be an absolute path"));
     }
     Ok(set)
 }
@@ -49,7 +49,7 @@ fn absolute_places(set: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
 /// health` says why.
 pub(crate) fn unit_places(file: Option<&Path>) -> Option<PathBuf> {
     let set = load::<PlaceSettings>(file).ok()?;
-    absolute_places(set.unit_places).ok()?
+    absolute_dir("unit_places", set.unit_places).ok()?
 }
 
 #[derive(Default, Deserialize)]
@@ -100,6 +100,8 @@ pub(crate) struct CapSettings {
     pub census_retries: u32,
     pub author_cpu_weight: u32,
     pub author_weight_recheck: Duration,
+    /// Used on macOS: lock-file directory for host-wide admission; unset disables it.
+    pub shares_dir: Option<PathBuf>,
     /// Used on Linux only.
     pub unit_places: Option<PathBuf>,
 }
@@ -120,6 +122,7 @@ impl Default for CapSettings {
             census_retries: DEFAULT_CENSUS_RETRIES,
             author_cpu_weight: DEFAULT_AUTHOR_CPU_WEIGHT,
             author_weight_recheck: DEFAULT_AUTHOR_RECHECK,
+            shares_dir: None,
             unit_places: None,
         }
     }
@@ -134,7 +137,7 @@ impl CapSettings {
             "total_gib={} count_percent={} reserve_gib={} start_percent={} \
              block_for={} recheck={} report_every={} slice_wait={} \
              socket_calls={} census_limit={} census_retries={} \
-             author_cpu_weight={} author_weight_recheck={} unit_places={}",
+             author_cpu_weight={} author_weight_recheck={} shares_dir={} unit_places={}",
             self.total_gib,
             self.count_percent,
             self.reserve_gib,
@@ -148,6 +151,9 @@ impl CapSettings {
             self.census_retries,
             self.author_cpu_weight,
             crate::format_duration(self.author_weight_recheck),
+            self.shares_dir
+                .as_deref()
+                .map_or_else(|| "none".into(), Path::to_string_lossy),
             self.unit_places
                 .as_deref()
                 .map_or_else(|| "none".into(), Path::to_string_lossy),
@@ -171,6 +177,8 @@ struct RawCapSettings {
     census_retries: Option<u32>,
     author_cpu_weight: Option<u32>,
     author_weight_recheck: Option<String>,
+    /// setting: none | file | rights: local account or filesystem access
+    shares_dir: Option<PathBuf>,
     unit_places: Option<PathBuf>,
 }
 
@@ -190,6 +198,7 @@ impl Default for RawCapSettings {
             census_retries: None,
             author_cpu_weight: None,
             author_weight_recheck: None,
+            shares_dir: None,
             unit_places: None,
         }
     }
@@ -240,7 +249,8 @@ impl RawCapSettings {
             census_retries: self.census_retries.unwrap_or(DEFAULT_CENSUS_RETRIES),
             author_cpu_weight: author_weight(self.author_cpu_weight)?,
             author_weight_recheck: reload_interval(self.author_weight_recheck.as_deref())?,
-            unit_places: absolute_places(self.unit_places)?,
+            shares_dir: absolute_dir("shares_dir", self.shares_dir)?,
+            unit_places: absolute_dir("unit_places", self.unit_places)?,
         })
     }
 }
@@ -384,7 +394,7 @@ pub(crate) struct Census {
 
 /// The watchdog reads the file between its counts, so nothing at that path may hold it
 /// up: opening a FIFO without a writer would block, and a device may never end.
-fn read_regular(path: &Path) -> io::Result<String> {
+pub(crate) fn read_regular(path: &Path) -> io::Result<String> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -509,6 +519,15 @@ mod tests {
         for bad in ["\"places\"", "\"\"", "5", "["] {
             std::fs::write(&file, format!("[cap]\nunit_places = {bad}\n")).unwrap();
             assert_eq!(read(), None, "{bad}");
+            assert!(matches!(inspect(&file), SettingsLoad::Invalid(_)), "{bad}");
+        }
+        std::fs::write(&file, "[cap]\nshares_dir = \"/shares\"\n").unwrap();
+        let SettingsLoad::Loaded(settings) = inspect(&file) else {
+            panic!("refused");
+        };
+        assert!(settings.summary().contains(" shares_dir=/shares "));
+        for bad in ["\"shares\"", "\"\"", "5", "["] {
+            std::fs::write(&file, format!("[cap]\nshares_dir = {bad}\n")).unwrap();
             assert!(matches!(inspect(&file), SettingsLoad::Invalid(_)), "{bad}");
         }
     }
