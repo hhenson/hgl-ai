@@ -25,6 +25,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::clock::{Clock as _, UtcClock};
+use hgl_ai_kit::standby::lock::Lock;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
@@ -39,10 +40,17 @@ mod test_writer;
 // deliveries before make, including the interval after the checkout lock
 // drops but before free returns. Use the bridge account's state directory,
 // independent of the invocation's cwd, request path or temporary directory.
-pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
-    let lock = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
+pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<Lock> {
+    let file = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
+    Lock::acquire(file, false)?.context("in-use")
+}
+
+/// [`claim_lock`], held until every copy of the descriptor is closed: a child that is given
+/// one keeps the claim after this process.
+pub(crate) fn claim_lock_to_share(env: &Env, key: &str) -> Result<File> {
+    let file = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -1332,14 +1340,18 @@ fn a_reader_s_claim_lock_has_the_id_of_its_last_turn_alone() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env::from([("XDG_STATE_HOME".into(), dir.path().as_os_str().into())]);
     let key = "host-a=demo=12=read-review";
+    // A child that another thread starts has a copy of the descriptor until `exec`.
+    let mut copies = Vec::new();
     for turn in ["20261219T100000Z-a-longer-turn", "20261219T110000Z-turn"] {
         let claim = claim_lock(&env, key).unwrap();
-        assert_eq!(claim_lock(&env, key).unwrap_err().to_string(), "in-use");
+        copies.push(claim.file().try_clone().unwrap());
+        let again = claim_lock(&env, key).err().unwrap();
+        assert_eq!(again.to_string(), "in-use");
         // The author's turn, and another reader's.
         for other in ["host-a=demo=12", "host-a=demo=12=read-review-final"] {
             claim_lock(&env, other).unwrap();
         }
-        name_turn(&claim, turn).unwrap();
+        name_turn(claim.file(), turn).unwrap();
         let file = state_dir(&env).unwrap().join(format!("{key}.lock"));
         assert_eq!(std::fs::read_to_string(file).unwrap(), turn);
     }
@@ -1437,7 +1449,7 @@ async fn execute(
     let idle = runs.settle().await?;
     let reads = j.review.is_some();
     if reads {
-        name_turn(&claim, &j.turn_id)?;
+        name_turn(claim.file(), &j.turn_id)?;
     }
     let make = j.make();
     let stop = control.stop.clone();

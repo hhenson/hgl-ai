@@ -1,6 +1,6 @@
 //! An exclusive lock on a file: `flock` on Unix, `LockFileEx` on Windows, as the units'
 //! own locks take it, so an old and a new process exclude each other. It goes with the
-//! process, also in a crash. The file stays.
+//! process, also in a crash. The file of a post stays; a stale job file can be removed.
 
 use std::fs::{File, TryLockError};
 use std::io;
@@ -45,6 +45,13 @@ type Parent = crate::windows::Directory;
 #[cfg(not(windows))]
 struct Parent;
 
+/// What a look at a lock file finds.
+pub(crate) enum Look {
+    Nothing,
+    Held(File),
+    Free(FileLock),
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         // A child that another thread forks has a copy of the descriptor until `exec`, and
@@ -56,7 +63,7 @@ impl Drop for Lock {
 impl FileLock {
     /// Take it. `None`: another process has it, or another `FileLock` of this one.
     pub fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
-        Self::acquire(path, true, false)
+        Self::acquire(path, true, false, false)
     }
 
     /// Wait for it, on a thread of its own: that does not hold up the end of the program,
@@ -66,7 +73,7 @@ impl FileLock {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("lock".into())
-            .spawn(move || drop(tx.send(Self::acquire(&path, true, true))))?;
+            .spawn(move || drop(tx.send(Self::acquire(&path, true, true, false))))?;
         let lock = rx.await.map_err(io::Error::other)??;
         Ok(lock.expect("waited for"))
     }
@@ -102,7 +109,10 @@ impl FileLock {
     }
 
     pub(crate) fn try_lock_existing(path: &Path) -> io::Result<Option<Self>> {
-        Self::acquire(path, false, false, true)
+        match Self::acquire(path, false, false, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        }
     }
 
     pub(crate) fn lock_file(path: &Path) -> io::Result<Self> {
@@ -115,15 +125,19 @@ impl FileLock {
     }
 
     pub(crate) fn lock_existing(path: &Path) -> io::Result<Option<Self>> {
-        Self::acquire(path, false, true, true)
+        match Self::acquire(path, false, true, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        }
     }
 
-    pub(crate) fn lock_open(file: File, path: &Path) -> io::Result<Self> {
+    pub(crate) fn lock_open(file: File, _path: &Path) -> io::Result<Self> {
         #[cfg(not(windows))]
         let parent = Parent;
         #[cfg(windows)]
         let parent = Parent::open(
-            path.parent()
+            _path
+                .parent()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no path of a lock"))?,
             false,
         )?;
@@ -203,13 +217,32 @@ impl FileLock {
     }
 
     #[cfg(windows)]
-    fn open(path: &Path, create: bool) -> io::Result<(File, Parent)> {
+    fn open(path: &Path, create: bool, removable: bool) -> io::Result<(File, Parent)> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "no path of a lock");
         let parent = Parent::open(path.parent().ok_or_else(invalid)?, create)?;
-        let name = path.file_name().and_then(|n| n.to_str());
-        let file = parent.lock_file(name.ok_or_else(invalid)?, create)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        let file = match removable {
+            true => parent.lock_file_removable(name, create)?,
+            false => parent.lock_file(name, create)?,
+        };
         Ok((file, parent))
     }
+}
+
+/// `work` on a thread of its own, which does not hold up the end of the program as a
+/// blocking task of the runtime would. If nobody waits any longer its result is dropped,
+/// and so is a lock in it.
+pub(crate) async fn apart<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("lock".into())
+        .spawn(move || drop(tx.send(work())))?;
+    rx.await.map_err(io::Error::other)
 }
 
 #[cfg(test)]

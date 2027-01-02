@@ -2199,7 +2199,10 @@ mod tests {
         ("exec/source.rs", include_str!("source.rs")),
         ("exec/record.rs", include_str!("record.rs")),
         ("driver.rs", include_str!("../driver.rs")),
-        ("live.rs", include_str!("../live.rs")),
+        (
+            "live.rs",
+            include_str!("../../../../kit/src/standby/live.rs"),
+        ),
         ("lock.rs", include_str!("../lock.rs")),
     ];
 

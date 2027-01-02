@@ -91,11 +91,6 @@ impl FileLock {
         Ok(try_flock_as(&f, kind)?.then(|| FileLock(f)))
     }
 
-    /// Let the lock go and keep the file open.
-    pub(crate) fn into_file(self) -> std::io::Result<std::fs::File> {
-        self.0.try_clone()
-    }
-
     /// Another descriptor of the same open file, as a forked child has.
     #[cfg(test)]
     pub(crate) fn copy(&self) -> std::fs::File {

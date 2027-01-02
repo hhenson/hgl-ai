@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use super::lock::{self, FileLock};
+use super::lock::{self, FileLock, Look};
 
 /// How the name of a process's file begins; its pid and a number follow.
 const PROCESS: &str = "process.";
@@ -102,7 +102,7 @@ impl Held {
     /// removed.
     pub async fn released(self) -> io::Result<Option<Left>> {
         lock::apart(move || {
-            let lock = FileLock::lock_open(self.file)?;
+            let lock = FileLock::lock_open(self.file, &self.path)?;
             let process = lock.read(NAME_BYTES)?.trim().to_owned();
             if process.is_empty() {
                 drop_stale(&self.path, &lock)?;
@@ -138,10 +138,10 @@ enum Found {
 }
 
 fn look(path: &Path) -> io::Result<Found> {
-    let mut file = lock::open_existing(path)?;
-    Ok(match FileLock::try_file(&mut file)? {
-        Some(stale) => Found::Stale(stale),
-        None => file.map_or(Found::Nothing, Found::Held),
+    Ok(match FileLock::look(path)? {
+        Look::Nothing => Found::Nothing,
+        Look::Held(file) => Found::Held(file),
+        Look::Free(stale) => Found::Stale(stale),
     })
 }
 
@@ -213,7 +213,7 @@ impl Live {
         let process = self.begun(own)?;
         let path = self.dir.join(id);
         let lock = loop {
-            match FileLock::try_lock(&path)? {
+            match FileLock::try_lock_removable(&path)? {
                 // Another process has removed the stale file between the open and the lock.
                 Some(lock) if !lock.is_at(&path) => {}
                 Some(lock) => break lock,
