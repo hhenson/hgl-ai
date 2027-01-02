@@ -53,7 +53,7 @@ pub async fn send_in_turn(env: &crate::Env, args: &[String]) -> Result<Done> {
     let turn = TurnSend::detect(env, "roles run-build")?;
     let sent = turn.submit("run_build", &Wanted::parse(args)?).await?;
     let of = match sent["at"].as_str() {
-        Some(commit) => format!(" of commit {commit}, and not of the branch's head,"),
+        Some(commit) => format!(" of commit {commit}"),
         None => String::new(),
     };
     let text = format!(
@@ -340,19 +340,18 @@ fn earlier(trees: &Trees, named: &str, head: &str, merged: Option<&str>) -> Resu
     for main in mains() {
         of_main = of_main || trees.holds(src, main, commit)?;
     }
-    if of_main {
-        let own = ["rev-list", "--first-parent", head, "--not"];
-        let own = trees.git.run(src, own.into_iter().chain(mains()))?;
-        let fork = match own.lines().last() {
-            Some(first) => trees.rev(src, format!("{first}^"))?,
-            None => head.to_owned(),
-        };
-        ensure!(
-            commit == fork,
-            "--at {named}: this commit is main's. The branch left main at {fork}: name that one \
-             or a later one of the branch. Nothing was asked for"
-        );
-    }
+    let own = ["rev-list", "--first-parent", head, "--not"];
+    let own = trees.git.run(src, own.into_iter().chain(mains()))?;
+    let fork = match own.lines().last() {
+        Some(first) => trees.rev(src, format!("{first}^"))?,
+        None => head.to_owned(),
+    };
+    // A side branch that was merged can have commits from before the fork that no main has.
+    ensure!(
+        commit == fork || (!of_main && trees.holds(src, commit, &fork)?),
+        "--at {named}: this commit is main's or older than where the branch left main, which is \
+         {fork}: name that one or a later one of the branch. Nothing was asked for"
+    );
     Ok(commit.to_owned())
 }
 
@@ -372,13 +371,23 @@ pub fn commit_of(
     Ok((commit, at))
 }
 
-/// The tree for a build of an earlier commit: the task's own stands at the head, so the builder
-/// of this host takes the task's test tree, which the bridge lets an implementor name
-/// (hgl-ai#8524). None where the build is for another platform: no writer's tree is there.
-fn test_tree(j: &Job, plan: &Value) -> Option<String> {
-    let here = |key: &str, own: &str| plan[key].as_str().is_none_or(|asked| asked == own);
-    (here("platform", std::env::consts::OS) && here("arch", std::env::consts::ARCH))
-        .then(|| format!("{}=test", j.key()))
+/// Where a build of an earlier commit runs. The task's own tree stands at the head on this host,
+/// so the builder here takes the task's test tree, which the bridge lets an implementor name
+/// (hgl-ai#8524). That name ties the build to this host. So there is none where the build is for
+/// another platform, or where the rules give this host no place for it: then the builders choose
+/// among the others, which have no writer's tree.
+fn place(j: &Job, body: &mut Value) {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let here = |key: &str, own: &str| body[key].as_str().is_none_or(|asked| asked == own);
+    if !here("platform", os) || !here("arch", arch) {
+        return;
+    }
+    if j.own_places.get() != Some(&false) {
+        body["tree"] = json!(format!("{}=test", j.key()));
+    } else if body["platform"].is_null() {
+        // Without a platform the builders prefer the host of the asker.
+        body["platform"] = json!(os);
+    }
 }
 
 /// What the prompt says of a build that did not run or, where it is `tested`, of its tests.
@@ -462,8 +471,8 @@ pub fn request(
     ] {
         body[key] = value;
     }
-    if at && let Some(tree) = test_tree(j, &plan) {
-        body["tree"] = json!(tree);
+    if at {
+        place(j, &mut body);
     }
     let message = json!({"kind":"req.builder.run","about":about,"body":body});
     let asked = Asked {
@@ -529,12 +538,17 @@ impl TurnHandler<'_> {
     async fn build_at(&self, mut wanted: Wanted) -> Result<Value> {
         let (trees, repo) = (self.trees.clone(), self.job.repo().to_owned());
         let (main, kept) = (self.kept.main.clone(), self.kept.build.clone());
+        let dir = self.dir.to_owned();
         let settled = tokio::task::spawn_blocking(move || -> Result<_> {
             let (commit, _) = commit_of(&trees, &wanted, &trees.head()?, main.as_deref())?;
             let plan =
                 wanted.plan(|choice, named| choice.trial_at(&trees, &commit, &repo, named))?;
-            if let Some(why) = kept.and_then(|kept| kept.answered(&commit, true, &plan)) {
-                bail!(why);
+            if let Some(kept) = kept {
+                // With nothing to commit, the round end leaves the head where it is.
+                let at = trees.settled_head(&dir)?.as_ref() != Some(&commit);
+                if let Some(why) = kept.answered(&commit, at, &plan) {
+                    bail!(why);
+                }
             }
             wanted.at = Some(commit);
             Ok((wanted, plan))
@@ -688,6 +702,31 @@ mod tests {
             // The journal of a program before this has no such field.
             assert_eq!(json!(asked).get("at").is_some(), at);
         }
+
+        // Without a place on this host it is tied to none, and the platform keeps the builders
+        // from taking this host first.
+        for (own, platform, tree, sent) in [
+            (true, None, Some(&tree), None),
+            (false, None, None, Some(os)),
+            (false, Some(os), None, Some(os)),
+            (false, Some(other), None, Some(other)),
+        ] {
+            let j = Job::parse(&example("assign")).unwrap();
+            j.own_places.set(own).unwrap();
+            let target = |_: &Choice, _: Named| {
+                let mut plan = json!({"unit":"repository"});
+                if let Some(os) = platform {
+                    plan["platform"] = json!(os);
+                }
+                Ok(plan)
+            };
+            let wanted = wanted("--tests unit --at aaaaaaa").unwrap();
+            let of = (commit.as_str(), true);
+            let made = request(&j, None, &wanted, of, ID.into(), target).unwrap();
+            let body = made.unwrap().0["body"].take();
+            assert_eq!(body["tree"].as_str(), tree.map(String::as_str), "{body}");
+            assert_eq!(body["platform"].as_str(), sent, "{body}");
+        }
     }
 
     /// Each refusal and each commit that is taken, by what Git answers.
@@ -705,8 +744,18 @@ mod tests {
         let (not_origin, not_merged) = ((in_origin.as_str(), 1, ""), (in_merged.as_str(), 1, ""));
         let merged = (in_merged.as_str(), 0, "");
         let own = (own.as_str(), 0, firsts.as_str());
+        let fork_is = (parent.as_str(), 0, fork.as_str());
+        let since = format!("--is-ancestor {fork} {commit}");
+        let own_one = vec![found, held, not_origin, not_merged, own, fork_is];
+        let with = |last| [own_one.clone(), vec![last]].concat();
         for (named, calls, refused) in [
-            ("aaaaaaa", vec![found, held, not_origin, not_merged], None),
+            ("aaaaaaa", with((since.as_str(), 0, "")), None),
+            // No main has it, but a side branch that was merged left main before this one.
+            (
+                "aaaaaaa",
+                with((since.as_str(), 1, "")),
+                Some(fork.as_str()),
+            ),
             // Where the branch left main.
             (
                 "aaaaaaa",
@@ -716,7 +765,7 @@ mod tests {
             // Older than that, or merged from main since.
             (
                 "aaaaaaa",
-                vec![found, held, not_origin, merged, own, (&parent, 0, &fork)],
+                vec![found, held, not_origin, merged, own, fork_is],
                 Some(fork.as_str()),
             ),
             ("aaaaaaa", vec![found, no_one], Some("no ancestor")),

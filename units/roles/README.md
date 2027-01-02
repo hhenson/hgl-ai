@@ -413,11 +413,11 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 
 `--at COMMIT --tests A,B` builds and tests an earlier commit of the task's branch in place of its head, such as one that has the tests and not yet the repair (#8521).
 
-- COMMIT is an ID of 7 to 40 characters. It is an ancestor of the branch's head, and not older than where the branch left main. Of main's own commits only that one is taken, also where the branch has merged later ones. Anything else is refused with the reason. The command looks at the head as it is then, and the round end again at the pushed one.
+- COMMIT is an ID of 7 to 40 characters. It is an ancestor of the branch's head, and is or descends from the commit where the branch left main. Of main's own commits only that one is taken, also where the branch has merged later ones. Anything else is refused with the reason. The command looks at the head as it is then, and the round end again at the pushed one.
 - The unit, the platform and the steps are those of COMMIT. A step whose `on` lacks `main` is refused here too.
-- The request is the same `iterate` build, with COMMIT as its `head`. It names the task's tree `HOST=REPO=ISSUE=test` (#8524), since the task's own stands at the branch's head, so it runs on the author's host. For another platform it names no tree. The builder takes the task's own tree there, which works where no writer's tree stands.
-- Where COMMIT is the pushed head, it is the usual build.
-- The answer to the command, the journal (`at` in `build`) and the prompt say that the result is of that commit and not of the head. No Ready follows from it.
+- The request is the same `iterate` build, with COMMIT as its `head`. It names the task's tree `HOST=REPO=ISSUE=test` (#8524), since the task's own stands at the branch's head, so it runs on the author's host, and waits there while its places are taken. Where `builder.test_slots` gives that host no place for the repository, or for another platform, it names no tree, and the builders choose the host. That one takes the task's own tree, which works where no writer's tree stands. Without a place here and without a platform the request names this host's, as the builders would prefer the author's host else.
+- Where COMMIT is the pushed head, as nothing was committed in the turn, it is the usual build, and its result goes into no Ready.
+- The answer to the command names COMMIT. Once the head is pushed, the journal (`at` in `build`) and the prompt say that the result is of that commit and not of the head. No Ready follows from it.
 - Each later Ready says the result in its text: the commit, the named tests, the steps and the start of the failure. Where the commit did not build, or nothing ran, it says that the tests did not run, and why. The journal keeps the last four in `shown`, one for each ask.
 - The same ask goes out once more where the commit was the head when it was tested, as only a result of `--at` goes into a Ready.
 
