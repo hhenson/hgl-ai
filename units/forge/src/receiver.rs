@@ -73,8 +73,11 @@ pub struct Config {
     #[serde(default)]
     unit_train_repositories: Vec<String>,
     /// Protected lander defaults for compile trains. Live rules take precedence.
+    /// setting: empty | file | receiver: independent push verification
     #[serde(default)]
     train_repositories: Vec<String>,
+    /// Protected proof for the groups of a repository: `compile` or `full`.
+    /// setting: empty | file | receiver: independent push verification
     #[serde(default)]
     group_proof: std::collections::BTreeMap<String, String>,
     /// The repositories where a repository train of one may land with a v9 mark.
