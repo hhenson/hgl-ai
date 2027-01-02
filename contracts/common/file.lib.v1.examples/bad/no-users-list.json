@@ -1,0 +1,7 @@
+{
+  "name": "recipe",
+  "job": "Reads recipe.toml and tests.toml.",
+  "platforms": [
+    "linux-x86_64"
+  ]
+}
