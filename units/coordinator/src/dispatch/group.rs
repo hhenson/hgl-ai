@@ -56,6 +56,10 @@ pub(super) struct Wait {
 }
 
 impl Wait {
+    pub(super) fn pr(&self) -> u64 {
+        self.member.pr
+    }
+
     async fn gone(&self, hub: &dyn Hub, task: &Task) -> Result<bool> {
         let m = &self.member;
         let entry = landing::listed(hub, task, m.pr, &m.head).await?;

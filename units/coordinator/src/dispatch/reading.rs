@@ -96,7 +96,7 @@ impl Rows {
         let was = self
             .rows
             .get(&key)
-            .filter(|row| !row.work.ended)
+            .filter(|_| self.open.contains(&key))
             .map(|row| row.waits())
             .unwrap_or_default();
         let now = if row.work.ended {
@@ -505,12 +505,12 @@ impl Reading {
         self.kept.saved(before, at, row);
     }
 
-    /// The row of each task that has not ended, and the pool revision that they are
-    /// of.
     pub(super) fn selected(&self, keys: &BTreeSet<super::touch::Key>) -> BTreeSet<Task> {
         self.kept.selected(keys)
     }
 
+    /// The row of each task that has not ended, and the pool revision that they are
+    /// of.
     pub(super) async fn rows(&self, hub: &dyn Hub) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
         let read = self.kept.rows(hub, self.document_reads()).await?;
         if let Some((_, at)) = &read {

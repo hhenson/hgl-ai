@@ -28,6 +28,10 @@ impl Key {
             login: account.into(),
         })
     }
+
+    fn any_login() -> Self {
+        Self::login("", "")
+    }
 }
 
 fn item(task: &Task) -> Key {
@@ -48,9 +52,16 @@ impl Row {
         }
         if self.review.step.is_some() || self.has_pin_correction() {
             keys.insert(Key::Main(self.task.repo.clone()));
+            keys.insert(Key::any_login());
         }
-        if self.repo_full {
+        if self.wants_room || self.repo_full {
             keys.insert(Key::Cap(self.task.repo.clone()));
+        }
+        if let Some(wait) = self.routing.group.as_deref() {
+            keys.insert(Key::Item {
+                repo: self.task.repo.clone(),
+                number: wait.pr(),
+            });
         }
         if self.routing.waits_for_a_rule() {
             for section in ["tasks_in_hand", "dispatch_hold", "fleet.open_prs"] {
@@ -72,10 +83,15 @@ impl Row {
                 keys.insert(Key::login("", &offer.account));
             }
         }
-        for offer in &self.refused_offers {
-            keys.insert(Key::Host(offer.binding.host.clone()));
-            if let Some(account) = &offer.binding.account {
-                keys.insert(Key::login(&offer.binding.host, account));
+        let bindings = self
+            .refused_offers
+            .iter()
+            .map(|offer| &offer.binding)
+            .chain(self.routing.reviewers());
+        for binding in bindings {
+            keys.insert(Key::Host(binding.host.clone()));
+            if let Some(account) = &binding.account {
+                keys.insert(Key::login(&binding.host, account));
             }
         }
         keys
@@ -92,13 +108,16 @@ pub(super) fn rule_keys(changed: &[String]) -> BTreeSet<Key> {
         };
         if let Some(repo) = section("fleet.open_prs") {
             keys.insert(Key::Rules("fleet.open_prs".into()));
-            if !repo.is_empty() {
+            if repo.is_empty() {
+                keys.insert(Key::any_rule());
+            } else {
                 keys.insert(Key::Cap(repo.into()));
             }
         } else if section("tasks_in_hand").is_some() {
             keys.insert(Key::Hand);
             keys.insert(Key::Rules("tasks_in_hand".into()));
         } else if section("dispatch_hold").is_some() {
+            keys.insert(Key::Hand);
             keys.insert(Key::Rules("dispatch_hold".into()));
         } else {
             keys.insert(Key::any_rule());
@@ -115,6 +134,7 @@ pub(super) fn touched(m: &Message, fact: &Fact) -> BTreeSet<Key> {
     let mut landed = |repo: &str, issue: Option<u64>, pr: Option<u64>| {
         keys.insert(Key::Main(repo.into()));
         keys.insert(Key::Cap(repo.into()));
+        keys.insert(Key::Hand);
         for number in [issue, pr].into_iter().flatten() {
             keys.insert(Key::Item {
                 repo: repo.into(),
@@ -136,6 +156,7 @@ pub(super) fn touched(m: &Message, fact: &Fact) -> BTreeSet<Key> {
         }
         Fact::Reading(reading) => {
             keys.insert(Key::Login(reading.login.clone()));
+            keys.insert(Key::any_login());
         }
         Fact::Allowance => {
             keys.insert(Key::any_rule());
