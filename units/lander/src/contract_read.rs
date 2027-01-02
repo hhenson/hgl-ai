@@ -602,6 +602,8 @@ mod tests {
             },
             main: MainFact::Current,
             carry: Carry::Exact,
+            worst: Default::default(),
+            mended: None,
         };
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let read = judged(events, 5).unwrap();
@@ -1088,6 +1090,8 @@ mod tests {
             },
             main: MainFact::Current,
             carry: Carry::Exact,
+            worst: Default::default(),
+            mended: None,
         };
         let first_late = Present::of(&seen(0), Some(&visit(13, true)));
         assert!(early(t, &originals, first_late, &done, &[receipt]).is_empty());

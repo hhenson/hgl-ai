@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::buckets::{self, Sizes};
 use crate::checks::{
-    self, check_forge_aside, check_not_run_wait, check_ready_stalled, check_restart_and_reboot,
-    check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_workers_scoped, idle,
+    self, check_forge_aside, check_ready_stalled, check_restart_and_reboot, check_scheduler_stale,
+    check_schedules_missed, check_unread_inbox, check_workers_scoped, idle,
 };
 use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
@@ -28,6 +28,7 @@ use crate::schema;
 use crate::stall::Stall;
 use crate::test_queue;
 use crate::turns;
+use crate::waits;
 
 pub(crate) const TICK_KIND: &str = "evt.scheduler.tick";
 const HOST_PREFIX: &str = "doc.state.host.";
@@ -53,6 +54,7 @@ pub struct Picture {
     pub(crate) tasks: Vec<Value>,
     pub(crate) prs: Vec<Value>,
     pub(crate) testers: Vec<Value>,
+    pub(crate) waits: waits::Records,
     pub(crate) readers: Observations,
     pub(crate) forge_unit: Option<Value>,
     pub(crate) hub_store: Look,
@@ -174,12 +176,7 @@ pub(crate) fn evaluate_picture(
         now,
         &mut ledger.first_seen,
     ));
-    stalls.extend(check_not_run_wait(
-        &picture.seats,
-        &picture.prs,
-        &limits,
-        now,
-    ));
+    stalls.extend(waits::evaluate(&picture.waits, &picture.rules.wait, now));
     if let Some(s) = check_scheduler_stale(
         picture.heartbeat.as_ref(),
         &limits,
@@ -286,6 +283,10 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{name} is not there"))?;
+    if name.split('.').nth(2) == Some("wait") {
+        let read = doc.read::<hgl_ai_kit::wait::Wait>();
+        return read.map(drop).map_err(|e| e.to_string());
+    }
     let ids: &[&str] = if name.split('.').nth(2) == Some("alive") {
         // Consumed for the right that comes with it: to the state of each unit's bucket.
         &["alive.v1"]

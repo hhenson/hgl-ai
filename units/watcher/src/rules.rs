@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::TimeDelta;
+use hgl_ai_kit::wait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,6 +47,9 @@ pub struct Rules {
     pub mix: Vec<MixRow>,
     #[serde(default)]
     pub seat: Vec<SeatRule>,
+    /// `stall_limits.wait`, as the kit reads it for every unit.
+    #[serde(skip)]
+    pub wait: wait::Limits,
 }
 
 /// Effective operating settings for the watcher.
@@ -123,7 +127,6 @@ impl Rules {
             "schedule_missed",
             "restart_hold",
             "reboot_pending",
-            "not_run_wait",
             "reader_stopped",
             "forge_aside",
             "handover",
@@ -142,7 +145,10 @@ impl Rules {
                 ));
             }
         }
-        serde_json::from_value(value.clone()).map_err(|e| format!("invalid doc.rules.v2: {e}"))
+        let mut rules: Self = serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid doc.rules.v2: {e}"))?;
+        rules.wait = wait::Limits::of(value);
+        Ok(rules)
     }
 
     pub fn limits(&self) -> Limits {
@@ -169,7 +175,6 @@ impl Rules {
             schedule_missed: dur(&s.schedule_missed),
             restart_hold: dur(&s.restart_hold),
             reboot_pending: dur(&s.reboot_pending),
-            not_run_wait: dur(&s.not_run_wait),
             reader_stopped: dur(&s.reader_stopped),
             forge_aside: dur(&s.forge_aside),
             handover: dur(&s.handover),
@@ -240,7 +245,6 @@ pub struct StallLimitsRaw {
     pub schedule_missed: Option<String>,
     pub restart_hold: Option<String>,
     pub reboot_pending: Option<String>,
-    pub not_run_wait: Option<String>,
     pub reader_stopped: Option<String>,
     pub forge_aside: Option<String>,
     pub handover: Option<String>,
@@ -325,7 +329,6 @@ pub struct Limits {
     pub schedule_missed: Option<TimeDelta>,
     pub restart_hold: Option<TimeDelta>,
     pub reboot_pending: Option<TimeDelta>,
-    pub not_run_wait: Option<TimeDelta>,
     pub reader_stopped: Option<TimeDelta>,
     pub forge_aside: Option<TimeDelta>,
     pub handover: Option<TimeDelta>,

@@ -143,6 +143,16 @@ impl Carry {
     }
 }
 
+/// The worst finding of a receipt (`worst` of `evt.roles.receipt.v2`). One that says none
+/// counts as `P1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Worst {
+    #[default]
+    P1,
+    P2,
+    P3,
+}
+
 /// One original receipt at the head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -157,6 +167,13 @@ pub struct Receipt {
     pub proof: ProofFact,
     pub main: MainFact,
     pub carry: Carry,
+    /// With a verdict other than clean.
+    #[serde(default)]
+    pub worst: Worst,
+    /// The earlier head that it reviewed, where git and the turns prove that the author
+    /// alone changed it since. `None`: a receipt at this head, or one that `carry` brings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mended: Option<String>,
 }
 
 impl Receipt {
@@ -212,6 +229,8 @@ mod tests {
             },
             main: MainFact::NotCarried("main changed a.rs".into()),
             carry: Carry::Merge,
+            worst: Worst::P2,
+            mended: Some("a".repeat(40)),
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["effort"]["unknown"], "not recorded");

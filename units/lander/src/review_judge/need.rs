@@ -344,6 +344,7 @@ pub fn needs(
     if policy.validate(limits).is_err() {
         return Vec::new();
     }
+    let receipts = &*super::counted(policy, change, receipts);
     let change = Normal {
         early,
         ..Normal::of(change, receipts)

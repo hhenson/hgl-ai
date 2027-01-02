@@ -12,7 +12,7 @@ use crate::{
     proof::{Checked, Proofs},
     refusal::{self, Refusal, Refusals},
     review::{History, Visit},
-    review_judge::{Held, judge_held},
+    review_judge::{Held, Outcome, judge_held},
     review_policy::PolicyDoc,
     tuning::Tuning,
     unrun::Limits,
@@ -30,6 +30,10 @@ pub(super) struct Land {
     head: String,
     revision: Revision,
     reason: String,
+    // The earlier head that was reviewed, where this one only mends its small
+    // findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mended: Option<String>,
     supersedes: Option<String>,
     // The step's one request. Any try of it can still reach the lander, and a
     // second id beside it could undo a drop. So it changes only once the
@@ -257,6 +261,15 @@ impl Land {
         self.pr
     }
 
+    /// What a wait for the lander says.
+    pub(in crate::dispatch) fn waiting(&self) -> String {
+        let pr = self.pr;
+        match &self.mended {
+            Some(head) => format!("Waiting for the lander on PR #{pr}: {}.", says_mended(head)),
+            None => format!("Waiting for the lander on PR #{pr}."),
+        }
+    }
+
     pub(in crate::dispatch) fn covers(&self, now: &Visit) -> bool {
         self.pr == now.pr && self.head == now.head && now.holds(self.visit_at())
     }
@@ -333,6 +346,8 @@ impl Land {
     fn deny(&mut self, at: At) {
         if at.newer(&self.denied_through()) {
             (self.denied_at, self.origins.denied) = (at.seq, at.origin);
+            // This head needs a review of its own then.
+            self.mended = None;
         }
     }
 
@@ -907,11 +922,34 @@ pub(super) fn reviewed(
     }
 }
 
+/// The earlier head whose review [`reviewed`] goes by, where this one only mends its
+/// small findings.
+pub(super) fn mended(
+    doc: Option<&PolicyDoc>,
+    facts: &Checked<'_>,
+    tuning: &Tuning,
+    held: &Held,
+) -> Option<String> {
+    let judged = judge_held(Ok(doc?), &facts.change, &facts.receipts, tuning, held);
+    let Outcome::Holds { stages, .. } = judged.outcome else {
+        return None;
+    };
+    let taken: Vec<_> = stages.iter().map(|s| s.seq).collect();
+    facts.mended(&taken).map(str::to_owned)
+}
+
+/// What a person reads of such a review.
+fn says_mended(head: &str) -> String {
+    format!("reviewed at {head}, small points mended since")
+}
+
 /// A change eligible to join under the current rules.
 pub(super) struct Ask<'a> {
     pub group: Option<&'a group::Wait>,
     pub change: &'a Candidate,
     pub join: join::Join,
+    /// What [`mended`] found.
+    pub mended: Option<String>,
     /// The Ready that it rests on.
     pub ready: At,
     /// The newest place of that Ready, the review and the signoff.
@@ -1288,6 +1326,10 @@ impl Handling<'_> {
         let last = row.refusals.last(&now, row.task.issue);
         let (from, rev) = at;
         let trigger = from.seq;
+        let mut reason = format!("Ready at {}, tier {}", c.ready_at, c.assessment.tier);
+        if let Some(head) = &ask.mended {
+            reason += &format!("; {}", says_mended(head));
+        }
         Ok(Box::new(Land {
             id: format!(
                 "land-{trigger}-{}-{}",
@@ -1299,7 +1341,8 @@ impl Handling<'_> {
             pr: c.pr,
             head: c.head.clone(),
             revision: ask.rules,
-            reason: format!("Ready at {}, tier {}", c.ready_at, c.assessment.tier),
+            reason,
+            mended: ask.mended.clone(),
             supersedes,
             request: new_id(),
             life: row.life(),

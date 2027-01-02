@@ -315,11 +315,11 @@ impl Row {
         format!("doc.coordinator.task.{}", task.key())
     }
 
-    /// Pull request number of an open land step for the current visit, if any.
-    pub(crate) fn open_land(&self) -> Option<u64> {
+    /// What an open land step for the current visit waits for, if any.
+    pub(crate) fn open_land(&self) -> Option<String> {
         let visit = self.review.visit()?;
         let land = self.routing.land.as_deref()?;
-        (land.open() && land.covers(&visit)).then(|| land.pr())
+        (land.open() && land.covers(&visit)).then(|| land.waiting())
     }
 
     /// EVT place that the task's timeline must fold through before routing.

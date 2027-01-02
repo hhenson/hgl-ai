@@ -35,6 +35,12 @@ impl Routing {
             .as_deref()
             .filter(|rounds| rounds.pr == pr)
     }
+
+    /// The author's next head can have another reason than the findings that went
+    /// back. A head that is handed in keeps the review that it has.
+    pub(in crate::dispatch) fn other_reason(&mut self) {
+        self.mending = self.mending.take().filter(|m| !m.open());
+    }
 }
 
 /// A conflict that the forge alone stated.
@@ -321,6 +327,8 @@ struct CorrectionNote {
     architect_shown: bool,
     architect_whole: bool,
     designer_excerpt: bool,
+    /// It has every review's findings and limitations to the last word.
+    findings_whole: bool,
 }
 
 pub(super) fn objection_archive(key: Option<&str>) -> Option<String> {
@@ -360,6 +368,13 @@ async fn designer_item(hub: &dyn Hub, c: &Candidate, e: &Edits) -> Result<(Item,
     Ok((item, said.is_some()))
 }
 
+/// Whether the note has each of these to the last word. None is one that is not known
+/// whole.
+fn all_whole(note: &str, reviews: &[Option<String>]) -> bool {
+    let whole = |r: &Option<String>| r.as_ref().is_some_and(|all| note.contains(all));
+    reviews.iter().all(whole)
+}
+
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -377,6 +392,7 @@ async fn text(
     );
     let mut told = false;
     let mut items = Vec::new();
+    let mut reviews = Vec::new();
     let ordinary = max;
     let mut architect_whole = false;
     let designer = match raised.edits {
@@ -459,6 +475,15 @@ async fn text(
             max = max.max(encoded(&note) + ordinary / 2).min(TEXT_LIMIT);
             told = opening.is_some_and(|text| note.contains(&format!("{}\n{text}", item.head)));
         } else {
+            // As it stands in the note if nothing of it is cut. None if more can be
+            // missing, since EVT no longer has it.
+            reviews.push(source.map(|said| {
+                let mut all = format!("{}\n{}", item.head, quoted(said, usize::MAX));
+                if let Some(limits) = field("limitations") {
+                    all += &format!("\nLimitations:\n\n{}", quoted(limits, usize::MAX));
+                }
+                all
+            }));
             items.push(item);
         }
     }
@@ -504,8 +529,10 @@ async fn text(
         excerpt = !retained || required > TEXT_LIMIT;
         note = fit(note, &[item], max - reserved);
     }
+    let text = fit(note, &items, max);
     Ok(CorrectionNote {
-        text: fit(note, &items, max),
+        findings_whole: all_whole(&text, &reviews),
+        text,
         architect_shown: told,
         architect_whole,
         designer_excerpt: excerpt,
@@ -616,6 +643,9 @@ pub(super) async fn correct(
         }
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
+        // An author cannot mend what the note leaves out.
+        intent.mends =
+            note.findings_whole && why.len() == 1 && objections.iter().any(|o| o.role != ARCHITECT);
         intent.untold = intent.objection.is_some() && !note.architect_shown;
         if let Some((r, _)) = faults.iter().rfind(|pair| main_conflict(pair)) {
             intent.conflict = r.main.clone();
@@ -849,6 +879,17 @@ impl Row {
                     count: rounds.map_or(1, |rounds| rounds.count.saturating_add(1)),
                     last: last.clone(),
                 }));
+            }
+        }
+        if order.intent.action == "sendback" {
+            let i = &order.intent;
+            if i.mends {
+                let old = self.routing.mending.take().map(|m| *m);
+                let told = i.told_findings.clone().unwrap_or_default();
+                let now = Mending::with(old, i.pr, &i.head, told);
+                self.routing.mending = Some(Box::new(now));
+            } else {
+                self.routing.other_reason();
             }
         }
         self.routing.returned(order);
@@ -1203,5 +1244,33 @@ mod tests {
         }
         assert_eq!(opening(&quoted("\n why", 64)), Some("> \n>  w"));
         assert_eq!(opening(&quoted(&"é".repeat(64), 64)), Some("> é"));
+    }
+
+    #[test]
+    fn a_note_that_leaves_out_or_cuts_one_of_several_findings_has_them_not_whole() {
+        let items: Vec<_> = (0..60)
+            .map(|n| Item {
+                seq: 50 + n,
+                head: format!(
+                    "\nFindings from review (model-a), receipt at EVT {}:\n",
+                    50 + n
+                ),
+                parts: vec![format!("\n{}", quoted("P2 small", 64))],
+            })
+            .collect();
+        let reviews: Vec<_> = (items.iter())
+            .map(|i| Some(format!("{}{}", i.head, i.parts[0])))
+            .collect();
+        let note = |max| fit("Sendback\n".to_owned(), &items, max);
+        assert!(all_whole(&note(1 << 16), &reviews));
+        let short = note(4096);
+        assert!(short.contains(" more, the last at EVT 109\n"), "{short}");
+        assert!(!all_whole(&short, &reviews));
+        // Each is named here, and the last ones have lost their words.
+        let named = items.iter().map(|i| encoded(&i.head) + encoded(CUT));
+        let cut = note(named.sum::<usize>() + 64);
+        assert!(items.iter().all(|i| cut.contains(&i.head)));
+        assert!(!all_whole(&cut, &reviews));
+        assert!(!all_whole(&note(1 << 16), &[None]));
     }
 }

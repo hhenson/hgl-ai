@@ -7,6 +7,7 @@ use crate::{
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{possible, takes},
+    review_policy::{Severity, repeats},
     tuning::Tuning,
     worker::valid_family as family,
 };
@@ -55,6 +56,58 @@ pub(crate) struct Proofs {
     // What architects said against a head, by the event's ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     withheld: BTreeMap<String, Withheld>,
+}
+
+/// The heads in a row that went back to their author for review findings and for
+/// nothing else, oldest first, each with the findings that its note told (#9086).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Mending {
+    pr: u64,
+    heads: Vec<(String, Vec<Named>)>,
+    /// The first head with a Ready after them. Any later one has another reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+impl Mending {
+    /// With this head, which went back too, after those that led to it.
+    pub fn with(old: Option<Self>, pr: u64, head: &str, told: Vec<Named>) -> Self {
+        let mut heads = match old {
+            // The same note again, or a head that came back.
+            Some(mut old) if old.pr == pr && old.has(head) => {
+                let at = old.heads.iter().position(|(h, _)| h == head);
+                old.heads.truncate(at.unwrap_or_default());
+                old.heads
+            }
+            Some(old) if old.pr == pr && old.next.as_deref() == Some(head) => old.heads,
+            _ => Vec::new(),
+        };
+        heads.push((head.to_owned(), told));
+        Self {
+            pr,
+            heads,
+            next: None,
+        }
+    }
+
+    fn has(&self, head: &str) -> bool {
+        self.heads.iter().any(|(h, _)| h == head)
+    }
+
+    /// Whether no head was handed in yet, so that another reason can still come.
+    pub fn open(&self) -> bool {
+        self.next.is_none()
+    }
+
+    /// Take the head of this Ready for the one that mends them, if none is yet. True
+    /// if that is new.
+    pub fn handed_in(&mut self, pr: u64, head: &str) -> bool {
+        let new = self.open() && self.pr == pr && !self.has(head);
+        if new {
+            self.next = Some(head.to_owned());
+        }
+        new
+    }
 }
 
 /// The role that signs a change off.
@@ -351,6 +404,10 @@ pub(crate) struct Seen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signoff_request: Option<u64>,
     verdict: String,
+    // The worst of its findings, if the receipt states it. A row from before this
+    // field has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worst: Option<Severity>,
     evidence: String,
     base: Option<String>,
 }
@@ -530,6 +587,7 @@ impl Seen {
         // The evidence can be cut, and the row can be older than this field.
         other.evidence = bound(other.evidence, self.evidence.len());
         other.signoff_request = self.signoff_request.and(other.signoff_request);
+        other.worst = self.worst.and(other.worst);
         *self == other
     }
 
@@ -645,6 +703,9 @@ impl Seen {
                 .filter(|_| verified && !signoff),
             signoff_request: b["request"].as_u64().filter(|_| signoff),
             verdict: text("verdict"),
+            worst: Severity::deserialize(&b["worst"])
+                .ok()
+                .filter(|_| b["verdict"] == "findings"),
             evidence: line(&text("evidence")),
             base: b["review_base"].as_str().map(str::to_owned),
         })
@@ -676,6 +737,9 @@ pub(crate) struct Checked<'a> {
     /// The receipts of this PR that an own request asked for, at any head,
     /// oldest first.
     past: Vec<&'a Seen>,
+    /// The places of those of an earlier head that count here, since this head only
+    /// mends its small findings, each with that head.
+    mended: Vec<(At, &'a str)>,
     /// The receipts whose reviewer's family may review this change.
     credit: Vec<&'a Seen>,
     requests: &'a BTreeMap<u64, Request>,
@@ -857,6 +921,8 @@ impl Proofs {
             // A row from before this field lacks it. `original` covers it too.
             old.signoff_request = old.signoff_request.or(copy.signoff_request);
             copy.signoff_request = old.signoff_request;
+            old.worst = old.worst.or(copy.worst);
+            copy.worst = old.worst;
             let first = if old.at().newer(&copy.at()) {
                 copy.at()
             } else {
@@ -1262,6 +1328,9 @@ impl Proofs {
     /// after that place whatever `main` they saw, and those of the head
     /// reviewed before this one as if a merge carried them. No signoff through
     /// `signoff_after` counts.
+    ///
+    /// The review of a head counts at the next one too if that only mends its small
+    /// findings (#9086), but not through the place where the lander `denied` it.
     #[allow(clippy::too_many_arguments)]
     pub fn check<'a>(
         &'a self,
@@ -1273,6 +1342,7 @@ impl Proofs {
         main: Option<&str>,
         carry: Option<At>,
         signoff_after: At,
+        (mending, denied): (Option<&Mending>, At),
     ) -> Result<Checked<'a>, String> {
         if self.conflict {
             return Err("conflicting review evidence".into());
@@ -1295,7 +1365,7 @@ impl Proofs {
         let mut signoff_unproved = false;
         let mut conflict = false;
         let mut split = BTreeSet::new();
-        let receipt = |s: &Seen, seat: String, how: Carry| Receipt {
+        let receipt = |s: &Seen, seat: String, how: Carry, passed: Option<At>| Receipt {
             seq: s.seq,
             seat,
             family: s.family.clone(),
@@ -1309,7 +1379,7 @@ impl Proofs {
                 kind: Proof::Bridge,
                 note: None,
             },
-            main: match (main, carry) {
+            main: match (main, passed) {
                 (Some(main), _) if s.main == main => MainFact::Current,
                 // Possible, not proved. A stage that needs current `main`
                 // takes no receipt while `main` is unknown.
@@ -1366,7 +1436,7 @@ impl Proofs {
                 if here {
                     findings.push(s.at());
                 } else if s.head != c.head {
-                    earlier_findings.push(s.at());
+                    earlier_findings.push(s);
                 }
             }
             let Some(reviewer) = s.reviewer.as_ref().filter(|_| !unproved) else {
@@ -1413,26 +1483,62 @@ impl Proofs {
                 objections.push(s);
             }
             newest = newest.or_newer(s.at());
-            given.push((receipt(s, key, Carry::Exact), s));
+            given.push((receipt(s, key, Carry::Exact, carry), s));
+        }
+        let split = |head: &String| {
+            split.contains(head) || self.review_conflicts.contains(&(c.pr, head.clone()))
+        };
+        let mending = mending.filter(|m| {
+            m.pr == c.pr
+                && m.next.as_ref() == Some(&c.head)
+                && !c.area.needs_read()
+                && c.class.risk != crate::class::Risk::Sensitive
+        });
+        // Back from the newest head to the first whose findings are read again. One
+        // that the author was not told of is not mended.
+        let mended_heads: Vec<&String> = mending
+            .iter()
+            .flat_map(|m| m.heads.iter().rev())
+            .take_while(|(head, told)| {
+                let mut found = earlier_findings.iter().filter(|s| s.head == *head);
+                let small = |s: &&Seen| {
+                    !repeats(rules.review.as_ref(), s.worst)
+                        && told.iter().any(|t| t.is(&s.named()))
+                };
+                !split(head) && found.all(small)
+            })
+            .map(|(head, _)| head)
+            .collect();
+        earlier_findings.retain(|s| !mended_heads.contains(&&s.head));
+        let mut mended = Vec::new();
+        for s in &past {
+            if mended_heads.contains(&&s.head) && s.at().newer(&denied) {
+                let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
+                // The policy's `carry` names proofs of Git, which this does not need.
+                let mut r = receipt(s, key, Carry::Exact, Some(denied));
+                r.verdict = "clean".into();
+                given.push((r, *s));
+                mended.push((s.at(), s.head.as_str()));
+            }
         }
         // They are in the order of their EVT, which tells what is newest.
         let found_here = findings.last().copied();
         let mut found_before = None;
         if let Some(after) = carry
             && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
-            && !split.contains(&old.head)
-            && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
+            && !split(&old.head)
         {
-            found_before = earlier_findings.last().copied();
+            found_before = earlier_findings.last().map(|s| s.at());
             for s in past
                 .iter()
                 .filter(|s| s.head == old.head && s.at().newer(&after))
+                .filter(|s| !mended_heads.contains(&&s.head))
             {
                 let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
-                given.push((receipt(s, key, Carry::Merge), *s));
+                given.push((receipt(s, key, Carry::Merge, carry), *s));
             }
-            given = in_order(given, |(_, s)| s.at());
         }
+        given = in_order(given, |(_, s)| s.at());
         // The judge knows no EVT, so it gets numbers that have the same order.
         let last_finding = match (found_here, found_before) {
             (Some(here), Some(before)) => Some(here.or_newer(before)),
@@ -1510,6 +1616,7 @@ impl Proofs {
             newest,
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
+            mended,
             credit,
             requests: &self.requests,
         })
@@ -1517,6 +1624,17 @@ impl Proofs {
 }
 
 impl Checked<'_> {
+    /// The newest earlier head whose review one of these receipts is, by the judge's
+    /// number, where this head only mends its small findings.
+    pub fn mended(&self, taken: &[u64]) -> Option<&str> {
+        let given = self.receipts.iter().zip(&self.sources).rev();
+        let mut taken = given.filter(|(r, _)| taken.contains(&r.seq));
+        taken.find_map(|(_, s)| {
+            let mut all = self.mended.iter();
+            all.find(|(at, _)| at.is(&s.at())).map(|(_, head)| *head)
+        })
+    }
+
     /// A clean receipt for one of these requests that the current policy takes.
     pub fn clean_for(&self, notes: &[u64], rules: &crate::Rules, tuning: &Tuning) -> bool {
         !self.conflict

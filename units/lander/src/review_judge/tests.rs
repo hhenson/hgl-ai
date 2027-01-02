@@ -2,6 +2,7 @@
 //! cases of hgl-ai#2526 comment 90777, then one test per condition (comment 90732 §5).
 
 use super::*;
+use crate::review_facts::Worst;
 use crate::review_policy::{DEC14, DEC19};
 
 /// `text` with the writer's family counted at every stage, as v2 read these documents:
@@ -52,6 +53,8 @@ fn rc(seq: u64, seat: &str, family: &str, model: &str, proof: Proof) -> Receipt 
         },
         main: MainFact::Current,
         carry: Carry::Exact,
+        worst: Default::default(),
+        mended: None,
     }
 }
 
@@ -1676,4 +1679,62 @@ mod flow_tests {
             json!({"proof":"pull-request","kind":"omitted","by":"owner","reason":"urgent"})
         );
     }
+}
+
+#[test]
+fn small_findings_that_the_author_mended_count_as_clean() {
+    let head = "b".repeat(40);
+    let at = |r: Receipt, verdict: &str, worst| Receipt {
+        verdict: verdict.into(),
+        worst,
+        mended: Some(head.clone()),
+        ..r
+    };
+    let judged = |list: &str, risk: Fact<String>, receipts: &[Receipt]| {
+        let doc = doc(&format!("{list}\n{DEC19}"), 2);
+        judge(
+            Ok(&doc),
+            &Change {
+                risk,
+                ..gpt_change()
+            },
+            receipts,
+        )
+    };
+    let low = || Fact::Known("low".to_owned());
+    // The clean final review of that head counts beside them, in either order.
+    let small = |worst| {
+        [
+            at(neon(10, "r7"), "findings", worst),
+            at(carbon(20, "r17"), "clean", Worst::P1),
+        ]
+    };
+    for (list, worst, holds) in [
+        ("", Worst::P1, false),
+        ("", Worst::P2, true),
+        ("", Worst::P3, true),
+        ("repeat_after = [\"P1\", \"P2\"]", Worst::P2, false),
+        ("repeat_after = []", Worst::P1, true),
+    ] {
+        let j = judged(list, low(), &small(worst));
+        assert_eq!(j.holds(), holds, "{list} {worst:?}: {j}");
+        assert_eq!(j.mended(), holds.then_some(&*head));
+        let said = "reviewed at bbbbbbbbbbbb, small points mended since";
+        assert_eq!(j.to_string().contains(said), holds, "{j}");
+    }
+    for risk in [
+        Fact::Known("sensitive".into()),
+        Fact::Unknown("no label".into()),
+    ] {
+        let j = judged("repeat_after = []", risk, &small(Worst::P3));
+        // None of that head counts, and its findings bar no review of this one.
+        assert!(
+            j.to_string().contains("first missing; no receipt left"),
+            "{j}"
+        );
+    }
+    // One at this head has no later commit.
+    let mut here = small(Worst::P2);
+    here[0].mended = None;
+    assert!(!judged("", low(), &here).holds());
 }

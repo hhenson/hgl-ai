@@ -707,6 +707,10 @@ impl Handling<'_> {
             let resent = step.resent.as_deref().filter(|_| sent.is_none());
             let overtaken = resent.is_some_and(|r| journal.row.overtaken(r));
             if !overtaken {
+                if journal.row.last_note != note.id {
+                    // As after the operator's word to the author.
+                    journal.row.routing.other_reason();
+                }
                 journal.row.last_note = note.id.clone();
             }
             if sent.is_none() && !overtaken {

@@ -906,3 +906,171 @@ async fn idle_merges_need_the_same_diff_at_every_push_and_a_new_gate() -> Result
     }
     Ok(())
 }
+
+/// #9094: a real commit of the author after small findings lands with the earlier review.
+/// So does one with a merge of main that Git makes again. A merge alone mends nothing, and
+/// an edited one or a contract needs a review of its own.
+#[tokio::test]
+async fn small_findings_that_the_author_mended_need_no_second_review() -> Result<()> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Small,
+        Serious,
+        Unsaid,
+        MainTakenIn,
+        MendedAndMerged,
+        EditedMerge,
+        Contract,
+        NoCommit,
+    }
+    use Case::*;
+    for case in [
+        Small,
+        Serious,
+        Unsaid,
+        MainTakenIn,
+        MendedAndMerged,
+        EditedMerge,
+        Contract,
+        NoCommit,
+    ] {
+        let mut r = Rig::new().await?;
+        let old = sibling(&r, Sibling::Unrelated).await?;
+        let ws = &r.primary;
+        let base = ws.parents_of(&old.head).await?.remove(0);
+        let author = CommitIdentity {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+        };
+        let mended = leaf(ws, "base.rs", "1\n2\n3\n4\n5\n6\n7\n8\nmended\n").await?;
+        let units = subtree(ws, "units", &subtree(ws, "demo", &mended).await?).await?;
+        let mut files = vec!["units/demo/base.rs"];
+        let mend = ws
+            .commit_tree(&units, &[&old.head], "mend", &author, Time::UNIX_EPOCH)
+            .await?;
+        let mut parents = vec![old.head.as_str()];
+        let tree = match case {
+            MainTakenIn => {
+                parents.push(&old.main);
+                ws.merge_tree(&old.head, &old.main).await?.unwrap()
+            }
+            MendedAndMerged => {
+                parents = vec![&mend, &old.main];
+                ws.merge_tree(&mend, &old.main).await?.unwrap()
+            }
+            // The merge takes the mending out again.
+            EditedMerge => {
+                parents = vec![&mend, &old.main];
+                ws.merge_tree(&old.head, &old.main).await?.unwrap()
+            }
+            Contract => {
+                files.insert(0, "contracts/base.rs");
+                let entries = format!(
+                    "{}\n040000 tree {mended}\tcontracts\n",
+                    ws.run_checked(&["ls-tree", &units], None, None)
+                        .await?
+                        .trim()
+                );
+                let tree = ws
+                    .run_checked(&["mktree"], None, Some(entries.as_bytes()))
+                    .await?;
+                tree.trim().to_owned()
+            }
+            _ => units,
+        };
+        let head = if case == NoCommit {
+            old.head.clone()
+        } else {
+            ws.commit_tree(&tree, &parents, "mend", &author, Time::UNIX_EPOCH)
+                .await?
+        };
+        for (name, sha) in [
+            (MAIN, &old.main),
+            (SOURCE, &head),
+            ("refs/pull/34/head", &head),
+        ] {
+            ws.run_checked(&["update-ref", name, sha], None, None)
+                .await?;
+        }
+        r.staged = r
+            .remote
+            .stage(34, &old.main, &head, Time::UNIX_EPOCH)
+            .await?;
+        let (hub, _) = MemoryHub::scripted();
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let mut policy: Value = serde_json::from_str(DEC14)?;
+        policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["merge"]);
+        hub.connect("rules")
+            .doc_create("doc.rules.rules", policy)
+            .await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+        let mut gates = peers.events.split_off(6);
+        for i in [1, 2, 3, 5] {
+            peers.events[i].env.about.as_mut().unwrap().head = Some(old.head.clone());
+        }
+        peers.events[2].body["files"] = json!(["units/demo/base.rs"]);
+        peers.events[4].body["start_head"] = json!(base);
+        peers.events[4].body["end_head"] = json!(old.head);
+        let found = &mut peers.events[5].body;
+        found["head"] = json!(old.head);
+        found["verdict"] = json!("findings");
+        match case {
+            Serious => found["worst"] = json!("P1"),
+            Unsaid => {}
+            _ => found["worst"] = json!("P2"),
+        }
+        peers.asked.trail = vec![(old.head.clone(), 4)];
+        peers.asked.after = 4;
+        peers.asked.began = 5;
+        if case != NoCommit {
+            let mut turn = peers.events[4].clone();
+            turn.env.id = "mend".into();
+            turn.body["id"] = json!("20261219T090000Z-host-a-impl-demo-12-2-1");
+            turn.body["start_head"] = json!(old.head);
+            turn.body["end_head"] = json!(head);
+            let mut sync = peers.events[2].clone();
+            sync.env.id = "sync".into();
+            sync.body["kind"] = json!("pull-request-synchronized");
+            sync.body["push"] = json!(71);
+            sync.body["files"] = json!(files);
+            let mut read = peers.events[3].clone();
+            read.env.id = "read".into();
+            for event in [&mut sync, &mut read] {
+                event.env.about.as_mut().unwrap().head = Some(head.clone());
+            }
+            for mut event in [turn, sync, read] {
+                event.place.seq = peers.events.len() as u64 + 1;
+                peers.events.push(event);
+            }
+            for event in &mut gates {
+                event.place.seq += 3;
+            }
+            let work = peers.work.values_mut().next().unwrap();
+            work.build += 3;
+            work.verdict += 3;
+            peers.asked.trail.push((head.clone(), 7));
+            peers.asked.after = 7;
+            peers.asked.began = 8;
+        }
+        peers.events.extend(gates);
+        let attempt = scoped_attempt(&r, &mut journal, &peers, &["units/", "contracts/"]).await;
+        if !matches!(case, Small | MendedAndMerged) {
+            let err = attempt.unwrap_err().to_string();
+            assert!(err.contains("first missing"), "{case:?}: {err}");
+            assert!(journal.record().is_none());
+            continue;
+        }
+        attempt?;
+        let id = journal.record().unwrap().landed_id();
+        journal.finish(&r.remote).await?;
+        let landed = h.fetch(&id).await?.unwrap();
+        let stage = &landed.body["review"]["stages"][0];
+        let carry = if case == Small { "exact" } else { "merge" };
+        assert_eq!((&stage["seq"], &stage["carry"]), (&json!(6), &json!(carry)));
+        assert!(stage.get("mended").is_none());
+    }
+    Ok(())
+}

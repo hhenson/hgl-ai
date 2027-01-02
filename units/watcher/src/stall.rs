@@ -35,8 +35,6 @@ pub fn single_line(s: &str, max: usize) -> String {
 pub struct Stall {
     /// Stable incident key for ledger deduplication.
     pub key: String,
-    /// For `not_run_wait` target `gate`: work ids named in this stall.
-    pub gate_ids: Vec<String>,
     /// Optional repeat cadence while active (`disk`, `unread_inbox`, `bucket_size`).
     pub repeat_every: Option<TimeDelta>,
     /// Optional severity tag (`disk`: `"low"` / `"critical"`): a change re-reports.
@@ -54,7 +52,6 @@ impl Stall {
         let body = with_key(body, &key);
         Self {
             key,
-            gate_ids: Vec::new(),
             repeat_every: None,
             level_tag: None,
             about,
