@@ -1983,3 +1983,210 @@ async fn a_refusal_after_a_release_pass_is_not_counted_as_an_unsent_ready() {
     no_ready_told(&p, &end, NEXT, &["gets its last request again"]);
     assert!(answering.findings().is_empty());
 }
+
+/// Build a wrong-branch Ready mend turn event for `refusal` on `demo#12`.
+fn mend_turn(p: &Player, id: &str, refusal: &str, edit: impl FnOnce(&mut Message)) -> Message {
+    let mut m = event("bridge/evt.bridge.turn.v3.examples/ok/failed-mend", 0);
+    m.env.id = id.into();
+    m.body["id"] = json!(format!("20261219T091000Z-host-a-{id}"));
+    m.body["mend"] = json!(refusal);
+    m.body["start_head"] = json!(HEAD);
+    m.body["end_head"] = json!(HEAD);
+    if let Some(refused) = m.body.get_mut("ready_refused") {
+        refused["head"] = json!(HEAD);
+    }
+    edit(&mut m);
+    inject(p, &mut m);
+    m
+}
+
+/// #8868: when a mend fails because the work does not contain the claimed branch,
+/// the coordinator tells the controller once with both heads and starts no further
+/// AI turn (no retry loop).
+#[tokio::test]
+async fn a_failed_mend_tells_the_controller_once_with_both_heads_and_starts_no_turn() {
+    let (mut p, unit, ctx) = coding().await;
+    let mut first = ready(0, HEAD, None);
+    first.env.id = "ready-wrong-branch".into();
+    inject(&p, &mut first);
+    play(&ctx, &first).await;
+
+    let mut refusal = event(
+        "forge/evt.forge.refused.v1.examples/ok/wrong-branch-for-the-service-to-mend",
+        0,
+    );
+    refusal.env.about = first.env.about.clone();
+    refusal.body["ready"] = json!(first.env.id);
+    inject(&p, &mut refusal);
+    play(&ctx, &refusal).await;
+    assert!(told(&p).is_empty());
+    assert!(notes(&p).is_empty());
+    assert!(all(&p, "note.sendback").is_empty());
+
+    let claimed_head = "c0ea2788a5dae72f06120952a7891a478fe0bcc5";
+    let why = format!(
+        "Ready mend refused: work head {HEAD} does not contain claimed branch \
+         v3/q12-task at head {claimed_head}."
+    );
+    let end = mend_turn(&p, "mend-diverged", &refusal.env.id, |m| {
+        m.body["error"] = json!(why);
+        m.body["ending"] = json!({"kind": "crashed", "why": why});
+        m.body["ready_refused"] = json!({"head": HEAD, "reason": why});
+    });
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!(told(&p).len(), 1);
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        assert!(notes(&p).is_empty());
+        assert!(all(&p, "note.sendback").is_empty());
+    }
+    let said = told(&p).pop().unwrap();
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(said.body["trigger"], end.place.seq);
+    assert_eq!(said.env.about.as_ref().unwrap().head.as_deref(), Some(HEAD));
+    let text = reason(&said);
+    for part in [
+        HEAD,
+        claimed_head,
+        refusal.env.id.as_str(),
+        "it is not run again",
+        "override step demo#12 assign",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let note = all(&p, "note.escalate").pop().unwrap();
+    let note_text = note.body["text"].as_str().unwrap();
+    assert!(note_text.contains(HEAD), "{note_text}");
+    assert!(note_text.contains(claimed_head), "{note_text}");
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// #8868: every non-clean mend outcome (uncertain push, restart, prep-failed,
+/// busy with or without start_head, stopped, quota) tells the controller once
+/// and never retries automatically.
+#[tokio::test]
+async fn every_non_clean_mend_outcome_tells_the_controller_once_without_retrying() {
+    type Case = (&'static str, fn(&mut Message));
+    let cases: [Case; 7] = [
+        ("uncertain-push", |m| {
+            m.body.as_object_mut().unwrap().remove("forge_has");
+            let why = format!("Ready mend refused: push of {HEAD} to v3/q12-task is uncertain.");
+            m.body["error"] = json!(why);
+            m.body["ending"] = json!({"kind": "crashed", "why": why});
+            m.body["ready_refused"] = json!({"head": HEAD, "reason": why});
+        }),
+        ("restart", |m| {
+            for key in ["end_head", "forge_has", "error", "ready_refused"] {
+                m.body.as_object_mut().unwrap().remove(key);
+            }
+            m.body["ending"] = json!({"kind": "restart"});
+        }),
+        ("prep-failed", |m| {
+            for key in [
+                "ending",
+                "start_head",
+                "end_head",
+                "forge_has",
+                "ready_refused",
+            ] {
+                m.body.as_object_mut().unwrap().remove(key);
+            }
+            m.body["phase"] = json!("ended");
+            m.body["duration_ms"] = json!(100);
+            m.body["outcome"] = json!("prep-failed");
+            m.body["error"] = json!("tree make failed");
+        }),
+        ("busy-unprepared", |m| {
+            for key in [
+                "ending",
+                "start_head",
+                "end_head",
+                "forge_has",
+                "ready_refused",
+            ] {
+                m.body.as_object_mut().unwrap().remove(key);
+            }
+            m.body["phase"] = json!("ended");
+            m.body["duration_ms"] = json!(100);
+            m.body["outcome"] = json!("busy");
+            m.body["error"] = json!("tree is in use");
+        }),
+        ("busy-after-start", |m| {
+            for key in ["ending", "end_head", "forge_has", "ready_refused"] {
+                m.body.as_object_mut().unwrap().remove(key);
+            }
+            m.body["phase"] = json!("ended");
+            m.body["duration_ms"] = json!(100);
+            m.body["outcome"] = json!("busy");
+            m.body["error"] = json!("git lock held");
+        }),
+        ("stopped", |m| {
+            for key in ["ending", "end_head", "forge_has", "ready_refused"] {
+                m.body.as_object_mut().unwrap().remove(key);
+            }
+            m.body["phase"] = json!("ended");
+            m.body["duration_ms"] = json!(100);
+            m.body["outcome"] = json!("stopped");
+            m.body["error"] = json!("host stopped");
+        }),
+        ("failed-quota", |m| {
+            for key in ["end_head", "forge_has", "ready_refused"] {
+                m.body.as_object_mut().unwrap().remove(key);
+            }
+            m.body["outcome"] = json!("quota");
+            m.body["ending"] = json!({"kind": "allowance-spent"});
+            m.body["error"] = json!("unexpected quota");
+        }),
+    ];
+
+    for (name, edit) in cases {
+        let (mut p, unit, ctx) = coding().await;
+        let mut first = ready(0, HEAD, None);
+        first.env.id = format!("ready-{name}");
+        inject(&p, &mut first);
+        play(&ctx, &first).await;
+
+        let mut refusal = event(
+            "forge/evt.forge.refused.v1.examples/ok/wrong-branch-for-the-service-to-mend",
+            0,
+        );
+        refusal.env.id = format!("refused-{name}");
+        refusal.env.about = first.env.about.clone();
+        refusal.body["ready"] = json!(first.env.id);
+        inject(&p, &mut refusal);
+        play(&ctx, &refusal).await;
+
+        let end = mend_turn(&p, &format!("mend-{name}"), &refusal.env.id, edit);
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert_eq!(told(&p).len(), 1, "{name}");
+            assert_eq!(all(&p, "note.escalate").len(), 1, "{name}");
+            assert!(notes(&p).is_empty(), "{name}");
+            assert!(all(&p, "note.sendback").is_empty(), "{name}");
+        }
+        let said = told(&p).pop().unwrap();
+        assert_eq!(said.body["rule"], "turn-failed", "{name}");
+        assert_eq!(said.body["to"], "controller", "{name}");
+        assert!(
+            reason(&said).contains("it is not run again"),
+            "{name}: {}",
+            reason(&said)
+        );
+        assert!(
+            reason(&said).contains("override step demo#12 assign"),
+            "{name}: {}",
+            reason(&said)
+        );
+        // No busy pause or rerun was scheduled.
+        assert!(
+            p.connect("coordinator")
+                .doc_get("doc.coordinator.reruns")
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert_eq!(p.check_published(&unit), Vec::<String>::new(), "{name}");
+    }
+}

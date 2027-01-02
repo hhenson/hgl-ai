@@ -35,6 +35,10 @@ Ready, which is found by the ID that the forge adaptor gives it. A newer Ready a
 same head is told anew. A refusal does not stop the review of a pull request that is
 open at the same head.
 
+A refusal with `expected_branch` (`cause` `branch`, `to` `worker`, not `main`) starts no hand-back and no AI turn (#8868).
+The bridge runs the wrong-branch Ready mend directly, and the refusal still marks that Ready as not in hand unless a pull request is already open at the same head.
+An `expected_branch` refusal whose cause is not `branch`, whose `to` is not `worker`, or whose `expected_branch` is `main` is refused.
+
 ### A worker that stands still
 
 Nothing starts a bound worker again after these events, so each gives one
@@ -254,6 +258,10 @@ one that a bind displaced is (#4254). It is told at once and not run again.
   hand: that goes on;
 - a review that is still owed waits for the step `review` (see ["Ask a reviewer
   again"](operator.md#ask-a-reviewer-again)). An `assign` goes to the implementor and does not restart it.
+
+A wrong-branch Ready mend turn (`evt.bridge.turn.v3` `mend`) runs no model and writes nothing; one whose fields break the contract's reader checks is refused (#8868).
+A clean mend emits a new Ready and gives no escalation.
+Any mend that does not end clean, whatever its outcome (`failed`, `prep-failed`, `busy`, `restart` or another, with or without `ready_refused`), gives one `turn-failed` escalation to the controller and is never retried automatically.
 
 ### A commit that was refused
 

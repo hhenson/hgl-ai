@@ -155,6 +155,12 @@ enum Halt {
         /// What the task waits for, if it does not.
         next: Option<String>,
     },
+    /// A wrong-branch Ready mend turn (`evt.bridge.turn.v3` `mend`) did not end
+    /// clean (#8868). It is told once and never retried automatically.
+    MendFailed {
+        /// What the task waits for now, if no Ready is in hand.
+        next: Option<String>,
+    },
     /// A person or the controller ended its turn.
     Settled {
         /// What the task waits for now, if this turn left anything open.
@@ -175,6 +181,12 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
         return None;
     }
     let halt = match b["phase"].as_str()? {
+        // A wrong-branch Ready mend that does not end clean is told to the
+        // controller once, whatever its outcome, and never retried (#8868).
+        "ended" if failed::is_mend(m) => {
+            (b["outcome"] != "clean").then_some(Halt::MendFailed { next: None })?
+        }
+        "failed" if failed::is_mend(m) => Halt::MendFailed { next: None },
         // It has no `idle`, which only a clean turn gets (#4419).
         "ended" if failed::not_run(b) => Halt::Failed { tries: 0 },
         "ended" => {
@@ -433,6 +445,26 @@ impl Halted {
                     format!("{name} ended turn {turn} with {lacks}"),
                     refused,
                 )
+            }
+            Halt::MendFailed { next } => {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let end = b["ending"]["kind"].as_str().filter(|s| !s.is_empty());
+                let mend = b["mend"].as_str().unwrap_or_default();
+                if let Some(refused) = failed::end_refusal(m) {
+                    head = Some(refused.head.to_owned());
+                }
+                let mut what = format!(
+                    "wrong-branch Ready mend turn {turn} of {name} (refusal {mend}) ended \
+                     {outcome}"
+                );
+                if let Some(end) = end {
+                    what += &format!(", ending {end}");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failed::told_by(m))
             }
             Halt::Settled { next } => {
                 let mut what = format!(
@@ -1017,6 +1049,13 @@ impl Handling<'_> {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Repeated { times, next };
             }
+        } else if let Halt::MendFailed { next } = &mut halt {
+            let refused = failed::end_refusal(m).map(|r| r.head);
+            *next = if refused.is_some_and(|h| row.in_hand(Some(h))) {
+                None
+            } else {
+                row.next_step(hub, &worker, &m.body).await?
+            };
         }
         // It said what it waits for, and what ends that starts it.
         let waits = row
