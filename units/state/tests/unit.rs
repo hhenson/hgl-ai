@@ -9227,6 +9227,189 @@ async fn a_start_with_no_note_that_no_ready_override_explains_is_refused() {
     apply(&p, &c, start, 1).await;
 }
 
+// A wrong-branch Ready mend turn as the bridge states it: no note in either half.
+fn mend_turn(phase: &str) -> Value {
+    let mut turn = example("evt.bridge.turn.v3", "failed-mend");
+    turn["env"]["id"] = json!(format!("evt-mend-{phase}"));
+    let b = turn["body"].as_object_mut().unwrap();
+    b["phase"] = json!(phase);
+    match phase {
+        "started" => {
+            for field in [
+                "ended_at",
+                "outcome",
+                "ending",
+                "end_head",
+                "forge_has",
+                "error",
+                "ready_refused",
+            ] {
+                b.remove(field);
+            }
+        }
+        "ended" => {
+            for field in ["ending", "error", "ready_refused"] {
+                b.remove(field);
+            }
+            b.insert("duration_ms".into(), json!(60000));
+            b["outcome"] = json!("clean");
+        }
+        "failed" => {}
+        _ => unreachable!("{phase}"),
+    }
+    turn
+}
+
+#[tokio::test]
+async fn a_mend_starts_and_ends_its_turn_with_no_note() {
+    for end_phase in ["ended", "failed"] {
+        for restart in [false, true] {
+            let (_, c) = context();
+            let mut p = Projector::default();
+            // The turn runs no model: the binding completes the worker's record.
+            let mut bound = example("evt.bridge.seat.v1", "bound");
+            bound["body"]["host"] = json!("host-a");
+            bound["body"]["binding"]["host"] = json!("host-a");
+            bound["body"]["binding"]["number"] = json!(1);
+            apply(&p, &c, bound, 1).await;
+            // Accepted without any prior task closure on the seat.
+            apply(&p, &c, mend_turn("started"), 2).await;
+            let seat = get(&c, "seat.worker.impl.demo.12").await;
+            assert_eq!(seat["state"], "busy", "{end_phase} restart={restart}");
+            assert_eq!(seat["turn"]["started_at"], "20261219T091000Z");
+            if restart {
+                p = Projector::default();
+            }
+            apply(&p, &c, mend_turn(end_phase), 3).await;
+            let seat = get(&c, "seat.worker.impl.demo.12").await;
+            assert_eq!(seat["state"], "idle", "{end_phase} restart={restart}");
+            assert!(seat.get("turn").is_none());
+            // Neither half admits anything.
+            assert!(get(&c, "task.demo.12").await.get("last").is_none());
+            let live = picture(&c).await;
+            // A cold projector folds the whole index again.
+            apply(&Projector::default(), &c, mend_turn(end_phase), 3).await;
+            assert_eq!(picture(&c).await, live);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mend_that_breaks_its_reader_checks_is_refused() {
+    let (_, c) = context();
+    let p = Projector::default();
+
+    let mut bare = mend_turn("started");
+    bare["body"].as_object_mut().unwrap().remove("mend");
+    refuse(&p, &c, bare, 1, "started without mend").await;
+
+    let mut round_end_done = example("evt.bridge.turn.v3", "round-end-done");
+    round_end_done["body"]["mend"] = json!("refused-8865-7c1e");
+    refuse(&p, &c, round_end_done.clone(), 1, "round-end-done").await;
+
+    let trigger = json!([{
+        "seq": 115931,
+        "delivery": 1,
+        "kind": "assign",
+        "from": "coordinator",
+        "to": {"kind":"worker","role":"impl","repo":"demo","issue":12},
+        "repo": "demo",
+        "issue": 12,
+        "at": "20261219T090900Z",
+        "preview": "assign"
+    }]);
+    for phase in ["started", "ended", "failed"] {
+        let base = mend_turn(phase);
+        let mut v2 = base.clone();
+        v2["env"]["v"] = json!(2);
+        refuse(&p, &c, v2, 1, &format!("{phase} v2")).await;
+        for (field, value) in [
+            ("can_write", json!(true)),
+            ("family", json!("claude")),
+            ("runtime", json!("claude")),
+            ("model", json!("claude-opus-5-5")),
+            ("override", json!("req-2495-7c1e")),
+            ("from_turn", json!("evt-0111-7c1e")),
+            ("role", json!("reviewer")),
+            (
+                "note",
+                json!({"seq":115931,"kind":"assign","from":"coordinator"}),
+            ),
+            (
+                "notes",
+                json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]),
+            ),
+            ("trigger", trigger.clone()),
+        ] {
+            let mut bad = base.clone();
+            bad["body"][field] = value;
+            refuse(&p, &c, bad, 1, &format!("{phase} {field}")).await;
+        }
+        let mut reviewer = base.clone();
+        reviewer["body"]["seat"]["role"] = json!("review");
+        refuse(&p, &c, reviewer, 1, &format!("{phase} seat.role")).await;
+
+        let mut topic = base.clone();
+        topic["body"]["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+        refuse(&p, &c, topic, 1, &format!("{phase} seat.kind")).await;
+    }
+
+    let mut idle_mend = mend_turn("ended");
+    idle_mend["body"]["idle"] = json!({});
+    refuse(&p, &c, idle_mend, 1, "ended idle").await;
+
+    // Even after a task closure on a seat, a malformed mend start is never
+    // accepted as a repeated close.
+    for topic in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, close_turn(topic, "landed", "started", 1, false), 1).await;
+        apply(&p, &c, close_turn(topic, "landed", "ended", 1, false), 2).await;
+        let mut bad = close_turn(topic, "landed", "started", 2, true);
+        bad["env"]["v"] = json!(3);
+        bad["body"]["mend"] = json!("refused-8865-7c1e");
+        if !topic {
+            bad["body"]["runtime"] = json!("claude");
+        }
+        refuse(
+            &p,
+            &c,
+            bad,
+            3,
+            if topic {
+                "topic mend after close"
+            } else {
+                "worker mend with runtime after close"
+            },
+        )
+        .await;
+    }
+
+    // A mend start followed by a non-mend end admitting a note is refused.
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, mend_turn("started"), 1).await;
+    let mut bad_end = mend_turn("ended");
+    bad_end["body"].as_object_mut().unwrap().remove("mend");
+    bad_end["body"]["notes"] =
+        json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]);
+    refuse(&p, &c, bad_end, 2, "end admits note after mend start").await;
+
+    // An older index entry with an invalid mend is excluded on full replay.
+    let (_, c) = context();
+    let mut indexed = round_end_done;
+    indexed["env"]["id"] = json!("bad-mend-indexed");
+    c.hub
+        .doc_create(
+            "doc.state.event.00000000000000000001",
+            json!({"message": msg(indexed, 1).to_json()}),
+        )
+        .await
+        .unwrap();
+    apply(&Projector::default(), &c, mend_turn("started"), 2).await;
+    assert_eq!(get(&c, "task.demo.12").await["folded"]["place"], 2);
+}
+
 fn park_for(cause: &str) -> Value {
     let mut v = park();
     v["body"]["for"] = json!(cause);

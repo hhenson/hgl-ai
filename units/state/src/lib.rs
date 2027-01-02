@@ -380,7 +380,7 @@ impl<'a> Event<'a> {
             "evt.bridge.host" => rows(&b["trees"])
                 .iter()
                 .all(|tree| valid_tree(text(&b["host"]), tree)),
-            "evt.bridge.turn" => valid_turn(b),
+            "evt.bridge.turn" => valid_turn(b, self.msg.env.v),
             "evt.coordinator.decision" => valid_decision(b),
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
@@ -479,7 +479,7 @@ fn valid_decision(b: &Value) -> bool {
                 .iter()
                 .all(|field| b.get(field).is_none())
 }
-fn valid_turn(b: &Value) -> bool {
+fn valid_turn(b: &Value, version: u32) -> bool {
     let notes = rows(&b["notes"]);
     // The contract's reader check of `idle`. The schema does not make it.
     if b.get("idle").is_some()
@@ -489,6 +489,11 @@ fn valid_turn(b: &Value) -> bool {
             && !notes.is_empty())
     {
         return false;
+    }
+    // The contract's reader check of `mend` (evt.bridge.turn.v3). The schema
+    // does not make it.
+    if b.get("mend").is_some() {
+        return version >= 3 && valid_mend(b);
     }
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
@@ -503,6 +508,26 @@ fn valid_turn(b: &Value) -> bool {
     // A new note can start at the head left by an earlier turn.
     // Only the separate round-end-done record must have no admissions.
     !b["override"].is_string() && b["phase"] != "round-end-done"
+}
+
+// A wrong-branch Ready mend turn (evt.bridge.turn.v3 `mend`). Only an
+// implementor worker runs one: it admits no note, runs no model, writes
+// nothing, and takes no override or owed round end.
+fn valid_mend(b: &Value) -> bool {
+    b["mend"].is_string()
+        && matches!(text(&b["phase"]), "started" | "ended" | "failed")
+        && rows(&b["notes"]).is_empty()
+        && b["seat"]["kind"] == "worker"
+        && b["seat"]["role"] == "impl"
+        && b["role"] == "implementor"
+        && b["can_write"] == false
+        && b["family"].is_null()
+        && b["note"].is_null()
+        && rows(&b["trigger"]).is_empty()
+        && b["override"].is_null()
+        && b["from_turn"].is_null()
+        && b["runtime"].is_null()
+        && b["model"].is_null()
 }
 
 // The start of a close that the bridge runs again. It prepared, so it is
@@ -521,6 +546,7 @@ fn repeats_close(b: &Value) -> bool {
         && rows(&b["trigger"]).is_empty()
         && b["override"].is_null()
         && b["from_turn"].is_null()
+        && b.get("mend").is_none()
 }
 
 // The start of the turn that a `ready` override asked for. The request is its
@@ -538,6 +564,7 @@ fn starts_ready(b: &Value) -> bool {
         && b["note"].is_null()
         && rows(&b["trigger"]).is_empty()
         && b["from_turn"].is_null()
+        && b.get("mend").is_none()
 }
 
 fn admits_close(e: &Event) -> bool {
@@ -1721,12 +1748,13 @@ async fn replay(
                 provisional = provisional.or(Some(msg.place.seq));
             }
         }
-        // Older indexes could admit conflicting targets, helper asks or an
-        // `idle` that its turn cannot state. Apply the live checks before
-        // discovery and the requester fold.
+        // Older indexes could admit conflicting targets, helper asks, or an
+        // `idle` or `mend` that its turn cannot state. Apply the live checks
+        // before discovery and the requester fold.
         if *applied
             && (pipeline::is_result(&msg.env.kind)
-                || (msg.env.kind == "evt.bridge.turn" && msg.body.get("idle").is_some())
+                || (msg.env.kind == "evt.bridge.turn"
+                    && (msg.body.get("idle").is_some() || msg.body.get("mend").is_some()))
                 || matches!(msg.env.kind.as_str(), "evt.roles.asked" | "evt.roles.done"))
         {
             let event = Event::new(msg, at.clone());
