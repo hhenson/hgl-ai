@@ -20,6 +20,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `rank` | Who goes first: a `Rank`, the class order and wait of the live rules, and one pure `key` to sort by. The caller decides what can start and counts the running gates. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
+| `replaced` | Judge whether a build or a test run, or its reused source, was replaced or fenced (`ready_run`, `ready_rebuild`), with no hub read. Missing-record policy stays with the caller. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
