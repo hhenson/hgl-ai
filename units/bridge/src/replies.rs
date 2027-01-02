@@ -1570,6 +1570,19 @@ async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
     Err(Unsettled.into())
 }
 
+/// [`kindred`], with the records that the index has so far. They are known to be all only
+/// once [`Reads::current`] says so.
+async fn kindred_so_far(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
+    let (index, key) = (&bus.bound.kin, kin_of(work));
+    let followed = index.known.lock().unwrap().followed;
+    let names = if followed {
+        index.change(of, |index| index.of(&key))
+    } else {
+        index.listed(bus, of, &key).await?
+    };
+    read_kin(bus, of, key, names).await
+}
+
 /// The records `names`, as far as they are of `key`. [`Reads`] keeps the group and each
 /// revision.
 async fn read_kin(bus: &Bus, of: &str, key: String, names: Vec<String>) -> Result<Vec<Value>> {
@@ -1658,8 +1671,9 @@ pub(super) const READINGS: usize = 5;
 
 /// Refuse the Ready `draft` whose `tested` names a run that is no release pass of its
 /// head, or a run or a build that no longer counts, by the rules of its admission
-/// ([`worked`]). All that it read, the retries of each run included, is checked together
-/// at the end ([`Reads::current`]). Only a refusal that rests on current records stands.
+/// ([`worked`]). All that it read, the retries of each run and of the build included, is
+/// checked together at the end ([`Reads::current`]). Only a refusal that rests on current
+/// records stands.
 pub(super) async fn still_tested(bus: &Bus, draft: &Draft) -> Result<()> {
     let Some(tested) = draft.body.get("tested") else {
         return Ok(());
@@ -1715,17 +1729,9 @@ async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
         Some(from) => Some(read(RUNS, from).await?),
         None => None,
     };
-    let index = &bus.bound.kin;
-    let followed = index.known.lock().unwrap().followed;
     let mut retries = Vec::new();
     for run in std::iter::once(&run).chain(&source) {
-        let key = kin_of(run);
-        let names = if followed {
-            index.change(RUNS, |index| index.of(&key))
-        } else {
-            index.listed(bus, RUNS, &key).await?
-        };
-        let tries = read_kin(bus, RUNS, key, names).await?;
+        let tries = kindred_so_far(bus, RUNS, run).await?;
         ensure!(
             !has_fence(&tries),
             "test run {run_id} no longer counts: its build is made again"
@@ -1760,6 +1766,19 @@ async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
     ensure!(
         sole_among(bus, RUNS, &run, &retries[0]).await?,
         "test run {run_id} no longer counts alone: another attempt at it has a result of its \
+         own, or is to have one"
+    );
+    // As [`succeeds`] has it, the build that the request names needs no look at the others.
+    ensure!(
+        request["id"] == build["id"]
+            || sole_among(
+                bus,
+                BUILDS,
+                &build,
+                &kindred_so_far(bus, BUILDS, &build).await?
+            )
+            .await?,
+        "build {build_id} no longer counts alone: another attempt at it has a result of its \
          own, or is to have one"
     );
     Ok(())
