@@ -107,14 +107,14 @@
               "errors": {"type": "integer", "minimum": 0},
               "warnings": {"type": "integer", "minimum": 0},
               "artifacts": {
-                "description": "The first artifacts the failed attempt kept, at most as many as the builder's setting. Without `artifacts_total` this is the whole list. The run's `artifacts.txt` holds every path, including any left out here.",
+                "description": "The failed attempt's artifacts. In a builder's summary these are the first ones, at most as many as the builder's setting; without `artifacts_total` the list is whole. The builder's `artifacts/@artifacts.txt` holds every path, including any left out here. These paths are under `artifacts/<step>@first/`; the builder keeps and serves them too, and a reader that fetches the pack leaves them out. A tester's list is whole and has no cut, count or inventory file.",
                 "type": "array",
                 "items": {"type": "string"}
               },
               "artifacts_total": {
-                "description": "Added (hgl-ai#8918): the full number of artifacts the failed attempt kept. Present only when `artifacts` is cut, and then greater than its length. Absent means the list is whole.",
+                "description": "Added (hgl-ai#8918): in a builder's summary, the full number of artifacts the failed attempt kept. Present only when `artifacts` is cut, and then greater than its length. Absent means the list is whole.",
                 "type": "integer",
-                "minimum": 0
+                "minimum": 1
               }
             },
             "required": ["wall_ms", "log_bytes", "errors", "warnings", "artifacts"]
@@ -192,14 +192,14 @@
           "errors": {"type": "integer", "minimum": 0},
           "warnings": {"type": "integer", "minimum": 0},
           "artifacts": {
-            "description": "The first artifacts the step kept, at most as many as the builder's setting, each relative to the run's log directory: `artifacts/<step>/<path>`. Without `artifacts_total` this is the whole list, as before. The complete inventory is `artifacts.txt` in that directory: UTF-8, one artifact path per line, covering every step and failed attempt, including paths left out here. Fetch the inventory or an artifact by `req.builder.artifact` with that path, which also gives the file's mode, or read it by that path on the builder's own host.",
+            "description": "The artifacts the step kept, each relative to the run's log directory: `artifacts/<step>/<path>`. In a builder's summary these are the first ones, at most as many as the builder's setting; without `artifacts_total` the list is whole, as before. The builder's complete inventory is `artifacts/@artifacts.txt` in the build's artifact directory: UTF-8, one artifact path per line, covering every step and failed attempt, including paths left out here. The builder refuses to keep an artifact whose name has a line break. Fetch the inventory or an artifact by `req.builder.artifact` with that path, which also gives the file's mode, or read it by that path on the builder's own host. A path under `artifacts/<step>@first/` is a failed attempt's; the builder keeps and serves it too, and a reader that fetches the pack leaves it out. A tester's list is whole and has no cut, count or inventory file.",
             "type": "array",
             "items": {"type": "string"}
           },
           "artifacts_total": {
-            "description": "Added (hgl-ai#8918): the full number of artifacts the step kept. Present only when `artifacts` is cut, and then greater than its length. Absent means the list is whole. A reader that needs a path beyond the short list reads `artifacts.txt` first.",
+            "description": "Added (hgl-ai#8918): in a builder's summary, the full number of artifacts the step kept. Present only when `artifacts` is cut, and then greater than its length. Absent means the list is whole. Only where this field is present does a reader that needs a path outside the short list read `artifacts/@artifacts.txt` first.",
             "type": "integer",
-            "minimum": 0
+            "minimum": 1
           }
         },
         "required": ["name", "status"]
