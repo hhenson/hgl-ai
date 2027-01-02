@@ -1009,10 +1009,16 @@ and the prompt says so and names any file that conflicts. A stack or
 fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
 with replacement characters, and the prompt names its files. An unreadable
 patch or a prompt over the selected seat's limit fails preparation before
-the run. Roles counts the entire prompt, including the diff. The host table's
-`max_prompt` sets the UTF-8 byte limit, which defaults to 16 MiB. For Codex,
-`max_prompt_chars` separately limits Unicode scalar values and defaults to
-1,048,576.
+the run. Roles counts the entire prompt, including the diff.
+The host table's `[seat-<runtime>] max_prompt` sets the UTF-8 byte limit for runtimes whose adaptor accepts it (currently `seat-codex`, defaulting to 16 MiB).
+For Agy, roles enforces a 160 KiB (163,840-byte) default — headroom under Agy CLI's ~192 KB user-input truncation — and bounds `[seat-agy] max_prompt` to that ceiling; setting `[seat-agy] max_prompt` in the host file is pending companion support in `seat-agy` (hgl-ai#8727).
+For Codex, `max_prompt_chars` separately limits Unicode scalar values and defaults to 1,048,576.
+When a prompt fits under the limit, it is sent unchanged.
+When it exceeds the limit, the starting note, the last sendback, and open review findings always go in whole.
+Open review findings are never capped by `comment_bytes`, and a `cut` or `wire_cut` open finding fails preparation before launch.
+Older notes go first into a read-only file under `tmp/prompt-history/` in the worker's place, and the prompt names that file and how many notes are there.
+If the prompt still does not fit, older comments, reviews, and resolved findings are omitted, shrinking or yielding their inline omission notices when space is tight so mandatory content and any spill notice still fit.
+If it still cannot fit, the turn ends before launch with the size and limit, without reaching the model cut.
 
 At Ready, roles checks the full diff against the task class's review offers.
 Every stage of a fitting review path needs an offer that meets both limits.
