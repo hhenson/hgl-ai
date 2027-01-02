@@ -305,18 +305,18 @@ pub fn foresee(dir: &Path, name: &str) -> io::Result<()> {
     if !there.metadata()?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    access(there, libc::W_OK | libc::X_OK)?;
-    if !missing(dir) {
-        match open_lock_file(&dir.join(LOCK), false) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
     let file = dir.join(name);
     for (path, what) in [(dir, "the logins root"), (file.as_path(), "the file")] {
         if pinned(path) {
             let why = format!("{what} is immutable or append-only");
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+    }
+    access(there, libc::W_OK | libc::X_OK)?;
+    if !missing(dir) {
+        match open_lock_file(&dir.join(LOCK), false) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
     }
     match file.symlink_metadata() {
