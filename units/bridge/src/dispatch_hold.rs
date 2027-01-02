@@ -218,8 +218,17 @@ pub(super) fn holds(value: &Value) -> Result<Vec<Hold>> {
 
 impl Bridge {
     pub(super) fn read_rules(&self, value: &Value) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
-        self.bus.check("doc.rules.v2", value)?;
+        self.seats_from_rules(value, &self.state.model_pins)
+    }
+
+    fn seats_from_rules(
+        &self,
+        value: &Value,
+        pins: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
         let mut seats = Vec::new();
+        let mut opts = self.opts.clone();
+        opts.models = pins.clone();
         let mut names = std::collections::BTreeSet::new();
         for row in value["seat"].as_array().into_iter().flatten() {
             ensure!(
@@ -227,7 +236,7 @@ impl Bridge {
                 "duplicate seat"
             );
             let place = self.state.places.of(row["name"].as_str().unwrap());
-            match SeatConfig::resolve(row, value, &self.opts, place) {
+            match SeatConfig::resolve(row, value, &opts, place) {
                 Ok(cfg) => seats.extend(cfg),
                 // The rules lost the place, and the coordinator chooses again. The other
                 // seats go on.
@@ -243,11 +252,25 @@ impl Bridge {
 
     pub(super) async fn reload(&mut self, doc: Doc) -> Result<()> {
         self.state.revision = doc.revision.0;
-        let Ok((seats, holds)) = self.read_rules(&doc.value) else {
-            self.state.invalid = true;
-            return Ok(());
+        let read = (|| -> Result<_> {
+            self.bus.check("doc.rules.v2", &doc.value)?;
+            let (pins, warning) =
+                tuning::model_pins(&self.opts, &doc.value, &self.state.model_pins);
+            let (seats, holds) = self.seats_from_rules(&doc.value, &pins)?;
+            Ok((seats, holds, pins, warning))
+        })();
+        let (seats, holds, pins, warning) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                self.state.invalid = true;
+                self.state.rules_error = Some(format!("bridge rules: {error}"));
+                self.retune();
+                return Ok(());
+            }
         };
         self.state.invalid = false;
+        self.state.rules_error = warning;
+        self.state.model_pins = pins;
         self.state.rules = doc.value;
         self.state.repositories.set(&self.state.rules);
         self.state.flow.set(&self.state.rules["flow"]);
@@ -395,6 +418,8 @@ mod tests {
             file: None,
             played: None,
             played_tree: None,
+            played_command: None,
+            played_user: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

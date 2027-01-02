@@ -13,6 +13,8 @@ impl Lander {
         tip: &Staged,
     ) -> Result<bool> {
         let mut train = Train::default();
+        // The gate of the tip has passed, and it covers them all.
+        lane.started = stack.asks.iter().map(|ask| ask.request.clone()).collect();
         let mut members = Vec::new();
         let mut candidates = Vec::new();
         for ask in stack.asks {
@@ -21,7 +23,7 @@ impl Lander {
             // Rejudge on each proposed parent. Restore individual mode even
             // when the receiver or the evidence store cannot answer.
             lane.train = Some(train);
-            let looked = Box::pin(self.look(lane, s, ask, None)).await;
+            let looked = Box::pin(self.look(lane, s, ask, None, None)).await;
             train = lane.train.take().expect("stack");
             let (Ok(answered), mut view, mut judged) = looked? else {
                 return Ok(false);

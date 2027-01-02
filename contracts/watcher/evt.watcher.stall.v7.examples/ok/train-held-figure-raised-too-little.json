@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "stall-train-held-demo-2",
+    "kind": "evt.watcher.stall",
+    "v": 7,
+    "time": "20270101T083000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "train_held",
+    "repo": "demo",
+    "members": [
+      34,
+      36,
+      41
+    ],
+    "since": "20270101T082300Z",
+    "spent": 20,
+    "next": 43,
+    "figure": 40,
+    "command": "hgl-ai rules set lander.figures.red_builds 63 --reason TEXT",
+    "limit": {
+      "name": "red_builds"
+    }
+  }
+}

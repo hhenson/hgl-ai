@@ -72,6 +72,20 @@
                 }
               }
             },
+            "waiting": {
+              "$ref": "doc.coordinator.waiting.v1.schema.json",
+              "description": "Added (hgl-ai#8001): what the task waits for, doc.coordinator.waiting as it stands, with its revision. Absent where the task has no such document, and from a coordinator that does not give it yet.",
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The document's revision, which `unwait --at` names (override.coordinator.v5)."
+                }
+              },
+              "required": [
+                "revision"
+              ]
+            },
             "decisions": {
               "type": "array",
               "items": {

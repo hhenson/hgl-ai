@@ -33,7 +33,9 @@ impl<'a> Watcher<'a> {
         loop {
             let Err(e) = self.follow(&look, &mut last).await;
             log(self.tuning, self.failed, &mut last, &e);
-            clock.until(clock.now() + every(self.tuning)).await;
+            clock
+                .until(clock.now() + every(self.hub, self.tuning).await)
+                .await;
         }
     }
 
@@ -57,7 +59,7 @@ impl<'a> Watcher<'a> {
             while let Some(Some(change)) = changed.next().now_or_never() {
                 change?;
             }
-            let ready = clock.now() + every(self.tuning);
+            let ready = clock.now() + every(self.hub, self.tuning).await;
             let next = match look().await {
                 Ok(next) => {
                     *last = None;
@@ -95,13 +97,13 @@ pub(crate) async fn supervise<F: Future<Output = Result<()>>>(
     loop {
         let error = open().await.err().unwrap_or_else(|| anyhow!("watch ended"));
         log(tuning, key, &mut last, &error);
-        clock.until(clock.now() + every(tuning)).await;
+        clock.until(clock.now() + every(hub, tuning).await).await;
     }
 }
 
 /// The time from one look to the next, at least.
-fn every(tuning: &Live) -> chrono::Duration {
-    tuning.refresh();
+async fn every(hub: &dyn Hub, tuning: &Live) -> chrono::Duration {
+    tuning.refresh_from(hub).await;
     chrono::Duration::seconds(tuning.get().accounts_look_seconds as i64)
 }
 

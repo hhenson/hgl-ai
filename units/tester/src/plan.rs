@@ -6,9 +6,11 @@ use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub(crate) mod fixed;
 mod kept;
 pub(crate) use kept::{check_pack, check_result, gate_stamp};
 mod rehearsal;
+pub(crate) mod resume;
 
 pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
     let ask = &r["asked"];
@@ -259,6 +261,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         return Ok(r);
     }
     let b = lane.build(h, field(body, "build")?).await?;
+    ensure!(b["purpose"] != fixed::KIND, fixed::ONCE);
     ensure!(
         body.get("repo").is_none_or(|repo| repo == &b["repo"]),
         "wrong repository"
@@ -342,6 +345,14 @@ pub fn is_replacement(r: &Value) -> bool {
 pub fn same_ask(a: &Value, b: &Value) -> bool {
     if a == b {
         return true;
+    }
+    // A built event of a fixed main that is published again has another time.
+    let (old, new) = (&a["event"], &b["event"]);
+    if old["body"].is_object() {
+        return old["body"] == new["body"]
+            && ["kind", "v", "sender"]
+                .iter()
+                .all(|k| old["env"][k] == new["env"][k]);
     }
     let (a, b) = (&a["request"], &b["request"]);
     a.is_object()

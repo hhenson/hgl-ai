@@ -518,6 +518,8 @@ pub(super) struct Admission {
     elsewhere: Vec<String>,
     host: String,
     task: Value,
+    /// The seat whose turn it is, for its user in the tree.
+    seat: Value,
     /// Has the lock of the tree. None where no loop serves (tests).
     data: Option<std::path::PathBuf>,
 }
@@ -526,8 +528,8 @@ pub(super) struct Admission {
 pub(super) struct Held {
     _records: Vec<Arc<Locked>>,
     /// For the turn to keep while its command runs: no bridge of this host frees a claim
-    /// there then, which takes the lock that roles needs.
-    pub tree: Option<Arc<SeatLock>>,
+    /// there then with a lock of roles that the turn can need.
+    pub tree: Option<Arc<TurnLock>>,
 }
 
 impl Admission {
@@ -589,8 +591,9 @@ impl Admission {
         if let Some(data) = &self.data
             && let Some(key) = seat::task_tree(&self.task, &self.host)
         {
-            match bus.bound.locks.share(data, &key) {
-                Ok(Some(lock)) => tree = Some(lock),
+            let user = claims::of(&key, &self.seat);
+            match bus.bound.locks.turn(data, &key, &user) {
+                Ok(Some(lock)) => tree = Some(Arc::new(lock)),
                 Ok(None) => return None,
                 Err(error) => {
                     tracing::warn!("the lock of {key} is not taken for an admission: {error}");
@@ -692,9 +695,10 @@ impl Trees {
             .fold(Tree::Free, |a, b| if b > a { b } else { a })
     }
 
-    /// The records where a wait on the tree of `task` is written, but for
-    /// those of `mine`, whose waits its own rules hold.
-    pub fn admission(&self, task: &Value, mine: &[&str]) -> Admission {
+    /// For a turn of `seat`: the records where a wait on the tree of its task is written,
+    /// but for those of `mine`, whose waits its own rules hold.
+    pub fn admission(&self, seat: &Seat, mine: &[&str]) -> Admission {
+        let task = &seat::task(seat);
         let other = |name: &String| !mine.contains(&name.as_str());
         let seats = self.seats.iter().filter(|(name, _)| other(name));
         let topics = self
@@ -708,6 +712,7 @@ impl Trees {
             elsewhere: self.elsewhere.clone(),
             host: self.host.clone(),
             task: task.clone(),
+            seat: json!(seat),
             data: self.data.clone(),
         }
     }
@@ -759,11 +764,10 @@ const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 pub(super) async fn sweep_readers(
     bus: &Bus,
     data: &std::path::Path,
-    file: Option<&std::path::Path>,
+    shown: &tuning::Shown,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) {
     let clock = bus.hub.clock();
-    let mut limit = tuning::Sweep::default().per_minute;
     loop {
         yield_to_renewals(bus, &stop).await;
         let listed = tokio::select! {
@@ -775,16 +779,8 @@ pub(super) async fn sweep_readers(
             Ok(readers) => {
                 let mut readers = readers.into_iter().peekable();
                 while readers.peek().is_some() {
-                    if let Some(file) = file {
-                        match kit::settings::load_from::<tuning::Sweep>(file, "bridge_note_readers")
-                        {
-                            Ok(settings) => limit = settings.per_minute,
-                            Err(error) => {
-                                tracing::warn!(%error, "keeping the note reader sweep limit")
-                            }
-                        }
-                    }
-                    sweep_batch(bus, data, readers.by_ref().take(limit.get()), &stop).await;
+                    let limit = shown.limits().note_readers_per_minute;
+                    sweep_batch(bus, data, readers.by_ref().take(limit), &stop).await;
                     if readers.peek().is_some() {
                         tokio::select! {
                             biased;
@@ -844,7 +840,7 @@ async fn sweep_reader(
 ) -> Result<()> {
     let host = bus.host()?;
     let name = seat::key(parts)?;
-    let Some(_lock) = lock::alone(data, &seat::lock(parts)?)? else {
+    let Some(_lock) = bus.bound.locks.sole(data, &seat::lock(parts)?)? else {
         return Ok(());
     };
     let key = seat::document(&name);
@@ -932,7 +928,7 @@ async fn admitting(
 }
 
 impl Bound {
-    fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
+    pub(super) fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
         let seat = seat::parts(name).expect("a checked seat name");
         Self {
             name: name.into(),
@@ -3088,7 +3084,7 @@ impl Bridge {
             let bound = self.bound.get_mut(&name).unwrap();
             let tree = seat::tree(&bound.seat, &host);
             let admission = match &tree {
-                Some(_) => trees.admission(&seat::task(&bound.seat), &[&name]),
+                Some(_) => trees.admission(&bound.seat, &[&name]),
                 None => Admission::default(),
             };
             let others = tree
@@ -3828,8 +3824,8 @@ mod tests {
     async fn the_sweep_spreads_readers_across_minutes_and_reloads_the_limit() {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        std::fs::write(&file, "[bridge_note_readers]\nper_minute = 1\n").unwrap();
+        let shown = tuning::Shown::default();
+        shown.set_sweep_for_test(1);
         let clock = p.clock.clone();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
@@ -3845,13 +3841,13 @@ mod tests {
             drop(bus.hub.note_inbox(&durable(&name), &parts).await.unwrap());
         }
         let (_stop, stopped) = tokio::sync::watch::channel(());
-        let sweep = sweep_readers(&bus, dir.path(), Some(&file), stopped);
+        let sweep = sweep_readers(&bus, dir.path(), &shown, stopped);
         tokio::pin!(sweep);
         assert!(futures::poll!(&mut sweep).is_pending());
         clock.advance(chrono::Duration::seconds(59));
         assert!(futures::poll!(&mut sweep).is_pending());
         assert_eq!(bus.hub.note_readers().await.unwrap().len(), 2);
-        std::fs::write(&file, "[bridge_note_readers]\nper_minute = 2\n").unwrap();
+        shown.set_sweep_for_test(2);
         clock.advance(chrono::Duration::seconds(1));
         assert!(futures::poll!(&mut sweep).is_pending());
         clock.advance(chrono::Duration::from_std(RETIRE_AFTER).unwrap());
@@ -4021,6 +4017,43 @@ mod tests {
         Ok(())
     }
 
+    /// A reader that was open before the live limit came keeps the one that it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_has_the_live_limit_of_when_it_was_opened() -> Result<()> {
+        let (mut bridge, p) = service::tests::maintenance().await;
+        let dir = tempfile::tempdir()?;
+        bridge.opts.data_dir = dir.path().into();
+        let host = bridge.opts.host.clone();
+        let hub = bridge.bus.hub.clone();
+        let (old, new) = ("worker.pin.demo.12", "worker.pin.demo.13");
+        for (name, issue) in [(old, 12), (new, 13)] {
+            let doc = json!({"seat":seat::parts(name)?,"repo":"demo","issue":issue,
+                "bindings":[{"number":1,"host":host,"proven":true,"step":"dec-pin"}]});
+            hub.doc_create(&seat::document(name), doc).await?;
+            bridge.beat_bound(hub.clock().now() + tuning::beat()).await;
+            assert!(bridge.bound[name].inbox.is_some(), "{name}");
+            let value = json!({"bridge":{"note_reader_idle_s":{&host:28 * 86_400}}});
+            let (name, revision, created) = (RULES.into(), Revision(issue), hub.clock().now());
+            let rules = Doc {
+                name,
+                value,
+                revision,
+                created,
+            };
+            bridge.reload(rules).await?;
+        }
+        // Nothing pulls from either any more.
+        bridge.bound.clear();
+        for (days, left) in [(13, vec![old, new]), (2, vec![new]), (14, vec![])] {
+            p.clock.advance(chrono::Duration::days(days));
+            let readers = hub.note_readers().await?;
+            let readers: std::collections::BTreeSet<_> =
+                readers.into_iter().map(|(name, _)| name).collect();
+            assert_eq!(readers, left.into_iter().map(durable).collect());
+        }
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reopening_keeps_the_same_debt_and_the_partial_read_across_beats() {
         use futures::FutureExt;
@@ -4182,8 +4215,20 @@ mod tests {
             .await
             .unwrap();
         assert!(trees.others(&tree, &[]) == Tree::Free);
-        assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
-        assert!(trees.admission(&task, &[name]).hold(&bus).await.is_some());
+        assert!(
+            trees
+                .admission(&seat::author(&task), &[])
+                .hold(&bus)
+                .await
+                .is_none()
+        );
+        assert!(
+            trees
+                .admission(&seat::author(&task), &[name])
+                .hold(&bus)
+                .await
+                .is_some()
+        );
         // Seen by the look, a use of the tree or of every tree.
         for used in [tree.clone(), format!("one={ANY_TREE}=0")] {
             let mut trees = Trees {
@@ -4242,9 +4287,21 @@ mod tests {
             } else {
                 trees.elsewhere.push(name.into());
             }
-            assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
+            assert!(
+                trees
+                    .admission(&seat::author(&task), &[])
+                    .hold(&bus)
+                    .await
+                    .is_none()
+            );
             let other = json!({"repo":task["repo"],"issue":13});
-            assert!(trees.admission(&other, &[]).hold(&bus).await.is_some());
+            assert!(
+                trees
+                    .admission(&seat::author(&other), &[])
+                    .hold(&bus)
+                    .await
+                    .is_some()
+            );
             assert_eq!(doc.lock().await.value, value);
         }
     }
@@ -4287,8 +4344,39 @@ mod tests {
                 elsewhere: vec!["desk".into()],
                 ..Default::default()
             };
-            let held = trees.admission(&task, &[]).hold(&bus).await;
+            let held = trees.admission(&seat::author(&task), &[]).hold(&bus).await;
             assert_eq!(held.is_some(), free);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_keeps_out_what_frees_a_claim_of_its_own_user() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let bus = bus_of(kit::testing::player::Player::new(&[contracts]).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let trees = Trees {
+            host: "one".into(),
+            data: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let tree = "one=demo=12";
+        let worker = |role: &str| json!({"kind":"worker","role":role,"repo":"demo","issue":12});
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+        let seats = [
+            worker("impl"),
+            worker("review"),
+            worker("review-final"),
+            topic,
+        ];
+        for seat in &seats {
+            let of: Seat = serde_json::from_value(seat.clone()).unwrap();
+            let held = trees.admission(&of, &[]).hold(&bus).await.unwrap();
+            for other in &seats {
+                let free = lock::free(dir.path(), tree, &claims::of(tree, other));
+                assert_eq!(free.unwrap().is_some(), other != seat, "{seat} {other}");
+            }
+            drop(held);
+            assert!(lock::alone(dir.path(), tree).unwrap().is_some());
         }
     }
 

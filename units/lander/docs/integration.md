@@ -2,14 +2,17 @@
 
 ## Integration tests
 
-`tests/integration/service.rs` runs the service against a played coordinator,
+`integration/live/service.rs` runs the service against a played coordinator,
 builder, tester, bridge and a bare Git forge: one landing on JetStream, the
 rest on the memory hub. `receiver.sh`, a hook of the bare forge, plays the
 receiver: it answers questions and checks the identity, base, head, visit and facts
 of each attempt. It does not read the hub, so the tests check the bound places
 against the hub themselves. The lander is stopped at each write of a landing in
 turn: the dispatch journal, the public queue, the status, the landed event
-and the gate request. Each write of a refusal fails in turn. Interrupted
+and the gate request. A cold evidence page holds one repository while another
+pushes. Restarting with the journal still at `Dispatched` checks for one push
+and one landed event. A held lease leaves the only round free for another
+repository. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 
@@ -59,6 +62,11 @@ units pass one that waits and which do not, a gate that no builder takes, two as
 on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
 landing past them, a change of the checks below and on top, the figure `stack_ahead`, a base that the forge
 lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
+
+A scripted clock (`Watched` in `service.rs`) tells when a landing loop rests, and a test then
+moves the time. The timer of the risk rechecks runs beside the rounds and does not count as rest
+(`RISK_RETRY`). A rest that has ended counts no more. A test asserts a status or a gate at a
+rest, so a wrong one fails at once.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.

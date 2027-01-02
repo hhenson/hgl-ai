@@ -110,14 +110,15 @@ impl Kept {
     pub fn keep(&self, dir: &Path, _lock: &Lock) {
         let kept = serde_json::to_vec(&self.good)
             .map_err(io::Error::from)
-            .and_then(|bytes| write_atomic(dir, &bytes));
+            .and_then(|bytes| write_atomic(dir, FILE, &bytes));
         if let Err(e) = kept {
             tracing::warn!("keeping the settings in {}: {e}", dir.display());
         }
     }
 }
 
-fn write_atomic(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replace `dir`'s file `name` in one step.
+pub(super) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".hgl-settings.tmp-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -131,7 +132,7 @@ fn write_atomic(dir: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, dir.join(FILE)) {
+    if let Err(e) = fs::rename(&tmp, dir.join(name)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -162,9 +163,13 @@ fn check_dir_meta(meta: &fs::Metadata) -> bool {
 }
 
 pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
+    open_lock_file(file, true)
+}
+
+fn open_lock_file(file: &Path, create: bool) -> io::Result<fs::File> {
     let f = fs::OpenOptions::new()
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -225,11 +230,72 @@ pub fn lock(logins: &Logins) -> Option<(PathBuf, Lock)> {
     }
 }
 
+/// Whether `path` itself carries a flag, immutable or append-only, that refuses a rename
+/// over it or, for a directory, within it.
+#[cfg(target_os = "linux")]
+fn pinned(path: &Path) -> bool {
+    use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
+
+    let pins = StatxAttributes::IMMUTABLE | StatxAttributes::APPEND;
+    statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::empty())
+        .is_ok_and(|stat| stat.stx_attributes.intersects(pins))
+}
+
+#[cfg(target_os = "macos")]
+fn pinned(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+
+    let pins = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.st_flags() & pins != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pinned(_path: &Path) -> bool {
+    false
+}
+
+/// Why [`lock`] and then [`write_atomic`] of `name` would fail in `dir`, a [`safe_root`], as
+/// far as that shows without making, locking or writing anything.
+pub(super) fn foresee(dir: &Path, name: &str) -> io::Result<()> {
+    let missing = |path: &Path| {
+        path.symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    // What is missing of `dir` is made in the nearest directory that is there.
+    let there = dir.ancestors().find(|path| !missing(path)).unwrap_or(dir);
+    if !there.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    rustix::fs::access(
+        there,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    )?;
+    match open_lock_file(&dir.join(LOCK), false) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let file = dir.join(name);
+    for (path, what) in [(dir, "the logins root"), (file.as_path(), "the file")] {
+        if pinned(path) {
+            let why = format!("{what} is immutable or append-only");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+    }
+    // Else a rename replaces anything but a directory.
+    match file.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn read(file: &Path) -> io::Result<Good> {
     Ok(serde_json::from_slice(&read_checked(file)?)?)
 }
 
-fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
+/// Read a file of the kept settings: a regular one of this user, with no group or other
+/// write bits. It follows no link and waits for no FIFO.
+pub(super) fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

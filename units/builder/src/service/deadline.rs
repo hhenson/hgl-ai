@@ -113,6 +113,9 @@ pub(super) fn usual(ms: Option<u64>) {
     });
 }
 
+/// The first part of the preparation.
+pub(super) const CHECKOUT: &str = "prepare: checkout";
+
 pub(super) fn progress(h: &dyn Hub, r: &mut Value, phase: &str) {
     r["phase"] = phase.into();
     r["progress_at"] = utc_stamp(h.clock().now()).into();
@@ -279,7 +282,7 @@ impl Worker {
         Err(Interrupted(format!("builder host fault: {reason}")).into())
     }
 
-    fn stop_writer(&self, h: &dyn Hub, stop: crate::exec::BuildStop) {
+    pub(super) fn stop_writer(&self, h: &dyn Hub, stop: crate::exec::BuildStop) {
         let clock = h.clock();
         let kill_at = clock.now() + self.lane.cfg.waits.get().cap_grace;
         drop(escalate_after(stop.kill, async move {

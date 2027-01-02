@@ -115,6 +115,13 @@ impl Asking {
     }
 }
 
+/// End the turn `req`. More than a pipe holds: the write ends once the role has read the end.
+fn end_is_read(stdin: &mut ChildStdin, req: &Value) {
+    let end = json!({"turn":req["turn_id"],"decision":{"action":"end"},"reason":"stuck"});
+    let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
+    stdin.write_all(lines.as_bytes()).unwrap();
+}
+
 pub fn accept(p: &Value) -> Option<String> {
     let mut yes = p.clone();
     yes.as_object_mut().unwrap().remove("checkpoint");
@@ -140,7 +147,8 @@ pub fn serve(
 
 /// The same for a connection that closes with no request: only where `ended` says so has the
 /// role ended. It can also be the [`Wake`] of another test, whose listener is gone and whose
-/// port this listener got (hgl-ai#6134). `records` has the builder's records by their names.
+/// port this listener got (hgl-ai#6134). `records` has the builder's and the tester's records
+/// by their names.
 fn serve_until(
     listener: &TcpListener,
     records: Option<&Path>,
@@ -161,7 +169,10 @@ fn serve_until(
         assert_eq!(request["token"], TOKEN);
         let answer = match request["read"]["doc"].as_str() {
             Some("doc.rules") => json!({"ok":{"revision":7,"value":{"context":{}}}}),
-            Some(name) if name.starts_with("doc.builder.build.") => {
+            Some(name)
+                if name.starts_with("doc.builder.build.")
+                    || name.starts_with("doc.tester.run.") =>
+            {
                 match records
                     .map(|dir| dir.join(name))
                     .filter(|file| file.exists())
@@ -262,6 +273,33 @@ impl Fixture {
     ) -> (Value, Option<Value>) {
         let (output, prepared) = self.asked(req, |p, _| reply(p));
         (self.checked(req, &ARGS, output), prepared)
+    }
+
+    /// Run `req` and end it while it waits for a read of the bridge. `meet` plays the bridge
+    /// up to that read, which is then answered with `reply`. Returns the bridge too.
+    pub fn ended_in_a_read(
+        &self,
+        req: &Value,
+        args: &[&str],
+        meet: impl FnOnce(&TcpListener) -> super::relay::Taken,
+        reply: &Value,
+    ) -> (Value, TcpListener) {
+        let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut role = self
+            .bridged(req, &bridge, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let taken = meet(&bridge);
+        let mut stdin = role.stdin.take().unwrap();
+        end_is_read(&mut stdin, req);
+        taken.answer(&reply.to_string());
+        let r = self.checked(req, args, role.wait_with_output().unwrap());
+        assert_eq!(r["outcome"], "failed", "{r}");
+        assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+        (r, bridge)
     }
 
     fn accepted(&self, req: &Value) -> (Value, Value) {
@@ -969,11 +1007,8 @@ fn an_end_during_the_exchange_waits_for_the_answer_and_launches_nothing() {
     for yes in [true, false] {
         let f = Fixture::new();
         let req = turn(FIRST, None);
-        let end = json!({"turn":FIRST,"decision":{"action":"end"},"reason":"stuck"});
         let (output, _) = f.asked(&req, |p, role| {
-            // More than a pipe holds: the write ends once the role has read the end.
-            let lines = format!("{end}\n{}", "\n".repeat(1 << 20));
-            role.stdin.write_all(lines.as_bytes()).unwrap();
+            end_is_read(&mut role.stdin, &req);
             accept(p).filter(|_| yes)
         });
         let r = f.checked(&req, &ARGS, output);

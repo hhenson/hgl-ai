@@ -1,8 +1,11 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
 mod checkouts;
+pub(crate) use checkouts::warms_task;
 mod execute;
+mod fixed;
 mod prepare;
+pub use fixed::MainPlatforms;
 mod shell;
 #[allow(unused_imports)]
 use checkouts::*;
@@ -22,8 +25,10 @@ pub(crate) mod compile;
 mod faults;
 mod files;
 pub(crate) mod gates;
+pub(crate) mod named;
 pub(crate) mod pins;
 mod placement;
+pub(crate) mod programs;
 pub(crate) mod ready;
 mod releases;
 mod reviewed;
@@ -54,6 +59,7 @@ pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub(crate) use site::CHECKS_EACH;
 use std::{
     collections::BTreeMap,
     fs,
@@ -61,6 +67,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// Gets the part of the preparation that begins, as the phase of the build's record.
+pub(crate) type Told<'a> = &'a dyn Fn(&str);
 
 /// Older Ready passes screened batch tips only at home. A non-full repository
 /// plan already has a separate key and cannot answer a full unit train.
@@ -95,6 +104,9 @@ pub struct Settings {
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
+    /// setting: rights: repositories and platforms allowed for fixed main builds
+    #[serde(default)]
+    pub main_platforms: BTreeMap<String, MainPlatforms>,
     #[serde(default)]
     pub remote: Option<Remote>,
     #[serde(default)]
@@ -222,6 +234,7 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     gates: gates::Gates,
+    gate_targets: reviewed::Shared,
     /// Original owner to last reader, until the worker retires the owner's claim.
     /// The release can finish after its async waiter has expired.
     returned: std::sync::Mutex<BTreeMap<String, String>>,
@@ -270,7 +283,7 @@ pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
 const NO_SIZE: &str = "--no-size";
 
 pub(crate) fn pooled(r: &Value) -> bool {
-    matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+    matches!(r["purpose"].as_str(), Some("artifact" | "release" | "main"))
 }
 
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
@@ -296,6 +309,8 @@ pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 pub(crate) struct Unsupervised(pub Box<Summary>);
 
 pub struct Prepared {
+    pub main_plan: Option<Value>,
+    pub(crate) main_tests: Option<String>,
     pub(crate) landed_resources: bool,
     /// Expected evidence from the full planner before compile-only filtering.
     pub gate_plan: Option<Value>,
@@ -317,6 +332,8 @@ pub struct Prepared {
     pub stamp: Option<String>,
     /// What the record of an artifact has of its commit (`doc.builder.build.v2`).
     pub files: Option<BTreeMap<String, String>>,
+    /// The commit and the time of its kit, for the record of an artifact that has one.
+    pub kit: Option<Value>,
     pub packed: Value,
     /// The plan of both recipe files, for a gate or Ready build of a whole repository.
     pub whole: Option<whole::Whole>,
@@ -479,6 +496,7 @@ impl Lane {
             fences: Default::default(),
             releases: Default::default(),
             gates: Default::default(),
+            gate_targets: Default::default(),
             returned: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
@@ -561,16 +579,21 @@ impl Lane {
 
     /// This lane as the proxy of an executor that is not connected.
     #[cfg(test)]
-    pub(crate) fn cut_off(mut self) -> Self {
+    pub(crate) fn cut_off(self) -> Self {
         let root = &self.cfg.root;
         let conn = Conn::direct("cut-off", "cut-off", "ssh".into(), root, Dialect::Posix);
-        self.ssh = Some(Arc::new(Ssh::new(
+        self.proxy_of(Arc::new(Ssh::new(
             Platform::Linux,
             Dialect::Posix,
             "/unused",
             Default::default(),
             conn.unwrap(),
-        )));
+        )))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proxy_of(mut self, ssh: Arc<Ssh>) -> Self {
+        self.ssh = Some(ssh);
         self
     }
 

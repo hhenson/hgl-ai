@@ -2,6 +2,7 @@
 //! registry and work in task directories, without access to either home.
 use crate::{
     client::Host,
+    refusal::{Found, above},
     sys::{Cmd, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -9,7 +10,7 @@ use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
 };
 
@@ -53,23 +54,22 @@ pub fn shared(host: &Host) -> bool {
         == Some(ROOT)
 }
 
+fn inspect(path: &Path) -> Result<fs::Metadata> {
+    path.symlink_metadata()
+        .with_context(|| format!("cannot inspect task places: {}", path.display()))
+}
+
+fn of_mode(m: &fs::Metadata, gid: u32, mode: u32) -> Found {
+    let found = Found::new(m).folder().owner(unsafe { libc::geteuid() });
+    found.group(gid).exactly(mode)
+}
+
 fn has_mode(path: &Path, gid: u32, mode: u32) -> Result<bool> {
-    let m = path
-        .symlink_metadata()
-        .with_context(|| format!("cannot inspect task places: {}", path.display()))?;
-    Ok(m.is_dir()
-        && m.uid() == unsafe { libc::geteuid() }
-        && m.gid() == gid
-        && m.mode() & 0o7777 == mode)
+    Ok(of_mode(&inspect(path)?, gid, mode).wrong().is_none())
 }
 
 fn directory(path: &Path, gid: u32, mode: u32) -> Result<()> {
-    ensure!(
-        has_mode(path, gid, mode)?,
-        "unsafe task places: {}",
-        path.display()
-    );
-    Ok(())
+    of_mode(&inspect(path)?, gid, mode).accept("unsafe task places:", path)
 }
 
 // What an interrupted `registry` leaves of a directory it had just made:
@@ -83,13 +83,7 @@ fn unfinished(path: &Path, gid: u32) -> Result<bool> {
 
 pub fn verify(create: bool) -> Result<()> {
     let root = Path::new(ROOT);
-    for dir in root.ancestors().skip(1) {
-        let m = dir.symlink_metadata()?;
-        ensure!(
-            m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
-            "unsafe places parent"
-        );
-    }
+    above(root, Path::new("/"), 0, "unsafe places parent")?;
     registry(root, group()?, create)
 }
 
@@ -115,26 +109,28 @@ const DIR: OFlags = OFlags::DIRECTORY
 
 // The other login controls entries below the probe. Pin the directory,
 // refuse links and special files, and never write to an existing file.
-pub(crate) fn check_source(dir: &File, gid: u32, content: &[u8]) -> Result<()> {
+pub(crate) fn check_source(dir: &File, at: &Path, gid: u32, content: &[u8]) -> Result<()> {
     let m = dir.metadata()?;
-    ensure!(
-        m.gid() == gid && m.mode() & 0o7777 == TASK_MODE,
-        "unshared directory"
-    );
-    let file = File::from(openat(
+    let found = Found::new(&m).group(gid).exactly(TASK_MODE);
+    found.accept("unshared directory", at)?;
+    let at = at.join("source");
+    let file = openat(
         dir,
         "source",
         OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    )?);
-    let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.nlink() == 1 && m.gid() == gid && m.mode() & 0o7777 == 0o660,
-        "unshared source"
     );
+    let file = File::from(file.with_context(|| format!("cannot open {}", at.display()))?);
+    let m = file.metadata()?;
+    let found = Found::new(&m).file().group(gid).exactly(0o660).one_link();
+    found.accept("unshared source", &at)?;
     let mut bytes = Vec::new();
     file.take(64).read_to_end(&mut bytes)?;
-    ensure!(bytes == content, "handoff mismatch");
+    ensure!(
+        bytes == content,
+        "handoff mismatch: {} has other bytes",
+        at.display()
+    );
     Ok(())
 }
 
@@ -161,7 +157,7 @@ pub fn check(host: &Host, cmd: &Cmd) -> Result<()> {
             "further user cannot share task places"
         );
         let nested = File::from(openat(&dir, "nested", DIR, Mode::empty())?);
-        check_source(&nested, group()?, b"turn")
+        check_source(&nested, &path.join("nested"), group()?, b"turn")
     })();
     fs::remove_dir_all(path)?;
     result
@@ -175,7 +171,7 @@ pub fn probe(name: &str) -> Result<()> {
     );
     let path = Path::new(ROOT).join(".tasks").join(name);
     let dir = File::from(open(&path, DIR, Mode::empty())?);
-    check_source(&dir, group()?, b"bridge")?;
+    check_source(&dir, &path, group()?, b"bridge")?;
     mkdirat(&dir, "nested", Mode::RWXU | Mode::RWXG)?;
     let nested = openat(&dir, "nested", DIR, Mode::empty())?;
     let mut file = File::from(openat(
@@ -187,6 +183,55 @@ pub fn probe(name: &str) -> Result<()> {
     file.write_all(b"turn")?;
     println!("shared");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refusal::tests::{chmod, file, place, why};
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_refused_place_is_named_with_what_is_wrong() {
+        let (_dir, root, _) = place();
+        let gid = root.metadata().unwrap().gid();
+        let at = root.display();
+        assert_eq!(
+            why(directory(&root, gid, 0o750)),
+            format!("unsafe task places: {at}: its mode is 0700, not 0750")
+        );
+        let source = root.join("source");
+        file(&source, "text", 0o600);
+        let check = || {
+            why(check_source(
+                &File::open(&root).unwrap(),
+                &root,
+                gid,
+                b"other",
+            ))
+        };
+        assert_eq!(
+            check(),
+            format!("unshared directory {at}: its mode is 0700, not {TASK_MODE:04o}")
+        );
+        chmod(&root, TASK_MODE);
+        let source_at = source.display();
+        assert_eq!(
+            check(),
+            format!("unshared source {source_at}: its mode is 0600, not 0660")
+        );
+        chmod(&source, 0o660);
+        assert_eq!(
+            check(),
+            format!("handoff mismatch: {source_at} has other bytes")
+        );
+        fs::remove_file(&source).unwrap();
+        let said = check();
+        assert!(
+            said.starts_with(&format!("cannot open {source_at}: ")) && said.contains("os error 2"),
+            "{said}"
+        );
+    }
 }
 
 crate::integration_items!("src_places.rs");

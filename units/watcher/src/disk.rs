@@ -6,7 +6,6 @@
 //! `target_budget_gb`) come from `doc.rules.v2`.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
@@ -127,43 +126,98 @@ pub struct HostTree {
     pub build_bytes: Option<u64>,
 }
 
-/// Extract tree sizes from a `doc.state.host.v1` document.
-pub fn trees_from_host(doc: &Value) -> Vec<HostTree> {
-    let Some(host) = doc["host"].as_str() else {
-        return Vec::new();
+/// Whether `trees` leaves no tree of the host out. State's v1 drops idle task trees, and
+/// keeps each row of the heartbeat in `tree_inventory` beside it (`units/state/README.md`).
+/// An inventory that is there and is no list shows nothing.
+pub fn lists_every_tree(doc: &Value) -> bool {
+    let Some(inventory) = doc.get("tree_inventory") else {
+        return true;
     };
-    let Some(trees) = doc["trees"].as_array() else {
-        return Vec::new();
+    match (inventory.as_array(), doc["trees"].as_array()) {
+        (Some(all), Some(trees)) => all.len() == trees.len(),
+        _ => false,
+    }
+}
+
+/// A size by its value: the schema's `integer` takes `12.0` too. One past `u64` is its
+/// largest, so no size that the schema takes is lost.
+pub fn size(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && n >= 0.0).then_some(n as u64)
+    })
+}
+
+/// An issue's number by its value. A float from 2^53 on can be the rounding of another
+/// number, so it is none.
+fn issue_number(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| size(value).filter(|n| *n < 1 << 53))
+}
+
+/// Whether the key of a `doc.state.host.v2` row names that row: the reader check of
+/// `cmd.tree.list.v1`. Only v2's own row has no key.
+fn key_names_row(host: &str, row: &Value) -> bool {
+    let Some(key) = row["key"].as_str() else {
+        return true;
     };
-    trees
-        .iter()
-        .filter_map(|t| {
-            let size_bytes = t["size_bytes"].as_u64()?;
-            let build_bytes = t["build_bytes"].as_u64();
-            let label = if let Some(key) = t["key"].as_str() {
-                key.to_owned()
-            } else if let (Some(repo), Some(issue)) =
-                (t["task"]["repo"].as_str(), t["task"]["issue"].as_u64())
-            {
-                let seat = t["seat"].as_str().unwrap_or("builder");
-                let review = if t["review"].as_bool() == Some(true) {
-                    ", review"
-                } else {
-                    ""
-                };
-                format!("{repo}#{issue} ({seat}{review})")
-            } else {
-                let repo = t["repo"].as_str()?;
-                format!("{host}={repo}")
-            };
-            Some(HostTree {
-                host: host.to_owned(),
-                label,
-                size_bytes,
-                build_bytes,
-            })
-        })
-        .collect()
+    let kind = row["kind"].as_str().unwrap_or("task");
+    if kind == "main" {
+        return row["repo"]
+            .as_str()
+            .is_some_and(|repo| key == format!("{host}={repo}"));
+    }
+    let task = &row["task"];
+    let (Some(repo), Some(issue)) = (task["repo"].as_str(), issue_number(&task["issue"])) else {
+        return false;
+    };
+    if let Some(seat) = row["seat"].as_str() {
+        let review = if row["review"] == true { "-review" } else { "" };
+        return key == format!("{host}.{seat}.{repo}-{issue}{review}");
+    }
+    let suffix = match kind {
+        "task" => String::new(),
+        other => format!("={other}"),
+    };
+    key == format!("{host}={repo}={issue}{suffix}")
+}
+
+/// The tree sizes of a `doc.state.host.v2` document, and the keys of the rows left out
+/// because their key names another host, task, repository or kind.
+pub fn trees_from_host(doc: &Value) -> (Vec<HostTree>, Vec<String>) {
+    let (mut trees, mut misnamed) = (Vec::new(), Vec::new());
+    let (Some(host), Some(rows)) = (doc["host"].as_str(), doc["trees"].as_array()) else {
+        return (trees, misnamed);
+    };
+    for t in rows {
+        let key = t["key"].as_str();
+        if !key_names_row(host, t) {
+            misnamed.extend(key.map(str::to_owned));
+            continue;
+        }
+        let Some(size_bytes) = size(&t["size_bytes"]) else {
+            continue;
+        };
+        let label = if let Some(key) = key {
+            key.to_owned()
+        } else if let (Some(repo), Some(seat)) = (t["task"]["repo"].as_str(), t["seat"].as_str()) {
+            let issue = &t["task"]["issue"];
+            // No key to hold it against: one that cannot be read exactly stays as written.
+            let issue = issue_number(issue).map_or_else(|| issue.to_string(), |n| n.to_string());
+            let review = if t["review"] == true { ", review" } else { "" };
+            format!("{repo}#{issue} ({seat}{review})")
+        } else {
+            continue;
+        };
+        trees.push(HostTree {
+            host: host.to_owned(),
+            label,
+            size_bytes,
+            build_bytes: size(&t["build_bytes"]),
+        });
+    }
+    (trees, misnamed)
 }
 
 /// The `n` largest trees on a host, largest first.
@@ -192,28 +246,6 @@ pub fn over_budget(trees: &[HostTree], budget_gb: u64, n: usize) -> Vec<(String,
     sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     sizes.truncate(n);
     sizes
-}
-
-/// The "due again" alert state from v2 `crates/watchers/src/host_disk.rs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlertState {
-    pub delivered: Option<DiskLevel>,
-    pub delivered_at: i64,
-}
-
-impl AlertState {
-    /// True on any level change (worse, better, or clear) or repeat after `every`.
-    pub fn due(&self, next: Option<DiskLevel>, now: i64, every: Duration) -> bool {
-        if next != self.delivered {
-            return true;
-        }
-        next.is_some() && now - self.delivered_at >= every.as_secs() as i64
-    }
-
-    pub fn delivered(&mut self, level: Option<DiskLevel>, now: i64) {
-        self.delivered = level;
-        self.delivered_at = now;
-    }
 }
 
 /// Produce `disk` stalls for every `doc.state.host.*` document under `min_free_gb`.

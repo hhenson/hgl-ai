@@ -145,7 +145,10 @@ they ended: the last 24 hours, and the 7 days before.
 - One whose record states no end is in no span. The line of its repository says how many there are.
 - A record that is not as its contract has it is not taken.
 
-But for that the page derives nothing. A row is put in a group by its own fields and in the queue in the order
+**Main tested in full** (hgl-ai#7985): up to which commit, and how many landings ago, is in
+[docs/tested-main.md](docs/tested-main.md).
+
+But for these two the page derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
@@ -157,9 +160,10 @@ from “Not ready” when the state is `QUEUED` or absent. Eligibility can chang
 without a state change. History shows `QUEUED` as “Idle” and counts only
 the recorded waits toward Waiting.
 `for: owner` is one for a person, with a worker or
-without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
-"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
-nobody can tell here whether other work or a person ends it. It is not counted for a person.
+without, and `state.detail` stands beside it. With `state.origin` `report` it is
+"Reported as blocked", with the report's text where state has it: nobody can tell here whether
+other work or a person ends it, so it is not counted for a person. Any other origin is for a
+person, whatever the text. Without an origin, the detail `blocked` alone marks a report.
 With an open question about the task it waits for the answer. Open issues that are not labelled
 ready are counted on the first screen, and listed only on "Themes". A state, a reason or an event that this version does not know is
 shown as it is stated. A document that is not as its contract has it is named on the page and

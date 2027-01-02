@@ -189,7 +189,11 @@ impl Worker {
         let rows = history.values().map(|doc| &doc.value);
         let landed = self.landed_checks(rows.clone());
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
-        let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
+        // The program's health is a process: the build's end has to stop it too.
+        let checks = self.blocking(self.writing(r)?, move || {
+            let installed = lane.installed_checks(&repo)?;
+            anyhow::Ok(lane.checks_choice(installed.as_ref(), &landed))
+        });
         let base = field(r, "base")?;
         let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
             return Ok(None);
@@ -389,11 +393,16 @@ impl Worker {
         if let Some(by) = self.superseded(h, r).await? {
             return Ok(Some(superseded::reason(&by)));
         }
+        if r["status"] == "queued"
+            && let Some(by) = self.replaced_landing(h, r).await?
+        {
+            let reason = landing::replaced_reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
+        }
         // The cleanup of the task can have looked for its builds here just before this one
         // moved here. A later cleanup finds it.
-        if (!r["moved"].is_null() || r["ready_placement"].is_string())
-            && self.task_over(h, r).await?
-        {
+        if (!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await? {
             r["not_run_cause"] = "ended".into();
             return Ok(Some(absent::TASK_OVER.into()));
         }
@@ -414,6 +423,7 @@ impl Worker {
         let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        fixed::check_record(&d.value)?;
         // Its submission stopped before it could look.
         if !ids::keeps(h.as_ref(), &d.value).await? {
             return ids::withdraw(h.as_ref(), &d.value).await;
@@ -537,8 +547,9 @@ impl Worker {
             r["ready_main"] = pin;
             self.save_sure(h.as_ref(), &mut d).await?;
         }
-        let r = &d.value;
-        let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
+        let prepared = self
+            .prepare_stated(h.as_ref(), &mut d, &landed, cancel)
+            .await?;
         self.note_opening(h.as_ref(), &mut d).await;
         let mut job = match prepared {
             Ok(job) => job,
@@ -579,6 +590,9 @@ impl Worker {
         if let Some(files) = &job.files {
             r["files"] = json!(files);
         }
+        if let Some(kit) = &job.kit {
+            r["kit"] = kit.clone();
+        }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         deadline::progress(h.as_ref(), r, "admission");
         if let Some(base) = &job.meta.base {
@@ -605,6 +619,9 @@ impl Worker {
         }
         if let Some(plan) = &job.gate_plan {
             r["gate_plan"] = plan.clone();
+        }
+        if let Some(plan) = &job.main_plan {
+            r["main_plan"] = plan.clone();
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
@@ -736,12 +753,13 @@ impl Worker {
                 }
             };
             if released {
-                self.phase(h.as_ref(), &mut d, "prepare").await?;
-                let r = &d.value;
+                self.phase(h.as_ref(), &mut d, deadline::CHECKOUT).await?;
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
                 landed.retain(|program| self.lane.has_checks(program));
-                let prepared = self.prepare(h.as_ref(), r, &landed, cancel).await;
+                let prepared = self
+                    .prepare_stated(h.as_ref(), &mut d, &landed, cancel)
+                    .await?;
                 self.note_opening(h.as_ref(), &mut d).await;
                 let r = &d.value;
                 job = match prepared {
@@ -766,6 +784,13 @@ impl Worker {
             }
             job.opts.prior_passes = passed;
             let r = &d.value;
+            if job.opts.rust_seed_gib.is_some() {
+                let (lane, stop) = (self.lane.clone(), cancel.clone());
+                let seeded = self.blocking(self.writing(r)?, move || {
+                    lane.seed_rust(&mut job, &stop).map(|()| job)
+                });
+                job = seeded.await??;
+            }
             if let Some(offer) = self.lane.share_gate(r, &job) {
                 self.slots.share(r, offer);
             }
@@ -799,6 +824,7 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
+        let id = field(&d.value, "id")?.to_owned();
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
@@ -812,7 +838,15 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         r.as_object_mut().unwrap().remove("admission");
         if cancel.is_cancelled() {
-            return self.conclude(h, d, Some("ended")).await;
+            // A landing's package that was whole before a newer one stopped the build is kept.
+            let whole = r["status"] == "pass"
+                && self
+                    .insist(h, &id, || self.stopped_for(h, r))
+                    .await?
+                    .is_some();
+            if !whole {
+                return self.conclude(h, d, Some("ended")).await;
+            }
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();
@@ -849,12 +883,57 @@ impl Worker {
             .collect()
     }
 
+    /// [`Self::prepare`], with each part that begins stated in the build's record. The outer
+    /// error is the hub's.
+    async fn prepare_stated(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        landed: &[crate::lane::Landed],
+        cancel: &Cancel,
+    ) -> Result<Result<Prepared>> {
+        let input = d.value.clone();
+        let id = field(&input, "id")?;
+        let (told, mut parts) = tokio::sync::mpsc::unbounded_channel();
+        let work = self.prepare_told(h, &input, landed, cancel, told);
+        tokio::pin!(work);
+        let mut row = Row::of(d);
+        let prepared = loop {
+            tokio::select! {
+                biased;
+                prepared = &mut work => break prepared,
+                Some(mut part) = parts.recv() => {
+                    // The hub can be slower than the parts.
+                    while let Ok(next) = parts.try_recv() {
+                        part = next;
+                    }
+                    self.state(h, &mut row, |r| deadline::progress(h, r, &part)).await;
+                }
+            }
+        };
+        self.settle_done(h, id, &mut row).await?;
+        Ok(prepared)
+    }
+
+    #[cfg(test)]
     pub(super) async fn prepare(
         &self,
         h: &dyn Hub,
         r: &Value,
         landed: &[crate::lane::Landed],
         cancel: &Cancel,
+    ) -> Result<Prepared> {
+        let (told, _) = tokio::sync::mpsc::unbounded_channel();
+        self.prepare_told(h, r, landed, cancel, told).await
+    }
+
+    async fn prepare_told(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        landed: &[crate::lane::Landed],
+        cancel: &Cancel,
+        told: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Result<Prepared> {
         let reader = self
             .reserved
@@ -866,12 +945,15 @@ impl Worker {
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
+        let tell = told.clone();
         let job = self
             .blocking(writing, move || {
-                lane.prepare_as(&input, &landed, &cancel, reader)
+                let told = |part: &str| drop(tell.send(part.into()));
+                lane.prepare_as(&input, &landed, &cancel, reader, &told)
             })
             .await??;
         if r["unit"] == "release" {
+            let _ = told.send("prepare: packages of the release".into());
             return self.prepare_packages(h, r, job).await;
         }
         Ok(job)

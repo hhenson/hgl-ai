@@ -29,6 +29,7 @@ pub mod git;
 pub mod history;
 mod hygiene;
 pub mod journal;
+pub mod judgement;
 pub mod landing;
 mod loss;
 pub mod overrides;

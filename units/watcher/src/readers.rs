@@ -272,12 +272,13 @@ mod tests {
                 .iter()
                 .filter(|m| m.subject == "evt.watcher.stall")
                 .map(|m| m.decode().unwrap())
-                .filter(|m| m.env.v == 4)
+                .filter(|m| m.body["kind"] == "reader_stopped")
                 .collect();
             if n < 3 {
                 assert!(events.is_empty());
             } else {
                 assert_eq!(events.len(), 2);
+                assert!(events.iter().all(|m| m.env.v == 6));
                 assert!(
                     events
                         .iter()
@@ -327,15 +328,15 @@ mod tests {
         assert_eq!(body["reader"], "state~state");
         assert_eq!(body["waiting"], 12);
         assert_eq!(body["since"], "20261229T022200Z");
-        assert!(crate::schema::accepts("evt.watcher.stall.v4", body));
-        assert!(ledger.reconcile(&stalls, at(180)));
+        assert!(crate::schema::accepts(crate::stall::CONTRACT, body));
+        assert!(ledger.reconcile_scoped(&stalls, at(180), |_| true));
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(181));
-        assert!(!ledger.reconcile(&stalls, at(181)));
+        assert!(!ledger.reconcile_scoped(&stalls, at(181), |_| true));
 
         observed.states.get_mut("state~state").unwrap().1.settled += 1;
         let stalls = evaluate(&observed, &mut ledger.readers, limit, at(182));
         assert!(stalls.is_empty());
-        assert!(ledger.reconcile(&stalls, at(182)));
+        assert!(ledger.reconcile_scoped(&stalls, at(182), |_| true));
 
         observed.states.get_mut("state~state").unwrap().1.created = at(362);
         assert!(evaluate(&observed, &mut ledger.readers, limit, at(362)).is_empty());

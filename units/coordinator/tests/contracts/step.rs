@@ -422,20 +422,20 @@ async fn a_restart_at_any_write_finishes_the_step_once() {
     let once = HostFile::new("step");
     once.set("step_tries = 1");
     for (bound, point, after) in [
-        (false, "doc.coordinator.pool", 0),
+        (false, POOL, 0),
         // Between the bind and its decision.
         (false, "evt.coordinator.decision", 0),
         (false, "note", 0),
         (false, "note", 1),
-        (false, "doc.coordinator.pool", 1),
+        (false, POOL, 1),
         (false, "doc.coordinator.steps", 0),
         (false, "doc.coordinator.steps", 1),
         (true, "doc.coordinator.steps", 1),
-        (true, "doc.coordinator.pool", 0),
+        (true, POOL, 0),
         (true, "note", 0),
         (true, "note", 1),
         (true, "evt.coordinator.decision", 0),
-        (true, "doc.coordinator.pool", 1),
+        (true, POOL, 1),
     ] {
         let at = format!("{bound} {point} {after}");
         let (p, unit, ctx, _) = if bound { idle().await } else { full().await };
@@ -654,23 +654,8 @@ async fn a_refused_takeover_still_names_the_void_after_reopening() {
     for event in [&closed, &opened] {
         assert_eq!(dispatch().handle(&ctx, event).await, Handled::Done);
     }
-    let pool = ctx
-        .hub
-        .doc_get("doc.coordinator.pool")
-        .await
-        .unwrap()
-        .unwrap();
     // Offering the room to task 77 can move 66 out of the pool.
-    let saved = if pool.value["row"]["task"]["issue"] == 66 {
-        pool
-    } else {
-        ctx.hub
-            .doc_get("doc.coordinator.task.hgl-ai.66")
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    let row = &saved.value["row"];
+    let row = row::of(&ctx, "hgl-ai", 66).await;
     assert_eq!(row["task"]["issue"], 66);
     assert_eq!(row["closing"]["started"], opened.place.seq);
     assert!(row.get("voided").is_none());
@@ -897,6 +882,23 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         .map(|m| (m.env.until.unwrap() - m.env.time).num_seconds())
         .collect();
     assert_eq!((asked.first(), asked.last()), (Some(&40), Some(&50)));
+    // The live rules go over the host file, and `--wait` over both.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["coordinator"] = json!({"override_request_seconds": 90});
+    })
+    .await;
+    for (id, given, seconds) in [("ov-7", "", 90), ("ov-8", " --wait 50", 50)] {
+        let (code, said) = ask(&format!(
+            "override step hgl-ai#999 assign --reason now --id {id}{given}"
+        ))
+        .await;
+        assert_eq!(code, 1, "{said}");
+        let mut stored = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        let m = stored
+            .find(|m| m.env.id == id && m.env.kind == "req.coordinator.override")
+            .unwrap();
+        assert_eq!((m.env.until.unwrap() - m.env.time).num_seconds(), seconds);
+    }
     let head = "0123456789abcdef0123456789abcdef01234567";
     let review = format!("override step hgl-ai#999 review --pr 3 --head {head} --reason now");
     let (code, said) = ask(&format!("{review} --id ov-3")).await;
@@ -905,6 +907,20 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         said.contains("refused ov-3: state has no such task"),
         "{said}"
     );
+
+    let read = format!("override step hgl-ai#999 read --pr 3 --head {head} --reason now");
+    let (code, said) = ask(&format!("{read} --id ov-read")).await;
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("refused ov-read: state has no such task"),
+        "{said}"
+    );
+    let sent = sent(&p, "req.coordinator.override");
+    let read = sent.iter().find(|m| m.env.id == "ov-read").unwrap();
+    assert_eq!(read.env.v, 4);
+    assert_eq!(read.body["value"]["step"], "read");
+    assert_eq!(read.body["item"]["pr"], 3);
+    assert_eq!(read.body["item"]["head"], head);
 
     let (code, said) = ask("override step hgl-ai#77 closed --reason now --id ov-4").await;
     assert_eq!(code, 1);
@@ -918,10 +934,25 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     }
 
     let before = p.hub.stored().len();
+    for (option, limit) in [("reason", 4096), ("thread", 128)] {
+        let text = "é".repeat(limit + 1);
+        let args = format!("override step hgl-ai#66 read --pr 3 --head {head} --{option} {text}");
+        let args = if option == "thread" {
+            format!("{args} --reason now")
+        } else {
+            args
+        };
+        let (code, said) = ask(&args).await;
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(&format!("read --{option}")), "{said}");
+        assert!(said.contains(&limit.to_string()), "{said}");
+    }
     let on_an_account = format!("{review} --account codex-b");
     for args in [
         on_an_account.as_str(),
         "override step hgl-ai#66 review --reason r",
+        "override step hgl-ai#66 read --reason r",
+        "override step hgl-ai#66 read --pr 3 --head abc --reason r",
         "override step hgl-ai#66 review --pr 3 --head abc --reason r",
         "override step hgl-ai#66 assign --pr 3 --reason r",
         "override",

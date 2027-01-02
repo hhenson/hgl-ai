@@ -3,7 +3,7 @@
 //! and one worker writes. What the author wrote stands in a code block: there it
 //! mentions nobody, refers to no issue and is no markup.
 use super::{
-    ForgejoForge, Ingress,
+    Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
     landings,
@@ -564,7 +564,17 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     }
     // The row can have left the settings since.
     if let Some((repo, writer)) = ready::ours(ingress, &comment.repo) {
-        let posted = post(repo, writer, &comment).await;
+        let posted = post(
+            landings::By {
+                hub,
+                repo,
+                writer,
+                settle_s: ingress.writes.settle_s(),
+                accepted: &ingress.comments,
+            },
+            &comment,
+        )
+        .await;
         posted.map_err(|why| (comment.name(), why))?;
         ingress.changed(&comment.repo, comment.pr);
     }
@@ -581,7 +591,8 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
 }
 
 // Also on one that is closed or has a new head: the comment names the head.
-async fn post(repo: &ForgejoForge, writer: u64, comment: &Comment) -> Result<(), String> {
+async fn post(by: landings::By<'_>, comment: &Comment) -> Result<(), String> {
+    let repo = by.repo;
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/pulls/{}", comment.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
@@ -593,7 +604,7 @@ async fn post(repo: &ForgejoForge, writer: u64, comment: &Comment) -> Result<(),
         return Err("the forge answered with another pull request".into());
     }
     let marker = comment.marker();
-    landings::comment_once(repo, &api, writer, comment.pr, &comment.text, &marker, None).await
+    landings::comment_once(by, comment.pr, &comment.text, &marker, None).await
 }
 
 #[cfg(test)]

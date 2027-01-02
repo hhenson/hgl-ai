@@ -15,6 +15,7 @@ mod tuning;
 use crate::{
     files,
     managed::Managed,
+    refusal::{Found, Root, look, parsed, real_home, typed},
     sys::{Cmd, RealSystem, System, Within, shell_quote},
 };
 use anyhow::{Context, Result, ensure};
@@ -62,8 +63,7 @@ pub fn keep_secret(home: &Path, path: &Path, secret: &str, replace: bool) -> Res
 pub fn secret(home: &Path, path: &Path) -> Result<String> {
     ensure!(path.starts_with(home), "a secret belongs under this home");
     let managed = Managed::new(home, unsafe { libc::geteuid() });
-    let text = managed.read(path);
-    let text = text.map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    let text = managed.read(path)?;
     text.with_context(|| format!("{} is gone", path.display()))
 }
 
@@ -524,6 +524,8 @@ pub struct Host {
     pub file: PathBuf,
     pub role: Role,
     pub managed: Managed,
+    /// Whose files count as root's.
+    pub root: Root,
     _lock: files::DirectoryLock,
     previous: Option<String>,
     pub tables: toml::Table,
@@ -552,35 +554,48 @@ pub fn digest(bytes: &[u8]) -> String {
 /// A program or a file beside it. Stage takes one of at most `limit` MiB. An installed one
 /// has none, for stage took it.
 fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
+    image_of(path, limit, unsafe { libc::geteuid() })
+}
+
+/// The same, with the login `uid` that an installed one belongs to.
+fn image_of(path: &Path, limit: Option<u32>, uid: u32) -> Result<Vec<u8>> {
     let installed = limit.is_none();
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
     if !installed {
-        ensure!(path.is_absolute(), "absolute path required");
-    }
-    let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.len() > 0 && m.mode() & 0o022 == 0,
-        "unsafe program"
-    );
-    if let Some(mib) = limit {
         ensure!(
-            m.len() <= u64::from(mib) << 20,
-            "{} is larger than {mib} MiB (limits.program_mib)",
+            path.is_absolute(),
+            "absolute path required: {}",
             path.display()
         );
     }
-    if installed {
-        ensure!(
-            m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700 && m.nlink() == 1,
-            "unsafe installed program"
-        );
-    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open the program {}", path.display()))?;
+    let m = file.metadata()?;
+    let found = Found::new(&m).file().filled();
+    let found = if installed {
+        // No other bit is set, so nobody else can write it either.
+        found.owner(uid).exactly(0o700).one_link()
+    } else {
+        let most = limit.unwrap_or_default();
+        let fits = m.len() <= u64::from(most) << 20;
+        let large = format!("it is larger than {most} MiB (limits.program_mib)");
+        found.closed().also(fits, large)
+    };
+    let what = if installed {
+        "unsafe installed program"
+    } else {
+        "unsafe program"
+    };
+    found.accept(what, path)?;
     let mut bytes = vec![];
     file.take(m.len() + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 == m.len(), "program changed");
+    ensure!(
+        bytes.len() as u64 == m.len(),
+        "program changed while it was read: {}",
+        path.display()
+    );
     Ok(bytes)
 }
 
@@ -632,6 +647,14 @@ fn host_digest(text: Option<&str>) -> String {
         .unwrap_or_else(|| "absent".into())
 }
 
+fn host_file(base: &Path, home: &Path) -> PathBuf {
+    base.join(if base == home {
+        "host.toml"
+    } else {
+        "bridge/host.toml"
+    })
+}
+
 // Accept either side of an interrupted host file rename. Before the first
 // stage the Linux host file must be exactly the reviewed bootstrap stub.
 pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&str>) -> Result<()> {
@@ -644,14 +667,11 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
         );
     }
     let Some(text) = text else { return Ok(()) };
-    let tables: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid host file"))?;
+    let file = host_file(base, home);
+    let tables: toml::Table = parsed(text, "invalid host file", &file)?;
     if let Some(meta) = tables.get("install") {
         ensure!(journal.is_some(), "missing host generation");
-        let settings: Settings = meta
-            .clone()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid install record"))?;
+        let settings: Settings = typed(meta.clone(), "invalid install record in", &file)?;
         launch::verify(managed, base, home, &settings)?;
         mac::verify_contracts(base, &settings)?;
     } else {
@@ -680,14 +700,14 @@ pub(crate) fn platform() -> &'static str {
 
 fn unit_manifest(text: &str) -> Result<UnitToml> {
     let value: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+        toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid manifest: {}", e.message()))?;
     ensure!(
         crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
         "invalid unit contract"
     );
     value
         .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid manifest"))
+        .map_err(|e| anyhow::anyhow!("invalid manifest: {}", e.message()))
 }
 
 /// The manifest beside the program that `install console` or `install release` is given.
@@ -700,56 +720,107 @@ pub fn own_manifest(name: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Its CLI keeps one login for each user, so its host settings name the account.
+/// Its manifests from before they declared settings say nothing of its account.
 const AGY: &str = "seat-agy";
 
-/// The one account of this user that a stage selects for AGY, before its sign-in. It
-/// registers nothing. What an earlier stage selected stays.
-fn native_account(given: &toml::Table, now: Option<&toml::Value>) -> Result<Option<String>> {
-    let Some(value) = given.get("account") else {
-        ensure!(given.is_empty(), "{AGY} takes the setting account alone");
-        return Ok(None);
-    };
-    ensure!(given.len() == 1, "{AGY} takes the setting account alone");
-    let account = value
-        .as_str()
-        .filter(|name| hgl_ai_kit::adaptor::binding::account_ok(name))
-        .with_context(|| format!("{AGY}: account is no name of an account"))?;
-    let old = now.and_then(|t| t.get("account")).and_then(|v| v.as_str());
-    ensure!(
-        old.is_none_or(|old| old == account),
-        "{AGY} has the account {}, and this user can have no second one",
-        old.unwrap_or_default()
-    );
-    Ok(Some(account.into()))
+/// Whether a unit is the adaptor of a runtime, `seat-<runtime>`. It has no identity on the
+/// hub, so no layout names it: a new one needs no change here.
+fn is_seat(name: &str) -> bool {
+    name.strip_prefix("seat-")
+        .is_some_and(hgl_ai_kit::adaptor::binding::account_ok)
+}
+
+/// The settings of its own table of the host file that the manifest of a seat declares:
+/// `settings = ["account", "usage"]`.
+fn declared(name: &str, manifest: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Declared {
+        settings: Option<Vec<String>>,
+    }
+    let given: Declared = toml::from_str(manifest)
+        .map_err(|e| anyhow::anyhow!("invalid settings in manifest: {}", e.message()))?;
+    Ok(given.settings.unwrap_or_else(|| {
+        let before = (name == AGY).then(|| "account".to_owned());
+        before.into_iter().collect()
+    }))
+}
+
+/// What a stage puts into the table of a seat: each setting that its manifest declares. An
+/// `account` is the one of this user that the seat serves, for a CLI that keeps one login
+/// for each user. It is selected before its sign-in, registers nothing and stays.
+fn seat_settings(
+    name: &str,
+    manifest: &str,
+    given: &toml::Table,
+    now: Option<&toml::Value>,
+) -> Result<toml::Table> {
+    if given.is_empty() {
+        return Ok(toml::Table::new());
+    }
+    let declared = declared(name, manifest)?;
+    ensure!(!declared.is_empty(), "unexpected program settings");
+    for key in given.keys() {
+        ensure!(
+            declared.contains(key),
+            "{name} declares no setting {key:?}. Its manifest has: {}",
+            declared.join(", ")
+        );
+        // Also where a manifest declares them: a stage writes both itself.
+        ensure!(
+            !matches!(key.as_str(), "logins" | "host"),
+            "{name}: stage sets {key} itself"
+        );
+    }
+    if let Some(value) = given.get("account") {
+        let account = value
+            .as_str()
+            .filter(|name| hgl_ai_kit::adaptor::binding::account_ok(name))
+            .with_context(|| format!("{name}: account is no name of an account"))?;
+        let old = now.and_then(|t| t.get("account")).and_then(|v| v.as_str());
+        ensure!(
+            old.is_none_or(|old| old == account),
+            "{name} has the account {}, and this user can have no second one",
+            old.unwrap_or_default()
+        );
+    }
+    Ok(given.clone())
 }
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
 }
 
+/// The command group of a unit that a seat has without its service.
+fn seat_group(unit: &str) -> Option<&'static str> {
+    match unit {
+        "builder" => Some("build"),
+        "tester" => Some("test"),
+        "forge" => Some("issues"),
+        _ => None,
+    }
+}
+
 impl Program {
-    // A seat runs the build and test commands through the turn relay.
-    // Only the build home admits their services and credentials.
-    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<bool> {
-        let command =
-            home == Role::Seat && role == unit && crate::requests::WORKERS.contains(&unit);
+    // A seat runs the build and test commands through the turn relay, and has
+    // the issues client. The services and their credentials are in other homes.
+    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<Option<&'static str>> {
+        let group = seat_group(unit).filter(|_| home == Role::Seat && role == unit);
         ensure!(
-            !command || self.settings.is_empty() && self.includes.is_empty(),
+            group.is_none() || self.settings.is_empty() && self.includes.is_empty(),
             "stage takes the seat's {unit} command without service settings or changes"
         );
-        Ok(command)
+        Ok(group)
     }
 }
 
 impl Stage {
     // The plan applies these inputs to a fresh home. Stage keeps any existing
-    // figures that the new table does not name. `tables` is the host file.
+    // figures that the new table does not name. `tables` is what the host file `file` has.
     fn configure(
         &self,
         role: Role,
         settings: &mut Settings,
-        tables: &toml::Table,
+        (tables, file): (&toml::Table, &Path),
     ) -> Result<Tables> {
         if let Some(limits) = self.limits {
             settings.limits = limits.over(settings.limits, role)?;
@@ -783,10 +854,7 @@ impl Stage {
             && let Some(now) = tables.get("load")
             && !now.as_table().is_some_and(toml::Table::is_empty)
         {
-            let now: load::Load = now
-                .clone()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid [load] in the host file"))?;
+            let now: load::Load = typed(now.clone(), "invalid [load] in", file)?;
             now.table(most()?).context(
                 "this stage would leave the host with too long a [load]: give a shorter one too",
             )?;
@@ -797,7 +865,8 @@ impl Stage {
     fn fresh_inputs(&self, role: Role) -> Result<()> {
         role.inputs(self)?;
         self.check_endpoint()?;
-        self.configure(role, &mut Settings::default(), &toml::Table::new())?;
+        let none = (&toml::Table::new(), Path::new("host.toml"));
+        self.configure(role, &mut Settings::default(), none)?;
         launch::manifest_inputs(&self.manifests)
     }
 
@@ -845,12 +914,7 @@ impl Host {
         mac: bool,
         lock_as: fn(File) -> Result<files::DirectoryLock>,
     ) -> Result<Self> {
-        ensure!(
-            home.is_absolute()
-                && !home.as_os_str().as_encoded_bytes().contains(&b':')
-                && home.canonicalize()? == home,
-            "expected canonical service home"
-        );
+        real_home(&home, "invalid service home")?;
         let uid = unsafe { libc::geteuid() };
         let managed = Managed::new(&home, uid);
         let base = if mac {
@@ -859,32 +923,31 @@ impl Host {
             home.join(".local/share/hgl-v3")
         };
         let root = managed.dir(&base)?;
-        files::child_dir(&root, "bin", false)?;
+        files::child_dir(&root, &base.join("bin"), false)?;
         let role = if mac {
             files::directory(&home, false)?;
-            mac::adopt(&root)?
+            mac::adopt(&root, &home)?
         } else {
-            files::child_dir(&root, "logins", false)?;
+            files::child_dir(&root, &base.join("logins"), false)?;
             Role::Hub
         };
-        let (lock, file) = if mac {
-            (root, home.join("host.toml"))
+        let file = host_file(&base, &home);
+        let lock = if mac {
+            root
         } else {
-            files::child_dir(&root, "bridge", false)?;
-            (
-                files::child_dir(&root, "nats", false)?,
-                base.join("bridge/host.toml"),
-            )
+            files::child_dir(&root, &base.join("bridge"), false)?;
+            files::child_dir(&root, &base.join("nats"), false)?
         };
         let lock = lock_as(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
-        let tables: toml::Table = toml::from_str(previous.as_deref().unwrap_or_default())
-            .map_err(|_| anyhow::anyhow!("invalid host file"))?;
+        let text = previous.as_deref().unwrap_or_default();
+        let tables: toml::Table = parsed(text, "invalid host file", &file)?;
         if let Some(settings) = tables.get("install") {
             role.holds(&settings.clone().try_into()?)?;
         }
         Ok(Self {
+            root: crate::root_of(&home),
             base,
             home,
             file,
@@ -927,13 +990,9 @@ impl Host {
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let settings: Settings = self
-            .tables
-            .get("install")
-            .context("stage the host first")?
-            .clone()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid install settings"))?;
+        let record = self.tables.get("install");
+        let record = record.context("stage the host first")?.clone();
+        let settings: Settings = typed(record, "invalid install settings in", &self.file)?;
         ensure!(
             settings.user == (self.user)()? && is_host(&settings.host),
             "wrong service login"
@@ -1061,8 +1120,9 @@ impl Host {
             self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
                 .write(&self.file, &text, self.previous.as_deref())?;
-            self.managed.write(&journal, &next, Some(&intent))?;
+            // Before the journal, as the caller can save again after an error.
             self.previous = Some(text);
+            self.managed.write(&journal, &next, Some(&intent))?;
         } else if before.as_ref().is_some_and(|v| v.contains('\n')) {
             self.managed
                 .write(&journal, &host_digest(Some(&text)), before.as_deref())?;
@@ -1129,14 +1189,16 @@ impl Host {
     pub fn credential(&self, role: &str, identity: &str) -> Result<Credential> {
         let dir = self.credentials();
         self.managed.dir(&dir)?;
-        let data = files::read_at(
-            &files::directory(&dir, false)?,
-            &format!("{role}.cred"),
-            16384,
-        )?;
-        let c = Credential::parse(std::str::from_utf8(&data)?)
-            .map_err(|_| anyhow::anyhow!("invalid credential"))?;
-        ensure!(c.identity == identity, "wrong credential");
+        let at = dir.join(format!("{role}.cred"));
+        let data = files::read_at(&files::directory(&dir, false)?, &at, 16384)?;
+        let text = std::str::from_utf8(&data);
+        let text = text.with_context(|| format!("{} is not UTF-8", at.display()))?;
+        let c = crate::hub::credential(text, "invalid credential", &at)?;
+        ensure!(
+            c.identity == identity,
+            "wrong credential {}: it is not of {identity}",
+            at.display()
+        );
         Ok(c)
     }
 
@@ -1201,7 +1263,7 @@ impl Host {
 
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
-        crate::hub::apart(&self.home, role)
+        crate::hub::apart(&self.root, &self.home, role)
     }
 
     // v2 users/audit: the exact layout now comes from the contract renderer.
@@ -1233,8 +1295,8 @@ impl Host {
             read("generation")? == name && crate::hub::endpoint(&conf)? == s.endpoint,
             "pending or foreign hub generation"
         );
-        let admin = Credential::parse(&read("admin.cred")?)
-            .map_err(|_| anyhow::anyhow!("invalid administrator"))?;
+        let admin = root.join("admin.cred");
+        let admin = crate::hub::credential(&read("admin.cred")?, "invalid administrator", &admin)?;
         ensure!(admin.identity == "admin", "wrong admin");
         let layout = &crate::rights::in_force(&self.managed, &root, &admin.public_key(), layout)?;
         let hosts: Vec<_> = conf
@@ -1255,7 +1317,7 @@ impl Host {
                 None => users.push(self.credential(&role, &id)?),
             }
         }
-        apart.extend(crate::hub::never_here(layout, &self.home)?);
+        apart.extend(crate::hub::never_here(layout, &self.root, &self.home)?);
         let keys = crate::hub::Keys {
             admin,
             users,
@@ -1325,7 +1387,7 @@ impl Host {
             path: r.path.clone(),
             sha256: r.now.clone(),
         };
-        crate::doctor::landing(&policy, &self.home)?;
+        crate::doctor::landing(&policy, &self.home, &self.root)?;
         // One that reads another file, or none, would go on by other rules than the rest.
         crate::doctor::readers_agree(self, &settings, &policy).map_err(|e| {
             anyhow::anyhow!(
@@ -1423,10 +1485,10 @@ impl Host {
                 "landing policy already pinned. Only the owner replaces it: install landing FILE --policy"
             );
             crate::doctor::policy_schema(self)?;
-            crate::doctor::landing(&policy, &self.home)?;
+            crate::doctor::landing(&policy, &self.home, &self.root)?;
             settings.landing = Some(policy);
         }
-        let new = s.configure(self.role, &mut settings, &self.tables)?;
+        let new = s.configure(self.role, &mut settings, (&self.tables, &self.file))?;
         if let Some(load) = new.load {
             self.tables.insert("load".into(), load);
         }
@@ -1500,23 +1562,17 @@ impl Host {
             );
             let account = layout.units.iter().find(|u| u.unit == name);
             ensure!(
-                account.is_some()
-                    || name == "install"
-                    || matches!(
-                        name,
-                        "seat-claude" | "seat-agy" | "seat-codex" | "seat-kimi"
-                    ),
+                account.is_some() || name == "install" || is_seat(name),
                 "unknown unit"
             );
             ensure!(
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
-            if self.role == Role::Hub {
+            if matches!(self.role, Role::Hub | Role::Seat) {
                 program::keeps_place(self, &settings, name, &input.sha256)?;
             }
-            if input.seat_command(self.role, role, name)? {
-                let group = if name == "builder" { "build" } else { "test" };
+            if let Some(group) = input.seat_command(self.role, role, name)? {
                 ensure!(
                     unit.commands.iter().any(|c| c == group),
                     "missing command group"
@@ -1562,6 +1618,7 @@ impl Host {
                         .as_ref()
                         .context("missing reviewed landing policy")?,
                     &self.home,
+                    &self.root,
                 )?;
             }
             crate::components::admit(&mut settings, name, &input.includes)?;
@@ -1640,16 +1697,8 @@ impl Host {
                     bridge.insert("hub".into(), hub.into());
                 }
             }
-            let account = if name == AGY {
-                native_account(&input.settings, self.tables.get(name))?
-            } else {
-                ensure!(
-                    service && name != "bridge" || input.settings.is_empty(),
-                    "unexpected program settings"
-                );
-                None
-            };
-            if name.starts_with("seat-") {
+            if is_seat(name) {
+                let own = seat_settings(name, &manifest, &input.settings, self.tables.get(name))?;
                 bundle.program(self.commands().join("bin").join(name), input)?;
                 let t = self
                     .tables
@@ -1662,9 +1711,12 @@ impl Host {
                     self.base.join("logins").display().to_string().into(),
                 );
                 t.insert("host".into(), s.host.clone().into());
-                if let Some(account) = account {
-                    t.insert("account".into(), account.into());
-                }
+                t.extend(own);
+            } else {
+                ensure!(
+                    service && name != "bridge" || input.settings.is_empty(),
+                    "unexpected program settings"
+                );
             }
             if matches!(name, "tree" | "cap" | "checks") {
                 ensure!(
@@ -1739,6 +1791,10 @@ impl Host {
         let ready = bundle.check(self, &mut settings)?;
         // A restart half way would join the old program to the new settings.
         let [programs, tables] = ready.replaced(self);
+        // Before the looks below, so that no start comes between them and the end.
+        let mut hold = mac::Hold::take(self, |app| {
+            programs.contains(&app) || ready.launches(self, app)
+        })?;
         for app in &programs {
             ensure!(
                 matches!(self.role, Role::Hub | Role::Single) || !mac::handed_over(self, app)?,
@@ -1768,8 +1824,12 @@ impl Host {
         // program than its journal has: the unit is `broken` then, and holds every roll.
         for (unit, binary) in &rolled {
             // A Mac's agent is staged with its units before root makes their places. Until then
-            // it can roll none of them.
-            if self.role == Role::Seat && !mac::handed_over(self, unit)? {
+            // it can roll none of them. A command is the login's own until its launchers are
+            // there, and `keeps_place` has looked at those.
+            if self.role == Role::Seat
+                && (!mac::handed_over(self, unit)?
+                    || crate::pair::COMMANDS.contains(&unit.as_str()))
+            {
                 continue;
             }
             ensure!(
@@ -1807,28 +1867,26 @@ impl Host {
             }
         }
         // launchd starts a job that was asked for once its program is there.
-        let jobs: &[&str] = match self.role {
-            // A person's own Mac has no queue: apply alone starts a service there.
-            Role::Hub | Role::Single => &[],
-            Role::Seat => &["bridge", crate::hub::DEPLOY, crate::hub::SCHEDULER],
-            Role::Build => &crate::requests::WORKERS,
-        };
-        for app in jobs {
+        for app in self.role.queues() {
             ensure!(
                 !ready.launches(self, app) || !mac::waits(self, app)?,
                 "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
             );
         }
+        // Before anything is written, the redirects of Git too.
+        hold.complete()?;
         self.preflight(&settings)?;
         if self.role != Role::Hub {
             crate::worker::stage_redirects(&self.system(), self)?;
         }
+        hold.keep();
         self.announce(prior, &ready)?;
         if let Some(contracts) = contracts {
             contracts.publish(self)?;
         }
         ready.publish(self)?;
         self.save(&settings)?;
+        hold.release()?;
         drop(adaptors);
         for app in programs {
             report!("{app}: program replaced, start it again");
@@ -1864,6 +1922,188 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_program_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, uid) = place();
+        let path = root.join("program");
+        let at = path.display();
+        let gone = why(installed_program(&path));
+        assert!(
+            gone.starts_with(&format!("cannot open the program {at}: "))
+                && gone.contains("os error 2"),
+            "{gone}"
+        );
+        file(&path, "", 0o722);
+        assert_eq!(
+            why(image(&path, Some(1))),
+            format!("unsafe program {at}: it is empty, and its mode 0722 lets others write it")
+        );
+        file(&path, "x", 0o755);
+        image(&path, Some(1)).unwrap();
+        assert_eq!(
+            why(installed_program(&path)),
+            format!("unsafe installed program {at}: its mode is 0755, not 0700")
+        );
+        // All at once.
+        chmod(&path, 0o722);
+        std::fs::hard_link(&path, root.join("second")).unwrap();
+        assert_eq!(
+            why(image_of(&path, None, uid + 1)),
+            format!(
+                "unsafe installed program {at}: UID {uid} owns it, not {}, and its mode is 0722, \
+                 not 0700, and it has 2 hard links, not 1",
+                uid + 1
+            )
+        );
+        assert_eq!(
+            why(image(&path, Some(0))),
+            format!(
+                "unsafe program {at}: its mode 0722 lets others write it, and it is larger than 0 \
+                 MiB (limits.program_mib)"
+            )
+        );
+        std::fs::remove_file(root.join("second")).unwrap();
+        chmod(&path, 0o700);
+        installed_program(&path).unwrap();
+        assert_eq!(
+            why(image(Path::new("bin/program"), Some(1))),
+            "absolute path required: bin/program"
+        );
+    }
+
+    /// The cause is there, and the text of the file is not.
+    #[test]
+    fn a_malformed_file_of_a_host_is_named_with_the_cause() {
+        use crate::{
+            client::mac::home::{Home, SEAT_DIRS, put},
+            refusal::tests::why,
+        };
+        let says = |said: String, start: &str, cause: &str| {
+            assert!(!said.contains("s3cret"));
+            assert_eq!(said, format!("{start}{cause}"));
+        };
+        let wrong_type = "a value of the wrong type, in `program`";
+        let home = Home::new(SEAT_DIRS).unwrap();
+        let file = home.path.join("host.toml");
+        let journal = home.path.join(".host-generation");
+        let write = |text: &str| {
+            put(&file, text, 0o600).unwrap();
+            put(&journal, &host_digest(Some(text)), 0o600).unwrap();
+        };
+        let at = file.display();
+        write("key = 1\nkey = 's3cret'\n");
+        says(
+            why(home.open()),
+            &format!("invalid host file {at}: "),
+            "duplicate key at line 2, column 1",
+        );
+        let settings = "host = 'one'\nuser = 'svc'\nendpoint = 'e'\nprogram = 's3cret'\n";
+        write(&format!("[install]\n{settings}"));
+        says(
+            why(home.open()),
+            &format!("invalid install record in {at}: "),
+            wrong_type,
+        );
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(&journal).unwrap();
+
+        let mut host = home.open().unwrap();
+        let wrong = toml::Value::Table(toml::from_str(settings).unwrap());
+        host.tables.insert("install".into(), wrong);
+        says(
+            why(host.settings()),
+            &format!("invalid install settings in {at}: "),
+            wrong_type,
+        );
+
+        // So is a stage that keeps a [load] of this file.
+        let stage = "host='one'\nmachine='box'\nuser='svc'\nendpoint='nats://h:1'\n";
+        let stage = format!("{stage}[bridge.tuning]\nload_volumes = 1\n");
+        let stage: Stage = toml::from_str(&stage).unwrap();
+        let tables = toml::from_str("[load]\nvolumes = 's3cret'").unwrap();
+        let kept = stage.configure(Role::Seat, &mut Settings::default(), (&tables, &file));
+        says(
+            why(kept),
+            &format!("invalid [load] in {at}: "),
+            "a value of the wrong type, in `volumes`",
+        );
+
+        let key = host.credentials().join("builder.cred");
+        let read = || why(host.credential("builder", "builder"));
+        let at = key.display();
+        put(&key, "seed = s3cret\n", 0o600).unwrap();
+        says(
+            read(),
+            &format!("invalid credential {at}: "),
+            "a hub credential without a `user` line",
+        );
+        let other = Credential::generate("tester").unwrap();
+        put(&key, &other.render(), 0o600).unwrap();
+        assert_eq!(
+            read(),
+            format!("wrong credential {at}: it is not of builder")
+        );
+        put(&key, "s3cret", 0o640).unwrap();
+        assert_eq!(
+            read(),
+            format!("unsafe private file {at}: its mode is 0640, not 0600")
+        );
+    }
+
+    #[test]
+    fn a_service_home_is_refused_with_the_check_that_failed() {
+        use crate::refusal::tests::{place, why};
+        let (_dir, root, _) = place();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(
+            why(Host::open_at(link.clone(), true)),
+            format!(
+                "invalid service home {}: its real path is {}",
+                link.display(),
+                root.display()
+            )
+        );
+        let gone = root.join("gone");
+        let said = why(Host::open_at(gone.clone(), true));
+        assert!(
+            said.starts_with(&format!("invalid service home {}: ", gone.display()))
+                && said.contains("os error 2"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_cannot_be_read_says_why() {
+        use crate::refusal::tests::why;
+        for said in [
+            why(unit_manifest("name = 'x'\nname = 'y'\n")),
+            why(declared("x", "name = 'x'\nname = 'y'\n")),
+        ] {
+            assert!(
+                said.starts_with("invalid ") && said.contains("duplicate key"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_staged_path_stays_below_the_home() {
+        use crate::refusal::tests::{place, why};
+        let (_dir, home, uid) = place();
+        let mut settings = Settings::default();
+        settings.files.insert(
+            "../x".into(),
+            toml::from_str("sha=''\nexecutable=false").unwrap(),
+        );
+        let managed = Managed::new(&home, uid);
+        assert_eq!(
+            why(launch::verify(&managed, &home, &home, &settings)),
+            "unsafe staged path \"../x\": it must be plain names below the home"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn connected_limits_follow_the_current_host_row() {
@@ -2086,27 +2326,99 @@ mod tests {
     }
 
     #[test]
-    fn a_stage_selects_one_agy_account_and_keeps_it() {
+    fn a_seat_takes_three_commands_without_their_services() {
+        let program = |more: &str| -> Program {
+            toml::from_str(&format!("manifest='/m'\npath='/p'\nsha256='0'\n{more}")).unwrap()
+        };
+        let plain = program("");
+        for (unit, group) in [
+            ("builder", "build"),
+            ("tester", "test"),
+            ("forge", "issues"),
+        ] {
+            let ask = |home, role: &str| plain.seat_command(home, role, unit).unwrap();
+            assert_eq!(ask(Role::Seat, unit), Some(group));
+            assert_eq!(ask(Role::Seat, &format!("{unit}.one")), None);
+            for home in [Role::Hub, Role::Build, Role::Single] {
+                assert_eq!(ask(home, unit), None, "{unit} {home:?}");
+            }
+            for more in ["includes=['a#1']", "[settings]\na=1"] {
+                let why = program(more).seat_command(Role::Seat, unit, unit);
+                let why = why.unwrap_err().to_string();
+                assert!(why.contains("without service settings"), "{why}");
+            }
+        }
+        let other = plain.seat_command(Role::Seat, "lander", "lander");
+        assert_eq!(other.unwrap(), None);
+    }
+
+    #[test]
+    fn a_stage_selects_one_account_of_a_seat_and_keeps_it() {
         let table = |text: &str| -> toml::Table { toml::from_str(text).unwrap() };
         let now: toml::Value = table("account='agy-a'\nhost='one'").into();
-        let ask = |given: &str, now| native_account(&table(given), now);
-        assert_eq!(ask("", None).unwrap(), None);
-        assert_eq!(ask("", Some(&now)).unwrap(), None);
-        for before in [None, Some(&now)] {
-            let selected = ask("account='agy-a'", before).unwrap();
-            assert_eq!(selected.as_deref(), Some("agy-a"));
+        // A manifest of seat-agy from before the declaration, and one with it.
+        for manifest in ["name='seat-agy'", "settings=['account']"] {
+            let ask = |given: &str, now| seat_settings("seat-agy", manifest, &table(given), now);
+            assert!(ask("", None).unwrap().is_empty());
+            assert!(ask("", Some(&now)).unwrap().is_empty());
+            for before in [None, Some(&now)] {
+                let selected = ask("account='agy-a'", before).unwrap();
+                assert_eq!(selected, table("account='agy-a'"));
+            }
+            let why = ask("account='agy-b'", Some(&now)).unwrap_err().to_string();
+            assert!(why.contains("agy-a"), "{why}");
+            for bad in [
+                "account='../a'",
+                "account=''",
+                "account=1",
+                "program='/bin/sh'",
+                "account='agy-a'\nprogram='/bin/sh'",
+            ] {
+                assert!(ask(bad, None).is_err(), "{bad}");
+            }
         }
-        let why = ask("account='agy-b'", Some(&now)).unwrap_err().to_string();
-        assert!(why.contains("agy-a"), "{why}");
-        for bad in [
-            "account='../a'",
-            "account=''",
-            "account=1",
-            "program='/bin/sh'",
-            "account='agy-a'\nprogram='/bin/sh'",
+    }
+
+    #[test]
+    fn a_seat_is_known_by_the_form_of_its_name() {
+        for name in ["seat-agy", "seat-kimi", "seat-next"] {
+            assert!(is_seat(name), "{name}");
+        }
+        for name in [
+            "seat",
+            "seat-",
+            "seats-next",
+            "next",
+            "my-seat-next",
+            "seat-../x",
         ] {
-            assert!(ask(bad, None).is_err(), "{bad}");
+            assert!(!is_seat(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_seat_takes_the_settings_that_its_manifest_declares() {
+        let table = |text: &str| -> toml::Table { toml::from_str(text).unwrap() };
+        let ask = |manifest: &str, given: &str| {
+            seat_settings("seat-next", manifest, &table(given), None).map_err(|e| e.to_string())
+        };
+        let both = "name='seat-next'\nsettings=['account','usage']";
+        let given = "account='next-1'\n[usage]\nregions=[{name='one'}]";
+        assert_eq!(ask(both, given).unwrap(), table(given));
+        let why = ask(both, "account='next-1'\nprogram='/bin/sh'").unwrap_err();
+        assert!(
+            why.contains("\"program\"") && !why.contains("/bin/sh"),
+            "{why}"
+        );
+        for none in ["name='seat-next'", "settings=[]"] {
+            assert!(ask(none, "").unwrap().is_empty());
+            assert_eq!(ask(none, given).unwrap_err(), "unexpected program settings");
+        }
+        for own in ["logins", "host"] {
+            let manifest = format!("settings=['{own}']");
+            assert!(ask(&manifest, &format!("{own}='x'")).is_err(), "{own}");
+        }
+        assert!(ask("settings='account'", given).is_err());
     }
 
     #[test]
@@ -2134,7 +2446,7 @@ mod tests {
         let at = path.display();
         assert_eq!(
             why,
-            format!("{at}: unsafe managed file: its mode is 0644, not 0600")
+            format!("unsafe managed file {at}: its mode is 0644, not 0600")
         );
         mode(0o600);
         // A run that was stopped can have removed it.

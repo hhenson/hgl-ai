@@ -22,20 +22,33 @@ pub struct Repo {
     bare: PathBuf,
 }
 
-pub fn git(dir: &Path, args: &[&str]) -> String {
+/// Git without the configuration of whoever runs the test.
+fn plain_git() -> Command {
     let mut command = Command::new("git");
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+/// The answer of a command that says yes or no by its status. Any other status is no answer.
+pub fn asks(dir: &Path, args: &[&str]) -> bool {
+    let out = plain_git().current_dir(dir).args(args).output().unwrap();
+    match out.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!("git {args:?}: {out:?}"),
+    }
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let mut command = plain_git();
     for who in ["AUTHOR", "COMMITTER"] {
         command
             .env(format!("GIT_{who}_NAME"), "Test")
             .env(format!("GIT_{who}_EMAIL"), "test@example.invalid");
     }
-    let out = command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = command.current_dir(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
@@ -110,10 +123,8 @@ pub fn backend(
     body: &[u8],
 ) -> (u16, String, Vec<u8>) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut child = Command::new("git")
+    let mut child = plain_git()
         .arg("http-backend")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_PROJECT_ROOT", root)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("REMOTE_USER", "app")

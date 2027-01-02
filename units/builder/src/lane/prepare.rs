@@ -73,7 +73,10 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
-        let policy = if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+        // A pass from before #7961 can lack the integration lint of the checked-out unit.
+        let policy = if b["unit"] != crate::unit::REPOSITORY {
+            "ready.v7"
+        } else if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
             "ready.v6"
         } else {
             "ready.v5"
@@ -141,6 +144,15 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
+    /// Whether `path` of `unit` is a file of the commit `rev`.
+    pub(crate) fn tracked(&self, src: &str, rev: &str, unit: &str, path: &str) -> bool {
+        let path = crate::unit::path(unit, path);
+        let list = ["--literal-pathspecs", "ls-tree", "-z", rev, "--", &path];
+        // A directory of that name is none: `tests/unit/main.rs` gives a program `tests/unit`.
+        let file = |found: String| found.starts_with("100") || found.starts_with("120000");
+        self.git(src, &list).is_ok_and(file)
+    }
+
     pub(super) fn read_recipe(
         &self,
         ws: &Workspace,
@@ -174,7 +186,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
-        self.prepare_as(record, programs, cancel, false)
+        self.prepare_as(record, programs, cancel, false, &|_| ())
     }
 
     pub(crate) fn prepare_as(
@@ -183,6 +195,7 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
         reader: bool,
+        told: Told<'_>,
     ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
@@ -206,6 +219,7 @@ impl Lane {
                 taken => taken?,
             }
         };
+        told("prepare: input");
         let mut meta = Meta {
             slot: Some(slot),
             slot_reason,
@@ -235,7 +249,10 @@ impl Lane {
             meta.base_sha = Some(head.into());
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
-        let main = if let Some(base) = &ws.base_sha {
+        let main = if purpose == "main" {
+            ensure!(sha == head, "wrong main checkout");
+            head.to_owned()
+        } else if let Some(base) = &ws.base_sha {
             base.clone()
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
@@ -253,19 +270,38 @@ impl Lane {
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
-        let judge = (repo == crate::unit::HOME)
-            .then(|| self.judge(&ws, main, programs))
+        // A build of purpose `main` runs no built-in check.
+        let installed = match purpose {
+            "main" => None,
+            _ => self.installed_checks(repo)?,
+        };
+        let judge = (installed.as_ref())
+            .map(|installed| self.judge(&ws, main, programs, installed))
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
-            self.check_target(&ws, (unit, purpose), main, &tree, judge, tip)?
+            self.check_target(
+                &ws,
+                (unit, purpose),
+                (main, &tree),
+                judge,
+                tip,
+                (cancel, told),
+            )?
         } else {
             false
         };
+        told("prepare: recipe");
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
             .then(|| self.landed_files(&ws.src, unit, head))
             .transpose()?;
+        // Of the artifacts that are compiled with this repository's kit. It is no input of the
+        // work: a person reads it.
+        let kit = stamped(repo, purpose)
+            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
+            .transpose()?
+            .flatten();
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
             let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
@@ -347,9 +383,11 @@ impl Lane {
                 "the recipe is not the one that the former builder of this build used"
             );
         }
-        if proof {
+        if proof && !pins.is_empty() {
+            told("prepare: pinned repositories");
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        told("prepare: plan");
         let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
         let current_recipe = eligible
             && pins.is_empty()
@@ -364,17 +402,49 @@ impl Lane {
             .filter(|o| landed.left_out.contains(o) && omissions.contains(o))
             .cloned()
             .collect();
+        let mut planning = compare::planning(b, purpose)?;
+        let mut added = Vec::new();
+        let sender = record["asked"]["request"]["env"]["sender"].as_str();
+        if let Some(named) = named::Named::of(b, sender) {
+            // The tester says what is wrong with a file that cannot be read.
+            let tests = match &reviewed {
+                _ if !named.has_tests() => None,
+                Some(plan) => Some(plan.tests.clone()),
+                None => {
+                    let path = crate::unit::path(unit, "tests.toml");
+                    self.git(&ws.src, &["show", &format!("HEAD:{path}")]).ok()
+                }
+            };
+            let tests = tests.and_then(|text| Recipe::test_plan(&text).ok());
+            let site = named::Site {
+                platform,
+                arch: Some(&self.arch),
+                tracked: &|path| self.tracked(&ws.src, "HEAD", unit, path),
+                omitted: &|step| omitted(&decisions, step, platform, Some(&self.arch)),
+            };
+            added = named
+                .select(&mut recipe, &mut planning.only, tests.as_ref(), &site)
+                .map_err(InvalidSteps)?;
+        }
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
-        recipe
-            .steps
-            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
         let left_out: std::collections::BTreeSet<_> = recipe
             .steps
             .iter()
+            .filter(|s| s.applies(platform) && s.on_arch(Some(&self.arch)))
             .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
+        let (main_plan, main_tests) = if purpose == "main" {
+            let (plan, text) =
+                self.fixed_plan(&ws.src, unit, &recipe, reviewed.as_ref(), &left_out)?;
+            (Some(plan), Some(text))
+        } else {
+            (None, None)
+        };
+        recipe
+            .steps
+            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
         let gate_plan = kept_full.then(|| {
             compile::evidence(
                 &recipe,
@@ -402,6 +472,29 @@ impl Lane {
                 compile::invalid("compile step omitted")
             );
         }
+        // One `ls-tree` reads the kit for the key and finds the marker of integration tests.
+        // The kit and the contracts have no marker, and a path in `kit` would hide its tree.
+        let marker = (proof
+            && unit != crate::unit::REPOSITORY
+            && !crate::unit::is_area(unit)
+            && b["steps"].is_null())
+        .then(|| crate::unit::path(package, "integration.toml"));
+        let mut list = vec!["ls-tree", "HEAD", "--", "kit"];
+        list.extend(marker.as_deref());
+        let listed = self.git(&ws.src, &list)?;
+        let entry = |path: &str| {
+            let found = |line: &&str| line.split_once('\t').is_some_and(|(_, at)| at == path);
+            listed.lines().find(found)
+        };
+        let kit_tree = entry("kit").unwrap_or_default();
+        let marked = marker.as_deref().and_then(entry).is_some();
+        let mut integration_lint = None;
+        if marked && !recipe.steps.is_empty() {
+            integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
+            if let Some(lint) = &mut integration_lint {
+                lint.cwd = crate::unit::dir(package);
+            }
+        }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
@@ -417,13 +510,19 @@ impl Lane {
             ))
             .into());
         }
-        ensure!(!recipe.steps.is_empty(), "no build steps for platform");
+        ensure!(
+            main_plan.is_some() || !recipe.steps.is_empty(),
+            "no build steps for platform"
+        );
         // Checks read the whole candidate tree, including other units,
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":judge.as_ref().map(|j| &j.identity),
-            "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+            "kit":kit_tree});
+        if let Some(lint) = &integration_lint {
+            inputs["integration_lint"] = json!(lint);
+        }
         // checks change judges the merge chain, even a member undone at the tip.
         if compiling {
             inputs["compile_only"] = json!({"planner":if kept_full {4} else {3},"base_sha":meta.base_sha,"quick_steps":b["compile_only"]["quick_steps"]});
@@ -437,9 +536,12 @@ impl Lane {
         if let Some(commit) = &stamp {
             inputs["stamp"] = commit.clone().into();
         }
+        // Other tests can need other steps of the same request.
+        if !added.is_empty() {
+            inputs["added_steps"] = json!(added);
+        }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let mut planning = compare::planning(b, purpose)?;
         if kept_full {
             planning.compile_only = false;
         }
@@ -477,6 +579,9 @@ impl Lane {
             toolchains: BTreeMap::from([("toolchain".into(), self.cfg.toolchain.clone())]),
             ..Default::default()
         };
+        if purpose == "main" {
+            inputs["main_run"] = id.into();
+        }
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         if let Some(whole) = &whole {
             // A repository gate's producer must prove the comparison even when
@@ -508,7 +613,7 @@ impl Lane {
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
                 .is_ok_and(|out| out.ok)
         {
-            self.ready_key(b, main, &self.checks_choice(repo, programs)?)
+            self.ready_key(b, main, &self.checks_choice(installed.as_ref(), programs))
         } else {
             None
         };
@@ -541,10 +646,8 @@ impl Lane {
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         let mut known = None;
-        if let Some(judge) = judge.filter(|_| {
-            !compiling
-                || generated_checks("gate").any(|c| compile::requested(b, &format!("checks-{c}")))
-        }) {
+        // Also without a built-in check: a step of the recipe can run the program (hgl-ai#8424).
+        if let Some(judge) = judge {
             env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             if compiling {
                 compile::add_quick_checks(&mut recipe, b, main)?;
@@ -589,7 +692,22 @@ impl Lane {
             without,
             only.as_deref(),
         );
+        // The trials of hgl-ai#8244, in the place that a task keeps. What ships comes from
+        // neither, and a reader of a shared gate has a folder that goes with it.
+        let kept =
+            !reader && !pooled(record) && (slot == SlotUse::Warm || meta.slot_reason.is_some());
+        let (incremental, rust_seed_gib) = {
+            let rules = self.operating.read();
+            let gib = rules.rust_seed_gib.get(repo).copied().unwrap_or(0);
+            (
+                kept && rules.cargo_incremental.get(repo) == Some(&true),
+                kept.then_some(gib),
+            )
+        };
         let opts = Options {
+            incremental,
+            rust_seed_gib,
+            integration_lint,
             serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),
@@ -615,6 +733,8 @@ impl Lane {
             ..planning
         };
         Ok(Prepared {
+            main_plan,
+            main_tests,
             landed_resources,
             gate_plan,
             compile_archived,
@@ -632,6 +752,7 @@ impl Lane {
             version,
             stamp,
             files,
+            kit,
             packed,
             whole,
             reviewed,
@@ -671,12 +792,22 @@ impl Lane {
 
     pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        self.with_main(repo, |src, head| {
+            self.landed_recipe(src, repo, unit, head, true).map(drop)
+        })
+    }
+
+    pub(super) fn with_main<T>(
+        &self,
+        repo: &str,
+        read: impl FnOnce(&str, &str) -> Result<T>,
+    ) -> Result<T> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
         let (marker, _held) = self.hold_shell_marker(&id)?;
-        let build = (|| -> Result<()> {
+        let build = (|| -> Result<T> {
             let result = self.change_tree(
                 "make",
                 &format!("{}={repo}", self.cfg.host),
@@ -688,8 +819,7 @@ impl Lane {
             self.fetch_main(src, repo, &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
-            self.landed_recipe(src, repo, unit, &head, true)?;
-            Ok(())
+            read(src, &head)
         })();
         if self.free_owned(&id)? {
             fs::remove_file(marker)?;

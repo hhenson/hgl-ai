@@ -14,6 +14,7 @@ use crate::{
     proof::{ARCHITECT, Objection},
     redact::{QUOTE_CUT, quoted},
     refusal::{Conflicted, Fault, Refusal},
+    review::Visit,
 };
 use hgl_ai_kit::{Place, hub};
 
@@ -203,6 +204,9 @@ async fn take_over(
             let reason = single_line(&reason, tuning.escalation_bytes);
             let mut intent = Intent::at_head(head, pr, "park", None, reason);
             intent.waits = e.wait();
+            if intent.waits.is_none() {
+                intent.rule_frees = Some(pool.rule_frees(&worker, class, &e));
+            }
             intent
         }
     })
@@ -460,10 +464,14 @@ async fn text(
     }
     // The newest answer describes the head best.
     for (r, fault) in faults.iter().rev() {
-        let onto = r.main.as_deref().unwrap_or("main");
-        let what = match fault {
-            Fault::Gate => "The gate failed on this head merged onto",
-            Fault::Conflict => "This head has a merge conflict with",
+        let main = r.main.as_deref().unwrap_or("main");
+        let what = match (fault, &r.blocking_member) {
+            (Fault::Gate, _) => format!("The gate failed on this head merged onto {main}"),
+            (Fault::Conflict, Some(member)) => format!(
+                "This head conflicts with {}#{} in the landing group",
+                r.repo, member.pr
+            ),
+            (Fault::Conflict, None) => format!("This head has a merge conflict with {main}"),
         };
         let by = match r.request.as_str() {
             "" => "the forge".to_owned(),
@@ -471,7 +479,7 @@ async fn text(
         };
         items.push(Item {
             seq: r.seq,
-            head: format!("\n{what} {onto} ({by} at EVT {}):\n", r.seq),
+            head: format!("\n{what} ({by} at EVT {}):\n", r.seq),
             // Bounded when it was kept.
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
@@ -520,6 +528,12 @@ pub(super) fn starts(
 
 /// The rule of a send-back for a failed gate and nothing else.
 const GATE_FAILED: &str = "gate-failed";
+
+// Only a conflict that can supply the main merge instruction takes
+// precedence over the forge's own observation.
+fn main_conflict((r, fault): &(Refusal, Fault)) -> bool {
+    *fault == Fault::Conflict && r.blocking_member.is_none()
+}
 
 /// What to do about this visit's findings, the designer's edits and failed
 /// gates, if it has any.
@@ -603,8 +617,7 @@ pub(super) async fn correct(
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
         intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
         intent.untold = intent.objection.is_some() && !note.architect_shown;
-        let mut newest = faults.iter().rev();
-        if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
+        if let Some((r, _)) = faults.iter().rfind(|pair| main_conflict(pair)) {
             intent.conflict = r.main.clone();
             let main = entry.0.filter(|_| r.request.is_empty());
             intent.clash = main.map(|(main_at, _)| {
@@ -613,7 +626,7 @@ pub(super) async fn correct(
                     stated_in: r.origin,
                     main_at: main_at.seq,
                     main_in: main_at.origin,
-                    alone: why.len() == 1,
+                    alone: raised.alone() && faults.len() == 1,
                 })
             });
         }
@@ -694,12 +707,15 @@ impl Row {
         };
         let mut found = Vec::new();
         for (r, fault) in self.refusals.faults(&now, main) {
+            if r.blocking_member.is_some() && !self.member_turn {
+                continue;
+            }
             if newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r) {
                 found.push((r.clone(), fault));
             }
         }
         if self.forge_conflicts
-            && !found.iter().any(|(_, f)| *f == Fault::Conflict)
+            && !found.iter().any(main_conflict)
             && let Some(clash) = self.clash(main)
         {
             found.push((clash, Fault::Conflict));
@@ -713,12 +729,16 @@ impl Row {
     fn clash(&self, main: Option<(At, &str)>) -> Option<Refusal> {
         let (_, main) = main?;
         let (now, at) = self.review.unmergeable()?;
-        // A gate that failed later ran on a clean merge.
-        let later = self.refusals.faults(&now, None);
-        let merged = later
+        (!self.merged_since(&now, at)).then(|| Refusal::by_forge(&self.task, &now, at, main))
+    }
+
+    /// Whether the lander showed after this place that the head merges with
+    /// `main`: a later failed gate or prefix conflict proves a clean merge.
+    fn merged_since(&self, now: &Visit, at: At) -> bool {
+        let later = self.refusals.faults(now, None);
+        later
             .iter()
-            .any(|(r, f)| *f == Fault::Gate && r.at().newer(&at));
-        (!merged).then(|| Refusal::by_forge(&self.task, &now, at, main))
+            .any(|(r, f)| (*f == Fault::Gate || r.blocking_member.is_some()) && r.at().newer(&at))
     }
 
     /// What an operator's `assign` gives the worker to merge, whether the forge
@@ -738,11 +758,22 @@ impl Row {
         })
     }
 
-    /// Whether the forge says now that a head merges which went back for the
-    /// forge's word alone.
+    /// Whether a head that went back for the forge's word alone is known to
+    /// merge since, by the forge or by the lander. The forge's newest word that
+    /// it does not merge counts again once it is newer than the lander's.
     pub(super) fn withdrawn(&self, back: &Intent) -> bool {
-        let clash = back.clash.as_ref().filter(|c| c.alone);
-        clash.is_some_and(|c| self.review.merges_since(c.stated()))
+        let Some(clash) = back.clash.as_ref().filter(|c| c.alone) else {
+            return false;
+        };
+        if self.review.merges_since(clash.stated()) {
+            return true;
+        }
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
+        let newest = self.review.unmergeable().map(|(_, at)| at);
+        let since = newest.map_or(clash.stated(), |at| at.or_newer(clash.stated()));
+        self.merged_since(&now, since)
     }
 
     /// Whether a head that was sent back, and that the forge says conflicts, is
@@ -965,13 +996,11 @@ impl Handling<'_> {
             } else if let Some(class) = j.row.work.class {
                 take_over(by, &j.row, (&pin.head, pr, class), &pool, fault, &tuning).await?
             } else {
-                Intent::at_head(
-                    &pin.head,
-                    pr,
-                    "park",
-                    None,
-                    "pin correction waits for task labels".into(),
-                )
+                let why = "pin correction waits for task labels".into();
+                Intent {
+                    rule_frees: Some(false),
+                    ..Intent::at_head(&pin.head, pr, "park", None, why)
+                }
             };
             intent.rule = Some(pin::RULE.into());
             if intent.action == "sendback" {

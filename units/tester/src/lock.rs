@@ -32,16 +32,40 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
 impl FileLock {
     /// Take it, or `None` when another process (or handle) holds it.
     pub fn try_lock(path: &Path) -> std::io::Result<Option<FileLock>> {
-        let f = open(path)?;
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(f)));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(None)
-        } else {
-            Err(e)
+        Self::try_as(path, libc::LOCK_EX)
+    }
+
+    /// [`FileLock::shared`], or `None` while another process holds it exclusively. One that
+    /// only waits for that is not in the way.
+    pub fn try_shared(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_as(path, libc::LOCK_SH)
+    }
+
+    fn try_as(path: &Path, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
+        Self::try_on(open(path)?, kind)
+    }
+
+    fn try_on(f: std::fs::File, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
+        Ok(Self::try_flock(&f, kind)?.then(|| FileLock(f)))
+    }
+
+    /// Lock the open file `f`, which keeps that until it is closed. `false` while another has it.
+    pub(crate) fn try_file(f: &std::fs::File) -> std::io::Result<bool> {
+        Self::try_flock(f, libc::LOCK_EX)
+    }
+
+    fn try_flock(f: &std::fs::File, kind: libc::c_int) -> std::io::Result<bool> {
+        loop {
+            // SAFETY: a valid descriptor.
+            if unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
+                return Ok(true);
+            }
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EWOULDBLOCK) => return Ok(false),
+                Some(libc::EINTR) => {}
+                _ => return Err(e),
+            }
         }
     }
 
@@ -57,16 +81,7 @@ impl FileLock {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(f)));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(None)
-        } else {
-            Err(e)
-        }
+        Self::try_on(f, libc::LOCK_EX)
     }
 
     /// Replace the locked file's contents (what other processes read beside the lock).
@@ -75,6 +90,14 @@ impl FileLock {
         let mut f = &self.0;
         f.set_len(0)?;
         f.seek(std::io::SeekFrom::Start(0))?;
+        f.write_all(bytes)
+    }
+
+    /// Add to the locked file's contents.
+    pub fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+        let mut f = &self.0;
+        f.seek(std::io::SeekFrom::End(0))?;
         f.write_all(bytes)
     }
 
@@ -108,11 +131,49 @@ impl FileLock {
     /// does not hold up the end of the program, as a blocking task of the runtime
     /// would. If nobody waits any longer, the thread lets the lock go.
     pub async fn wait(path: PathBuf) -> std::io::Result<FileLock> {
+        Self::wait_for(move || FileLock::lock(&path)).await
+    }
+
+    /// [`FileLock::shared`] in the same way.
+    pub async fn wait_shared(path: PathBuf) -> std::io::Result<FileLock> {
+        Self::wait_for(move || FileLock::shared(&path)).await
+    }
+
+    async fn wait_for(
+        take: impl FnOnce() -> std::io::Result<FileLock> + Send + 'static,
+    ) -> std::io::Result<FileLock> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("lock".into())
-            .spawn(move || drop(tx.send(FileLock::lock(&path))))?;
+            .spawn(move || drop(tx.send(take())))?;
         rx.await.map_err(std::io::Error::other)?
+    }
+
+    /// Take the directory `path` itself, which has to exist, or `None` while another has it.
+    pub fn try_dir(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_on(std::fs::File::open(path)?, libc::LOCK_EX)
+    }
+
+    /// Lock the open file `f` by `lock`, as [`FileLock::try_file`] does, however often that
+    /// fails. `pause` is between two tries.
+    pub(crate) fn insist(
+        f: std::fs::File,
+        lock: &dyn Fn(&std::fs::File) -> std::io::Result<bool>,
+        pause: &dyn Fn(),
+    ) -> FileLock {
+        let mut told = false;
+        loop {
+            match lock(&f) {
+                Ok(true) => return FileLock(f),
+                Ok(false) => {}
+                Err(e) if !told => {
+                    told = true;
+                    tracing::warn!(%e, "cannot take a lock yet, trying on");
+                }
+                Err(_) => {}
+            }
+            pause();
+        }
     }
 
     /// Wait for it.

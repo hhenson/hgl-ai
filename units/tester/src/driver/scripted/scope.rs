@@ -229,6 +229,12 @@ fn a_run_without_names_that_has_no_step_here_blames_no_request() {
         s.reason.as_deref(),
         Some("no matching test plan for this platform")
     );
+
+    // An explicit empty plan is complete, with a known count of zero.
+    build.opts.plan = Some(Vec::new());
+    let s = run(&build);
+    assert_eq!((s.status, s.total_steps), (BuildStatus::Pass, Some(0)));
+    assert!(s.steps.is_empty());
 }
 
 #[test]
@@ -547,4 +553,64 @@ fn ready_records_train_work_and_gate_reports_its_failure() {
         assert_eq!(s.status, BuildStatus::NotRun);
         assert!(s.reason.unwrap().contains(reason));
     }
+}
+
+#[test]
+fn a_fixed_main_has_a_row_for_each_step_and_counts_only_cases_that_it_saw() {
+    use StepStatus::{Fail, Pass, Skipped};
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n\
+             [[step]]\nname = 'crash'\nrun = 'crash'\nparser = 'cargo'\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n\
+             [[step]]\nname = 'mac'\nrun = 'mac'\nplatforms = ['macos']\n\
+             [[step]]\nname = 'cases'\nrun = 'cases'\nparser = 'cargo'\non = ['main']\n\
+             [[step]]\nname = 'quiet'\nrun = 'quiet'\n",
+        )
+        .unwrap(),
+    );
+    build.opts.release = true;
+    build.opts.keep_going = true;
+    build.opts.main = serde_json::from_value(json!([
+        {"name":"crash","status":"planned"},
+        {"name":"night","status":"skipped","reason":"for the night"},
+        {"name":"mac","status":"skipped","reason":"for a Mac"},
+        {"name":"cases","status":"planned"},
+        {"name":"quiet","status":"planned"},
+    ]))
+    .unwrap();
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        let text = match step.name.as_str() {
+            "cases" => "test a ... ok\ntest b ... ignored\n",
+            _ => "no case here\n",
+        };
+        std::fs::write(log, text).unwrap();
+        let mut run = pass();
+        if step.name == "crash" {
+            run.exit = Some(1);
+        }
+        run
+    });
+    let mut shown = Vec::new();
+    let s = build
+        .run::<2>(&exec, &Cancel::default(), |s| shown.push(s.tests.failed))
+        .summary;
+    assert_eq!(s.status, BuildStatus::Fail);
+    assert_eq!(statuses(&s), [Fail, Skipped, Skipped, Pass, Pass]);
+    // Progress has the totals of the verdict.
+    assert!(shown.iter().all(|failed| *failed == 0), "{shown:?}");
+    assert_eq!((s.tests.passed, s.tests.failed, s.tests.skipped), (1, 0, 1));
+    assert_eq!(s.steps[1].reason.as_deref(), Some("for the night"));
+    assert_eq!(s.steps[2].reason.as_deref(), Some("for a Mac"));
+    let counts: Vec<_> = s.steps.iter().map(|st| json!(st.tests)).collect();
+    let cases = json!({"passed":1,"failed":0,"skipped":1});
+    let none = || serde_json::Value::Null;
+    assert_eq!(counts, [none(), none(), none(), cases, none()]);
+    assert_eq!(s.tests.failures[0].name, "crash");
+
+    // A plan that the recipe does not bear out runs nothing.
+    build.opts.main.as_mut().unwrap().swap(0, 3);
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.steps.is_empty());
 }

@@ -246,6 +246,8 @@ async fn scan_session(leader: HeldLeader, budget: std::time::Duration) -> std::i
 pub(super) struct Sessions {
     leaders: Mutex<BTreeMap<String, HeldLeader>>,
     follows: Mutex<Option<tokio::sync::watch::Sender<()>>>,
+    /// What a test plays for each command, a turn's too.
+    played: std::sync::OnceLock<PlayedCommand>,
 }
 
 impl Default for Sessions {
@@ -253,11 +255,20 @@ impl Default for Sessions {
         Self {
             leaders: Mutex::default(),
             follows: Mutex::new(Some(tokio::sync::watch::Sender::new(()))),
+            played: Default::default(),
         }
     }
 }
 
 impl Sessions {
+    pub(super) fn play(&self, played: PlayedCommand) {
+        let _ = self.played.set(played);
+    }
+
+    pub(super) fn played(&self) -> Option<&PlayedCommand> {
+        self.played.get()
+    }
+
     // Register before spawn. Shutdown seals registration under the same
     // mutex, including for scans still being cancelled by the seat loop.
     pub(super) fn register(&self) -> Result<tokio::sync::watch::Receiver<()>> {
@@ -345,6 +356,27 @@ pub(super) async fn keep_reserved(
     drop(reservation);
 }
 
+/// The most characters of an adaptor's `error` that a warning shows.
+const REASON: usize = 500;
+
+/// `failure` with the `error` that the adaptor gave on stdout, on one line and
+/// bounded. `failure` alone where it gave none, as after a usage error.
+fn refusal(failure: &str, stdout: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(stdout).unwrap_or_default();
+    // Line separators are white space, and other controls become it.
+    let why = value["error"]
+        .as_str()
+        .unwrap_or_default()
+        .replace(char::is_control, " ");
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let why: String = why.chars().take(REASON).collect();
+    if why.is_empty() {
+        failure.into()
+    } else {
+        format!("{failure}: {why}")
+    }
+}
+
 /// Run a single JSON request. The file remains alive until the child exits.
 pub(super) async fn request_json(
     bus: &Bus,
@@ -355,10 +387,15 @@ pub(super) async fn request_json(
     failure: &str,
     tree: Option<Arc<FileLock>>,
 ) -> Result<Value> {
+    if let Some(played) = bus.bound.sessions.played() {
+        let said = played(args[0], request).context(NotStarted)?;
+        return said.into_iter().next_back().context("no result");
+    }
     let file = tempfile::NamedTempFile::new().context(NotStarted)?;
     serde_json::to_writer(file.as_file(), request).context(NotStarted)?;
     let clock = bus.hub.clock();
-    let key = if args == ["forget"] {
+    let forgets = args == ["forget"];
+    let key = if forgets {
         json!(["forget", request["binding"]])
     } else {
         json!(["follow", request["repo"], request["issue"]])
@@ -402,7 +439,13 @@ pub(super) async fn request_json(
                     .take()
                     .context("missing request stdout")?;
                 stdout.read_to_end(&mut bytes).await?;
-                ensure!(child.as_mut().unwrap().wait().await?.success(), "{failure}");
+                if !child.as_mut().unwrap().wait().await?.success() {
+                    anyhow::bail!(if forgets {
+                        refusal(failure, &bytes)
+                    } else {
+                        failure.to_owned()
+                    });
+                }
                 Ok(serde_json::from_slice(&bytes)?)
             },
             async |child| {
@@ -617,6 +660,38 @@ mod deadline_tests {
     use super::*;
 
     crate::integration_items!("src_chores_tests.rs");
+
+    #[test]
+    fn a_failed_forget_says_why_on_one_bounded_line() {
+        let failure = "seat-claude forget failed";
+        let why = "forgetting: keeping the transcripts: Permission denied";
+        let said = |value: Value| refusal(failure, value.to_string().as_bytes());
+        assert_eq!(
+            said(json!({"error":why,"code":"no-login"})),
+            format!("{failure}: {why}")
+        );
+        assert_eq!(
+            said(json!({"error":"one\ntwo\u{1b}[31m\u{2028}three\u{2029}"})),
+            format!("{failure}: one two [31m three")
+        );
+        assert_eq!(
+            said(json!({"error":"é".repeat(REASON + 1)})),
+            format!("{failure}: {}", "é".repeat(REASON))
+        );
+        for none in [
+            json!({}),
+            json!({"error":7}),
+            json!({"error":" "}),
+            json!({"error":"\0"}),
+            json!({"error":"\u{2028}\u{1b}\n"}),
+            json!([]),
+        ] {
+            assert_eq!(said(none), failure);
+        }
+        for bytes in [&b""[..], b"no json", b"\xff"] {
+            assert_eq!(refusal(failure, bytes), failure);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_full_listing_is_retried_before_releasing_the_claim() {

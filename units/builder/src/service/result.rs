@@ -97,6 +97,18 @@ impl Worker {
             stop = Some(superseded::reason(&by));
             d.value["superseded_by"] = by.into();
         }
+        let mut replaced = None;
+        if stop.is_none() && why == Some("ended") {
+            let by = match self.stopped_for(h, &d.value).await? {
+                Some(by) => Some(by),
+                None => self.replaced_landing(h, &d.value).await?,
+            };
+            if let Some(by) = by {
+                replaced = Some(landing::replaced_reason(&by));
+                d.value["superseded_by"] = by.into();
+            }
+        }
+        let why = replaced.as_deref().or(why);
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
@@ -106,6 +118,12 @@ impl Worker {
                 r.as_object_mut().unwrap().remove("conflict");
                 r["not_run_cause"] = "ended".into();
             }
+        }
+        if stop.is_some() {
+            // Another build answers the author, or none is waited for.
+            d.value.as_object_mut().unwrap().remove("note_owed");
+        } else {
+            self.obey_wish(h, &mut d.value).await?;
         }
         if d.value["status"] != "pass" {
             // Only of a build that passed, and a stop can come after the pass.
@@ -118,6 +136,7 @@ impl Worker {
         }
         // The successor's claim may still be to come, so the revision alone does not do.
         ensure!(!self.fenced.is_cancelled(), "successor took over");
+        fixed::finish(&mut d.value);
         self.store_result(h, &mut d).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
@@ -216,6 +235,7 @@ impl Worker {
 }
 
 pub(super) async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
+    fixed::check_record(r)?;
     if r["published"] == true {
         return Ok(());
     }
@@ -291,6 +311,7 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "ready_key",
         "ready_main",
         "ready_placement",
+        "author_placement",
         "work_key",
         "checked_base",
         "gate_place",
@@ -308,12 +329,14 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "landing_seq",
         "superseded_by",
         "asked_order",
+        "note_owed",
         "starting_unit",
         "fingerprint",
         "replaced",
         "replacement",
         "stamp",
         "files",
+        "kit",
         "removed",
         "gone",
     ] {
@@ -336,7 +359,9 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
     };
     // v1 of a result has no parts and no plan. A reader of v1 would take the result for
     // unasked, or a step that the plan left out for one that ran.
-    let v = if judged(r) && r["compile_only"].is_object() {
+    let v = if r["purpose"] == "main" {
+        if judged(r) { 5 } else { 2 }
+    } else if judged(r) && r["compile_only"].is_object() {
         3
     } else if judged(r) && r["purpose"] == "ready" && r["base_sha"].is_string() {
         4
@@ -352,6 +377,17 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         draft = draft.about(about.clone());
     }
     h.publish(draft).await?;
+    if r["note_owed"] == true
+        && let Some(seat) = &seat
+    {
+        // v2 is the word that no result comes. v1 has one.
+        let note = Draft::new("note.build", body)
+            .v(2)
+            .id(format!("build-{id}"))
+            .about(about);
+        h.send_note_to(seat, note).await?;
+        return Ok(());
+    }
     if judged(r)
         && let Some(seat) = seat
         && (r["test"].is_null() || (r["status"] == "fail" && matches!(seat, Seat::Worker { .. })))

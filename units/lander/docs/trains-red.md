@@ -19,8 +19,7 @@ the same `main`, passed. For the first member that is its own build.
   too. A line that is only missing can be back at the next look, so that waits for the
   probe. The probe is kept where it is also the next step of the rest: all members up to the
   red tip are still there and the search goes on, or the probe's own stack is all that is
-  left and its build counts for the whole gate. A member that joins changes no search, and a
-  gate that is no search is still waited for.
+  left and its build counts for the whole gate. A member that joins changes no search.
 - **Nothing lands from a probe alone.** What is left needs the proof of each unit and platform
   of its whole gate, at its own tip. A kept probe of that same tip is the proof for the unit
   and platform that it built, and the others are asked for. The same tree at another commit
@@ -42,15 +41,24 @@ the same `main`, passed. For the first member that is its own build.
   refused twice by the builder) is not repeated, and evidence that disagrees sends nobody
   back, also where another pair failed. Line 5 and the health check `landing` name it until a
   member is dropped.
-- **`figures.red_builds`** bounds the extra builds on one `main`: probes, repeats from the
-  first on, and the gate of what is left after a refusal. `train_red` in the dispatch document
-  has the count, over restarts. What does not fit is not sent, not even in part: line 5 and
-  the health check say what was spent and what the next step takes. A request that was saved
-  is counted, and is sent, also beside others that do not fit. While work is under way nobody
-  is called. A drop, a higher figure or a move of `main` goes on, and the gate after a drop is
-  not extra. It is where a member only waits, as it conflicts with what a refusal left. With 0
-  no member goes back, also not from a search under way: a person drops the one at fault. The
-  figure is read again right before a refusal and a send.
+- **`figures.red_builds`** bounds the extra builds on one `main`: probes, and repeats from the
+  first on.
+  The first gate of what is left after a refusal or a drop is not extra, whatever its size: none of its builds has passed for that tip (#7960).
+  The same members once more are a repeat, also where one only waits, as it conflicts with what was left.
+  A member that goes back without a probe counts as one: a gate of one member, or a [compile ahead](trains-compile.md#compiling-ahead) that failed.
+  So a red `main` ends at the figure in each case.
+  `train_red` in the dispatch document has the count, over restarts.
+  What does not fit is not sent, not even in part.
+  A request that was saved is counted, and is sent, also beside others that do not fit.
+  While work is under way nobody is called.
+  A drop, a higher figure or a move of `main` goes on.
+  With 0 no member goes back, also not from a search under way: a person drops the one at fault.
+  The figure is read again right before a refusal and a send.
+  A count that an earlier lander saved stays.
+  Its mark on the gate of now stays only if requests of that gate were sent: a rest that it held back for its size goes on.
+- **A train that the figure holds back says so at once**: a warning in the log, line 5 of each member, the health check `landing` and `hgl-ai land status`.
+  Each has what was spent, what the next step takes and the command that raises the figure far enough for that step.
+  The log has it once for each change of these, and `train_held` in the dispatch document keeps it.
 
 The lander cannot ask whether `main` alone is red. If it is, the first member that touches
 the red unit looks at fault, then the next. The figure ends that, and the health check says

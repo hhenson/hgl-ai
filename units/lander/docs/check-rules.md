@@ -31,9 +31,9 @@ A plan that is not read within three quarters of the request's time is
 are not known. The other faults of that repository are still told. The whole
 request is refused where the landing settings cannot be read.
 
-The reviewed commands and `pack.sh` digests in `src/compile_plan.rs` follow
-`units/builder/src/lane/compile.rs`. Change both until the kit has the one list
-(#7987). A script that is missing here is told as a fault of the plan.
+The kit's `compile_command` classifies the commands, selects the steps and pins
+`pack.sh`. The builder still has a list of its own (#8008). Until it uses the
+kit's, the two can differ: a plan that is good here can be refused there.
 
 Deploy this responder before the validating writer (#7597). Disable the writer
 first on a rollback.

@@ -1,8 +1,12 @@
 //! The history read beside a running writer of another fold.
 use super::*;
+use chrono::Duration;
+use futures::{TryStreamExt, channel::mpsc};
 use hgl_ai_kit::clock::ScriptedClock;
-use hgl_ai_state::{BesideReads, Round, Shown};
-use saved::{MARK, entries, example_events, issue, lists, overwrite, saved_folds, usable};
+use hgl_ai_state::{BesideReads, Round, Shown, serve};
+use saved::{
+    FOLDS, an_hour, entries, example_events, issue, lists, overwrite, saved_folds, timed, usable,
+};
 use std::collections::BTreeSet;
 
 /// The writer, and one that reads beside it on a connection of its own name.
@@ -348,7 +352,7 @@ async fn a_writer_of_the_same_fold_saves_its_own_picture() {
 }
 
 #[tokio::test]
-async fn the_writer_lists_the_parts_again_only_after_a_save_beside_it() {
+async fn a_save_beside_the_writer_makes_it_list_nothing() {
     let (_, old, new, _) = pair();
     let counted = rejection::RejectOnce::new(old.hub.clone());
     let held = Ctx {
@@ -357,186 +361,212 @@ async fn the_writer_lists_the_parts_again_only_after_a_save_beside_it() {
     };
     let (first, second) = (of("old"), of("new"));
     apply(&first, &held, issue(101), 1).await;
+    lists(&counted);
     for seq in [2, 4] {
-        // The second round leaves parts of the first that no head names.
         round(&second, &new).await;
-        lists(&counted);
-        apply(&first, &held, issue(100 + seq), seq).await;
-        assert_eq!(lists(&counted), ["list:doc.state.picture."]);
-        assert_eq!(saved_folds(&old).await, ["new", "old"]);
-        apply(&first, &held, issue(101 + seq), seq + 1).await;
-        assert_eq!(lists(&counted), [""; 0]);
-        assert_eq!(saved_folds(&old).await, ["new", "old"]);
-    }
-}
-
-/// Each part that the picture of `fold` names is there.
-async fn assert_whole(c: &Ctx, fold: &str) {
-    let head = get(c, &format!("picture.head.{fold}")).await;
-    for section in head["sections"].as_array().unwrap() {
-        for part in section["parts"].as_array().unwrap() {
-            get(c, &format!("picture.{}", part.as_str().unwrap())).await;
+        for seq in [seq, seq + 1] {
+            apply(&first, &held, issue(100 + seq), seq).await;
+            assert_eq!(saved_folds(&old).await, ["new", "old"]);
         }
     }
+    assert_eq!(lists(&counted), [""; 0]);
 }
 
+const NEW: &str = "doc.state.picture.head.new";
+const ALL: &str = "doc.state.picture.folds";
+
+/// A picture of `new`, which the writer drops with its next save: of the other folds'
+/// pictures only the furthest stays. The next round has an event more. Gives the next
+/// slot of `new` to be used.
+async fn to_be_dropped(old: &Ctx, new: &Ctx, first: &Projector, second: &Projector) -> String {
+    apply(first, old, issue(101), 1).await;
+    round(second, new).await;
+    let mut far = get(old, "picture.head.old").await;
+    far["through"] = json!(100);
+    far["sections"] = json!([]);
+    let key = "doc.state.picture.head.far";
+    old.hub.doc_create(key, far).await.unwrap();
+    let mut folds = get(old, FOLDS).await;
+    folds["slots"]["far"] = json!(0);
+    let next = folds["slots"]["new"].as_u64().unwrap();
+    overwrite(old, FOLDS, folds).await;
+    // An entry of the index that the writer has not folded.
+    let entry = json!({"message":msg(issue(104), 4).to_json(),"at":"20261231T000000Z"});
+    let index = "doc.state.event.00000000000000000004";
+    old.hub.doc_create(index, entry).await.unwrap();
+    format!("doc.state.picture.new.{next}")
+}
+
+async fn slots_of_new(c: &Ctx) -> Vec<String> {
+    c.hub.doc_keys("doc.state.picture.new.").await.unwrap()
+}
+
+// The writer removes a picture as it is saved, and its last part comes after that.
 #[tokio::test]
-async fn the_writer_removes_no_part_that_a_picture_saved_beside_it_names() {
-    for marked in [true, false] {
-        a_part_is_named_after_the_list(marked).await;
-    }
-}
-
-// The writer lists the parts, then the other names one of them. A build from before
-// the mark writes none.
-async fn a_part_is_named_after_the_list(marked: bool) {
-    let events = async |p: &Projector, c: &Ctx| {
-        apply(p, c, issue(101), 1).await;
-        apply(p, c, issue(102), 2).await;
-    };
-    // What the same reading saves elsewhere: here nothing names it yet.
-    let (_, there, probe, _) = pair();
-    events(&of("old"), &there).await;
-    apply(&of("old"), &there, issue(103), 3).await;
-    // One event further than the save below, so that the writer names other parts.
-    let later = json!({"message":msg(issue(104), 4).to_json(),"at":"20261231T000000Z"});
-    let entry = "doc.state.event.00000000000000000004";
-    there.hub.doc_create(entry, later.clone()).await.unwrap();
-    round(&of("new"), &probe).await;
-    let (bus, old, new, counted) = pair();
-    let first = of("old");
-    events(&first, &old).await;
-    let mut unnamed = 0;
-    for key in there.hub.doc_keys("doc.state.picture.").await.unwrap() {
-        if key != MARK && !key.contains(".head.") && old.hub.doc_get(&key).await.unwrap().is_none()
-        {
-            let part = there.hub.doc_get(&key).await.unwrap().unwrap();
-            old.hub.doc_create(&key, part.value).await.unwrap();
-            unnamed += 1;
+async fn a_part_that_a_dropped_picture_got_later_is_removed() {
+    // The part comes before the writer notes the removal, or after that. And the save
+    // beside it ends as its head is gone, or as an epoch began.
+    for (before, epoch) in [(false, false), (true, false), (true, true)] {
+        let (bus, old, clock) = timed();
+        let (new, counted) = standby(&bus);
+        let writing = rejection::RejectOnce::new(old.hub.clone());
+        let held = Ctx {
+            unit: "state".into(),
+            hub: writing.clone(),
+        };
+        let (first, second) = (of("old"), of("new"));
+        let next = to_be_dropped(&old, &new, &first, &second).await;
+        let write = counted.hold_write(&next);
+        let removal = writing.hold_removal(NEW);
+        let mut beside = Box::pin(round(&second, &new));
+        tokio::select! {
+            _ = &mut beside => panic!("it wrote no part"),
+            () = write.reached.notified() => {}
         }
+        let mut saving = Box::pin(apply(&first, &held, issue(102), 2));
+        tokio::select! {
+            () = &mut saving => panic!("it removed no head"),
+            () = removal.reached.notified() => {}
+        }
+        // It has looked for the slots by then.
+        let noted = writing.hold_write(ALL);
+        removal.open.notify_one();
+        tokio::select! {
+            () = &mut saving => panic!("it noted nothing"),
+            () = noted.reached.notified() => {}
+        }
+        if epoch {
+            let mut writer = get(&old, "event.writer").await;
+            writer["epoch"] = json!("another");
+            overwrite(&old, "event.writer", writer).await;
+        }
+        write.open.notify_one();
+        let found = if before {
+            let found = beside.await;
+            noted.open.notify_one();
+            saving.await;
+            found
+        } else {
+            noted.open.notify_one();
+            saving.await;
+            beside.await
+        };
+        assert_eq!((found.through, found.saved), (4, None));
+        assert!(slots_of_new(&old).await.contains(&next));
+        clock.advance(an_hour());
+        apply(&first, &old, issue(103), 3).await;
+        assert_eq!(slots_of_new(&old).await, [""; 0], "{before} {epoch}");
+        // It was there, so it is looked for once more.
+        assert!(get(&old, FOLDS).await["gone"]["new"].is_i64());
+        clock.advance(an_hour());
+        apply(&first, &old, issue(105), 5).await;
+        assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
+        saved_folds(&old).await;
     }
-    assert!(unnamed > 0);
-    let stray = "doc.state.picture.0";
-    old.hub.doc_create(stray, json!({"text":""})).await.unwrap();
-
-    // The list is made before the first save after a start.
-    let first = of("old");
-    let removing = bus.gate(&format!("get:{stray}"));
-    let ((), ()) = tokio::join!(apply(&first, &old, issue(103), 3), async {
-        removing.reached().await;
-        old.hub.doc_create(entry, later).await.unwrap();
-        counted.refuse((!marked).then_some(MARK));
-        let found = round(&of("new"), &new).await;
-        assert_eq!((found.through, found.saved), (4, marked.then_some(4)));
-        removing.open();
-    });
-    assert_whole(&old, "new").await;
-    assert!(old.hub.doc_get(stray).await.unwrap().is_none());
-    // The next save removes the rest. Without the mark that is the next start's.
-    apply(&first, &old, issue(104), 4).await;
-    assert_whole(&old, "new").await;
-    if !marked {
-        apply(&of("old"), &old, issue(105), 5).await;
-    }
-    assert_eq!(saved_folds(&old).await, ["new", "old"]);
 }
 
-// The writer drops a part, writes it again over the other's use of it and drops it again.
+// A first save with many slots to make goes on for longer than the writer looks for them.
 #[tokio::test]
-async fn a_part_that_an_unmarked_picture_names_outlives_the_writers_own_use_of_it() {
-    let (_, old, new, counted) = pair();
-    let first = of("old");
+async fn a_long_save_of_a_dropped_picture_ends_before_it_is_forgotten() {
+    let (bus, old, clock) = timed();
+    let (new, counted) = standby(&bus);
+    let (first, second) = (of("old"), of("new"));
     apply(&first, &old, issue(101), 1).await;
-    counted.refuse(Some(MARK));
-    round(&of("new"), &new).await;
-    let mut edited = issue(101);
-    edited["body"]["body"] = json!("Another text.");
-    for (event, seq) in [(edited.clone(), 2), (issue(101), 3), (edited, 4)] {
-        apply(&first, &old, event, seq).await;
-        assert_whole(&old, "new").await;
-        assert_whole(&old, "old").await;
+    let answer = counted.hold_answer("doc.state.picture.new.1");
+    let mut beside = Box::pin(round(&second, &new));
+    tokio::select! {
+        _ = &mut beside => panic!("it wrote no part"),
+        () = answer.reached.notified() => {}
     }
+    for seq in 2..=3 {
+        apply(&first, &old, issue(100 + seq), seq).await;
+        assert_eq!(slots_of_new(&old).await, [""; 0]);
+        clock.advance(an_hour());
+    }
+    assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
+    answer.open.notify_one();
+    assert_eq!(beside.await.saved, None);
+    assert_eq!(slots_of_new(&old).await, [""; 0]);
+    assert_eq!(saved_folds(&old).await, ["old"]);
 }
 
+// The writer takes an hour for another fold first. A part is on its way as it then removes
+// the head, and its next save comes at once.
 #[tokio::test]
-async fn a_part_that_the_writer_lost_the_answer_for_stays_for_an_unmarked_picture() {
-    for copies in [false, true] {
-        a_part_with_a_lost_answer_is_used(copies).await;
-    }
-}
-
-// The writer's own write of the part had no answer, so only the part says whose it is.
-// A build from before `copies` it with all that the writer wrote there.
-async fn a_part_with_a_lost_answer_is_used(copies: bool) {
-    let (_, old, new, counted) = pair();
-    let failing = rejection::RejectOnce::new(old.hub.clone());
+async fn the_hour_of_a_dropped_picture_begins_with_its_removal() {
+    let (bus, old, clock) = timed();
+    let (new, counted) = standby(&bus);
+    let writing = rejection::RejectOnce::new(old.hub.clone());
     let held = Ctx {
         unit: "state".into(),
-        hub: failing.clone(),
+        hub: writing.clone(),
     };
-    let first = of("old");
-    apply(&first, &held, issue(101), 1).await;
-    let parts = async || {
-        let keys = old.hub.doc_keys("doc.state.picture.").await.unwrap();
-        BTreeSet::from_iter(keys)
-    };
-    let before = parts().await;
-    failing.fail_part(0, true);
-    apply(&first, &held, issue(102), 2).await;
-    assert!(failing.part_failed());
-    let after = parts().await;
-    let lost = after.difference(&before).next().unwrap();
-    let written = old.hub.doc_get(lost).await.unwrap().unwrap();
+    let (first, second) = (of("old"), of("new"));
+    apply(&first, &old, issue(101), 1).await;
+    let other = "doc.state.picture.head.another";
+    let head = json!({"discarded":true});
+    old.hub.doc_create(other, head).await.unwrap();
+    let mut folds = get(&old, FOLDS).await;
+    folds["slots"]["another"] = json!(0);
+    overwrite(&old, FOLDS, folds).await;
 
-    counted.refuse(Some(MARK));
-    if copies {
-        counted.copy_parts();
+    let answer = counted.hold_answer("doc.state.picture.new.1");
+    let late = "doc.state.picture.new.2";
+    let write = counted.hold_write(late);
+    let mut beside = Box::pin(round(&second, &new));
+    tokio::select! {
+        _ = &mut beside => panic!("it wrote no part"),
+        () = answer.reached.notified() => {}
     }
-    round(&of("new"), &new).await;
-    let head = get(&old, "picture.head.new").await;
-    let part = lost.strip_prefix("doc.state.picture.").unwrap();
-    assert!(head.to_string().contains(part));
-    let used = old.hub.doc_get(lost).await.unwrap().unwrap();
-    assert!(used.revision > written.revision);
-    assert_eq!(used.value == written.value, copies);
-    for seq in 3..=4 {
-        apply(&first, &held, issue(100 + seq), seq).await;
-        assert_whole(&old, "new").await;
-        assert_whole(&old, "old").await;
+    let removal = writing.hold_removal(other);
+    let mut saving = Box::pin(apply(&first, &held, issue(102), 2));
+    tokio::select! {
+        () = &mut saving => panic!("it removed no head"),
+        () = removal.reached.notified() => {}
     }
+    clock.advance(an_hour());
+    // Its head is still there as it looks.
+    answer.open.notify_one();
+    tokio::select! {
+        _ = &mut beside => panic!("it wrote no other part"),
+        () = write.reached.notified() => {}
+    }
+    removal.open.notify_one();
+    saving.await;
+    assert!(old.hub.doc_get(NEW).await.unwrap().is_none());
+    apply(&first, &old, issue(103), 3).await;
+    write.open.notify_one();
+    assert_eq!(beside.await.saved, None);
+    assert!(slots_of_new(&old).await.contains(&late.to_owned()));
+    for seq in 4..=5 {
+        clock.advance(an_hour());
+        apply(&first, &old, issue(100 + seq), seq).await;
+        assert_eq!(slots_of_new(&old).await, [""; 0]);
+    }
+    assert!(get(&old, FOLDS).await["slots"]["new"].is_null());
+    assert_eq!(saved_folds(&old).await, ["old"]);
 }
 
-// Of the other folds' pictures only the furthest stays.
+// The whole save beside the writer comes as that one has read how many slots there are.
 #[tokio::test]
-async fn parts_that_a_dropped_picture_got_after_the_list_are_removed() {
-    for marked in [true, false] {
-        let (bus, old, new, counted) = pair();
-        let (first, second) = (of("old"), of("new"));
-        apply(&first, &old, issue(101), 1).await;
-        round(&second, &new).await;
-        let mut far = get(&old, "picture.head.old").await;
-        far["through"] = json!(100);
-        let key = "doc.state.picture.head.far";
-        old.hub.doc_create(key, far).await.unwrap();
-
-        let listing = bus.gate("keys:doc.state.picture.");
-        let ((), ()) = tokio::join!(apply(&first, &old, issue(102), 2), async {
-            listing.reached().await;
-            counted.refuse((!marked).then_some(MARK));
-            round(&second, &new).await;
-            assert!(usable(&old, "new").await);
-            listing.open();
-        });
-        assert!(
-            old.hub
-                .doc_get("doc.state.picture.head.new")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        apply(&first, &old, issue(103), 3).await;
-        assert_eq!(saved_folds(&old).await, ["far", "old"], "{marked}");
-    }
+async fn slots_that_a_dropped_picture_got_since_they_were_counted_are_removed() {
+    let (_, old, new, _) = pair();
+    let writing = rejection::RejectOnce::new(old.hub.clone());
+    let held = Ctx {
+        unit: "state".into(),
+        hub: writing.clone(),
+    };
+    let (first, second) = (of("old"), of("new"));
+    let next = to_be_dropped(&old, &new, &first, &second).await;
+    let counting = writing.hold_read(NEW);
+    tokio::join!(apply(&first, &held, issue(102), 2), async {
+        counting.reached.notified().await;
+        assert_eq!(round(&second, &new).await.saved, Some(4));
+        assert!(slots_of_new(&old).await.contains(&next));
+        counting.open.notify_one();
+    });
+    assert_eq!(slots_of_new(&old).await, [""; 0]);
+    assert_eq!(saved_folds(&old).await, ["far", "old"]);
 }
 
 /// A writer with `events` in the index, and a reader of `reads` entries a second. All
@@ -652,6 +682,550 @@ async fn the_limit_holds_for_what_a_skip_reads_again() {
         assert_eq!(entries(&counted), [seq]);
         clock.advance(chrono::Duration::seconds(1));
     }
+}
+
+// Wait for the committed index entry, so a subsequent round includes it.
+async fn deliver(bus: &MemoryHub, c: &Ctx, n: u64) -> u64 {
+    let mut event = issue(n);
+    event["env"]["id"] = json!(format!("pair-{n}"));
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&event).unwrap());
+    let key = format!("doc.state.event.{:020}", place.seq);
+    let writes = c.hub.doc_watch(&key).await.unwrap();
+    let committed = writes.try_filter(|d| futures::future::ready(d.value["pending"] != true));
+    futures::pin_mut!(committed);
+    committed.try_next().await.unwrap().unwrap();
+    place.seq
+}
+
+struct Pair {
+    faults: Arc<rejection::RejectOnce>,
+    bus: MemoryHub,
+    clock: ScriptedClock,
+    c: Ctx,
+    first: mpsc::UnboundedSender<()>,
+    old: tokio::task::JoinHandle<anyhow::Result<()>>,
+    original: hgl_ai_kit::Revision,
+    reading: hgl_ai_kit::hub::memory::Gate,
+}
+
+async fn serving(limit: Duration, number: u64) -> Pair {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let (first, stop) = mpsc::unbounded();
+    let faults = rejection::RejectOnce::new(c.hub.clone());
+    let old = tokio::spawn(serve(faults.clone(), of("old"), limit, stop));
+    let seq = deliver(&bus, &c, number).await;
+    let original = writer(&c).await;
+    assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
+    let reading = bus.gate(&format!("get:doc.state.event.{seq:020}"));
+    Pair {
+        faults,
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        original,
+        reading,
+    }
+}
+
+async fn renewals(c: &Ctx, clock: &ScriptedClock, rounds: usize) {
+    let mut leases = c.hub.doc_watch("doc.state.service").await.unwrap();
+    let owner = leases.try_next().await.unwrap().unwrap();
+    for _ in 0..rounds {
+        clock.advance(chrono::Duration::minutes(1));
+        let renewed = leases.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            owner.value["_lease"]["token"],
+            renewed.value["_lease"]["token"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
+    let limit = Duration::minutes(3);
+    let Pair {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        original,
+        reading,
+        ..
+    } = serving(limit, 101).await;
+    let operator = bus.connect("operator");
+    let (second, stop) = mpsc::unbounded();
+    let standby = of("new");
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let new = tokio::spawn(serve(counted.clone(), standby.clone(), limit, stop));
+    reading.reached().await;
+    assert_eq!(
+        bus.stored()
+            .iter()
+            .filter(|s| s.subject == "evt.state.up")
+            .count(),
+        2
+    );
+    let check = standby.checks(&c).await;
+    assert_eq!(check[0].detail, "standby: reading");
+    assert_eq!(check[0].level, hgl_ai_kit::Level::Ok);
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    assert!(asked.value["request"].is_string());
+    // A full lease passes while the reader is behind. The same owner
+    // renews throughout the wait.
+    renewals(&c, &clock, 2).await;
+    assert_eq!(saved::health(&operator).await["level"], "ok");
+    let more = deliver(&bus, &c, 102).await;
+    assert_eq!(writer(&c).await, original);
+
+    let drain = bus.gate("create:doc.state.task.demo.105");
+    let mut held = issue(105);
+    held["env"]["id"] = json!("pair-drain");
+    let pending = bus.inject("evt.forge.issue", serde_json::to_vec(&held).unwrap());
+    drain.reached().await;
+    let claim = bus.gate("put:doc.state.event.writer");
+    reading.open();
+    let ready = tickets.try_next().await.unwrap().unwrap();
+    assert_eq!(ready.value["ready"], asked.value["request"]);
+    let accepted = tickets.try_next().await.unwrap().unwrap();
+    assert_eq!(accepted.value["accepted"], true);
+    let withdrawing = bus.gate("get:doc.state.handoff");
+    second.unbounded_send(()).unwrap();
+    withdrawing.reached().await;
+    withdrawing.open();
+    assert_eq!(standby.checks(&c).await[0].detail, "standby: reading");
+    drain.open();
+    claim.reached().await;
+    old.await.unwrap().unwrap();
+    assert_eq!(get(&c, "picture.head.new").await["through"], more);
+    assert_eq!(saved::health(&operator).await["detail"], "standby: reading");
+    // The writer indexes both up events as well.
+    assert_eq!(entries(&counted), (1..=pending.seq).collect::<Vec<_>>());
+    // Already published when the new consumer opens.
+    let mut tail = issue(103);
+    tail["env"]["id"] = json!("pair-tail");
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&tail).unwrap());
+    claim.open();
+    deliver(&bus, &c, 104).await;
+    assert_ne!(
+        get(&c, &format!("event.{:020}", place.seq)).await["pending"],
+        true
+    );
+    assert_eq!(
+        get(&c, "task.demo.105").await["folded"]["place"],
+        pending.seq
+    );
+    let later = entries(&counted);
+    assert!(later.iter().all(|&place| place > more), "{later:?}");
+    assert_ne!(writer(&c).await, original);
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    assert_eq!(saved::health(&operator).await["level"], "ok");
+    second.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_listener_withdraws_before_the_writer_can_accept() {
+    let limit = Duration::minutes(1);
+    let Pair {
+        bus,
+        c,
+        first,
+        old,
+        reading,
+        original,
+        ..
+    } = serving(limit, 110).await;
+    let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let fail = client.fail_requests();
+    let standby = tokio::spawn(serve(client, of("new"), limit, futures::stream::pending()));
+    reading.reached().await;
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let _asked = tickets.try_next().await.unwrap().unwrap();
+    let ready = bus.gate("put:doc.state.handoff");
+    reading.open();
+    ready.reached().await;
+    let accept = bus.gate("put:doc.state.handoff");
+    ready.open();
+    accept.reached().await;
+    fail.send(()).unwrap();
+    assert!(standby.await.unwrap().is_err());
+    let ticket = get(&c, "handoff").await;
+    assert_eq!(ticket["ready"], ticket["request"]);
+    assert_eq!(ticket["withdrawn"], true);
+    accept.open();
+    deliver(&bus, &c, 111).await;
+    assert_eq!(writer(&c).await, original);
+    drop(first);
+    old.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
+    let limit = Duration::minutes(1);
+    let Pair {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        reading,
+        faults,
+        ..
+    } = serving(limit, 120).await;
+    let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let fail = client.fail_requests();
+    let (stop, stops) = mpsc::unbounded();
+    let mut standby = tokio::spawn(serve(client.clone(), of("new"), limit, stops));
+    reading.reached().await;
+    let release = bus.gate("put:doc.state.service");
+    let handoff = "doc.state.handoff";
+    let mut tickets = c.hub.doc_watch(handoff).await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    assert!(asked.value["request"].is_string());
+    // With the standby still reading, the writer's next update accepts its reply.
+    faults.take_reads();
+    faults.lose_answer(handoff);
+    reading.open();
+    release.reached().await;
+    assert!(faults.take_reads().iter().any(|name| name == handoff));
+    let accepted = get(&c, "handoff").await;
+    assert_eq!(accepted["accepted"], true);
+    let fail_acquire = client.fail_requests();
+    fail.send(()).unwrap();
+    standby_up(&bus, 3).await;
+    stop.unbounded_send(()).unwrap();
+    assert_eq!(get(&c, "handoff").await, accepted);
+    let claim = bus.gate("put:doc.state.event.writer");
+    let acquire = bus.gate("put:doc.state.service");
+    release.open();
+    old.await.unwrap().unwrap();
+    acquire.reached().await;
+    let fail_claim = client.fail_requests();
+    fail_acquire.send(()).unwrap();
+    standby_up(&bus, 4).await;
+    stop.unbounded_send(()).unwrap();
+    acquire.open();
+    claim.reached().await;
+    fail_claim.send(()).unwrap();
+    standby_up(&bus, 5).await;
+    renewals(&c, &clock, 1).await;
+    stop.unbounded_send(()).unwrap();
+    claim.open();
+    tokio::select! {
+        ended = &mut standby => panic!("standby stop retired the new writer: {ended:?}"),
+        _ = deliver(&bus, &c, 121) => {}
+    }
+    assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    stop.unbounded_send(()).unwrap();
+    standby.await.unwrap().unwrap();
+}
+
+async fn standby_up(bus: &MemoryHub, count: usize) {
+    bus.until(|hub| {
+        hub.stored()
+            .iter()
+            .filter(|s| s.subject == "evt.state.up")
+            .count()
+            == count
+    })
+    .await;
+    assert_eq!(
+        saved::health(&bus.connect("operator")).await["detail"],
+        "standby: reading"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
+    let limit = Duration::seconds(10);
+    let Pair {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        original,
+        reading,
+        ..
+    } = serving(limit, 201).await;
+    let (second, stop) = mpsc::unbounded();
+    let new = tokio::spawn(serve(
+        Arc::new(bus.connect("state")),
+        of("dead"),
+        limit,
+        stop,
+    ));
+    reading.reached().await;
+    second.unbounded_send(()).unwrap();
+    new.await.unwrap().unwrap();
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    clock.advance(limit);
+    // Even a reply arriving at the deadline cannot retire the writer.
+    let mut late = asked.value.clone();
+    late["withdrawn"] = json!(false);
+    late["ready"] = late["request"].clone();
+    c.hub
+        .doc_update("doc.state.handoff", late, asked.revision)
+        .await
+        .unwrap();
+    let _late = tickets.try_next().await.unwrap().unwrap();
+    // A second challenge proves the first wait ended and its answer expired.
+    first.unbounded_send(()).unwrap();
+    let again = tickets.try_next().await.unwrap().unwrap();
+    assert_ne!(asked.value["request"], again.value["request"]);
+    clock.advance(limit);
+    deliver(&bus, &c, 202).await;
+    assert_eq!(writer(&c).await, original);
+    assert_eq!(saved::health(&bus.connect("operator")).await["level"], "ok");
+    drop(first);
+    old.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn takeover_publishes_an_unrelated_change_after_a_late_link() {
+    let (_, c) = context();
+    let old = of("old");
+    let new = of("new");
+    apply(&old, &c, issue(301), 1).await;
+    let key = "task.demo.301";
+    let expected = get(&c, key).await;
+    let mut different = expected.clone();
+    different["priority"] = json!("old fold");
+    overwrite(&c, key, different.clone()).await;
+    let mut review = example("evt.forge.review.v1", "changes-with-text");
+    let mut link = example("evt.forge.pr.v1", "opened");
+    for event in [&mut review, &mut link] {
+        event["env"]["about"] = json!({"repo":"demo","pr":18,"head":"a".repeat(40)});
+    }
+    link["env"]["about"]["issue"] = json!(302);
+    apply(&old, &c, review, 2).await;
+    assert_eq!(round(&new, &c).await, read(2, 2));
+    apply(&old, &c, link, 3).await;
+    assert_eq!(round(&new, &c).await, read(3, 1));
+    assert_eq!(get(&c, key).await, different);
+    let running = hgl_ai_state::start_with(c.hub.clone(), new).await.unwrap();
+    assert_eq!(get(&c, key).await, expected);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_tail_is_measured_after_the_read() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let limit = Duration::minutes(1);
+    let lease = hgl_ai_kit::lock_acquire(c.hub.clone(), "doc.state.service", "writer", limit)
+        .await
+        .unwrap();
+    let old = of("old");
+    apply(&old, &c, issue(401), 1).await;
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    // Catch-up must use the same rules snapshot as the paced round.
+    use hgl_ai_kit::Hub;
+    bus.connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            json!({"state":{"beside_reads_per_second":1}}),
+        )
+        .await
+        .unwrap();
+    let new = Projector::configured(Shown::default(), BesideReads::default());
+    let (stop, stops) = mpsc::unbounded();
+    let mut standby = Box::pin(serve(counted.clone(), new, limit, stops));
+    assert!(futures::poll!(&mut standby).is_pending());
+    assert_eq!(entries(&counted), [1]);
+    apply(&old, &c, issue(402), 2).await;
+    let mut ticket = get(&c, "handoff").await;
+    ticket["request"] = json!("catch-up");
+    overwrite(&c, "handoff", ticket).await;
+    let held = bus.gate("get:doc.state.event.00000000000000000002");
+    clock.advance(Duration::seconds(1));
+    assert!(futures::poll!(&mut standby).is_pending());
+    held.reached().await;
+    apply(&old, &c, issue(403), 3).await;
+    apply(&old, &c, issue(404), 4).await;
+    // The folded prefix ends inside the part. Place 2 is also in the index.
+    let rows =
+        crate::past::move_in(c.hub.as_ref(), &[], std::slice::from_ref(&(1..=3)), &[2]).await;
+    let part = rows[0].key();
+    assert_eq!(entries(&counted), [2]);
+    held.open();
+    assert!(futures::poll!(&mut standby).is_pending());
+    assert!(!counted.take_reads().contains(&part));
+    clock.advance(Duration::seconds(1));
+    assert!(futures::poll!(&mut standby).is_pending());
+    assert!(counted.take_reads().contains(&part));
+    assert!(get(&c, "handoff").await["ready"].is_null());
+    for _ in 0..2 {
+        clock.advance(Duration::seconds(1));
+        assert!(futures::poll!(&mut standby).is_pending());
+    }
+    assert_eq!(entries(&counted), [4]);
+    assert_eq!(get(&c, "handoff").await["ready"], "catch-up");
+    stop.unbounded_send(()).unwrap();
+    standby.await.unwrap();
+    assert_eq!(get(&c, "handoff").await["withdrawn"], true);
+    lease.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_listener_renews_and_cannot_activate_after_expiry() {
+    let (bus, clock) = MemoryHub::scripted();
+    let client = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let held = client.hold_consumer("state");
+    let mut owner = Box::pin(serve(
+        client.clone(),
+        of("old"),
+        Duration::minutes(3),
+        futures::stream::pending(),
+    ));
+    assert!(futures::poll!(&mut owner).is_pending());
+    held.reached.notified().await;
+    let before = hgl_ai_kit::lock_get(client.as_ref(), "doc.state.service")
+        .await
+        .unwrap()
+        .unwrap();
+    clock.advance(Duration::minutes(1));
+    assert!(futures::poll!(&mut owner).is_pending());
+    let after = hgl_ai_kit::lock_get(client.as_ref(), "doc.state.service")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.token, after.token);
+    assert_eq!(after.until, before.until + Duration::minutes(1));
+    clock.advance(Duration::minutes(2));
+    let replacement = hgl_ai_kit::lock_acquire(
+        client.clone(),
+        "doc.state.service",
+        "new",
+        Duration::minutes(2),
+    )
+    .await
+    .unwrap();
+    held.open.notify_one();
+    assert!(owner.await.is_err());
+    assert!(!client.take_reads().contains(&"consume:state".to_owned()));
+    assert!(bus.stored().is_empty());
+    assert!(
+        !bus.writes()
+            .iter()
+            .any(|w| w.name == "doc.state.event.writer")
+    );
+    replacement.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cold_stop_cancels_replay_before_up() {
+    let (bus, c) = context();
+    apply(&of("old"), &c, issue(501), 1).await;
+    let held = bus.gate("get:doc.state.event.00000000000000000001");
+    let (stop, stops) = mpsc::unbounded();
+    let owner = tokio::spawn(serve(c.hub.clone(), of("new"), Duration::minutes(1), stops));
+    held.reached().await;
+    stop.unbounded_send(()).unwrap();
+    owner.await.unwrap().unwrap();
+    assert!(bus.stored().iter().all(|s| s.subject != "evt.state.up"));
+    assert!(
+        hgl_ai_kit::lock_get(c.hub.as_ref(), "doc.state.service")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn lease_loss_during_drain_returns_a_blocked_delivery() {
+    use futures::StreamExt;
+    use hgl_ai_kit::Hub;
+    let (bus, clock) = MemoryHub::scripted();
+    let client = Arc::new(bus.connect("state"));
+    let weak = Arc::downgrade(&client);
+    let (stop, stops) = mpsc::unbounded();
+    let mut owner = Box::pin(serve(client, of("old"), Duration::minutes(1), stops));
+    assert!(futures::poll!(&mut owner).is_pending());
+    let held = bus.gate("create:doc.state.task.demo.601");
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&issue(601)).unwrap());
+    held.reached().await;
+    clock.advance(Duration::seconds(59));
+    stop.unbounded_send(()).unwrap();
+    assert!(futures::poll!(&mut owner).is_pending());
+    // Renewal is due first, independent of the host's drain setting.
+    bus.cut("doc.state.service", 0);
+    clock.advance(Duration::seconds(1));
+    assert!(owner.await.is_err());
+    assert!(
+        weak.upgrade().is_none(),
+        "runner still holds its connection"
+    );
+    held.open();
+    let mut events = bus
+        .connect("state")
+        .consume("state", &["evt.forge.issue".into()])
+        .await
+        .unwrap();
+    let again = events.next().await.unwrap().unwrap();
+    assert_eq!(again.place(), &place);
+}
+
+#[tokio::test]
+async fn a_warm_claim_publishes_the_standbys_host_version() {
+    let (_bus, c) = context();
+    apply(&of("old"), &c, example("evt.bridge.host.v1", "host"), 1).await;
+    let before = get(&c, "host.host-a").await;
+    let standby = Projector::stating_hosts(HostVersion::V2);
+    round(&standby, &c).await;
+    assert_eq!(get(&c, "host.host-a").await, before);
+    let running = hgl_ai_state::start_with(c.hub.clone(), standby)
+        .await
+        .unwrap();
+    let after = get(&c, "host.host-a").await;
+    assert_eq!(
+        after["trees"],
+        example("doc.state.host.v2", "from-bridge-host")["trees"]
+    );
+    assert_ne!(after["trees"], before["trees"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_warm_claim_removes_the_timeline_that_expired_beside_the_writer() {
+    use hgl_ai_kit::Hub;
+    let (bus, c) = context();
+    let key = "doc.state.timeline.hgl-ai.2385";
+    apply(&of("old"), &c, example("evt.forge.issue.v1", "closed"), 1).await;
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let standby = of("new");
+    assert_eq!(round(&standby, &c).await, read(1, 1));
+    assert!(c.hub.doc_get(key).await.unwrap().is_some());
+    let running = hgl_ai_state::start_with(c.hub.clone(), standby)
+        .await
+        .unwrap();
+    assert!(c.hub.doc_get(key).await.unwrap().is_none());
+    running.stop().await.unwrap();
 }
 
 #[tokio::test]

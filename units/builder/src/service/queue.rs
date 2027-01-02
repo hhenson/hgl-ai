@@ -62,6 +62,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn main_waits_behind_later_ready_and_gate() {
+        let places = Places::new(1);
+        let main = places
+            .build(
+                1,
+                &json!({"id":"main","repo":"demo","purpose":"main","unit":"repository"}),
+            )
+            .unwrap();
+        let ready = places
+            .build(
+                2,
+                &json!({"id":"ready","repo":"demo","purpose":"ready","issue":1}),
+            )
+            .unwrap();
+        let gate = places.build(3, &gate("demo", 2)).unwrap();
+        assert!(main.take().is_none());
+        drop(gate.take().unwrap());
+        assert!(main.take().is_none());
+        drop(ready.take().unwrap());
+        assert!(main.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn gates_keep_arrival_order_within_one_repo_and_pass_ordinary_builds() {
         let places = Places::new(2);
         let ordinary = json!({"id":"ordinary", "repo":"b", "purpose":"ready", "issue":1});
@@ -840,7 +863,7 @@ impl Places {
         ))
     }
 
-    #[cfg(test)]
+    /// Wait for the checkout and a place for `r`, which has no record on the hub.
     pub(super) async fn for_build(
         &self,
         r: &Value,
@@ -856,6 +879,11 @@ impl Places {
                 .expect("gate has its checkout")
                 .offer = Some(offer);
         });
+    }
+
+    /// Wake whoever shows the line or waits in it.
+    pub(super) fn look_again(&self) {
+        self.0.send_modify(|_| {});
     }
 
     /// Hold the checkout independently of the slot until synchronous work has returned.
@@ -1271,6 +1299,20 @@ impl Worker {
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
+    /// End the build of an author that has waited for a place too long. `false`: it has not.
+    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+        let Some(waited) = self.waited_out(h, &row.doc.value) else {
+            return Ok(false);
+        };
+        self.settle(h, row).await?;
+        let r = &mut row.doc.value;
+        waits_no_more(r);
+        let reason = authors::no_place(&self.lane.cfg.host, waited);
+        authors::answer(h, r, &reason);
+        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+        Ok(true)
+    }
+
     /// Take the checkout and a place for the queued build `d`, with its number `asked`.
     pub(super) async fn claim_as(
         &self,
@@ -1301,12 +1343,19 @@ impl Worker {
         }
         let turn = turn(&d.value);
         let mut peer_turn = None;
+        let _author = self.author_waits(&d.value);
+        // The record changes below, and neither who asked nor when does.
+        let asked_for = d.value.clone();
         let mut row = Row::of(d);
         // Before the first look at `starts_none`: see `Worker::claimed`.
         let _claiming = handover::Claiming::new(self);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
             if self.starts_none() {
+                return Ok(None);
+            }
+            // Before a free place is looked for: it may have waited while no builder ran.
+            if self.end_without_place(h, &mut row).await? {
                 return Ok(None);
             }
             if let Some(gate) = h.doc_get(&control).await? {
@@ -1321,6 +1370,7 @@ impl Worker {
                                 tokio::select! {
                                     _=stop.notified()=>return Ok(()),
                                     ()=self.slots.closed()=>return Ok(()),
+                                    ()=self.waits_out(h,&asked_for)=>return Ok(()),
                                     row=updates.next()=>{
                                         if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
@@ -1344,6 +1394,7 @@ impl Worker {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
                         () = self.slots.closed() => Ok(()),
+                        () = self.waits_out(h, &asked_for) => Ok(()),
                     }
                 };
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
@@ -1356,12 +1407,25 @@ impl Worker {
                 &mut row,
                 asked,
                 cancel,
-                self.none_starts(),
+                async {
+                    tokio::select! {
+                        () = self.none_starts() => {}
+                        () = self.waits_out(h, &asked_for) => {}
+                    }
+                },
                 peer_turn.take(),
             );
             let Some((tree, slot)) = taken.await? else {
-                return Ok(None);
+                if self.starts_none() {
+                    return Ok(None);
+                }
+                continue;
             };
+            // A place can come free in the moment that the deadline is due, which goes first.
+            if self.waited_out(h, &asked_for).is_some() {
+                drop((tree, slot));
+                continue;
+            }
             deadline::start(h);
             if self.starts_none() {
                 return Ok(None);
@@ -1390,7 +1454,7 @@ impl Worker {
                     .remove("starting_unit");
                 match decision {
                     landing::UnitTurn::Superseded(by) => {
-                        let reason = format!("newer landing in build {by}");
+                        let reason = landing::replaced_reason(&by);
                         waits_no_more(&mut row.doc.value);
                         row.doc.value["superseded_by"] = by.into();
                         drop((tree, slot));
@@ -1443,7 +1507,7 @@ impl Worker {
             }
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();
-            deadline::progress(h, &mut row.doc.value, "prepare");
+            deadline::progress(h, &mut row.doc.value, deadline::CHECKOUT);
             self.save(h, row.doc).await?;
             let control = h.doc_get(&control).await?;
             let active = control.is_none_or(|v| v.value["state"] == "active");

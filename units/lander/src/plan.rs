@@ -418,84 +418,78 @@ impl Gate<'_> {
         let shared = train.is_some() || self.change.is_some_and(Change::is_train);
         // A replacement builder can state the same build ID. An older statement
         // that disagrees with the durable record must not hide the current one.
-        let pairs = self
-            .events("tester", "evt.tester.verdict")
-            .rev()
-            .flat_map(|verdict| {
-                self.events("builder", "evt.builder.built")
-                    .rev()
-                    .filter(move |built| built.body["id"] == verdict.body["build"])
-                    // The other pairs and tips of a train are no refused work of this one.
-                    .filter(move |built| {
-                        let b = &built.body;
-                        !shared
-                            || (b["unit"] == self.unit
-                                && b["head"] == self.ask.head
-                                && stated(b) == platform)
-                    })
-                    .map(move |built| (built, verdict))
-            });
-        for (built, verdict) in pairs {
-            let id = built.body["id"].as_str().unwrap_or_default().to_owned();
-            refused.newest.get_or_insert_with(|| id.clone());
-            // The builder alone can name the recipe it holds from main. Its
-            // statement and its record have to agree on it.
-            let Some(build_recipe) = built.body["recipe_rev"].as_u64() else {
-                refused
-                    .reasons
-                    .entry(id)
-                    .or_insert_with(|| "its build names no recipe".into());
-                continue;
-            };
-            let on = built.body["base_sha"].as_str().unwrap_or_default();
-            let base = self.earlier_main(on).await;
-            let (main, tree) = match &base {
-                Some(base) => (&base.main, &base.tree),
-                None => (&self.staged.main, &self.staged.tree),
-            };
-            // Without its tree it cannot be told what an earlier one was built from.
-            if base.is_some() && built.body["tree"] != *tree {
-                refused
-                    .reasons
-                    .entry(id)
-                    .or_insert_with(|| "its build states another tree".into());
-                continue;
-            }
-            let packed = BTreeMap::new();
-            let want = Want {
-                target: self.target(main),
-                unit: self.unit,
-                platform,
-                tree,
-                build_recipe,
-                test_recipe: self.test_recipe,
-                packed: &packed,
-                change: self.change,
-            };
-            let judged = match train {
-                Some(jobs) => want.train_verdict(hub, built, verdict, jobs).await,
-                None => want.verdict_state(hub, built, verdict).await,
-            };
-            match judged {
-                Ok(pass) => {
-                    return Ok(Ok((
-                        Work {
-                            build: built.place.seq,
-                            verdict: verdict.place.seq,
-                            build_recipe,
-                            test_recipe: self.test_recipe,
-                            packed,
-                            base,
-                        },
-                        pass,
-                    )));
+        for verdict in self.events("tester", "evt.tester.verdict").rev() {
+            for built in self.events("builder", "evt.builder.built").rev() {
+                let b = &built.body;
+                if b["id"] != verdict.body["build"]
+                    || (shared
+                        && (b["unit"] != self.unit
+                            || b["head"] != self.ask.head
+                            || stated(b) != platform))
+                {
+                    continue;
                 }
-                // Unread is not refuted: the next look reads it again.
-                Err(e) if e.is::<HubError>() => {
-                    return Err(e.context("a pass of this gate is unread"));
+                let id = built.body["id"].as_str().unwrap_or_default().to_owned();
+                refused.newest.get_or_insert_with(|| id.clone());
+                // The builder alone can name the recipe it holds from main. Its
+                // statement and its record have to agree on it.
+                let Some(build_recipe) = built.body["recipe_rev"].as_u64() else {
+                    refused
+                        .reasons
+                        .entry(id)
+                        .or_insert_with(|| "its build names no recipe".into());
+                    continue;
+                };
+                let on = built.body["base_sha"].as_str().unwrap_or_default();
+                let base = self.earlier_main(on).await;
+                let (main, tree) = match &base {
+                    Some(base) => (&base.main, &base.tree),
+                    None => (&self.staged.main, &self.staged.tree),
+                };
+                // Without its tree it cannot be told what an earlier one was built from.
+                if base.is_some() && built.body["tree"] != *tree {
+                    refused
+                        .reasons
+                        .entry(id)
+                        .or_insert_with(|| "its build states another tree".into());
+                    continue;
                 }
-                Err(e) => {
-                    refused.reasons.entry(id).or_insert_with(|| e.to_string());
+                let packed = BTreeMap::new();
+                let want = Want {
+                    target: self.target(main),
+                    unit: self.unit,
+                    platform,
+                    tree,
+                    build_recipe,
+                    test_recipe: self.test_recipe,
+                    packed: &packed,
+                    change: self.change,
+                };
+                let judged = match train {
+                    Some(jobs) => want.train_verdict(hub, built, verdict, jobs).await,
+                    None => want.verdict_state(hub, built, verdict).await,
+                };
+                match judged {
+                    Ok(pass) => {
+                        return Ok(Ok((
+                            Work {
+                                build: built.place.seq,
+                                verdict: verdict.place.seq,
+                                build_recipe,
+                                test_recipe: self.test_recipe,
+                                packed,
+                                base,
+                            },
+                            pass,
+                        )));
+                    }
+                    // Unread is not refuted: the next look reads it again.
+                    Err(e) if e.is::<HubError>() => {
+                        return Err(e.context("a pass of this gate is unread"));
+                    }
+                    Err(e) => {
+                        refused.reasons.entry(id).or_insert_with(|| e.to_string());
+                    }
                 }
             }
         }

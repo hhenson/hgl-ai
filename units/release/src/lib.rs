@@ -8,15 +8,19 @@
 //! (hgl-ai#4359). Once a release may go out it tags the cut, makes the release page where the list
 //! has one, and waits for the workflows that publish (hgl-ai#4355). Then it checks what came out,
 //! merges the tap's pull request, tags the forge and says that the release is out (hgl-ai#4356).
+//! [`hosted`] is what the workflow on GitHub does (hgl-ai#8210).
 pub mod ask;
 pub mod assets;
 pub mod command;
 pub mod cut;
+mod doc;
 pub mod figures;
 pub mod forge;
 pub mod formula;
 pub mod git;
 pub mod github;
+mod heard;
+pub mod hosted;
 pub mod installed;
 pub mod intake;
 pub mod issue;

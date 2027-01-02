@@ -10,9 +10,10 @@ use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{published::Compared, run::Run, sources::wrong};
+use crate::{doc, heard::Said, list::Entry, published::Compared, run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
+pub(crate) const REHEARSAL: &str = "rehearsal";
 const ISSUES_PREFIX: &str = "doc.release.issues.";
 
 /// Persistent per-repository history of issues seen with `release-blocker`, `bug`, or a P1
@@ -25,6 +26,28 @@ pub struct IssueHistory {
     pub bugs: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub p1: BTreeSet<u64>,
+}
+
+impl IssueHistory {
+    /// Take the labels and the title that an event of the forge names.
+    pub fn take(&mut self, said: &Said) {
+        let set = |of: &mut BTreeSet<u64>, is: bool| match is {
+            true => of.insert(said.number),
+            false => of.remove(&said.number),
+        };
+        match said.kind.as_str() {
+            "issue-labelled" => {
+                set(&mut self.blockers, said.blocker);
+                set(&mut self.bugs, said.bug);
+            }
+            "issue-edited" | "issue-opened" => {
+                if let Some(p1) = said.p1 {
+                    set(&mut self.p1, p1);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The per-repository issue history as read, for its next write.
@@ -324,6 +347,16 @@ pub struct Note {
 }
 
 impl Waits {
+    /// Whether the dry run of each workflow that the list names now passed on the tag itself. The
+    /// one on the branch is in `rehearsal`, and the run's document has one step for both.
+    pub fn is_rehearsed_on_tag(&self, r: &Entry) -> bool {
+        let passed = |name: &str| {
+            let mut own = self.awaited.iter().filter(|f| f.step == REHEARSAL);
+            own.any(|f| f.workflow == name && f.passed)
+        };
+        r.how.workflows().into_iter().all(passed)
+    }
+
     /// Take up another cut. The issues that are open stay asked for, and what a person has to
     /// put right stays until a look finds it gone.
     pub fn take_up(&mut self, cut: &str, now: &str) {
@@ -372,14 +405,13 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
 
 /// Take away a document that cannot be read, before a new run. It is of one that is over.
 pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
-    let key = key(repo)?;
-    if let Some(doc) = hub.doc_get(&key).await?
-        && serde_json::from_value::<Waits>(doc.value).is_err()
-    {
-        tracing::warn!(%key, "it cannot be read, and is taken away");
-        hub.doc_delete(&key, doc.revision).await?;
-    }
-    Ok(())
+    doc::clear_unread::<Waits>(hub, &key(repo)?).await
+}
+
+/// Where the document of the waits is now, whatever it says: another one after each write.
+pub async fn revision(hub: &dyn Hub, repo: &str) -> Result<Option<Revision>> {
+    let doc = hub.doc_get(&key(repo)?).await?;
+    Ok(doc.map(|doc| doc.revision))
 }
 
 impl Held {

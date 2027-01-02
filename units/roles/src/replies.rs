@@ -140,12 +140,19 @@ fn check_in(
     // In the later versions of a report no helper speaks: the bridge says that none came,
     // or the coordinator that none starts.
     let no_helper = kind == "note.report" && (env["v"] == 2 || env["v"] == 3);
-    ensure!(no_helper || env["v"] == 1, "a reply of an unknown version");
+    // Version 2 of a result says that there is none, and why.
+    let no_result = service(kind).is_some() && env["v"] == 2;
+    ensure!(
+        no_helper || no_result || env["v"] == 1,
+        "a reply of an unknown version"
+    );
     ensure!(
         asked.is_none_or(|a| a.as_array().is_some_and(|ids| ids.contains(id))),
         "the handoff does not list the ask that the reply answers"
     );
     match (matched, kind) {
+        (MatchKind::Build, _) if no_result => not_run(seat, wait, body, kind == "note.test"),
+        (_, _) if no_result => bail!("only a wait for a build ends without a result"),
         (MatchKind::Build, "note.build" | "note.test") => built(wait, body, kind == "note.test"),
         (MatchKind::Test, "note.test") => {
             ensure!(body["kind"] == "custom", "a direct test has a custom reply");
@@ -202,10 +209,45 @@ fn built(wait: &Value, body: &Value, tested: bool) -> Result<()> {
     scope(wait, body)
 }
 
+/// The word that an implementor's own build, or the tests planned with it, did not run
+/// (note.build.v2, note.test.v2, hgl-ai#7373). It is no pass and no failure.
+fn not_run(seat: &Value, wait: &Value, body: &Value, tested: bool) -> Result<()> {
+    ensure!(
+        seat["kind"] == "worker" && seat["role"] == "impl",
+        "only an implementor is told that its build did not run"
+    );
+    ensure!(
+        wait["purpose"] == "iterate" && body["purpose"] == "iterate",
+        "a build that did not run ends no wait but that for an author's own build"
+    );
+    ensure!(
+        wait["head"].is_string() && wait["ref"].is_string(),
+        "the build ask has no head or build: end the wait and ask again"
+    );
+    ensure!(
+        wait["ref"] == body[if tested { "build" } else { "id" }],
+        "the build no longer answers this ask"
+    );
+    ensure!(
+        body["status"] == "not-run" && (!tested || body["kind"] == "custom"),
+        "the word is not of a build or named tests that did not run"
+    );
+    ensure!(
+        body["reason"].as_str().is_some_and(|why| !why.is_empty()),
+        "the word does not say why nothing ran"
+    );
+    same_work(wait, body, true)
+}
+
 /// The result is of what was asked for. Only a pass must state its head.
 fn scope(wait: &Value, body: &Value) -> Result<()> {
     let pass = body["status"] == "pass";
     ensure!(pass || body["status"] == "fail", "a reply without a result");
+    same_work(wait, body, pass)
+}
+
+/// The platform, head and purpose are those of the ask. `headed`: the head must be stated.
+fn same_work(wait: &Value, body: &Value, headed: bool) -> Result<()> {
     if let Some(pairs) = wait.get("ready_alternatives") {
         let same = |pair: &Value| {
             ["platform", "arch"]
@@ -231,7 +273,7 @@ fn scope(wait: &Value, body: &Value) -> Result<()> {
             );
         }
     }
-    for (key, stated) in [("head", pass), ("purpose", false)] {
+    for (key, stated) in [("head", headed), ("purpose", false)] {
         let (want, got) = (wait.get(key), body.get(key));
         ensure!(
             want.is_none() || got == want || (got.is_none() && !stated),
@@ -409,18 +451,88 @@ mod tests {
     fn every_matched_example_ends_its_wait_and_every_refused_one_does_not() {
         let dir = "roles/cmd.roles.turn.v3.examples/ok/";
         let mut seen = [0, 0];
+        let mut not_run = 0;
         let names = crate::inputs::CONTRACTS.keys();
         for name in names.filter_map(|name| name.strip_prefix(dir)?.strip_suffix(".json")) {
             let refused = name.starts_with("refused-");
-            if !refused && !name.starts_with("matched-") {
+            let unrun = name.starts_with("not-run-");
+            if !refused && !unrun && !name.starts_with("matched-") {
                 continue;
             }
+            not_run += usize::from(unrun);
             let (seat, asked, note, wait) = request(name);
             let got = check(&seat, Some(&asked), &note, Some(&wait));
             assert_eq!(got.is_err(), refused, "{name}: {got:?}");
             seen[usize::from(refused)] += 1;
         }
         assert!(seen[0] >= 10 && seen[1] >= 10, "{seen:?}");
+        assert!(not_run >= 2, "{not_run}");
+    }
+
+    /// hgl-ai#8307: the word that the author's own build, or its tests, did not run.
+    #[test]
+    fn a_build_that_did_not_run_ends_the_wait_of_its_author_alone() {
+        for (name, work) in [
+            ("not-run-iterate-build", "id"),
+            ("not-run-iterate-tests", "build"),
+        ] {
+            let (seat, asked, note, wait) = request(name);
+            let ok = |seat: &Value, note: &Value, wait: &Value| {
+                check(seat, Some(&asked), note, Some(wait)).is_ok()
+            };
+            assert!(ok(&seat, &note, &wait), "{name}");
+            assert!(!ready(&note, Some(&wait)), "{name}");
+            let mut planned = note.clone();
+            planned["body"]["test"] = json!({"steps":["unit"]});
+            assert!(ok(&seat, &planned, &wait), "{name}");
+            for (part, key, value) in [
+                ("env", "v", json!(1)),
+                ("env", "v", json!(3)),
+                ("env", "sender", json!("coordinator")),
+                (
+                    "env",
+                    "about",
+                    json!({"repo":"demo","issue":7,"ask":"another"}),
+                ),
+                ("body", work, json!("20261220-020100-ab9999")),
+                ("body", "status", json!("pass")),
+                ("body", "status", json!("fail")),
+                ("body", "status", json!("stopped")),
+                ("body", "reason", Value::Null),
+                ("body", "reason", json!("")),
+                ("body", "purpose", json!("ready")),
+                ("body", "purpose", Value::Null),
+                ("body", "head", json!("a".repeat(40))),
+                ("body", "head", Value::Null),
+                ("body", "platform", json!("macos")),
+                ("body", "arch", json!("aarch64")),
+            ] {
+                let mut bad = note.clone();
+                bad[part][key] = value;
+                assert!(!ok(&seat, &bad, &wait), "{name}: {part}.{key}");
+            }
+            for (key, value) in [
+                ("kind", json!("test")),
+                ("kind", json!("debug")),
+                ("purpose", json!("ready")),
+                ("purpose", json!("custom")),
+                ("ref", json!("20261220-020100-ab9999")),
+                ("head", Value::Null),
+            ] {
+                let mut other = wait.clone();
+                other[key] = value;
+                assert!(!ok(&seat, &note, &other), "{name}: {key}");
+            }
+            // Another role that asked for a build goes on waiting.
+            let mut other = seat.clone();
+            other["role"] = json!("debugger");
+            let mut to_other = note.clone();
+            to_other["env"]["to_parts"] = other.clone();
+            assert!(!ok(&other, &to_other, &wait), "{name}");
+        }
+        let (seat, asked, mut note, wait) = request("not-run-iterate-tests");
+        note["body"]["kind"] = json!("release");
+        assert!(check(&seat, Some(&asked), &note, Some(&wait)).is_err());
     }
 
     #[test]
@@ -479,7 +591,7 @@ mod tests {
             word["body"][work] = wait["ref"].clone();
             item["note"] = word.clone();
             let job = crate::job::Job::parse(&turn).unwrap();
-            assert!(job.waits().is_empty() && !job.takes_main(), "{name}");
+            assert!(job.waits().is_empty() && !job.takes_main(""), "{name}");
 
             let seat = turn["seat"].clone();
             let ok = |note: &Value, wait: &Value| check(&seat, None, note, Some(wait)).is_ok();
@@ -536,7 +648,7 @@ mod tests {
             // The handoff lists the ask, and the turn that goes on waits for it no longer.
             let job = crate::job::Job::parse(&turn).unwrap();
             assert_eq!(job.asked(), [wait["id"].clone()], "{name}");
-            assert!(job.waits().is_empty() && !job.takes_main(), "{name}");
+            assert!(job.waits().is_empty() && !job.takes_main(""), "{name}");
 
             let seat = turn["seat"].clone();
             let ok = |note: &Value, wait: &Value| check(&seat, None, note, Some(wait)).is_ok();

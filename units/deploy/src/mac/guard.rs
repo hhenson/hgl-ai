@@ -59,6 +59,7 @@ fn guard(marker: &Path) -> Result<u8> {
         service: false,
         host_file: PathBuf::new(),
         live: Default::default(),
+        system: crate::local::host(),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

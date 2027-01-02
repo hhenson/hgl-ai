@@ -13,7 +13,7 @@ const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 impl Fixture {
     /// Main and the branch with these files in common, and the branch pushed. The task
     /// starts there.
-    fn shared(&self, files: &[(&str, &str)]) {
+    pub fn shared(&self, files: &[(&str, &str)]) {
         self.commit_files(files);
         fs::write(self.root.join("task-main"), self.head()).unwrap();
         self.at(&["push", "-q", "origin", "HEAD:main", "q12-fix"]);
@@ -27,12 +27,12 @@ impl Fixture {
         self.at(&["add", "--all"]);
         self.at(&["commit", "-qm", "change"]);
     }
-    fn at(&self, args: &[&str]) -> String {
+    pub fn at(&self, args: &[&str]) -> String {
         self.git.run(&self.src, args).unwrap()
     }
     /// Another author's change on origin's main, which the checkout's clone has not seen.
     /// Returns main.
-    fn land(&self, files: &[(&str, &str)]) -> String {
+    pub fn land(&self, files: &[(&str, &str)]) -> String {
         let other = self.root.join("other");
         if !other.exists() {
             let clone = ["clone", "-q", "forge.git", "other"];
@@ -166,6 +166,36 @@ fn a_send_back_and_a_failed_ready_build_take_main_and_no_other_turn_does() {
         assert_eq!(f.rev("HEAD^2") == Some(main), takes, "{n}");
     }
     assert_eq!(f.merges(), 2);
+}
+
+/// hgl-ai#7324: a Ready refused as `moved` is of a head that the branch has left.
+#[test]
+fn a_send_back_of_an_earlier_head_takes_main_only_with_a_new_ready() {
+    let f = Fixture::new();
+    f.shared(&[("theirs", "0\n")]);
+    let mut late = findings();
+    late["notes"][0]["note"]["env"]["about"]["head"] = json!(f.head());
+    f.commit_files(&[("ours", "ours\n")]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let main = f.land(&[("theirs", "1\n")]);
+    let before = f.head();
+
+    f.model("");
+    let r = f.turn(&late);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!((f.head(), f.merges()), (before, 0));
+
+    // The worker still has the old file: main comes in after it, for the build alone.
+    f.model(&format!("cp theirs ../../../seen; {READY}"));
+    late["turn_id"] = LATER.into();
+    let r = f.turn(&late);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(fs::read_to_string(f.root.join("seen")).unwrap(), "0\n");
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+    let build = find(&r, "req.builder.run").unwrap();
+    assert_eq!(build["body"]["head"], json!(f.head()));
 }
 
 /// Review findings: a send-back that names no conflict.
@@ -535,7 +565,7 @@ fn a_ready_build_is_at_the_main_of_the_round_end() {
 }
 
 impl Fixture {
-    fn land_after(&self, first: &[&str], files: &[(&str, &str)]) {
+    pub fn land_after(&self, first: &[&str], files: &[(&str, &str)]) {
         self.git.run(&self.root.join("other"), first).unwrap();
         self.land(files);
     }

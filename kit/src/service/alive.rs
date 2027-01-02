@@ -72,6 +72,7 @@ pub(super) fn start(
     hub: Arc<dyn Hub>,
     file: Option<PathBuf>,
     trouble: Trouble,
+    timing: crate::settings::Timing,
 ) -> Option<Beats> {
     let Some(host) = up.host.clone() else {
         tracing::warn!(%unit, "no sign of life: this host has no name");
@@ -97,8 +98,8 @@ pub(super) fn start(
             every_s: DEFAULT,
             silent_after: Alive::SILENT_AFTER,
         },
-        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST),
-        silent_after: silent_after(file),
+        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST).with_timing(timing.clone()),
+        silent_after: silent_after(file).with_timing(timing),
         last: None,
         trouble,
     };
@@ -246,22 +247,5 @@ mod tests {
         assert_eq!(with("[kit]\nsilent_after = 2\n"), (None, 2));
         assert_eq!(with("[kit]\nsilent_after = 100\n"), (None, 100));
         assert_eq!(with("[other]\n"), (None, 3));
-    }
-
-    /// A record of an older kit states no count, and each reader takes the same one.
-    #[test]
-    fn a_sign_holds_for_the_beats_that_it_states_and_else_for_three() {
-        let written: crate::Time = "2026-12-18T00:00:00Z".parse().unwrap();
-        let mut value = serde_json::json!({
-            "unit": "sample", "host": "host-a", "version": "v1", "id": "a",
-            "started_at": "20261218T000000Z", "at": "20261218T000000Z", "every_s": 60
-        });
-        let holds = |value: &serde_json::Value| {
-            let sign: Alive = serde_json::from_value(value.clone()).unwrap();
-            (sign.holds_until(written).unwrap() - written).num_seconds()
-        };
-        assert_eq!(holds(&value), 180);
-        value["silent_after"] = 5.into();
-        assert_eq!(holds(&value), 300);
     }
 }

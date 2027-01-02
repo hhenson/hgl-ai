@@ -20,3 +20,6 @@ notifier	notifier.title_chars	200	rules	yes	rules: doc.rules.v2	doc.rules.v2#not
 notifier	notifier.wake_gather_minutes	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.wake_gather_minutes
 notifier	notifier.wake_most_minutes	1440	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.wake_most_minutes
 notifier	notifier.wake_row_bytes	1024	rules	yes	rules: doc.rules.v2	doc.rules.v2#notifier.wake_row_bytes
+notifier	stall.BUCKET_EARLY_SECS	60	constant	no	move: operating limit #7622	notifier/stall:BUCKET_EARLY_SECS
+notifier	stall.BUCKET_EVERY_SECS	86_400	constant	no	move: operating limit #7622	notifier/stall:BUCKET_EVERY_SECS
+notifier	tuning.event_batch	256	service	file	move: service policy #7622	notifier/settings:Tuning

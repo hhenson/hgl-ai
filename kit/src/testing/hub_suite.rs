@@ -125,9 +125,12 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(reads_events_to_a_fixed_place(f)).await;
     // Next, while the stream has few: it makes the stream again and fills it past them.
     Box::pin(states_a_stream(f)).await;
+    Box::pin(a_marker_sent_again_is_no_fence(f)).await;
     stamps_the_envelope(f).await;
+    Box::pin(recovers_a_durable_event_at_its_first_time(f)).await;
     publishes_once_for_an_id(f).await;
     Box::pin(publishes_at_the_expected_events_tail(f)).await;
+    Box::pin(publishes_at_an_events_fence(f)).await;
     gives_each_message_its_place(f).await;
     gives_again_what_is_not_acknowledged(f).await;
     Box::pin(keeps_the_time_of_a_message_set_aside(f)).await;
@@ -320,6 +323,39 @@ pub async fn stamps_the_envelope(f: &dyn Fixture) {
     got.ack().await.unwrap();
 }
 
+async fn recovers_a_durable_event_at_its_first_time(f: &dyn Fixture) {
+    let hub = f.connect("fetch").await;
+    let fired = f.clock().now();
+    let body = json!({
+        "schedule": "watch",
+        "seq": 1,
+        "manual": true,
+        "due": utc_stamp(fired),
+        "not_after": utc_stamp(fired + TimeDelta::seconds(300))
+    });
+    let draft = Draft::new("evt.fetch.tick", body.clone())
+        .id("tick-watch-1-g1-1")
+        .event_time(fired);
+    f.clock().advance(TimeDelta::seconds(5));
+    let first = hub.publish(draft.clone()).await.unwrap();
+    assert!(!first.duplicate);
+    f.clock().advance(TimeDelta::seconds(5));
+    let retry = hub.publish(draft).await.unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.place, first.place);
+
+    let stored = hub.read_at(&retry.place).await.unwrap().unwrap();
+    assert_eq!(stored.env.id, "tick-watch-1-g1-1");
+    assert_eq!(stored.env.sender, "fetch");
+    assert_eq!(stored.env.time, fired);
+    assert_eq!(stored.body, body);
+    assert_eq!(stored.body["due"], utc_stamp(stored.env.time));
+    assert_eq!(
+        stored.body["not_after"],
+        utc_stamp(stored.env.time + TimeDelta::seconds(300))
+    );
+}
+
 pub async fn publishes_once_for_an_id(f: &dyn Fixture) {
     for stream in [crate::hub::EVENTS, crate::hub::NOTES] {
         assert_eq!(f.window(stream).await, DUPLICATE_WINDOW, "{stream}");
@@ -374,6 +410,84 @@ async fn publishes_at_the_expected_events_tail(f: &dyn Fixture) {
         .unwrap();
     assert!(!accepted.duplicate);
     assert_eq!(hub.events_tail().await.unwrap(), accepted.place);
+}
+
+async fn publishes_at_an_events_fence(f: &dyn Fixture) {
+    let hub = f.connect("once").await;
+    let subject = "evt.once.fenced";
+    let marker = || event("evt.once.fence", 0);
+    let named = hub.events_fence(marker().id("fence-1")).await;
+    assert!(matches!(named, Err(HubError::Invalid(_))), "{named:?}");
+
+    let before = hub.stream_state(subject).await.unwrap();
+    let fence = hub.events_fence(marker()).await.unwrap();
+    assert_eq!(
+        (fence.created, fence.seq),
+        (before.created, before.last + 1)
+    );
+    let draft = event(subject, 1)
+        .id("fenced-1")
+        .expected_events_fence(&fence);
+    let first = hub.publish(draft.clone()).await.unwrap();
+    assert_eq!((first.duplicate, first.place.seq), (false, fence.seq + 1));
+
+    // The tail went on: a repeat gets its first receipt, and another id is refused.
+    let again = hub.publish(draft).await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.place, first.place);
+    let late = event(subject, 2).expected_events_fence(&fence);
+    assert_eq!(
+        hub.publish(late).await.unwrap_err(),
+        HubError::Conflict {
+            key: subject.into(),
+            expected: fence.seq,
+        },
+    );
+    assert_eq!(hub.events_tail().await.unwrap(), first.place);
+
+    // Who may not publish the marker gets no fence, and nothing is stored.
+    let denied = f.connect("stranger").await.events_fence(marker()).await;
+    assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
+    assert_eq!(hub.events_tail().await.unwrap(), first.place);
+}
+
+/// A marker sent again into the stream made again, which would end as the fence has it. As
+/// read from the stream it is refused. A kept clone of the draft is another event, with an
+/// id of its own. So the late append of the fence is refused.
+async fn a_marker_sent_again_is_no_fence(f: &dyn Fixture) {
+    let hub = f.connect("streams").await;
+    let subject = "evt.streams.fenced";
+    let draft = event("evt.streams.fence", 0);
+    let fence = hub.events_fence(draft.clone()).await.unwrap();
+    let marker = hub.read_at(&Place::new("EVT", fence.seq)).await;
+    let marker = marker.unwrap().unwrap();
+    let again = || Draft::new(marker.env.kind.clone(), marker.body.clone()).id(&marker.env.id);
+    let replayed = hub.publish(again()).await;
+    assert!(
+        matches!(replayed, Err(HubError::Invalid(_))),
+        "{replayed:?}"
+    );
+
+    f.remake("EVT").await;
+    for n in 1..fence.seq {
+        hub.publish(event(subject, n)).await.unwrap();
+    }
+    let replayed = hub.publish(again()).await;
+    assert!(
+        matches!(replayed, Err(HubError::Invalid(_))),
+        "{replayed:?}"
+    );
+    let kept = hub.publish(draft).await.unwrap();
+    assert_ne!(kept.id, marker.env.id);
+    let tail = kept.place;
+    assert_eq!(tail.seq, fence.seq);
+    let late = event(subject, 0).expected_events_fence(&fence);
+    let refused = HubError::Conflict {
+        key: subject.into(),
+        expected: fence.seq,
+    };
+    assert_eq!(hub.publish(late).await.unwrap_err(), refused);
+    assert_eq!(hub.events_tail().await.unwrap(), tail);
 }
 
 pub async fn gives_each_message_its_place(f: &dyn Fixture) {
@@ -2745,6 +2859,35 @@ async fn steps(hub: &dyn Hub, filter: &str, after: &Place, through: &Place) -> V
     }
 }
 
+/// Each key counts, also one of which only the marker is left; each revision kept is a record.
+/// `name` is the one key of its bucket, at its second revision `at`.
+async fn counts_what_a_bucket_holds(hub: &dyn Hub, name: &str, mut at: Revision) {
+    let held = async || {
+        let state = hub.stream_state(name).await.unwrap();
+        ((state.keys, state.messages), state.bytes)
+    };
+    let (figures, two) = held().await;
+    assert_eq!(figures, (1, 2));
+    // Five revisions of a key are kept.
+    for n in 3..=7 {
+        at = hub.doc_update(name, json!(n), at).await.unwrap();
+    }
+    let (figures, five) = held().await;
+    assert_eq!(figures, (1, 5));
+    assert!(two > 0 && five > two, "{two} {five}");
+    let other = "doc.streams.thread.b";
+    let made = hub.doc_create(other, json!(1)).await.unwrap();
+    assert_eq!(held().await.0, (2, 6));
+    hub.doc_delete(name, at).await.unwrap();
+    let (figures, marked) = held().await;
+    assert_eq!(figures, (2, 2), "a live key and a marker");
+    assert!(marked < five, "{marked} {five}");
+    hub.doc_create(name, json!(2)).await.unwrap();
+    assert_eq!(held().await.0, (2, 3), "after the marker");
+    hub.doc_delete(other, made).await.unwrap();
+    assert_eq!(held().await.0, (2, 3));
+}
+
 /// Each call says what the hub has then: the last sequence moves with each write, and
 /// the time only with a stream made again.
 pub async fn states_a_stream(f: &dyn Fixture) {
@@ -2767,10 +2910,12 @@ pub async fn states_a_stream(f: &dyn Fixture) {
     assert_eq!((two.last, two.created), (second.0, empty.created));
     assert_eq!(two.subject, "$KV.doc_streams.thread.>");
     assert_eq!(other.stream_state(set).await.unwrap(), two);
+    counts_what_a_bucket_holds(&*hub, name, second).await;
 
     f.remake("KV_doc_streams").await;
     let new = hub.stream_state(set).await.unwrap();
     assert_eq!(new.last, 0);
+    assert_eq!((new.keys, new.messages, new.bytes), (0, 0, 0));
     assert_ne!(new.created, two.created);
     let mut at = hub.doc_create(name, json!(1)).await.unwrap();
     while at <= second {
@@ -2786,6 +2931,8 @@ pub async fn states_a_stream(f: &dyn Fixture) {
     let sent = hub.publish(event(filter, 1)).await.unwrap().place;
     let after = hub.stream_state(filter).await.unwrap();
     assert_eq!((after.last, after.created), (sent.seq, before.created));
+    assert_eq!(after.messages, before.messages + 1);
+    assert!(after.bytes > before.bytes && after.keys >= before.keys.max(1));
 
     f.remake("EVT").await;
     let new = hub.stream_state(filter).await.unwrap();
@@ -2977,6 +3124,20 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0], hub.doc_get(name).await.unwrap().unwrap());
     assert_eq!(listed[1].name, "doc.docs.item.b");
+    for reads in [0, 1, 4] {
+        let rows = hub.doc_rows("doc.docs.item.", reads).await.unwrap();
+        let rows: Vec<_> = rows.map(Result::unwrap).collect().await;
+        assert_eq!(
+            rows,
+            listed
+                .clone()
+                .into_iter()
+                .map(crate::DocRow::Doc)
+                .collect::<Vec<_>>()
+        );
+    }
+    let none = hub.doc_rows("doc.docs.none.", 4).await.unwrap();
+    assert_eq!(none.count().await, 0);
     assert_eq!(
         hub.doc_keys("doc.docs.item.").await.unwrap(),
         ["doc.docs.item.a", "doc.docs.item.b"]

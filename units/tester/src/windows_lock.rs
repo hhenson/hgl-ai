@@ -2,7 +2,7 @@
 //! from run and pool records so readers can inspect them while held.
 use hgl_ai_kit::windows::{Directory, Lock};
 use std::{
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -51,6 +51,11 @@ impl FileLock {
     pub fn lock(path: &Path) -> io::Result<Self> {
         Ok(Self::acquire(path, true, false)?.expect("blocking lock"))
     }
+    /// Alone, and waited for. On Windows no tester gives its work up while a run of it goes
+    /// on, so the steps of one run at most wait for each other, for as long as a start takes.
+    pub fn try_shared(path: &Path) -> io::Result<Option<Self>> {
+        Self::lock(path).map(Some)
+    }
     pub async fn wait(path: PathBuf) -> io::Result<Self> {
         // Dropping a standby must not hold up runtime shutdown.
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -61,6 +66,12 @@ impl FileLock {
         let name = self.path.file_name().unwrap().to_str().unwrap();
         let mut file = self.parent.lock_file(name, false)?;
         file.set_len(0)?;
+        file.write_all(bytes)
+    }
+    pub fn append(&self, bytes: &[u8]) -> io::Result<()> {
+        let name = self.path.file_name().unwrap().to_str().unwrap();
+        let mut file = self.parent.lock_file(name, false)?;
+        file.seek(SeekFrom::End(0))?;
         file.write_all(bytes)
     }
     pub fn is_at(&self, path: &Path) -> bool {

@@ -1,6 +1,10 @@
 //! Share immutable placement data at activation and startup. Request
 //! routing only reads these documents and the local installation.
 use super::*;
+use crate::{
+    lane::named::{Named, Site},
+    placement::{BuilderRecord, sdk},
+};
 use std::fs;
 
 pub(super) struct PlacementData {
@@ -123,7 +127,92 @@ impl Lane {
     }
 }
 
+/// A role's request that names steps or tests, as the builders of one platform and processor
+/// run it: with the steps that [`Named::select`] adds, or why none of them can.
+pub(super) struct View {
+    platform: crate::build::Platform,
+    arch: Option<String>,
+    pub(super) chosen: std::result::Result<(crate::Recipe, sdk::Plan), String>,
+}
+
+impl View {
+    pub(super) fn is_of(&self, row: &BuilderRecord) -> bool {
+        self.platform == row.platform && self.arch == row.arch
+    }
+}
+
 impl Worker {
+    /// None for any other request. The added steps need their SDKs and tools too, and a
+    /// request that cannot run is refused before a builder takes it. Where the tests cannot
+    /// be read here, the checkout decides both, and the plan is provisional.
+    pub(super) async fn named_views(
+        &self,
+        b: &Value,
+        sender: Option<&str>,
+        recipe: &crate::Recipe,
+        plan: &sdk::Plan,
+        rows: &[BuilderRecord],
+    ) -> Result<Vec<View>> {
+        let Some(named) = Named::of(b, sender) else {
+            return Ok(Vec::new());
+        };
+        let (repo, unit, head) = (field(b, "repo")?, field(b, "unit")?, field(b, "head")?);
+        crate::check_head(head)?;
+        let source = self.lane.cfg.placement_sources.get(repo).cloned();
+        let mut views: Vec<View> = Vec::new();
+        for row in rows {
+            if !views.iter().any(|v| v.is_of(row)) {
+                views.push(View {
+                    platform: row.platform,
+                    arch: row.arch.clone(),
+                    chosen: Ok((recipe.clone(), plan.clone())),
+                });
+            }
+        }
+        let mut paths = vec![format!("{}/tests.toml", crate::unit::plan(repo, unit))];
+        if !crate::unit::is_area(unit) {
+            paths.insert(0, crate::unit::path(unit, "tests.toml"));
+        }
+        let (lane, unit, head) = (self.lane.clone(), unit.to_owned(), head.to_owned());
+        Ok(tokio::task::spawn_blocking(move || {
+            let tests = source
+                .as_ref()
+                .filter(|_| named.has_tests())
+                .and_then(|src| {
+                    let show = |path| lane.git(src, &["show", &format!("{head}:{path}")]).ok();
+                    crate::Recipe::test_plan(&paths.iter().find_map(show)?).ok()
+                });
+            let tracked = |path: &str| {
+                let src = source.as_ref();
+                src.is_some_and(|src| lane.tracked(src, &head, &unit, path))
+            };
+            for view in &mut views {
+                let Ok((recipe, plan)) = &mut view.chosen else {
+                    continue;
+                };
+                plan.provisional = named.has_tests() && tests.is_none();
+                let decisions = recipe.left_out.clone();
+                let (platform, arch) = (view.platform, view.arch.as_deref());
+                let site = Site {
+                    platform,
+                    arch,
+                    tracked: &tracked,
+                    // One that is not known to be approved stays a step of the build.
+                    omitted: &|step| {
+                        !plan.pending_omissions
+                            && crate::lane::omitted(&decisions, step, platform, arch)
+                    },
+                };
+                let chosen = named.select(recipe, &mut plan.steps, tests.as_ref(), &site);
+                if let Err(why) = chosen {
+                    view.chosen = Err(why.to_string());
+                }
+            }
+            views
+        })
+        .await?)
+    }
+
     pub(super) fn has_package(&self, id: &str) -> bool {
         crate::build::check_build_id(id).is_ok()
             && self.lane.cfg.root.join("artifacts").join(id).is_dir()
@@ -331,7 +420,8 @@ impl Worker {
     }
 
     /// [`Self::placement_data`] for a build whose former attempt chose `resolved` from main.
-    /// `installed`: as for [`Self::main_recipe`].
+    /// `installed`: as for [`Self::main_recipe`], and for a build by the recipe of its commit
+    /// what to go by where that one is not known.
     pub(super) async fn placement_data_at(
         &self,
         h: &dyn Hub,
@@ -352,8 +442,12 @@ impl Worker {
                 self.exact_recipe(h, repo, unit, base.context("missing gate base")?)
                     .await?
             }
+            "main" => self.exact_recipe(h, repo, unit, head).await?,
             "iterate" | "custom" | "artifact" | "release" => {
-                self.exact_recipe(h, repo, unit, head).await?
+                let exact = self.exact_recipe(h, repo, unit, head).await?;
+                // The commit's own is often not known here. That of the host in question says
+                // at least what the unit has for its platform.
+                exact.or_else(|| installed.cloned())
             }
             _ => {
                 let main = self.main_recipe(h, repo, unit, resolved, installed).await?;

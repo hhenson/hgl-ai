@@ -179,3 +179,58 @@ fn every_example_of_an_owner_answer_is_read_as_the_contract_says() {
         Ok(())
     });
 }
+
+#[test]
+fn run_reader_checks_relationships_beyond_the_schema() {
+    use serde_json::json;
+    let read = |fields: Value| {
+        let mut run =
+            json!({"repo":"demo","id":"one","state":"preparing","started_at":"20261224T060000Z"});
+        run.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert!(schema::accepts("doc.release.run.v1", &run), "{run}");
+        Run::read(run).is_ok()
+    };
+    let answer = json!({"id":"a","choice":"not_now","at":"20261224T060000Z"});
+    let question = json!({"id":"q-0123abcd","version":"1.0.0","commit":"a".repeat(40),"stored_at":"20261224T060000Z"});
+    for fields in [
+        json!({"missing":["proof"]}),
+        json!({"missing":[],"override":"o"}),
+        json!({"answer":answer}),
+        json!({"state":"abandoned","ended_at":"20261224T060000Z","version":"1.0.0","abandoned":[{"version":"1.0.1","at":"20261224T060000Z"}]}),
+        json!({"steps":[{"name":"check-pypi","state":"set_aside"}]}),
+    ] {
+        assert!(!read(fields));
+    }
+    for state in ["publishing", "published"] {
+        assert!(!read(
+            json!({"state":state,"version":"1.0.0","commit":"a".repeat(40),"ended_at":"20261224T060000Z","question":question,"answer":answer})
+        ));
+    }
+    let id = "20261224-060000-000001";
+    let proof = |state: &str, mut row: Value| {
+        row["platform"] = json!("linux-x86_64");
+        row["state"] = json!(state);
+        read(json!({"proofs":[row]}))
+    };
+    for bad in [
+        json!({"status":"ci","build":id}),
+        json!({"run":id}),
+        json!({"integration":{},"status":"ci"}),
+        json!({"integration":{},"build":id}),
+    ] {
+        assert!(!proof("open", bad));
+    }
+    for pending in [json!({}), json!({"build":id}), json!({"integration":{}})] {
+        assert!(proof("open", pending.clone()));
+        assert!(!proof("passed", pending));
+    }
+    for good in [
+        json!({"status":"ci"}),
+        json!({"build":id,"run":id}),
+        json!({"integration":{"run":id}}),
+    ] {
+        assert!(proof("passed", good));
+    }
+}

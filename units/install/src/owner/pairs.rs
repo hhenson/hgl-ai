@@ -233,7 +233,7 @@ impl Owner<'_> {
     ) -> Result<()> {
         let root = Path::new(ROOT);
         let tmp = self.at(&root.join(format!("{NEW}{name}")));
-        if tmp.symlink_metadata().is_ok() {
+        if crate::refusal::seen(&tmp)?.is_some() {
             fs::remove_dir_all(&tmp)?;
         }
         let over = new.hands_over.unwrap_or(HANDS_OVER.contains(&name));
@@ -367,7 +367,10 @@ impl Owner<'_> {
             let has = self.there(&Path::new(ROOT).join(name).join("profile"))?;
             ensure!(
                 has == Some(profile(account, name, over).into_bytes()),
-                "{name} is there with another hands_over. This command does not change it"
+                "{name} is there with another hands_over. This command does not change it. To keep \
+                 it, say hands_over = {} in [unit.{name}]. To change it, go back first: install \
+                 pair {name} --back",
+                !over
             );
         }
         let before = self.there(Path::new(RULES))?;
@@ -650,6 +653,16 @@ mod tests {
         assert!(!ran.iter().any(|l| l.contains("systemctl")));
     }
 
+    /// hgl-ai#8528
+    #[test]
+    fn state_hands_over_by_default() {
+        let host = Host::new();
+        fs::write(host.file("state"), "state 1").unwrap();
+        host.run(&["state"], "").unwrap();
+        let profile = host.read("state/profile");
+        assert!(profile.ends_with("\nhands_over yes\n"), "{profile}");
+    }
+
     /// hgl-ai#7287
     #[test]
     fn a_unit_without_a_service_has_no_manager_and_no_word_of_a_pair() {
@@ -841,6 +854,7 @@ mod tests {
         fs::write(&profile, was.replace("hands_over yes\n", "")).unwrap();
         let why = host.run(&["bridge"], "").unwrap_err();
         assert!(why.contains("another hands_over"), "{why}");
+        assert!(why.contains("say hands_over = false"), "{why}");
         fs::write(&profile, was.replace("svc", "other")).unwrap();
         let why = host.run(&[], "").unwrap_err();
         assert!(

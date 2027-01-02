@@ -115,8 +115,9 @@ pub struct Fleet {
     logins: BTreeMap<Login, Value>,
     // The seats that the bridge last called limited, with their login.
     limited: BTreeMap<String, Login>,
-    // Questions that the operator closed. A thread never opens again.
-    pub(super) closed_asks: BTreeSet<String>,
+    // Questions that the owner answered or the operator closed. A thread never
+    // opens again.
+    pub(super) ended_asks: BTreeSet<String>,
     pub(super) requests: requests::Requests,
 }
 impl Fleet {
@@ -178,6 +179,11 @@ impl Fleet {
             _ => old["host"] == *host,
         }
     }
+    /// Each host as it was last given to `out`, by its document's key.
+    pub fn hosts(&self) -> impl Iterator<Item = (String, &Value)> {
+        let key = |host: &str| format!("doc.state.host.{}", token(host));
+        self.hosts.iter().map(move |(host, v)| (key(host), v))
+    }
     pub fn trees(&self, t: &Task) -> Vec<Value> {
         self.trees
             .iter()
@@ -194,6 +200,8 @@ impl Fleet {
     pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> BTreeSet<Task> {
         let b = e.b;
         let mut tasks = BTreeSet::new();
+        self.ended_asks
+            .extend(tasks::ended_ask(e).map(str::to_owned));
         match e.kind {
             "evt.bridge.host" | "evt.bridge.drain" | "evt.bridge.seat" | "evt.bridge.turn" => {
                 let host = text(&b["host"]);
@@ -387,6 +395,7 @@ impl Fleet {
             }
             "evt.bridge.account" => self.login(e, out),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
+            "evt.tester.run" if b["event"] == "ended" => self.requests.finished(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
             | "evt.builder.built"
@@ -415,12 +424,7 @@ impl Fleet {
                 }
                 self.unit(e, out);
             }
-            _ if e.kind.ends_with(".override") => {
-                if let Some(ask) = tasks::closed_ask(e) {
-                    self.closed_asks.insert(ask.into());
-                }
-                self.unit(e, out);
-            }
+            _ if e.kind.ends_with(".override") => self.unit(e, out),
             _ => {}
         }
         tasks
@@ -617,13 +621,20 @@ impl Fleet {
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
         // Other seats can reuse the work even after this seat cleared.
         self.requests.discover(e);
+        let early = self.requests.seen(e);
         let Ok(Some(request)) = &e.request else {
             return;
         };
         let key = &request.seat;
-        if self.seats.get(key).is_some_and(|s| s["state"] == "cleared")
-            || !self.requests.result(request.clone(), e)
-        {
+        if self.seats.get(key).is_some_and(|s| s["state"] == "cleared") {
+            return;
+        }
+        let mut changed = self.requests.result(request.clone(), e);
+        for msg in &early {
+            let verdict = Event::new(msg, e.at.clone());
+            changed |= self.requests.result(request.clone(), &verdict);
+        }
+        if !changed {
             return;
         }
         if let Some(s) = self.seats.get_mut(key) {
@@ -936,6 +947,55 @@ mod tests {
     fn typed_tester_results_project_waits_to_the_named_worker() {
         let (blocked, complete) = tester_results();
         check_result_wait(&worker_seat(), WORKER, &blocked, &complete, "test");
+    }
+
+    #[test]
+    fn a_verdict_that_waits_for_its_build_goes_with_its_ask() {
+        let verdict: Value = serde_json::from_str(include_str!(
+            "../../../contracts/tester/evt.tester.verdict.v2.examples/ok/ready-merged.json"
+        ))
+        .unwrap();
+        let built: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/evt.builder.built.v4.examples/ok/ready-merged.json"
+        ))
+        .unwrap();
+        let held = |fleet: &Fleet| {
+            let requests = serde_json::to_value(&fleet.requests).unwrap();
+            rows(&requests["early"]).len()
+        };
+        let worker = address(&verdict["body"]["notify_parts"]);
+        let (mut stopped, _) = builder_results();
+        stopped["env"]["about"] = verdict["env"]["about"].clone();
+        for (waits, end) in [
+            (false, "assign"),
+            (true, "assign"),
+            (false, "idle"),
+            (true, "idle"),
+            (false, "built"),
+            (true, "built"),
+        ] {
+            let mut fleet = Fleet::default();
+            let mut docs = BTreeMap::new();
+            fold(&mut fleet, &mut docs, &worker_seat(), 1);
+            fleet.requests.turn(&worker, "first", true);
+            if waits {
+                fold(&mut fleet, &mut docs, &stopped, 2);
+            }
+            fold(&mut fleet, &mut docs, &verdict, 3);
+            assert_eq!(held(&fleet), 1);
+            // Another worker's turn and build leave it.
+            fleet.requests.turn("worker.impl.demo.8", "other", true);
+            let mut other = built.clone();
+            other["env"]["about"]["ask"] = json!("another-ask");
+            fold(&mut fleet, &mut docs, &other, 4);
+            assert_eq!(held(&fleet), 1);
+            match end {
+                "assign" => fleet.requests.turn(&worker, "second", true),
+                "idle" => fleet.requests.stated(&worker, "idle"),
+                _ => fold(&mut fleet, &mut docs, &built, 5),
+            }
+            assert_eq!(held(&fleet), 0, "{waits} {end}");
+        }
     }
 
     #[test]

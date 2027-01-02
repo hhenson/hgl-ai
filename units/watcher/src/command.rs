@@ -66,9 +66,8 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
     let (stalls, picture) = service::check_once_with_placements(hub, fallback).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
     for stall in &stalls {
-        let (id, _) = stall::contract(&stall.body);
-        if !schema::accepts(id, &stall.body) {
-            return Err(anyhow!("{}: invalid {id}", stall.key));
+        if !schema::accepts(stall::CONTRACT, &stall.body) {
+            return Err(anyhow!("{}: invalid {}", stall.key, stall::CONTRACT));
         }
     }
     let incomplete = if picture.rules.limits().reader_stopped.is_some()
@@ -79,7 +78,9 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
         picture.readers.incomplete()
     };
     let mut text = String::new();
-    let warnings: Vec<_> = picture.warnings().collect();
+    // A row left out of the disk lists makes the check incomplete, and holds no other check.
+    let (trees, tree_faults) = picture.tree_sizes();
+    let warnings: Vec<_> = picture.warnings().chain(tree_faults).collect();
     if stalls.is_empty() && incomplete.is_none() && warnings.is_empty() {
         text.push_str("fleet healthy\n");
     }
@@ -87,7 +88,6 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
         writeln!(text, "{}", stall.summary).expect("string write");
     }
     let count = picture.rules.watcher.largest as usize;
-    let trees = picture.tree_sizes();
     if let Some(budget_gb) = picture.rules.limits().target_budget_gb.filter(|&b| b > 0) {
         let over = disk::over_budget(&trees, budget_gb, count);
         if !over.is_empty() {
