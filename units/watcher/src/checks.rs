@@ -206,8 +206,13 @@ pub fn check_ready_stalled<'a>(
                 summary,
             ));
         }
-        let landing_wait =
-            gate.or_else(|| matches!(waits_on, Some("landing" | "gate")).then_some(&pr["waits"]));
+        let pr_landing = matches!(waits_on, Some("landing" | "gate")).then_some(&pr["waits"]);
+        // The full list goes before the pull request's wait, and a mere summary after it.
+        let landing_wait = if task["open_waits"].is_array() {
+            gate.or(pr_landing)
+        } else {
+            pr_landing.or(gate)
+        };
         if let Some((name, limit)) = landing_limit
             && let Some(since) = landing_wait
                 .and_then(|wait| wait["since"].as_str())
