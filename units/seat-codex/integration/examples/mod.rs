@@ -3,14 +3,19 @@
 
 use std::path::{Path, PathBuf};
 
+use hgl_ai_kit::adaptor::frame::Frame;
 use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_kit::command::{self, Command as _};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Contracts;
-use hgl_ai_seat_codex::commands::{SeatCodex, VERBS};
+use hgl_ai_seat_codex::commands::SeatCodex;
 use serde_json::{Value, json};
 
 use super::Host;
+
+const VERBS: &[&str] = &[
+    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
+];
 
 // All inputs travel inside the test executable, even under cargo test.
 thread_local! {
@@ -42,8 +47,11 @@ pub fn roots() -> [PathBuf; 3] {
     [data("common"), data("seat"), data("bridge")]
 }
 
-fn adaptor(host: &Host) -> SeatCodex {
-    SeatCodex::stand_in(&data("codex"), &host.root.join("logins"))
+fn adaptor(host: &Host) -> Frame<SeatCodex> {
+    Frame::new(SeatCodex::stand_in(
+        &data("codex"),
+        &host.root.join("logins"),
+    ))
 }
 
 #[test]
@@ -155,6 +163,7 @@ fn reproduces_the_adaptors_examples() {
     for (verb, name) in [
         ("run", "codex-ok"),
         ("where", "where"),
+        ("where", "no-login-files"),
         ("forget", "forgotten"),
         ("forget", "nothing-left"),
         ("forget", "usage-error"),
@@ -194,6 +203,7 @@ fn reproduces_the_adaptors_examples() {
                     .join("logins/claude-b/sessions/worker.impl.demo.12.2")
             );
             assert!(path.is_dir());
+            assert_eq!(got["result"]["login_files"], json!([]));
             let key = path
                 .strip_prefix(host.root.join("logins/claude-b/sessions"))
                 .unwrap()

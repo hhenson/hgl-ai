@@ -50,8 +50,8 @@ The watcher follows the document and publishes a `task-caught-up` decision
 once state has folded that far. The coordinator then picks the worker. If an
 open operator bind stood in the way, its refusal records that another wake
 is due. The coordinator publishes it after saving the refusal and before
-clearing the step timer. The health check `task-documents` names the tasks
-that wait, and does not fail.
+clearing the step timer. The health check `task-documents` warns with the
+wait record's age for each task that waits.
 
 Each wait or retry list has its own watch. If a watch ends or a read or
 wake fails, the coordinator logs the list key and error. After

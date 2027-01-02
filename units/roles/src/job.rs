@@ -206,7 +206,7 @@ pub fn check_handoff(h: &Value) -> Result<()> {
 }
 
 /// Whether `row` is a row of the rules' `flow`, as `evt.roles.ready.v1` has it in `rule`.
-fn flow(row: &Value) -> bool {
+pub(crate) fn flow(row: &Value) -> bool {
     let text = |v: &Value, pattern: &str| v.as_str().is_some_and(|s| matches(s, pattern));
     text(&row["id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
         && row["rev"].is_u64()
@@ -353,7 +353,7 @@ impl Job {
                 "expected a `ready` override of this task"
             );
         }
-        if j.mend.is_some() {
+        if let Some(mend) = &j.mend {
             ensure!(
                 j.role == "implementor"
                     && j.notes.is_none()
@@ -361,6 +361,7 @@ impl Job {
                     && j.ready.is_none(),
                 "a mend is an implementor's turn of its own"
             );
+            mend.check_schema()?;
         }
         if let Some(owed) = &j.owed {
             ensure!(

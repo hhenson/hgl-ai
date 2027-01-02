@@ -72,6 +72,7 @@ the previous waits.
 The implementor can write the checkout, the session directory from
 the adaptor's `where` and its two Cargo directories under cap.
 What an implementor or a reviewer can run of landed `main` is in [Programs of landed main](docs/programs.md).
+How a task's branch is taken from the forge and mended at round end is in [Task branch and wrong-branch mending](docs/branch-mend.md).
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
 each command of its agent, and so does a debugger's, for the program that it
 starts. It then reaches every terminal of its account
@@ -977,8 +978,8 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | Tree refuses a turn as `removed`: the place is gone while its task goes on | `hgl-ai tree reopen KEY --reason TEXT` |
 | The same, and `reopen` says `not-removed`: the turn is of an earlier life of the task | `hgl-ai bridge override drop NOTE --at REVISION` where the note still waits. For what the task needs now: `hgl-ai coordinator override step REPO#N assign`, or `review` as below at the head of now. For a sign-off or a contract read `hgl-ai coordinator why REPO#N` shows it; the old head is not landed |
 | A submodule has edits, or commits that its forge lacks, so that no removal goes | In the checkout on the host: push them to the submodule's forge, or drop them. Then `tree remove` again |
-| The tree is at another branch than the request's | `anew`: the new place is made at the request's branch. Only where the clean checkout is on that branch already, and the forge has it, does `hgl-ai bridge override tree set-branch KEY BRANCH` do |
-| A task moved to another host with a handoff that names no branch, and its new place is on a branch named from the title | In the checkout on the new host, between turns: `git push origin HEAD:BRANCH` with the task's branch, then `git switch -c BRANCH`. Then `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT`. The next round end records the branch, and later moves keep it |
+| The tree is at another branch than the forge's claimed branch | Automatic at round end or via `request.mend` when the checkout is clean and contains the claimed branch ([Task branch and wrong-branch mending](docs/branch-mend.md)); for a dirty or divergent checkout, resolve by hand or `anew` |
+| A task moved to another host whose handoff names no branch or a stale branch | Automatic when `doc.forge.branch.v1` is present; otherwise push `HEAD` to the task's branch, switch to it and run `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT` |
 | A closing turn cannot remove the place, or its round end is owed | `hgl-ai bridge override tree remove KEY`, or `anew` for the debt |
 | A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
 | Another Git process, a held lock, or a tree in use | None is needed: it is tried again |
@@ -997,17 +998,6 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 
 The round end takes an owed commit as paid without a push only in a place with no
 journal of its own, and only where the task's branch on the forge holds that commit.
-
-Before opening a writable implementor or pin tree, the role reads `doc.forge.branch.v1`
-(`doc.forge.branch.<repo>.<issue>`) through the bridge relay. When it matches the task and life,
-that claimed branch overrides any branch in the handoff, the turn request or the host's record
-after `tree reopen`. If an existing checkout is registered on another branch, the role opens it and
-at round end before pushing—provided the checkout is clean and contains the claimed branch on
-origin—pushes the work to the claimed branch, switches the clean checkout to it and registers it
-with `cmd.tree.set-branch.v1` under the turn's active user. A dirty checkout or work that does not
-contain the claimed branch is neither switched nor pushed; divergence fails once naming both heads.
-A `cmd.roles.turn.v5` `request.mend` runs the same repair with no model turn and re-emits the
-refused `evt.roles.ready` with only `body.branch` updated and the same tests preserved.
 
 ## Review
 

@@ -1629,15 +1629,17 @@ async fn execute(
             &stop,
         ))
         .await;
-    if forced_branch
-        && control.ended().is_none()
-        && let Err(e) = &made
-        && e.downcast_ref::<launch::Refusal>().is_some_and(|r| {
+    let needs_retry = match &made {
+        Err(e) => e.downcast_ref::<launch::Refusal>().is_some_and(|r| {
             r.code == "not-clean"
                 && r.to_string()
                     .contains("requested branch differs from the working tree")
-        })
-    {
+        }),
+        Ok(v) => v["refresh"]["blocked"].as_str().is_some_and(|why| {
+            why.starts_with("requested branch ") && why.ends_with(" is not the tree's own")
+        }),
+    };
+    if forced_branch && control.ended().is_none() && needs_retry {
         make["create"].as_object_mut().unwrap().remove("branch");
         made = control
             .step(launch::request(
@@ -2578,6 +2580,12 @@ async fn unsent_turn(
         Ok(())
     };
     if let Err(why) = mended {
+        control.heard().await;
+        if control.ended().is_none()
+            && let Err(e) = dropped.commit()
+        {
+            return Ok(ck.held_back(j, result, draft, &start, &e.to_string(), control));
+        }
         let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
         draft.round_end(&end, true);
         if let Some((ewhy, ending)) = control.ended() {

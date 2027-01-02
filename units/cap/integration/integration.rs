@@ -32,8 +32,8 @@ fn cap(args: &[&str]) -> Command {
 
 /// `cmd` in the step that runs this test. In a sandbox its caps can take no share, and the
 /// cap of the step, which holds them, may be of a version without shares. So they run as in
-/// a step that was admitted. The cases of the admission itself skip themselves there.
-#[cfg(target_os = "linux")]
+/// a step that was admitted. The cases of the admission itself remove `POOLED_ENV`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn in_step(mut cmd: Command) -> Command {
     if hgl_ai_cap::host::confined() {
         cmd.env(hgl_ai_cap::POOLED_ENV, "1");
@@ -41,7 +41,7 @@ fn in_step(mut cmd: Command) -> Command {
     cmd
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn in_step(cmd: Command) -> Command {
     cmd
 }
@@ -3765,7 +3765,6 @@ fn confined() -> bool {
 }
 
 /// `cmd` as a cap in no other: the one that runs this test has no say in its admission.
-#[cfg(target_os = "linux")]
 fn outermost(mut cmd: Command) -> Command {
     for name in [
         hgl_ai_cap::SHARE_ENV,
@@ -3778,15 +3777,22 @@ fn outermost(mut cmd: Command) -> Command {
 }
 
 /// A host file with these lines in `[cap]`, for a cap's `HGL_AI_HOST_FILE`.
-#[cfg(target_os = "linux")]
 fn host_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
     let file = dir.join(name);
     std::fs::write(&file, format!("[cap]\n{lines}\n")).unwrap();
     file
 }
 
+/// Prefix `lines` with `shares_dir = ...` on macOS so admission is enabled in `shares`.
+fn admission_lines(shares: &Path, lines: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("shares_dir = {:?}\n{lines}", shares.display().to_string())
+    } else {
+        lines.to_owned()
+    }
+}
+
 /// The status 125 and one error line: the command did not run.
-#[cfg(target_os = "linux")]
 fn not_admitted(args: &[&str], out: &Output, why: &str) {
     let record = check(args, out);
     assert!(record.get("result").is_none(), "{record}");
@@ -3800,12 +3806,14 @@ fn not_admitted(args: &[&str], out: &Output, why: &str) {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn a_cap_the_host_can_never_hold_does_not_run() {
+    #[cfg(target_os = "linux")]
     if confined() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let shares = dir.path().join("shares");
+    std::fs::create_dir(&shares).unwrap();
     for (lines, why) in [
         (
             "total_gib = 1\ncount_percent = 100",
@@ -3813,7 +3821,8 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
         ),
         ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
     ] {
-        let file = host_file(dir.path(), "host.toml", lines);
+        let lines = admission_lines(&shares, lines);
+        let file = host_file(dir.path(), "host.toml", &lines);
         let args = ["2G", "--", "echo", "ran"];
         let mut cmd = outermost(cap(&args));
         cmd.env("HGL_AI_HOST_FILE", file);
@@ -3825,18 +3834,51 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
     }
 }
 
+/// On macOS, leaving `cap.shares_dir` unset keeps admission off (as today); an invalid
+/// relative `shares_dir` fails closed with status 125.
+#[test]
+#[cfg(target_os = "macos")]
+fn macos_without_shares_dir_leaves_admission_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let unset = host_file(
+        dir.path(),
+        "unset.toml",
+        "total_gib = 1\ncount_percent = 100",
+    );
+    let args = ["2G", "--", "echo", "ran"];
+    let out = outermost(cap(&args))
+        .env("HGL_AI_HOST_FILE", unset)
+        .output()
+        .unwrap();
+    check(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran\n");
+
+    let bad = host_file(dir.path(), "bad.toml", "shares_dir = \"relative\"");
+    let out = outermost(cap(&args))
+        .env("HGL_AI_HOST_FILE", bad)
+        .output()
+        .unwrap();
+    not_admitted(&args, &out, "cap.shares_dir must be an absolute path");
+}
+
 /// The second of two caps that do not fit together waits. A signal ends the wait, also
 /// where the caller had TERM ignored, as the builder's gate has. Changed settings let the
 /// next one run.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
+    #[cfg(target_os = "linux")]
     if confined() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ample = "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"";
-    let ample_file = host_file(dir.path(), "ample.toml", ample);
+    let shares = dir.path().join("shares");
+    std::fs::create_dir(&shares).unwrap();
+    let ample = admission_lines(
+        &shares,
+        "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"",
+    );
+    let ample_file = host_file(dir.path(), "ample.toml", &ample);
     let mut first = outermost(cap(&["1G", "--", "sh", "-c", "echo ready; exec cat"]))
         .env("HGL_AI_HOST_FILE", ample_file)
         .stdin(Stdio::piped())
@@ -3848,11 +3890,14 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "ready\n");
-    let full = "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
-                recheck = \"1s\"";
+    let full = admission_lines(
+        &shares,
+        "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+         recheck = \"1s\"",
+    );
     for signal in [true, false] {
         let args = ["1G", "--", "echo", "ran"];
-        let file = host_file(dir.path(), "full.toml", full);
+        let file = host_file(dir.path(), "full.toml", &full);
         let mut second = outermost(Command::new("sh"))
             .args(["-c", r#"trap '' TERM; exec "$@""#, "sh"])
             .arg(binary())
@@ -3876,7 +3921,7 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
             assert_eq!(unsafe { libc::kill(second.id() as i32, libc::SIGTERM) }, 0);
         } else {
             // Another file in its place, so that no half of it is read.
-            let changed = host_file(dir.path(), "changed.toml", ample);
+            let changed = host_file(dir.path(), "changed.toml", &ample);
             std::fs::rename(changed, dir.path().join("full.toml")).unwrap();
         }
         std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();

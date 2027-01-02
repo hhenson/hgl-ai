@@ -3,7 +3,7 @@
 use crate::{
     Result, TaskFile, TreeError, Trees, check_head,
     distil::document,
-    job::{Job, id},
+    job::{Job, build_id, flow, id, matches},
     soft_limit::Control,
     work::{LOCK_WAIT, WorkLock, args, merge_heads, operation, read_work, write_work},
 };
@@ -138,6 +138,204 @@ pub struct Request {
     pub branch: Value,
 }
 
+impl Request {
+    /// Enforce the JSON schema of `request.mend` (`cmd.roles.turn.v5`, `evt.roles.ready.v1`,
+    /// `evt.forge.refused.v1`, `doc.forge.branch.v1`) during `Job::parse` (exit 1 on mismatch).
+    pub fn check_schema(&self) -> anyhow::Result<()> {
+        check_ready_schema(&self.ready)?;
+        check_refusal_schema(&self.refusal)?;
+        check_branch_schema(&self.branch)?;
+        Ok(())
+    }
+}
+
+fn check_ready_schema(ready: &Value) -> anyhow::Result<()> {
+    let obj = ready.as_object().context("mend.ready must be an object")?;
+    ensure!(
+        obj.get("env").is_some_and(Value::is_object),
+        "mend.ready.env must be an object"
+    );
+    let body = obj
+        .get("body")
+        .and_then(Value::as_object)
+        .context("mend.ready.body must be an object")?;
+    ensure!(
+        body.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "mend.ready.body.text must be a non-empty string"
+    );
+    if let Some(headline) = body.get("headline") {
+        ensure!(
+            headline.as_str().is_some_and(|s| {
+                !s.is_empty() && s.chars().count() <= 160 && !s.contains(['\n', '\r'])
+            }),
+            "mend.ready.body.headline is invalid"
+        );
+    }
+    if let Some(branch) = body.get("branch") {
+        ensure!(
+            branch.as_str().is_some_and(|s| !s.is_empty()),
+            "mend.ready.body.branch must be a non-empty string"
+        );
+    }
+    if let Some(over) = body.get("override") {
+        ensure!(
+            over.as_str().is_some_and(id),
+            "mend.ready.body.override is invalid"
+        );
+    }
+    if let Some(tested) = body.get("tested") {
+        let tested = tested
+            .as_object()
+            .context("mend.ready.body.tested must be an object")?;
+        ensure!(
+            tested
+                .get("run")
+                .and_then(Value::as_str)
+                .is_some_and(build_id)
+                && tested
+                    .get("build")
+                    .and_then(Value::as_str)
+                    .is_some_and(build_id),
+            "mend.ready.body.tested must hold valid run and build ids"
+        );
+    }
+    if let Some(rule) = body.get("rule") {
+        ensure!(flow(rule), "mend.ready.body.rule is invalid");
+    }
+    if let Some(authors) = body.get("ready_authors") {
+        let authors = authors
+            .as_object()
+            .context("mend.ready.body.ready_authors must be an object")?;
+        let task = authors
+            .get("task")
+            .and_then(Value::as_object)
+            .context("mend.ready.body.ready_authors.task must be an object")?;
+        ensure!(
+            task.get("repo")
+                .and_then(Value::as_str)
+                .is_some_and(|r| matches(r, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"))
+                && task
+                    .get("issue")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n >= 1)
+                && authors
+                    .get("families")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().all(|f| {
+                        f.as_str()
+                            .is_some_and(|s| matches(s, r"^[a-z][a-z0-9-]{0,22}$"))
+                    })),
+            "mend.ready.body.ready_authors is invalid"
+        );
+    }
+    Ok(())
+}
+
+fn check_refusal_schema(refusal: &Value) -> anyhow::Result<()> {
+    let obj = refusal
+        .as_object()
+        .context("mend.refusal must be an object")?;
+    ensure!(
+        obj.get("env").is_some_and(Value::is_object),
+        "mend.refusal.env must be an object"
+    );
+    let body = obj
+        .get("body")
+        .and_then(Value::as_object)
+        .context("mend.refusal.body must be an object")?;
+    ensure!(
+        body.get("ready").and_then(Value::as_str).is_some_and(id),
+        "mend.refusal.body.ready is invalid"
+    );
+    ensure!(
+        matches!(
+            body.get("cause").and_then(Value::as_str),
+            Some(
+                "not-served"
+                    | "unbound"
+                    | "no-scope"
+                    | "outside"
+                    | "branch"
+                    | "moved"
+                    | "comparison"
+                    | "closed"
+                    | "forge"
+            )
+        ),
+        "mend.refusal.body.cause is invalid"
+    );
+    if let Some(branch) = body.get("expected_branch") {
+        ensure!(
+            branch
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 255),
+            "mend.refusal.body.expected_branch is invalid"
+        );
+    }
+    ensure!(
+        matches!(
+            body.get("to").and_then(Value::as_str),
+            Some("worker" | "operator")
+        ),
+        "mend.refusal.body.to is invalid"
+    );
+    ensure!(
+        body.get("line").and_then(Value::as_str).is_some_and(|s| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| matches!(c, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
+        }),
+        "mend.refusal.body.line is invalid"
+    );
+    if let Some(paths) = body.get("paths") {
+        ensure!(
+            paths
+                .as_array()
+                .is_some_and(|a| a.iter().all(|p| p.as_str().is_some_and(|s| !s.is_empty()))),
+            "mend.refusal.body.paths is invalid"
+        );
+    }
+    Ok(())
+}
+
+fn check_branch_schema(branch: &Value) -> anyhow::Result<()> {
+    let obj = branch
+        .as_object()
+        .context("mend.branch must be an object")?;
+    ensure!(
+        obj.get("repo")
+            .and_then(Value::as_str)
+            .is_some_and(|r| matches(r, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")),
+        "mend.branch.repo is invalid"
+    );
+    ensure!(
+        obj.get("issue")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= 1),
+        "mend.branch.issue must be a positive integer"
+    );
+    ensure!(
+        obj.get("branch")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 255),
+        "mend.branch.branch is invalid"
+    );
+    if let Some(pr) = obj.get("pr") {
+        ensure!(
+            pr.as_u64().is_some_and(|n| n >= 1),
+            "mend.branch.pr must be a positive integer"
+        );
+    }
+    ensure!(
+        obj.get("life").and_then(Value::as_u64).is_some(),
+        "mend.branch.life must be a non-negative integer"
+    );
+    Ok(())
+}
+
 /// Validated `cmd.roles.turn.v5` `request.mend`, checked before any mutation.
 #[derive(Debug, Clone)]
 pub struct Checked {
@@ -211,8 +409,12 @@ impl Checked {
         check_head(ready_head).context("mend.ready has invalid env.about.head")?;
         let ready_pr = optional_pr(ready_about, j.issue(), "mend.ready.env.about")?;
         ensure!(
-            ready_body["text"].is_string(),
-            "mend.ready.body missing text"
+            ready_body.get("ready_authors").is_none(),
+            "mend.ready.body carries v2-only ready_authors"
+        );
+        ensure!(
+            ready_body["text"].as_str().is_some_and(|s| !s.is_empty()),
+            "mend.ready.body missing non-empty text"
         );
         let ready_branch = ready_body["branch"]
             .as_str()
@@ -599,13 +801,72 @@ mod tests {
             );
         }
 
-        let mut missing_head = base;
+        let mut missing_head = base.clone();
         missing_head["mend"]["ready"]["env"]["about"]
             .as_object_mut()
             .unwrap()
             .remove("head");
         let j = Job::parse(&missing_head).unwrap();
         assert!(Checked::validate(&j, j.mend.as_ref().unwrap()).is_err());
+
+        // v2-only ready_authors is schema-valid on evt.roles.ready.v1 but refused by the reader.
+        let mut with_v2_authors = base.clone();
+        with_v2_authors["mend"]["ready"]["body"]["ready_authors"] =
+            json!({"task": {"repo": "demo", "issue": 12}, "families": ["claude"]});
+        let j = Job::parse(&with_v2_authors).unwrap();
+        assert!(Checked::validate(&j, j.mend.as_ref().unwrap()).is_err());
+
+        // Reader-bad contract examples parse as schema-valid and fail Checked::validate (prep-failed).
+        let life_mismatch = contract(
+            "roles/cmd.roles.turn.v5.examples/reader-bad/branch-life-mismatch.json",
+        )["request"]
+            .take();
+        let j = Job::parse(&life_mismatch).unwrap();
+        assert!(Checked::validate(&j, j.mend.as_ref().unwrap()).is_err());
+
+        let expected_main = contract(
+            "forge/evt.forge.refused.v1.examples/reader-bad/expected-branch-for-main.json",
+        );
+        let mut main_refusal = base.clone();
+        main_refusal["mend"]["refusal"] = expected_main;
+        let j = Job::parse(&main_refusal).unwrap();
+        assert!(Checked::validate(&j, j.mend.as_ref().unwrap()).is_err());
+
+        // Schema-invalid mend payloads fail Job::parse (exit 1) rather than reaching prep-failed.
+        let schema_bad: &[(&str, Value)] = &[
+            ("/mend/ready/body/text", json!("")),
+            ("/mend/ready/body/headline", json!("line1\nline2")),
+            ("/mend/ready/body/headline", json!("x".repeat(161))),
+            ("/mend/ready/body/tested/run", json!("bad-run")),
+            ("/mend/ready/body/rule/rev", json!(-1)),
+            ("/mend/ready/body/branch", json!("")),
+            ("/mend/refusal/body/line", json!("")),
+            ("/mend/refusal/body/line", json!("bad\nline")),
+            ("/mend/refusal/body/cause", json!("unknown-cause")),
+            ("/mend/refusal/body/to", json!("controller")),
+            ("/mend/branch/issue", json!(0)),
+            ("/mend/branch/life", json!(-1)),
+            ("/mend/branch/pr", json!(0)),
+            ("/mend/branch/branch", json!("")),
+        ];
+        for (ptr, val) in schema_bad {
+            let mut bad = base.clone();
+            *bad.pointer_mut(ptr).unwrap() = val.clone();
+            assert!(
+                Job::parse(&bad).is_err(),
+                "expected Job::parse error for {ptr} = {val}"
+            );
+        }
+        for bad_name in ["negative-life", "pull-request-zero", "without-branch"] {
+            let mut bad = base.clone();
+            bad["mend"]["branch"] = contract(&format!(
+                "forge/doc.forge.branch.v1.examples/bad/{bad_name}.json"
+            ));
+            assert!(
+                Job::parse(&bad).is_err(),
+                "expected Job::parse error for branch/{bad_name}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -272,12 +272,8 @@ fn reopen_and_moved_host_use_forges_claimed_branch_over_stale_records() {
     }
 }
 
-/// Red before the change: work that does not contain the task's branch refuses once with both
-/// heads, emits no Ready, and leaves the checkout and remote branch untouched.
-#[test]
-fn work_not_containing_claimed_branch_refuses_once_with_both_heads() {
-    let (f, base_head, work_head) = mismatched_fixture();
-    // Advance CLAIMED on origin with a commit NOT in work_head.
+/// Advance `CLAIMED` on `origin` with a commit not contained in `work_head` and return its SHA.
+fn diverge_claimed(f: &Fixture, base_head: &str) -> String {
     let other = f.root.join("other-clone");
     f.git
         .run(
@@ -309,6 +305,15 @@ fn work_not_containing_claimed_branch_refuses_once_with_both_heads() {
     f.git
         .run(&other, ["push", "-q", "origin", &format!("HEAD:{CLAIMED}")])
         .unwrap();
+    remote_head
+}
+
+/// Red before the change: work that does not contain the task's branch refuses once with both
+/// heads, emits no Ready, and leaves the checkout and remote branch untouched.
+#[test]
+fn work_not_containing_claimed_branch_refuses_once_with_both_heads() {
+    let (f, base_head, work_head) = mismatched_fixture();
+    let remote_head = diverge_claimed(&f, &base_head);
 
     // Case A: mend turn refuses once with both heads and no AI turn.
     let req = mend_request(&work_head, None);
@@ -450,4 +455,101 @@ fn mend_handles_wrong_head_set_branch_refusal_and_semantic_mismatch() {
     assert_eq!(result["failure"]["ready_refused"]["head"], work_head);
     assert_eq!(f.on_forge(CLAIMED), work_head);
     fs::remove_file(f.root.join("set-branch-answer")).unwrap();
+}
+
+/// Recovery turns (`request.owed.writer`) on an existing mismatched tree retry `tree make`
+/// without `create.branch` so setup/refresh runs cleanly and no false refresh-blocked prompt
+/// warning is shown after the owed round end mends the branch.
+#[test]
+fn recovery_turn_on_mismatched_tree_mends_without_bogus_refresh_warning() {
+    let (f, _base, work_head) = mismatched_fixture();
+    let dead_turn = "20270102T091000Z-dead-writer";
+    let dead_make = json!({
+        "kind": "task",
+        "task": {"repo": "demo", "issue": 12},
+        "user": {"kind": "turn", "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}, "turn": dead_turn},
+        "create": {"kind": "implement", "title": "Dead", "delivery": {"seq": 1, "stream_created": 1}}
+    });
+    let make_file = f.root.join("dead-make.json");
+    fs::write(&make_file, dead_make.to_string()).unwrap();
+    let (ok, made) = run_tree(
+        &f,
+        &["make", "--request", make_file.to_str().unwrap(), "--json"],
+    );
+    assert!(ok, "{made}");
+
+    // Leave an active writer record and an uncommitted change from the dead turn.
+    let work_path = f.src.parent().unwrap().join("work.json");
+    let rec = json!({
+        "branch": WRONG,
+        "pushed": work_head,
+        "active": [dead_turn, work_head],
+        "stamp": {"seat": "impl-demo#12", "family": "claude", "model": "claude-opus-5-5"}
+    });
+    fs::write(&work_path, rec.to_string()).unwrap();
+    fs::write(f.src.join("recovered.txt"), "from dead turn\n").unwrap();
+
+    write_branch_doc(&f, CLAIMED, 0, Some(40));
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("create");
+    req["flow"] = json!({"id": "stack", "rev": 1, "needs": []});
+    req["owed"] = json!({"turn": "evt-dead-end", "writer": dead_turn});
+    let (result, _) = f.bound(&req, prepared::accept);
+
+    assert_eq!(result["owed_end"]["pushed"], true, "{result}");
+    assert_claimed_ready(&f, &result);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(
+        !prompt.contains("is not the tree's own"),
+        "bogus refresh warning leaked into prompt: {prompt}"
+    );
+}
+
+/// When `unsent_turn` refuses because the claimed branch diverged, `WithoutUnsent::commit`
+/// removes `unsent` from `work.json` so replaying the order does not loop in `unsent_turn`.
+#[test]
+fn unsent_ready_refused_on_diverged_branch_clears_unsent_record() {
+    let (f, base_head, _work_head) = mismatched_fixture();
+    let mut req = assign();
+    req.as_object_mut().unwrap().remove("create");
+    req["flow"] = json!({"id": "stack", "rev": 1, "needs": []});
+    let (first, _) = f.bound(&req, prepared::accept);
+    assert_eq!(first["outcome"], "clean", "{first}");
+    assert_eq!(f.run.runs().len(), 1);
+    let head = first["round_end"]["head"].as_str().unwrap().to_owned();
+
+    // Plant an unsent Ready for this exact order, then diverge CLAIMED and expose doc.forge.branch.
+    let work_path = f.src.parent().unwrap().join("work.json");
+    let mut journal: Value =
+        serde_json::from_str(&fs::read_to_string(&work_path).unwrap()).unwrap();
+    let order = journal["order"].clone();
+    assert!(order.is_string(), "{journal}");
+    journal["unsent"] = json!({
+        "order": order,
+        "build": {"unit": null, "os": null},
+        "said": {"headline": "Saved headline.", "text": "Saved text."}
+    });
+    fs::write(&work_path, journal.to_string()).unwrap();
+
+    let remote_head = diverge_claimed(&f, &base_head);
+    write_branch_doc(&f, CLAIMED, 0, Some(40));
+
+    let mut replay = req;
+    replay["turn_id"] = json!("20270102T120000Z-host-a-impl-demo-12-1-2");
+    let (result, _) = f.bound(&replay, prepared::accept);
+
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(f.run.runs().len(), 1, "unsent_turn must not run a model");
+    let refused = &result["failure"]["ready_refused"];
+    assert_eq!(refused["head"], head, "{result}");
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&head) && reason.contains(&remote_head),
+        "{reason}"
+    );
+    let after: Value = serde_json::from_str(&fs::read_to_string(&work_path).unwrap()).unwrap();
+    assert!(
+        after.get("unsent").is_none(),
+        "unsent must be cleared after ready_refused: {after}"
+    );
 }

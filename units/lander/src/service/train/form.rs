@@ -552,9 +552,10 @@ impl Lander {
                 survey.read(self, lane, s, group).await?;
                 self.same_evt().await?;
             }
-            if let Some((main, why)) = lane.main_wait.get(&ask.request) {
+            if let Some((main, through, why)) = lane.main_wait.get(&ask.request) {
                 let mut judged = Judged {
                     batch: Some(lane.batch),
+                    through: *through,
                     main: Some(main.clone()),
                     ..Default::default()
                 };
@@ -566,6 +567,8 @@ impl Lander {
             if refused_visits.contains(&ask.pr) {
                 self.hold_train(
                     lane,
+                    r,
+                    s,
                     std::slice::from_ref(entry),
                     "receiver refused this pull request",
                 )
@@ -627,7 +630,7 @@ impl Lander {
             if let Some((end, why)) = judged.standing.end() {
                 ensure!(!lane.unread, "incomplete train history");
                 let body = self.status_now(ask, &mut judged, *place).await?;
-                self.tell(ask, &body).await?;
+                self.tell(lane, r, s, ask, body).await?;
                 if self
                     .finish_ask(
                         lane, r, s, ask, &mut view, &judged, end, &why, reviews, removed,
@@ -1080,8 +1083,7 @@ impl Lander {
                     for (ask, place, judged) in statuses.iter_mut() {
                         if grouped.contains(&&ask.request) {
                             let body = self.status_now(ask, judged, *place).await?;
-                            self.tell(ask, &body).await?;
-                            lane.told.insert(ask.request.clone(), body);
+                            self.tell(lane, r, s, ask, body).await?;
                         }
                     }
                     // Where the intake is behind that news, it wakes the lane once it has it.
@@ -1165,7 +1167,7 @@ impl Lander {
                 // Keep a valid gate through a pause. A withdrawal still
                 // retires its jobs, with no replacement until work resumes.
                 if batch.limit() == 0 && !withdrawn {
-                    self.hold_train(lane, asks, batch.held()).await?;
+                    self.hold_train(lane, r, s, asks, batch.held()).await?;
                     return Ok(ReconcileOutcome::Return);
                 }
                 // A changed prefix must fit anew. Preserve its order for
@@ -1899,9 +1901,19 @@ impl Lander {
                 self.minimum_on_main(lane, s, ask, judged, survey).await;
             }
         }
-        let train = lane.train.as_ref().expect("preview");
         for (ask, place, mut judged) in statuses {
-            train.describe(ask.pr, &mut judged);
+            let (note, position) = {
+                let train = lane.train.as_ref().expect("preview");
+                train.describe(ask.pr, &mut judged);
+                (
+                    train.notes.get(&ask.pr).cloned(),
+                    train
+                        .members
+                        .iter()
+                        .position(|m| m.staged.pr == ask.pr)
+                        .map(|i| i + 1),
+                )
+            };
             if let Some(e) = failed
                 && judged
                     .standing
@@ -1918,12 +1930,10 @@ impl Lander {
                     .replace(5, on(5, solo::reason(*waited, limits)));
             }
             let body = self.status_now(ask, &mut judged, place).await?;
-            if lane.told.get(&ask.request) != Some(&body) {
-                if let Some(note) = train.notes.get(&ask.pr) {
-                    tracing::info!(repo=%ask.repo,pr=ask.pr,position=?train.members.iter().position(|m|m.staged.pr==ask.pr).map(|i|i+1),work=%note,"stack progress");
-                }
-                self.tell(ask, &body).await?;
-                lane.told.insert(ask.request.clone(), body);
+            if self.tell(lane, r, s, ask, body).await?
+                && let Some(note) = note
+            {
+                tracing::info!(repo=%ask.repo,pr=ask.pr,position=?position,work=%note,"stack progress");
             }
         }
         Ok(())

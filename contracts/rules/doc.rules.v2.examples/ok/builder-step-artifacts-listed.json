@@ -1,0 +1,9 @@
+{
+  "builder": {
+    "step_artifacts_listed": {
+      "build-1": 20,
+      "build-2": 0,
+      "build-3": 1048576
+    }
+  }
+}

@@ -1935,3 +1935,28 @@ async fn a_route_that_sends_nothing_reuses_ids_seen_on_record() {
     assert_eq!(rule_reads(&second), 3, "{second:?}");
     keeps_contracts(&mut p, &unit);
 }
+
+#[tokio::test]
+async fn stale_open_land_does_not_mask_new_head_wait() {
+    let (mut p, unit, ctx, _a) = queued(|_| ()).await;
+    let before = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(before.on, "landing");
+    assert_eq!(
+        before.owed_by,
+        hgl_ai_kit::wait::Debtor::Unit {
+            name: "lander".into(),
+            host: None,
+        }
+    );
+
+    push(&ctx, 50).await;
+    assert_tasks_covered(&ctx).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    let after = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(after.on, "review");
+    assert_eq!(
+        after.owed_by,
+        hgl_ai_kit::wait::Debtor::Seat(asks(&p)[1].env.recipient().unwrap())
+    );
+    keeps_contracts(&mut p, &unit);
+}

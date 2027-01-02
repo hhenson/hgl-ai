@@ -390,12 +390,7 @@ impl Unit for Tester {
             checks.extend(lane.apple_check());
             checks.push(lane.weight_check());
         }
-        if self.jobs.serving.lock().unwrap().is_none() {
-            checks.push(Check::ok(
-                "standby",
-                "no work until the other tester lets go",
-            ));
-        } else {
+        if self.jobs.serving.lock().unwrap().is_some() {
             checks.extend(lane.scratch_check());
             checks.extend(lane.memory_check());
         }
@@ -597,7 +592,6 @@ mod replaced;
 mod request;
 mod rescue;
 pub(crate) mod resources;
-mod standby;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
@@ -946,12 +940,12 @@ impl Worker {
         let lane = self.lane.clone();
         let held = self.root_cleanup.clone().lock_owned().await;
         // The work is held, so no earlier tester takes one more.
-        let (beside, local) = tokio::task::spawn_blocking(move || {
+        let (beside, beside_held, local) = tokio::task::spawn_blocking(move || {
             let _held = held;
             // This also removes the files that nobody holds: what a stop left, also of a
             // run whose directory is gone.
-            let beside = lane.live.others().context("runs of an earlier tester")?;
-            let beside: BTreeSet<_> = beside.runs.into_keys().collect();
+            let others = lane.live.others().context("runs of an earlier tester")?;
+            let beside: BTreeSet<_> = others.runs.into_keys().collect();
             if let Err(e) = ends::sweep(lane.live.dir(), &beside) {
                 tracing::warn!(%e, "lock files of tasks are left for the next start");
             }
@@ -969,6 +963,9 @@ impl Worker {
             }
             #[cfg(windows)]
             lane.launcher.take_over()?;
+            for process in &others.gone {
+                lane.live.forget(process);
+            }
             // The runs of an earlier tester use the scratch. The next start that has the
             // root alone does this.
             if beside.is_empty() {
@@ -979,7 +976,7 @@ impl Worker {
             // Also beside an earlier tester, whose disk stays.
             lane.count_memory_disk()?;
             let local = lane::unmarked_runs(&lane.cfg.root);
-            Ok::<_, anyhow::Error>((beside, local))
+            Ok::<_, anyhow::Error>((beside, others.held, local))
         })
         .await??;
         if !beside.is_empty() {
@@ -1094,8 +1091,8 @@ impl Worker {
             *self.serving.lock().unwrap() = Some(h.clone());
             let queued = intake.starting.take().unwrap();
             drop(intake);
-            for id in beside {
-                self.follow_former(h.clone(), id);
+            for held in beside_held {
+                self.follow_former(h.clone(), held);
             }
             for (id, by) in unwoken {
                 self.wake_later(id, by);

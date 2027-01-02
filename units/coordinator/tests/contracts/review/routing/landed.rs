@@ -1348,3 +1348,31 @@ async fn landed_pick_uses_one_policy_even_when_the_rules_move() {
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn post_landing_escalation_records_escalate_wait() {
+    use hgl_ai_kit::wait::{Debtor, Then};
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &binds(&p)[0]).await;
+    let first = asks(&p).remove(0);
+
+    let mut out = read_login(50, "host-b", "codex-b", false);
+    inject(&p, &mut out);
+    play(&ctx, &out).await;
+
+    let crash = turn_of(&p, "failed", "crash-1", &first);
+    play(&ctx, &crash).await;
+
+    let escalations = all(&p, "note.escalate");
+    assert_eq!(escalations.len(), 1);
+    let w = crate::waiting::wait_of(&ctx, "demo", U).await.unwrap();
+    assert_eq!(w.on, "escalate");
+    assert_eq!(w.then, Then::Alarm);
+    assert_eq!(
+        w.owed_by,
+        Debtor::Seat(escalations[0].env.recipient().unwrap())
+    );
+    assert!(answering.findings().is_empty());
+}
