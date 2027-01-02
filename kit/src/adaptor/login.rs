@@ -7,9 +7,30 @@
 //! a v3 adaptor places it under the root of its settings, `<logins>/<account>`, so two
 //! accounts are two directories apart by construction.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::binding::Binding;
+
+/// The home of this user in the system's list, which a Seatbelt profile lets a run read.
+// new-copy: exception: moved to kit for hgl-ai#8771; unit copies removed in hgl-ai#8776 and hgl-ai#7882
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut buffer = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the row is plain data, and every pointer is valid for its length. A row that
+    // was found points into the buffer, which outlives the copy of its directory.
+    let dir = unsafe {
+        let mut row: libc::passwd = std::mem::zeroed();
+        let uid = libc::geteuid();
+        let failed = libc::getpwuid_r(uid, &mut row, buffer.as_mut_ptr(), buffer.len(), &mut found);
+        if failed != 0 || found.is_null() || row.pw_dir.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(row.pw_dir).to_bytes().to_vec()
+    };
+    Some(PathBuf::from(OsString::from_vec(dir))).filter(|dir| dir.is_absolute())
+}
 
 /// Why a login's directory cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,5 +282,10 @@ mod tests {
             inside.checked("login-c"),
             Err(LoginError::Unusable("login directories must be separate"))
         );
+    }
+
+    #[test]
+    fn account_home_returns_an_absolute_path() {
+        assert!(account_home().is_some_and(|home| home.is_absolute()));
     }
 }
