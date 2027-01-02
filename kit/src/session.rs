@@ -257,6 +257,9 @@ struct Entry {
     zombie: bool,
     #[cfg(any(target_os = "macos", test))]
     before: Option<u128>,
+    // A zombie already before the listing.
+    #[cfg(any(target_os = "macos", test))]
+    dead_before: bool,
 }
 
 impl Entry {
@@ -267,6 +270,8 @@ impl Entry {
             zombie: false,
             #[cfg(any(target_os = "macos", test))]
             before: None,
+            #[cfg(any(target_os = "macos", test))]
+            dead_before: false,
         }
     }
 }
@@ -288,6 +293,9 @@ enum Seen<P> {
     Inherited,
     Missing,
     NewlyDead,
+    // Dead before the listing, which then has all that it forked.
+    #[cfg(any(target_os = "macos", test))]
+    DeadBefore,
     Delivered,
     Live(P),
 }
@@ -329,6 +337,16 @@ fn classify<P>(p: P, exited: impl FnOnce(&P) -> io::Result<bool>) -> io::Result<
     }
 }
 
+fn dead<P>(entry: Entry) -> Seen<P> {
+    match entry {
+        #[cfg(any(target_os = "macos", test))]
+        Entry {
+            dead_before: true, ..
+        } => Seen::DeadBefore,
+        _ => Seen::NewlyDead,
+    }
+}
+
 fn member(
     entry: Entry,
     sid: u32,
@@ -337,7 +355,7 @@ fn member(
 ) -> io::Result<Seen<Process>> {
     let pid = entry.pid;
     if entry.zombie {
-        return Ok(Seen::NewlyDead);
+        return Ok(dead(entry));
     }
     match session_id(pid) {
         Ok(id) if id == sid => {}
@@ -569,10 +587,8 @@ mod tests {
     pub(super) fn entries(ids: &[u32]) -> Vec<Entry> {
         ids.iter()
             .map(|&pid| Entry {
-                pid,
                 identity: Some(pid.into()),
-                zombie: false,
-                before: None,
+                ..Entry::unidentified(pid)
             })
             .collect()
     }
