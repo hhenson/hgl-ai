@@ -50,9 +50,9 @@ the Ready job had a prepared base, and only for that exact base
 In `[builder].judge_repository`, a Ready build at a Batch tip stores no Ready key. Its gate
 must prove the chain and routing PR first. Other repositories also omit
 the key at a Batch tip when the Ready pass could answer a full gate.
-Those repositories use `ready.v6` for all units except `repository`,
-which uses it only for full plans. Non-full `repository` plans and all
-Ready builds in `[builder].judge_repository` keep `ready.v5`. A gate accepts only keys from
+Every non-`repository` unit uses `ready.v7`. For `repository`, unjudged
+full plans use `ready.v6`, while non-full plans and
+`[builder].judge_repository` keep `ready.v5`. A gate accepts only keys from
 the policy that applies to it.
 
 ## The steps of a whole repository

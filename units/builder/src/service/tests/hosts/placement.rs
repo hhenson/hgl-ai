@@ -504,6 +504,25 @@ async fn local_choice_survives_a_load_change_before_admission() {
     worker.drained().await;
 }
 
+fn reserved_check_request(dir: &std::path::Path, repo: &str) -> Message {
+    fs::write(
+        dir.join("demo"),
+        format!(
+            "{}[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
+            RECIPE.replace("repo='demo'", &format!("repo='{repo}'"))
+        ),
+    )
+    .unwrap();
+    let mut ask = role_request(FIRST);
+    ask.body["repo"] = repo.into();
+    ask.env.about.as_mut().unwrap().repo = Some(repo.into());
+    ask.body["purpose"] = "iterate".into();
+    ask.body["worktree_trigger"] = "manual".into();
+    ask.body["steps"] = json!(["checks-units"]);
+    ask.body.as_object_mut().unwrap().remove("arch");
+    ask
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
     let (memory, _) = fleet();
@@ -513,21 +532,7 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
     let worker = pair(&site, "aarch64").await;
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
     fs::create_dir(&dir).unwrap();
-    fs::write(
-        dir.join("demo"),
-        format!(
-            "{}[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
-            RECIPE.replace("repo='demo'", "repo='hgl-ai'")
-        ),
-    )
-    .unwrap();
-    let mut ask = role_request(FIRST);
-    ask.body["repo"] = "hgl-ai".into();
-    ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
-    ask.body["purpose"] = "iterate".into();
-    ask.body["worktree_trigger"] = "manual".into();
-    ask.body["steps"] = json!(["checks-units"]);
-    ask.body.as_object_mut().unwrap().remove("arch");
+    let mut ask = reserved_check_request(&dir, "hgl-ai");
     assert_eq!(
         worker
             .route(site.h.as_ref(), &ask)
@@ -705,18 +710,7 @@ async fn a_configured_second_judge_repository_gets_generated_checks_and_reserved
         );
 
         // Reserved check name conflict screening applies only to the configured judge.
-        let reserved = format!(
-            "{}[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
-            RECIPE.replace("repo='demo'", &format!("repo='{repo}'"))
-        );
-        fs::write(dir.join("demo"), &reserved).unwrap();
-        let mut ask = role_request(FIRST);
-        ask.body["repo"] = repo.into();
-        ask.env.about.as_mut().unwrap().repo = Some(repo.into());
-        ask.body["purpose"] = "iterate".into();
-        ask.body["worktree_trigger"] = "manual".into();
-        ask.body["steps"] = json!(["checks-units"]);
-        ask.body.as_object_mut().unwrap().remove("arch");
+        let ask = reserved_check_request(&dir, repo);
         assert_eq!(
             worker.route(h, &ask).await.unwrap().as_deref(),
             Some(if expect_judge { MAC } else { LINUX }),
