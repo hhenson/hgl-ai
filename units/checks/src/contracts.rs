@@ -469,6 +469,7 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         .iter()
         .filter_map(|p| p.strip_suffix(SCHEMA))
         .collect();
+    version_inventory(&ids, &head_schemas, &mut report);
     for id in &ids {
         for kind in ["ok", "bad"] {
             let found = head_paths
@@ -726,6 +727,55 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
     Ok(report)
 }
 
+/// The version debt that the change rules leave in place: every published family with more
+/// than one version, and every reference between versions of one id.
+fn version_inventory(ids: &[&str], schemas: &BTreeMap<&str, Value>, report: &mut Report) {
+    let mut published: BTreeMap<&str, BTreeMap<u32, &str>> = BTreeMap::new();
+    for id in ids {
+        let bare = id.rsplit('/').next().unwrap_or(id);
+        let Some((family, version)) = versions::split(bare) else {
+            continue;
+        };
+        published.entry(family).or_default().insert(version, id);
+    }
+    for (family, versions) in published {
+        if versions.len() < 2 {
+            continue;
+        }
+        let list = versions
+            .keys()
+            .map(|version| format!("v{version}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let newest = versions.last_key_value().expect("two or more versions").1;
+        report.push(
+            Finding::new(
+                "version-count",
+                format!("{newest}{SCHEMA}"),
+                format!("{family} has {} published versions: {list}", versions.len()),
+            )
+            .advisory(),
+        );
+    }
+    for (&path, schema) in schemas {
+        let others = own_versions(path, schema);
+        if others.is_empty() {
+            continue;
+        }
+        report.push(
+            Finding::new(
+                "version-ref",
+                path,
+                format!(
+                    "refers to other version(s) of its own id: {}",
+                    others.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            )
+            .advisory(),
+        );
+    }
+}
+
 /// The other versions of its own id that the schema at `path` refers to.
 fn own_versions(path: &str, schema: &Value) -> BTreeSet<String> {
     let id = |path: &str| -> Option<String> {
@@ -911,6 +961,44 @@ mod tests {
             let head = [v1.clone(), v2.clone(), version(3, target)];
             assert_eq!(found(&both, &head), [""; 0], "{target}");
         }
+    }
+
+    #[test]
+    fn published_version_debt_is_advisory_even_without_a_base() {
+        let v1 = format!("{ID}.schema.json");
+        let v2 = ID.replace(".v1", ".v2") + SCHEMA;
+        let files = vec![
+            (
+                v1.clone(),
+                json!({"properties": {"old": {"$ref": "evt.demo.done.v2.schema.json"}}})
+                    .to_string(),
+            ),
+            (v2.clone(), schema("")),
+            (
+                "contracts/demo/evt.demo.other.v1.schema.json".into(),
+                schema(""),
+            ),
+        ];
+        let report = check(&input(files, None)).unwrap();
+        let found: Vec<_> = report
+            .findings()
+            .iter()
+            .filter(|finding| matches!(finding.rule, "version-count" | "version-ref"))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|finding| finding.advisory));
+        let count = found
+            .iter()
+            .find(|finding| finding.rule == "version-count")
+            .unwrap();
+        assert_eq!(count.file, v2);
+        assert!(count.message.contains("2 published versions: v1, v2"));
+        let reference = found
+            .iter()
+            .find(|finding| finding.rule == "version-ref")
+            .unwrap();
+        assert_eq!(reference.file, v1);
+        assert!(reference.message.contains("evt.demo.done.v2"));
     }
 
     #[test]
