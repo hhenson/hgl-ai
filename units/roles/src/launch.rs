@@ -3,6 +3,7 @@
 use crate::{
     Env,
     child::Stop,
+    client::{CLIENT_ENV, Client},
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
@@ -685,17 +686,17 @@ pub async fn launch(
     }
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
     let history = crate::prompt::existing_history_dir(dir, &j.seat);
-    let mut reads: Vec<&Path> = Vec::new();
-    if let Some(dir) = output.as_deref() {
-        reads.push(dir);
-    }
-    if let Some(dir) = history.as_deref() {
-        reads.push(dir);
-    }
     #[cfg(target_os = "linux")]
     let record = Some(idle.slice_record()?);
     #[cfg(not(target_os = "linux"))]
     let record: Option<PathBuf> = None;
+    let client = Client::of(env);
+    let reads = [
+        output.as_deref(),
+        history.as_deref(),
+        client.as_ref().map(Client::dir),
+    ];
+    let reads: Vec<_> = reads.into_iter().flatten().collect();
     let mut cmd = cap(
         env,
         j,
@@ -720,6 +721,9 @@ pub async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if let Some(client) = &client {
+        cmd.env(CLIENT_ENV, client.program());
+    }
     if j.writes() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
