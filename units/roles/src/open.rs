@@ -26,14 +26,12 @@ fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
 
 /// 1-indexed inclusive line range (`1 <= start <= end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Lines {
     start: usize,
     end: usize,
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Wanted {
     repo: String,
     /// From the root of the repository.

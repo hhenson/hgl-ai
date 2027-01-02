@@ -38,7 +38,17 @@ impl Survey {
 
     /// Read the evidence that these changes need. Ask for the whole look at once: a page
     /// can have facts of many changes, and is read again for each later call.
-    pub(in crate::service) async fn select(
+    #[inline(never)]
+    pub(in crate::service) fn select<'f>(
+        &'f mut self,
+        lander: &'f Lander,
+        repo: &'f str,
+        changes: impl Iterator<Item = (u64, u64, risk::Issues)> + Send + 'f,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.select_inner(lander, repo, changes))
+    }
+
+    async fn select_inner(
         &mut self,
         lander: &Lander,
         repo: &str,
@@ -50,7 +60,18 @@ impl Survey {
         Ok(())
     }
 
-    pub(in crate::service) async fn read(
+    #[inline(never)]
+    pub(in crate::service) fn read<'f>(
+        &'f mut self,
+        lander: &'f Lander,
+        lane: &'f Lane,
+        s: &'f Settings,
+        pulls: impl Iterator<Item = (u64, u64)> + Send + 'f,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.read_inner(lander, lane, s, pulls))
+    }
+
+    async fn read_inner(
         &mut self,
         lander: &Lander,
         lane: &Lane,
@@ -87,6 +108,6 @@ impl Survey {
             (pr, issue, issues)
         });
         let subjects: Vec<_> = subjects.collect();
-        Box::pin(self.select(lander, &lane.repo, subjects.into_iter())).await
+        self.select(lander, &lane.repo, subjects.into_iter()).await
     }
 }

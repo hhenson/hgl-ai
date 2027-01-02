@@ -160,9 +160,9 @@ impl WithValue {
 pub trait Command {
     fn unit(&self) -> &str;
     fn version(&self) -> &str;
-    /// The program's command groups by another name than the unit's, such as the lander's
-    /// `land`, for `GROUP handled`. Name one only if the word after it is always a verb:
-    /// in `restart HOST` it is the caller's own.
+    /// The program's command groups by another name than the unit's, for `GROUP handled`.
+    /// Without one here such a group passes the words on to [`Command::run`]. Name one only
+    /// if the word after it is always a verb: in `restart HOST` it is the caller's own.
     fn groups(&self) -> &[&str] {
         &[]
     }
@@ -356,7 +356,9 @@ impl Write for CommandOutput<'_> {
 /// Run the result of [parse] or [parse_process] with the caller's streams.
 /// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
 /// A caller can add `--json` to `args` after parsing to require a JSON result.
-/// On a parse error, only a global `--json` selects JSON output.
+/// On a parse error, a global `--json` selects JSON output. So does one in the place of a
+/// missing file after `--host-file` or `--request`, where the added flag can land. One that
+/// is the value of an override's option selects nothing.
 /// The command gets `stdin` as supplied here, without reading the request again.
 pub fn run_parsed(
     cmd: &dyn Command,
@@ -368,7 +370,18 @@ pub fn run_parsed(
 ) -> i32 {
     let json = match &parsed {
         Ok(ctx) => ctx.json || arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
-        Err(_) => arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
+        // The caller may have mapped the error, so it cannot tell who wrote the flag.
+        Err(_) => arguments(args, false).any(|arg| {
+            matches!(
+                arg,
+                Ok(Arg::Json
+                    | Arg::File {
+                        path: "--json",
+                        inline: false,
+                        ..
+                    })
+            )
+        }),
     };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
@@ -604,6 +617,29 @@ mod tests {
             serde_json::from_slice::<Value>(&out).unwrap(),
             json!({ "missing": ["linux"], "error": "not ready: not met" })
         );
+    }
+
+    /// The seat commands map the parse error, then add the flag.
+    #[test]
+    fn a_json_result_can_be_required_after_an_option_without_its_file() {
+        for flag in ["--host-file", "--request"] {
+            let mut args = vec!["run".to_owned(), flag.to_owned()];
+            let mut stdin = io::empty();
+            let parsed = parse(&args, &mut stdin).map_err(|e| {
+                assert!(e.is::<Usage>(), "{e:#}");
+                WithValue::new(anyhow::anyhow!("{e:#}"), json!({ "ended": "cannot-start" })).into()
+            });
+            args.push("--json".into());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_parsed(&Echo, &args, parsed, &mut stdin, &mut out, &mut err);
+            assert_eq!(code, EXIT_FAIL);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out).unwrap(),
+                json!({ "ended": "cannot-start", "error": format!("{flag} needs a file") })
+            );
+        }
+        let (code, out, _) = call(&["say", "--request", "-", "--host-file=--json"], "bad");
+        assert_eq!((code, &*out), (EXIT_FAIL, ""));
     }
 
     #[test]

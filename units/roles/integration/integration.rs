@@ -32,6 +32,8 @@ mod distil;
 mod ended;
 #[path = "escalate/mod.rs"]
 mod escalate;
+#[path = "exchange/mod.rs"]
+mod exchange;
 #[path = "follow_check/mod.rs"]
 mod follow_check;
 #[path = "layers/mod.rs"]
@@ -54,6 +56,8 @@ mod place;
 mod platform;
 #[path = "prepared/mod.rs"]
 mod prepared;
+#[path = "programs/mod.rs"]
+mod programs;
 #[path = "record/mod.rs"]
 mod record;
 #[path = "relay/mod.rs"]
@@ -792,30 +796,27 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
     assert_eq!(r["record"]["start_head"], start);
 }
 
+/// The program `bin` of another unit, built here.
+fn built(unit: &str, bin: &str) -> PathBuf {
+    let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
+        .expect("run the Roles integration recipe to build another unit");
+    let target = PathBuf::from(build_dir).join(unit);
+    let status = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(format!("../{unit}/Cargo.toml"))
+        .args(["--bin", bin, "--target-dir"])
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not build {unit}: {status}");
+    target.join("debug").join(bin)
+}
+
 impl Fixture {
     fn use_real_tree(&mut self) {
         static TREE: OnceLock<PathBuf> = OnceLock::new();
-        let binary = TREE.get_or_init(|| {
-            let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
-                .expect("run the Roles integration recipe to build Tree");
-            let target = PathBuf::from(build_dir).join("tree");
-            let status = Command::new(env!("CARGO"))
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args([
-                    "build",
-                    "--locked",
-                    "--manifest-path",
-                    "../tree/Cargo.toml",
-                    "--bin",
-                    "tree",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .status()
-                .unwrap();
-            assert!(status.success(), "could not build Tree: {status}");
-            target.join("debug/tree")
-        });
+        let binary = TREE.get_or_init(|| built("tree", "tree"));
         assert!(
             binary.is_file(),
             "missing staged Tree at {}",
@@ -1026,8 +1027,10 @@ fn reassignment_preserves_tree_busy_and_removed_handling() {
     }
 }
 
-#[test]
-fn a_restarted_bridge_pushes_the_owed_commit_once() {
+/// Reject the initial implementor push, run `retry` before and after reopening the forge,
+/// verify the owed commit is pushed once with no second model run, and return
+/// `(head, refused_retry, paid_retry)`.
+fn retry_owed_push(retry: impl FnOnce(&Value, &str) -> Value) -> (String, Value, Value) {
     let f = Fixture::new();
     let hook = f.forge.join("hooks/pre-receive");
     script(&hook, "exit 1");
@@ -1040,9 +1043,7 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     let first = f.head();
     assert_eq!(r["record"]["end_head"], first);
     assert_eq!(r["run"]["result_ok"], true);
-    let mut retry =
-        contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
-    retry["owed"]["turn"] = json!("evt-first");
+    let retry = retry(&req, &first);
     let blocked = f.turn(&retry);
     assert_eq!(blocked["record"]["from_turn"], "evt-first");
     assert_eq!(blocked["record"]["end_head"], first);
@@ -1054,7 +1055,6 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     assert_eq!(result["record"]["end_head"], first);
     assert_eq!(result["record"]["forge_has"], true);
     assert!(result["record"].get("owed_host").is_none());
-    assert_eq!(result["outcome"], "clean", "{result}");
     assert_eq!(result["owed_end"]["turn"], "evt-first");
     assert_eq!(result["owed_end"]["head"], first);
     assert_eq!(result["owed_end"]["commits"], json!([first]));
@@ -1070,6 +1070,18 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
             .trim(),
         first
     );
+    (first, blocked, result)
+}
+
+#[test]
+fn a_restarted_bridge_pushes_the_owed_commit_once() {
+    let (_, _, result) = retry_owed_push(|_, _| {
+        let mut retry =
+            contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
+        retry["owed"]["turn"] = json!("evt-first");
+        retry
+    });
+    assert_eq!(result["outcome"], "clean", "{result}");
 }
 
 /// hgl-ai#4523: state folds a comment after the turn began that it was made before.

@@ -29,7 +29,6 @@ const ENVELOPE: usize = 4 << 10;
 
 /// The body of one `evt.roles.question`, and its thread where the words name one.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Words {
     thread: Option<String>,
     body: Value,

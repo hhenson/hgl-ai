@@ -7,12 +7,39 @@ use std::time::Duration;
 /// How many of a host's last builds tell how long one takes there.
 const SAMPLE: usize = 20;
 
+/// The TEST slots for one repository at one host, from its live figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TestSlots {
+    /// Confirmed in-force count for the host's current start.
+    InForce(u64),
+    /// The host has claimed a start epoch whose `doc.builder.resources.<host>`
+    /// row is not published yet (e.g. during startup or restart).
+    Unavailable,
+}
+
+impl TestSlots {
+    pub(super) fn count(self) -> u64 {
+        match self {
+            Self::InForce(n) => n,
+            Self::Unavailable => 0,
+        }
+    }
+
+    pub(super) fn confirmed(self) -> bool {
+        matches!(self, Self::InForce(n) if n > 0)
+    }
+
+    pub(super) fn may_have_slot(self) -> bool {
+        matches!(self, Self::InForce(n) if n > 0) || matches!(self, Self::Unavailable)
+    }
+}
+
 /// By host, how many builds of one repository use its TEST slots and how many wait for them.
 /// One that is known to end for a newer ask takes no place.
 pub(super) struct Tests(BTreeMap<String, (u64, u64)>);
 
 /// Where the pending build `r` is or will be. One that was accepted has a host once it is chosen.
-fn host_of(r: &Value) -> Option<&str> {
+pub(super) fn host_of(r: &Value) -> Option<&str> {
     match accepted::is_unplaced(r) {
         true => r["placing"]["choice"]["host"].as_str(),
         false => r["host"].as_str(),
@@ -114,6 +141,45 @@ impl Worker {
         let shown = shown.filter(|d| d.value["owner"] == owner);
         let slots = shown.and_then(|d| d.value["in_force"]["set"]["test_slots"][repo].as_u64());
         Ok(slots.unwrap_or(0))
+    }
+
+    /// The TEST slots for `repo` that are in force at `host`, by its current owner epoch.
+    /// Distinguishes a confirmed zero from figures that a restarting start has not published yet.
+    pub(super) async fn in_force_test_slots(
+        &self,
+        h: &dyn Hub,
+        host: &str,
+        repo: &str,
+    ) -> Result<TestSlots> {
+        if host == self.lane.cfg.host {
+            return Ok(TestSlots::InForce(self.slots.test_slots(repo).into()));
+        }
+        let owner = h.doc_get(&owner::owner_doc(host)).await?;
+        let epoch = match &owner {
+            Some(owner) => owner.value["epoch"].as_i64(),
+            None => h
+                .doc_get(&format!("doc.builder.sign.{host}"))
+                .await?
+                .and_then(|sign| sign.value["owner"].as_i64()),
+        };
+        let shown = h.doc_get(&format!("{}{host}", resources::IN_FORCE)).await?;
+        let Some(epoch) = epoch else {
+            return Ok(if owner.is_some() || shown.is_some() {
+                TestSlots::Unavailable
+            } else {
+                TestSlots::InForce(0)
+            });
+        };
+        match shown {
+            Some(d) if d.value["owner"] == epoch => Ok(TestSlots::InForce(
+                d.value["in_force"]["set"]["test_slots"][repo]
+                    .as_u64()
+                    .unwrap_or(0),
+            )),
+            Some(_) => Ok(TestSlots::Unavailable),
+            None if owner.is_some() => Ok(TestSlots::Unavailable),
+            None => Ok(TestSlots::InForce(0)),
+        }
     }
 
     /// The choice of a host among `candidates` that holds compiled files for the build `of`,
