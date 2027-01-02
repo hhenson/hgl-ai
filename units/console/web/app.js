@@ -149,11 +149,25 @@ const asksFor = (row) => [
   row.blocked && !row.detail ? h("small", null, "Why is not stated here", row.issue ? [", see ", a(row.issue, "its issue")] : "") : null,
 ];
 
+/** What the task waits for, in one line from its `wait.v1` record. */
+function waitLine(w) {
+  if (!w) return null;
+  if (w.missing) return h("small", { class: "wait warn", title: w.says }, w.says);
+  const ago = w.since ? model.ago(w.since, now(), LEAST) : "";
+  const since = w.since ? `since ${clock(w.since)}${ago ? ` (${ago})` : ""}` : "";
+  const until = w.until ? `${w.then === "retry" ? "looks again" : "alarm due"} ${clock(w.until)}` : "";
+  const text = [w.says, w.owes, since, until].filter(Boolean).join(" · ");
+  const full = w.way ? `${text} · ${w.way}` : text;
+  return h("small", { class: w.late ? "wait warn" : "wait", title: full },
+    w.late ? "▲ " : "", text, w.way ? [" · ", h("code", null, w.way)] : null);
+}
+
 const taskRow = (row) =>
   h("li", { class: [row.person && "person", row.late && "overdue"].filter(Boolean).join(" ") || null, "data-row": row.key },
     h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
     h("div", null, way(row),
       figure("b", row.person ? "● " : "", row.step, row.says),
+      waitLine(row.wait),
       asksFor(row),
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
     h("span", { title: clock(row.since) },
@@ -959,7 +973,7 @@ function tasksView() {
       h("div", null, runsView(), h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
         queue.length
           ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
-            h("small", { title: r.detail || null }, queued(r)))),
+            h("small", { title: r.detail || null }, queued(r)), waitLine(r.wait))),
           queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
@@ -980,7 +994,7 @@ function activeView() {
 function queueView() {
   const { queue } = model.tasks(state.docs, state.status, now());
   return [back(), h("h2", null, "Queue"), h("ol", { class: "card list queue" }, queue.map((r) =>
-    h("li", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, queued(r)), r.detail ? h("div", { class: "quiet" }, h("small", null, r.detail)) : null)))];
+    h("li", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, queued(r)), waitLine(r.wait), r.detail ? h("div", { class: "quiet" }, h("small", null, r.detail)) : null)))];
 }
 
 function landedView() {
@@ -1123,7 +1137,7 @@ function taskView(key) {
     row ? [
       h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
-        fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
+        fact("Step", way(row), h("b", null, row.step), waitLine(row.wait), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         row.since ? fact("Since", clock(row.since),
           row.usual ? h("small", { class: row.late ? "warn" : null }, row.late ? `▲ late, usually ${row.usual}` : `usually ${row.usual}`) : null) : null,
         row.turns.length ? fact("Present turn", row.turns.map((t) => h("div", { title: clock(t.since) }, t.says, " ", h("small", null, t.who))),

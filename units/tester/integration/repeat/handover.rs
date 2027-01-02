@@ -1,18 +1,24 @@
 //! Integration tests for overlapping tester handover (design/v3/tester-handover.md, hgl-ai#6191).
 //! Runs on Linux and macOS with real `cap` subprocesses and FIFO gates (no sleeps).
-use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, until};
+use super::stated::{CHECK, GATE_RUN, Gate, run_of, runs_unit, until};
 use super::*;
 use crate::exec::launch::{RECOVERY, ResultProbe};
-use crate::exec::record::{Container, Record};
+use crate::exec::record::{Container, Held as RecordHeld, Record, Records};
 use crate::service::Worker;
 use futures::channel::mpsc::UnboundedSender;
 
 const ROW: &str = "doc.tester.resources.test-a";
 const LEASE: &str = "doc.tester.standby.test-a";
+const ONE_STEP: &str = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
+    parser='cargo'\nmemcap_gb=1\n";
+const TWO_STEPS: &str = "repo='demo'\n\
+    [[step]]\nname='first'\nrun='tests/check'\nparser='cargo'\nmemcap_gb=1\n\
+    [[step]]\nname='second'\nneeds=['step:first']\nrun='tests/second'\nparser='cargo'\nmemcap_gb=1\n";
 
 struct HandoverSlot {
     stop: UnboundedSender<()>,
     served: tokio::task::JoinHandle<anyhow::Result<hgl_ai_kit::command::Done>>,
+    looks: tokio::sync::oneshot::Receiver<tokio::sync::watch::Receiver<u64>>,
 }
 
 impl HandoverSlot {
@@ -34,13 +40,19 @@ fn spawn_slot(
     let cfg = json!({"host": "test-a", "root": root, "resources": resources});
     let cfg: crate::lane::Settings = serde_json::from_value(cfg).unwrap();
     let (stop, signals) = futures::channel::mpsc::unbounded();
+    let (send_looks, looks) = tokio::sync::oneshot::channel();
     let served = tokio::spawn(crate::cli::serve_lane(h, cfg, signals, move |cfg| {
         let mut lane = Lane::new(cfg)?;
         lane.launcher.marks.extend(pipes);
         lane.launcher.before_result = probe;
+        let _ = send_looks.send(lane.launcher.fenced.looks());
         Ok(lane)
     }));
-    HandoverSlot { stop, served }
+    HandoverSlot {
+        stop,
+        served,
+        looks,
+    }
 }
 
 async fn spawn_standby(
@@ -56,12 +68,43 @@ async fn spawn_standby(
     slot
 }
 
+/// Stop `old`, wait until `new` clears its standby lease, publishes its own non-draining
+/// resource row with `expected_used`, and finishes its initial command-recovery look.
+async fn roll_to(
+    h: &Arc<dyn Hub>,
+    old: &HandoverSlot,
+    new: &mut HandoverSlot,
+    expected_used: u64,
+) -> tokio::sync::watch::Receiver<u64> {
+    let before = h.doc_get(ROW).await.unwrap().unwrap().revision;
+    let mut lease = h.doc_watch(LEASE).await.unwrap();
+    let mut row = h.doc_watch(ROW).await.unwrap();
+    old.stop();
+    while !lease.next().await.unwrap().unwrap().is_deleted() {}
+    loop {
+        let doc = row.next().await.unwrap().unwrap();
+        if doc.revision > before
+            && doc.value["draining"] == false
+            && doc.value["used"] == expected_used
+        {
+            break;
+        }
+    }
+    let mut looks = (&mut new.looks).await.unwrap();
+    looks.wait_for(|&n| n >= 1).await.unwrap();
+    looks
+}
+
 async fn task_build(p: &Player, built: &Value, id: &str, issue: u64) -> Value {
-    let mut other = another(p, built, id, |b| {
-        b["notify_parts"]["issue"] = issue.into();
-    })
-    .await;
+    let mut other = built.clone();
+    other["env"]["id"] = format!("built-{id}").into();
     other["env"]["about"]["issue"] = issue.into();
+    other["body"]["id"] = id.into();
+    other["body"]["head"] = format!("{issue:040x}").into();
+    p.connect("builder")
+        .doc_create(&format!("doc.builder.build.{id}"), build_doc(p, &other))
+        .await
+        .unwrap();
     other
 }
 
@@ -69,6 +112,106 @@ fn gated_program_with_line(gate: &Gate, line: &str) -> Vec<u8> {
     let text = String::from_utf8(gate.program.clone()).unwrap();
     text.replace("echo >&5\n", &format!("echo '{line}'\necho >&5\n"))
         .into_bytes()
+}
+
+async fn pack_two_steps(p: &Player, step2_bytes: Vec<u8>) -> (Value, BTreeMap<String, Vec<u8>>) {
+    let own = BTreeMap::from([
+        ("artifacts/pack/tests.toml".into(), TWO_STEPS.into()),
+        ("artifacts/pack/tests/second".into(), step2_bytes),
+    ]);
+    let (mut built, files) = pack_files(p, own).await;
+    built["body"]["steps"][0]["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push("artifacts/pack/tests/second".into());
+    let id = built["body"]["id"].as_str().unwrap();
+    let builder_hub = p.connect("builder");
+    let key = format!("doc.builder.build.{id}");
+    let rev = builder_hub.doc_get(&key).await.unwrap().unwrap().revision;
+    builder_hub
+        .doc_update(&key, build_doc(p, &built), rev)
+        .await
+        .unwrap();
+    (built, files)
+}
+
+async fn start_gated_run(
+    p: &mut Player,
+    h: &Arc<dyn Hub>,
+    built: &Value,
+    gate: &mut Gate,
+) -> hgl_ai_kit::Revisions {
+    let mut run = h
+        .doc_watch(&format!("doc.tester.run.{GATE_RUN}"))
+        .await
+        .unwrap();
+    p.give_raw("evt.builder.built.v1", built).unwrap();
+    until(&mut run, runs_unit).await;
+    gate.reached(until(&mut run, |r| r["published"] == true))
+        .await;
+    run
+}
+
+async fn create_dead_run(p: &Player, h: &Arc<dyn Hub>, id: &str, issue: u64) -> Value {
+    let mut dead_run = fixture(p, "doc.tester.run.v2", "ready-worker.json");
+    dead_run["id"] = id.into();
+    dead_run["host"] = "test-a".into();
+    dead_run["status"] = "running".into();
+    dead_run["taking"] = true.into();
+    dead_run["sent_start"] = true.into();
+    dead_run["published"] = false.into();
+    dead_run["about"] = json!({"repo": "demo", "issue": issue});
+    h.doc_create(&format!("doc.tester.run.{id}"), dead_run.clone())
+        .await
+        .unwrap();
+    dead_run
+}
+
+fn create_cap_record(records: &Records, evidence: &[u8]) -> RecordHeld {
+    let nonce = crate::exec::launch::new_nonce().unwrap();
+    let held = records
+        .create(Record {
+            nonce,
+            what: "step".into(),
+            owner: std::process::id(),
+            container: Container::Cap { pid: 1, leader: 1 },
+            roots: vec![],
+            boot: hgl_ai_kit::way::boot_id(),
+        })
+        .unwrap();
+    std::fs::write(held.evidence(), evidence).unwrap();
+    held
+}
+
+async fn trigger_end(p: &mut Player, kind: &str, build: &str, about: &Value) {
+    match kind {
+        "cancel" => {
+            let reason = format!("ended: replaced by {}", "a".repeat(40));
+            let lander = p.connect("lander");
+            lander
+                .doc_create(
+                    &format!("doc.lander.cancel.{build}"),
+                    json!({"id": build, "reason": reason}),
+                )
+                .await
+                .unwrap();
+            let mut m = fixture(p, "req.tester.cancel.v1", "replaced.json");
+            m["body"] = json!({"id": GATE_RUN, "reason": reason});
+            p.give_raw("req.tester.cancel.v1", &m).unwrap();
+        }
+        "end" => {
+            let mut ov = fixture(p, "override.tester.v2", "end.json");
+            ov["body"]["item"]["id"] = GATE_RUN.into();
+            p.give_raw("override.tester.v2", &ov).unwrap();
+        }
+        "closure" => {
+            let mut close = fixture(p, "evt.coordinator.decision.v2", "assign.json");
+            close["env"]["about"] = about.clone();
+            close["body"]["action"] = "closed".into();
+            p.give_raw("evt.coordinator.decision.v2", &close).unwrap();
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Proposal test 1: hold a step across a roll. Observe another task start with two places
@@ -83,9 +226,7 @@ async fn handover_roll_places_log_and_end_races() {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate1 = Gate::new();
-        let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
-            parser='cargo'\nmemcap_gb=1\n";
-        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), ONE_STEP.into())]);
         let (built1, mut files) = pack_files(&p, own).await;
         let b1 = built1["body"]["id"].as_str().unwrap().to_owned();
         let b2 = "20261219-090503-ab12cd";
@@ -104,21 +245,10 @@ async fn handover_roll_places_log_and_end_races() {
             vec![gate1.pipes()],
             None,
         );
+        let _run1 = start_gated_run(&mut p, &h, &built1, &mut gate1).await;
 
-        let mut run1 = h
-            .doc_watch(&format!("doc.tester.run.{GATE_RUN}"))
-            .await
-            .unwrap();
-        p.give_raw("evt.builder.built.v1", &built1).unwrap();
-        until(&mut run1, runs_unit).await;
-        gate1
-            .reached(until(&mut run1, |r| r["published"] == true))
-            .await;
-
-        let new = spawn_standby(&h, dir.path(), res, vec![gate1.pipes()], None).await;
-        let mut row = h.doc_watch(ROW).await.unwrap();
-        old.stop();
-        until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
+        let mut new = spawn_standby(&h, dir.path(), res, vec![gate1.pipes()], None).await;
+        let _looks = roll_to(&h, &old, &mut new, 1).await;
 
         // Second task starts and finishes while first is still held in old tester.
         p.give_raw("evt.builder.built.v1", &built2).unwrap();
@@ -155,9 +285,7 @@ async fn handover_roll_places_log_and_end_races() {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate1 = Gate::new();
-        let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
-            parser='cargo'\nmemcap_gb=1\n";
-        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), ONE_STEP.into())]);
         let (built1, mut files) = pack_files(&p, own).await;
         let b1 = built1["body"]["id"].as_str().unwrap().to_owned();
         let b2 = "20261219-090504-ab12cd";
@@ -173,22 +301,12 @@ async fn handover_roll_places_log_and_end_races() {
             vec![gate1.pipes()],
             None,
         );
+        let _run1 = start_gated_run(&mut p, &h, &built1, &mut gate1).await;
 
-        let mut run1 = h
-            .doc_watch(&format!("doc.tester.run.{GATE_RUN}"))
-            .await
-            .unwrap();
-        p.give_raw("evt.builder.built.v1", &built1).unwrap();
-        until(&mut run1, runs_unit).await;
-        gate1
-            .reached(until(&mut run1, |r| r["published"] == true))
-            .await;
+        let mut new = spawn_standby(&h, dir.path(), res, vec![gate1.pipes()], None).await;
+        let _looks = roll_to(&h, &old, &mut new, 1).await;
 
-        let new = spawn_standby(&h, dir.path(), res, vec![gate1.pipes()], None).await;
         let mut row = h.doc_watch(ROW).await.unwrap();
-        old.stop();
-        until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
-
         p.give_raw("evt.builder.built.v1", &built2).unwrap();
         until(&mut row, |r| r["waiting"] == 1).await;
         let run2_key = run_of(h.as_ref(), &json!(b2)).await;
@@ -215,93 +333,42 @@ async fn handover_roll_places_log_and_end_races() {
             let mut p = Player::new(&e.roots()).unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut gate1 = Gate::new();
+            let mut gate2 = Gate::new();
             let mark_dir = tempfile::tempdir().unwrap();
             let step2_mark = mark_dir.path().join("step2-ran");
-            let recipe = "repo='demo'\n\
-                [[step]]\nname='first'\nrun='tests/check'\nparser='cargo'\nmemcap_gb=1\n\
-                [[step]]\nname='second'\nneeds=['step:first']\nrun='tests/second'\nparser='cargo'\nmemcap_gb=1\n";
-            let step2_script = format!(
-                "#!/bin/sh\necho ran >'{}'\necho 'test second ... ok'\n",
-                step2_mark.display()
-            );
-            let own = BTreeMap::from([
-                ("artifacts/pack/tests.toml".into(), recipe.into()),
-                (
-                    "artifacts/pack/tests/second".into(),
-                    step2_script.into_bytes(),
-                ),
-            ]);
-            let (built1, mut files) = pack_files(&p, own).await;
+            let step2_bytes = if race_pass {
+                gate2.program.clone()
+            } else {
+                format!(
+                    "#!/bin/sh\necho ran >'{}'\necho 'test second ... ok'\n",
+                    step2_mark.display()
+                )
+                .into_bytes()
+            };
+            let (built1, mut files) = pack_two_steps(&p, step2_bytes).await;
             let b1 = built1["body"]["id"].as_str().unwrap().to_owned();
             files.insert(format!("{b1}:{CHECK}"), gate1.program.clone());
             let server = builder(&p, files).await;
             let h = p.connect("tester");
             let res = json!({"slots": 2, "concurrency": 1, "step_reserve_gib": 0});
-            let pipes = vec![gate1.pipes(), mark_dir.path().to_path_buf()];
+            let pipes = vec![gate1.pipes(), gate2.pipes(), mark_dir.path().to_path_buf()];
             let old = spawn_slot(h.clone(), dir.path(), res.clone(), pipes.clone(), None);
-
             let run1_key = format!("doc.tester.run.{GATE_RUN}");
-            let mut run1 = h.doc_watch(&run1_key).await.unwrap();
-            p.give_raw("evt.builder.built.v1", &built1).unwrap();
-            until(&mut run1, runs_unit).await;
-            gate1
-                .reached(until(&mut run1, |r| r["published"] == true))
-                .await;
+            let mut run1 = start_gated_run(&mut p, &h, &built1, &mut gate1).await;
 
-            let new = spawn_standby(&h, dir.path(), res, pipes, None).await;
-            let mut row = h.doc_watch(ROW).await.unwrap();
-            old.stop();
-            until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
-
-            let trigger = |p: &Player| {
-                let b1 = b1.clone();
-                let kind = kind;
-                async move {
-                    match kind {
-                        "cancel" => {
-                            let reason = format!("ended: replaced by {}", "a".repeat(40));
-                            let lander = p.connect("lander");
-                            lander
-                                .doc_create(
-                                    &format!("doc.lander.cancel.{b1}"),
-                                    json!({"id": b1, "reason": reason}),
-                                )
-                                .await
-                                .unwrap();
-                            let mut m = fixture(p, "req.tester.cancel.v1", "replaced.json");
-                            m["body"] = json!({"id": GATE_RUN, "reason": reason});
-                            p.give_raw("req.tester.cancel.v1", &m).unwrap();
-                        }
-                        "end" => {
-                            let mut ov = fixture(p, "override.tester.v2", "end.json");
-                            ov["body"]["item"]["id"] = GATE_RUN.into();
-                            p.give_raw("override.tester.v2", &ov).unwrap();
-                        }
-                        "closure" => {
-                            let mut close =
-                                fixture(p, "evt.coordinator.decision.v2", "assign.json");
-                            close["env"]["about"] = built1["env"]["about"].clone();
-                            close["body"]["action"] = "closed".into();
-                            p.give_raw("evt.coordinator.decision.v2", &close).unwrap();
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            };
+            let mut new = spawn_standby(&h, dir.path(), res, pipes, None).await;
+            let _looks = roll_to(&h, &old, &mut new, 1).await;
 
             if race_pass {
-                // Let both steps finish and race the end against the final pass commit.
-                let pass_put = p.hub.gate(&format!("put:{run1_key}"));
+                // Hold step2 at gate2, then race the end against the final pass commit.
                 gate1.open();
-                // Wait until step2 finishes (step1 progress writes also put the run doc).
-                loop {
-                    pass_put.reached().await;
-                    if step2_mark.exists() {
-                        break;
-                    }
-                    pass_put.open();
-                }
-                trigger(&p).await;
+                gate2
+                    .reached(until(&mut run1, |r| r["published"] == true))
+                    .await;
+                let pass_put = p.hub.gate(&format!("put:{run1_key}"));
+                gate2.open();
+                pass_put.reached().await;
+                trigger_end(&mut p, kind, &b1, &built1["env"]["about"]).await;
                 pass_put.open();
                 old.end().await;
                 let ended = until(&mut run1, |r| r["published"] == true).await;
@@ -316,7 +383,7 @@ async fn handover_roll_places_log_and_end_races() {
                 );
             } else {
                 // Race the end against step2 launch while step1 is held at gate1.
-                trigger(&p).await;
+                trigger_end(&mut p, kind, &b1, &built1["env"]["about"]).await;
                 until(&mut run1, |r| !r["ending"].is_null()).await;
                 gate1.open();
                 old.end().await;
@@ -343,9 +410,7 @@ async fn handover_three_testers_with_two_places() {
     let dir = tempfile::tempdir().unwrap();
     let mut gate1 = Gate::new();
     let mut gate2 = Gate::new();
-    let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
-        parser='cargo'\nmemcap_gb=1\n";
-    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), ONE_STEP.into())]);
     let (built1, mut files) = pack_files(&p, own).await;
     let b1 = built1["body"]["id"].as_str().unwrap().to_owned();
     let b2 = "20261219-090510-ab12cd";
@@ -361,22 +426,13 @@ async fn handover_three_testers_with_two_places() {
 
     // Tester 1 starts Build 1 and holds it at gate1.
     let t1 = spawn_slot(h.clone(), dir.path(), res.clone(), pipes.clone(), None);
-    let mut run1 = h
-        .doc_watch(&format!("doc.tester.run.{GATE_RUN}"))
-        .await
-        .unwrap();
-    p.give_raw("evt.builder.built.v1", &built1).unwrap();
-    until(&mut run1, runs_unit).await;
-    gate1
-        .reached(until(&mut run1, |r| r["published"] == true))
-        .await;
+    let _run1 = start_gated_run(&mut p, &h, &built1, &mut gate1).await;
 
     // Roll to Tester 2; Tester 2 starts Build 2 and holds it at gate2.
-    let t2 = spawn_standby(&h, dir.path(), res.clone(), pipes.clone(), None).await;
-    let mut row = h.doc_watch(ROW).await.unwrap();
-    t1.stop();
-    until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
+    let mut t2 = spawn_standby(&h, dir.path(), res.clone(), pipes.clone(), None).await;
+    let _looks2 = roll_to(&h, &t1, &mut t2, 1).await;
 
+    let mut row = h.doc_watch(ROW).await.unwrap();
     p.give_raw("evt.builder.built.v1", &built2).unwrap();
     until(&mut row, |r| r["used"] == 2).await;
     let run2_key = run_of(h.as_ref(), &json!(b2)).await;
@@ -386,11 +442,11 @@ async fn handover_three_testers_with_two_places() {
         .await;
 
     // Roll again to Tester 3 while Tester 1 and Tester 2 each hold one of the two places.
-    let t3 = spawn_standby(&h, dir.path(), res, pipes, None).await;
-    t2.stop();
-    until(&mut row, |r| r["draining"] == false && r["used"] == 2).await;
+    let mut t3 = spawn_standby(&h, dir.path(), res, pipes, None).await;
+    let _looks3 = roll_to(&h, &t2, &mut t3, 2).await;
 
     // Build 3 arrives at Tester 3 and must wait until either run releases its place.
+    let mut row = h.doc_watch(ROW).await.unwrap();
     p.give_raw("evt.builder.built.v1", &built3).unwrap();
     until(&mut row, |r| r["waiting"] == 1).await;
     let run3_key = run_of(h.as_ref(), &json!(b3)).await;
@@ -400,7 +456,7 @@ async fn handover_three_testers_with_two_places() {
     );
     assert!(events(&p, "evt.tester.verdict").is_empty());
 
-    // Release Tester 1's run: Tester 3 immediately starts and finishes Build 3 while Tester 2 still runs.
+    // Release Tester 1's run: Tester 3 immediately starts and finishes Build 3 while Tester 2 runs.
     gate1.open();
     t1.end().await;
     p.hub
@@ -434,9 +490,7 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
         let dir = tempfile::tempdir().unwrap();
         let mut gate1 = Gate::new();
         let mut gate2 = Gate::new();
-        let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
-            parser='cargo'\nmemcap_gb=1\n";
-        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), ONE_STEP.into())]);
         let (built1, mut files) = pack_files(&p, own).await;
         let b1 = built1["body"]["id"].as_str().unwrap().to_owned();
         let b2 = "20261219-090520-ab12cd";
@@ -470,20 +524,13 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
             pipes.clone(),
             Some(mismatch),
         );
-        let run1_key = format!("doc.tester.run.{GATE_RUN}");
-        let mut run1 = h.doc_watch(&run1_key).await.unwrap();
-        p.give_raw("evt.builder.built.v1", &built1).unwrap();
-        until(&mut run1, runs_unit).await;
-        gate1
-            .reached(until(&mut run1, |r| r["published"] == true))
-            .await;
+        let mut run1 = start_gated_run(&mut p, &h, &built1, &mut gate1).await;
 
-        let new = spawn_standby(&h, dir.path(), res, pipes, None).await;
-        let mut row = h.doc_watch(ROW).await.unwrap();
-        old.stop();
-        until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
+        let mut new = spawn_standby(&h, dir.path(), res, pipes, None).await;
+        let mut new_looks = roll_to(&h, &old, &mut new, 1).await;
 
         // Keep new tester alive with Build 2 while Build 1 rejects its cap result.
+        let mut row = h.doc_watch(ROW).await.unwrap();
         p.give_raw("evt.builder.built.v1", &built2).unwrap();
         until(&mut row, |r| r["used"] == 2).await;
         let run2_key = run_of(h.as_ref(), &json!(b2)).await;
@@ -499,16 +546,19 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
 
         // Advance hub clock so active tester recovers the saved cap result and owner retries.
         let observer = crate::live::Live::new(&dir.path().join("logs"));
-        let records = crate::exec::record::Records::new(dir.path().join("records"));
+        let records = Records::new(dir.path().join("records"));
+        let before_look = *new_looks.borrow_and_update();
         p.clock.advance(chrono::Duration::seconds(1));
+        new_looks.wait_for(|&n| n > before_look).await.unwrap();
+        assert!(
+            records.dead().unwrap().is_empty(),
+            "recovery must have cleared the cap record from the saved result"
+        );
+        p.clock.advance(chrono::Duration::seconds(2));
         pub_gate.reached().await;
         assert!(
             observer.others().unwrap().runs.contains_key(GATE_RUN),
             "Live must still be held when recovery unblocks publication"
-        );
-        assert!(
-            records.dead().unwrap().is_empty(),
-            "recovery must have cleared the cap record from the saved result"
         );
         pub_gate.open();
         old.end().await;
@@ -531,9 +581,7 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate1 = Gate::new();
-        let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
-            parser='cargo'\nmemcap_gb=1\n";
-        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), ONE_STEP.into())]);
         let (built1, mut files) = pack_files(&p, own).await;
         let b1 = built1["body"]["id"].as_str().unwrap().to_owned();
         let b2 = "20261219-090522-ab12cd";
@@ -556,24 +604,19 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
             Some(no_proof),
         );
         let run1_key = format!("doc.tester.run.{GATE_RUN}");
-        let mut run1 = h.doc_watch(&run1_key).await.unwrap();
-        p.give_raw("evt.builder.built.v1", &built1).unwrap();
-        until(&mut run1, runs_unit).await;
-        gate1
-            .reached(until(&mut run1, |r| r["published"] == true))
-            .await;
+        let mut run1 = start_gated_run(&mut p, &h, &built1, &mut gate1).await;
 
-        let new = spawn_standby(&h, dir.path(), res.clone(), pipes.clone(), None).await;
-        let mut row = h.doc_watch(ROW).await.unwrap();
-        old.stop();
-        until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
+        let mut new = spawn_standby(&h, dir.path(), res.clone(), pipes.clone(), None).await;
+        let mut new_looks = roll_to(&h, &old, &mut new, 1).await;
 
         // Start a third standby so two testers answer req.tester.health concurrently.
         let standby = spawn_standby(&h, dir.path(), res, pipes, None).await;
 
         gate1.open();
         until(&mut run1, |r| r["status"] == "not-run").await;
+        let before_look = *new_looks.borrow_and_update();
         p.clock.advance(chrono::Duration::seconds(1));
+        new_looks.wait_for(|&n| n > before_look).await.unwrap();
 
         // Query health until we have seen both live responders (active + standby) warn restart.
         let operator = p.connect("operator");
@@ -617,6 +660,7 @@ async fn handover_cap_status_mismatch_recovers_and_unproven_blocks_both() {
         );
 
         // New launches stay blocked and Run 1 retains its claim.
+        let mut row = h.doc_watch(ROW).await.unwrap();
         p.give_raw("evt.builder.built.v1", &built2).unwrap();
         until(&mut row, |r| r["waiting"] == 1).await;
         let run2_key = run_of(h.as_ref(), &json!(b2)).await;
@@ -651,9 +695,7 @@ async fn handover_kill_each_tester_in_turn() {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate_new = Gate::new();
-        let recipe = "repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n\
-            parser='cargo'\nmemcap_gb=1\n";
-        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into())]);
+        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), ONE_STEP.into())]);
         let (built_dead, mut files) = pack_files(&p, own).await;
         let b_surv = "20261219-090530-ab12cd";
         let b_next = "20261219-090531-ab12cd";
@@ -669,43 +711,26 @@ async fn handover_kill_each_tester_in_turn() {
             serde_json::from_value(json!({"host":"test-a","root":dir.path(),"resources":res}))
                 .unwrap();
         let old_lane = Lane::new(old_cfg).unwrap();
-        let mut dead_run = fixture(&p, "doc.tester.run.v2", "ready-worker.json");
-        dead_run["id"] = GATE_RUN.into();
-        dead_run["host"] = "test-a".into();
-        dead_run["status"] = "running".into();
-        dead_run["taking"] = true.into();
-        dead_run["sent_start"] = true.into();
-        dead_run["published"] = false.into();
-        dead_run["about"] = json!({"repo":"demo","issue":1});
+        let dead_run = create_dead_run(&p, &h, GATE_RUN, 1).await;
         old_lane.take(&dead_run).unwrap();
-        h.doc_create(&format!("doc.tester.run.{GATE_RUN}"), dead_run)
-            .await
-            .unwrap();
         let _old_live = old_lane.live.register(GATE_RUN, 1).unwrap();
-        let nonce = crate::exec::launch::new_nonce().unwrap();
-        let old_rec = old_lane
-            .launcher
-            .records()
-            .unwrap()
-            .create(Record {
-                nonce,
-                what: "step".into(),
-                owner: std::process::id(),
-                container: Container::Cap { pid: 1, leader: 1 },
-                roots: vec![],
-                boot: hgl_ai_kit::way::boot_id(),
-            })
-            .unwrap();
-        std::fs::write(
-            old_rec.evidence(),
+        let old_rec = create_cap_record(
+            old_lane.launcher.records().unwrap(),
             b"{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
               \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n",
-        )
-        .unwrap();
+        );
 
         // New tester takes over beside old_live and runs b_surv in the second place.
-        let new = spawn_slot(h.clone(), dir.path(), res, vec![gate_new.pipes()], None);
         let mut row = h.doc_watch(ROW).await.unwrap();
+        let mut new = spawn_slot(h.clone(), dir.path(), res, vec![gate_new.pipes()], None);
+        until(&mut row, |r| r["used"] == 1).await;
+        (&mut new.looks)
+            .await
+            .unwrap()
+            .wait_for(|&n| n >= 1)
+            .await
+            .unwrap();
+
         p.give_raw("evt.builder.built.v1", &built_surv).unwrap();
         until(&mut row, |r| r["used"] == 2).await;
         let surv_key = run_of(h.as_ref(), &json!(b_surv)).await;
@@ -718,7 +743,7 @@ async fn handover_kill_each_tester_in_turn() {
         p.give_raw("evt.builder.built.v1", &built_next).unwrap();
         until(&mut row, |r| r["waiting"] == 1).await;
 
-        // Kill old tester (lose Live without clean release and drop its record lock).
+        // Kill old tester (drop its record lock and Live lock).
         drop(old_rec);
         drop(_old_live);
 
@@ -757,17 +782,8 @@ async fn handover_kill_each_tester_in_turn() {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut gate_old = Gate::new();
-        let recipe = "repo='demo'\n\
-            [[step]]\nname='first'\nrun='tests/check'\nparser='cargo'\nmemcap_gb=1\n\
-            [[step]]\nname='second'\nneeds=['step:first']\nrun='tests/second'\nparser='cargo'\nmemcap_gb=1\n";
-        let own = BTreeMap::from([
-            ("artifacts/pack/tests.toml".into(), recipe.into()),
-            (
-                "artifacts/pack/tests/second".into(),
-                b"#!/bin/sh\necho 'test second ... ok'\n".to_vec(),
-            ),
-        ]);
-        let (built_old, mut files) = pack_files(&p, own).await;
+        let (built_old, mut files) =
+            pack_two_steps(&p, b"#!/bin/sh\necho 'test second ... ok'\n".to_vec()).await;
         let b_old = built_old["body"]["id"].as_str().unwrap().to_owned();
         let b_next = "20261219-090532-ab12cd";
         let built_next = task_build(&p, &built_old, b_next, 3).await;
@@ -784,60 +800,37 @@ async fn handover_kill_each_tester_in_turn() {
             vec![gate_old.pipes()],
             None,
         );
-        let run_old_key = format!("doc.tester.run.{GATE_RUN}");
-        let mut run_old = h.doc_watch(&run_old_key).await.unwrap();
-        p.give_raw("evt.builder.built.v1", &built_old).unwrap();
-        until(&mut run_old, runs_unit).await;
-        gate_old
-            .reached(until(&mut run_old, |r| r["published"] == true))
-            .await;
+        let _run_old = start_gated_run(&mut p, &h, &built_old, &mut gate_old).await;
 
-        let killed = spawn_standby(&h, dir.path(), res.clone(), vec![gate_old.pipes()], None).await;
-        let mut row = h.doc_watch(ROW).await.unwrap();
-        old.stop();
-        until(&mut row, |r| r["draining"] == false && r["used"] == 1).await;
+        let mut killed =
+            spawn_standby(&h, dir.path(), res.clone(), vec![gate_old.pipes()], None).await;
+        let _looks = roll_to(&h, &old, &mut killed, 1).await;
 
         // Stop the second slot to simulate its death, leaving a dead run and unproven record.
         killed.stop();
         killed.end().await;
 
         let dead_id = "20261219-101509-dead01";
-        let mut dead_run = fixture(&p, "doc.tester.run.v2", "ready-worker.json");
-        dead_run["id"] = dead_id.into();
-        dead_run["host"] = "test-a".into();
-        dead_run["status"] = "running".into();
-        dead_run["taking"] = true.into();
-        dead_run["sent_start"] = true.into();
-        dead_run["published"] = false.into();
-        dead_run["about"] = json!({"repo":"demo","issue":2});
-        h.doc_create(&format!("doc.tester.run.{dead_id}"), dead_run)
-            .await
-            .unwrap();
-        let records = crate::exec::record::Records::new(dir.path().join("records"));
-        let bad_nonce = crate::exec::launch::new_nonce().unwrap();
-        let bad_rec = records
-            .create(Record {
-                nonce: bad_nonce,
-                what: "step".into(),
-                owner: std::process::id(),
-                container: Container::Cap { pid: 1, leader: 1 },
-                roots: vec![],
-                boot: hgl_ai_kit::way::boot_id(),
-            })
-            .unwrap();
+        let _dead_run = create_dead_run(&p, &h, dead_id, 2).await;
+        let records = Records::new(dir.path().join("records"));
+        let bad_rec = create_cap_record(&records, b"");
         let bad_cap = bad_rec.evidence();
-        std::fs::write(&bad_cap, b"").unwrap();
         drop(bad_rec);
 
         // Neither a replacement tester nor the surviving old tester can launch past the unproven exit.
-        let cfg: crate::lane::Settings =
+        let make_cfg = || -> crate::lane::Settings {
             serde_json::from_value(json!({"host":"test-a","root":dir.path(),"resources":res}))
-                .unwrap();
-        let check_worker = Worker::new(Lane::new(cfg.clone()).unwrap());
+                .unwrap()
+        };
+        let check_worker = Worker::new(Lane::new(make_cfg()).unwrap());
         let err = check_worker.start(h.clone()).await.unwrap_err().to_string();
         assert!(err.contains(RECOVERY), "{err}");
         assert!(
-            Lane::new(cfg).unwrap().launcher.health_why().is_some(),
+            Lane::new(make_cfg())
+                .unwrap()
+                .launcher
+                .health_why()
+                .is_some(),
             "health must reflect unproven exit"
         );
 
@@ -870,13 +863,13 @@ async fn handover_kill_each_tester_in_turn() {
         p.hub
             .until(|_| events(&p, "evt.tester.verdict").len() == 2)
             .await;
-        assert_eq!(
-            events(&p, "evt.tester.verdict")
-                .iter()
-                .filter(|m| m.body["build"] == b_old)
-                .count(),
-            1
-        );
+        let verdicts = events(&p, "evt.tester.verdict");
+        let old_verdicts: Vec<_> = verdicts
+            .iter()
+            .filter(|m| m.body["build"] == b_old)
+            .collect();
+        assert_eq!(old_verdicts.len(), 1);
+        assert_eq!(old_verdicts[0].body["status"], "pass");
         replacement.stop();
         replacement.end().await;
         server.abort();

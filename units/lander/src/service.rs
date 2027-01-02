@@ -170,10 +170,8 @@ struct Lane {
     remotes: Option<Remotes>,
     mark: Option<String>,
     asked: plan::Asked,
-    /// The last status of each ask.
-    told: BTreeMap<String, Report>,
     /// Unchanged stale evidence and when it first blocked each ask.
-    stale: BTreeMap<String, (String, Time)>,
+    stale: BTreeMap<String, Stale>,
     /// Loaded again after an error.
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
@@ -221,8 +219,8 @@ struct Lane {
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
     review_ancestry: BTreeMap<(String, String), bool>,
-    /// Conflicts that cannot be decided on this look's view of main.
-    main_wait: BTreeMap<String, (String, String)>,
+    /// Conflicts that cannot be decided on this look's view of main: `(main, through, reason)`.
+    main_wait: BTreeMap<String, (String, u64, String)>,
     /// Why the last formation that tried an ask left it out of the gate.
     passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,
@@ -254,7 +252,6 @@ impl Lane {
             remotes: None,
             mark: None,
             asked: BTreeMap::new(),
-            told: BTreeMap::new(),
             stale: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
@@ -353,6 +350,8 @@ const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wi
 struct Judged {
     batch: Option<Batch>,
     standing: Standing,
+    /// The EVT place of the newest fact about this change that was counted.
+    through: u64,
     /// What came after this judgement, for a minimum tier that it found.
     onward: Option<View>,
     /// EVT boundary of this member's gate, including the current visit.
@@ -528,7 +527,28 @@ impl Judged {
 
     fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Report> {
         let main = self.main.as_deref();
-        let mut body = self.standing.status(ask, main, &self.targets, place);
+        let judgement = self.standing.judgement_at(&ask.head, self.through, main);
+        let doc = judgement.document(
+            &ask.repo,
+            ask.pr,
+            ask.issue,
+            Some(crate::judgement::Ask {
+                request: &ask.request,
+                place: place.0,
+                of: place.1,
+            }),
+            1,
+        );
+        ensure!(
+            schema::accepts("doc.lander.judgement.v1", &doc),
+            "invalid land judgement"
+        );
+        let mut body = judgement.status(&crate::judgement::Told {
+            ask,
+            word: self.standing.word.as_deref(),
+            units: &self.targets,
+            place,
+        });
         if let Some(batch) = self.batch {
             batch.show(&mut body);
         }
@@ -536,7 +556,25 @@ impl Judged {
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
         );
-        Ok(Report::new(body, &self.standing))
+        Ok(Report::new(doc, body, &self.standing))
+    }
+
+    /// `doc.lander.judgement.v1` for a Ready head without an open land ask.
+    fn unasked_document(
+        &self,
+        repo: &str,
+        pr: u64,
+        issue: Option<u64>,
+        head: &str,
+    ) -> Result<Value> {
+        let main = self.main.as_deref();
+        let judgement = self.standing.judgement_at(head, self.through, main);
+        let doc = judgement.document(repo, pr, issue, None, 1);
+        ensure!(
+            schema::accepts("doc.lander.judgement.v1", &doc),
+            "invalid land judgement"
+        );
+        Ok(doc)
     }
 
     /// The minimum tier is of another main than the one that the status names.
@@ -1094,13 +1132,8 @@ impl Lander {
         let unit = &judged.targets.first().context("no gate target")?.unit;
         let scope: Vec<_> = judged.scope.iter().map(String::as_str).collect();
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let told = AtomicBool::new(false);
         let held = || -> BoxFuture<'_, Result<()>> {
-            Box::pin(async {
-                self.tell(ask, &ready).await?;
-                told.store(true, Ordering::Relaxed);
-                Ok(())
-            })
+            Box::pin(async { self.publish_status(ask, &ready.body).await })
         };
         let full = s.full(&ask.repo);
         let holds = || self.settings.for_repo(&ask.repo).hold_labels;
@@ -1163,7 +1196,9 @@ impl Lander {
                 if !self.still(r, s, ask).await? {
                     return Ok(Next::Again);
                 }
-                return self.missed(lane, ask, &mut judged, place, e, false).await;
+                return self
+                    .missed(lane, r, s, ask, &mut judged, place, e, false)
+                    .await;
             }
         };
         let mut slot = r.slot.lock().await;
@@ -1207,13 +1242,19 @@ impl Lander {
         let read = || last.load(Ordering::Relaxed);
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let sent = journal
-            .dispatch(remotes, staged, mark, &gate, &proof, tail, read)
+            .dispatch_telling(
+                remotes,
+                staged,
+                mark,
+                &gate,
+                &proof,
+                tail,
+                read,
+                ready.judgement.clone(),
+            )
             .await;
         *r.heard.lock().expect("heard") = None;
         let proven = reads.load(Ordering::Relaxed) > 1;
-        if told.load(Ordering::Relaxed) {
-            lane.told.insert(ask.request.clone(), ready.clone());
-        }
         // A lost answer is settled now, and never sent again.
         let show = |j: &Journal| self.show_count(&ask.repo, j);
         if let Err(e) = self.settle(journal, remotes, show).await {
@@ -1224,16 +1265,20 @@ impl Lander {
             });
         }
         self.show_count(&ask.repo, journal);
-        if journal
+        let still_queued = journal
             .queue()
             .asks()
             .iter()
-            .any(|a| a.request == ask.request)
-        {
+            .any(|a| a.request == ask.request);
+        if still_queued {
             let e = sent.err();
             let e = e.unwrap_or_else(|| anyhow::anyhow!("the push did not land"));
-            return self.missed(lane, ask, &mut judged, place, e, proven).await;
+            drop(slot);
+            return self
+                .missed(lane, r, s, ask, &mut judged, place, e, proven)
+                .await;
         }
+        lane.note_stale(&ask.request, ask.pr, None);
         Ok(Next::Again)
     }
 }

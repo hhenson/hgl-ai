@@ -30,14 +30,10 @@ fn ends(m: &Message) -> bool {
 #[derive(Clone, Default)]
 pub(super) struct Look {
     all: bool,
-    /// Those that wait for a place, which an end or a rule can give.
+    /// Those that wait for a place, which an end can give.
     pub(super) waiting: bool,
-    /// Those too that a hold can keep from an account, whatever else they wait for.
-    holds: bool,
-    /// Those parked by the pause, a hold or a limit of zero, which a rule alone ends.
-    rules: bool,
-    /// Each of these repositories.
-    repos: BTreeSet<String>,
+    /// Repositories whose `main` moved, routed via `Key::Main` waiters.
+    mains: BTreeSet<String>,
     /// What the event touches, for the comparison with the waiters index.
     keys: BTreeSet<super::touch::Key>,
 }
@@ -57,19 +53,23 @@ impl Look {
         }
     }
 
-    pub(super) fn repo(repo: &str) -> Self {
-        Self {
-            repos: [repo.to_owned()].into(),
-            ..Self::default()
-        }
+    pub(super) fn moved_main(mut self, repo: &str) -> Self {
+        self.mains.insert(repo.to_owned());
+        self
+    }
+
+    pub(super) fn main_keys(&self) -> BTreeSet<super::touch::Key> {
+        self.mains
+            .iter()
+            .cloned()
+            .map(super::touch::Key::Main)
+            .collect()
     }
 
     pub(super) fn and(mut self, other: Self) -> Self {
         self.all |= other.all;
         self.waiting |= other.waiting;
-        self.holds |= other.holds;
-        self.rules |= other.rules;
-        self.repos.extend(other.repos);
+        self.mains.extend(other.mains);
         self.keys.extend(other.keys);
         self
     }
@@ -89,31 +89,7 @@ impl Look {
     }
 
     pub(super) fn covers(&self, row: &Row) -> bool {
-        self.all
-            || self.repos.contains(&row.task.repo)
-            || (self.waiting && row.routing.waits_for_place())
-            || (self.holds && row.routing.waits_beside_a_hold())
-            || (self.rules && row.routing.waits_for_a_rule())
-    }
-
-    /// What a change of these rules can move. Places and holds decide who can be
-    /// picked, and no review that is out. Any other rule can change each review.
-    pub(super) fn of_rules(m: &Message) -> Self {
-        let of = |key: &Value, section: &str| {
-            let rest = key.as_str().and_then(|key| key.strip_prefix(section));
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        };
-        let holds = |key: &Value| of(key, "dispatch_hold");
-        let places =
-            |key: &Value| holds(key) || of(key, "tasks_in_hand") || of(key, "fleet.open_prs");
-        match m.body["keys"].as_array() {
-            Some(keys) if !keys.is_empty() && keys.iter().all(places) => Self {
-                holds: keys.iter().any(holds),
-                rules: true,
-                ..Self::waiting()
-            },
-            _ => Self::all(),
-        }
+        self.all || (self.waiting && row.routing.waits_for_place())
     }
 }
 
@@ -135,6 +111,11 @@ impl Handling<'_> {
             Some((owed, since)) => (owed.and(look), since),
             None => (look, at),
         });
+    }
+
+    /// Whether any ends owe a look.
+    pub(super) async fn has_owed(&self) -> bool {
+        self.kept.ends.lock().await.owed.is_some()
     }
 
     /// The look that is owed, for an event that looks by itself.
@@ -164,7 +145,14 @@ impl Handling<'_> {
             return Ok(());
         }
         let look = self.owed().await;
-        boxed(|| self.route_reviews(hub, at, look, None, None)).await?;
+        if look.waiting || look.each() {
+            boxed(|| self.route_reviews(hub, at, look, None, None)).await?;
+        } else {
+            let mains = look.main_keys();
+            if !mains.is_empty() {
+                boxed(|| self.route_waiters(hub, at, &mains, None, None)).await?;
+            }
+        }
         boxed(|| self.fill_room(hub, at, false)).await?;
         self.looked().await;
         Ok(())

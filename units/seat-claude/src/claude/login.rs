@@ -21,10 +21,11 @@ use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines, Take,
 };
 
-use super::child::Cli;
 use super::renewal::{Staged, signed_in};
 use super::{Config, VARIABLE, auth, keychain};
-use hgl_ai_kit::adaptor::binding::account_ok;
+use hgl_ai_kit::adaptor::child::Cli;
+use hgl_ai_kit::adaptor::frame::Refusal;
+use hgl_ai_kit::adaptor::proc;
 use hgl_ai_kit::redact::Masked;
 
 /// The default most time a sign-in may take, from the start of the CLI.
@@ -129,7 +130,7 @@ fn places(line: &str, codes: &[String]) -> Vec<Range<usize>> {
 }
 
 /// `failed`, with the CLI's own reason where it gave one.
-fn with_reason(mut failed: Failed, said: &Tail, codes: &[String]) -> Failed {
+fn with_reason(mut failed: Refusal, said: &Tail, codes: &[String]) -> Refusal {
     if failed.code.is_some()
         && let Some(line) = said.last_line(codes)
     {
@@ -138,39 +139,18 @@ fn with_reason(mut failed: Failed, said: &Tail, codes: &[String]) -> Failed {
     failed
 }
 
-/// A refused login, with the contract's code where one says it; a failure of this
-/// host's settings or files has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failed {
-    pub code: Option<&'static str>,
-    pub error: String,
-}
-
-fn failed(code: &'static str, error: impl Into<String>) -> Failed {
-    Failed {
+fn failed(code: &'static str, error: impl Into<String>) -> Refusal {
+    Refusal {
         code: Some(code),
         error: error.into(),
     }
 }
 
-fn local(error: impl Into<String>) -> Failed {
-    Failed {
+fn local(error: impl Into<String>) -> Refusal {
+    Refusal {
         code: None,
         error: error.into(),
     }
-}
-
-/// The request: `{account, by}`; `Err` is a usage error.
-pub fn request(v: &Value) -> Result<(&str, &str), String> {
-    let account = v["account"]
-        .as_str()
-        .filter(|a| account_ok(a))
-        .ok_or("the request names no account")?;
-    let by = v["by"]
-        .as_str()
-        .filter(|b| matches!(*b, "device" | "pasted"))
-        .ok_or("the request's `by` is not device or pasted")?;
-    Ok((account, by))
 }
 
 type Output<R> = Lines<BufReader<Take<R>>>;
@@ -206,7 +186,7 @@ async fn drain_prompt(
         .unwrap_or((None, None))
 }
 
-async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Failed> {
+async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Refusal> {
     let mut stream = lines.into_inner().into_inner().into_inner();
     tokio::io::copy(&mut stream, &mut tokio::io::sink())
         .await
@@ -220,7 +200,7 @@ fn show_prompt(
     device_code: Option<String>,
     exited: bool,
     mut out: impl FnMut(&Value),
-) -> Result<String, Failed> {
+) -> Result<String, Refusal> {
     let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
     if by == "device" {
         let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
@@ -246,7 +226,7 @@ pub async fn login(
     give_up: impl std::future::Future<Output = ()>,
     mut out: impl FnMut(&Value),
     pasted: impl std::future::Future<Output = Option<String>>,
-) -> Result<Value, Failed> {
+) -> Result<Value, Refusal> {
     if !cfg.login_dir {
         return Err(failed(
             "not-available",
@@ -277,12 +257,14 @@ pub async fn login(
     let cleanup = cfg.cleanup();
     let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
+    let marker = format!("seat-claude-login-{}", uuid::Uuid::new_v4());
     cmd.env(VARIABLE, staged.dir())
+        .env(proc::MARKER, &marker)
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| {
+    let mut cli = Cli::spawn_marked(cmd, marker, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
         } else {
@@ -317,7 +299,7 @@ pub async fn login(
             drop(stdin.take());
         }
         if let Some(status) = exited_status {
-            return Ok::<_, Failed>((status.success(), shown));
+            return Ok::<_, Refusal>((status.success(), shown));
         }
         let sent = std::cell::Cell::new(by == "device");
         let submit = async {
@@ -354,7 +336,7 @@ pub async fn login(
             return Err(failed("refused", "the CLI ended before it had the code"));
         }
         let status = cli.wait().await.map_err(waiting)?;
-        Ok::<_, Failed>((status.success(), shown))
+        Ok::<_, Refusal>((status.success(), shown))
     };
     let done = {
         let work = async {
@@ -398,17 +380,6 @@ pub async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_request_is_an_account_and_a_way() {
-        assert_eq!(
-            request(&json!({"account": "claude-a", "by": "pasted"})).unwrap(),
-            ("claude-a", "pasted")
-        );
-        assert!(request(&json!({"account": "../x", "by": "pasted"})).is_err());
-        assert!(request(&json!({"account": "claude-a", "by": "email"})).is_err());
-        assert!(request(&json!({"by": "pasted"})).is_err());
-    }
 
     #[test]
     fn the_address_is_the_first_https_link() {

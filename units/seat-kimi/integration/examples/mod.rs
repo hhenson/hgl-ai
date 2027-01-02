@@ -3,26 +3,31 @@
 
 use std::path::{Path, PathBuf};
 
+use hgl_ai_kit::adaptor::frame::Frame;
 use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_kit::command::{self, Command as _};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Contracts;
-use hgl_ai_seat_kimi::commands::{SeatKimi, VERBS};
+use hgl_ai_seat_kimi::commands::SeatKimi;
 use serde_json::{Value, json};
 
 use super::Host;
+
+const VERBS: &[&str] = &[
+    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
+];
 
 fn roots(host: &Host) -> [PathBuf; 3] {
     let root = host.root.join("contracts");
     [root.join("common"), root.join("seat"), root.join("bridge")]
 }
 
-fn adaptor(host: &Host) -> SeatKimi {
-    SeatKimi::stand_in(
+fn adaptor(host: &Host) -> Frame<SeatKimi> {
+    Frame::new(SeatKimi::stand_in(
         &host.root.join("kimi"),
         &host.root.join("logins"),
         "claude-b",
-    )
+    ))
 }
 
 #[test]
@@ -111,6 +116,7 @@ fn reproduces_the_adaptors_examples() {
     let mut contracts = Contracts::open(&roots(&host)).unwrap();
     for (verb, name) in [
         ("where", "where"),
+        ("where", "no-login-files"),
         ("forget", "usage-error"),
         ("usage", "not-signed-in"),
         ("login", "device"),
@@ -147,6 +153,7 @@ fn reproduces_the_adaptors_examples() {
                     .join("logins/claude-b/sessions/worker.impl.demo.12.2")
             );
             assert!(path.is_dir());
+            assert_eq!(got["result"]["login_files"], json!([]));
             let key = path
                 .strip_prefix(host.root.join("logins/claude-b/sessions"))
                 .unwrap()

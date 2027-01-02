@@ -43,6 +43,20 @@ pub(super) fn item(task: &Task) -> Key {
 }
 
 impl Row {
+    /// Whether a moved `main` of this row's repository can change its route.
+    pub(super) fn waits_for_main(&self) -> bool {
+        if self.work.ended || self.review.step.is_none() {
+            return false;
+        }
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
+        self.review.unmergeable().is_some()
+            || self.proofs.has_review_receipt(now.pr)
+            || self.refusals.has_ended(&now)
+            || self.routing.land_waits_for_main(&now)
+    }
+
     pub(super) fn waits(&self) -> BTreeSet<Key> {
         let mut keys = BTreeSet::from([Key::any_rule(), Key::Fold(self.task.clone())]);
         let has_review = self.review.step.is_some() || self.has_pin_correction();
@@ -53,13 +67,27 @@ impl Row {
             || self.routing.waits_for_a_rule()
             || self.routing.quota.is_some()
             || nothing_out;
-        if self.wants_room || waits_place || self.routing.quota.is_some() || nothing_out {
+        let untold = self.unassigned.as_ref().is_some_and(|u| !u.told);
+        let admission_wait = self.wants_room || self.pending.is_some() || untold;
+        if admission_wait
+            || self.stopped()
+            || waits_place
+            || self.routing.quota.is_some()
+            || nothing_out
+        {
             keys.insert(Key::Hand);
         }
-        if has_review {
+        if admission_wait {
+            keys.insert(Key::Rules("start_labels".into()));
+            keys.insert(Key::Rules(format!("start_labels.{}", self.task.repo)));
+        }
+        if self.review.step.is_some() {
+            keys.insert(Key::Rules(format!("lander.hold_labels.{}", self.task.repo)));
+        }
+        if self.waits_for_main() {
             keys.insert(Key::Main(self.task.repo.clone()));
         }
-        if self.wants_room || self.repo_full || waits_place {
+        if admission_wait || self.repo_full || waits_place || self.routing.waits_for_a_rule() {
             keys.insert(Key::Cap(self.task.repo.clone()));
         }
         if let Some(wait) = self.routing.group.as_deref() {
@@ -72,7 +100,9 @@ impl Row {
             let sections = ["tasks_in_hand", "dispatch_hold", "fleet.open_prs"];
             keys.extend(sections.map(|s| Key::Rules(s.into())));
         }
-        if self.routing.waits_beside_a_hold() || matches!(self.parked, Some(For::Hold | For::Pause))
+        if self.stopped()
+            || self.routing.waits_beside_a_hold()
+            || matches!(self.parked, Some(For::Hold | For::Pause))
         {
             keys.insert(Key::Rules("dispatch_hold".into()));
         }
@@ -97,7 +127,7 @@ impl Row {
         if needs_login {
             keys.insert(Key::any_login());
         }
-        let needs_host = self.wants_room
+        let needs_host = admission_wait
             || waiting_review
             || self.spent.is_some()
             || matches!(self.parked, Some(For::Hold));
@@ -117,31 +147,195 @@ impl Row {
     }
 }
 
+/// Sections of `doc.rules.v2` belonging to other units or independent watchers.
+const NO_TASK_SECTIONS: &[&str] = &[
+    "bridge",
+    "builder",
+    "cap",
+    "console",
+    "context",
+    "deploy",
+    "deputy",
+    "expected_work",
+    "forge",
+    "freezes",
+    "hosts",
+    "implementor_pool",
+    "install",
+    "kit",
+    "notifier",
+    "owner",
+    "pins",
+    "powers",
+    "refill",
+    "release",
+    "repos",
+    "review_pools",
+    "review_trigger",
+    "roles",
+    "rules",
+    "runbook",
+    "scheduler",
+    "schedules",
+    "screen_rules",
+    "seat_agy",
+    "seat_claude",
+    "seat_codex",
+    "slack",
+    "standing",
+    "state",
+    "tester",
+    "timeline_kept",
+    "tree",
+    "triage",
+    "turn_programs",
+    "urgent",
+    "usage",
+    "wakes",
+    "watcher",
+    "ways",
+];
+
+/// Subkeys of `fleet` never read by coordinator task routing or admission.
+const NO_TASK_FLEET: &[&str] = &[
+    "builder_drains",
+    "feature_intake",
+    "foreground_recipe_alerts",
+    "idle_intake_minutes",
+    "intake_seats",
+    "nightly_repos",
+    "owner_only",
+    "priority_idle_minutes",
+    "status_post_every",
+    "track",
+];
+
+/// Subkeys of `lander` never read by the coordinator (`lander.hold_labels` and
+/// `lander.group_conflict` are read).
+const NO_TASK_LANDER: &[&str] = &[
+    "batch",
+    "compile_ahead",
+    "figures",
+    "gate",
+    "group_proof",
+    "recipe_wait",
+    "review_wait",
+    "train_repositories",
+    "wait_labels",
+    "wide",
+    "write_scoped",
+    "write_version_five",
+];
+
+/// Sections of `doc.rules.v2` that can change any open task's routing or admission.
+const ALL_TASK_SECTIONS: &[&str] = &[
+    "accounts",
+    "flow",
+    "mix",
+    "models",
+    "review",
+    "seat",
+    "stall_limits",
+    "usage_dispatch",
+    "waivers",
+];
+
+fn known_section(section: &str) -> bool {
+    NO_TASK_SECTIONS.contains(&section)
+        || ALL_TASK_SECTIONS.contains(&section)
+        || matches!(
+            section,
+            "tasks_in_hand"
+                | "dispatch_hold"
+                | "start_labels"
+                | "queue_priority"
+                | "fleet"
+                | "lander"
+                | "coordinator"
+        )
+}
+
+pub(super) fn affects_seat(changed: &[String]) -> bool {
+    changed.is_empty()
+        || changed.iter().any(|key| {
+            let section = key.split('.').next().unwrap_or(key);
+            section == "seat" || !known_section(section)
+        })
+}
+
+pub(super) fn affects_triage(changed: &[String]) -> bool {
+    changed.is_empty()
+        || changed.iter().any(|key| {
+            let section = key.split('.').next().unwrap_or(key);
+            matches!(section, "triage" | "seat") || !known_section(section)
+        })
+}
+
 pub(super) fn rule_keys(changed: &[String]) -> BTreeSet<Key> {
+    if changed.is_empty() {
+        return BTreeSet::from([Key::any_rule()]);
+    }
     let mut keys = BTreeSet::new();
     for key in changed {
-        let section = |name: &str| {
-            key.strip_prefix(name)
-                .filter(|r| r.is_empty() || r.starts_with('.'))
-                .map(|r| r.strip_prefix('.').unwrap_or_default())
+        let (section, rest) = match key.split_once('.') {
+            Some((section, rest)) => (section, Some(rest)),
+            None => (key.as_str(), None),
         };
-        if let Some(repo) = section("fleet.open_prs") {
-            let scope = if repo.is_empty() {
-                Key::any_rule()
-            } else {
-                Key::Cap(repo.into())
-            };
-            keys.extend([Key::Rules("fleet.open_prs".into()), scope]);
-        } else if section("tasks_in_hand").is_some() {
-            keys.extend([Key::Hand, Key::Rules("tasks_in_hand".into())]);
-        } else if section("dispatch_hold").is_some() {
-            keys.extend([Key::Hand, Key::Rules("dispatch_hold".into())]);
-        } else {
-            keys.insert(Key::any_rule());
+        let field = rest.map(|r| r.split_once('.').map_or((r, None), |(f, k)| (f, Some(k))));
+        match section {
+            s if NO_TASK_SECTIONS.contains(&s) => {}
+            "tasks_in_hand" => {
+                keys.extend([Key::Hand, Key::Rules("tasks_in_hand".into())]);
+            }
+            "dispatch_hold" => {
+                keys.extend([Key::Hand, Key::Rules("dispatch_hold".into())]);
+            }
+            "start_labels" => match rest {
+                Some(repo) if !repo.is_empty() => {
+                    keys.insert(Key::Rules(format!("start_labels.{repo}")));
+                }
+                _ => {
+                    keys.insert(Key::Rules("start_labels".into()));
+                }
+            },
+            "queue_priority" => {
+                keys.insert(Key::Hand);
+            }
+            "fleet" => match field {
+                Some(("open_prs", Some(repo))) if !repo.is_empty() => {
+                    keys.insert(Key::Cap(repo.into()));
+                }
+                Some(("open_prs", _)) => {
+                    keys.extend([Key::Rules("fleet.open_prs".into()), Key::any_rule()]);
+                }
+                Some((sub, _)) if NO_TASK_FLEET.contains(&sub) => {}
+                _ => {
+                    keys.insert(Key::any_rule());
+                }
+            },
+            "lander" => match field {
+                Some(("hold_labels", Some(repo))) if !repo.is_empty() => {
+                    keys.insert(Key::Rules(format!("lander.hold_labels.{repo}")));
+                }
+                Some(("group_conflict", Some(repo))) if !repo.is_empty() => {
+                    keys.insert(Key::Main(repo.into()));
+                }
+                Some((sub, _)) if NO_TASK_LANDER.contains(&sub) => {}
+                _ => {
+                    keys.insert(Key::any_rule());
+                }
+            },
+            "coordinator" => match field {
+                Some(("follow", _)) => {}
+                _ => {
+                    keys.insert(Key::any_rule());
+                }
+            },
+            // Broad coordinator sections and any unknown section route every open task.
+            _ => {
+                keys.insert(Key::any_rule());
+            }
         }
-    }
-    if keys.is_empty() {
-        keys.insert(Key::any_rule());
     }
     keys
 }
@@ -157,11 +351,7 @@ pub(super) fn touched(m: &Message, fact: &Fact) -> BTreeSet<Key> {
         keys.extend([issue, pr].into_iter().flatten().map(|n| pr_item(repo, n)));
     };
     match fact {
-        Fact::Rules => {
-            let raw = m.body["keys"].as_array().into_iter().flatten();
-            let changed: Vec<_> = raw.filter_map(|k| k.as_str().map(str::to_owned)).collect();
-            keys.extend(rule_keys(&changed));
-        }
+        Fact::Rules(changed) => keys.extend(rule_keys(changed)),
         Fact::Reading(r) => drop(keys.insert(Key::Login(r.login.clone()))),
         Fact::Allowance => drop(keys.insert(Key::any_login())),
         Fact::Pull(p) => keys.extend([

@@ -650,7 +650,7 @@ fn plain(value: &str) -> bool {
 /// the CLI (2.1.354) says as the status of the answer. A worker can have written the token
 /// and the scopes: a token that no vendor gave is refused here, or it would stay an offer.
 async fn exchange(cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Result<bool, Skipped>> {
-    use super::child::{Failure, output};
+    use hgl_ai_kit::adaptor::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
     let Some(token) = sign_in.token("refreshToken").filter(|t| plain(t)) else {
         return Ok(Ok(true));
@@ -685,9 +685,9 @@ async fn exchange(cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Resu
         }))
     };
     let ok = match ran {
-        Ok((ok, stdout)) => {
-            text.extend(stdout);
-            ok
+        Ok(out) => {
+            text.extend(out.stdout);
+            out.ok
         }
         Err(Failure::TimedOut) => return failed("the CLI's sign-in timed out"),
         Err(_) => return failed("the CLI's sign-in could not run"),

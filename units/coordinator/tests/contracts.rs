@@ -197,7 +197,11 @@ impl Notes for CutDelivery {
         if note.kind == "note.assign" || note.kind == "note.review" {
             assert_eq!(decision.body["binding"]["worker"], json!(seat));
         }
-        anyhow::bail!("inbox unavailable")
+        Err(hgl_ai_kit::HubError::Unreachable {
+            url: "memory".into(),
+            reason: "inbox unavailable".into(),
+        }
+        .into())
     }
 }
 
@@ -2078,8 +2082,15 @@ mod start_labels;
 mod step;
 #[path = "contracts/triage.rs"]
 mod triage;
+#[path = "contracts/waiting.rs"]
+mod waiting;
 #[path = "contracts/why.rs"]
 mod why;
+
+pub(crate) async fn assert_tasks_covered(ctx: &Ctx) {
+    let open = row::open_items(ctx.hub.as_ref()).await;
+    hgl_ai_kit::testing::waits::assert_covered(ctx.hub.as_ref(), "coordinator", &open).await;
+}
 
 #[test]
 fn landing_settings_contract() {

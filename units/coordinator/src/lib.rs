@@ -35,6 +35,7 @@ mod timeline;
 pub mod triage;
 mod tuning;
 mod unrun;
+mod waiting;
 mod waits_for;
 mod wake;
 mod watcher;
@@ -47,7 +48,10 @@ pub use allowance::{Login, Offered};
 pub use cap::*;
 pub use cause::{Cause, For, Refusal};
 pub use class::*;
-pub use dispatch::*;
+pub use dispatch::{
+    Dispatch, Follow, Inbox, Judged, Kept, NotInMix, Notes, Refiller, Settings, expected,
+    watch_follow, watch_retries,
+};
 pub use evt::read_history;
 pub use review::{Candidate, ReviewDecision};
 pub use rotation::*;

@@ -635,6 +635,7 @@ impl<M: Borrow<Message>> Gate<'_, M> {
             st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
         };
+        st.settings = (!settings.is_empty()).then(|| settings.clone());
         // Under other rows the paths can need another gate.
         if self
             .rows
@@ -680,6 +681,12 @@ impl<M: Borrow<Message>> Gate<'_, M> {
         } else {
             policy
         };
+        st.rules = policy
+            .as_ref()
+            .ok()
+            .filter(|doc| doc.rows().is_ok())
+            .map(PolicyDoc::revision)
+            .filter(|&r| r > 0);
         let rules = policy.as_ref().map_err(String::as_str);
         // On line 1: the coordinator asks for the read itself, and would take
         // another line for a missing review or sign-off.
@@ -855,6 +862,8 @@ impl<M: Borrow<Message>> Gate<'_, M> {
                 self.passes(hub, remote, target, staged, &originals, cutoff, &file)
                     .await
             }
+            Stage::Unasked { .. } if !st.needs(5) => Ok((Vec::new(), Vec::new(), Vec::new())),
+            Stage::Unasked { .. } => Err(on(5, "the gate has not been asked")),
             Stage::Member { .. } => match train {
                 work if !st.needs(5) && work.is_none_or(|w| w.passes.is_empty()) => {
                     ungated_target(remote, staged)
@@ -1144,7 +1153,7 @@ async fn facts_inner<'a>(
         "missing staged main"
     );
     let published = match stage {
-        Stage::Single => target.main,
+        Stage::Single | Stage::Unasked { .. } => target.main,
         Stage::Member { base, .. } => base,
     };
     let links = merged::links(&remote.ws, target, originals, published).await?;

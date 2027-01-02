@@ -115,3 +115,58 @@ pub(crate) async fn put_archive(p: &Player, row: Value) {
         .await
         .unwrap();
 }
+
+async fn decode_doc(hub: &dyn hgl_ai_kit::Hub, value: Value) -> Value {
+    if let Some(inline) = value.get("inline").filter(|v| !v.is_null()) {
+        return inline.clone();
+    }
+    if let Some(parts) = value
+        .get("parts")
+        .and_then(Value::as_array)
+        .filter(|p| !p.is_empty())
+    {
+        let mut text = String::new();
+        for part in parts {
+            let key = part.as_str().unwrap();
+            let doc = hub.doc_get(key).await.unwrap().unwrap();
+            text.push_str(doc.value.as_str().unwrap());
+        }
+        return serde_json::from_str(&text).unwrap();
+    }
+    value
+}
+
+/// Every open task currently in the pool or its archives, as `wait::Item`s.
+pub(crate) async fn open_items(hub: &dyn hgl_ai_kit::Hub) -> Vec<hgl_ai_kit::wait::Item> {
+    let mut seen = std::collections::BTreeMap::<(String, u64), bool>::new();
+    for key in hub.doc_keys(ARCHIVES).await.unwrap() {
+        let Some(doc) = hub.doc_get(&key).await.unwrap() else {
+            continue;
+        };
+        if doc.is_deleted() {
+            continue;
+        }
+        let val = decode_doc(hub, doc.value).await;
+        let row = within(&val);
+        if let (Some(repo), Some(issue)) =
+            (row["task"]["repo"].as_str(), row["task"]["issue"].as_u64())
+        {
+            let ended = row["work"]["ended"].as_bool().unwrap_or(false);
+            seen.insert((repo.to_owned(), issue), ended);
+        }
+    }
+    if let Some(doc) = hub.doc_get(POOL).await.unwrap().filter(|d| !d.is_deleted()) {
+        let val = decode_doc(hub, doc.value).await;
+        let row = within(&val);
+        if let (Some(repo), Some(issue)) =
+            (row["task"]["repo"].as_str(), row["task"]["issue"].as_u64())
+        {
+            let ended = row["work"]["ended"].as_bool().unwrap_or(false);
+            seen.insert((repo.to_owned(), issue), ended);
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, ended)| !ended)
+        .map(|((repo, issue), _)| hgl_ai_kit::wait::Item::Task { repo, issue })
+        .collect()
+}

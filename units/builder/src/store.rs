@@ -6,7 +6,11 @@ pub const CARGO_CACHE_MISS: &str =
     "offline builder Cargo cache cannot satisfy the dependency fetch";
 /// The body of a build receipt: the summary as JSON, bounded when large.
 pub fn receipt_body(s: &Summary) -> String {
-    let full = serde_json::to_string(&crate::summary::portable(s)).unwrap_or_default();
+    let full = serde_json::to_string(&crate::summary::portable_with(
+        s,
+        crate::build::DEFAULT_ARTIFACTS_LISTED,
+    ))
+    .unwrap_or_default();
     if full.len() <= RECEIPT_LIMIT {
         full
     } else {

@@ -1788,22 +1788,10 @@ async fn a_start_removes_the_ends_of_runs_that_are_over() {
     }
 }
 
-/// A cap result rejected on a status mismatch leaves a valid cap proof on disk and raises a
-/// recoverable `Pending` fence. The active tester recovers it while the run's owner still
-/// holds `Live`, after which the owner finishes publication and both resume without restart.
-#[tokio::test(start_paused = true)]
-async fn a_recoverable_cap_loss_clears_before_live_is_released_without_restart() {
+fn lose_cap_record(w: &Worker, evidence: &[u8]) -> std::path::PathBuf {
     use crate::exec::record::{Container, Record};
-
-    let site = Site::new(json!({"slots":2,"concurrency":1}));
-    let earlier = Worker::new(site.lane());
-    let held = site.former(&earlier.lane).await;
-    let active = Worker::new(site.lane());
-    active.start(site.h.clone()).await.unwrap();
-
-    // Create a Cap record with a valid saved cap result, then lose it under the records lock.
     let nonce = crate::exec::launch::new_nonce().unwrap();
-    let rec = earlier
+    let rec = w
         .lane
         .launcher
         .records()
@@ -1818,15 +1806,32 @@ async fn a_recoverable_cap_loss_clears_before_live_is_released_without_restart()
         })
         .unwrap();
     let cap = rec.evidence();
-    std::fs::write(
-        &cap,
+    std::fs::write(&cap, evidence).unwrap();
+    rec.lose(&FileLock::try_file, &|| {}, || {
+        w.lane.launcher.fenced.mark_pending();
+    });
+    cap
+}
+
+/// A cap result rejected on a status mismatch leaves a valid cap proof on disk and raises a
+/// recoverable `Pending` fence. The active tester recovers it while the run's owner still
+/// holds `Live`, after which the owner finishes publication and both resume without restart.
+#[tokio::test(start_paused = true)]
+async fn a_recoverable_cap_loss_clears_before_live_is_released_without_restart() {
+    let site = Site::new(json!({"slots":2,"concurrency":1}));
+    let earlier = Worker::new(site.lane());
+    let held = site.former(&earlier.lane).await;
+    let active = Worker::new(site.lane());
+    let mut looks = active.lane.launcher.fenced.looks();
+    active.start(site.h.clone()).await.unwrap();
+    looks.wait_for(|&n| n >= 1).await.unwrap();
+
+    // Create a Cap record with a valid saved cap result, then lose it under the records lock.
+    let cap = lose_cap_record(
+        &earlier,
         b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
           \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
-    )
-    .unwrap();
-    rec.lose(&FileLock::try_file, &|| {}, || {
-        earlier.lane.launcher.fenced.mark_pending();
-    });
+    );
     assert!(earlier.lane.launcher.fenced());
 
     // Owner finishes with supervision error: complete() retains Live while Pending.
@@ -1845,17 +1850,21 @@ async fn a_recoverable_cap_loss_clears_before_live_is_released_without_restart()
 
     // Active tester's watcher recovers the saved cap result while Live is still held.
     let pub_gate = site.p.hub.gate("publish:evt.tester.not_run");
+    let before_look = *looks.borrow_and_update();
     site.p.clock.advance(chrono::Duration::seconds(1));
-    pub_gate.reached().await;
-    assert!(
-        active.lane.live.others().unwrap().runs.contains_key(RUN),
-        "recovery completed before Live was released"
-    );
+    looks.wait_for(|&n| n > before_look).await.unwrap();
     assert!(
         !cap.exists() && !active.lane.launcher.fenced(),
         "saved cap proof cleared without restart"
     );
     assert!(cap_check(&active.lane).is_none());
+    // If the owner's 1s retry raced recovery and backed off to +2s, wake it now.
+    site.p.clock.advance(chrono::Duration::seconds(2));
+    pub_gate.reached().await;
+    assert!(
+        active.lane.live.others().unwrap().runs.contains_key(RUN),
+        "recovery completed before Live was released"
+    );
     pub_gate.open();
 
     let mut rows = site.watch(&key(RUN)).await;
@@ -1871,8 +1880,6 @@ async fn a_recoverable_cap_loss_clears_before_live_is_released_without_restart()
 /// `.json` (crash between removals, hgl-ai#6191) is cleared and blocks nothing.
 #[tokio::test(start_paused = true)]
 async fn an_unproven_cap_loss_blocks_and_reports_restart_in_all_three_testers() {
-    use crate::exec::record::{Container, Record};
-
     let site = Site::new(json!({"slots":2,"concurrency":1}));
     let first = Worker::new(site.lane());
     let held = site.former(&first.lane).await;
@@ -1894,25 +1901,7 @@ async fn an_unproven_cap_loss_blocks_and_reports_restart_in_all_three_testers() 
     assert!(!dir.join(format!("{orphan}.lock")).exists());
 
     // Now leave an unproven Cap record (empty .cap file).
-    let nonce = crate::exec::launch::new_nonce().unwrap();
-    let rec = first
-        .lane
-        .launcher
-        .records()
-        .unwrap()
-        .create(Record {
-            nonce,
-            what: "step".into(),
-            owner: std::process::id(),
-            container: Container::Cap { pid: 1, leader: 1 },
-            roots: vec![],
-            boot: hgl_ai_kit::way::boot_id(),
-        })
-        .unwrap();
-    std::fs::write(rec.evidence(), b"").unwrap();
-    rec.lose(&FileLock::try_file, &|| {}, || {
-        first.lane.launcher.fenced.mark_pending();
-    });
+    let _cap = lose_cap_record(&first, b"");
 
     let mut line = second.line.subscribe();
     site.p.clock.advance(chrono::Duration::seconds(1));

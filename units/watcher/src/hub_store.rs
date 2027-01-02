@@ -659,7 +659,7 @@ mod tests {
             let text = |v: &Value| v.as_str().unwrap().to_owned();
             published(&self.mem)
                 .iter()
-                .inspect(|(_, body)| assert!(schema::accepts("evt.watcher.stall.v9", body)))
+                .inspect(|(_, body)| assert!(schema::accepts("evt.watcher.stall.v10", body)))
                 .map(|(_, body)| (text(&body["level"]), text(&body["limit"]["name"])))
                 .collect()
         }
@@ -856,7 +856,7 @@ mod tests {
         assert_eq!(keys, [HIGH, CRITICAL, "hub-store:memory:high"]);
         for stall in &stalls {
             assert!(
-                schema::accepts("evt.watcher.stall.v9", &stall.body),
+                schema::accepts("evt.watcher.stall.v10", &stall.body),
                 "{}",
                 stall.body
             );
@@ -865,6 +865,7 @@ mod tests {
         assert_eq!(
             stalls[1].body,
             json!({
+                "key": CRITICAL,
                 "kind": "hub_store", "store": "file", "level": "critical",
                 "used_bytes": 91 * G, "limit_bytes": 100 * G, "since": utc_stamp(now),
                 "growth_bytes_per_hour": 2 * G, "hours_left": 4,

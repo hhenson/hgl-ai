@@ -233,6 +233,7 @@ impl<'a> Event<'a> {
                     &self.field("binding")["worker"],
                     self.field("target"),
                     &self.field("ready_authors")["task"],
+                    &self.field("item")["task"],
                 ]
                 .into_iter()
                 .filter_map(Task::read),
@@ -251,13 +252,15 @@ impl<'a> Event<'a> {
         self.about["repo"]
             .as_str()
             .or_else(|| self.field("repo").as_str())
+            .or_else(|| self.field("item")["pull"]["repo"].as_str())
     }
     fn pr(&self) -> Option<(String, u64)> {
         let repo = self.repo()?;
         let pr = self.about["pr"]
             .as_u64()
             .or_else(|| self.gate_pr())
-            .or_else(|| self.field("pr").as_u64())?;
+            .or_else(|| self.field("pr").as_u64())
+            .or_else(|| self.field("item")["pull"]["pr"].as_u64())?;
         Some((repo.into(), pr))
     }
     // The comment of a forge event, by the number that it is on.
@@ -327,6 +330,18 @@ impl<'a> Event<'a> {
                 return false;
             }
         }
+        if let Some(pull) = self.field("item")["pull"].as_object()
+            && ((!self.about["repo"].is_null() && self.about["repo"] != pull["repo"])
+                || (!self.about["pr"].is_null() && self.about["pr"] != pull["pr"]))
+        {
+            return false;
+        }
+        if let Some(pass) = self.field("item")["pass"].as_object()
+            && !self.about["repo"].is_null()
+            && self.about["repo"] != pass["repo"]
+        {
+            return false;
+        }
         if self.kind == "evt.coordinator.decision"
             && self.b["worker"].is_object()
             && self.b["binding"]["worker"].is_object()
@@ -380,12 +395,12 @@ impl<'a> Event<'a> {
             "evt.bridge.host" => rows(&b["trees"])
                 .iter()
                 .all(|tree| valid_tree(text(&b["host"]), tree)),
-            "evt.bridge.turn" => valid_turn(b),
+            "evt.bridge.turn" => valid_turn(b, self.msg.env.v),
             "evt.coordinator.decision" => valid_decision(b),
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
-            "evt.watcher.stall" if self.msg.env.v >= 6 => valid_stall(b),
+            "evt.watcher.stall" if self.msg.env.v >= 9 => valid_stall(b),
             _ => true,
         }
     }
@@ -415,7 +430,7 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
     }
     key == expected
 }
-// The reader checks of evt.watcher.stall from v6 on. The schema cannot make them.
+// The reader checks of evt.watcher.stall from v9 on. The schema cannot make them.
 // A kind has the same checks in each version that has it.
 fn valid_stall(b: &Value) -> bool {
     match text(&b["kind"]) {
@@ -466,6 +481,38 @@ fn valid_stall(b: &Value) -> bool {
             largest.len() <= 3
                 && largest.is_sorted_by(|a, b| a["bytes"].as_u64() >= b["bytes"].as_u64())
         }
+        "wait_overdue" => {
+            let Some(item) = b["item"].as_object().filter(|item| item.len() == 1) else {
+                return false;
+            };
+            if b.get("owed_by")
+                .is_some_and(|owed| !owed.as_object().is_some_and(|owed| owed.len() == 1))
+            {
+                return false;
+            }
+            let Some(rest) = text(&b["key"])
+                .strip_prefix("wait:")
+                .and_then(|s| s.strip_prefix(text(&b["unit"])))
+                .and_then(|s| s.strip_prefix(':'))
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            let (kind, value) = item.iter().next().unwrap();
+            let key_of = |part: &str| hgl_ai_kit::key_token(part).ok();
+            let expected = match kind.as_str() {
+                "task" => key_of(text(&value["repo"]))
+                    .zip(value["issue"].as_u64())
+                    .map(|(repo, issue)| format!("task.{repo}.{issue}")),
+                "pull" => key_of(text(&value["repo"]))
+                    .zip(value["pr"].as_u64())
+                    .map(|(repo, pr)| format!("pull.{repo}.{pr}")),
+                "message" => key_of(text(&value["id"])).map(|id| format!("message.{id}")),
+                "pass" => key_of(text(&value["repo"])).map(|repo| format!("pass.{repo}")),
+                _ => return true,
+            };
+            expected.as_deref() == Some(rest)
+        }
         _ => true,
     }
 }
@@ -479,7 +526,7 @@ fn valid_decision(b: &Value) -> bool {
                 .iter()
                 .all(|field| b.get(field).is_none())
 }
-fn valid_turn(b: &Value) -> bool {
+fn valid_turn(b: &Value, version: u32) -> bool {
     let notes = rows(&b["notes"]);
     // The contract's reader check of `idle`. The schema does not make it.
     if b.get("idle").is_some()
@@ -489,6 +536,11 @@ fn valid_turn(b: &Value) -> bool {
             && !notes.is_empty())
     {
         return false;
+    }
+    // The contract's reader check of `mend` (evt.bridge.turn.v3). The schema
+    // does not make it.
+    if b.get("mend").is_some() {
+        return version >= 3 && valid_mend(b);
     }
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
@@ -503,6 +555,26 @@ fn valid_turn(b: &Value) -> bool {
     // A new note can start at the head left by an earlier turn.
     // Only the separate round-end-done record must have no admissions.
     !b["override"].is_string() && b["phase"] != "round-end-done"
+}
+
+// A wrong-branch Ready mend turn (evt.bridge.turn.v3 `mend`). Only an
+// implementor worker runs one: it admits no note, runs no model, writes
+// nothing, and takes no override or owed round end.
+fn valid_mend(b: &Value) -> bool {
+    b["mend"].is_string()
+        && matches!(text(&b["phase"]), "started" | "ended" | "failed")
+        && rows(&b["notes"]).is_empty()
+        && b["seat"]["kind"] == "worker"
+        && b["seat"]["role"] == "impl"
+        && b["role"] == "implementor"
+        && b["can_write"] == false
+        && b["family"].is_null()
+        && b["note"].is_null()
+        && rows(&b["trigger"]).is_empty()
+        && b["override"].is_null()
+        && b["from_turn"].is_null()
+        && b["runtime"].is_null()
+        && b["model"].is_null()
 }
 
 // The start of a close that the bridge runs again. It prepared, so it is
@@ -521,6 +593,7 @@ fn repeats_close(b: &Value) -> bool {
         && rows(&b["trigger"]).is_empty()
         && b["override"].is_null()
         && b["from_turn"].is_null()
+        && b.get("mend").is_none()
 }
 
 // The start of the turn that a `ready` override asked for. The request is its
@@ -538,6 +611,7 @@ fn starts_ready(b: &Value) -> bool {
         && b["note"].is_null()
         && rows(&b["trigger"]).is_empty()
         && b["from_turn"].is_null()
+        && b.get("mend").is_none()
 }
 
 fn admits_close(e: &Event) -> bool {
@@ -1721,12 +1795,13 @@ async fn replay(
                 provisional = provisional.or(Some(msg.place.seq));
             }
         }
-        // Older indexes could admit conflicting targets, helper asks or an
-        // `idle` that its turn cannot state. Apply the live checks before
-        // discovery and the requester fold.
+        // Older indexes could admit conflicting targets, helper asks, or an
+        // `idle` or `mend` that its turn cannot state. Apply the live checks
+        // before discovery and the requester fold.
         if *applied
             && (pipeline::is_result(&msg.env.kind)
-                || (msg.env.kind == "evt.bridge.turn" && msg.body.get("idle").is_some())
+                || (msg.env.kind == "evt.bridge.turn"
+                    && (msg.body.get("idle").is_some() || msg.body.get("mend").is_some()))
                 || matches!(msg.env.kind.as_str(), "evt.roles.asked" | "evt.roles.done"))
         {
             let event = Event::new(msg, at.clone());

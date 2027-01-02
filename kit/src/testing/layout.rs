@@ -1389,6 +1389,57 @@ mod tests {
         assert!(conf.contains("\"_read.doc.*.alive.>\""));
     }
 
+    /// `wait.v1` gives those keys of each unit's bucket, and no other key of it; `wait.v2`
+    /// grants none.
+    #[test]
+    fn a_unit_that_consumes_wait_reads_that_of_every_unit() {
+        let l = layout(&[
+            "unit = \"coordinator\"\nidentity = \"coordinator\"\n",
+            "unit = \"lander\"\nidentity = \"lander\"\n",
+            "unit = \"console\"\nidentity = \"console\"\n",
+            "unit = \"watcher\"\nidentity = \"watcher\"\n",
+            "unit = \"cap\"\n",
+        ]);
+        let files = [
+            unit_toml("console", &["wait.v1"]),
+            unit_toml("watcher", &["wait.v2"]),
+            unit_toml("coordinator", &[]),
+        ];
+        let l = l.with_units(&files).unwrap();
+        let reads = l.reads_of("console").unwrap();
+        assert_eq!(reads, ["doc.*.wait.>", "doc.console.>", "evt.console.>"]);
+        let watcher_reads = l.reads_of("watcher").unwrap();
+        assert_eq!(watcher_reads, ["doc.watcher.>", "evt.watcher.>"]);
+        let services = |account: &str| -> Vec<String> {
+            l.services(account).into_iter().map(|s| s.subject).collect()
+        };
+        let console = services("console");
+        for unit in ["coordinator", "lander"] {
+            let gets: Vec<&String> = console
+                .iter()
+                .filter(|s| s.contains(&format!("DIRECT.GET.KV_doc_{unit}")))
+                .collect();
+            let want_get = format!("$JS.API.DIRECT.GET.KV_doc_{unit}.$KV.doc_{unit}.wait.>");
+            assert_eq!(gets, [&want_get]);
+            let creates: Vec<&String> = console
+                .iter()
+                .filter(|s| s.contains(&format!("CONSUMER.CREATE.KV_doc_{unit}")))
+                .collect();
+            let want_create =
+                format!("$JS.API.CONSUMER.CREATE.KV_doc_{unit}.*.$KV.doc_{unit}.wait.>");
+            assert_eq!(creates, [&want_create]);
+        }
+        assert!(!console.iter().any(|s| s.contains("doc_cap")));
+        assert!(!services("watcher").iter().any(|s| s.contains(".wait.")));
+        assert!(!services("coordinator").iter().any(|s| s.contains(".wait.")));
+        let users = [("console".to_owned(), "UCONSOLE".to_owned())];
+        let conf = l.render_accounts(&[], &users).unwrap();
+        assert!(conf.contains("\"_read.doc.*.wait.>\""));
+        assert!(conf.contains(
+            "\"JS.HUB.API.CONSUMER.CREATE.KV_doc_coordinator.*.$KV.doc_coordinator.wait.>\""
+        ));
+    }
+
     /// Two rights of one request are one: a row for a whole bucket takes in some keys of it.
     #[test]
     fn a_right_within_another_is_left_out() {

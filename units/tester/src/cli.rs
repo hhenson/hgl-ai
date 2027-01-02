@@ -515,7 +515,10 @@ async fn drain(
     }
     tokio::select! {
         biased;
-        () = worker.drained() => {}
+        () = async {
+            worker.drained().await;
+            worker.finishing_done().await;
+        } => {}
         () = again => tracing::warn!("{FORCED}"),
     }
 }

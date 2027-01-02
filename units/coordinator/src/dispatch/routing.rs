@@ -210,6 +210,103 @@ enum Slot {
 }
 
 impl Row {
+    fn order_answered(&self, order: &Order, seat: &Seat) -> bool {
+        let i = &order.intent;
+        let target = self
+            .routing
+            .landed
+            .is_some()
+            .then_some((i.pr, i.head.as_str()));
+        if i.action == "review"
+            && let Some((worker, _)) = &i.reviewer
+            && let Some(note) = self.proofs.newest_request(worker, &i.head, order.visit)
+        {
+            return self.proofs.answers(&[note], seat, target) > 0;
+        }
+        self.proofs.has_answer(i.pr, &i.head, seat, order.cause())
+    }
+
+    pub(super) fn routing_unanswered_order(&self) -> Option<(&'static str, String, Seat)> {
+        if let Some(order) = &self.routing.sendback
+            && order.sent
+            && order.intent.action == "sendback"
+            && self.visits(order)
+            && let Some(seat) = &order.intent.recipient
+        {
+            return Some((
+                "sendback",
+                format!("Waiting for the author on PR #{}.", order.intent.pr),
+                seat.clone(),
+            ));
+        }
+        if let Some(read) = &self.routing.read
+            && let Some(order) = read.unanswered_order()
+            && self.visits(order)
+            && let Some(seat) = &order.intent.recipient
+        {
+            return Some((
+                "contract-read",
+                format!("Waiting for the designer to read PR #{}.", order.intent.pr),
+                seat.clone(),
+            ));
+        }
+        let for_landed = |order: &Order| {
+            self.routing
+                .landed
+                .as_ref()
+                .is_some_and(|l| order.intent.pr == l.pr && order.intent.head == l.head)
+        };
+        if let Some(order) = &self.routing.review
+            && order.sent
+            && order.intent.action == "review"
+            && (for_landed(order) || self.visits(order))
+            && let Some(seat) = &order.intent.recipient
+            && !self.order_answered(order, seat)
+        {
+            return Some((
+                "review",
+                format!("Waiting for review of PR #{}.", order.intent.pr),
+                seat.clone(),
+            ));
+        }
+        if let Some(order) = &self.routing.signoff
+            && order.sent
+            && order.intent.action == "signoff"
+            && self.visits(order)
+            && let Some(seat) = &order.intent.recipient
+            && !self.order_answered(order, seat)
+        {
+            return Some((
+                "signoff",
+                format!("Waiting for signoff on PR #{}.", order.intent.pr),
+                seat.clone(),
+            ));
+        }
+        for order in [
+            self.routing.alert.as_deref(),
+            self.routing.sendback.as_ref(),
+            self.routing.review.as_ref(),
+            self.routing.signoff.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if order.sent
+                && order.intent.action == "escalate"
+                && (order.intent.pr == 0 || for_landed(order) || self.visits(order))
+                && let Some(seat) = &order.intent.recipient
+            {
+                let says = if order.intent.pr > 0 {
+                    format!("Escalated PR #{} to the controller.", order.intent.pr)
+                } else {
+                    "Escalated to the controller.".into()
+                };
+                return Some(("escalate", says, seat.clone()));
+            }
+        }
+        None
+    }
+
     /// The pull request whose review is out, and its reviewer, if the route goes by
     /// nothing but `still::Inputs` and that reviewer's account: nothing else is to be
     /// sent, and it waits for no time and for no other document.
@@ -1152,30 +1249,33 @@ impl Handling<'_> {
         task: &Task,
         trigger: u64,
     ) -> Result<bool> {
-        let routed = async {
-            loop {
+        let step = async {
+            let later = loop {
                 match self.boxed_routed(hub, task, trigger).await {
-                    Ok(ControlFlow::Break(later)) => return Ok(later),
+                    Ok(ControlFlow::Break(later)) => break later,
                     Ok(ControlFlow::Continue(())) => (),
                     Err(e) if e.is::<inputs::Changed>() => self.reading.end(),
                     Err(e) => return Err(e),
                 }
+            };
+            let whole = later.is_none();
+            boxed(|| self.settle_wait(hub, task, trigger)).await?;
+            let changed = crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
+            let synced = self.route_over(hub, task).await?;
+            if changed && !synced {
+                self.sync_wait(hub, task).await?;
             }
+            Ok(whole)
         };
-        let later = match Box::pin(routed).await {
-            Ok(later) => later,
-            // What was asked is saved. The rest of the route follows once the
-            // bind has an outcome.
+        match Box::pin(step).await {
+            Ok(whole) => Ok(whole),
+            // What was asked is saved. A bind or seat fault, or any non-hub
+            // error out of routing, holds this task alone until its next try.
             Err(e) => {
-                self.bind_later(hub, task, trigger, e).await?;
-                return Ok(false);
+                self.route_later(hub, task, trigger, e).await?;
+                Ok(false)
             }
-        };
-        let whole = later.is_none();
-        boxed(|| self.settle_wait(hub, task, trigger)).await?;
-        crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
-        self.bind_over(hub, task).await?;
-        Ok(whole)
+        }
     }
 
     /// Look whether a question to the owner holds the task now.

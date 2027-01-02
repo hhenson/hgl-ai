@@ -11,11 +11,11 @@ async fn report_replay_recognizes_set_aside_reader_stalls() {
     let fleet = Fleet::new(&[]).await;
     fleet.start().await.stop().await;
     for (id, name, version) in [
-        ("reader-full", "reader-stopped", 4),
-        ("reader-minimal", "reader-stopped-minimal", 4),
+        ("reader-full", "reader-stopped", 9),
+        ("reader-minimal", "reader-stopped-minimal", 9),
         ("reader-wrong-version", "reader-stopped", 2),
     ] {
-        let path = format!("watcher/evt.watcher.stall.v4.examples/ok/{name}.json");
+        let path = format!("watcher/evt.watcher.stall.v9.examples/ok/{name}.json");
         let mut event: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
         event["env"]["id"] = json!(id);
         event["env"]["v"] = json!(version);

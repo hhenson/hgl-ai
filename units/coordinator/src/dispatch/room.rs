@@ -276,7 +276,10 @@ impl Handling<'_> {
         Unreadable(why): &Unreadable,
     ) -> Result<()> {
         let why = crate::redact::single_line(why, self.tuning.get().escalation_bytes);
-        again::unread(hub, task, trigger, self.step_due(hub), &why).await
+        if again::unread(hub, task, trigger, self.step_due(hub), &why).await? {
+            self.sync_wait(hub, task).await?;
+        }
+        Ok(())
     }
 
     /// List a bind that got no answer for its next try, or a task whose seat
@@ -295,16 +298,88 @@ impl Handling<'_> {
             return Err(e);
         };
         let at = self.step_due(hub);
-        again::unanswered(hub, task, trigger, at, (host, why, *asked)).await
+        let affected = again::unanswered(hub, task, trigger, at, (host, why, *asked)).await?;
+        self.sync_waits(hub, &affected).await
+    }
+
+    /// Whether this error or any cause in its chain is a [`HubError`].
+    fn is_hub_error(e: &anyhow::Error) -> bool {
+        e.chain().any(|cause| cause.is::<HubError>())
+    }
+
+    /// List a task for its next try whose route failed for a non-hub error.
+    pub(super) async fn fault_later(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+        e: &anyhow::Error,
+    ) -> Result<()> {
+        let tuning = self.tuning.get();
+        let why = crate::redact::single_line(&format!("{e:#}"), tuning.escalation_bytes);
+        if again::fault(
+            hub,
+            task,
+            trigger,
+            self.step_due(hub),
+            &why,
+            tuning.step_tries,
+        )
+        .await?
+        {
+            self.sync_wait(hub, task).await?;
+        }
+        Ok(())
+    }
+
+    /// List a task for its next try after a failed route. `Unreadable` and
+    /// `Unanswered` keep their own entries; any other error with no [`HubError`]
+    /// in its chain is listed as a route fault. A [`HubError`] stays `Stuck`.
+    pub(super) async fn route_later(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+        e: anyhow::Error,
+    ) -> Result<()> {
+        match self.bind_later(hub, task, trigger, e).await {
+            Ok(()) => Ok(()),
+            Err(e) if !Self::is_hub_error(&e) => self.fault_later(hub, task, trigger, &e).await,
+            Err(e) => Err(e),
+        }
     }
 
     /// The task waits for no bridge now, unless a bind of it is still open. Its
     /// entry is due at once: `bind_again` takes it off and offers the room.
     pub(super) async fn bind_over(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
         if again::lists(&BIND, hub, task).await? && !Row::newest(hub, task).await?.binds() {
-            again::over(hub, task).await?;
+            let affected = again::over(hub, task).await?;
+            self.sync_waits(hub, &affected).await?;
         }
         Ok(())
+    }
+
+    /// After a route succeeds: clear any prior route fault for `task`, else
+    /// mark an answered bind over once no bind remains open. Returns whether
+    /// `task`'s wait record was already synced.
+    pub(super) async fn route_over(&self, hub: &dyn Hub, task: &Task) -> Result<bool> {
+        let Some(fault) = again::listed(&BIND, hub, task).await? else {
+            return Ok(false);
+        };
+        let affected = if fault {
+            if again::clear_fault(hub, task).await? {
+                vec![task.clone()]
+            } else {
+                Vec::new()
+            }
+        } else if !Row::newest(hub, task).await?.binds() {
+            again::over(hub, task).await?
+        } else {
+            Vec::new()
+        };
+        let synced = affected.contains(task);
+        self.sync_waits(hub, &affected).await?;
+        Ok(synced)
     }
 
     /// Try a bind again that got no answer. With none again it waits on, and
@@ -391,7 +466,9 @@ impl Handling<'_> {
                 let later = row
                     .binds()
                     .then(|| again::Later::Record(self.step_due(hub)));
-                again::set(&BIND, hub, task, trigger, later).await?;
+                if again::set(&BIND, hub, task, trigger, later).await? {
+                    self.sync_wait(hub, task).await?;
+                }
             }
         }
         if !touched.iter().any(|key| matches!(key, touch::Key::Host(_))) {

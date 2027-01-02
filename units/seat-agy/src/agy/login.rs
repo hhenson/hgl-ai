@@ -10,9 +10,9 @@ use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines, Take,
 };
 
-use super::child::Cli;
 use super::{Config, auth};
-use hgl_ai_kit::adaptor::binding::account_ok;
+use hgl_ai_kit::adaptor::child::Cli;
+use hgl_ai_kit::adaptor::frame::Refusal;
 use hgl_ai_kit::adaptor::unattended;
 
 /// The default most time a sign-in may take, from the start of the CLI.
@@ -31,44 +31,23 @@ static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"https://[^\s<>\x22'\x00-\x1f\x7f-\u{009f}]+").expect("the address pattern")
 });
 
-/// A refused login, with the contract's code where one says it; a failure of this
-/// host's settings or files has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failed {
-    pub code: Option<&'static str>,
-    pub error: String,
-}
-
-fn failed(code: &'static str, error: impl Into<String>) -> Failed {
-    Failed {
+fn failed(code: &'static str, error: impl Into<String>) -> Refusal {
+    Refusal {
         code: Some(code),
         error: error.into(),
     }
 }
 
-fn local(error: impl Into<String>) -> Failed {
-    Failed {
+fn local(error: impl Into<String>) -> Refusal {
+    Refusal {
         code: None,
         error: error.into(),
     }
 }
 
-/// The request: `{account, by}`; `Err` is a usage error.
-pub fn request(v: &Value) -> Result<(&str, &str), String> {
-    let account = v["account"]
-        .as_str()
-        .filter(|a| account_ok(a))
-        .ok_or("the request names no account")?;
-    let by = v["by"]
-        .as_str()
-        .filter(|b| matches!(*b, "device" | "pasted"))
-        .ok_or("the request's `by` is not device or pasted")?;
-    Ok((account, by))
-}
-
 // Discard buffered prompt text and the search limit. Read remaining bytes
 // without decoding or accumulating lines, even while awaiting a pasted code.
-async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Failed> {
+async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Refusal> {
     let mut stream = lines.into_inner().into_inner().into_inner();
     tokio::io::copy(&mut stream, &mut tokio::io::sink())
         .await
@@ -82,7 +61,7 @@ type Output<R> = Lines<BufReader<Take<R>>>;
 async fn address_in(
     output: &mut Output<impl AsyncRead + Unpin>,
     diagnostic: &mut Output<impl AsyncRead + Unpin>,
-) -> Result<Option<String>, Failed> {
+) -> Result<Option<String>, Refusal> {
     let (mut out_open, mut err_open) = (true, true);
     for _ in 0..MAX_LINES {
         let line = tokio::select! {
@@ -121,7 +100,7 @@ pub async fn login(
     give_up: impl std::future::Future<Output = ()>,
     mut out: impl FnMut(&Value),
     pasted: impl std::future::Future<Output = Option<String>>,
-) -> Result<Value, Failed> {
+) -> Result<Value, Refusal> {
     if by != "pasted" || cfg.account.as_deref() != Some(account) {
         return Err(failed(
             "not-available",
@@ -214,7 +193,7 @@ pub async fn login(
             // An old token must not pass for this sign-in.
             return Err(failed("refused", "the CLI ended before it had the code"));
         }
-        Ok::<_, Failed>(address)
+        Ok::<_, Refusal>(address)
     };
     let done = tokio::select! {
         r = flow => Some(r),
@@ -244,17 +223,6 @@ pub async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_request_is_an_account_and_a_way() {
-        assert_eq!(
-            request(&json!({"account": "agy-a", "by": "pasted"})).unwrap(),
-            ("agy-a", "pasted")
-        );
-        assert!(request(&json!({"account": "../x", "by": "pasted"})).is_err());
-        assert!(request(&json!({"account": "agy-a", "by": "email"})).is_err());
-        assert!(request(&json!({"by": "pasted"})).is_err());
-    }
 
     #[test]
     fn the_address_is_the_first_https_link() {

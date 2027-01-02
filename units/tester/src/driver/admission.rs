@@ -831,6 +831,7 @@ impl Host {
     }
 
     /// Wake waiting steps in this pool (e.g. after cap recovery clears an orphaned record).
+    #[cfg(unix)]
     pub(crate) fn wake(&self) {
         self.state.lock().unwrap().notify();
     }

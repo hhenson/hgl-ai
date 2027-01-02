@@ -1,14 +1,12 @@
 //! `hgl-ai cap`: run a command tree under a memory and time cap (docs/roles.md ROLE-17).
 
 use clap::Parser;
-use hgl_ai_cap::{
-    CapSpec, Method, PREFIX, SoftLimits,
-    sandbox::{self, Profile},
-};
 #[cfg(target_os = "linux")]
+use hgl_ai_cap::SLICE_ENV;
 use hgl_ai_cap::{
-    POOLED_ENV, SHARE_ENV, SLICE_ENV,
+    CapSpec, Method, POOLED_ENV, PREFIX, SHARE_ENV, SoftLimits,
     host::{self, Host, Inside, Nested, Share},
+    sandbox::{self, Profile},
 };
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -84,6 +82,9 @@ pub struct Args {
     /// A directory to read and never write. For fetch, a checkout.
     #[arg(long, value_name = "DIR")]
     readable: Vec<PathBuf>,
+    /// A file to read and never write, as an absolute path. Missing files give no grant.
+    #[arg(long, value_name = "FILE")]
+    grant_read: Vec<PathBuf>,
     /// Allow named Unix sockets below this directory, which must be in a writable one.
     /// Without it a sandboxed run on Linux has none. Linux only.
     #[arg(long, value_name = "DIR")]
@@ -126,18 +127,35 @@ fn soft_duration(s: &str) -> Result<(Duration, String), String> {
 }
 
 /// The status when the host gave no share of its memory, so nothing ran (as `timeout` has it).
-#[cfg(target_os = "linux")]
 const NOT_ADMITTED: i32 = 125;
 
-#[cfg(target_os = "linux")]
 enum Admission {
-    /// In a step that the pool of v2's builder admitted.
+    /// In a step that the pool of v2's builder admitted (`HGL_AI_STEP_POOLED`).
     Exempt,
+    /// macOS host with `[cap] shares_dir` unset: admission is off.
+    #[cfg(target_os = "macos")]
+    Unset,
     /// In an admitted cap, which holds this one: its share too, unless a sandbox forbids it.
     Inside {
         _share: Option<Inside>,
     },
     Share(Share),
+}
+
+fn admit_with(
+    host: Host,
+    bytes: u64,
+    share: Option<&str>,
+    slice: Option<&str>,
+) -> std::io::Result<Admission> {
+    let say = |line| eprintln!("{PREFIX}: {line}");
+    match host.join(share, slice, say)? {
+        Nested::Inside(inside) => Ok(Admission::Inside {
+            _share: Some(inside),
+        }),
+        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
+        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    }
 }
 
 /// Wait for the host to have room (hgl-ai#3177, v2's hgl-ai#3051).
@@ -155,14 +173,42 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
     let file = hgl_ai_kit::settings::default_path().ok();
     let (default, read) = host::host_settings(file);
     let host = Host::native(default, read)?;
-    let say = |line| eprintln!("{PREFIX}: {line}");
-    match host.join(share.as_deref(), slice.as_deref(), say)? {
-        Nested::Inside(inside) => Ok(Admission::Inside {
-            _share: Some(inside),
-        }),
-        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
-        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    admit_with(host, bytes, share.as_deref(), slice.as_deref())
+}
+
+/// Wait for the host to have room on macOS when `[cap] shares_dir` is set; unset is as today.
+#[cfg(target_os = "macos")]
+fn admit(bytes: u64) -> std::io::Result<Admission> {
+    let var = |name| std::env::var(name).ok();
+    if var(POOLED_ENV).is_some() {
+        return Ok(Admission::Exempt);
     }
+    let share = var(SHARE_ENV);
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let dir = match host::macos_decision(
+        false,
+        host::shares_dir(file.as_deref()),
+        host::confined(),
+        host::confined_in,
+        host::sandbox_admission(),
+        share.as_deref(),
+    ) {
+        host::MacOsDecision::Pooled => return Ok(Admission::Exempt),
+        host::MacOsDecision::Unset => return Ok(Admission::Unset),
+        host::MacOsDecision::InsideSandbox => return Ok(Admission::Inside { _share: None }),
+        host::MacOsDecision::SandboxRefused(why) | host::MacOsDecision::Invalid(why) => {
+            return Err(std::io::Error::other(why));
+        }
+        host::MacOsDecision::Active(dir) => dir,
+    };
+    let (default, read) = host::host_settings(file);
+    let host = Host::native_in(dir, default, read)?;
+    admit_with(host, bytes, share.as_deref(), None)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn admit(_bytes: u64) -> std::io::Result<Admission> {
+    Ok(Admission::Exempt)
 }
 
 fn run(args: Args) -> std::io::Result<i32> {
@@ -207,6 +253,7 @@ fn run(args: Args) -> std::io::Result<i32> {
                 profile: args.profile,
                 writable: &args.writable,
                 readable: &args.readable,
+                grant_read: &args.grant_read,
                 sockets: args.sockets.as_deref(),
                 terminal: args.terminal,
             },
@@ -224,24 +271,19 @@ fn run(args: Args) -> std::io::Result<i32> {
             Err(e) => Err(e),
         };
     }
-    let launch = sandbox::Launch::prepare(
+    #[allow(unused_mut)]
+    let mut launch = sandbox::Launch::prepare(
         args.profile,
         &args.writable,
         &args.readable,
+        &args.grant_read,
         args.sockets.as_deref(),
         args.terminal,
         &executable,
         &args.command[1..],
     )?;
-    let mut cmd = match &launch {
-        Some(l) => l.command(&executable)?,
-        None => Command::new(program),
-    };
-    cmd.args(&args.command[1..]);
-    #[cfg(target_os = "linux")]
     let _signals = hgl_ai_cap::catch_signals();
     // Held until the command and all that it started have ended.
-    #[cfg(target_os = "linux")]
     let admission = match admit(spec.mem_bytes) {
         Ok(admission) => admission,
         Err(e) => {
@@ -250,13 +292,29 @@ fn run(args: Args) -> std::io::Result<i32> {
             return Ok(NOT_ADMITTED);
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    if let Some(l) = &mut launch {
+        match &admission {
+            Admission::Share(_) | Admission::Inside { .. } => {
+                l.set_admission(host::SandboxAdmission::Held);
+            }
+            Admission::Unset => {
+                l.set_admission(host::SandboxAdmission::Unset);
+            }
+            Admission::Exempt => {}
+        }
+    }
+    let mut cmd = match &launch {
+        Some(l) => l.command(&executable)?,
+        None => Command::new(program),
+    };
+    cmd.args(&args.command[1..]);
     let share = match &admission {
         Admission::Share(share) => Some(share.admitted()),
         Admission::Exempt | Admission::Inside { .. } => None,
+        #[cfg(target_os = "macos")]
+        Admission::Unset => None,
     };
-    #[cfg(not(target_os = "linux"))]
-    let share = None;
     let method = Method::detect();
     if method == Method::Scope {
         hgl_ai_cap::set_scope_reporter(std::env::current_exe()?)?;
@@ -498,5 +556,30 @@ mod tests {
             let err = res.err().unwrap();
             assert!(err.use_stderr(), "{args:?}: {err}");
         }
+    }
+
+    #[test]
+    fn cli_parses_repeatable_grant_read_flags() {
+        let cli = Cli::try_parse_from([
+            "hgl-ai",
+            "cap",
+            "1G",
+            "--grant-read",
+            "/a/one",
+            "--grant-read=/a/two",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        let Cli::Cap(args) = cli else {
+            panic!("expected cap subcommand");
+        };
+        assert_eq!(
+            args.grant_read,
+            vec![PathBuf::from("/a/one"), PathBuf::from("/a/two")]
+        );
+        assert!(args.profile.is_none());
+        assert!(args.writable.is_empty());
+        assert!(args.readable.is_empty());
     }
 }

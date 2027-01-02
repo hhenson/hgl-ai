@@ -240,11 +240,15 @@ impl Asked {
 }
 
 impl Land {
-    fn open(&self) -> bool {
+    pub(in crate::dispatch) fn open(&self) -> bool {
         matches!(self.state, Standing::Asking | Standing::Queued)
     }
 
-    fn covers(&self, now: &Visit) -> bool {
+    pub(in crate::dispatch) fn pr(&self) -> u64 {
+        self.pr
+    }
+
+    pub(in crate::dispatch) fn covers(&self, now: &Visit) -> bool {
         self.pr == now.pr && self.head == now.head && now.holds(self.visit_at())
     }
 
@@ -1147,6 +1151,11 @@ impl routing::Routing {
             .entry_seen
             .is_some_and(|(evt, at)| evt == created && at <= after);
         (entry == &land.request || seen).then_some(entry)
+    }
+
+    /// Whether the land step of this visit waits for a moved `main`.
+    pub(super) fn land_waits_for_main(&self, now: &Visit) -> bool {
+        self.step(Some(now)).is_some_and(Land::ended_by_lander)
     }
 
     /// The land step of this visit.

@@ -19,6 +19,7 @@ pub struct SandboxInput<'a> {
     pub profile: Option<Profile>,
     pub writable: &'a [PathBuf],
     pub readable: &'a [PathBuf],
+    pub grant_read: &'a [PathBuf],
     pub sockets: Option<&'a Path>,
     pub terminal: bool,
 }
@@ -114,7 +115,6 @@ pub fn method_from_probe(probe: &MethodProbe) -> (Method, String) {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn admission_from_inputs(
     mem_bytes: u64,
     host_file: Option<&Path>,
@@ -226,14 +226,89 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
     admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
+    use crate::host::{self, MacOsDecision};
+
+    if std::env::var_os(crate::POOLED_ENV).is_some() {
+        return AdmissionPlan {
+            mode: "exempt",
+            counted_bytes: None,
+            total_bytes: None,
+            needed_available_bytes: None,
+            detail: Some("HGL_AI_STEP_POOLED is set; no host share needed".into()),
+        };
+    }
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let share = std::env::var(crate::SHARE_ENV).ok();
+    let dir = match host::macos_decision(
+        false,
+        host::shares_dir(file.as_deref()),
+        host::confined(),
+        host::confined_in,
+        host::sandbox_admission(),
+        share.as_deref(),
+    ) {
+        MacOsDecision::Pooled => {
+            return AdmissionPlan {
+                mode: "exempt",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some("HGL_AI_STEP_POOLED is set; no host share needed".into()),
+            };
+        }
+        MacOsDecision::Unset => {
+            return AdmissionPlan {
+                mode: "none",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some("cap.shares_dir is not set".into()),
+            };
+        }
+        MacOsDecision::InsideSandbox => {
+            return AdmissionPlan {
+                mode: "inside-sandbox",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some("inside an admitted outer cap's sandbox".into()),
+            };
+        }
+        MacOsDecision::SandboxRefused(why) => {
+            return AdmissionPlan {
+                mode: "sandbox-refused",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some(why),
+            };
+        }
+        MacOsDecision::Invalid(why) => {
+            return AdmissionPlan {
+                mode: "share",
+                counted_bytes: None,
+                total_bytes: None,
+                needed_available_bytes: None,
+                detail: Some(format!("invalid cap.shares_dir: {why}")),
+            };
+        }
+        MacOsDecision::Active(dir) => dir,
+    };
+    let nested = host::preview_nested_in(&dir, share.as_deref(), None);
+    let ram = host::host_ram().ok();
+    admission_from_inputs(mem_bytes, file.as_deref(), nested, ram)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn inspect_admission(_mem_bytes: u64) -> AdmissionPlan {
     AdmissionPlan {
         mode: "none",
         counted_bytes: None,
         total_bytes: None,
         needed_available_bytes: None,
-        detail: Some("host-wide admission is Linux-only".into()),
+        detail: Some("host-wide admission is not available on this platform".into()),
     }
 }
 
@@ -251,6 +326,7 @@ pub fn inspect(
         sandbox.profile,
         sandbox.writable,
         sandbox.readable,
+        sandbox.grant_read,
         sandbox.sockets,
         sandbox.terminal,
         executable,
@@ -373,6 +449,9 @@ impl DryRunPlan {
                 ));
                 lines.push(format!("  writable: {}", format_paths(&sb.writable)));
                 lines.push(format!("  readable: {}", format_paths(&sb.readable)));
+                if !sb.grant_read.is_empty() {
+                    lines.push(format!("  grant-read: {}", format_paths(&sb.grant_read)));
+                }
                 let sockets = sb
                     .sockets
                     .as_ref()
@@ -574,6 +653,7 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
             None,
             false,
             program,
@@ -589,6 +669,7 @@ mod tests {
             None,
             std::slice::from_ref(&work),
             std::slice::from_ref(&src),
+            &[],
             None,
             true,
             program,
@@ -602,9 +683,47 @@ mod tests {
         assert_eq!(implicit.role, "seat");
         assert_eq!(implicit.writable, vec![UnixString::from_path(&work)]);
         assert_eq!(implicit.readable, vec![UnixString::from_path(&src)]);
+        assert!(implicit.grant_read.is_empty());
         assert_eq!(implicit.sockets, None);
         assert!(implicit.terminal_flag);
         assert!(implicit.terminal);
+
+        // --grant-read alone selects `seat`, skips missing files, and records present ones.
+        let token = root.join("token.json");
+        std::fs::write(&token, "secret").unwrap();
+        let absent = root.join("missing.json");
+        let grant_only = sandbox::plan_with(
+            None,
+            &[],
+            &[],
+            &[token.clone(), absent.clone()],
+            None,
+            false,
+            program,
+            &[],
+            Some(&scratch_parent),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(grant_only.profile, Profile::Seat);
+        assert_eq!(grant_only.grant_read, vec![UnixString::from_path(&token)]);
+        let missing_only = sandbox::plan_with(
+            None,
+            &[],
+            &[],
+            std::slice::from_ref(&absent),
+            None,
+            false,
+            program,
+            &[],
+            Some(&scratch_parent),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(missing_only.profile, Profile::Seat);
+        assert!(missing_only.grant_read.is_empty());
 
         // Explicit build profile with readable source and writable build subdir inside it.
         let build_dir = src.join("build");
@@ -617,6 +736,7 @@ mod tests {
             Some(Profile::Build),
             &[work.clone(), build_dir.clone()],
             std::slice::from_ref(&src),
+            std::slice::from_ref(&token),
             sockets_arg,
             false,
             program,
@@ -630,6 +750,7 @@ mod tests {
         assert_eq!(build_plan.role, "builder-step");
         assert_eq!(build_plan.writable.len(), 2);
         assert_eq!(build_plan.readable, vec![UnixString::from_path(&src)]);
+        assert_eq!(build_plan.grant_read, vec![UnixString::from_path(&token)]);
         assert!(!build_plan.terminal_flag);
         assert_eq!(build_plan.terminal, cfg!(target_os = "macos"));
         #[cfg(target_os = "linux")]
@@ -650,16 +771,23 @@ mod tests {
         let human = full.format_human();
         let work_str = work.to_string_lossy();
         let src_str = src.to_string_lossy();
+        let token_str = token.to_string_lossy();
         assert!(
             human.contains("sandbox: profile=build role=builder-step"),
             "{human}"
         );
         assert!(human.contains(work_str.as_ref()), "{human}");
         assert!(human.contains(src_str.as_ref()), "{human}");
+        assert!(human.contains("  grant-read: "), "{human}");
+        assert!(human.contains(token_str.as_ref()), "{human}");
         let json: Value = serde_json::from_str(&full.to_json().unwrap()).unwrap();
         assert_eq!(json["method"], "scope");
         assert_eq!(json["sandbox"]["profile"], "build");
         assert_eq!(json["sandbox"]["role"], "builder-step");
+        assert_eq!(
+            json["sandbox"]["grant_read"],
+            serde_json::json!([token_str.as_ref()])
+        );
         assert_eq!(json["sandbox"]["terminal_flag"], false);
         assert_eq!(json["sandbox"]["terminal"], cfg!(target_os = "macos"));
     }
@@ -684,6 +812,7 @@ mod tests {
             Some(Profile::Fetch),
             &[],
             &[],
+            &[],
             None,
             true,
             program,
@@ -695,6 +824,7 @@ mod tests {
         assert!(err.contains("fetch profile has no terminals"), "{err}");
         let source_term = sandbox::plan_with(
             Some(Profile::Source),
+            &[],
             &[],
             &[],
             None,
@@ -712,6 +842,7 @@ mod tests {
             Some(Profile::Build),
             std::slice::from_ref(&work),
             std::slice::from_ref(&inside),
+            &[],
             None,
             false,
             program,
@@ -725,11 +856,45 @@ mod tests {
             "{err}"
         );
 
+        // --grant-read inside --writable or relative is refused.
+        let inside_file = work.join("key");
+        std::fs::write(&inside_file, "secret").unwrap();
+        let nested_grant = sandbox::plan_with(
+            Some(Profile::Seat),
+            std::slice::from_ref(&work),
+            &[],
+            std::slice::from_ref(&inside_file),
+            None,
+            false,
+            program,
+            &[],
+            Some(&scratch_parent),
+            false,
+        );
+        assert_eq!(
+            nested_grant.unwrap_err().to_string(),
+            "a granted file is inside a writable one"
+        );
+        let rel_grant = sandbox::plan_with(
+            Some(Profile::Seat),
+            &[],
+            &[],
+            &[PathBuf::from("relative/key")],
+            None,
+            false,
+            program,
+            &[],
+            Some(&scratch_parent),
+            false,
+        );
+        assert!(rel_grant.is_err());
+
         // fetch refuses any writable overlap with a readable checkout.
         let fetch_overlap = sandbox::plan_with(
             Some(Profile::Fetch),
             std::slice::from_ref(&inside),
             std::slice::from_ref(&work),
+            &[],
             None,
             false,
             program,
@@ -745,6 +910,7 @@ mod tests {
             Some(Profile::Fetch),
             &[],
             std::slice::from_ref(&work),
+            &[],
             None,
             false,
             program,
@@ -763,6 +929,7 @@ mod tests {
                 Some(Profile::Seat),
                 std::slice::from_ref(&link),
                 &[],
+                &[],
                 None,
                 false,
                 program,
@@ -779,6 +946,7 @@ mod tests {
                 Some(Profile::Seat),
                 std::slice::from_ref(&work),
                 &[],
+                &[],
                 Some(&outside),
                 false,
                 program,
@@ -792,6 +960,7 @@ mod tests {
             sandbox::plan_with(
                 Some(Profile::Source),
                 std::slice::from_ref(&work),
+                &[],
                 &[],
                 Some(&inside),
                 false,
@@ -827,6 +996,7 @@ mod tests {
             role: "builder-step",
             writable: vec![],
             readable: vec![],
+            grant_read: vec![],
             sockets: None,
             terminal_flag: false,
             terminal: true,
@@ -930,7 +1100,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn admission_preview_uses_admission_settings_reader_and_accurate_loose_wording() {
         use crate::host::PreviewNested;

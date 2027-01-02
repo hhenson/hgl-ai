@@ -13,6 +13,7 @@ consumes = [
   "req.owner.answer.v2",
   "req.owner.find.v1", "find-result.v1",
   "doc.coordinator.accounts.v1",
+  "wait.v1",
   "doc.notifier.wakes.v1",
   "evt.bridge.turn.v2", "evt.bridge.turn.v3", "evt.lander.landed.v1",
 ]

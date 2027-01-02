@@ -241,7 +241,7 @@ impl<W: io::Write> StepLog<W> {
 #[cfg(all(test, feature = "integration"))]
 type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 #[cfg(all(test, feature = "integration"))]
-type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
+pub(crate) type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 
 /// Why nothing starts after a cap that ended without its result, and the way past that.
 /// The start of the tester looks again, and a start of the host ends every command.

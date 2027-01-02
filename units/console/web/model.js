@@ -14,6 +14,7 @@ const USAGE_HOST = "doc.usage.host.";
 const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
+const WAIT = "doc.coordinator.wait.task.";
 const CARDS = "doc.owner.acts";
 const SEAT = "doc.usage.seat.control.";
 const CONTROL_SEAT = "doc.state.seat.control.";
@@ -313,6 +314,49 @@ export function limited(key, held) {
   return { says: `${n} of ${unread ? `the ${ended} that can be read` : ended}`, bad: n > 0, more };
 }
 
+/** What an open task with no wait record reads on the monitor. */
+const MISSING_WAIT = "Nothing says what this task waits for";
+
+/** Who must move next for a `wait.v1` record, in words. Unknown kinds read as "other". */
+function owes(owed) {
+  if (!owed || typeof owed !== "object") return "";
+  if (owed.unit) return owed.unit.host ? `${owed.unit.name} on ${owed.unit.host}` : owed.unit.name ?? "";
+  if (owed.seat) return seat(owed.seat);
+  if ("owner" in owed) return "owner";
+  if ("operator" in owed) return "operator";
+  return Object.keys(owed).length ? "other" : "";
+}
+
+/** The task's `wait.v1` record as the monitor shows it, or `null` for an ended/unready task. */
+function waitOf(docs, key, stateName, t, now) {
+  if (!docs || stateName === "DONE" || t.closed_at) return null;
+  const w = docs[WAIT + key];
+  if (w && typeof w === "object") {
+    const untilMs = time(w.until);
+    return {
+      says: w.says ?? "",
+      owes: owes(w.owed_by),
+      since: w.since ?? null,
+      until: w.until ?? null,
+      then: w.then ?? null,
+      way: w.way ?? null,
+      late: Boolean(untilMs !== null && now !== null && now > untilMs),
+      missing: false,
+    };
+  }
+  if (stateName === "QUEUED" && !t.queue) return null;
+  return {
+    says: MISSING_WAIT,
+    owes: "",
+    since: null,
+    until: null,
+    then: null,
+    way: null,
+    late: false,
+    missing: true,
+  };
+}
+
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. `busy`: `turning`. */
 export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null, busy = new Map()) {
   const name = `${t.repo}#${t.issue}`;
@@ -344,6 +388,7 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
+    wait: waitOf(docs, key, stateName, t, now),
     // The bare marker says no more than the step does.
     detail: blocked && state.detail === "blocked" ? "" : detail(state),
     blocked,

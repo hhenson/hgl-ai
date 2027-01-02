@@ -879,7 +879,15 @@ impl Worker {
         let r = &mut d.value;
         // While it ran this was the count of the steps to run.
         r.as_object_mut().unwrap().remove("total_steps");
-        let mut portable = crate::summary::bounded(&summary);
+        // Reused builds must preserve the producer's exact `steps` (`artifacts` and
+        // `artifacts_total`) so legacy builds without `@artifacts.txt` are not cut and
+        // `req.builder.gate` still sees matching step records after a live setting change.
+        let artifacts_listed = if summary.reused.is_some() {
+            usize::MAX
+        } else {
+            self.lane.artifacts_listed.get()
+        };
+        let mut portable = crate::summary::bounded_with(&summary, artifacts_listed);
         portable.started_at = field(r, "started_at")?.to_owned();
         portable.ended_at = Some(utc_stamp(h.clock().now()));
         portable.tests = Default::default();

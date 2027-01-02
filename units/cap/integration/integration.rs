@@ -32,8 +32,8 @@ fn cap(args: &[&str]) -> Command {
 
 /// `cmd` in the step that runs this test. In a sandbox its caps can take no share, and the
 /// cap of the step, which holds them, may be of a version without shares. So they run as in
-/// a step that was admitted. The cases of the admission itself skip themselves there.
-#[cfg(target_os = "linux")]
+/// a step that was admitted. The cases of the admission itself remove `POOLED_ENV`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn in_step(mut cmd: Command) -> Command {
     if hgl_ai_cap::host::confined() {
         cmd.env(hgl_ai_cap::POOLED_ENV, "1");
@@ -41,7 +41,7 @@ fn in_step(mut cmd: Command) -> Command {
     cmd
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn in_step(cmd: Command) -> Command {
     cmd
 }
@@ -3765,7 +3765,6 @@ fn confined() -> bool {
 }
 
 /// `cmd` as a cap in no other: the one that runs this test has no say in its admission.
-#[cfg(target_os = "linux")]
 fn outermost(mut cmd: Command) -> Command {
     for name in [
         hgl_ai_cap::SHARE_ENV,
@@ -3778,15 +3777,22 @@ fn outermost(mut cmd: Command) -> Command {
 }
 
 /// A host file with these lines in `[cap]`, for a cap's `HGL_AI_HOST_FILE`.
-#[cfg(target_os = "linux")]
 fn host_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
     let file = dir.join(name);
     std::fs::write(&file, format!("[cap]\n{lines}\n")).unwrap();
     file
 }
 
+/// Prefix `lines` with `shares_dir = ...` on macOS so admission is enabled in `shares`.
+fn admission_lines(shares: &Path, lines: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("shares_dir = {:?}\n{lines}", shares.display().to_string())
+    } else {
+        lines.to_owned()
+    }
+}
+
 /// The status 125 and one error line: the command did not run.
-#[cfg(target_os = "linux")]
 fn not_admitted(args: &[&str], out: &Output, why: &str) {
     let record = check(args, out);
     assert!(record.get("result").is_none(), "{record}");
@@ -3800,12 +3806,14 @@ fn not_admitted(args: &[&str], out: &Output, why: &str) {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn a_cap_the_host_can_never_hold_does_not_run() {
+    #[cfg(target_os = "linux")]
     if confined() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let shares = dir.path().join("shares");
+    std::fs::create_dir(&shares).unwrap();
     for (lines, why) in [
         (
             "total_gib = 1\ncount_percent = 100",
@@ -3813,7 +3821,8 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
         ),
         ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
     ] {
-        let file = host_file(dir.path(), "host.toml", lines);
+        let lines = admission_lines(&shares, lines);
+        let file = host_file(dir.path(), "host.toml", &lines);
         let args = ["2G", "--", "echo", "ran"];
         let mut cmd = outermost(cap(&args));
         cmd.env("HGL_AI_HOST_FILE", file);
@@ -3825,18 +3834,51 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
     }
 }
 
+/// On macOS, leaving `cap.shares_dir` unset keeps admission off (as today); an invalid
+/// relative `shares_dir` fails closed with status 125.
+#[test]
+#[cfg(target_os = "macos")]
+fn macos_without_shares_dir_leaves_admission_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let unset = host_file(
+        dir.path(),
+        "unset.toml",
+        "total_gib = 1\ncount_percent = 100",
+    );
+    let args = ["2G", "--", "echo", "ran"];
+    let out = outermost(cap(&args))
+        .env("HGL_AI_HOST_FILE", unset)
+        .output()
+        .unwrap();
+    check(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert_eq!(out.stdout, b"ran\n");
+
+    let bad = host_file(dir.path(), "bad.toml", "shares_dir = \"relative\"");
+    let out = outermost(cap(&args))
+        .env("HGL_AI_HOST_FILE", bad)
+        .output()
+        .unwrap();
+    not_admitted(&args, &out, "cap.shares_dir must be an absolute path");
+}
+
 /// The second of two caps that do not fit together waits. A signal ends the wait, also
 /// where the caller had TERM ignored, as the builder's gate has. Changed settings let the
 /// next one run.
 #[test]
-#[cfg(target_os = "linux")]
 fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
+    #[cfg(target_os = "linux")]
     if confined() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ample = "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"";
-    let ample_file = host_file(dir.path(), "ample.toml", ample);
+    let shares = dir.path().join("shares");
+    std::fs::create_dir(&shares).unwrap();
+    let ample = admission_lines(
+        &shares,
+        "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"",
+    );
+    let ample_file = host_file(dir.path(), "ample.toml", &ample);
     let mut first = outermost(cap(&["1G", "--", "sh", "-c", "echo ready; exec cat"]))
         .env("HGL_AI_HOST_FILE", ample_file)
         .stdin(Stdio::piped())
@@ -3848,11 +3890,14 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "ready\n");
-    let full = "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
-                recheck = \"1s\"";
+    let full = admission_lines(
+        &shares,
+        "total_gib = 1\ncount_percent = 100\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+         recheck = \"1s\"",
+    );
     for signal in [true, false] {
         let args = ["1G", "--", "echo", "ran"];
-        let file = host_file(dir.path(), "full.toml", full);
+        let file = host_file(dir.path(), "full.toml", &full);
         let mut second = outermost(Command::new("sh"))
             .args(["-c", r#"trap '' TERM; exec "$@""#, "sh"])
             .arg(binary())
@@ -3876,7 +3921,7 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
             assert_eq!(unsafe { libc::kill(second.id() as i32, libc::SIGTERM) }, 0);
         } else {
             // Another file in its place, so that no half of it is read.
-            let changed = host_file(dir.path(), "changed.toml", ample);
+            let changed = host_file(dir.path(), "changed.toml", &ample);
             std::fs::rename(changed, dir.path().join("full.toml")).unwrap();
         }
         std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
@@ -5158,4 +5203,114 @@ fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
     assert_eq!(missing.status.code(), Some(127));
     assert!(missing.stdout.is_empty());
     assert!(err(&missing).contains("command not found"));
+}
+
+#[test]
+fn grant_read_opens_only_the_named_regular_files_and_refuses_unsafe_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let login = root.join("login");
+    let work = root.join("work");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let token_a = login.join("token-a");
+    let token_b = login.join("token-b");
+    let sibling = login.join("sibling");
+    let missing = login.join("absent");
+    std::fs::write(&token_a, "alpha").unwrap();
+    std::fs::write(&token_b, "beta").unwrap();
+    std::fs::write(&sibling, "secret").unwrap();
+    let [a_s, b_s, sib_s, miss_s, login_s, work_s] =
+        [&token_a, &token_b, &sibling, &missing, &login, &work].map(|p| p.to_str().unwrap());
+
+    // Repeatable --grant-read works alone (selecting the seat sandbox) and across profiles,
+    // skips missing files, and exposes neither writes nor siblings nor directory listings.
+    for profile in [
+        vec![],
+        vec!["--profile", "seat"],
+        vec!["--profile", "build"],
+        vec!["--profile", "source"],
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(&profile);
+        args.extend([
+            "--grant-read",
+            a_s,
+            "--grant-read",
+            miss_s,
+            "--grant-read",
+            b_s,
+            "--",
+            "sh",
+            "-ec",
+            r#"cat "$1" "$2"
+            if (echo no > "$1") 2>/dev/null; then exit 11; fi
+            if rm "$1" 2>/dev/null; then exit 12; fi
+            if cat "$3" 2>/dev/null; then exit 13; fi
+            if ls "$4" >/dev/null 2>&1; then exit 14; fi"#,
+            "sh",
+            a_s,
+            b_s,
+            sib_s,
+            login_s,
+        ]);
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let ran = checked_sandbox_run(&args, &out);
+        if ran {
+            assert_eq!(out.stdout, b"alphabeta", "{profile:?}");
+        }
+    }
+
+    // Refusals fail before exec with exit 1 and no command output.
+    let link_file = login.join("link");
+    std::os::unix::fs::symlink(&token_a, &link_file).unwrap();
+    let link_dir = root.join("link-dir");
+    std::os::unix::fs::symlink(&login, &link_dir).unwrap();
+    let hard_link = login.join("hard-link");
+    std::fs::hard_link(&sibling, &hard_link).unwrap();
+    let in_work = work.join("key");
+    std::fs::write(&in_work, "writable").unwrap();
+    let link_dir_token = link_dir.join("token-a");
+
+    let assert_refused = |grant: &str, expected: Option<&str>| {
+        let args = [
+            "1G",
+            "--profile",
+            "seat",
+            "--writable",
+            work_s,
+            "--grant-read",
+            grant,
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{grant}");
+        assert!(out.stdout.is_empty(), "{grant}");
+        if let Some(expected) = expected {
+            assert_eq!(
+                record["error"],
+                format!("hgl-ai cap: {expected}"),
+                "{grant}"
+            );
+        }
+    };
+
+    assert_refused("login/token-a", None);
+    assert_refused(
+        in_work.to_str().unwrap(),
+        Some("a granted file is inside a writable one"),
+    );
+    assert_refused(link_file.to_str().unwrap(), None);
+    assert_refused(link_dir_token.to_str().unwrap(), None);
+    assert_refused(login_s, None);
+    assert_refused(hard_link.to_str().unwrap(), None);
+    if rustix::process::geteuid().as_raw() != 0
+        && let Ok(hosts) = std::path::Path::new("/etc/hosts").canonicalize()
+        && hosts.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        assert_refused(hosts.to_str().unwrap(), None);
+    }
 }

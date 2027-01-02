@@ -1,16 +1,16 @@
-//! The nine seat commands and health. The kit writes every line and final result.
-//! Frame copied from `units/seat-claude/src/commands.rs` (after #2605), adapted for
-//! Kimi's single native login (decision 15, as in `seat-agy`) and device sign-in.
+//! The Kimi half of the nine seat commands and health. The kit's adaptor frame owns
+//! dispatch, request validation and JSON output.
 
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read as _, Write};
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
-use anyhow::anyhow;
-use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::binding::{Binding, model_ok};
+use hgl_ai_kit::adaptor::frame::{LoginInput, NotInstalled, Refusal, Vendor, refuse, tags_ok};
+use hgl_ai_kit::adaptor::kept;
 use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc;
-use hgl_ai_kit::command::{self, Command, Ctx, Done, WithValue};
+use hgl_ai_kit::command::Ctx;
 use hgl_ai_kit::way::Check;
 use serde_json::{Value, json};
 
@@ -20,10 +20,6 @@ use crate::kimi::{Config, RUNTIME, UNIT, auth, login, renewal, run};
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
 /// for a pair of models: none until #2450 probes them.
 pub const PROVEN: &[(&str, &str, &str)] = &[];
-
-pub const VERBS: &[&str] = &[
-    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
-];
 
 #[derive(Default)]
 pub struct SeatKimi {
@@ -46,12 +42,9 @@ impl SeatKimi {
         }
     }
 
-    fn config(&self, ctx: &Ctx) -> anyhow::Result<Config> {
-        self.config_by(ctx, Config::load)
-    }
-
     fn config_by(
         &self,
+        host_file: Option<&Path>,
         ctx: &Ctx,
         load: impl FnOnce(&Path, &Ctx) -> anyhow::Result<Config>,
     ) -> anyhow::Result<Config> {
@@ -67,299 +60,118 @@ impl SeatKimi {
             fixture.env.insert("HOME".into(), home.into());
             return Config::resolve(settings, &fixture);
         }
-        let host = match &ctx.host_file {
-            Some(p) => p.clone(),
+        let host = match host_file {
+            Some(p) => p.to_path_buf(),
             None => hgl_ai_kit::settings::host_file_from(|k| ctx.env.get(OsStr::new(k)).cloned())?,
         };
         load(&host, ctx)
     }
 }
 
-impl Command for SeatKimi {
-    fn unit(&self) -> &str {
-        UNIT
+impl Vendor for SeatKimi {
+    // new-copy: exception: Vendor trait impl boilerplate required by kit::adaptor::frame::Vendor.
+    const RUNTIME: &'static str = RUNTIME;
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const PROVEN: &[(&str, &str, &str)] = PROVEN;
+    type Config = Config;
+    type Args = run::Args;
+    type Ready = run::Ready;
+
+    fn load(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.config_by(host_file, ctx, Config::load)
     }
 
-    fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+    fn look(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.config_by(host_file, ctx, Config::look)
     }
 
-    fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        checks(self.config_by(ctx, Config::look))
+    fn version(&self, cfg: &Self::Config) -> Result<String, NotInstalled> {
+        version_with(cfg, |confined| runtime(crate::kimi::version(confined)))
     }
 
-    fn words(&self, id: &str) -> Vec<String> {
-        id.strip_prefix("cmd.seat.")
-            .and_then(|s| s.strip_suffix(".v1"))
-            .filter(|verb| VERBS.contains(verb))
-            .map(String::from)
-            .into_iter()
-            .collect()
+    fn parse_run(&self, args: &[String]) -> Result<Self::Args, String> {
+        run::Args::parse(args).map_err(|e| e.0)
     }
 
-    fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
-        self.run_with_io(ctx, &mut io::empty(), &mut io::sink())
+    fn check_run(&self, cfg: &Self::Config, args: Self::Args) -> Result<Self::Ready, String> {
+        run::check(cfg, &args)
     }
 
-    fn run_with_io(
+    fn prompt(
         &self,
-        ctx: &Ctx,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Done> {
-        let verb = ctx.args.first().map(String::as_str);
-        if verb == Some("run") {
-            return self.turn(ctx, stdin, out);
-        }
-        usage(ctx).map_err(|why| invalid(verb, why))?;
-        let req = ctx.request.as_ref().unwrap_or(&Value::Null);
-        let cfg = self.config(ctx)?;
-        let value = match verb {
-            Some("login") => self.sign_in(&cfg, req, out)?,
-            Some("describe") => describe(&cfg)?,
-            Some("usage") => match usage_account(&ctx.args[1..]) {
-                Some(account) => usage_of(&cfg, account)?,
-                None => return Err(refuse(None, USAGE_USAGE)),
-            },
-            Some("export") => export(&cfg, req)?,
-            Some("accepts") => accepts(req)?,
-            Some("import") => import(&cfg, req)?,
-            Some("where") => where_(&cfg, req)?,
-            Some("forget") => forget(&cfg, req)?,
-            _ => return Err(invalid(verb, "no command".into())),
-        };
-        Ok(done(value))
+        _cfg: &Self::Config,
+        _ready: &Self::Ready,
+        input: &mut dyn BufRead,
+    ) -> Result<Vec<u8>, String> {
+        run::read_prompt(input)
     }
-}
 
-fn done(value: Value) -> Done {
-    let text = value.to_string();
-    Done::new(value, text)
-}
-
-/// Run and usage have no exit 2. A run always returns its final result.
-pub(crate) fn invalid(verb: Option<&str>, why: String) -> anyhow::Error {
-    match verb {
-        Some("run") => cannot_start(format!("{why}\n{}", run::USAGE)),
-        Some("usage") => refuse(None, why),
-        _ => command::Usage(format!("{why}\nusage: {UNIT} {}|health", VERBS.join("|"))).into(),
-    }
-}
-
-fn cannot_start(why: String) -> anyhow::Error {
-    let mut value = run::cannot_start(&why);
-    value["error"] = crate::kimi::run_error(&why).into();
-    WithValue::new(anyhow!(why), value).into()
-}
-
-impl SeatKimi {
+    // new-copy: exception: Vendor trait impl boilerplate required by kit::adaptor::frame::Vendor.
     fn turn(
         &self,
-        ctx: &Ctx,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Done> {
-        if ctx.request.is_some() {
-            return Err(invalid(Some("run"), "run takes no request".into()));
-        }
-        let args = run::Args::parse(&ctx.args[1..]).map_err(|e| invalid(Some("run"), e.0))?;
-        let cfg = self
-            .config(ctx)
-            .map_err(|e| cannot_start(format!("{e:#}")))?;
-        let ready = run::check(&cfg, &args).map_err(cannot_start)?;
-        let mut prompt = Vec::new();
-        stdin
-            .take(run::MAX_PROMPT as u64 + 1)
-            .read_to_end(&mut prompt)
-            .map_err(|e| cannot_start(format!("reading the prompt: {e}")))?;
-        if let Err(why) = crate::kimi::command::check_prompt(&prompt) {
-            return Err(cannot_start(why.into()));
-        }
-
-        let mut written = Ok(());
-        let (success, value) = runtime(run::run(&cfg, &ready, &prompt, |v| {
-            if written.is_ok() {
-                written = command::write_line(out, v);
+        cfg: &Self::Config,
+        ready: &Self::Ready,
+        prompt: &[u8],
+        line: &mut dyn FnMut(&Value),
+    ) -> (bool, Value) {
+        match runtime(run::run(cfg, ready, prompt, line)) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let why = format!("the runtime: {e}");
+                let mut value = run::cannot_start(&why);
+                value["error"] = crate::kimi::run_error(&why).into();
+                (false, value)
             }
-        }))
-        .map_err(|e| cannot_start(format!("the runtime: {e}")))?;
-        written?;
-        if success {
-            Ok(done(value))
-        } else {
-            Err(WithValue::new(anyhow!("run failed"), value).into())
         }
     }
 
-    fn sign_in(&self, cfg: &Config, req: &Value, out: &mut dyn Write) -> anyhow::Result<Value> {
-        let account = str_of(req, "account");
-        let by = str_of(req, "by");
-        let written = std::cell::RefCell::new(Ok(()));
-        let shown = |v: &Value| *written.borrow_mut() = command::write_line(out, v);
-        let signed = runtime(async {
+    // new-copy: exception: Vendor trait impl boilerplate required by kit::adaptor::frame::Vendor.
+    fn sign_in(
+        &self,
+        cfg: &Self::Config,
+        account: &str,
+        by: &str,
+        _input: &LoginInput,
+        line: &mut dyn FnMut(&Value),
+    ) -> Result<Value, Refusal> {
+        runtime(async {
             let give_up = login::deadline(cfg);
-            login::login(cfg, account, by, give_up, shown).await
-        })?;
-        written.into_inner()?;
-        signed.map_err(|f| refuse(f.code, f.error))
+            login::login(cfg, account, by, give_up, line).await
+        })
+        .map_err(|e| Refusal {
+            code: None,
+            error: format!("the runtime: {e}"),
+        })?
     }
-}
 
-/// A refusal with its value: `{error, code?}`.
-fn refuse(code: Option<&str>, error: impl Into<String>) -> anyhow::Error {
-    let error = error.into();
-    let mut v = json!({ "error": error });
-    if let Some(c) = code {
-        v["code"] = c.into();
+    fn usage(&self, cfg: &Self::Config, account: &str) -> anyhow::Result<Value> {
+        usage_of(cfg, account)
     }
-    WithValue::new(anyhow!(error), v).into()
-}
 
-const USAGE_USAGE: &str = "usage: seat-kimi usage --account NAME --json";
+    fn export(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        export(cfg, req)
+    }
 
-/// The account of `usage --account NAME` (or `--account=NAME`), and nothing else.
-pub fn usage_account(rest: &[String]) -> Option<&str> {
-    let account = match rest {
-        [flag, account] if flag == "--account" => account.as_str(),
-        [one] => one.strip_prefix("--account=")?,
-        _ => return None,
-    };
-    account_ok(account).then_some(account)
-}
+    fn import(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        import(cfg, req)
+    }
 
-/// Whether the arguments and the request are this command's; `Err` is a usage error.
-pub fn usage(ctx: &Ctx) -> Result<(), String> {
-    let verb = ctx.args.first().map(String::as_str).unwrap_or("");
-    let rest = &ctx.args[ctx.args.len().min(1)..];
-    let needs_request = matches!(
-        verb,
-        "login" | "export" | "accepts" | "import" | "where" | "forget"
-    );
-    match verb {
-        "describe" | "health" => {
-            if !rest.is_empty() || ctx.request.is_some() {
-                return Err(format!("{verb} takes --json alone"));
-            }
-            return Ok(());
-        }
-        "usage" => {
-            if ctx.request.is_some() {
-                return Err("usage takes --account NAME, not a request".into());
-            }
-            return match usage_account(rest) {
-                Some(_) => Ok(()),
-                None => Err(USAGE_USAGE.into()),
-            };
-        }
-        _ if needs_request => {}
-        _ => return Err(format!("not a command: {verb}")),
+    fn place(&self, cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+        where_(cfg, account, binding)
     }
-    if !rest.is_empty() {
-        return Err(format!(
-            "{verb} takes --request FILE --json: {}",
-            rest.join(" ")
-        ));
-    }
-    let req = ctx
-        .request
-        .as_ref()
-        .ok_or_else(|| format!("{verb} needs --request FILE"))?;
-    if !req.is_object() {
-        return Err("the request is not an object".into());
-    }
-    let text = |k: &str| req.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let account = || {
-        text("account")
-            .filter(|a| account_ok(a))
-            .map(|_| ())
-            .ok_or("the request names no account".to_string())
-    };
-    let binding = || {
-        let b = req.get("binding").ok_or("the request names no binding")?;
-        if b.get("seat").is_some_and(Value::is_object) && b.get("number").is_some_and(Value::is_u64)
-        {
-            Ok(())
-        } else {
-            Err("the request's binding is not a seat and a number".to_string())
-        }
-    };
-    let tags = || {
-        let t = req.get("tags").ok_or("the request has no tags")?;
-        let all = ["runtime", "runtime_version", "model", "account"]
-            .iter()
-            .all(|k| {
-                t.get(k)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            });
-        if all {
-            Ok(())
-        } else {
-            Err("the tags need runtime, runtime_version, model and account".to_string())
-        }
-    };
-    let need = |k: &str| {
-        text(k)
-            .map(|_| ())
-            .ok_or_else(|| format!("the request has no {k}"))
-    };
-    match verb {
-        "login" => login::request(req).map(|_| ()),
-        "export" => {
-            account()?;
-            binding()?;
-            need("session")?;
-            need("out")
-        }
-        "accepts" => {
-            account()?;
-            tags()?;
-            need("model")
-        }
-        "import" => {
-            account()?;
-            binding()?;
-            tags()?;
-            need("in")?;
-            if req.get("model").is_some_and(|m| !m.is_string()) {
-                return Err("the request's model is not a model's name".into());
-            }
-            match text("level") {
-                Some("full" | "replay") => Ok(()),
-                _ => Err("the request's level is not full or replay".into()),
-            }
-        }
-        _ => {
-            account()?;
-            binding()
-        }
-    }
-}
 
-/// The capability data, whole (item 14 of the #2416 ruling): Kimi has no separate
-/// login directory (v2 `login::supported(Kimi) == false`, decision 15), and each
-/// proven level names its pair of models.
-pub fn describe_value(version: Option<&str>, proven: &[(&str, &str, &str)]) -> Value {
-    let proven: Vec<Value> = proven
-        .iter()
-        .map(|(level, from, to)| json!({"level": level, "from": from, "to": to}))
-        .collect();
-    let mut v = json!({
-        "runtime": RUNTIME,
-        "login_dir": {"available": false},
-        "proven": proven,
-        "fork": false,
-    });
-    if let Some(version) = version {
-        v["version"] = version.into();
+    fn forget(
+        &self,
+        cfg: &Self::Config,
+        account: &str,
+        binding: &Binding,
+    ) -> anyhow::Result<Value> {
+        forget(cfg, account, binding)
     }
-    v
-}
 
-fn describe(cfg: &Config) -> anyhow::Result<Value> {
-    describe_with(cfg, |confined| {
-        runtime(async { crate::kimi::version(confined).await })
-    })
+    fn checks(&self, cfg: anyhow::Result<Self::Config>) -> Vec<Check> {
+        checks(cfg)
+    }
 }
 
 fn describe_tempdir(cfg: &Config) -> io::Result<tempfile::TempDir> {
@@ -369,21 +181,26 @@ fn describe_tempdir(cfg: &Config) -> io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
-fn describe_with(
+fn version_with(
     cfg: &Config,
-    probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, crate::kimi::NoVersion>>,
-) -> anyhow::Result<Value> {
+    probe: impl FnOnce(&Config) -> anyhow::Result<Result<String, NotInstalled>>,
+) -> Result<String, NotInstalled> {
+    let other = |why| NotInstalled {
+        not_installed: false,
+        why,
+    };
     // Run with a disposable empty HOME so a confined launch does not fail on an
     // ungranted `[seat-kimi] home` (#2847).
     let empty =
-        describe_tempdir(cfg).map_err(|e| refuse(None, format!("version probe directory: {e}")))?;
+        describe_tempdir(cfg).map_err(|e| other(format!("version probe directory: {e}")))?;
     let mut confined = cfg.clone();
     confined.home = empty.path().to_path_buf();
     confined.env.retain(|(key, _)| key != "HOME");
     confined.env.push(("HOME".into(), empty.path().into()));
-    let version = probe(&confined)?;
-    let version = version.map_err(|e| refuse(e.not_installed.then_some("not-installed"), e.why))?;
-    Ok(describe_value(Some(&version), PROVEN))
+    match probe(&confined) {
+        Ok(result) => result,
+        Err(e) => Err(other(format!("the runtime: {e}"))),
+    }
 }
 
 fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
@@ -393,7 +210,7 @@ fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
     Ok(rt.block_on(f))
 }
 
-fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Result<PathBuf> {
+fn login_of(cfg: &Config, account: &str, missing: Option<&'static str>) -> anyhow::Result<PathBuf> {
     cfg.checked(account).map_err(|e| {
         // The native directory is gone, which signs the login out like any other way.
         if matches!(e, LoginError::Missing(_))
@@ -407,7 +224,7 @@ fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Resul
     })
 }
 
-fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option<PathBuf>> {
+fn store_of(cfg: &Config, account: &str, missing: &'static str) -> anyhow::Result<Option<PathBuf>> {
     if cfg.account.as_deref() != Some(account) {
         return Err(refuse(
             Some(missing),
@@ -425,7 +242,7 @@ fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option
     }
 }
 
-fn login_error(e: LoginError, account: &str, missing: Option<&str>) -> anyhow::Error {
+fn login_error(e: LoginError, account: &str, missing: Option<&'static str>) -> anyhow::Error {
     match e {
         LoginError::Missing(_) => refuse(missing, format!("no login for the account {account}")),
         e => refuse(None, format!("the login of {account}: {e}")),
@@ -513,42 +330,6 @@ fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-fn tags_ok(t: &Value) -> Result<(), String> {
-    let runtime = t["runtime"].as_str().unwrap_or_default();
-    if !matches!(runtime, "claude" | "codex" | "agy" | "kimi") {
-        return Err(format!("the tags' runtime {runtime} is not one"));
-    }
-    if !model_ok(t["model"].as_str().unwrap_or_default()) {
-        return Err("the tags' model is not a model's name".into());
-    }
-    if !account_ok(t["account"].as_str().unwrap_or_default()) {
-        return Err("the tags' account is not an account's name".into());
-    }
-    Ok(())
-}
-
-/// `task-only` alone, until #2450's probes prove `full` or `replay` on the real CLI.
-fn accepts(req: &Value) -> anyhow::Result<Value> {
-    tags_ok(&req["tags"]).map_err(|e| refuse(Some("bad-tags"), e))?;
-    let model = str_of(req, "model");
-    if !model_ok(model) {
-        return Err(refuse(Some("bad-tags"), "the model is not a model's name"));
-    }
-    let mut levels: Vec<&str> = PROVEN
-        .iter()
-        .filter(|(level, from, to)| {
-            req["tags"]["runtime"] == RUNTIME
-                && req["tags"]["model"] == *from
-                && model == *to
-                && matches!(*level, "full" | "replay")
-        })
-        .map(|(level, _, _)| *level)
-        .collect();
-    levels.dedup();
-    levels.push("task-only");
-    Ok(json!({ "levels": levels }))
-}
-
 fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let tags = &req["tags"];
     tags_ok(tags).map_err(|e| refuse(Some("not-accepted"), e))?;
@@ -622,9 +403,9 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// The binding's directory, made ready: cap is given it before the run.
-fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    let b = binding_of(req)?;
-    let account = str_of(req, "account");
+/// Kimi keeps private copies of `config.toml` and the active credential inside `dir`,
+/// so a confined run needs no extra files outside `dir`.
+fn where_(cfg: &Config, account: &str, b: &Binding) -> anyhow::Result<Value> {
     // The run would not find it: better refused here, with nothing done, than after the launch.
     if let Some(why) = &cfg.apart {
         return Err(refuse(None, why.as_str()));
@@ -637,7 +418,7 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         None => renewal::Held::lock(cfg, &login)
             .map_err(|e| refuse(None, format!("the lock of the login {account}: {e}")))?,
     };
-    let claim = session::claim(&login, &b).map_err(unusable)?;
+    let claim = session::claim(&login, b).map_err(unusable)?;
     if !held.is_signed_in() {
         if let Some(dir) = claim.held()
             && let Err(e) = held.place(dir)
@@ -652,22 +433,23 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let dir = claim.make().and_then(session::ready).map_err(unusable)?;
     held.place(&dir)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
-    session::settle(&login, &b, &dir);
-    session::carry_forgotten(&login, &b, &dir);
+    session::settle(&login, b, &dir);
+    session::carry_forgotten(&login, b, &dir);
     session::carry_settings(&dir, &cfg.logins.root);
-    Ok(json!({ "dir": dir.to_string_lossy() }))
+    Ok(json!({
+        "dir": dir.to_string_lossy(),
+        "login_files": [],
+    }))
 }
 
-fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    let b = binding_of(req)?;
-    let account = str_of(req, "account");
+fn forget(cfg: &Config, account: &str, b: &Binding) -> anyhow::Result<Value> {
     let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
             // The binding can hold the only sign-in that still works. Without it, and while a
             // run can still write one, nothing goes.
             let failed = |e| refuse(None, format!("keeping the login's sign-in: {e}"));
             let held = runtime(renewal::settle(cfg, &login))?.map_err(failed)?;
-            let forgotten = session::forget(&login, &b, (cfg.clock)(), |dir| held.save_offers(dir))
+            let forgotten = session::forget(&login, b, (cfg.clock)(), |dir| held.save_offers(dir))
                 .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
             drop(held);
             expire(cfg, account);
@@ -714,7 +496,7 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         )
     }];
     if let Some(why) = &cfg.kept.unsure {
-        let file = cfg.logins.root.join(crate::kimi::kept::FILE);
+        let file = cfg.logins.root.join(kept::FILE);
         out.push(Check::warn(
             "transcripts",
             format!("no transcript of an ended task is deleted: {why}"),
@@ -870,14 +652,35 @@ fn left_behind(cfg: &Config) -> Vec<Check> {
 mod tests {
     use super::*;
     use crate::kimi::testing::sign_in_native;
+    use hgl_ai_kit::adaptor::frame::{self, Frame};
+    use hgl_ai_kit::command::{Command as _, WithValue};
 
-    fn ctx(args: &[&str], request: Option<Value>) -> Ctx {
+    fn ctx(args: &[&str], request: Option<Value>, host_file: Option<PathBuf>) -> Ctx {
         Ctx {
             json: true,
             args: args.iter().map(|s| s.to_string()).collect(),
             request,
+            host_file,
             ..Ctx::default()
         }
+    }
+
+    fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
+        let argv: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = frame::main::<SeatKimi>(
+            &argv,
+            Box::new(io::Cursor::new(input.to_vec())),
+            &mut stdout,
+            &mut stderr,
+        );
+        let stdout = String::from_utf8(stdout).unwrap();
+        let lines = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (code, lines, String::from_utf8(stderr).unwrap())
     }
 
     fn binding(seat: Value) -> Value {
@@ -886,6 +689,10 @@ mod tests {
 
     fn worker() -> Value {
         binding(json!({"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}))
+    }
+
+    fn worker_binding() -> Binding {
+        Binding::from_value(&worker()).unwrap()
     }
 
     fn cfg(root: &Path) -> Config {
@@ -913,63 +720,65 @@ mod tests {
     }
 
     #[test]
-    fn usage_errors_are_found_before_the_command_runs() {
-        assert!(usage(&ctx(&["describe"], None)).is_ok());
-        assert!(usage(&ctx(&["describe", "--bogus"], None)).is_err());
-        assert!(usage(&ctx(&["forget", "--bogus"], None)).is_err());
-        assert!(usage(&ctx(&["usage", "--account", "kimi-a"], None)).is_ok());
-        assert!(usage(&ctx(&["usage", "--account=kimi-a"], None)).is_ok());
-        assert!(usage(&ctx(&["usage", "--account=../a"], None)).is_err());
-        assert!(usage(&ctx(&["usage", "--account", "../a"], None)).is_err());
-        assert!(usage(&ctx(&["usage"], None)).is_err());
-        assert!(usage(&ctx(&["nope"], None)).is_err());
-        let req = json!({"account": "kimi-a", "binding": worker()});
-        assert!(usage(&ctx(&["where"], Some(req.clone()))).is_ok());
-        assert!(usage(&ctx(&["where"], None)).is_err());
-        assert!(usage(&ctx(&["where"], Some(json!({"account": "kimi-a"})))).is_err());
-        assert!(
-            usage(&ctx(&["export"], Some(req))).is_err(),
-            "no session or out"
+    fn frame_wires_seat_kimi_for_run_login_accepts_and_where() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-kimi]\nhome = \"{}\"\naccount = \"kimi-a\"\nlogins = \"{}\"\nprogram = \"{}\"\n",
+                home.display(),
+                home.join("logins").display(),
+                home.join("no-kimi").display()
+            ),
+        )
+        .unwrap();
+        let host_s = host.to_str().unwrap();
+
+        let (exit, out, _) = call(&["--host-file", host_s, "run", "--model", "m"], b"prompt");
+        assert_eq!((exit, out.len()), (1, 1));
+        let ended = &out[0]["ended"];
+        assert_eq!(ended["kind"], "cannot-start");
+        assert!(ended["why"].as_str().unwrap().contains("--account"));
+
+        let login_req = home.join("login.json");
+        std::fs::write(&login_req, r#"{"account":"kimi-a","by":"pasted"}"#).unwrap();
+        let login_args = [
+            "login",
+            "--request",
+            login_req.to_str().unwrap(),
+            "--host-file",
+            host_s,
+        ];
+        let (exit, out, _) = call(&login_args, b"");
+        assert_eq!(exit, 1);
+        assert_eq!(out[0]["code"], "not-available");
+
+        let (exit, out, _) = call(
+            &["--host-file", host_s, "usage", "--account", "kimi-a"],
+            b"",
         );
+        assert_eq!(exit, 1);
+        assert_eq!(out[0]["code"], "no-login");
+
         let tags = json!({"runtime": "kimi", "runtime_version": "2.8.1",
                           "model": "kimi-code/k3.1-pro", "account": "kimi-a"});
-        let imp = json!({"account": "kimi-b", "binding": worker(), "level": "task-only",
-                         "in": "b", "tags": tags});
-        assert!(
-            usage(&ctx(&["import"], Some(imp))).is_err(),
-            "task-only needs no import"
-        );
-        let imp = json!({"account": "kimi-b", "binding": worker(), "level": "replay",
-                         "in": "b", "tags": tags, "model": 123});
-        assert!(
-            usage(&ctx(&["import"], Some(imp))).is_err(),
-            "a model that is no string"
-        );
-        let e = SeatKimi::default().run(&ctx(&["usage"], None)).unwrap_err();
-        assert!(e.to_string().contains("usage"), "{e}");
-    }
-
-    /// Item 14 of the #2416 ruling: capability data is reported whole, with `login_dir`
-    /// not available and each proven level naming its pair of models.
-    #[test]
-    fn describe_gives_the_capability_data_whole() {
-        let v = describe_value(
-            Some("2.8.1"),
-            &[("replay", "kimi-code/k3.1-pro", "kimi-code/k3")],
-        );
+        let accepts_req = json!({"tags": tags, "account": "kimi-b", "model": "kimi-code/k3.1-pro"});
+        let done = Frame::<SeatKimi>::default()
+            .run(&ctx(&["accepts"], Some(accepts_req), Some(host.clone())))
+            .unwrap();
+        assert_eq!(done.value, json!({"levels": ["task-only"]}));
+        let bad = json!({"tags": {"runtime": "other", "runtime_version": "1",
+                                  "model": "m", "account": "a"},
+                         "account": "kimi-b", "model": "m"});
+        let e = Frame::<SeatKimi>::default()
+            .run(&ctx(&["accepts"], Some(bad), Some(host.clone())))
+            .unwrap_err();
         assert_eq!(
-            v,
-            json!({
-                "runtime": "kimi",
-                "version": "2.8.1",
-                "login_dir": {"available": false},
-                "proven": [{"level": "replay", "from": "kimi-code/k3.1-pro", "to": "kimi-code/k3"}],
-                "fork": false,
-            })
+            e.downcast_ref::<WithValue>().unwrap().value["code"],
+            "bad-tags"
         );
-        let none = describe_value(None, PROVEN);
-        assert_eq!(none["login_dir"], json!({"available": false}));
-        assert_eq!(none["proven"], json!([]));
     }
 
     /// #2847: describe uses an empty temporary HOME rather than `[seat-kimi] home`.
@@ -978,7 +787,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         let original = cfg.home.clone();
-        let v = describe_with(&cfg, |confined| {
+        let v = version_with(&cfg, |confined| {
             assert_ne!(confined.home, original);
             assert!(confined.home.is_dir());
             assert!(
@@ -990,21 +799,7 @@ mod tests {
             Ok(Ok("2.8.1".into()))
         })
         .unwrap();
-        assert_eq!(v["runtime"], "kimi");
-        assert_eq!(v["version"], "2.8.1");
-        assert_eq!(v["login_dir"]["available"], false);
-    }
-
-    #[test]
-    fn accepts_names_task_only_alone_until_a_level_is_proven() {
-        let tags = json!({"runtime": "kimi", "runtime_version": "2.8.1",
-                          "model": "kimi-code/k3.1-pro", "account": "kimi-a"});
-        let req = json!({"tags": tags, "account": "kimi-b", "model": "kimi-code/k3.1-pro"});
-        assert_eq!(accepts(&req).unwrap(), json!({"levels": ["task-only"]}));
-        let bad = json!({"tags": {"runtime": "other", "runtime_version": "1",
-                                  "model": "m", "account": "a"},
-                         "account": "kimi-b", "model": "m"});
-        assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
+        assert_eq!(v, "2.8.1");
     }
 
     /// Item 9 of #2416 (updated by #4801): where and forget refuse a control seat with a
@@ -1014,30 +809,44 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(auth::NATIVE)).unwrap();
+        let host = cfg.home.join("host.toml");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-kimi]\nhome = \"{}\"\naccount = \"kimi-a\"\nlogins = \"{}\"\nprogram = \"/nonexistent/kimi\"\n",
+                cfg.home.display(),
+                cfg.logins.root.display()
+            ),
+        )
+        .unwrap();
         let control = json!({"account": "kimi-a",
                              "binding": binding(json!({"kind": "control", "name": "triage",
                                                        "repo": "demo", "issue": 12}))});
-        for f in [where_, forget] {
-            let e = f(&cfg, &control).unwrap_err();
+        for verb in ["where", "forget"] {
+            let e = Frame::<SeatKimi>::default()
+                .run(&ctx(&[verb], Some(control.clone()), Some(host.clone())))
+                .unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
                 v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }
-        let ok = json!({"account": "kimi-a", "binding": worker()});
-        let e = where_(&cfg, &ok).unwrap_err();
+        let b = worker_binding();
+        let e = where_(&cfg, "kimi-a", &b).unwrap_err();
         assert_eq!(code(&e), "no-login");
         assert_eq!(e.to_string(), "the login of kimi-a is not signed in");
-        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
+        assert_eq!(
+            forget(&cfg, "kimi-a", &b).unwrap(),
+            json!({"forgotten": false})
+        );
 
         sign_in_native(&cfg.home);
-        let dir = where_(&cfg, &ok).unwrap()["dir"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let placed = where_(&cfg, "kimi-a", &b).unwrap();
+        let dir = placed["dir"].as_str().unwrap().to_owned();
         assert!(Path::new(&dir).is_dir());
         assert!(dir.ends_with("sessions/worker.impl.demo.12.2"), "{dir}");
+        assert_eq!(placed["login_files"], json!([]));
     }
 
     /// A home that a confined run would not find stops `where`, before anything is made.
@@ -1047,8 +856,7 @@ mod tests {
         let mut cfg = cfg(d.path());
         sign_in_native(&cfg.home);
         cfg.apart = Some("set home".into());
-        let request = json!({"account": "kimi-a", "binding": worker()});
-        let e = where_(&cfg, &request).unwrap_err();
+        let e = where_(&cfg, "kimi-a", &worker_binding()).unwrap_err();
         assert_eq!(e.to_string(), "set home");
         assert!(!cfg.logins.root.exists());
         assert!(
@@ -1069,10 +877,11 @@ mod tests {
             "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
             "number": 3,
         });
-        let w = where_(&cfg, &json!({"account": "kimi-a", "binding": b1})).unwrap();
+        let parsed_b1 = Binding::from_value(&b1).unwrap();
+        let w = where_(&cfg, "kimi-a", &parsed_b1).unwrap();
+        assert_eq!(w["login_files"], json!([]));
         let dir = PathBuf::from(w["dir"].as_str().unwrap());
         let login = cfg.checked("kimi-a").unwrap();
-        let parsed_b1 = Binding::from_value(&b1).unwrap();
         let held = session::prepare(&login, &parsed_b1).unwrap();
         let at = dir.join(".kimi-code/sessions/wd_src_0123456789ab/s1");
         hgl_ai_kit::adaptor::login::private_dir(&at.join("agents/main")).unwrap();

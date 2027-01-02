@@ -42,6 +42,8 @@ pub struct Builder {
     pub _legacy_step_cpu_burst_ms: Option<u32>,
     pub step_poll_ms: Option<u32>,
     pub step_artifacts_mib: Option<u32>,
+    /// setting: 20 | no | rules: fallback for builder.step_artifacts_listed
+    pub step_artifacts_listed: Option<u32>,
     pub resource_store_mib: Option<u32>,
     pub step_wait_report_gib: Option<u32>,
     #[serde(rename = "step_wait_report_cores", skip_serializing)]

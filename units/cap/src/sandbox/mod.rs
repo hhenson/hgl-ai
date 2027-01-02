@@ -105,12 +105,21 @@ pub fn executable(name: &OsStr) -> io::Result<PathBuf> {
     Err(error.into())
 }
 
+struct GrantedFile {
+    path: PathBuf,
+    parent: Root,
+    #[cfg(target_os = "linux")]
+    file: std::fs::File,
+}
+
 struct LaunchOptions {
     role: Role,
     reviewer: bool,
     writable: Vec<Root>,
     // The directories the caller named to read. For fetch, the checkouts.
     readable: Vec<Root>,
+    // Individual regular files the caller named with `--grant-read`.
+    grant_read: Vec<GrantedFile>,
     // Named Unix sockets may be below this directory, and nowhere else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sockets: Option<std::sync::Arc<Root>>,
@@ -238,6 +247,111 @@ fn login_file(binding: &Path, program: &Path, args: &[OsString]) -> Option<PathB
         .then_some(file)
 }
 
+// Open and pin one `--grant-read FILE` without following any symlink at any component.
+// Missing files give no grant, unless an existing ancestor is inside a writable directory.
+fn open_grant_read(path: &Path, writable: &[Root], uid: u32) -> io::Result<Option<GrantedFile>> {
+    let bytes = path.as_os_str().as_bytes();
+    if !path.is_absolute() {
+        return Err(io::Error::other("granted file must be an absolute path"));
+    }
+    if bytes
+        .split(|&b| b == b'/')
+        .any(|part| part == b"." || part == b"..")
+    {
+        return Err(io::Error::other(
+            "granted file must not contain `.` or `..`",
+        ));
+    }
+    if bytes.ends_with(b"/") {
+        return Err(io::Error::other("granted file must be a regular file"));
+    }
+    let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("granted file must be a regular file"));
+    };
+    let parent = match Root::open_strict(parent_path) {
+        Ok(root) => root,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cur = parent_path;
+            while let Some(anc) = cur.parent() {
+                match Root::open_strict(anc) {
+                    Ok(root) => {
+                        if writable.iter().any(|w| root.within(w)) {
+                            return Err(io::Error::other(
+                                "a granted file is inside a writable one",
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => cur = anc,
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if writable.iter().any(|w| parent.within(w)) {
+        return Err(io::Error::other("a granted file is inside a writable one"));
+    }
+    open_grant_file(parent, name, uid)
+}
+
+fn open_grant_file(parent: Root, name: &OsStr, uid: u32) -> io::Result<Option<GrantedFile>> {
+    use rustix::fs::{FileType, Mode, OFlags};
+
+    #[cfg(target_os = "linux")]
+    let file: std::fs::File = match rustix::fs::openat(
+        &parent.dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd.into(),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    #[cfg(target_os = "macos")]
+    let file: std::fs::File = match rustix::fs::openat(
+        &parent.dir,
+        name,
+        OFlags::from_bits_retain(libc::O_EVTONLY as _) | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd.into(),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(io::Error::other("granted file is a symbolic link"));
+        }
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let stat = rustix::fs::fstat(&file)?;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::RegularFile => {}
+        FileType::Symlink => {
+            return Err(io::Error::other("granted file is a symbolic link"));
+        }
+        _ => {
+            return Err(io::Error::other("granted file must be a regular file"));
+        }
+    }
+    if stat.st_nlink != 1 {
+        return Err(io::Error::other("granted file has another link"));
+    }
+    if stat.st_uid != uid {
+        return Err(io::Error::other("granted file is owned by another account"));
+    }
+    #[cfg(target_os = "macos")]
+    let path = root::named(&file)?;
+    #[cfg(not(target_os = "macos"))]
+    let path = parent.path.join(name);
+    Ok(Some(GrantedFile {
+        path,
+        parent,
+        #[cfg(target_os = "linux")]
+        file,
+    }))
+}
+
 impl LaunchOptions {
     // Grants add up, so a wider writable one would cancel a readable one.
     // A step may write a build directory inside its source. A fetch may not
@@ -267,6 +381,13 @@ impl LaunchOptions {
                     return Err(io::Error::other(
                         "a writable directory overlaps the reviewer Git store",
                     ));
+                }
+            }
+        }
+        for granted in &self.grant_read {
+            for write in self.writable.iter().chain(scratch) {
+                if granted.parent.within(write) {
+                    return Err(io::Error::other("a granted file is inside a writable one"));
                 }
             }
         }
@@ -348,6 +469,19 @@ impl LaunchOptions {
                         self.git.push(git);
                     }
                 }
+            }
+        }
+        Ok(self)
+    }
+
+    fn grant_read(self, files: &[PathBuf]) -> io::Result<Self> {
+        self.grant_read_as(files, rustix::process::geteuid().as_raw())
+    }
+
+    fn grant_read_as(mut self, files: &[PathBuf], uid: u32) -> io::Result<Self> {
+        for path in files {
+            if let Some(granted) = open_grant_read(path, &self.writable, uid)? {
+                self.grant_read.push(granted);
             }
         }
         Ok(self)
@@ -520,6 +654,7 @@ impl LaunchOptions {
             reviewer,
             writable,
             readable: Vec::new(),
+            grant_read: Vec::new(),
             sockets: None,
             terminal: false,
             read,
@@ -610,6 +745,8 @@ pub struct SandboxPlan {
     pub role: &'static str,
     pub writable: Vec<UnixString>,
     pub readable: Vec<UnixString>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub grant_read: Vec<UnixString>,
     pub sockets: Option<UnixString>,
     /// Whether `--terminal` was passed.
     pub terminal_flag: bool,
@@ -660,17 +797,19 @@ fn macos_preflight(opts: &LaunchOptions) -> io::Result<seatbelt::Stack> {
 
 /// Validate sandbox options with the same rules as [`Launch::prepare`] and return the
 /// resolved plan without creating tempdirs or OS sandbox state.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     profile: Option<Profile>,
     writable: &[PathBuf],
     readable: &[PathBuf],
+    grant_read: &[PathBuf],
     sockets: Option<&Path>,
     terminal: bool,
     program: &Path,
     args: &[OsString],
 ) -> io::Result<Option<SandboxPlan>> {
     plan_with(
-        profile, writable, readable, sockets, terminal, program, args, None, true,
+        profile, writable, readable, grant_read, sockets, terminal, program, args, None, true,
     )
 }
 
@@ -679,6 +818,7 @@ pub(crate) fn plan_with(
     profile: Option<Profile>,
     writable: &[PathBuf],
     readable: &[PathBuf],
+    grant_read: &[PathBuf],
     sockets: Option<&Path>,
     terminal: bool,
     program: &Path,
@@ -689,6 +829,7 @@ pub(crate) fn plan_with(
     if profile.is_none()
         && writable.is_empty()
         && readable.is_empty()
+        && grant_read.is_empty()
         && sockets.is_none()
         && !terminal
     {
@@ -697,6 +838,7 @@ pub(crate) fn plan_with(
     let profile = profile.unwrap_or(Profile::Seat);
     let opts = LaunchOptions::new(profile, writable, program, args)?
         .readable(readable)?
+        .grant_read(grant_read)?
         .sockets(sockets)?
         .terminal(terminal)?;
     let _ = check_live_platform;
@@ -744,6 +886,7 @@ pub(crate) fn plan_with(
         role: opts.role.name(),
         writable: opts.writable.iter().map(|r| unix_path(&r.path)).collect(),
         readable: opts.readable.iter().map(|r| unix_path(&r.path)).collect(),
+        grant_read: opts.grant_read.iter().map(|g| unix_path(&g.path)).collect(),
         sockets: opts.sockets.as_ref().map(|r| unix_path(&r.path)),
         terminal_flag: opts.terminal,
         terminal,
@@ -772,10 +915,12 @@ pub struct Launch {
 }
 
 impl Launch {
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         profile: Option<Profile>,
         writable: &[PathBuf],
         readable: &[PathBuf],
+        grant_read: &[PathBuf],
         sockets: Option<&Path>,
         terminal: bool,
         program: &Path,
@@ -786,6 +931,7 @@ impl Launch {
         if profile.is_none()
             && writable.is_empty()
             && readable.is_empty()
+            && grant_read.is_empty()
             && sockets.is_none()
             && !terminal
         {
@@ -794,6 +940,7 @@ impl Launch {
         let mut opts =
             LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?
                 .readable(readable)?
+                .grant_read(grant_read)?
                 .sockets(sockets)?
                 .terminal(terminal)?;
         let host_file = hgl_ai_kit::settings::default_path().ok();
@@ -810,6 +957,11 @@ impl Launch {
             Self::seat(&opts, program, stack)?
         };
         Ok(Some(launch))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_admission(&mut self, state: crate::host::SandboxAdmission) {
+        self.launch.mark_admission(state);
     }
 
     pub fn command(&self, program: &Path) -> io::Result<Command> {
@@ -924,6 +1076,9 @@ impl Launch {
             for path in &login.files {
                 run.grant_login_file(path);
             }
+        }
+        for granted in &opts.grant_read {
+            run.grant_resolved_file(&granted.path)?;
         }
         // An explicit --host-file still wins in the adaptor. The variable names
         // the same file for any hgl-ai command the seat runs.
@@ -1512,6 +1667,326 @@ fn check_login_file(adaptor: &str, name: &str) {
     fs::remove_file(&credential).unwrap();
     fs::create_dir(&credential).unwrap();
     selected(None);
+
+    // The same login file granted explicitly via --grant-read works without
+    // a binding link and alongside one, and rejects unsafe targets.
+    fs::remove_dir(&credential).unwrap();
+    fs::write(&credential, "fixture").unwrap();
+    fs::remove_file(&link).unwrap();
+    let granted = |profile, grants: &[PathBuf], files: &[PathBuf]| {
+        LaunchOptions::new(profile, grants, &program, &["run".into()])
+            .unwrap()
+            .grant_read(files)
+    };
+    let paths = |opts: LaunchOptions| -> Vec<PathBuf> {
+        opts.grant_read.into_iter().map(|g| g.path).collect()
+    };
+    let file_slice = std::slice::from_ref(&credential);
+    for (profile, grants) in [
+        (Profile::Reviewer, sole),
+        (Profile::Reviewer, both),
+        (Profile::Seat, sole),
+        (Profile::Seat, both),
+        (Profile::Implementor, both),
+        (Profile::Implementor, sole),
+    ] {
+        assert_eq!(
+            paths(granted(profile, grants, file_slice).unwrap()),
+            vec![credential.clone()],
+            "{profile:?}"
+        );
+    }
+    // Both mechanisms active together keep both grants intact.
+    symlink(&credential, &link).unwrap();
+    let combined = granted(Profile::Reviewer, sole, file_slice).unwrap();
+    assert_eq!(combined.credential.as_ref(), Some(&credential));
+    assert_eq!(paths(combined), vec![credential.clone()]);
+    fs::remove_file(&link).unwrap();
+    // Missing file gives no grant and succeeds; symlink, directory, hard link
+    // or file inside a writable binding are refused.
+    fs::remove_file(&credential).unwrap();
+    assert!(paths(granted(Profile::Seat, sole, file_slice).unwrap()).is_empty());
+    symlink(&sibling, &credential).unwrap();
+    assert!(granted(Profile::Seat, sole, file_slice).is_err());
+    fs::remove_file(&credential).unwrap();
+    fs::hard_link(&sibling, &credential).unwrap();
+    assert!(granted(Profile::Seat, sole, file_slice).is_err());
+    fs::remove_file(&credential).unwrap();
+    fs::create_dir(&credential).unwrap();
+    assert!(granted(Profile::Seat, sole, file_slice).is_err());
+    let in_mine = mine.join("key");
+    fs::write(&in_mine, "writable").unwrap();
+    let err = granted(Profile::Seat, sole, &[in_mine]).err().unwrap();
+    assert_eq!(err.to_string(), "a granted file is inside a writable one");
+}
+
+#[cfg(test)]
+#[test]
+fn grant_read_validates_files_skips_missing_and_rejects_unsafe_paths() {
+    use clap::ValueEnum;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let login = root.join("login");
+    let sub = login.join("nested");
+    let writable = root.join("writable");
+    let writable_sub = writable.join("sub");
+    let readable = root.join("readable");
+    let scratch = root.join("scratch");
+    for dir in [&sub, &writable_sub, &readable, &scratch] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let token_a = login.join("token-a");
+    let token_b = sub.join("token-b");
+    let sibling = login.join("sibling");
+    let readable_file = readable.join("data");
+    let writable_file = writable.join("key");
+    let writable_nested_file = writable_sub.join("key");
+    for file in [
+        &token_a,
+        &token_b,
+        &sibling,
+        &readable_file,
+        &writable_file,
+        &writable_nested_file,
+    ] {
+        fs::write(file, "fixture").unwrap();
+    }
+    let missing_file = login.join("absent");
+    let missing_deep = root.join("no-such-dir/sub/absent");
+    let program = Path::new("/bin/sh");
+
+    // Repeatable --grant-read works for every profile, skips missing files, and
+    // allows files inside a --readable directory (including for fetch).
+    for profile in Profile::value_variants() {
+        let opts = LaunchOptions::new(*profile, &[], program, &[])
+            .unwrap()
+            .readable(std::slice::from_ref(&readable))
+            .unwrap()
+            .grant_read(&[
+                token_a.clone(),
+                missing_file.clone(),
+                token_b.clone(),
+                missing_deep.clone(),
+                readable_file.clone(),
+            ])
+            .unwrap();
+        opts.check_readable(&Root::open(&scratch).unwrap()).unwrap();
+        let got: Vec<&Path> = opts.grant_read.iter().map(|g| g.path.as_path()).collect();
+        assert_eq!(
+            got,
+            vec![
+                token_a.as_path(),
+                token_b.as_path(),
+                readable_file.as_path()
+            ],
+            "{profile:?}"
+        );
+    }
+
+    // Syntax refusals: relative path, `.` / `..` segments, root, trailing `/`.
+    let base = || LaunchOptions::new(Profile::Seat, std::slice::from_ref(&writable), program, &[]);
+    for bad in [
+        PathBuf::from(""),
+        PathBuf::from("relative"),
+        PathBuf::from("login/token-a"),
+        PathBuf::from("./token-a"),
+        PathBuf::from("../token-a"),
+        PathBuf::from("/"),
+        PathBuf::from(format!("{}/", token_a.display())),
+        PathBuf::from(format!("{}/.", login.display())),
+        login.join(".").join("token-a"),
+        sub.join("..").join("token-a"),
+    ] {
+        assert!(
+            base()
+                .unwrap()
+                .grant_read(std::slice::from_ref(&bad))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+
+    // Symlink file, symlinked parent (existing and missing file), directory,
+    // regular file as parent component, hard link, and another account's file.
+    let link_file = login.join("link-file");
+    symlink(&token_a, &link_file).unwrap();
+    let link_dir = root.join("link-dir");
+    symlink(&login, &link_dir).unwrap();
+    let dangling_dir = root.join("dangling-dir");
+    symlink(root.join("nowhere"), &dangling_dir).unwrap();
+    let hard_link = login.join("hard-link");
+    fs::hard_link(&sibling, &hard_link).unwrap();
+
+    for bad in [
+        link_file,
+        link_dir.join("token-a"),
+        link_dir.join("absent"),
+        link_dir.join("no-such-sub/absent"),
+        dangling_dir.join("absent"),
+        login.clone(),
+        token_a.join("child"),
+        hard_link,
+        sibling.clone(),
+    ] {
+        assert!(
+            base()
+                .unwrap()
+                .grant_read(std::slice::from_ref(&bad))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+
+    // Owned by another account: deterministic check via uid parameter, plus live
+    // root-owned file when running unprivileged.
+    let other_uid = rustix::process::geteuid().as_raw().wrapping_add(1);
+    let err = base()
+        .unwrap()
+        .grant_read_as(std::slice::from_ref(&token_a), other_uid)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("another account"), "{err}");
+    if rustix::process::geteuid().as_raw() != 0
+        && let Ok(hosts) = Path::new("/etc/hosts").canonicalize()
+        && hosts.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        let err = base().unwrap().grant_read(&[hosts]).err().unwrap();
+        assert!(err.to_string().contains("another account"), "{err}");
+    }
+
+    // Inside a writable directory: existing, nested, missing child, missing nested child.
+    for inside in [
+        writable_file,
+        writable_nested_file,
+        writable.join("missing"),
+        writable.join("missing-dir/missing"),
+        writable_sub.join("missing-dir/missing"),
+    ] {
+        let err = base()
+            .unwrap()
+            .grant_read(std::slice::from_ref(&inside))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "a granted file is inside a writable one",
+            "{inside:?}"
+        );
+    }
+
+    // Renamed parent still triggers the writable-overlap check by directory identity.
+    let old = root.join("old");
+    let new = root.join("new");
+    fs::create_dir(&old).unwrap();
+    let in_old = old.join("secret");
+    fs::write(&in_old, "x").unwrap();
+    let opts = LaunchOptions::new(Profile::Seat, std::slice::from_ref(&old), program, &[]).unwrap();
+    fs::rename(&old, &new).unwrap();
+    let err = opts.grant_read(&[new.join("secret")]).err().unwrap();
+    fs::rename(&new, &old).unwrap();
+    assert_eq!(err.to_string(), "a granted file is inside a writable one");
+
+    // A granted file inside scratch is rejected by check_readable.
+    let in_scratch = scratch.join("secret");
+    fs::write(&in_scratch, "x").unwrap();
+    let opts = LaunchOptions::new(Profile::Seat, &[], program, &[])
+        .unwrap()
+        .grant_read(&[in_scratch])
+        .unwrap();
+    let err = opts
+        .check_readable(&Root::open(&scratch).unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), "a granted file is inside a writable one");
+
+    // On Linux the pinned O_PATH descriptor keeps the original inode even if the
+    // path is replaced with a symlink afterwards.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pinned_ino = token_a.metadata().unwrap().ino();
+        let opts = LaunchOptions::new(Profile::Seat, &[], program, &[])
+            .unwrap()
+            .grant_read(std::slice::from_ref(&token_a))
+            .unwrap();
+        fs::remove_file(&token_a).unwrap();
+        symlink(&token_b, &token_a).unwrap();
+        assert_eq!(
+            opts.grant_read[0].file.metadata().unwrap().ino(),
+            pinned_ino
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn seatbelt_grants_only_granted_read_files_across_profiles() {
+    use clap::ValueEnum;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let login = root.join("login");
+    let work = root.join("work");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let token = login.join("Token.json");
+    let sibling = login.join("sibling.json");
+    let missing = login.join("absent.json");
+    std::fs::write(&token, "secret").unwrap();
+    std::fs::write(&sibling, "other").unwrap();
+    let program = Path::new("/bin/sh");
+
+    for profile in Profile::value_variants() {
+        let fetch = matches!(profile, Profile::Fetch);
+        let (writable, readable) = if fetch {
+            (&[][..], std::slice::from_ref(&work))
+        } else {
+            (std::slice::from_ref(&work), &[][..])
+        };
+        let opts = LaunchOptions::new(*profile, writable, program, &[])
+            .unwrap()
+            .readable(readable)
+            .unwrap()
+            .grant_read(&[token.clone(), missing.clone()])
+            .unwrap();
+        let launch = Launch::seat(&opts, program, seatbelt::Stack::MULTI_USER).unwrap();
+        let command = launch.command(program).unwrap();
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let (params, tail) = args.split_at(args.iter().position(|a| *a == "-p").unwrap());
+        let rules = tail[1];
+        let keys = |path: &Path| -> Vec<&str> {
+            params
+                .iter()
+                .filter_map(|a| a.split_once('='))
+                .filter(|(_, value)| Path::new(value) == path)
+                .map(|(key, _)| key)
+                .collect()
+        };
+        let token_keys = keys(&token);
+        assert_eq!(token_keys.len(), 1, "{profile:?}");
+        let key = token_keys[0];
+        assert!(rules.contains(&format!(r#"(allow file-read* (literal (param "{key}")))"#)));
+        assert!(rules.contains(&format!(
+            r#"(allow file-read-metadata (path-ancestors (param "{key}")))"#
+        )));
+        assert!(!rules.contains(&format!(r#"file-write* (literal (param "{key}"))"#)));
+        assert!(!rules.contains(&format!(r#"(subpath (param "{key}"))"#)));
+        assert!(keys(&login).is_empty(), "{profile:?}");
+        assert!(keys(&sibling).is_empty(), "{profile:?}");
+        assert!(keys(&missing).is_empty(), "{profile:?}");
+    }
+
+    // On a case-insensitive volume, a different-case spelling resolves to the volume's name.
+    let alias = login.join("token.json");
+    if alias.exists() {
+        let opts = LaunchOptions::new(Profile::Seat, &[], program, &[])
+            .unwrap()
+            .grant_read(&[alias])
+            .unwrap();
+        assert_eq!(opts.grant_read[0].path, token);
+    }
 }
 
 // Inspect the actual sandbox-exec arguments even in a confined builder step,

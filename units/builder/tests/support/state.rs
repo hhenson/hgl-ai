@@ -150,6 +150,11 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             fs::write(path, vec![42; 65537]).unwrap();
             paths.push(format!("artifacts/pack/{file}"));
         }
+        fs::write(
+            root.join("artifacts").join(id).join("@artifacts.txt"),
+            format!("{}\n", paths.join("\n")),
+        )
+        .unwrap();
         for row in doc["steps"].as_array_mut().unwrap() {
             let name = row["name"].as_str().unwrap();
             let log = format!("{name}.log");

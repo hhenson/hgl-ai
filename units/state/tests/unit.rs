@@ -9227,6 +9227,199 @@ async fn a_start_with_no_note_that_no_ready_override_explains_is_refused() {
     apply(&p, &c, start, 1).await;
 }
 
+// A wrong-branch Ready mend turn as the bridge states it: no note in either half.
+fn mend_turn(phase: &str) -> Value {
+    let mut turn = example("evt.bridge.turn.v3", "failed-mend");
+    turn["env"]["id"] = json!(format!("evt-mend-{phase}"));
+    let b = turn["body"].as_object_mut().unwrap();
+    b["phase"] = json!(phase);
+    match phase {
+        "started" => {
+            for field in [
+                "ended_at",
+                "outcome",
+                "ending",
+                "end_head",
+                "forge_has",
+                "error",
+                "ready_refused",
+            ] {
+                b.remove(field);
+            }
+        }
+        "ended" => {
+            for field in ["ending", "error", "ready_refused"] {
+                b.remove(field);
+            }
+            b.insert("duration_ms".into(), json!(60000));
+            b["outcome"] = json!("clean");
+        }
+        "failed" => {}
+        _ => unreachable!("{phase}"),
+    }
+    turn
+}
+
+#[tokio::test]
+async fn a_mend_starts_and_ends_its_turn_with_no_note() {
+    for end_phase in ["ended", "failed"] {
+        for restart in [false, true] {
+            let (_, c) = context();
+            let mut p = Projector::default();
+            // The turn runs no model: the binding completes the worker's record.
+            let mut bound = example("evt.bridge.seat.v1", "bound");
+            bound["body"]["host"] = json!("host-a");
+            bound["body"]["binding"]["host"] = json!("host-a");
+            bound["body"]["binding"]["number"] = json!(1);
+            apply(&p, &c, bound, 1).await;
+            // Accepted without any prior task closure on the seat.
+            apply(&p, &c, mend_turn("started"), 2).await;
+            let seat = get(&c, "seat.worker.impl.demo.12").await;
+            assert_eq!(seat["state"], "busy", "{end_phase} restart={restart}");
+            assert_eq!(seat["turn"]["started_at"], "20261219T091000Z");
+            if restart {
+                p = Projector::default();
+            }
+            apply(&p, &c, mend_turn(end_phase), 3).await;
+            let seat = get(&c, "seat.worker.impl.demo.12").await;
+            assert_eq!(seat["state"], "idle", "{end_phase} restart={restart}");
+            assert!(seat.get("turn").is_none());
+            // Neither half admits anything.
+            assert!(get(&c, "task.demo.12").await.get("last").is_none());
+            let live = picture(&c).await;
+            // A cold projector folds the whole index again.
+            apply(&Projector::default(), &c, mend_turn(end_phase), 3).await;
+            assert_eq!(picture(&c).await, live);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mend_that_breaks_its_reader_checks_is_refused() {
+    let (_, c) = context();
+    let p = Projector::default();
+
+    let mut bare = mend_turn("started");
+    bare["body"].as_object_mut().unwrap().remove("mend");
+    refuse(&p, &c, bare, 1, "started without mend").await;
+
+    let mut round_end_done = example("evt.bridge.turn.v3", "round-end-done");
+    round_end_done["body"]["mend"] = json!("refused-8865-7c1e");
+    refuse(&p, &c, round_end_done.clone(), 1, "round-end-done").await;
+
+    let trigger = json!([{
+        "seq": 115931,
+        "delivery": 1,
+        "kind": "assign",
+        "from": "coordinator",
+        "to": {"kind":"worker","role":"impl","repo":"demo","issue":12},
+        "repo": "demo",
+        "issue": 12,
+        "at": "20261219T090900Z",
+        "preview": "assign"
+    }]);
+    for phase in ["started", "ended", "failed"] {
+        let base = mend_turn(phase);
+        let mut v2 = base.clone();
+        v2["env"]["v"] = json!(2);
+        refuse(&p, &c, v2, 1, &format!("{phase} v2")).await;
+        for (field, value) in [
+            ("can_write", json!(true)),
+            ("family", json!("claude")),
+            ("runtime", json!("claude")),
+            ("model", json!("claude-opus-5-5")),
+            ("override", json!("req-2495-7c1e")),
+            ("from_turn", json!("evt-0111-7c1e")),
+            ("role", json!("reviewer")),
+            (
+                "note",
+                json!({"seq":115931,"kind":"assign","from":"coordinator"}),
+            ),
+            (
+                "notes",
+                json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]),
+            ),
+            ("trigger", trigger.clone()),
+        ] {
+            let mut bad = base.clone();
+            bad["body"][field] = value;
+            refuse(&p, &c, bad, 1, &format!("{phase} {field}")).await;
+        }
+        let mut reviewer = base.clone();
+        reviewer["body"]["seat"]["role"] = json!("review");
+        refuse(&p, &c, reviewer, 1, &format!("{phase} seat.role")).await;
+
+        let mut topic = base.clone();
+        topic["body"]["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+        refuse(&p, &c, topic, 1, &format!("{phase} seat.kind")).await;
+    }
+
+    let mut idle_mend = mend_turn("ended");
+    idle_mend["body"]["idle"] = json!({});
+    refuse(&p, &c, idle_mend, 1, "ended idle").await;
+
+    // Even after a task closure on a seat, a malformed mend start is never
+    // accepted as a repeated close.
+    for topic in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, close_turn(topic, "landed", "started", 1, false), 1).await;
+        apply(&p, &c, close_turn(topic, "landed", "ended", 1, false), 2).await;
+        let mut bad = close_turn(topic, "landed", "started", 2, true);
+        bad["env"]["v"] = json!(3);
+        bad["body"]["mend"] = json!("refused-8865-7c1e");
+        if !topic {
+            bad["body"]["runtime"] = json!("claude");
+        }
+        refuse(
+            &p,
+            &c,
+            bad,
+            3,
+            if topic {
+                "topic mend after close"
+            } else {
+                "worker mend with runtime after close"
+            },
+        )
+        .await;
+    }
+
+    // A mend start followed by a non-mend end admitting a note is refused.
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, mend_turn("started"), 1).await;
+    let mut bad_end = mend_turn("ended");
+    bad_end["body"].as_object_mut().unwrap().remove("mend");
+    bad_end["body"]["notes"] =
+        json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]);
+    refuse(&p, &c, bad_end, 2, "end admits note after mend start").await;
+
+    // An older index entry with an invalid mend is excluded on full replay:
+    // it neither appears in the timeline nor clears the owed push wait.
+    let (_, c) = context();
+    apply_owed(&Projector::default(), &c).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "push");
+    c.hub
+        .doc_create(
+            "doc.state.event.00000000000000000002",
+            json!({"message": msg(round_end_done, 2).to_json()}),
+        )
+        .await
+        .unwrap();
+    let p = Projector::default();
+    apply(&p, &c, mend_turn("started"), 3).await;
+    apply(&p, &c, mend_turn("ended"), 4).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "push");
+    let places: Vec<_> = get(&c, "timeline.demo.12").await["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["place"].as_u64())
+        .collect();
+    assert_eq!(places, vec![Some(1), Some(3), Some(4)]);
+}
+
 fn park_for(cause: &str) -> Value {
     let mut v = park();
     v["body"]["for"] = json!(cause);
@@ -10897,45 +11090,6 @@ async fn a_not_run_stall_that_names_its_seat_by_parts_is_a_row_of_the_task() {
     }
 }
 
-#[tokio::test]
-async fn reader_stopped_stalls_are_recorded_and_replayed() {
-    for name in ["reader-stopped", "reader-stopped-minimal"] {
-        let (_, c) = context();
-        let stall = example("evt.watcher.stall.v4", name);
-        apply(&Projector::default(), &c, stall.clone(), 1).await;
-        let entry = get(&c, "event.00000000000000000001").await;
-        assert_eq!(entry["message"]["body"], stall["body"], "{name}");
-        assert_eq!(entry["message"]["env"]["v"], 4, "{name}");
-        assert!(entry.get("pending").is_none(), "{name}");
-
-        // The first projector leaves only the index. Save the cold replay
-        // so we can check its event IDs even though the stall has no task row.
-        apply(&Projector::saving_every(1), &c, stall, 1).await;
-        let head = get(&c, HEAD).await;
-        let ids = head["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|section| section["name"] == "ids")
-            .unwrap();
-        let part = ids["parts"][0].as_str().unwrap();
-        let saved = get(&c, &format!("picture.{part}")).await;
-        let ids: Value = serde_json::from_str(&saved::text_of(&saved)).unwrap();
-        assert_eq!(ids, json!([[1, entry["message"]["env"]["id"]]]), "{name}");
-    }
-}
-
-#[tokio::test]
-async fn a_reader_stopped_stall_with_zero_waiting_is_refused() {
-    let (_, c) = context();
-    let stall = serde_json::from_str(
-        &inputs::CONTRACTS["watcher/evt.watcher.stall.v4.examples/bad/reader-stopped-zero-waiting.json"],
-    )
-    .unwrap();
-    refuse(&Projector::default(), &c, stall, 1, "zero waiting").await;
-    assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
-}
-
 /// The examples of version `v` of `evt.watcher.stall` in the directory `kind`, by file name.
 fn stalls(v: u32, kind: &str) -> Vec<(&'static str, Value)> {
     let dir = format!("watcher/evt.watcher.stall.v{v}.examples/{kind}/");
@@ -10971,25 +11125,165 @@ async fn refuses_each_stall(v: u32, kind: &str) {
 }
 
 #[tokio::test]
-async fn each_valid_v6_stall_is_recorded_whole() {
-    records_each_valid_stall(6).await;
-}
-
-#[tokio::test]
 async fn each_valid_v9_stall_is_recorded_whole() {
     records_each_valid_stall(9).await;
 }
 
 #[tokio::test]
-async fn each_v6_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
-    refuses_each_stall(6, "bad").await;
-    refuses_each_stall(6, "reader-bad").await;
+async fn each_valid_v10_stall_is_recorded_whole() {
+    records_each_valid_stall(10).await;
 }
 
 #[tokio::test]
 async fn each_v9_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
     refuses_each_stall(9, "bad").await;
     refuses_each_stall(9, "reader-bad").await;
+}
+
+#[tokio::test]
+async fn each_v10_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
+    refuses_each_stall(10, "bad").await;
+    refuses_each_stall(10, "reader-bad").await;
+}
+
+#[tokio::test]
+async fn dropped_stall_versions_v4_and_v6_are_refused() {
+    let base = example("evt.watcher.stall.v2", "not-run-wait-worker-build");
+    for v in [4, 6] {
+        let (_, c) = context();
+        let mut stall = base.clone();
+        stall["env"]["v"] = json!(v);
+        refuse(&Projector::default(), &c, stall, 1, &format!("v{v}")).await;
+        assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn wait_overdue_timeline_row_names_on_and_debtor() {
+    let late = example("evt.watcher.stall.v10", "wait-overdue-late");
+    let mut late_without_about = late.clone();
+    late_without_about["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("about");
+    for event in [late.clone(), late_without_about] {
+        let (_, c) = context();
+        apply(&Projector::default(), &c, event, 1).await;
+        let rows = get(&c, "timeline.demo.12").await["rows"].clone();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["kind"], "evt.watcher.stall");
+        assert_eq!(
+            rows[0]["summary"],
+            "wait_overdue (late): landing, owed by lander@host-a"
+        );
+    }
+
+    let (_, c) = context();
+    let unnamed = example("evt.watcher.stall.v10", "wait-overdue-unnamed");
+    apply(&Projector::default(), &c, unnamed, 1).await;
+    let rows = get(&c, "timeline.demo.15").await["rows"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(
+        rows[0]["summary"],
+        "wait_overdue (unnamed): unnamed, owed by coordinator"
+    );
+
+    let cases = [
+        (
+            json!({"unit": {"name": "state"}}),
+            "wait_overdue (late): landing, owed by state",
+        ),
+        (
+            json!({"seat": {"kind": "worker", "role": "review", "repo": "demo", "issue": 12}}),
+            "wait_overdue (late): landing, owed by review-demo#12",
+        ),
+        (
+            json!({"seat": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 12}}),
+            "wait_overdue (late): landing, owed by designer-demo#12",
+        ),
+        (
+            json!({"seat": {"kind": "control", "name": "architect"}}),
+            "wait_overdue (late): landing, owed by architect",
+        ),
+        (
+            json!({"owner": {}}),
+            "wait_overdue (late): landing, owed by owner",
+        ),
+        (
+            json!({"operator": {}}),
+            "wait_overdue (late): landing, owed by operator",
+        ),
+        (
+            json!({"forge": {"name": "demo"}}),
+            "wait_overdue (late): landing, owed by other",
+        ),
+    ];
+    for (owed_by, expected) in cases {
+        let (_, c) = context();
+        let mut event = late.clone();
+        event["body"]["owed_by"] = owed_by;
+        apply(&Projector::default(), &c, event, 1).await;
+        let rows = get(&c, "timeline.demo.12").await["rows"].clone();
+        assert_eq!(rows[0]["summary"], expected);
+    }
+}
+
+#[tokio::test]
+async fn wait_overdue_reader_checks_enforce_item_debtor_and_key() {
+    let base = example("evt.watcher.stall.v10", "wait-overdue-late");
+
+    let mut two_items = base.clone();
+    two_items["body"]["item"]["pass"] = json!({"repo": "demo"});
+    let (_, c) = context();
+    refuse(&Projector::default(), &c, two_items, 1, "two item kinds").await;
+
+    let mut empty_debtor = base.clone();
+    empty_debtor["body"]["owed_by"] = json!({});
+    let (_, c) = context();
+    refuse(&Projector::default(), &c, empty_debtor, 1, "empty debtor").await;
+
+    let mut two_debtors = base.clone();
+    two_debtors["body"]["owed_by"]["owner"] = json!({});
+    let (_, c) = context();
+    refuse(&Projector::default(), &c, two_debtors, 1, "two debtors").await;
+
+    let mut wrong_item_key = base.clone();
+    wrong_item_key["body"]["key"] = json!("wait:coordinator:task.demo.99");
+    let (_, c) = context();
+    refuse(
+        &Projector::default(),
+        &c,
+        wrong_item_key,
+        1,
+        "item key mismatch",
+    )
+    .await;
+
+    let mut wrong_about = base.clone();
+    wrong_about["env"]["about"]["issue"] = json!(99);
+    let (_, c) = context();
+    refuse(
+        &Projector::default(),
+        &c,
+        wrong_about,
+        1,
+        "about and item task mismatch",
+    )
+    .await;
+
+    let mut encoded = base.clone();
+    encoded["env"]["about"]["repo"] = json!("my_repo.1");
+    encoded["body"]["item"]["task"]["repo"] = json!("my_repo.1");
+    encoded["body"]["key"] = json!("wait:coordinator:task.my_5frepo_2e1.12");
+    let (_, c) = context();
+    apply(&Projector::default(), &c, encoded, 1).await;
+
+    let mut unknown_item = base;
+    unknown_item["env"].as_object_mut().unwrap().remove("about");
+    unknown_item["body"]["item"] = json!({"release": {"unit": "kit"}});
+    unknown_item["body"]["key"] = json!("wait:coordinator:release.kit");
+    let (_, c) = context();
+    apply(&Projector::default(), &c, unknown_item, 1).await;
 }
 
 #[tokio::test]
@@ -11033,16 +11327,16 @@ async fn streams_of_a_hub_store_that_hold_the_same_are_in_order() {
 }
 
 #[tokio::test]
-async fn the_reader_checks_of_a_v6_stall_take_the_bound_and_no_older_version() {
+async fn the_reader_checks_of_a_v9_stall_take_the_bound_and_no_older_version() {
     let (_, c) = context();
     let p = Projector::default();
-    let mut over = example("evt.watcher.stall.v6", "disk-with-trees");
+    let mut over = example("evt.watcher.stall.v9", "disk-with-trees");
     over["body"]["over_budget"][0]["build_bytes"] = json!(50_000_000_001_u64);
     apply(&p, &c, over.clone(), 1).await;
-    // To v4 the trees are unknown fields, which it does not judge.
+    // To v2 the trees are unknown fields, which it does not judge.
     over["body"]["over_budget"][0]["build_bytes"] = json!(50_000_000_000_u64);
     refuse(&p, &c, over.clone(), 2, "at the budget").await;
-    over["env"]["v"] = json!(4);
+    over["env"]["v"] = json!(2);
     apply(&p, &c, over, 3).await;
 }
 

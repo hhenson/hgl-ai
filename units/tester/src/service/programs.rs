@@ -198,7 +198,7 @@ impl Worker {
         .await?
     }
 
-    async fn kept(&self, h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
+    async fn kept(&self, h: &dyn Hub, m: &Message, cancel: &Cancel) -> Result<Option<Value>> {
         let id = field(&m.body, "build")?;
         crate::build::check_build_id(id)?;
         let Some(doc) = h.doc_get(&format!("{}{id}", lane::BUILDS)).await? else {
@@ -233,8 +233,8 @@ impl Worker {
             }
         }
         ensure!(self.lane.here.runs(&b), "wrong tester platform");
-        if let Err(e) = self.lane.in_force(h, &b).await {
-            if e.is::<lane::UnknownBuild>() {
+        if let Err(e) = self.lane.in_force(h, &b, Some(cancel)).await {
+            if e.is::<lane::UnknownBuild>() || e.is::<lane::MissingPack>() {
                 return Ok(None);
             }
             return Err(e);
@@ -274,7 +274,7 @@ impl Worker {
         );
         let id = next_id(m, "programs");
         let admission = async {
-            let Some(build) = self.kept(h, m).await? else {
+            let Some(build) = self.kept(h, m, &cancel).await? else {
                 return Ok(None);
             };
             ensure!(
@@ -285,7 +285,7 @@ impl Worker {
             let mut place = self.enter_run(&id, field(&build, "repo")?, false);
             place.ordinary_only();
             self.take_place(h.clock().as_ref(), &place, &cancel).await?;
-            let Some(current) = self.kept(h, m).await? else {
+            let Some(current) = self.kept(h, m, &cancel).await? else {
                 return Ok(None);
             };
             ensure!(
@@ -403,7 +403,7 @@ impl Worker {
         progress: Progress,
     ) -> Result<Results> {
         // Publishing the start can itself have waited behind a release.
-        let Some(current) = self.kept(h, m).await? else {
+        let Some(current) = self.kept(h, m, &cancel).await? else {
             bail!(lane::MissingPack)
         };
         ensure!(

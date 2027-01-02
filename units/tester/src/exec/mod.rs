@@ -258,6 +258,8 @@ pub(crate) fn step_home(scratch: &str) -> String {
 pub struct Fence {
     up: Arc<Mutex<Up>>,
     notify: Arc<tokio::sync::Notify>,
+    #[cfg(all(test, unix))]
+    looks: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -312,8 +314,13 @@ impl Fence {
     pub fn is_up(&self) -> bool {
         self.why().is_some()
     }
+    #[cfg(unix)]
     pub(crate) fn waiter(&self) -> Arc<tokio::sync::Notify> {
         self.notify.clone()
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn looks(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.looks.subscribe()
     }
     /// Do `start` unless a command may not start. The fence cannot go up before it is done.
     pub fn permit<T>(&self, start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -357,6 +364,8 @@ impl Fence {
                 up.unproven |= bad;
             }
         });
+        #[cfg(all(test, unix))]
+        self.looks.send_modify(|n| *n += 1);
     }
 }
 

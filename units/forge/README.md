@@ -192,6 +192,8 @@ since: the settings, or its worker was cleared.
 **The branch** is the Ready's, which roles checked on the forge. A Ready without one
 takes the branch of the task's saved claim. The main branch and a branch that
 another task has claimed are refused.
+Whenever a task's claim becomes active, gains a pull request, advances to a later life or is restored to unsent, the adaptor updates `doc.forge.branch.<repo>.<issue>` (`doc.forge.branch.v1`) after writing `doc.forge.binding.*`.
+At start, before serving any Ready, it reconciles every saved binding into `doc.forge.branch.*`.
 
 **Closing lines.** In a Ready, use `Closes #N` or `Also settles #N, #M`
 to name other issues settled in the same repository. The adaptor writes them
