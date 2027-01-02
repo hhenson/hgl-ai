@@ -240,6 +240,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.usage.seat.control", "doc.usage.seat.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
+        ("doc.coordinator.wait", "wait.v1"),
     ] {
         let unit = own(of.split('.').nth(1).unwrap());
         let hub = live.connect(&unit, Arc::new(UtcClock)).await.unwrap();
