@@ -140,7 +140,7 @@ impl Figures {
         }
         Ok(Self {
             events,
-            standby: figures!(standby, look_again_ms, return_after_s, drain_s),
+            standby: figures!(standby, look_again_ms, drain_s),
             comparison: figures!(
                 comparison,
                 max_boundary,
