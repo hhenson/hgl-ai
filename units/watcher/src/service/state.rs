@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::{
     HOST_CONTRACTS, HOST_PREFIX, PR_PREFIX, Picture, SEAT_PREFIX, TASK_PREFIX, TESTER_PREFIX,
 };
-use crate::{checks, ledger, schema};
+use crate::{checks, ledger, schema, waits};
 
 #[derive(Default)]
 struct Prefix {
@@ -246,11 +246,9 @@ impl Unknown {
                         .rsplit_once(':')
                         .is_some_and(|(id, _)| !self.uncertain_reviews.contains(id))
             }
-            "not-run-wait" if tail.starts_with("gate:") => self.pr_known(&tail["gate:".len()..]),
-            "not-run-wait" => tail
-                .split(':')
-                .nth(1)
-                .is_some_and(|seat| self.seat_known(seat)),
+            "wait" => tail
+                .split_once(':')
+                .is_some_and(|(unit, item)| !self.row(&waits::prefix(unit), item)),
             "forge-aside" => !self.any("doc.state.unit.forge"),
             "unread-inbox" => {
                 self.seat_known(tail)
@@ -330,6 +328,7 @@ impl Cache {
                 None
             }
         };
+        p.waits = waits::read(hub, faults).await;
         p.unknown.index_reviews(&p.prs);
     }
 }

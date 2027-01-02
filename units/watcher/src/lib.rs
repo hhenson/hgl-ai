@@ -19,6 +19,7 @@ mod test_queue;
 #[cfg(test)]
 mod tests;
 mod turns;
+mod waits;
 pub mod way;
 
 pub use hub_store::{Absent, Monitor, Port};
