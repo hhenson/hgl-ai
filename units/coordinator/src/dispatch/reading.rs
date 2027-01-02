@@ -47,6 +47,8 @@ pub struct Kept {
     claims: Arc<Mutex<Claims>>,
     /// The reviews that are out, with what each was last routed by.
     pub(super) still: Arc<Mutex<BTreeMap<Task, super::still::Inputs>>>,
+    /// Saves that the waiters index did not select.
+    misses: Arc<Mutex<BTreeSet<Task>>>,
     /// The documents of the other units.
     pub(super) sets: Arc<Sets>,
     /// The EVT that the row of each task is known to have on record,
@@ -85,10 +87,24 @@ struct Rows {
     rows: BTreeMap<String, Arc<Row>>,
     /// The keys of those whose task has not ended.
     open: BTreeSet<String>,
+    /// The open tasks by what they wait for.
+    waiters: super::touch::Waiters,
 }
 
 impl Rows {
     fn put(&mut self, key: String, row: Arc<Row>) {
+        let was = self
+            .rows
+            .get(&key)
+            .filter(|row| !row.work.ended)
+            .map(|row| row.waits())
+            .unwrap_or_default();
+        let now = if row.work.ended {
+            BTreeSet::new()
+        } else {
+            row.waits()
+        };
+        self.waiters.put(&row.task, &was, &now);
         if row.work.ended {
             self.open.remove(&key);
         } else {
@@ -106,6 +122,32 @@ impl Kept {
 
     pub(super) fn judges(&self, count: impl FnOnce(&mut Judged)) {
         count(&mut lock(&self.judged));
+    }
+
+    fn selected(&self, keys: &BTreeSet<super::touch::Key>) -> BTreeSet<Task> {
+        lock(&self.rows).waiters.of(keys)
+    }
+
+    pub(super) fn touch_miss(&self, task: Task) {
+        lock(&self.misses).insert(task);
+    }
+
+    /// The saves that the waiters index would have left out.
+    pub fn touch_check(&self) -> Check {
+        let misses = lock(&self.misses);
+        if misses.is_empty() {
+            return Check::ok("touch-misses", "none");
+        }
+        let tasks = misses
+            .iter()
+            .map(|task| format!("{}#{}", task.repo, task.issue))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Check::warn(
+            "touch-misses",
+            format!("saved but not selected: {tasks}"),
+            "check the row's wait keys and the event's touched keys",
+        )
     }
 
     /// Whether this process has seen to it that the task's row knows of this EVT.
@@ -465,6 +507,10 @@ impl Reading {
 
     /// The row of each task that has not ended, and the pool revision that they are
     /// of.
+    pub(super) fn selected(&self, keys: &BTreeSet<super::touch::Key>) -> BTreeSet<Task> {
+        self.kept.selected(keys)
+    }
+
     pub(super) async fn rows(&self, hub: &dyn Hub) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
         let read = self.kept.rows(hub, self.document_reads()).await?;
         if let Some((_, at)) = &read {

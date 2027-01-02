@@ -38,12 +38,15 @@ pub(super) struct Look {
     rules: bool,
     /// Each of these repositories.
     repos: BTreeSet<String>,
+    /// What the event touches, for the comparison with the waiters index.
+    keys: BTreeSet<super::touch::Key>,
 }
 
 impl Look {
     pub(super) fn all() -> Self {
         Self {
             all: true,
+            keys: [super::touch::Key::any_rule()].into(),
             ..Self::default()
         }
     }
@@ -51,6 +54,7 @@ impl Look {
     pub(super) fn waiting() -> Self {
         Self {
             waiting: true,
+            keys: [super::touch::Key::Hand].into(),
             ..Self::default()
         }
     }
@@ -58,6 +62,7 @@ impl Look {
     pub(super) fn repo(repo: &str) -> Self {
         Self {
             repos: [repo.to_owned()].into(),
+            keys: [super::touch::Key::Main(repo.into())].into(),
             ..Self::default()
         }
     }
@@ -68,7 +73,17 @@ impl Look {
         self.holds |= other.holds;
         self.rules |= other.rules;
         self.repos.extend(other.repos);
+        self.keys.extend(other.keys);
         self
+    }
+
+    pub(super) fn touched(mut self, keys: BTreeSet<super::touch::Key>) -> Self {
+        self.keys.extend(keys);
+        self
+    }
+
+    pub(super) fn keys(&self) -> &BTreeSet<super::touch::Key> {
+        &self.keys
     }
 
     /// Whether it is for each open review.
@@ -95,11 +110,18 @@ impl Look {
         let places =
             |key: &Value| holds(key) || of(key, "tasks_in_hand") || of(key, "fleet.open_prs");
         match m.body["keys"].as_array() {
-            Some(keys) if !keys.is_empty() && keys.iter().all(places) => Self {
-                holds: keys.iter().any(holds),
-                rules: true,
-                ..Self::waiting()
-            },
+            Some(keys) if !keys.is_empty() && keys.iter().all(places) => {
+                let changed = keys
+                    .iter()
+                    .filter_map(|key| key.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                Self {
+                    holds: keys.iter().any(holds),
+                    rules: true,
+                    keys: super::touch::rule_keys(&changed),
+                    ..Self::waiting()
+                }
+            }
             _ => Self::all(),
         }
     }

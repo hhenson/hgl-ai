@@ -430,6 +430,7 @@ impl Handling<'_> {
         if m.env.kind == "evt.rules.changed" {
             boxed(|| self.main_failures(hub)).await?;
         }
+        let touched = touch::touched(m, &fact);
         if m.env.kind == "evt.coordinator.decision"
             && m.env.sender == hub.identity()
             && m.body["state"] == "not-acted"
@@ -596,7 +597,9 @@ impl Handling<'_> {
                 // Main moved for each review of the repository. The first member of a
                 // train says so for the whole group.
                 let moved = repo.filter(|_| !follows).map(Look::repo);
-                let look = Look::waiting().and(moved.unwrap_or_default());
+                let look = Look::waiting()
+                    .and(moved.unwrap_or_default())
+                    .touched(touched);
                 self.owe(m.place.seq, look).await;
                 return Ok(result);
             }
@@ -619,7 +622,8 @@ impl Handling<'_> {
                 // This look serves what ended before it too.
                 None if rules => Look::of_rules(m).and(self.owed().await),
                 None => Look::all(),
-            };
+            }
+            .touched(touched);
             boxed(|| self.route_reviews(hub, m.place.seq, look, closing, own)).await?;
             if let Some(write) = main {
                 write.reviewed(hub).await?;
@@ -679,14 +683,16 @@ impl Handling<'_> {
             boxed(|| self.wake_waiting(hub, Some(&task), m.place.seq)).await?;
         }
         if ended && !(began || answered || opened) {
-            self.owe(m.place.seq, Look::waiting()).await;
+            self.owe(m.place.seq, Look::waiting().touched(touched))
+                .await;
             return Ok(result);
         }
         // An end without a landing frees the same accounts as one with it. The
         // row of a new lifetime no longer has the end of the one before. A
         // helper's finished ask frees its place on an account.
         if ended || began || answered {
-            boxed(|| self.route_reviews(hub, m.place.seq, Look::waiting(), None, None)).await?;
+            let look = Look::waiting().touched(touched);
+            boxed(|| self.route_reviews(hub, m.place.seq, look, None, None)).await?;
         }
         // The review of a landed change held back the task's own author.
         let freed = receipt && {
