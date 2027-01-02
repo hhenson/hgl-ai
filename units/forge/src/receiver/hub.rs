@@ -200,20 +200,7 @@ impl Reader {
     }
 
     pub(super) async fn event_time(&self, seq: u64) -> Result<chrono::DateTime<chrono::Utc>> {
-        let reply = self
-            .ask(
-                format!("{API_PREFIX}.STREAM.MSG.GET.EVT"),
-                json!({"seq": seq}),
-            )
-            .await?;
-        check_stream(&reply, hgl_ai_kit::hub::EVENTS)?;
-        let subject = reply["message"]["subject"]
-            .as_str()
-            .context("missing event subject")?
-            .to_owned();
-        let at = message_time(&reply)?;
-        payload(reply, &subject, seq)?;
-        Ok(at)
+        Ok(self.event_timed(seq).await?.2)
     }
 
     /// Refuse the first difference. A read that fails refuses too.
@@ -307,7 +294,10 @@ fn check_stream(reply: &Value, stream: &str) -> Result<()> {
 // All reads use the receiver's existing leader MSG.GET right. In particular
 // listing a set needs neither a consumer nor a subscription to the bucket.
 impl Reader {
-    pub(super) async fn event_at(&self, seq: u64) -> Result<(String, Vec<u8>)> {
+    async fn event_timed(
+        &self,
+        seq: u64,
+    ) -> Result<(String, Vec<u8>, chrono::DateTime<chrono::Utc>)> {
         let reply = self
             .ask(
                 format!("{API_PREFIX}.STREAM.MSG.GET.EVT"),
@@ -319,7 +309,13 @@ impl Reader {
             .as_str()
             .context("missing event subject")?
             .to_owned();
+        let at = message_time(&reply)?;
         let data = payload(reply, &subject, seq)?;
+        Ok((subject, data, at))
+    }
+
+    pub(super) async fn event_at(&self, seq: u64) -> Result<(String, Vec<u8>)> {
+        let (subject, data, _) = self.event_timed(seq).await?;
         super::unique::check(&data)?;
         Ok((subject, data))
     }
