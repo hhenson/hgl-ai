@@ -310,3 +310,42 @@ fn a_refused_manifest_or_artifact_is_named_with_what_is_wrong() {
         )
     );
 }
+
+#[test]
+fn worker_cap_forwards_shares_dir_on_macos_and_leaves_linux_untouched() {
+    let empty = toml::Table::new();
+    for role in [Role::Hub, Role::Build, Role::Single, Role::Seat] {
+        assert_eq!(worker_cap_for(role, &empty), None);
+    }
+
+    let cap: toml::Table = toml::from_str(
+        "[cap]\nshares_dir = '/Library/hgl-v3/cap-shares'\ntotal_gib = 96\nunit_places = '/opt/units'\n",
+    )
+    .unwrap();
+    // Linux (Hub) keeps only unit_places, untouched.
+    let linux = worker_cap_for(Role::Hub, &cap).unwrap();
+    assert_eq!(linux.len(), 1);
+    assert_eq!(linux["unit_places"].as_str(), Some("/opt/units"));
+
+    // macOS worker roles forward the full [cap] table including shares_dir.
+    for role in [Role::Build, Role::Single] {
+        let forwarded = worker_cap_for(role, &cap).unwrap();
+        assert_eq!(
+            forwarded["shares_dir"].as_str(),
+            Some("/Library/hgl-v3/cap-shares")
+        );
+        assert_eq!(forwarded["total_gib"].as_integer(), Some(96));
+    }
+    assert_eq!(worker_cap_for(Role::Seat, &cap), None);
+
+    // Without unit_places, Linux still gets none while macOS forwards shares_dir.
+    let mac_only: toml::Table =
+        toml::from_str("[cap]\nshares_dir = '/Library/hgl-v3/cap-shares'\n").unwrap();
+    assert_eq!(worker_cap_for(Role::Hub, &mac_only), None);
+    assert_eq!(
+        worker_cap_for(Role::Build, &mac_only).unwrap()["shares_dir"].as_str(),
+        Some("/Library/hgl-v3/cap-shares")
+    );
+    let blank: toml::Table = toml::from_str("[cap]\n").unwrap();
+    assert_eq!(worker_cap_for(Role::Build, &blank), None);
+}
