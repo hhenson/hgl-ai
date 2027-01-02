@@ -27,7 +27,7 @@ use tokio::{
     sync::mpsc,
 };
 
-mod author;
+pub(crate) mod author;
 
 const HOST_OOM: &str = "host out of memory";
 /// Where the provider refused a turn without a message.

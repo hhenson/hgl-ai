@@ -121,9 +121,10 @@ pub(crate) fn build_fitted(
     dir: &Path,
     limit: PromptLimit,
 ) -> Result<Fitted> {
+    let before = c.job.resume().and(c.given);
     build_draft(&c)
         .with_base(base)
-        .fit(dir, c.job, c.given, limit)
+        .fit(dir, c.job, before, limit)
 }
 
 fn build_draft(c: &Context<'_>) -> Draft {
@@ -461,7 +462,7 @@ pub(crate) fn review_fitted(
         crate::review::Kind::Signoff => signoff_draft(j, r, scope, limits, relay),
         crate::review::Kind::Read => read_draft(j, r, scope, limits, relay),
     };
-    let before = (r.kind == crate::review::Kind::Review)
+    let before = (r.kind == crate::review::Kind::Review && j.resume().is_some())
         .then_some(given)
         .flatten();
     draft
@@ -622,8 +623,8 @@ fn heading(kind: Kind) -> &'static str {
 }
 
 /// The newest texts of one kind that fit in the limit, and those that do not with their
-/// size, both the newest first. For findings, open findings (`resolved != true`) take
-/// precedence over resolved ones so resolved history never hides open review findings.
+/// size, both the newest first. Open review findings (`resolved != true`) are always
+/// included regardless of `COMMENT_BYTES` and are bounded only by the runtime prompt limit.
 fn fit_kind(
     kind: Kind,
     mut said: Vec<Value>,
@@ -637,7 +638,12 @@ fn fit_kind(
         let (resolved, open): (Vec<_>, Vec<_>) = said
             .into_iter()
             .partition(|text| text["resolved"].as_bool() == Some(true));
-        for text in open.into_iter().rev().chain(resolved.into_iter().rev()) {
+        for text in open.into_iter().rev() {
+            let bytes = text.to_string().len();
+            room = room.saturating_sub(bytes);
+            shown.push(text);
+        }
+        for text in resolved.into_iter().rev() {
             let bytes = text.to_string().len();
             if bytes <= room {
                 room -= bytes;
@@ -673,6 +679,7 @@ fn text_section(which: String, kind: Kind, said: Vec<Value>, limits: &Limits) ->
         left_out,
         comment_limit: limits.shown_counts(&[&COMMENT_BYTES]),
         prompt_limit: None,
+        compact: false,
     }
 }
 
@@ -2106,7 +2113,7 @@ mod tests {
         let long = "long ".repeat(20_000);
         v["thread"]["text"]["reviews"] = json!([{"id":3,"pr":40,"head":"a".repeat(40),
             "author":"alex","verdict":"commented","body":"the result of the run",
-            "findings":[{"id":8,"author":"alex","body":long},{"id":9,"body":"a short one"}]}]);
+            "findings":[{"id":8,"author":"alex","resolved":true,"body":long},{"id":9,"body":"a short one"}]}]);
         let new = told(&v, &limits);
         let had = given(&v["thread"], None, &limits);
         v["binding"]["session"] = json!("continued");

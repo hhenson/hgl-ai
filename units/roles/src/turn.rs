@@ -1965,7 +1965,7 @@ async fn run_held(
                     build: kept.build.as_ref(),
                     merge: merge.as_ref(),
                     ready: &ready,
-                    given: kept.given.get(&j.session_name()),
+                    given: j.resume().and_then(|_| kept.given.get(&j.session_name())),
                     limits: &limits,
                     relay: control.bridge.is_some(),
                 },
@@ -2372,7 +2372,7 @@ async fn review_turn(
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
     let diff = scope.render_diff(&ck.trees, review, limit)?;
     let base_text = prompt::start(&base);
-    let given = prior.given.get(&j.session_name());
+    let given = j.resume().and_then(|_| prior.given.get(&j.session_name()));
     let fitted = prompt::review_fitted(
         j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
     )?;

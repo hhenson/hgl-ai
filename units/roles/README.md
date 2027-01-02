@@ -1002,8 +1002,9 @@ It defaults to 160 KiB (163,840 bytes) for Agy — headroom under Agy CLI's ~192
 For Codex, `max_prompt_chars` separately limits Unicode scalar values and defaults to 1,048,576.
 When a prompt fits under the limit, it is sent unchanged.
 When it exceeds the limit, the starting note, the last sendback, and open review findings always go in whole.
+Open review findings are never capped by `comment_bytes`, and a `cut` or `wire_cut` open finding fails preparation before launch.
 Older notes go first into a read-only file under `tmp/prompt-history/` in the worker's place, and the prompt names that file and how many notes are there.
-If the prompt still does not fit, older comments, reviews, and resolved findings are omitted.
+If the prompt still does not fit, older comments, reviews, and resolved findings are omitted, using a compact notice when space is tight.
 If it still cannot fit, the turn ends before launch with the size and limit, without reaching the model cut.
 
 At Ready, roles checks the full diff against the task class's review offers.

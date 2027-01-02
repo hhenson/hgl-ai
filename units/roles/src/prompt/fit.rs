@@ -9,8 +9,9 @@
 use super::{OTHERS, mark};
 use crate::{
     job::Job,
+    launch::author::{private_child, verified_dir},
     review::{PromptLimit, PromptSize},
-    texts::{Kind, told as told_text},
+    texts::{Kind, partial as is_partial, told as told_text},
     work::{Given, MAX_NAMED},
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -18,13 +19,13 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
-    fs::DirBuilder,
-    io::{ErrorKind, Write as _},
-    os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
+    io::Write as _,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
 const HISTORY_DIR: &str = "prompt-history";
+const HISTORY_LABEL: &str = "prompt history";
 const HISTORY_PREFIX: &str = "Earlier note\n";
 
 /// A prompt fitted to the selected runtime's limit.
@@ -49,10 +50,22 @@ pub(crate) struct TextSection {
     pub(crate) left_out: Vec<(Value, usize)>,
     pub(crate) comment_limit: String,
     pub(crate) prompt_limit: Option<PromptLimit>,
+    pub(crate) compact: bool,
 }
 
 impl TextSection {
     pub(crate) fn render(&self) -> String {
+        if self.compact && !self.left_out.is_empty() && self.shown.is_empty() {
+            let word = if self.left_out.len() == 1 {
+                self.kind.word().to_owned()
+            } else {
+                format!("{}s", self.kind.word())
+            };
+            return format!(
+                "{} {word} omitted (prompt limit); see `hgl-ai roles text`.\n",
+                self.left_out.len()
+            );
+        }
         let mut s = String::new();
         let _ = writeln!(s, "{}. {OTHERS}", self.which);
         if self.kind == Kind::Comment {
@@ -62,6 +75,16 @@ impl TextSection {
             let _ = writeln!(s, "{line}");
         }
         if self.left_out.is_empty() {
+            return s;
+        }
+        if self.compact {
+            let _ = writeln!(
+                s,
+                "{} of {} {}s omitted (prompt limit); see `hgl-ai roles text`.",
+                self.left_out.len(),
+                self.all,
+                self.kind.word()
+            );
             return s;
         }
         let named = self.left_out.iter().take(MAX_NAMED);
@@ -174,6 +197,28 @@ impl Draft {
         given
     }
 
+    fn cut_open_finding(&self) -> Option<String> {
+        for section in &self.texts {
+            if section.kind != Kind::Finding {
+                continue;
+            }
+            for text in section
+                .shown
+                .iter()
+                .chain(section.left_out.iter().map(|(text, _)| text))
+            {
+                if text["resolved"].as_bool() != Some(true) && is_partial(text) {
+                    return Some(
+                        Kind::Finding
+                            .name(text)
+                            .unwrap_or_else(|| "finding".to_owned()),
+                    );
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn fit(
         mut self,
         dir: &Path,
@@ -181,6 +226,11 @@ impl Draft {
         before_given: Option<&Given>,
         limit: PromptLimit,
     ) -> Result<Fitted> {
+        if let Some(name) = self.cut_open_finding() {
+            bail!(
+                "Cannot include open review finding {name} in whole: state only holds a cut or wire_cut copy, not the complete text."
+            );
+        }
         let unbounded = self.render_unbounded();
         let full_size = PromptSize::of(&unbounded);
         if limit.accepts(full_size) {
@@ -257,9 +307,33 @@ impl Draft {
                 }
                 while !limit.accepts(current) && section.drop_oldest(limit) {
                     trimmed_any = true;
-                    let next = PromptSize::of(&section.render());
+                    let mut next = PromptSize::of(&section.render());
+                    if !section.compact
+                        && next.bytes >= section_sizes[idx].bytes
+                        && next.chars >= section_sizes[idx].chars
+                    {
+                        section.compact = true;
+                        next = PromptSize::of(&section.render());
+                    }
                     current = current.sub(section_sizes[idx]).add(next);
                     section_sizes[idx] = next;
+                }
+            }
+        }
+
+        // If removing short texts replaced them with a longer detailed omission notice,
+        // fall back to a compact notice so tight prompts still fit.
+        if !limit.accepts(current) {
+            for (idx, section) in self.texts.iter_mut().enumerate() {
+                if section.compact || section.left_out.is_empty() {
+                    continue;
+                }
+                section.compact = true;
+                let next = PromptSize::of(&section.render());
+                current = current.sub(section_sizes[idx]).add(next);
+                section_sizes[idx] = next;
+                if limit.accepts(current) {
+                    break;
                 }
             }
         }
@@ -367,33 +441,6 @@ fn history_file_path(dir: &Path, seat: &Value, turn_id: &str) -> PathBuf {
     history_seat_dir(dir, seat).join(format!("earlier-notes-{turn_id}.jsonl"))
 }
 
-fn verified_dir(path: &Path, device: u64) -> Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let meta = path
-        .symlink_metadata()
-        .with_context(|| format!("cannot inspect prompt history directory {name}"))?;
-    ensure!(
-        meta.is_dir(),
-        "prompt history requires a real directory at {name} (no links)"
-    );
-    ensure!(
-        meta.dev() == device,
-        "prompt history directory {name} is on a different filesystem from the task"
-    );
-    Ok(())
-}
-
-fn ensure_child_dir(parent: &Path, name: &str, device: u64) -> Result<PathBuf> {
-    let path = parent.join(name);
-    match DirBuilder::new().mode(0o700).create(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => bail!("cannot create prompt history directory {name}: {e}"),
-    }
-    verified_dir(&path, device)?;
-    Ok(path)
-}
-
 fn write_spilled_notes(
     dir: &Path,
     seat: &Value,
@@ -409,9 +456,9 @@ fn write_spilled_notes(
         "prompt history requires a real task directory"
     );
     let device = place.dev();
-    let tmp = ensure_child_dir(dir, "tmp", device)?;
-    let root = ensure_child_dir(&tmp, HISTORY_DIR, device)?;
-    let seat_dir = ensure_child_dir(&root, &seat_slug(seat), device)?;
+    let tmp = private_child(dir, "tmp", device, HISTORY_LABEL)?;
+    let root = private_child(&tmp, HISTORY_DIR, device, HISTORY_LABEL)?;
+    let seat_dir = private_child(&root, &seat_slug(seat), device, HISTORY_LABEL)?;
     let dest = seat_dir.join(format!("earlier-notes-{turn_id}.jsonl"));
     let mut file = tempfile::Builder::new()
         .prefix(".earlier-notes-")
@@ -435,11 +482,11 @@ pub(crate) fn existing_history_dir(dir: &Path, seat: &Value) -> Option<PathBuf> 
     let place = dir.symlink_metadata().ok().filter(|m| m.is_dir())?;
     let device = place.dev();
     let tmp = dir.join("tmp");
-    verified_dir(&tmp, device).ok()?;
+    verified_dir(&tmp, device, HISTORY_LABEL).ok()?;
     let root = tmp.join(HISTORY_DIR);
-    verified_dir(&root, device).ok()?;
+    verified_dir(&root, device, HISTORY_LABEL).ok()?;
     let seat_dir = root.join(seat_slug(seat));
-    verified_dir(&seat_dir, device).ok()?;
+    verified_dir(&seat_dir, device, HISTORY_LABEL).ok()?;
     Some(seat_dir)
 }
 
@@ -455,7 +502,12 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    fn with_author_context<R>(job: &Job, limits: &Limits, f: impl FnOnce(Context<'_>) -> R) -> R {
+    fn with_author_context<R>(
+        job: &Job,
+        limits: &Limits,
+        given: Option<&Given>,
+        f: impl FnOnce(Context<'_>) -> R,
+    ) -> R {
         let file = json!({"branch": "topic"});
         let elsewhere = BTreeMap::new();
         f(Context {
@@ -472,18 +524,18 @@ mod tests {
             build: None,
             merge: None,
             ready: &Ask::Plain,
-            given: None,
+            given,
             limits,
             relay: false,
         })
     }
 
     fn render_full(job: &Job, limits: &Limits) -> String {
-        with_author_context(job, limits, build)
+        with_author_context(job, limits, None, build)
     }
 
     fn fit_author(job: &Job, limits: &Limits, dir: &Path, limit: PromptLimit) -> Result<Fitted> {
-        with_author_context(job, limits, |c| build_fitted(c, "", dir, limit))
+        with_author_context(job, limits, None, |c| build_fitted(c, "", dir, limit))
     }
 
     fn note(id: &str, kind: &str, text: &str) -> Value {
@@ -498,6 +550,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut v = example("history-new-session");
         v["binding"]["runtime"] = json!("agy");
+        v["mode"] = json!("normal");
+        let comment =
+            json!({"id": 7, "author": "alex", "at": "2026-12-19T10:00:00Z", "body": "a note"});
+        v["thread"]["text"]["comments"] = json!([comment]);
         let job = Job::parse(&v).unwrap();
         let limits = Limits::default();
         let expected = render_full(&job, &limits);
@@ -507,6 +563,36 @@ mod tests {
         };
         let fitted = fit_author(&job, &limits, dir.path(), limit).unwrap();
         assert_eq!(fitted.prompt, expected);
+        // Independently assemble the exact pre-change context block to verify ordering and bytes.
+        let mut issue_text = v["thread"]["text"].clone();
+        issue_text.as_object_mut().unwrap().remove("comments");
+        issue_text.as_object_mut().unwrap().remove("reviews");
+        let hist = &v["history"][0];
+        let handoff = &v["handoff"]["record"];
+        let item = &job.items()[0];
+        let env = &item.note["env"];
+        let mut body = item.note["body"].clone();
+        let text = body["text"].as_str().unwrap().to_owned();
+        body.as_object_mut().unwrap().remove("text");
+        let mut expected_tail = format!(
+            "State mode is normal.\n\
+             Task thread. {OTHERS}\n{issue_text}\n\
+             Comments on the task. {OTHERS}\n\
+             Those on its pull request are among them and are not marked.\n\
+             {comment}\n\
+             Earlier note\n{hist}\n\
+             Handoff\n{handoff}\n\
+             --- Note 1 of 1 (seq {}, delivery {}) ---\n{env}\n{text}\n",
+            item.seq, item.delivery
+        );
+        if body != json!({}) {
+            expected_tail.push_str(&format!("{body}\n"));
+        }
+        assert!(
+            fitted.prompt.ends_with(&expected_tail),
+            "expected pre-change context tail:\n{expected_tail}\nactual:\n{}",
+            fitted.prompt
+        );
         assert!(existing_history_dir(dir.path(), &job.seat).is_none());
         assert!(!dir.path().join("tmp").exists());
     }
@@ -742,6 +828,115 @@ mod tests {
         assert!(fitted.prompt.contains("KEEP-START"));
         assert!(fitted.prompt.contains("note-new-utf8"));
         assert!(!fitted.prompt.contains("note-old-utf8"));
+    }
+
+    #[test]
+    fn open_finding_over_comment_bytes_stays_whole_and_cut_open_finding_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::limits::HostFile::new();
+        let limits = host.roles("comment_bytes = 1024");
+        let mut v = example("history-new-session");
+        v["binding"]["runtime"] = json!("agy");
+        let big_open = format!("BIG-OPEN-{}", "x".repeat(2000));
+        v["thread"]["text"]["reviews"] = json!([{
+            "id": 3,
+            "pr": 40,
+            "head": "a".repeat(40),
+            "author": "rev",
+            "verdict": "changes-requested",
+            "body": "review summary",
+            "findings": [
+                {"id": 1, "author": "rev", "resolved": false, "body": big_open}
+            ]
+        }]);
+        let job = Job::parse(&v).unwrap();
+        let limit = PromptLimit::default_for("agy");
+        let fitted = fit_author(&job, &limits, dir.path(), limit).unwrap();
+        assert!(fitted.prompt.contains(&big_open));
+        assert!(fitted.given.contains_key("finding-1"));
+
+        // A cut or wire_cut open finding cannot satisfy the whole-finding guarantee.
+        for mark in [
+            ("cut", json!(300_000)),
+            ("wire_cut", json!({"original_bytes": 200_000})),
+        ] {
+            let mut cut_v = v.clone();
+            cut_v["thread"]["text"]["reviews"][0]["findings"][0][mark.0] = mark.1;
+            let job = Job::parse(&cut_v).unwrap();
+            let err = fit_author(&job, &limits, dir.path(), limit)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains("finding-1") && err.contains("cut"),
+                "{}: {err}",
+                mark.0
+            );
+        }
+        // A resolved finding with `cut` does not block launch.
+        v["thread"]["text"]["reviews"][0]["findings"][0]["resolved"] = json!(true);
+        v["thread"]["text"]["reviews"][0]["findings"][0]["cut"] = json!(300_000);
+        let job = Job::parse(&v).unwrap();
+        assert!(fit_author(&job, &limits, dir.path(), limit).is_ok());
+    }
+
+    #[test]
+    fn fresh_session_does_not_inherit_previous_sessions_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = example("history-new-session");
+        v["binding"]["runtime"] = json!("agy");
+        v["thread"]["text"]["comments"] = json!([
+            {"id": 1, "author": "a", "at": "2026-12-19T10:00:00Z", "body": "c".repeat(2000)}
+        ]);
+        let job = Job::parse(&v).unwrap();
+        let limits = Limits::default();
+        let full = render_full(&job, &limits);
+        // Tight enough to omit comment 1.
+        let limit = PromptLimit {
+            bytes: (full.len() - 1000) as u64,
+            chars: None,
+        };
+        let mut stale = Given::new();
+        stale.insert("1".into(), "stale-hash".into());
+        stale.insert("99".into(), "old-session-hash".into());
+        let fitted = with_author_context(&job, &limits, Some(&stale), |c| {
+            build_fitted(c, "", dir.path(), limit)
+        })
+        .unwrap();
+        assert!(!fitted.given.contains_key("1"));
+        assert!(!fitted.given.contains_key("99"));
+    }
+
+    #[test]
+    fn compact_notice_allows_tight_prompt_after_dropping_short_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = example("history-new-session");
+        v["binding"]["runtime"] = json!("agy");
+        v["history"] = json!([]);
+        let job_without_comment = Job::parse(&v).unwrap();
+        let limits = Limits::default();
+        let mandatory_len = render_full(&job_without_comment, &limits).len();
+
+        v["thread"]["text"]["comments"] = json!([
+            {"id": 1, "author": "a", "at": "2026-12-19T10:00:00Z", "body": "short"}
+        ]);
+        let job = Job::parse(&v).unwrap();
+        let full_len = render_full(&job, &limits).len();
+        // Limit is smaller than full_len, and only 80 bytes above mandatory_len —
+        // too tight for the ~360-byte detailed omission notice, but enough for the compact one.
+        let limit = PromptLimit {
+            bytes: (mandatory_len + 80) as u64,
+            chars: None,
+        };
+        assert!(limit.bytes < full_len as u64);
+        let fitted = fit_author(&job, &limits, dir.path(), limit).unwrap();
+        assert!(fitted.prompt.len() as u64 <= limit.bytes);
+        assert!(
+            fitted.prompt.contains("1 comment omitted (prompt limit)"),
+            "{}",
+            fitted.prompt
+        );
+        assert!(!fitted.given.contains_key("1"));
     }
 
     #[test]
