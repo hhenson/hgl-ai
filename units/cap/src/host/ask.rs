@@ -2,12 +2,18 @@
 
 use std::cell::Cell;
 use std::io;
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::entry::{Entry, INSIDE, entries, next};
-use super::memory::meminfo;
-use super::names::{Bind, Name, Names, PREFIX, parse_sockets, sockets};
+use super::memory::{available, host_ram};
+use super::names::{Files, Name, Names};
+#[cfg(target_os = "linux")]
+use super::names::{PREFIX, Sockets, parse_sockets};
 use super::room::{Settings, Wait, room, sum, tenths, within_total};
+#[cfg(target_os = "linux")]
 use super::settings::host_settings;
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
@@ -57,10 +63,11 @@ pub(crate) enum PreviewNested {
 }
 
 /// Inspect whether this process is nested in a live outer cap without acquiring `gate`
-/// or binding any abstract socket.
-pub(crate) fn preview_nested(
+/// or binding any name.
+fn preview_nested_with(
     share: Option<&str>,
     slice: Option<&str>,
+    list: impl FnOnce() -> io::Result<Vec<String>>,
 ) -> io::Result<PreviewNested> {
     let Some(share) = share else {
         return Ok(PreviewNested::Outside);
@@ -73,14 +80,11 @@ pub(crate) fn preview_nested(
         return Ok(PreviewNested::Outside);
     };
     if !sliced {
-        let table = std::fs::read("/proc/net/unix")?;
-        return Ok(
-            if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
-                PreviewNested::Loose
-            } else {
-                PreviewNested::Outside
-            },
-        );
+        return Ok(if entries(list()?)?.contains(&outer) {
+            PreviewNested::Loose
+        } else {
+            PreviewNested::Outside
+        });
     }
     let level = cap_level(&outer.id());
     let within = slice
@@ -89,14 +93,36 @@ pub(crate) fn preview_nested(
     if !within {
         return Ok(PreviewNested::Outside);
     }
-    let table = std::fs::read("/proc/net/unix")?;
-    Ok(
-        if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
-            PreviewNested::Inside
-        } else {
-            PreviewNested::Outside
-        },
-    )
+    Ok(if entries(list()?)?.contains(&outer) {
+        PreviewNested::Inside
+    } else {
+        PreviewNested::Outside
+    })
+}
+
+/// Inspect whether this process is nested in a live outer cap without acquiring `gate`
+/// or binding any abstract socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn preview_nested(
+    share: Option<&str>,
+    slice: Option<&str>,
+) -> io::Result<PreviewNested> {
+    preview_nested_with(share, slice, || {
+        let table = std::fs::read("/proc/net/unix")?;
+        Ok(parse_sockets(&table, PREFIX))
+    })
+}
+
+/// Inspect whether this process is nested in a live outer cap in lock-file directory `dir`
+/// without acquiring `gate`, binding any name, or modifying stale files.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn preview_nested_in(
+    dir: &Path,
+    share: Option<&str>,
+    slice: Option<&str>,
+) -> io::Result<PreviewNested> {
+    let files = Files::new(dir);
+    preview_nested_with(share, slice, || files.list_readonly())
 }
 
 /// Says that a cap waits, again after each [`Settings::report_every`], and when it ends.
@@ -158,15 +184,14 @@ type Read = dyn Fn() -> Option<Settings>;
 
 /// The host's memory, and the caps that share it.
 pub struct Host {
-    /// `MemTotal`, in bytes.
+    /// Physical memory installed on the host, in bytes.
     pub(super) ram: u64,
     pub(super) read: Box<Read>,
     /// The settings in force: the last good ones read.
     pub(super) settings: Cell<Settings>,
-    /// `MemAvailable`, in bytes.
+    /// Available memory on the host, in bytes.
     pub(super) available: Box<dyn Fn() -> io::Result<u64>>,
-    pub(super) bind: Box<Bind>,
-    pub(super) names: Box<Names>,
+    pub(super) names: Box<dyn Names>,
     /// Milliseconds since boot, the same for every process.
     pub(super) now: Box<dyn Fn() -> u64>,
     pub(super) pause: Box<dyn Fn(Duration)>,
@@ -175,20 +200,43 @@ pub struct Host {
 }
 
 impl Host {
-    /// This host. A waiting cap calls `read` again before each check, so a change needs no
-    /// restart; while it gives `None` the last settings hold, at first `default`.
+    /// This host (Linux abstract sockets). A waiting cap calls `read` again before each
+    /// check, so a change needs no restart; while it gives `None` the last settings hold,
+    /// at first `default`.
+    #[cfg(target_os = "linux")]
     pub fn native(
         default: Settings,
         read: impl Fn() -> Option<Settings> + 'static,
     ) -> io::Result<Host> {
-        let (bind, names) = sockets(PREFIX);
+        Self::with_names(Box::new(Sockets::new(PREFIX)), default, read)
+    }
+
+    /// This host, with share names held as lock files in `dir`.
+    pub fn native_in(
+        dir: PathBuf,
+        default: Settings,
+        read: impl Fn() -> Option<Settings> + 'static,
+    ) -> io::Result<Host> {
+        if !std::fs::metadata(&dir)?.is_dir() {
+            return Err(io::Error::other(format!(
+                "cap.shares_dir is not a directory: {}",
+                dir.display()
+            )));
+        }
+        Self::with_names(Box::new(Files::new(dir)), default, read)
+    }
+
+    fn with_names(
+        names: Box<dyn Names>,
+        default: Settings,
+        read: impl Fn() -> Option<Settings> + 'static,
+    ) -> io::Result<Host> {
         Ok(Host {
-            bind,
             names,
-            ram: meminfo("MemTotal:")?,
+            ram: host_ram()?,
             settings: Cell::new(read().unwrap_or(default)),
             read: Box::new(read),
-            available: Box::new(|| meminfo("MemAvailable:")),
+            available: Box::new(available),
             now: Box::new(since_boot),
             pause: Box::new(pause),
             stopped: Box::new(crate::signalled),
@@ -197,12 +245,22 @@ impl Host {
 
     /// A host with memory enough and caps of its own, for a process test. It checks again
     /// without a pause.
-    #[cfg(any(test, feature = "integration"))]
+    #[cfg(all(target_os = "linux", any(test, feature = "integration")))]
     #[doc(hidden)]
     pub fn scripted(space: &str, settings: Settings) -> Host {
-        let (bind, names) = sockets(&format!("{space}/"));
+        Self::scripted_names(Box::new(Sockets::new(format!("{space}/"))), settings)
+    }
+
+    /// A host with memory enough and lock-file shares in `dir`, for a process test.
+    #[cfg(any(test, feature = "integration"))]
+    #[doc(hidden)]
+    pub fn scripted_in(dir: PathBuf, settings: Settings) -> Host {
+        Self::scripted_names(Box::new(Files::new(dir)), settings)
+    }
+
+    #[cfg(any(test, feature = "integration"))]
+    fn scripted_names(names: Box<dyn Names>, settings: Settings) -> Host {
         Host {
-            bind,
             names,
             ram: u64::MAX,
             settings: Cell::new(settings),
@@ -264,7 +322,7 @@ impl Host {
         let nested = if self.entries()?.contains(&outer) {
             let name = format!("{INSIDE}{name}/{}/{}", std::process::id(), next());
             Nested::Inside(Inside {
-                _name: (self.bind)(&name)?,
+                _name: self.names.bind(&name)?,
             })
         } else {
             Nested::Outside
@@ -303,7 +361,7 @@ impl Host {
 
     /// The right to check and take shares; `None` while another has it.
     pub(super) fn gate(&self) -> io::Result<Option<Name>> {
-        match (self.bind)("gate") {
+        match self.names.bind("gate") {
             Ok(gate) => Ok(Some(gate)),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => Ok(None),
             Err(e) => Err(e),
@@ -371,7 +429,7 @@ impl Host {
                 )));
             }
             if patient && queued.is_none() {
-                queued = Some((self.bind)(&entry.name())?);
+                queued = Some(self.names.bind(&entry.name())?);
             }
             if waiting.due(now, busy, settings.report_every) {
                 waiting.say(now, &self.explain(&entry, &why, now), &settings);
@@ -450,7 +508,7 @@ impl Host {
 
     pub(super) fn hold(&self, entry: Entry) -> io::Result<Share> {
         Ok(Share {
-            _name: (self.bind)(&entry.name())?,
+            _name: self.names.bind(&entry.name())?,
             slice_wait: self.settings.get().slice_wait,
             entry,
         })
@@ -459,7 +517,7 @@ impl Host {
     /// Every live cap of the host, waiting or running. A running one is live as long as
     /// a cap inside it is, and counts once.
     pub(super) fn entries(&self) -> io::Result<Vec<Entry>> {
-        entries((self.names)()?)
+        entries(self.names.list()?)
     }
 }
 
@@ -467,6 +525,7 @@ impl Host {
 /// has a share of the host. Its cgroup tells, as nothing in a sandbox can leave that one,
 /// whatever became of the environment. A memory limit alone does not count: nobody has
 /// counted it for the host.
+#[cfg(target_os = "linux")]
 pub fn in_sandbox() -> io::Result<()> {
     let group = crate::cgroup_of("self").unwrap_or_default();
     let table = std::fs::read("/proc/net/unix")?;
@@ -478,7 +537,23 @@ pub fn in_sandbox() -> io::Result<()> {
     ))
 }
 
+/// Whether a Seatbelt-confined macOS cap has a live outer cap share in `SHARE_ENV`.
+#[cfg(any(target_os = "macos", test))]
+pub fn in_sandbox_share(share: Option<&str>) -> io::Result<()> {
+    let valid = share
+        .map(|s| s.strip_suffix(SLICED).unwrap_or(s))
+        .and_then(Entry::parse)
+        .is_some_and(|e| e.running);
+    if valid {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "in this sandbox a cap can take no share of the host, and it has no outer cap share around it",
+    ))
+}
+
 /// Whether the cgroup path `group` is in the slice of one of the `running` caps.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn held(group: &str, running: &[Entry]) -> bool {
     let slices = group
         .split('/')
@@ -491,6 +566,7 @@ pub(super) fn held(group: &str, running: &[Entry]) -> bool {
 
 /// For the slice of a cap without a share: an id as [`Entry::id`] makes it, and
 /// [`Settings::slice_wait`].
+#[cfg(target_os = "linux")]
 pub(crate) fn unshared() -> (String, Duration) {
     let file = hgl_ai_kit::settings::default_path().ok();
     let (default, read) = host_settings(file);
@@ -511,11 +587,7 @@ fn pause(time: Duration) {
 }
 
 fn since_boot() -> u64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: CLOCK_MONOTONIC is supported and `t` is writable.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
-    t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+    hgl_ai_kit::clock::host_monotonic()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }

@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use super::ask::{BUSY, held};
 use super::entry::Entry;
-use super::memory::parse_meminfo;
-use super::names::parse_sockets;
+use super::names::{Files, Name, Names, decode_stem, encode_file, parse_sockets};
 use super::room::{Wait, tenths};
 use super::*;
 use crate::{Admitted, SLICED, cap_level};
@@ -24,18 +23,59 @@ const SETTINGS: Settings = Settings {
     slice_wait: Duration::from_secs(1),
 };
 
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Memory,
+    Files,
+}
+
+const BACKENDS: [Kind; 2] = [Kind::Memory, Kind::Files];
+
+enum Backend {
+    Memory(Rc<RefCell<HashSet<String>>>),
+    Files(Rc<tempfile::TempDir>),
+}
+
+impl Backend {
+    fn names(&self) -> Box<dyn Names> {
+        match self {
+            Backend::Memory(set) => Box::new(Memory(set.clone())),
+            Backend::Files(dir) => Box::new(Files::new(dir.path())),
+        }
+    }
+}
+
+struct Memory(Rc<RefCell<HashSet<String>>>);
+
+impl Names for Memory {
+    fn bind(&self, name: &str) -> io::Result<Name> {
+        if !self.0.borrow_mut().insert(name.into()) {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        Ok(Box::new(Taken(self.0.clone(), name.into())))
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        Ok(self.0.borrow().iter().cloned().collect())
+    }
+}
+
 /// Hosts of one test share its memory, clock and names.
 struct Lab {
-    names: Rc<RefCell<HashSet<String>>>,
+    backend: Backend,
     available: Rc<Cell<u64>>,
     settings: Rc<Cell<Option<Settings>>>,
     now: Rc<Cell<u64>>,
 }
 
 impl Lab {
-    fn new() -> Lab {
+    fn new(kind: Kind) -> Lab {
+        let backend = match kind {
+            Kind::Memory => Backend::Memory(Rc::default()),
+            Kind::Files => Backend::Files(Rc::new(tempfile::tempdir().unwrap())),
+        };
         Lab {
-            names: Rc::default(),
+            backend,
             available: Rc::new(Cell::new(90 * G)),
             settings: Rc::default(),
             now: Rc::new(Cell::new(1_000_000)),
@@ -46,16 +86,9 @@ impl Lab {
     fn host(&self, pause: impl Fn(u32) + 'static) -> Host {
         let (available, now) = (self.available.clone(), self.now.clone());
         let (settings, clock) = (self.settings.clone(), self.now.clone());
-        let (taken, listed) = (self.names.clone(), self.names.clone());
         let pauses = Cell::new(0);
         Host {
-            bind: Box::new(move |name| {
-                if !taken.borrow_mut().insert(name.into()) {
-                    return Err(io::ErrorKind::AddrInUse.into());
-                }
-                Ok(Box::new(Taken(taken.clone(), name.into())))
-            }),
-            names: Box::new(move || Ok(listed.borrow().iter().cloned().collect())),
+            names: self.backend.names(),
             ram: 100 * G,
             settings: Cell::new(SETTINGS),
             read: Box::new(move || settings.get()),
@@ -111,112 +144,122 @@ fn silent(line: String) {
 
 #[test]
 fn a_cap_that_does_not_fit_beside_another_waits_until_it_ends() {
-    let lab = Lab::new();
-    // 70 for all caps: 40 and 40 do not fit together.
-    let first = lab.never().admit(40 * G, silent).unwrap();
-    let first = RefCell::new(Some(first));
-    let limits = "[cap: recheck 2s, report_every 1m, block_for 5m]";
-    let host = lab.host(move |n| {
-        if n == 40 {
-            drop(first.borrow_mut().take().expect("still running"));
-        }
-        assert!(n <= 40, "waits though the first cap ended");
-    });
-    let mut said = Vec::new();
-    let second = host.admit(40 * G, |l| said.push(l)).unwrap();
-    assert_eq!(second.entry.bytes, 40 * G);
-    let me = std::process::id();
-    assert_eq!(
-        said,
-        [
-            format!(
-                "waiting for memory for 0s: this cap needs 40G and 1 running cap(s) have 40G of 70G (cap.total_gib): 40G pid {me} {limits}"
-            ),
-            format!(
-                "waiting for memory for 1m: this cap needs 40G and 1 running cap(s) have 40G of 70G (cap.total_gib): 40G pid {me} {limits}"
-            ),
-            "the host has room; waited 80s, which --time does not count".into(),
-        ]
-    );
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        // 70 for all caps: 40 and 40 do not fit together.
+        let first = lab.never().admit(40 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let limits = "[cap: recheck 2s, report_every 1m, block_for 5m]";
+        let host = lab.host(move |n| {
+            if n == 40 {
+                drop(first.borrow_mut().take().expect("still running"));
+            }
+            assert!(n <= 40, "waits though the first cap ended");
+        });
+        let mut said = Vec::new();
+        let second = host.admit(40 * G, |l| said.push(l)).unwrap();
+        assert_eq!(second.entry.bytes, 40 * G);
+        let me = std::process::id();
+        assert_eq!(
+            said,
+            [
+                format!(
+                    "waiting for memory for 0s: this cap needs 40G and 1 running cap(s) have 40G of 70G (cap.total_gib): 40G pid {me} {limits}"
+                ),
+                format!(
+                    "waiting for memory for 1m: this cap needs 40G and 1 running cap(s) have 40G of 70G (cap.total_gib): 40G pid {me} {limits}"
+                ),
+                "the host has room; waited 80s, which --time does not count".into(),
+            ]
+        );
+    }
 }
 
 #[test]
 fn caps_that_fit_together_run_together() {
-    let lab = Lab::new();
-    let _first = lab.never().admit(40 * G, silent).unwrap();
-    let _second = lab.never().admit(30 * G, silent).unwrap();
-    assert_eq!(lab.never().entries().unwrap().len(), 2);
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let _first = lab.never().admit(40 * G, silent).unwrap();
+        let _second = lab.never().admit(30 * G, silent).unwrap();
+        assert_eq!(lab.never().entries().unwrap().len(), 2);
+    }
 }
 
 #[test]
 fn caps_count_at_their_share_of_the_total() {
-    let lab = Lab::new();
-    let half = Settings {
-        count_percent: 50,
-        ..SETTINGS
-    };
-    let host = || {
-        let host = lab.never();
-        host.settings.set(half);
-        host
-    };
-    // 60 + 50 + 30 of 70, each at half: exactly full. The size itself stays the limit.
-    let first = host().admit(60 * G, silent).unwrap();
-    assert_eq!(first.entry.bytes, 60 * G);
-    let _second = host().admit(50 * G, silent).unwrap();
-    let _third = host().admit(30 * G, silent).unwrap();
-    let said = host().admit_now(2 * G, silent).unwrap_err().to_string();
-    assert!(
-        said.contains("have 70G of 70G (cap.total_gib, each counted at 50% cap.count_percent)"),
-        "{said}"
-    );
-    // One that reads 100 counts the same caps whole.
-    assert!(lab.never().admit_now(G, silent).is_err());
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let half = Settings {
+            count_percent: 50,
+            ..SETTINGS
+        };
+        let host = || {
+            let host = lab.never();
+            host.settings.set(half);
+            host
+        };
+        // 60 + 50 + 30 of 70, each at half: exactly full. The size itself stays the limit.
+        let first = host().admit(60 * G, silent).unwrap();
+        assert_eq!(first.entry.bytes, 60 * G);
+        let _second = host().admit(50 * G, silent).unwrap();
+        let _third = host().admit(30 * G, silent).unwrap();
+        let said = host().admit_now(2 * G, silent).unwrap_err().to_string();
+        assert!(
+            said.contains("have 70G of 70G (cap.total_gib, each counted at 50% cap.count_percent)"),
+            "{said}"
+        );
+        // One that reads 100 counts the same caps whole.
+        assert!(lab.never().admit_now(G, silent).is_err());
+    }
 }
 
 #[test]
 fn a_cap_starts_with_the_reserve_and_a_quarter_of_its_size_available() {
-    let lab = Lab::new();
-    lab.available.set(30 * G - 1);
-    let available = lab.available.clone();
-    let host = lab.host(move |n| {
-        assert_eq!(n, 1);
-        available.set(30 * G);
-    });
-    let mut said = Vec::new();
-    let _first = host.admit(40 * G, |l| said.push(l)).unwrap();
-    assert!(
-        said[0].contains("a cap of 40G needs 30G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 29.9G"),
-        "{said:?}"
-    );
-    // What the first may still take is not held back.
-    let _second = lab.never().admit(30 * G, silent).unwrap();
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        lab.available.set(30 * G - 1);
+        let available = lab.available.clone();
+        let host = lab.host(move |n| {
+            assert_eq!(n, 1);
+            available.set(30 * G);
+        });
+        let mut said = Vec::new();
+        let _first = host.admit(40 * G, |l| said.push(l)).unwrap();
+        assert!(
+            said[0].contains("a cap of 40G needs 30G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 29.9G"),
+            "{said:?}"
+        );
+        // What the first may still take is not held back.
+        let _second = lab.never().admit(30 * G, silent).unwrap();
+    }
 }
 
 #[test]
 fn a_shortfall_shows_in_the_message_and_a_part_of_a_byte_counts() {
-    let lab = Lab::new();
-    let refused = |bytes, available| {
-        lab.available.set(available);
-        let refused = lab.never().admit_now(bytes, silent);
-        refused.unwrap_err().to_string()
-    };
-    let said = refused(40 * G, 59 * G / 2);
-    assert!(
-        said.starts_with("a cap of 40G needs 30G available ")
-            && said.contains(" and the host has 29.5G;"),
-        "{said}"
-    );
-    // A quarter of this is 10 GiB and a quarter of a byte.
-    assert_eq!(SETTINGS.needs(40 * G + 1), 30 * G + 1);
-    let said = refused(40 * G + 1, 30 * G);
-    assert!(
-        said.starts_with("a cap of 40.1G needs 30.1G available ")
-            && said.contains(" and the host has 30G;"),
-        "{said}"
-    );
-    lab.available.set(30 * G + 1);
-    lab.never().admit(40 * G + 1, silent).unwrap();
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let refused = |bytes, available| {
+            lab.available.set(available);
+            let refused = lab.never().admit_now(bytes, silent);
+            refused.unwrap_err().to_string()
+        };
+        let said = refused(40 * G, 59 * G / 2);
+        assert!(
+            said.starts_with("a cap of 40G needs 30G available ")
+                && said.contains(" and the host has 29.5G;"),
+            "{said}"
+        );
+        // A quarter of this is 10 GiB and a quarter of a byte.
+        assert_eq!(SETTINGS.needs(40 * G + 1), 30 * G + 1);
+        let said = refused(40 * G + 1, 30 * G);
+        assert!(
+            said.starts_with("a cap of 40.1G needs 30.1G available ")
+                && said.contains(" and the host has 30G;"),
+            "{said}"
+        );
+        lab.available.set(30 * G + 1);
+        lab.never().admit(40 * G + 1, silent).unwrap();
+    }
     assert_eq!(tenths(1023, true), "1023");
     assert_eq!(tenths(G - 1, false), "1023.9M");
     assert_eq!(tenths(G - 1, true), "1024M");
@@ -225,29 +268,31 @@ fn a_shortfall_shows_in_the_message_and_a_part_of_a_byte_counts() {
 
 #[test]
 fn a_waiting_cap_reports_on_time_when_checks_are_further_apart() {
-    let lab = Lab::new();
-    let first = lab.never().admit(70 * G, silent).unwrap();
-    let first = RefCell::new(Some(first));
-    let host = lab.host(move |n| {
-        assert!(n <= 3);
-        if n == 3 {
-            first.borrow_mut().take();
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let first = lab.never().admit(70 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let host = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                first.borrow_mut().take();
+            }
+        });
+        host.settings.set(Settings {
+            recheck: Duration::from_secs(300),
+            ..SETTINGS
+        });
+        let mut said = Vec::new();
+        host.admit(10 * G, |line| said.push(line)).unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        for (line, waited) in said.iter().zip(["0s", "1m", "2m"]) {
+            assert!(
+                line.starts_with(&format!("waiting for memory for {waited}: ")),
+                "{said:?}"
+            );
         }
-    });
-    host.settings.set(Settings {
-        recheck: Duration::from_secs(300),
-        ..SETTINGS
-    });
-    let mut said = Vec::new();
-    host.admit(10 * G, |line| said.push(line)).unwrap();
-    assert_eq!(said.len(), 4, "{said:?}");
-    for (line, waited) in said.iter().zip(["0s", "1m", "2m"]) {
-        assert!(
-            line.starts_with(&format!("waiting for memory for {waited}: ")),
-            "{said:?}"
-        );
+        assert!(said[3].contains("; waited 3m, "), "{said:?}");
     }
-    assert!(said[3].contains("; waited 3m, "), "{said:?}");
 }
 
 #[test]
@@ -271,223 +316,240 @@ fn a_cap_looks_again_by_its_place_in_the_line() {
 
 #[test]
 fn a_slow_reader_does_not_put_off_the_next_report() {
-    let lab = Lab::new();
-    let first = lab.never().admit(70 * G, silent).unwrap();
-    let first = RefCell::new(Some(first));
-    let host = lab.host(move |n| {
-        assert!(n <= 3);
-        if n == 3 {
-            first.borrow_mut().take();
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let first = lab.never().admit(70 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let host = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                first.borrow_mut().take();
+            }
+        });
+        host.settings.set(Settings {
+            recheck: Duration::from_secs(300),
+            ..SETTINGS
+        });
+        // Seconds until each line is read: less than `report_every`, then more.
+        let mut slow = [30, 90].into_iter();
+        let mut said = Vec::new();
+        host.admit(10 * G, |line| {
+            lab.now.set(lab.now.get() + slow.next().unwrap_or(0) * 1000);
+            said.push(line);
+        })
+        .unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        // The third is overdue when the second is read, and comes at once.
+        for (line, waited) in said.iter().zip(["0s", "1m", "150s"]) {
+            assert!(
+                line.starts_with(&format!("waiting for memory for {waited}: ")),
+                "{said:?}"
+            );
         }
-    });
-    host.settings.set(Settings {
-        recheck: Duration::from_secs(300),
-        ..SETTINGS
-    });
-    // Seconds until each line is read: less than `report_every`, then more.
-    let mut slow = [30, 90].into_iter();
-    let mut said = Vec::new();
-    host.admit(10 * G, |line| {
-        lab.now.set(lab.now.get() + slow.next().unwrap_or(0) * 1000);
-        said.push(line);
-    })
-    .unwrap();
-    assert_eq!(said.len(), 4, "{said:?}");
-    // The third is overdue when the second is read, and comes at once.
-    for (line, waited) in said.iter().zip(["0s", "1m", "150s"]) {
-        assert!(
-            line.starts_with(&format!("waiting for memory for {waited}: ")),
-            "{said:?}"
-        );
+        assert!(said[3].contains("; waited 210s, "), "{said:?}");
     }
-    assert!(said[3].contains("; waited 210s, "), "{said:?}");
 }
 
 #[test]
 fn an_admitted_cap_leaves_the_queue_before_it_says_so() {
-    let lab = Lab::new();
-    let first = lab.never().admit(70 * G, silent).unwrap();
-    let first = RefCell::new(Some(first));
-    let host = lab.host(move |n| {
-        assert_eq!(n, 1);
-        first.borrow_mut().take();
-    });
-    let mut later = None;
-    let _second = host
-        .admit(10 * G, |line| {
-            if line.starts_with("the host has room") {
-                let entries = lab.never().entries().unwrap();
-                assert!(entries.iter().all(|e| e.running), "{entries:?}");
-                // The clock stands still, so the later one asks after the second.
-                lab.now.set(lab.now.get() + 1);
-                later = Some(lab.never().admit(10 * G, silent).unwrap());
-            }
-        })
-        .unwrap();
-    assert!(later.is_some());
-    assert_eq!(lab.never().entries().unwrap().len(), 2);
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let first = lab.never().admit(70 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let host = lab.host(move |n| {
+            assert_eq!(n, 1);
+            first.borrow_mut().take();
+        });
+        let mut later = None;
+        let _second = host
+            .admit(10 * G, |line| {
+                if line.starts_with("the host has room") {
+                    let entries = lab.never().entries().unwrap();
+                    assert!(entries.iter().all(|e| e.running), "{entries:?}");
+                    // The clock stands still, so the later one asks after the second.
+                    lab.now.set(lab.now.get() + 1);
+                    later = Some(lab.never().admit(10 * G, silent).unwrap());
+                }
+            })
+            .unwrap();
+        assert!(later.is_some());
+        assert_eq!(lab.never().entries().unwrap().len(), 2);
+    }
 }
 
 #[test]
 fn a_waiting_cap_takes_up_changed_settings() {
-    let lab = Lab::new();
-    let settings = lab.settings.clone();
-    let changed = Settings {
-        total: 80 * G,
-        recheck: Duration::from_secs(7),
-        report_every: Duration::from_secs(14),
-        ..SETTINGS
-    };
-    let first = lab.never().admit(40 * G, silent).unwrap();
-    let first = RefCell::new(Some(first));
-    // Unreadable, then changed, then unreadable again: the last good ones hold.
-    let host = lab.host(move |n| match n {
-        3 => settings.set(Some(changed)),
-        4 => settings.set(None),
-        8 => drop(first.borrow_mut().take()),
-        _ => assert!(n < 8),
-    });
-    let mut said = Vec::new();
-    let _second = host.admit(50 * G, |line| said.push(line)).unwrap();
-    assert_eq!(said.len(), 4, "{said:?}");
-    assert!(said[0].contains("of 70G (cap.total_gib)"), "{said:?}");
-    assert!(said[0].contains("recheck 2s"), "{said:?}");
-    for (line, waited) in said[1..3].iter().zip(["14s", "28s"]) {
-        assert!(line.contains(&format!("for {waited}: ")), "{said:?}");
-        assert!(line.contains("of 80G (cap.total_gib)"), "{said:?}");
-        assert!(line.contains("recheck 7s, report_every 14s"), "{said:?}");
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let settings = lab.settings.clone();
+        let changed = Settings {
+            total: 80 * G,
+            recheck: Duration::from_secs(7),
+            report_every: Duration::from_secs(14),
+            ..SETTINGS
+        };
+        let first = lab.never().admit(40 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        // Unreadable, then changed, then unreadable again: the last good ones hold.
+        let host = lab.host(move |n| match n {
+            3 => settings.set(Some(changed)),
+            4 => settings.set(None),
+            8 => drop(first.borrow_mut().take()),
+            _ => assert!(n < 8),
+        });
+        let mut said = Vec::new();
+        let _second = host.admit(50 * G, |line| said.push(line)).unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert!(said[0].contains("of 70G (cap.total_gib)"), "{said:?}");
+        assert!(said[0].contains("recheck 2s"), "{said:?}");
+        for (line, waited) in said[1..3].iter().zip(["14s", "28s"]) {
+            assert!(line.contains(&format!("for {waited}: ")), "{said:?}");
+            assert!(line.contains("of 80G (cap.total_gib)"), "{said:?}");
+            assert!(line.contains("recheck 7s, report_every 14s"), "{said:?}");
+        }
     }
 }
 
 #[test]
 fn settings_changed_while_another_cap_is_checked_hold_at_the_next_check() {
-    for nested in [false, true] {
-        let lab = Lab::new();
-        let _running = lab.never().admit(30 * G, silent).unwrap();
-        let outer = lab.never().admit(G, silent).unwrap();
-        let (share, slice) = names(&outer);
-        let held = RefCell::new(Some((outer, lab.never().gate().unwrap())));
-        let settings = lab.settings.clone();
-        let host = lab.host(move |n| match n {
-            2 => settings.set(Some(Settings {
-                total: 60 * G,
-                ..SETTINGS
-            })),
-            3 => settings.set(None),
-            4 => drop(held.borrow_mut().take()),
-            _ => assert!(n < 4),
-        });
-        if nested {
-            let joined = host.join(Some(&share), Some(&slice), silent).unwrap();
-            assert!(matches!(joined, Nested::Outside));
+    for kind in BACKENDS {
+        for nested in [false, true] {
+            let lab = Lab::new(kind);
+            let _running = lab.never().admit(30 * G, silent).unwrap();
+            let outer = lab.never().admit(G, silent).unwrap();
+            let (share, slice) = names(&outer);
+            let held = RefCell::new(Some((outer, lab.never().gate().unwrap())));
+            let settings = lab.settings.clone();
+            let host = lab.host(move |n| match n {
+                2 => settings.set(Some(Settings {
+                    total: 60 * G,
+                    ..SETTINGS
+                })),
+                3 => settings.set(None),
+                4 => drop(held.borrow_mut().take()),
+                _ => assert!(n < 4),
+            });
+            if nested {
+                let joined = host.join(Some(&share), Some(&slice), silent).unwrap();
+                assert!(matches!(joined, Nested::Outside));
+            }
+            // 30 and 40 fit in the old total of 70.
+            let e = host.admit_now(40 * G, silent).unwrap_err().to_string();
+            assert!(e.contains("have 30G of 60G"), "{e}");
         }
-        // 30 and 40 fit in the old total of 70.
-        let e = host.admit_now(40 * G, silent).unwrap_err().to_string();
-        assert!(e.contains("have 30G of 60G"), "{e}");
     }
 }
 
 #[test]
 fn a_changed_total_can_refuse_a_waiting_cap() {
-    let lab = Lab::new();
-    let _first = lab.never().admit(40 * G, silent).unwrap();
-    lab.settings.set(Some(Settings {
-        total: 59 * G,
-        ..SETTINGS
-    }));
-    let e = lab.host(|n| assert_eq!(n, 1)).admit(60 * G, |_| ());
-    let e = e.unwrap_err().to_string();
-    assert!(e.contains("all caps together have 59G"), "{e}");
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let _first = lab.never().admit(40 * G, silent).unwrap();
+        lab.settings.set(Some(Settings {
+            total: 59 * G,
+            ..SETTINGS
+        }));
+        let e = lab.host(|n| assert_eq!(n, 1)).admit(60 * G, |_| ());
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("all caps together have 59G"), "{e}");
+    }
 }
 
 #[test]
 fn caps_inside_a_running_one_are_held_to_it_and_need_no_share() {
-    let lab = Lab::new();
-    let host = lab.never();
-    let outer = host.admit(60 * G, silent).unwrap();
-    let Admitted { share, id, .. } = outer.admitted();
-    let sliced = format!("{share}{SLICED}");
-    let slice = |level: &str| format!("app-hgl_ai_turn_x-{level}.slice");
-    let own = slice(&cap_level(&id));
-    let inside = |share: &str, slice: Option<&str>| host.join(Some(share), slice, silent).unwrap();
-    let inside = |share: &str, slice: Option<&str>| inside(share, slice).inside().is_some();
-    assert!(inside(&sliced, Some(&own)));
-    // A recorded command's slice inside it, too.
-    assert!(inside(
-        &sliced,
-        Some(&slice(&format!("{}-hgl_ai_rec_0", cap_level(&id))))
-    ));
-    // A turn started in the cap has a slice of its own, beside it.
-    assert!(!inside(&sliced, Some("app-hgl_ai_turn_y.slice")));
-    assert!(!inside(
-        &sliced,
-        Some(&slice(&format!("{}1", cap_level(&id))))
-    ));
-    assert!(!inside(&sliced, None));
-    assert!(!inside("nonsense", None));
-    let join = |share: Option<&str>| host.join(share, Some(&own), silent).unwrap();
-    assert!(matches!(join(None), Nested::Outside));
-    assert!(matches!(join(Some(&share)), Nested::Loose));
-    drop(outer);
-    assert!(matches!(join(Some(&sliced)), Nested::Outside));
-    assert!(matches!(join(Some(&share)), Nested::Outside));
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let host = lab.never();
+        let outer = host.admit(60 * G, silent).unwrap();
+        let Admitted { share, id, .. } = outer.admitted();
+        let sliced = format!("{share}{SLICED}");
+        let slice = |level: &str| format!("app-hgl_ai_turn_x-{level}.slice");
+        let own = slice(&cap_level(&id));
+        let inside =
+            |share: &str, slice: Option<&str>| host.join(Some(share), slice, silent).unwrap();
+        let inside = |share: &str, slice: Option<&str>| inside(share, slice).inside().is_some();
+        assert!(inside(&sliced, Some(&own)));
+        // A recorded command's slice inside it, too.
+        assert!(inside(
+            &sliced,
+            Some(&slice(&format!("{}-hgl_ai_rec_0", cap_level(&id))))
+        ));
+        // A turn started in the cap has a slice of its own, beside it.
+        assert!(!inside(&sliced, Some("app-hgl_ai_turn_y.slice")));
+        assert!(!inside(
+            &sliced,
+            Some(&slice(&format!("{}1", cap_level(&id))))
+        ));
+        assert!(!inside(&sliced, None));
+        assert!(!inside("nonsense", None));
+        let join = |share: Option<&str>| host.join(share, Some(&own), silent).unwrap();
+        assert!(matches!(join(None), Nested::Outside));
+        assert!(matches!(join(Some(&share)), Nested::Loose));
+        drop(outer);
+        assert!(matches!(join(Some(&sliced)), Nested::Outside));
+        assert!(matches!(join(Some(&share)), Nested::Outside));
+    }
 }
 
 #[test]
 fn caps_inside_one_without_a_slice_take_shares_of_their_own_or_are_refused() {
-    let lab = Lab::new();
-    let host = lab.never();
-    let outer = host.admit(20 * G, silent).unwrap();
-    let _first = host.admit_now(30 * G, silent).unwrap();
-    let refused = host.admit_now(30 * G, silent).unwrap_err().to_string();
-    assert!(
-        refused.starts_with("this cap needs 30G and 2 running cap(s) have 50G of 70G"),
-        "{refused}"
-    );
-    // It does not pass an older waiting cap either.
-    let waiter = lab.waiter(60, Duration::from_secs(120));
-    let refused = host.admit_now(20 * G, silent).unwrap_err().to_string();
-    assert!(
-        refused.contains("the 60G cap of pid 1 has waited 2m and goes first until 5m"),
-        "{refused}"
-    );
-    drop(waiter);
-    let _second = host.admit_now(20 * G, silent).unwrap();
-    // The two that outlive the outer cap both count.
-    drop(outer);
-    let sizes: u64 = host.entries().unwrap().iter().map(|e| e.bytes).sum();
-    assert_eq!(sizes, 50 * G);
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let host = lab.never();
+        let outer = host.admit(20 * G, silent).unwrap();
+        let _first = host.admit_now(30 * G, silent).unwrap();
+        let refused = host.admit_now(30 * G, silent).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("this cap needs 30G and 2 running cap(s) have 50G of 70G"),
+            "{refused}"
+        );
+        // It does not pass an older waiting cap either.
+        let waiter = lab.waiter(60, Duration::from_secs(120));
+        let refused = host.admit_now(20 * G, silent).unwrap_err().to_string();
+        assert!(
+            refused.contains("the 60G cap of pid 1 has waited 2m and goes first until 5m"),
+            "{refused}"
+        );
+        drop(waiter);
+        let _second = host.admit_now(20 * G, silent).unwrap();
+        // The two that outlive the outer cap both count.
+        drop(outer);
+        let sizes: u64 = host.entries().unwrap().iter().map(|e| e.bytes).sum();
+        assert_eq!(sizes, 50 * G);
+    }
 }
 
 #[test]
 fn a_share_lasts_until_the_last_cap_inside_ends() {
-    let lab = Lab::new();
-    let host = lab.never();
-    let outer = host.admit(60 * G, silent).unwrap();
-    let (share, slice) = names(&outer);
-    let join = || {
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let host = lab.never();
+        let outer = host.admit(60 * G, silent).unwrap();
+        let (share, slice) = names(&outer);
+        let join = || {
+            let nested = host.join(Some(&share), Some(&slice), silent).unwrap();
+            nested.inside().expect("still held")
+        };
+        let (first, second) = (join(), join());
+        // One share, however many hold it.
+        assert_eq!(host.entries().unwrap(), [outer.entry]);
+        drop(outer);
+        drop(first);
+        let third = join();
+        drop(second);
+        let third = RefCell::new(Some(third));
+        let waits = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                third.borrow_mut().take();
+            }
+        });
+        let mut said = 0;
+        let _next = waits.admit(60 * G, |_| said += 1).unwrap();
+        assert_eq!(said, 2);
         let nested = host.join(Some(&share), Some(&slice), silent).unwrap();
-        nested.inside().expect("still held")
-    };
-    let (first, second) = (join(), join());
-    // One share, however many hold it.
-    assert_eq!(host.entries().unwrap(), [outer.entry]);
-    drop(outer);
-    drop(first);
-    let third = join();
-    drop(second);
-    let third = RefCell::new(Some(third));
-    let waits = lab.host(move |n| {
-        assert!(n <= 3);
-        if n == 3 {
-            third.borrow_mut().take();
-        }
-    });
-    let mut said = 0;
-    let _next = waits.admit(60 * G, |_| said += 1).unwrap();
-    assert_eq!(said, 2);
-    let nested = host.join(Some(&share), Some(&slice), silent).unwrap();
-    assert!(matches!(nested, Nested::Outside));
+        assert!(matches!(nested, Nested::Outside));
+    }
 }
 
 /// The [`crate::SHARE_ENV`] and [`crate::SLICE_ENV`] inside a cap with a slice.
@@ -509,314 +571,337 @@ fn a_reused_pid_does_not_find_an_earlier_slice() {
 #[test]
 fn a_cap_inside_says_that_it_waits_for_a_check() {
     let polls = |time: Duration| (time.as_millis() / crate::POLL.as_millis()) as u32;
-    let run = |checked_for: Duration, now: bool| {
-        let lab = Lab::new();
-        let outer = lab.never().admit(60 * G, silent).unwrap();
-        let (share, slice) = names(&outer);
-        let gate = RefCell::new(lab.never().gate().unwrap());
-        let host = lab.host(move |n| {
-            assert!(n <= polls(checked_for));
-            if n == polls(checked_for) {
-                gate.borrow_mut().take();
+    for kind in BACKENDS {
+        let run = |checked_for: Duration, now: bool| {
+            let lab = Lab::new(kind);
+            let outer = lab.never().admit(60 * G, silent).unwrap();
+            let (share, slice) = names(&outer);
+            let gate = RefCell::new(lab.never().gate().unwrap());
+            let host = lab.host(move |n| {
+                assert!(n <= polls(checked_for));
+                if n == polls(checked_for) {
+                    gate.borrow_mut().take();
+                }
+            });
+            let mut said = Vec::new();
+            let say = |line: String| {
+                // Nobody waits for the reader of the last line.
+                let free = lab.never().gate().unwrap().is_some();
+                assert_eq!(free, !line.starts_with("waiting"), "{line}");
+                said.push(line);
+            };
+            if now {
+                host.admit_now(G, say).unwrap();
+            } else {
+                let nested = host.join(Some(&share), Some(&slice), say).unwrap();
+                assert!(nested.inside().is_some());
             }
-        });
-        let mut said = Vec::new();
-        let say = |line: String| {
-            // Nobody waits for the reader of the last line.
-            let free = lab.never().gate().unwrap().is_some();
-            assert_eq!(free, !line.starts_with("waiting"), "{line}");
-            said.push(line);
+            said
         };
-        if now {
-            host.admit_now(G, say).unwrap();
-        } else {
-            let nested = host.join(Some(&share), Some(&slice), say).unwrap();
-            assert!(nested.inside().is_some());
-        }
-        said
-    };
-    for now in [false, true] {
-        assert!(run(Duration::from_secs(59), now).is_empty());
-        let said = run(Duration::from_secs(130), now);
-        assert_eq!(said.len(), 3, "{said:?}");
-        for (line, waited) in said.iter().zip(["1m", "2m"]) {
-            assert!(
-                line.starts_with(&format!("waiting for memory for {waited}: ")),
-                "{said:?}"
+        for now in [false, true] {
+            assert!(run(Duration::from_secs(59), now).is_empty());
+            let said = run(Duration::from_secs(130), now);
+            assert_eq!(said.len(), 3, "{said:?}");
+            for (line, waited) in said.iter().zip(["1m", "2m"]) {
+                assert!(
+                    line.starts_with(&format!("waiting for memory for {waited}: ")),
+                    "{said:?}"
+                );
+                assert!(line.contains(BUSY), "{said:?}");
+            }
+            let how = if now {
+                "the host has room"
+            } else {
+                "joined the cap this one is in"
+            };
+            assert_eq!(
+                said[2],
+                format!("{how}; waited 130s, which --time does not count")
             );
-            assert!(line.contains(BUSY), "{said:?}");
         }
-        let how = if now {
-            "the host has room"
-        } else {
-            "joined the cap this one is in"
-        };
-        assert_eq!(
-            said[2],
-            format!("{how}; waited 130s, which --time does not count")
-        );
     }
 }
 
 #[test]
 fn a_cap_inside_says_so_when_the_outer_one_ended_meanwhile() {
-    let lab = Lab::new();
-    let outer = lab.never().admit(60 * G, silent).unwrap();
-    let (share, slice) = names(&outer);
-    let held = RefCell::new(Some((outer, lab.never().gate().unwrap())));
-    let polls = (90_000 / crate::POLL.as_millis()) as u32;
-    let host = lab.host(move |n| {
-        if n == polls {
-            held.borrow_mut().take();
-        }
-    });
-    let mut said = Vec::new();
-    let nested = host.join(Some(&share), Some(&slice), |line| said.push(line));
-    assert!(matches!(nested.unwrap(), Nested::Outside));
-    assert_eq!(
-        said[1..],
-        ["the cap this one was in has ended; waited 90s, which --time does not count"]
-    );
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let outer = lab.never().admit(60 * G, silent).unwrap();
+        let (share, slice) = names(&outer);
+        let held = RefCell::new(Some((outer, lab.never().gate().unwrap())));
+        let polls = (90_000 / crate::POLL.as_millis()) as u32;
+        let host = lab.host(move |n| {
+            if n == polls {
+                held.borrow_mut().take();
+            }
+        });
+        let mut said = Vec::new();
+        let nested = host.join(Some(&share), Some(&slice), |line| said.push(line));
+        assert!(matches!(nested.unwrap(), Nested::Outside));
+        assert_eq!(
+            said[1..],
+            ["the cap this one was in has ended; waited 90s, which --time does not count"]
+        );
+    }
 }
 
 #[test]
 fn a_waiting_cap_blocks_later_ones_for_the_time_set() {
-    let lab = Lab::new();
-    let small = Entry {
-        running: false,
-        bytes: G,
-        pid: 2,
-        n: 0,
-        since: lab.now.get(),
-    };
-    let blocked = |block_for, age| {
-        let _older = lab.waiter(60, age);
-        // One that asked later blocks nobody before it.
-        let _later = (lab.never().bind)(&Entry { pid: 3, ..small }.name()).unwrap();
-        let host = lab.never();
-        host.settings.set(Settings {
-            block_for,
-            ..SETTINGS
-        });
-        match host.check(small).unwrap() {
-            Ok(_) => false,
-            Err(Wait::Behind { first, ahead }) => first.bytes == 60 * G && ahead == 1,
-            Err(why) => panic!("{why:?}"),
-        }
-    };
-    let (minute, ms) = (Duration::from_secs(60), Duration::from_millis(1));
-    assert!(blocked(minute, minute - ms));
-    assert!(!blocked(minute, minute));
-    assert!(!blocked(Duration::ZERO, ms));
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let small = Entry {
+            running: false,
+            bytes: G,
+            pid: 2,
+            n: 0,
+            since: lab.now.get(),
+        };
+        let blocked = |block_for, age| {
+            let _older = lab.waiter(60, age);
+            // One that asked later blocks nobody before it.
+            let _later = lab
+                .never()
+                .names
+                .bind(&Entry { pid: 3, ..small }.name())
+                .unwrap();
+            let host = lab.never();
+            host.settings.set(Settings {
+                block_for,
+                ..SETTINGS
+            });
+            match host.check(small).unwrap() {
+                Ok(_) => false,
+                Err(Wait::Behind { first, ahead }) => first.bytes == 60 * G && ahead == 1,
+                Err(why) => panic!("{why:?}"),
+            }
+        };
+        let (minute, ms) = (Duration::from_secs(60), Duration::from_millis(1));
+        assert!(blocked(minute, minute - ms));
+        assert!(!blocked(minute, minute));
+        assert!(!blocked(Duration::ZERO, ms));
+    }
 }
 
 #[test]
 fn a_cap_with_room_checks_again_after_50_ms_per_cap_ahead_up_to_recheck() {
-    for (ahead, report_ms, expected_ms) in [
-        (1, 60_000, 50),
-        (3, 60_000, 150),
-        (19, 60_000, 950),
-        (41, 60_000, 2000),
-        (19, 100, 100),
-        (19, 10, 50),
-    ] {
-        let lab = Lab::new();
-        let start = lab.now.get();
-        let older = (1..=ahead)
-            .map(|age| lab.waiter(1, Duration::from_millis(age)))
-            .collect::<Vec<_>>();
-        let older = RefCell::new(older);
-        let host = lab.host(move |n| {
-            assert_eq!(n, 1);
-            older.borrow_mut().clear();
-        });
-        host.settings.set(Settings {
-            report_every: Duration::from_millis(report_ms),
-            ..SETTINGS
-        });
-        host.admit(G, |_| ()).unwrap();
-        assert_eq!(lab.now.get() - start, expected_ms);
+    for kind in BACKENDS {
+        for (ahead, report_ms, expected_ms) in [
+            (1, 60_000, 50),
+            (3, 60_000, 150),
+            (19, 60_000, 950),
+            (41, 60_000, 2000),
+            (19, 100, 100),
+            (19, 10, 50),
+        ] {
+            let lab = Lab::new(kind);
+            let start = lab.now.get();
+            let older = (1..=ahead)
+                .map(|age| lab.waiter(1, Duration::from_millis(age)))
+                .collect::<Vec<_>>();
+            let older = RefCell::new(older);
+            let host = lab.host(move |n| {
+                assert_eq!(n, 1);
+                older.borrow_mut().clear();
+            });
+            host.settings.set(Settings {
+                report_every: Duration::from_millis(report_ms),
+                ..SETTINGS
+            });
+            host.admit(G, |_| ()).unwrap();
+            assert_eq!(lab.now.get() - start, expected_ms);
+        }
     }
 }
 
 #[test]
 fn waiting_caps_start_oldest_first() {
-    let lab = Lab::new();
-    let start = lab.now.get();
-    let running = lab.never().admit(70 * G, silent).unwrap();
-    let older = lab.waiter(60, Duration::from_secs(10));
-    let held = RefCell::new((Some(running), Some(older)));
-    // There is room for the later, smaller one from the first pause on.
-    let host = lab.host(move |n| match n {
-        1 => drop(held.borrow_mut().0.take()),
-        5 => drop(held.borrow_mut().1.take()),
-        _ => assert!(n < 5),
-    });
-    let mut said = Vec::new();
-    let _later = host.admit(G, |line| said.push(line)).unwrap();
-    assert_eq!(lab.now.get() - start, 2000 + 4 * 50);
-    assert!(said[1].starts_with("the host has room"), "{said:?}");
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let start = lab.now.get();
+        let running = lab.never().admit(70 * G, silent).unwrap();
+        let older = lab.waiter(60, Duration::from_secs(10));
+        let held = RefCell::new((Some(running), Some(older)));
+        // There is room for the later, smaller one from the first pause on.
+        let host = lab.host(move |n| match n {
+            1 => drop(held.borrow_mut().0.take()),
+            5 => drop(held.borrow_mut().1.take()),
+            _ => assert!(n < 5),
+        });
+        let mut said = Vec::new();
+        let _later = host.admit(G, |line| said.push(line)).unwrap();
+        assert_eq!(lab.now.get() - start, 2000 + 4 * 50);
+        assert!(said[1].starts_with("the host has room"), "{said:?}");
+    }
 }
 
 #[test]
 fn a_cap_behind_another_waits_for_recheck_when_free_memory_is_short() {
-    let lab = Lab::new();
-    let start = lab.now.get();
-    let older = RefCell::new(Some(lab.waiter(1, Duration::from_secs(1))));
-    lab.available.set(20 * G);
-    let available = lab.available.clone();
-    let host = lab.host(move |n| {
-        assert_eq!(n, 1);
-        older.borrow_mut().take();
-        available.set(90 * G);
-    });
-    host.admit(G, |_| ()).unwrap();
-    assert_eq!(lab.now.get() - start, 2000);
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let start = lab.now.get();
+        let older = RefCell::new(Some(lab.waiter(1, Duration::from_secs(1))));
+        lab.available.set(20 * G);
+        let available = lab.available.clone();
+        let host = lab.host(move |n| {
+            assert_eq!(n, 1);
+            older.borrow_mut().take();
+            available.set(90 * G);
+        });
+        host.admit(G, |_| ()).unwrap();
+        assert_eq!(lab.now.get() - start, 2000);
+    }
 }
 
 #[test]
 fn one_check_at_a_time() {
-    let lab = Lab::new();
-    let gate = RefCell::new(Some((lab.never().bind)("gate").unwrap()));
-    let host = lab.host(move |n| {
-        assert!(n <= 3);
-        if n == 3 {
-            gate.borrow_mut().take();
-        }
-    });
-    // A short wait for another check is not worth a line.
-    host.admit(G, silent).unwrap();
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let gate = RefCell::new(Some(lab.never().names.bind("gate").unwrap()));
+        let host = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                gate.borrow_mut().take();
+            }
+        });
+        // A short wait for another check is not worth a line.
+        host.admit(G, silent).unwrap();
+    }
 }
 
 #[test]
 fn a_signal_ends_a_wait_and_leaves_nothing_behind() {
-    let lab = Lab::new();
-    let running = lab.never().admit(40 * G, silent).unwrap();
-    let signal = Rc::new(Cell::new(false));
-    let stopping = || {
-        let (sent, seen) = (signal.clone(), signal.clone());
-        let mut host = lab.host(move |n| {
-            assert!(n <= 3);
-            sent.set(n == 3);
-        });
-        host.stopped = Box::new(move || seen.get());
-        host
-    };
-    let e = stopping().admit(40 * G, |_| ()).unwrap_err();
-    assert_eq!(e.to_string(), "stopped while it waited for the host");
-    assert_eq!(lab.never().entries().unwrap(), [running.entry]);
-    // While it waits for another cap's check, too.
-    let (share, slice) = names(&running);
-    let _gate = lab.never().gate().unwrap();
-    let joined = stopping().join(Some(&share), Some(&slice), silent);
-    assert!(joined.is_err());
-    assert_eq!(lab.never().entries().unwrap(), [running.entry]);
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let running = lab.never().admit(40 * G, silent).unwrap();
+        let signal = Rc::new(Cell::new(false));
+        let stopping = || {
+            let (sent, seen) = (signal.clone(), signal.clone());
+            let mut host = lab.host(move |n| {
+                assert!(n <= 3);
+                sent.set(n == 3);
+            });
+            host.stopped = Box::new(move || seen.get());
+            host
+        };
+        let e = stopping().admit(40 * G, |_| ()).unwrap_err();
+        assert_eq!(e.to_string(), "stopped while it waited for the host");
+        assert_eq!(lab.never().entries().unwrap(), [running.entry]);
+        // While it waits for another cap's check, too.
+        let (share, slice) = names(&running);
+        let _gate = lab.never().gate().unwrap();
+        let joined = stopping().join(Some(&share), Some(&slice), silent);
+        assert!(joined.is_err());
+        assert_eq!(lab.never().entries().unwrap(), [running.entry]);
+    }
 }
 
 #[test]
 fn a_signal_during_the_last_check_admits_nothing() {
-    let lab = Lab::new();
-    let outer = lab.never().admit(40 * G, silent).unwrap();
-    let signal = Rc::new(Cell::new(false));
-    // The settings read after the first pause make room, and the signal comes then.
-    let (sent, seen) = (signal.clone(), signal.clone());
-    let mut host = lab.host(|n| assert_eq!(n, 1));
-    host.read = Box::new(move || {
-        sent.set(true);
-        Some(Settings {
-            total: 80 * G,
-            ..SETTINGS
-        })
-    });
-    host.stopped = Box::new(move || seen.get());
-    let mut said = 0;
-    let e = host.admit(40 * G, |_| said += 1).unwrap_err();
-    assert_eq!(e.to_string(), "stopped while it waited for the host");
-    // It did not say that the host has room.
-    assert_eq!(said, 1);
-    assert_eq!(lab.never().entries().unwrap(), [outer.entry]);
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let outer = lab.never().admit(40 * G, silent).unwrap();
+        let signal = Rc::new(Cell::new(false));
+        // The settings read after the first pause make room, and the signal comes then.
+        let (sent, seen) = (signal.clone(), signal.clone());
+        let mut host = lab.host(|n| assert_eq!(n, 1));
+        host.read = Box::new(move || {
+            sent.set(true);
+            Some(Settings {
+                total: 80 * G,
+                ..SETTINGS
+            })
+        });
+        host.stopped = Box::new(move || seen.get());
+        let mut said = 0;
+        let e = host.admit(40 * G, |_| said += 1).unwrap_err();
+        assert_eq!(e.to_string(), "stopped while it waited for the host");
+        // It did not say that the host has room.
+        assert_eq!(said, 1);
+        assert_eq!(lab.never().entries().unwrap(), [outer.entry]);
 
-    // A cap inside, when the check it waits for ends as the settings are read.
-    signal.set(false);
-    let (share, slice) = names(&outer);
-    let gate = RefCell::new(lab.never().gate().unwrap());
-    let (sent, seen) = (signal.clone(), signal);
-    let mut host = lab.host(|n| assert_eq!(n, 1));
-    host.read = Box::new(move || {
-        gate.borrow_mut().take();
-        sent.set(true);
-        None
-    });
-    host.stopped = Box::new(move || seen.get());
-    assert!(host.join(Some(&share), Some(&slice), silent).is_err());
-    let names = lab.names.borrow();
-    assert_eq!(names.iter().collect::<Vec<_>>(), [&outer.entry.name()]);
+        // A cap inside, when the check it waits for ends as the settings are read.
+        signal.set(false);
+        let (share, slice) = names(&outer);
+        let gate = RefCell::new(lab.never().gate().unwrap());
+        let (sent, seen) = (signal.clone(), signal);
+        let mut host = lab.host(|n| assert_eq!(n, 1));
+        host.read = Box::new(move || {
+            gate.borrow_mut().take();
+            sent.set(true);
+            None
+        });
+        host.stopped = Box::new(move || seen.get());
+        assert!(host.join(Some(&share), Some(&slice), silent).is_err());
+        assert_eq!(lab.never().names.list().unwrap(), [outer.entry.name()]);
+    }
 }
 
 #[test]
 fn a_cap_in_a_sandbox_needs_the_slice_of_a_cap_with_a_share_around_it() {
-    let lab = Lab::new();
-    let outer = lab.never().admit(60 * G, silent).unwrap();
-    let running = lab.never().entries().unwrap();
-    let level = cap_level(&outer.admitted().id);
-    let own = format!("/user.slice/app.slice/app-{level}.slice");
-    let inside = [
-        format!("{own}/run-u1.scope"),
-        format!("{own}/app-{level}-hgl_ai_rec_0.slice/run-u2.scope"),
-    ];
-    for group in &inside {
-        assert!(held(group, &running), "{group}");
-        // The slice outlived its cap, and its share is free.
-        assert!(!held(group, &[]), "{group}");
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let outer = lab.never().admit(60 * G, silent).unwrap();
+        let running = lab.never().entries().unwrap();
+        let level = cap_level(&outer.admitted().id);
+        let own = format!("/user.slice/app.slice/app-{level}.slice");
+        let inside = [
+            format!("{own}/run-u1.scope"),
+            format!("{own}/app-{level}-hgl_ai_rec_0.slice/run-u2.scope"),
+        ];
+        for group in &inside {
+            assert!(held(group, &running), "{group}");
+            // The slice outlived its cap, and its share is free.
+            assert!(!held(group, &[]), "{group}");
+        }
+        // A scope may have a limit of its own; the host's sum does not have it.
+        for group in [
+            "",
+            "/user.slice/app.slice/run-u1.scope",
+            &format!("/user.slice/app-{level}1.slice/run-u1.scope"),
+            &format!("/user.slice/{level}.scope"),
+        ] {
+            assert!(!held(group, &running), "{group}");
+        }
+        // A cap that still waits has no share.
+        let waiter = lab.waiter(60, Duration::from_secs(1));
+        let group = format!("/app-{}.slice/a.scope", cap_level(&waiter.admitted().id));
+        assert!(!held(&group, &lab.never().entries().unwrap()));
     }
-    // A scope may have a limit of its own; the host's sum does not have it.
-    for group in [
-        "",
-        "/user.slice/app.slice/run-u1.scope",
-        &format!("/user.slice/app-{level}1.slice/run-u1.scope"),
-        &format!("/user.slice/{level}.scope"),
-    ] {
-        assert!(!held(group, &running), "{group}");
-    }
-    // A cap that still waits has no share.
-    let waiter = lab.waiter(60, Duration::from_secs(1));
-    let group = format!("/app-{}.slice/a.scope", cap_level(&waiter.admitted().id));
-    assert!(!held(&group, &lab.never().entries().unwrap()));
 }
 
 #[test]
 fn a_cap_no_host_state_can_hold_is_refused() {
-    let lab = Lab::new();
-    let refused = |host: Host, gib| host.admit(gib * G, silent).unwrap_err().to_string();
-    assert_eq!(
-        refused(lab.never(), 71),
-        "a cap of 71G never fits this host: all caps together have 70G (cap.total_gib)"
-    );
-    let mut host = lab.never();
-    host.ram = 36 * G;
-    assert_eq!(
-        refused(host, 68),
-        "a cap of 68G never fits this host: it needs 37G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 36G"
-    );
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let refused = |host: Host, gib| host.admit(gib * G, silent).unwrap_err().to_string();
+        assert_eq!(
+            refused(lab.never(), 71),
+            "a cap of 71G never fits this host: all caps together have 70G (cap.total_gib)"
+        );
+        let mut host = lab.never();
+        host.ram = 36 * G;
+        assert_eq!(
+            refused(host, 68),
+            "a cap of 68G never fits this host: it needs 37G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 36G"
+        );
+    }
 }
 
 #[test]
 fn an_unreadable_host_admits_nothing() {
-    let lab = Lab::new();
-    let mut host = lab.never();
-    host.available = Box::new(|| Err(io::Error::other("no figure")));
-    assert_eq!(host.admit(G, silent).unwrap_err().to_string(), "no figure");
-    let _stray = (lab.never().bind)("run/many").unwrap();
-    let e = lab.never().admit(G, silent).unwrap_err();
-    assert_eq!(e.to_string(), "cannot read the running cap \"run/many\"");
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let mut host = lab.never();
+        host.available = Box::new(|| Err(io::Error::other("no figure")));
+        assert_eq!(host.admit(G, silent).unwrap_err().to_string(), "no figure");
+        let _stray = lab.never().names.bind("run/many").unwrap();
+        let e = lab.never().admit(G, silent).unwrap_err();
+        assert_eq!(e.to_string(), "cannot read the running cap \"run/many\"");
+    }
 }
 
 #[test]
 fn host_figures() {
-    let text = "MemTotal:  100 kB\nMemAvailable:   40 kB\nHugePages_Total: 3\n";
-    assert_eq!(parse_meminfo(text, "MemAvailable:").unwrap(), 40 << 10);
-    assert!(parse_meminfo(text, "HugePages_Total:").is_err());
-    assert!(parse_meminfo(text, "MemFree:").is_err());
     let table = b"Num RefCount Protocol Flags Type St Inode Path\n\
         0: 00000002 00000000 00000000 0002 01 42 @x/run/5/7/0/9\n\
         0: 00000002 00000000 00000000 0002 01 43 @x/gate\n\
@@ -829,4 +914,105 @@ fn host_figures() {
     assert_eq!((entry.running, entry.bytes, entry.pid), (true, 5, 7));
     assert_eq!(entry.name(), "run/5/7/0/9");
     assert_eq!(Entry::parse("run/5/7/0"), None);
+    for name in [
+        "gate",
+        "run/5/7/0/9",
+        "in/run/5/7/0/9/8/1",
+        ".hidden",
+        "a%2fb",
+    ] {
+        let encoded = encode_file(name).unwrap();
+        let stem = encoded.strip_suffix(".lock").unwrap();
+        assert_eq!(decode_stem(stem), name, "{name} -> {encoded}");
+    }
+    assert!(encode_file("").is_err());
+    assert!(encode_file("bad\0name").is_err());
+}
+
+#[test]
+fn lock_files_ignore_and_clean_stale_shares_but_keep_gate_and_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path());
+
+    // Dotfiles and non-.lock files are ignored.
+    std::fs::write(dir.path().join(".DS_Store"), b"").unwrap();
+    std::fs::write(dir.path().join(".tmp.1.0"), b"").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+
+    // Unlocked stale share file (simulating a crashed process).
+    let stale_name = encode_file("run/100/7/0/10").unwrap();
+    let stale_path = dir.path().join(&stale_name);
+    std::fs::write(&stale_path, b"").unwrap();
+
+    // Readonly list ignores stale without removing it.
+    assert!(files.list_readonly().unwrap().is_empty());
+    assert!(stale_path.exists());
+
+    // Normal list ignores stale and cleans it up.
+    assert!(files.list().unwrap().is_empty());
+    assert!(!stale_path.exists());
+
+    // Re-binding over a stale share file takes it over instead of AddrInUse.
+    std::fs::write(&stale_path, b"").unwrap();
+    let held = files.bind("run/100/7/0/10").unwrap();
+    assert_eq!(files.list().unwrap(), ["run/100/7/0/10"]);
+    assert_eq!(
+        files.bind("run/100/7/0/10").unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    drop(held);
+    assert!(!stale_path.exists());
+
+    // `gate.lock` stays on disk after drop so its inode never churns.
+    let gate = files.bind("gate").unwrap();
+    assert_eq!(files.list().unwrap(), ["gate"]);
+    drop(gate);
+    assert!(dir.path().join("gate.lock").exists());
+    assert!(files.list().unwrap().is_empty());
+    assert!(dir.path().join("gate.lock").exists());
+
+    // Symlink or directory ending in `.lock` fails closed.
+    let bad_dir = dir.path().join("bad.lock");
+    std::fs::create_dir(&bad_dir).unwrap();
+    assert!(files.list().is_err());
+    std::fs::remove_dir(&bad_dir).unwrap();
+
+    let link = dir.path().join("link.lock");
+    std::os::unix::fs::symlink(dir.path().join("notes.txt"), &link).unwrap();
+    assert!(files.list().is_err());
+    std::fs::remove_file(&link).unwrap();
+    assert!(files.list().unwrap().is_empty());
+}
+
+#[test]
+fn preview_nested_in_and_in_sandbox_share_reflect_lock_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path());
+    let share = "run/1024/42/0/1000";
+    let held = files.bind(share).unwrap();
+    assert_eq!(
+        preview_nested_in(dir.path(), Some(share), None).unwrap(),
+        PreviewNested::Loose
+    );
+    assert_eq!(
+        preview_nested_in(dir.path(), None, None).unwrap(),
+        PreviewNested::Outside
+    );
+    drop(held);
+    assert_eq!(
+        preview_nested_in(dir.path(), Some(share), None).unwrap(),
+        PreviewNested::Outside
+    );
+
+    assert!(in_sandbox_share(Some(share)).is_ok());
+    assert!(in_sandbox_share(Some(&format!("{share}{SLICED}"))).is_ok());
+    assert!(in_sandbox_share(Some("wait/1024/42/0/1000")).is_err());
+    assert!(in_sandbox_share(Some("nonsense")).is_err());
+    assert!(in_sandbox_share(None).is_err());
+
+    let missing = dir.path().join("missing");
+    assert!(Host::native_in(missing, SETTINGS, || None).is_err());
+    let file = dir.path().join("regular");
+    std::fs::write(&file, b"").unwrap();
+    assert!(Host::native_in(file, SETTINGS, || None).is_err());
 }

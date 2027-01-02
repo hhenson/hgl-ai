@@ -11,7 +11,6 @@ use std::io::{BufRead as _, Read};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
 use hgl_ai_cap::host::{Nested, Settings};
 use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
@@ -112,7 +111,6 @@ fn helper() {
             std::process::exit(code.unwrap());
         }
         // Holds a share of a scripted host until it is killed.
-        #[cfg(target_os = "linux")]
         ["share", space] => {
             let _share = shared_host(space).admit(40 << 30, |_| ()).unwrap();
             // stderr: the harness writes on stdout.
@@ -121,7 +119,6 @@ fn helper() {
             std::process::exit(0);
         }
         // An admitted cap of 1G runs the helper `INNER`.
-        #[cfg(target_os = "linux")]
         ["admitted", space, ref inner @ ..] => {
             let inner = &inner.join(":");
             let share = shared_host(space).admit(1024 * MIB, |_| ()).unwrap();
@@ -149,7 +146,6 @@ fn helper() {
             std::process::exit(0);
         }
         // Inside an admitted cap: this many caps run in it until stdin closes.
-        #[cfg(target_os = "linux")]
         ["leaves", space, count] => {
             let leave = |_| {
                 let mut left = helper_cmd(&format!("left:{space}"))
@@ -175,7 +171,6 @@ fn helper() {
             std::process::exit(0);
         }
         // The cap it leaves: runs until stdin closes.
-        #[cfg(target_os = "linux")]
         ["left", space] => {
             let var = |name| std::env::var(name).ok();
             let (share, slice) = (var(hgl_ai_cap::SHARE_ENV), var(hgl_ai_cap::SLICE_ENV));
@@ -901,30 +896,33 @@ fn a_cap_left_running_keeps_the_share_of_the_outer_one() {
 
 /// Where no slice can be made, caps that outlive the killed one they are in have shares of
 /// their own, as nothing holds them together.
-#[cfg(target_os = "linux")]
 #[test]
 fn caps_left_running_without_a_slice_have_their_own_shares() {
-    if !shares() {
-        return;
+    let check_loose = |space: &str| {
+        // Each of the two took 30G, and 10G is left.
+        let said = wait_for_caps_left(space, 2, 11 << 30, |mode| {
+            let mut cmd = helper_cmd(mode);
+            // No systemd-run here.
+            cmd.env("PATH", "/nonexistent");
+            cmd
+        });
+        assert!(
+            said[0].contains("2 running cap(s) have 60G of 70G"),
+            "{said:?}"
+        );
+        assert!(said[0].contains(": 30G pid "), "{said:?}");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    check_loose(dir.path().to_str().unwrap());
+    #[cfg(target_os = "linux")]
+    if shares() {
+        let space = format!("hgl-ai-cap-loose-{}", std::process::id());
+        check_loose(&space);
     }
-    let space = format!("hgl-ai-cap-loose-{}", std::process::id());
-    // Each of the two took 30G, and 10G is left.
-    let said = wait_for_caps_left(&space, 2, 11 << 30, |mode| {
-        let mut cmd = helper_cmd(mode);
-        // No systemd-run here.
-        cmd.env("PATH", "/nonexistent");
-        cmd
-    });
-    assert!(
-        said[0].contains("2 running cap(s) have 60G of 70G"),
-        "{said:?}"
-    );
-    assert!(said[0].contains(": 30G pid "), "{said:?}");
 }
 
 /// Run an admitted cap with `count` caps in it, kill its supervisor alone, which so stops
 /// none of them, then ask for `bytes`, which do not fit until they end: what the wait said.
-#[cfg(target_os = "linux")]
 fn wait_for_caps_left(
     space: &str,
     count: u32,
@@ -957,16 +955,19 @@ fn wait_for_caps_left(
         said.push(line);
     });
     share.unwrap();
+    #[cfg(target_os = "linux")]
     if !slice.is_empty() {
         // Its cap was killed, so nobody else stops it.
         let _ = systemctl().args(["stop", &slice]).output();
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = slice;
     assert_eq!(said.len(), 2, "{said:?}");
     said
 }
 
 /// 70 GiB for all caps: two of 40 do not fit together.
-#[cfg(target_os = "linux")]
+/// An absolute path uses lock files; any other string uses Linux abstract sockets.
 fn shared_host(space: &str) -> hgl_ai_cap::host::Host {
     let settings = Settings {
         total: 70 << 30,
@@ -978,18 +979,18 @@ fn shared_host(space: &str) -> hgl_ai_cap::host::Host {
         report_every: Duration::from_secs(60),
         slice_wait: Duration::from_secs(1),
     };
-    hgl_ai_cap::host::Host::scripted(space, settings)
+    if space.starts_with('/') {
+        return hgl_ai_cap::host::Host::scripted_in(std::path::PathBuf::from(space), settings);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        hgl_ai_cap::host::Host::scripted(space, settings)
+    }
+    #[cfg(not(target_os = "linux"))]
+    panic!("non-path space requires Linux abstract sockets: {space}");
 }
 
-/// A cap in another process holds its share of the host until that process
-/// is gone, killed without a chance to give it back.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_killed_cap_frees_its_share_of_the_host() {
-    if !shares() {
-        return;
-    }
-    let space = format!("hgl-ai-cap-killed-{}", std::process::id());
+fn killed_cap_frees_share(space: &str) {
     let mut holder = helper_cmd(&format!("share:{space}"))
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1002,9 +1003,9 @@ fn a_killed_cap_frees_its_share_of_the_host() {
     assert_eq!(line, "held\n");
     let pid = holder.id();
     let mut said = Vec::new();
-    let share = shared_host(&space).admit(40 << 30, |line| {
+    let share = shared_host(space).admit(40 << 30, |line| {
         if said.is_empty() {
-            // Reaped, so its sockets are closed before the next check.
+            // Reaped, so its sockets or lock files are closed before the next check.
             holder.kill().unwrap();
             holder.wait().unwrap();
         }
@@ -1015,4 +1016,26 @@ fn a_killed_cap_frees_its_share_of_the_host() {
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].contains(&format!("40G pid {pid}")), "{said:?}");
     assert!(said[1].starts_with("the host has room"), "{said:?}");
+}
+
+/// A cap in another process holds its share of the host until that process
+/// is gone, killed without a chance to give it back.
+#[test]
+fn a_killed_cap_frees_its_share_of_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    killed_cap_frees_share(dir.path().to_str().unwrap());
+    // Stale lock file from the SIGKILLed holder was cleaned up; only gate.lock may remain.
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|name| name == "gate.lock"),
+        "leftover lock files: {entries:?}"
+    );
+    #[cfg(target_os = "linux")]
+    if shares() {
+        let space = format!("hgl-ai-cap-killed-{}", std::process::id());
+        killed_cap_frees_share(&space);
+    }
 }

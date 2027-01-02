@@ -1,14 +1,12 @@
 //! `hgl-ai cap`: run a command tree under a memory and time cap (docs/roles.md ROLE-17).
 
 use clap::Parser;
-use hgl_ai_cap::{
-    CapSpec, Method, PREFIX, SoftLimits,
-    sandbox::{self, Profile},
-};
 #[cfg(target_os = "linux")]
+use hgl_ai_cap::SLICE_ENV;
 use hgl_ai_cap::{
-    POOLED_ENV, SHARE_ENV, SLICE_ENV,
+    CapSpec, Method, POOLED_ENV, PREFIX, SHARE_ENV, SoftLimits,
     host::{self, Host, Inside, Nested, Share},
+    sandbox::{self, Profile},
 };
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -126,18 +124,32 @@ fn soft_duration(s: &str) -> Result<(Duration, String), String> {
 }
 
 /// The status when the host gave no share of its memory, so nothing ran (as `timeout` has it).
-#[cfg(target_os = "linux")]
 const NOT_ADMITTED: i32 = 125;
 
-#[cfg(target_os = "linux")]
 enum Admission {
-    /// In a step that the pool of v2's builder admitted.
+    /// No admission needed (v2 pooled step, or macOS with `cap.shares_dir` unset).
     Exempt,
     /// In an admitted cap, which holds this one: its share too, unless a sandbox forbids it.
     Inside {
         _share: Option<Inside>,
     },
     Share(Share),
+}
+
+fn admit_with(
+    host: Host,
+    bytes: u64,
+    share: Option<&str>,
+    slice: Option<&str>,
+) -> std::io::Result<Admission> {
+    let say = |line| eprintln!("{PREFIX}: {line}");
+    match host.join(share, slice, say)? {
+        Nested::Inside(inside) => Ok(Admission::Inside {
+            _share: Some(inside),
+        }),
+        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
+        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    }
 }
 
 /// Wait for the host to have room (hgl-ai#3177, v2's hgl-ai#3051).
@@ -155,14 +167,41 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
     let file = hgl_ai_kit::settings::default_path().ok();
     let (default, read) = host::host_settings(file);
     let host = Host::native(default, read)?;
-    let say = |line| eprintln!("{PREFIX}: {line}");
-    match host.join(share.as_deref(), slice.as_deref(), say)? {
-        Nested::Inside(inside) => Ok(Admission::Inside {
-            _share: Some(inside),
-        }),
-        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
-        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    admit_with(host, bytes, share.as_deref(), slice.as_deref())
+}
+
+/// Wait for the host to have room on macOS when `[cap] shares_dir` is set; unset is as today.
+#[cfg(target_os = "macos")]
+fn admit(bytes: u64) -> std::io::Result<Admission> {
+    let var = |name| std::env::var(name).ok();
+    let share = var(SHARE_ENV);
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let dir = match host::shares_dir(file.as_deref()) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Ok(Admission::Exempt),
+        Err(why) if why.permission_denied && host::confined() => {
+            if host::in_sandbox_share(share.as_deref()).is_ok() {
+                return Ok(Admission::Inside { _share: None });
+            }
+            return Ok(Admission::Exempt);
+        }
+        Err(why) => return Err(std::io::Error::other(why.message)),
+    };
+    if var(POOLED_ENV).is_some() {
+        return Ok(Admission::Exempt);
     }
+    if host::confined_in(&dir) {
+        host::in_sandbox_share(share.as_deref())?;
+        return Ok(Admission::Inside { _share: None });
+    }
+    let (default, read) = host::host_settings(file);
+    let host = Host::native_in(dir, default, read)?;
+    admit_with(host, bytes, share.as_deref(), None)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn admit(_bytes: u64) -> std::io::Result<Admission> {
+    Ok(Admission::Exempt)
 }
 
 fn run(args: Args) -> std::io::Result<i32> {
@@ -238,10 +277,8 @@ fn run(args: Args) -> std::io::Result<i32> {
         None => Command::new(program),
     };
     cmd.args(&args.command[1..]);
-    #[cfg(target_os = "linux")]
     let _signals = hgl_ai_cap::catch_signals();
     // Held until the command and all that it started have ended.
-    #[cfg(target_os = "linux")]
     let admission = match admit(spec.mem_bytes) {
         Ok(admission) => admission,
         Err(e) => {
@@ -250,13 +287,10 @@ fn run(args: Args) -> std::io::Result<i32> {
             return Ok(NOT_ADMITTED);
         }
     };
-    #[cfg(target_os = "linux")]
     let share = match &admission {
         Admission::Share(share) => Some(share.admitted()),
         Admission::Exempt | Admission::Inside { .. } => None,
     };
-    #[cfg(not(target_os = "linux"))]
-    let share = None;
     let method = Method::detect();
     if method == Method::Scope {
         hgl_ai_cap::set_scope_reporter(std::env::current_exe()?)?;

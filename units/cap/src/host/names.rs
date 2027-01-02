@@ -1,40 +1,71 @@
-//! The names of the host's caps: abstract sockets, which the kernel drops with their
-//! process.
+//! The names of the host's caps: abstract Unix sockets on Linux and `flock` lock files
+//! in a directory (used on macOS when `[cap] shares_dir` is set), both dropped by the
+//! kernel with their process.
 
 use std::any::Any;
+use std::fs::{File, OpenOptions, Permissions, TryLockError};
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(target_os = "linux")]
 use super::entry::next;
 
 /// A name of the host, given back when this is dropped.
 pub(super) type Name = Box<dyn Any>;
-/// Takes a name; `AddrInUse` when another has it.
-pub(super) type Bind = dyn Fn(&str) -> io::Result<Name>;
-/// Every name taken now.
-pub(super) type Names = dyn Fn() -> io::Result<Vec<String>>;
+
+/// Takes and lists the host's cap names.
+pub(super) trait Names {
+    /// Takes a name; `AddrInUse` when another holds it.
+    fn bind(&self, name: &str) -> io::Result<Name>;
+    /// Every name held now.
+    fn list(&self) -> io::Result<Vec<String>>;
+}
 
 /// Starts the names of this host's caps, v2's too.
+#[cfg(target_os = "linux")]
 pub(super) const PREFIX: &str = "hgl-ai-cap/";
 
-/// The names that start with `prefix`, as abstract sockets.
-pub(super) fn sockets(prefix: &str) -> (Box<Bind>, Box<Names>) {
-    let (prefix, ours) = (prefix.to_owned(), prefix.to_owned());
-    (
-        Box::new(move |name| {
-            let address = SocketAddr::from_abstract_name(format!("{prefix}{name}"))?;
-            Ok(Box::new(UnixDatagram::bind_addr(&address)?))
-        }),
-        Box::new(move || {
-            let table = std::fs::read("/proc/net/unix")?;
-            Ok(parse_sockets(&table, &ours))
-        }),
-    )
+/// Suffix of lock files in a shares directory.
+const LOCK_EXT: &str = ".lock";
+
+/// Abstract Unix sockets starting with `prefix` (Linux).
+#[cfg(target_os = "linux")]
+pub(super) struct Sockets {
+    prefix: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Sockets {
+    pub(super) fn new(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Names for Sockets {
+    fn bind(&self, name: &str) -> io::Result<Name> {
+        let address = SocketAddr::from_abstract_name(format!("{}{name}", self.prefix))?;
+        Ok(Box::new(UnixDatagram::bind_addr(&address)?))
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let table = std::fs::read("/proc/net/unix")?;
+        Ok(parse_sockets(&table, &self.prefix))
+    }
 }
 
 /// What follows `prefix` in the abstract names of `/proc/net/unix`. Other programs' names
 /// may hold any bytes.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn parse_sockets(table: &[u8], prefix: &str) -> Vec<String> {
     table
         .split(|b| *b == b'\n')
@@ -49,7 +80,269 @@ pub(super) fn parse_sockets(table: &[u8], prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// Lock files in one directory, held with `flock`.
+pub(super) struct Files {
+    dir: PathBuf,
+}
+
+impl Files {
+    pub(super) fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// List live lock files without removing stale ones (for `--dry-run`).
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn list_readonly(&self) -> io::Result<Vec<String>> {
+        self.list_with(false)
+    }
+
+    fn list_with(&self, clean_stale: bool) -> io::Result<Vec<String>> {
+        let mut live = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            let bytes = file_name.as_bytes();
+            if bytes.starts_with(b".") || !bytes.ends_with(LOCK_EXT.as_bytes()) {
+                continue;
+            }
+            let path = entry.path();
+            let file = match open_readonly_nofollow(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other(format!(
+                    "share entry {:?} is not a regular file",
+                    file_name.to_string_lossy()
+                )));
+            }
+            let stem = String::from_utf8_lossy(&bytes[..bytes.len() - LOCK_EXT.len()]);
+            if try_lock_sh(&file)? {
+                let _ = file.unlock();
+                if clean_stale && stem != "gate" && try_lock_ex(&file).unwrap_or(false) {
+                    if same_inode(&file, &path) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    let _ = file.unlock();
+                }
+            } else if same_inode(&file, &path) {
+                live.push(decode_stem(&stem));
+            }
+        }
+        Ok(live)
+    }
+}
+
+impl Names for Files {
+    fn bind(&self, name: &str) -> io::Result<Name> {
+        let file_name = encode_file(name)?;
+        let target = self.dir.join(&file_name);
+        let removable = name != "gate";
+
+        // `gate.lock` is never unlinked, so steady-state checks open and lock it directly.
+        if !removable {
+            match open_readonly_nofollow(&target) {
+                Ok(file) => {
+                    if !file.metadata()?.is_file() {
+                        return Err(io::Error::other("share gate is not a regular file"));
+                    }
+                    if try_lock_ex(&file)? {
+                        return Ok(Box::new(FileName { file, path: None }));
+                    }
+                    return Err(io::ErrorKind::AddrInUse.into());
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Create and exclusively lock a hidden temporary file before publishing it at
+        // `target`, so a concurrent `list()` never sees a newly created share unlocked.
+        let tmp_path = self
+            .dir
+            .join(format!(".tmp.{}.{}", std::process::id(), next_tmp()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)?;
+        let mut tmp_guard = TempGuard(Some(tmp_path.clone()));
+        let _ = file.set_permissions(Permissions::from_mode(0o644));
+        if !try_lock_ex(&file)? {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+
+        loop {
+            match std::fs::hard_link(&tmp_path, &target) {
+                Ok(()) => {
+                    tmp_guard.remove();
+                    return Ok(Box::new(FileName {
+                        file,
+                        path: removable.then_some(target),
+                    }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = match open_readonly_nofollow(&target) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if !existing.metadata()?.is_file() {
+                        return Err(io::Error::other(format!(
+                            "share entry {file_name:?} is not a regular file"
+                        )));
+                    }
+                    if !try_lock_ex(&existing)? {
+                        return Err(io::ErrorKind::AddrInUse.into());
+                    }
+                    if same_inode(&existing, &target) {
+                        return Ok(Box::new(FileName {
+                            file: existing,
+                            path: removable.then_some(target),
+                        }));
+                    }
+                    let _ = existing.unlock();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.list_with(true)
+    }
+}
+
+struct FileName {
+    file: File,
+    /// `Some` for share files removed on drop; `None` for the persistent `gate.lock`.
+    path: Option<PathBuf>,
+}
+
+impl Drop for FileName {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path
+            && same_inode(&self.file, path)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+struct TempGuard(Option<PathBuf>);
+
+impl TempGuard {
+    fn remove(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn next_tmp() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn same_inode(file: &File, path: &Path) -> bool {
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino() && b.file_type().is_file(),
+        _ => false,
+    }
+}
+
+fn try_lock_ex(file: &File) -> io::Result<bool> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn try_lock_sh(file: &File) -> io::Result<bool> {
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// Encode a logical cap name into a single flat `.lock` filename.
+pub(super) fn encode_file(name: &str) -> io::Result<String> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid cap share name",
+        ));
+    }
+    let mut out = String::with_capacity(name.len() + LOCK_EXT.len());
+    for (i, ch) in name.char_indices() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '/' => out.push_str("%2f"),
+            '.' if i == 0 => out.push_str("%2e"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str(LOCK_EXT);
+    Ok(out)
+}
+
+/// Decode a `.lock` filename stem back to a logical cap name.
+/// Malformed percent-escapes keep the stem unchanged so `Entry::parse` fails closed.
+pub(super) fn decode_stem(stem: &str) -> String {
+    let bytes = stem.as_bytes();
+    let mut out = String::with_capacity(stem.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return stem.to_owned();
+            }
+            let hi = bytes[i + 1].to_ascii_lowercase();
+            let lo = bytes[i + 2].to_ascii_lowercase();
+            let ch = match (hi, lo) {
+                (b'2', b'5') => '%',
+                (b'2', b'f') => '/',
+                (b'2', b'e') => '.',
+                _ => return stem.to_owned(),
+            };
+            out.push(ch);
+            i += 3;
+        } else {
+            let s = &stem[i..];
+            let ch = s.chars().next().expect("non-empty UTF-8 slice");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Whether this process is in a cap's sandbox, whose filter refuses it every name.
+#[cfg(target_os = "linux")]
 pub fn confined() -> bool {
     let filtered = std::fs::read_to_string("/proc/self/status")
         .is_ok_and(|text| text.lines().any(|l| l == "Seccomp:\t2"));
@@ -58,4 +351,26 @@ pub fn confined() -> bool {
         && SocketAddr::from_abstract_name(name)
             .and_then(|address| UnixDatagram::bind_addr(&address))
             .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Whether this process is inside a Seatbelt sandbox on macOS.
+#[cfg(target_os = "macos")]
+pub fn confined() -> bool {
+    crate::seatbelt::probe::is_confined().unwrap_or(false)
+}
+
+/// Whether this process is in a macOS Seatbelt sandbox that denies access to `dir`.
+#[cfg(target_os = "macos")]
+pub fn confined_in(dir: &Path) -> bool {
+    if !confined() {
+        return false;
+    }
+    match std::fs::canonicalize(dir) {
+        Ok(canon) => {
+            crate::seatbelt::probe::denies_path(c"file-write-create", &canon).unwrap_or(true)
+                || crate::seatbelt::probe::denies_path(c"file-read-data", &canon).unwrap_or(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
+        Err(_) => crate::seatbelt::probe::denies_path(c"file-read-metadata", dir).unwrap_or(false),
+    }
 }
