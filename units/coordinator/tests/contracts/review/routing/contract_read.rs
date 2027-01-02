@@ -276,6 +276,8 @@ async fn a_contract_change_is_read_again_after_small_findings() {
     assert_eq!(asks(&p).len(), 1);
     let mut finding = receipt(&asks(&p)[0], 43, NEON, "findings");
     finding.body["worst"] = json!("P3");
+    upgrade(&p, 41);
+    inject(&p, &mut finding);
     give(&ctx, &finding).await;
     assert_eq!(all(&p, "note.sendback").len(), 1);
 

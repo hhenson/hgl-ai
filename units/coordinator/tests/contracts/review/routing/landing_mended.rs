@@ -44,12 +44,16 @@ async fn reviewing(
     (p, unit, ctx, answering)
 }
 
-/// The findings of the newest request, with the worst of them.
+/// The findings of the newest request, with the worst of them. EVT holds them at this
+/// place, so that the send-back quotes them whole.
 fn found(p: &Player, seq: u64, model: &str, worst: Option<&str>) -> Message {
     let mut m = receipt(asks(p).last().unwrap(), seq, model, "findings");
     if let Some(worst) = worst {
         m.body["worst"] = json!(worst);
     }
+    upgrade(p, seq - 2);
+    inject(p, &mut m);
+    assert_eq!(m.place.seq, seq);
     m
 }
 
@@ -185,12 +189,46 @@ async fn a_note_of_the_operator_before_the_next_head_has_it_read_again() {
 async fn a_small_finding_that_came_after_the_send_back_is_read_again() {
     let (p, _unit, ctx, _a) = reviewing(14, "ordinary", None).await;
     give(&ctx, &found(&p, 41, NEON, Some("P2"))).await;
-    let mut late = found(&p, 42, NEON, Some("P3"));
+    let mut late = found(&p, 45, NEON, Some("P3"));
     late.body["reviewer"]["role"] = json!("review-final");
     late.body["evidence"] = json!("another");
     give(&ctx, &late).await;
     hands_in(&ctx, 50, HEAD, NEXT).await;
     assert_eq!((asks(&p).len(), asked(&p).len()), (2, 0));
+}
+
+/// Nor can the author mend what the note leaves out.
+#[tokio::test]
+async fn small_findings_that_the_note_has_not_whole_are_read_again() {
+    for (case, tuning, lands) in [
+        ("whole", "", 1),
+        ("evidence", "sendback_evidence_bytes = 64", 0),
+        ("note", "sendback_note_bytes = 4096", 0),
+        ("gone", "", 0),
+    ] {
+        let (mut p, unit, ctx, _a) = reviewing(14, "ordinary", None).await;
+        let file = HostFile::new(&format!("mended-{case}"));
+        file.set(tuning);
+        let mut finding = receipt(&asks(&p)[0], 41, NEON, "findings");
+        finding.body["worst"] = json!("P2");
+        finding.body["evidence"] = json!(format!("P2 one\n{}\nP2 two", "x".repeat(5000)));
+        if case != "gone" {
+            upgrade(&p, 39);
+            inject(&p, &mut finding);
+        }
+        let d = file.start(lands_with(json!({"review_receipt":true})));
+        assert_eq!(d.handle(&ctx, &finding).await, Handled::Done);
+        let notes = all(&p, "note.sendback");
+        let text = notes[0].body["text"].as_str().unwrap();
+        assert_eq!(text.contains("P2 two"), case == "whole", "{case}");
+        hands_in(&ctx, 50, HEAD, NEXT).await;
+        assert_eq!(
+            (asks(&p).len(), asked(&p).len()),
+            (2 - lands, lands),
+            "{case}"
+        );
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 /// A lander that wants a clean review of the head itself gets one.

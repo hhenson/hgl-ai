@@ -53,7 +53,8 @@ pub(super) struct Intent {
     // version did not save them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) told_findings: Option<Vec<Named>>,
-    // The send-back is for those findings and for nothing else.
+    // The send-back is for those findings and for nothing else, and its note has the
+    // whole of them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) mends: bool,
     // The EVT place of the designer's edits that a send-back has.

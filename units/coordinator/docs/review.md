@@ -212,7 +212,9 @@ The head is read again as before this if one of these holds:
 - the author disputed the findings;
 - the operator, the controller or a new assignment gave the author a note before that
   Ready. A note that did not come from this unit is not seen;
-- a finding at the head before is not in the send-back's note;
+- a finding at the head before is not in the send-back's note, or the note has less
+  than the whole of a review: it was cut by `sendback_evidence_bytes` or
+  `sendback_note_bytes`, or EVT no longer had it;
 - the head is not the first with a Ready after the send-back.
 
 Small findings in a row add up: with two stages, each reviewer reads the change once.
