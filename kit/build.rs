@@ -9,6 +9,10 @@ use std::path::Path;
 #[path = "src/testing/data_list.rs"]
 mod data_list;
 
+#[allow(dead_code)]
+#[path = "gen/src/lib.rs"]
+mod kit_gen;
+
 fn main() -> std::io::Result<()> {
     let kit = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it");
     let root = Path::new(&kit).parent().expect("a directory above it");
@@ -30,8 +34,11 @@ fn main() -> std::io::Result<()> {
     for path in data_list::DATA {
         println!("cargo:rerun-if-changed=../{path}");
     }
+    println!("cargo:rerun-if-changed=gen/src");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
-    std::fs::write(Path::new(&out).join("contracts.rs"), built)?;
-    std::fs::write(Path::new(&out).join("contract-fixtures.rs"), fixtures)?;
-    std::fs::write(Path::new(&out).join("test-data"), text)
+    let out = Path::new(&out);
+    kit_gen::all_contracts(&root.join("contracts"), &out.join("generated_contracts.rs"))?;
+    std::fs::write(out.join("contracts.rs"), built)?;
+    std::fs::write(out.join("contract-fixtures.rs"), fixtures)?;
+    std::fs::write(out.join("test-data"), text)
 }

@@ -16,7 +16,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
-| `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. |
+| `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, `Open<E>` holds a known or unknown value of an open list, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. `kit/gen` (`hgl-ai-kit-gen`) is the build-dependency that generates each unit's contract types from its `unit.toml`. |
 | `journal` | The lane of a unit's work, `doc.<unit>.lane.<key>`: state and effects in one write, each effect once. |
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `rank` | Who goes first: a `Rank`, the class order and wait of the live rules, and one pure `key` to sort by. The caller decides what can start and counts the running gates. |

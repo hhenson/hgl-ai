@@ -9,6 +9,8 @@ publish = false
 
 # A package of its own: the root workspace is crates/* and does not see it.
 [workspace]
+members = [".", "gen"]
+default-members = ["."]
 
 [features]
 # The integration tier: a real nats-server (hgl-ai#2384).
@@ -51,8 +53,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+[build-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
 [dev-dependencies]
 chrono-tz = "0.10"
+hgl-ai-kit-gen = { path = "gen" }
 tokio = { version = "1", features = ["full", "test-util"] }
 # Exercise the actual SCM status and control values on every test host.
 windows-sys = { version = "0.61", features = ["Win32_System_Services"] }

@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IntoDeserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::hub::{Doc, Draft, Message};
@@ -27,6 +27,81 @@ pub trait Contract: Serialize + DeserializeOwned {
     const KIND: &'static str;
     /// The major version, a message's `env.v`.
     const V: u32;
+}
+
+/// A value from an open list (`contracts/README.md`, "Lists of values"): one of the values
+/// known when this program was built, or any other string.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Open<E> {
+    Known(E),
+    Other(String),
+}
+
+impl<E> Open<E> {
+    /// The known variant, if this value was known when this program was built.
+    pub fn as_known(&self) -> Option<&E> {
+        match self {
+            Self::Known(v) => Some(v),
+            Self::Other(_) => None,
+        }
+    }
+
+    /// The unknown string, if this value was not among the known variants.
+    pub fn as_other(&self) -> Option<&str> {
+        match self {
+            Self::Known(_) => None,
+            Self::Other(s) => Some(s),
+        }
+    }
+}
+
+impl<E: Serialize> Serialize for Open<E> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Known(v) => v.serialize(serializer),
+            Self::Other(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
+impl<'de, E: DeserializeOwned> Deserialize<'de> for Open<E> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let de: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+            s.as_str().into_deserializer();
+        match E::deserialize(de) {
+            Ok(v) => Ok(Self::Known(v)),
+            Err(_) => Ok(Self::Other(s)),
+        }
+    }
+}
+
+/// Deserialize an optional nullable field, distinguishing an explicit `null` (`Some(None)`)
+/// from an absent field (`None`, via `#[serde(default)]`).
+pub fn some_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Deserialize an optional `null`-typed field, distinguishing an explicit `null` (`Some(())`)
+/// from an absent field (`None`, via `#[serde(default)]`).
+pub fn some_unit<'de, D>(deserializer: D) -> Result<Option<()>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    <()>::deserialize(deserializer).map(Some)
+}
+
+/// Deserialize an optional untyped JSON field so that an explicit `null` becomes
+/// `Some(Value::Null)` rather than `None`.
+pub fn some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// A record that is not of the contract `id`. Each fault is a path and the rule broken
@@ -299,5 +374,64 @@ mod tests {
         let draft = Draft::of(&Second { n: 3 });
         assert_eq!((draft.kind.as_str(), draft.v), (Second::KIND, 2));
         assert_eq!(draft.body, json!({"n": 3}));
+    }
+
+    #[test]
+    fn open_list_roundtrips_known_and_unknown_values() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        enum Cause {
+            #[serde(rename = "daily")]
+            Daily,
+            #[serde(rename = "new-issues")]
+            NewIssues,
+        }
+
+        let known: Open<Cause> = serde_json::from_value(json!("new-issues")).unwrap();
+        assert_eq!(known, Open::Known(Cause::NewIssues));
+        assert_eq!(known.as_known(), Some(&Cause::NewIssues));
+        assert_eq!(known.as_other(), None);
+        assert_eq!(serde_json::to_value(&known).unwrap(), json!("new-issues"));
+
+        let other: Open<Cause> = serde_json::from_value(json!("future-cause")).unwrap();
+        assert_eq!(other, Open::Other("future-cause".into()));
+        assert_eq!(other.as_known(), None);
+        assert_eq!(other.as_other(), Some("future-cause"));
+        assert_eq!(serde_json::to_value(&other).unwrap(), json!("future-cause"));
+
+        assert!(serde_json::from_value::<Open<Cause>>(json!(123)).is_err());
+    }
+
+    #[test]
+    fn optional_null_helpers_distinguish_absent_from_null() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Record {
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "some_option"
+            )]
+            text: Option<Option<String>>,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "some_unit"
+            )]
+            nil: Option<()>,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "some_value"
+            )]
+            any: Option<Value>,
+        }
+
+        for sample in [
+            json!({}),
+            json!({"text": null, "nil": null, "any": null}),
+            json!({"text": "ok", "any": [1, 2]}),
+        ] {
+            let decoded: Record = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), sample);
+        }
     }
 }

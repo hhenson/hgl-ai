@@ -2,11 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
+use hgl_ai_kit::contract_check::same;
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::hub_process::OwnedDir;
+use hgl_ai_kit::testing::player::{Contracts, ENVELOPE, message_of};
 
 #[path = "../src/testing/data.rs"]
 mod data;
+
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/generated_contracts.rs"));
+}
 
 #[test]
 fn every_example_under_contracts() {
@@ -217,4 +223,188 @@ fn a_bad_contract_is_found() {
     );
     assert!(all.contains("bad/whole.json: passes"), "{all}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every `ok` example under `contracts/` reads into its generated type and writes back
+/// equal; every `bad` example is refused.
+#[test]
+fn every_example_reads_into_its_generated_type_and_writes_back_equal() {
+    let mut contracts = Contracts::open(&[data::contracts()]).unwrap();
+    let ids: Vec<String> = contracts.ids().map(str::to_owned).collect();
+    assert!(!ids.is_empty());
+    let (mut ok_count, mut bad_count) = (0usize, 0usize);
+    let mut failures = Vec::new();
+    for id in &ids {
+        let (ok, bad) = contracts.examples(id).unwrap();
+        let is_msg = message_of(id).is_some();
+        for ex in ok {
+            ok_count += 1;
+            let body = whole_body(&ex.value).unwrap_or(&ex.value);
+            match generated::roundtrip(id, body) {
+                Ok(written) => {
+                    if !same(&written, body) {
+                        failures.push(format!(
+                            "{}: roundtrip mismatch\n  expected: {body}\n  got:      {written}",
+                            ex.file.display()
+                        ));
+                    }
+                }
+                Err(refused) => failures.push(format!("{}: refused: {refused}", ex.file.display())),
+            }
+        }
+        for ex in bad {
+            bad_count += 1;
+            let refused = if is_msg {
+                match whole_parts(&ex.value) {
+                    Some((env, body)) => {
+                        let env_bad =
+                            !contracts.check(ENVELOPE, env).is_empty() || !env_matches(id, env);
+                        env_bad || generated::roundtrip(id, body).is_err()
+                    }
+                    None => true,
+                }
+            } else {
+                generated::roundtrip(id, &ex.value).is_err()
+            };
+            if !refused {
+                failures.push(format!("{}: bad example was accepted", ex.file.display()));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failure(s) out of {ok_count} ok and {bad_count} bad:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(ok_count > 0 && bad_count > 0);
+}
+
+fn whole_parts(v: &serde_json::Value) -> Option<(&serde_json::Value, &serde_json::Value)> {
+    let o = v.as_object().filter(|o| o.len() == 2)?;
+    Some((o.get("env")?, o.get("body")?))
+}
+
+fn whole_body(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    whole_parts(v).map(|(_, body)| body)
+}
+
+fn env_matches(id: &str, env: &serde_json::Value) -> bool {
+    let Some((kind_of, version)) = message_of(id) else {
+        return true;
+    };
+    let kind_ok = env
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|k| kind_of.fits(k));
+    let v_ok = env.get("v").and_then(serde_json::Value::as_u64) == Some(u64::from(version));
+    kind_ok && v_ok
+}
+
+/// Generated types expose typed open lists, tagged `oneOf` enums, multi-version `read`, and
+/// `Draft::of`, while `hgl_ai_kit_gen::contracts` generates only the ids named in `unit.toml`.
+#[test]
+fn generator_produces_unit_scoped_typed_readers_and_multi_version_enums() {
+    use hgl_ai_kit::contract::Open;
+    use hgl_ai_kit::{Contract, Doc, Draft, Message, Place, Revision};
+    use serde_json::json;
+
+    // 1. Open list (`note.triage.v2` `cause`): known variant and unknown string both roundtrip.
+    let triage_known: generated::note_triage_v2::Body =
+        hgl_ai_kit::contract::read(&json!({"repo": "demo", "cause": "daily"})).unwrap();
+    assert_eq!(
+        triage_known.cause,
+        Open::Known(generated::note_triage_v2::Cause::Daily)
+    );
+    let triage_other: generated::note_triage_v2::Body =
+        hgl_ai_kit::contract::read(&json!({"repo": "demo", "cause": "custom-future"})).unwrap();
+    assert_eq!(triage_other.cause, Open::Other("custom-future".into()));
+    let draft = Draft::of(&triage_other);
+    assert_eq!(draft.kind, "note.triage");
+    assert_eq!(draft.v, 2);
+    assert_eq!(draft.body["cause"], json!("custom-future"));
+
+    // 2. Multi-version message enum (`EvtTesterVerdict::read(&Message)`).
+    let contracts = Contracts::open(&[data::contracts()]).unwrap();
+    let (v2_ok, _) = contracts.examples("evt.tester.verdict.v2").unwrap();
+    let (env_v, body_v) = whole_parts(&v2_ok[0].value).unwrap();
+    let msg = Message {
+        env: serde_json::from_value(env_v.clone()).unwrap(),
+        body: body_v.clone(),
+        place: Place::new(hgl_ai_kit::hub::EVENTS, 1),
+    };
+    assert!(matches!(
+        generated::EvtTesterVerdict::read(&msg).unwrap(),
+        generated::EvtTesterVerdict::V2(_)
+    ));
+    let mut wrong_kind = msg.clone();
+    wrong_kind.env.kind = "evt.other.kind".into();
+    wrong_kind.env.v = 99;
+    let refused = generated::EvtTesterVerdict::read(&wrong_kind).unwrap_err();
+    assert_eq!(refused.faults.len(), 2, "{refused}");
+
+    // 3. Multi-version document enum (`DocStateHost::read(&Doc)`).
+    let (host_ok, host_bad) = contracts.examples("doc.state.host.v2").unwrap();
+    let created = hgl_ai_kit::clock::parse_stamp("20270101T000000Z").unwrap();
+    let doc = Doc {
+        name: "doc.state.host.host-a".into(),
+        value: host_ok[0].value.clone(),
+        revision: Revision(1),
+        created,
+    };
+    assert!(matches!(
+        generated::DocStateHost::read(&doc).unwrap(),
+        generated::DocStateHost::V2(_)
+    ));
+    let bad_doc = Doc {
+        name: "doc.state.host.host-a".into(),
+        value: json!("not-an-object"),
+        revision: Revision(2),
+        created,
+    };
+    assert!(generated::DocStateHost::read(&bad_doc).is_err());
+    assert!(!host_bad.is_empty());
+
+    // 4. Tagged `oneOf` enum (`evt.watcher.stall.v9` `kind`).
+    let (stall_ok, _) = contracts.examples("evt.watcher.stall.v9").unwrap();
+    let stall_body = whole_body(&stall_ok[0].value).unwrap();
+    let stall: generated::evt_watcher_stall_v9::Body =
+        hgl_ai_kit::contract::read(stall_body).unwrap();
+    assert_eq!(
+        generated::evt_watcher_stall_v9::Body::ID,
+        "evt.watcher.stall.v9"
+    );
+    assert_eq!(
+        serde_json::to_value(stall.kind).unwrap(),
+        stall_body["kind"]
+    );
+
+    // 5. `hgl_ai_kit_gen::contracts` generates ONLY ids named in `unit.toml`.
+    let dir = OwnedDir::new("kit-gen-unit").unwrap();
+    let unit_toml = dir.path().join("unit.toml");
+    let out_dir = dir.path().join("out");
+    std::fs::write(
+        &unit_toml,
+        r#"
+name = "sample"
+job = "Sample unit."
+platforms = ["linux-x86_64"]
+provides = ["note.triage.v2"]
+consumes = ["evt.tester.verdict.v1", "evt.tester.verdict.v2"]
+"#,
+    )
+    .unwrap();
+    hgl_ai_kit_gen::contracts(&unit_toml, &data::contracts(), &out_dir).unwrap();
+    let generated_src = std::fs::read_to_string(out_dir.join("contracts.rs")).unwrap();
+    assert!(generated_src.contains("pub mod note_triage_v2"));
+    assert!(generated_src.contains("pub mod evt_tester_verdict_v1"));
+    assert!(generated_src.contains("pub mod evt_tester_verdict_v2"));
+    assert!(generated_src.contains("pub enum EvtTesterVerdict"));
+    assert!(!generated_src.contains("pub mod evt_tester_verdict_v3"));
+    assert!(!generated_src.contains("pub mod doc_rules_v2"));
 }
