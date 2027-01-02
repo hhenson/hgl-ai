@@ -72,6 +72,43 @@ fn areas_that_no_target_has_are_refused_also_with_exit_0() {
     assert_eq!(why, "checks change refuses the change: two areas");
 }
 
+#[test]
+fn library_areas_and_user_list_changes_are_targets() {
+    let of = |areas: Value| targets_of(Some(0), &json!({"areas":areas}));
+    let set = |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).into()).collect() };
+
+    let single = of(json!(["libs/recipe"])).unwrap();
+    assert_eq!(single.units, set(&["recipe"]));
+    assert_eq!(single.libs, set(&["recipe"]));
+
+    let unit_edits_lib = of(json!(["units/builder", "libs/recipe"])).unwrap();
+    assert_eq!(unit_edits_lib.units, set(&["builder", "recipe"]));
+    assert_eq!(unit_edits_lib.libs, set(&["recipe"]));
+
+    let lib_edits_lib = of(json!(["libs/engine", "libs/recipe"])).unwrap();
+    assert_eq!(lib_edits_lib.units, set(&["engine", "recipe"]));
+    assert_eq!(lib_edits_lib.libs, set(&["engine", "recipe"]));
+
+    let kit_with_locks = of(json!(["kit", "units/a", "libs/recipe"])).unwrap();
+    assert_eq!(kit_with_locks.units, set(&["kit"]));
+    assert!(kit_with_locks.libs.is_empty());
+
+    for bad in [
+        json!(["libs/kit"]),
+        json!(["libs/contracts"]),
+        json!(["libs/repository"]),
+        json!(["libs/"]),
+        json!(["libs/a/b"]),
+        json!(["libs/recipe", "other"]),
+        json!(["libs/recipe", "contracts"]),
+        json!(["units/recipe", "libs/recipe"]),
+        json!(["units/a", "units/b", "libs/recipe"]),
+        json!(["kit", "libs/kit"]),
+    ] {
+        assert!(of(bad.clone()).is_err(), "{bad}");
+    }
+}
+
 fn files(paths: &[&str]) -> Files {
     let file = ("100644".to_owned(), "a".repeat(40));
     paths.iter().map(|p| ((*p).into(), file.clone())).collect()

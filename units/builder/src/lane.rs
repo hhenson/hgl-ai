@@ -339,6 +339,8 @@ pub struct Prepared {
     pub whole: Option<whole::Whole>,
     /// The plan of a target without a recipe on main.
     pub reviewed: Option<Reviewed>,
+    /// The resolved directory of the target (`units/<unit>`, `libs/<lib>`, `kit`, `contracts`, or `.`).
+    pub(crate) dir: String,
 }
 
 /// Deploy knows a started service only by the version in its `up` (hgl-ai#3467).

@@ -136,6 +136,9 @@ pub struct Options {
     pub waits: crate::waits::Live,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
+    /// Resolved package directory (`units/<unit>`, `libs/<lib>`, `kit`, or `.`).
+    /// Where absent, derived from `recipe.unit`.
+    pub package_dir: Option<String>,
 }
 
 impl Options {
@@ -1217,7 +1220,10 @@ fn drive_inner<const WIDTH: usize>(
     }
     // A stop must reach the scheduler, which records the unfinished steps for requeue.
     let unit = recipe.unit.as_deref().unwrap_or(crate::unit::REPOSITORY);
-    let dir = crate::unit::dir(crate::unit::package(unit));
+    let dir = opts
+        .package_dir
+        .clone()
+        .unwrap_or_else(|| crate::unit::dir(crate::unit::package(unit)));
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(
             ws,

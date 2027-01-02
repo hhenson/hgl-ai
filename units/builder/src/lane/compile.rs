@@ -104,7 +104,7 @@ pub(super) fn compile_kind(step: &crate::Step, platform: Platform) -> Option<Com
 pub(super) fn pin_packers(
     lane: &Lane,
     src: &str,
-    unit: &str,
+    (unit, package_dir): (&str, &str),
     recipe: &mut Recipe,
     platform: Platform,
     whole: Option<&whole::Whole>,
@@ -121,7 +121,7 @@ pub(super) fn pin_packers(
             matches!(step.cwd.as_str(), "" | "."),
             invalid("unexpected pack directory")
         );
-        let path = crate::unit::path(unit, "pack.sh");
+        let path = crate::unit::path_in(package_dir, "pack.sh");
         let script = lane.git(src, &["show", &format!("HEAD:{path}")])?;
         let digest = hex::encode(Sha256::digest(script.as_bytes()));
         // SHA-256 of reviewed pack.sh files without trailing whitespace.

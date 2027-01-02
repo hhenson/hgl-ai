@@ -45,13 +45,38 @@ impl Site {
         ready_base: Option<&'static str>,
         set: impl FnOnce(&mut crate::config::Builder),
     ) -> Self {
+        Self::with_target(unit, false, recipe, ready_base, set).await
+    }
+
+    async fn with_lib(
+        unit: &'static str,
+        recipe: &str,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        Self::with_target(unit, true, recipe, None, set).await
+    }
+
+    async fn with_target(
+        unit: &'static str,
+        is_lib: bool,
+        recipe: &str,
+        ready_base: Option<&'static str>,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
         use crate::unit::HOME;
 
         let recipe = format!("repo='{HOME}'\nunit='{unit}'\n{recipe}");
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let task = dir.join("task");
-        let tests = task.join("src").join(crate::unit::path(unit, "tests.toml"));
+        let target_dir = if is_lib {
+            crate::unit::lib_dir(unit)
+        } else {
+            crate::unit::dir(unit)
+        };
+        let tests = task
+            .join("src")
+            .join(crate::unit::path_in(&target_dir, "tests.toml"));
         fs::create_dir_all(tests.parent().unwrap()).unwrap();
         fs::write(&tests, "").unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
@@ -65,6 +90,7 @@ impl Site {
         let script = Arc::new(Script {
             recipe,
             unit: Some(unit),
+            is_lib,
             ready_base,
             ..Default::default()
         });

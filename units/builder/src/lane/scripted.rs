@@ -68,6 +68,20 @@ pub(crate) struct Script {
     pub artifact_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub recipe: String,
     pub unit: Option<&'static str>,
+    /// Place `unit` under `libs/<unit>` instead of `units/<unit>`.
+    pub is_lib: bool,
+    /// Omit `unit` from `MAIN` so `planned_by_main` uses its reviewed plan.
+    pub not_on_main: bool,
+    /// Optional `libs/<name>/lib.toml` texts by repository path, for library gate tests.
+    pub lib_manifests: Mutex<BTreeMap<String, String>>,
+    /// Optional diff-tree output overriding the default single-file change.
+    pub diff_override: Mutex<Option<String>>,
+    /// Optional `areas` returned by `checks change`, overriding the default.
+    pub areas_override: Mutex<Option<Vec<String>>>,
+    /// Optional reviewed plan files (relative path -> blob text) for a first unit/library.
+    pub plan_files: Mutex<BTreeMap<String, String>>,
+    /// Optional candidate files (relative path -> blob text) under `unit`'s directory at HEAD.
+    pub head_files: Mutex<BTreeMap<String, String>>,
     pub ready_base: Option<&'static str>,
     pub main: Mutex<Option<&'static str>>,
     /// An updated recipe at MAIN, independent of the candidate's edits.
@@ -236,6 +250,12 @@ impl Script {
     /// As one process of `checks` answers them.
     pub(super) fn checks_changes(&self, requests: &[&Value]) -> Vec<(Option<i32>, Value)> {
         self.asked.lock().unwrap().push("checks change".into());
+        if let Some(areas) = self.areas_override.lock().unwrap().clone() {
+            return requests
+                .iter()
+                .map(|_| (Some(0), json!({"areas":areas,"findings":[]})))
+                .collect();
+        }
         let areas = requests.iter().map(|request| {
             if request["tree"]["units/second/change"] == "after" {
                 return "units/second".into();
@@ -250,7 +270,7 @@ impl Script {
             if self.unit() == crate::unit::REPOSITORY {
                 return "other".into();
             }
-            crate::unit::dir(self.unit())
+            self.unit_dir()
         });
         let found = areas.map(|area: String| json!({"areas":[area],"findings":[]}));
         found.map(|result| (Some(0), result)).collect()
@@ -260,6 +280,14 @@ impl Script {
         self.unit.unwrap_or("demo")
     }
 
+    pub(super) fn unit_dir(&self) -> String {
+        if self.is_lib {
+            crate::unit::lib_dir(self.unit())
+        } else {
+            crate::unit::dir(self.unit())
+        }
+    }
+
     pub(super) fn changed_path(&self) -> String {
         if self.kit.load(Ordering::Relaxed) {
             return "kit/change".into();
@@ -267,7 +295,7 @@ impl Script {
         if self.unit() == crate::unit::REPOSITORY {
             return "README.md".into();
         }
-        crate::unit::path(self.unit(), "change")
+        crate::unit::path_in(&self.unit_dir(), "change")
     }
 
     pub(super) fn command(
@@ -379,16 +407,21 @@ impl Script {
     /// What Git prints for `args`.
     fn answer(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         let unit = self.unit();
-        let dir = crate::unit::dir(unit);
+        let dir = self.unit_dir();
         let plan = crate::unit::plan(crate::unit::HOME, unit);
-        let recipe = crate::unit::path(unit, "recipe.toml");
+        let recipe = crate::unit::path_in(&dir, "recipe.toml");
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
-        let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
-        let tests = crate::unit::path(unit, "tests.toml");
+        let head_pack = format!("HEAD:{}", crate::unit::path_in(&dir, "pack.sh"));
+        let tests = crate::unit::path_in(&dir, "tests.toml");
         let head_tests = format!("HEAD:{tests}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
-        let change = format!("A\0{}\0", self.changed_path());
+        let change = self
+            .diff_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| format!("A\0{}\0", self.changed_path()));
         let train = *self.train.lock().unwrap();
         let merged_recipe = self.merged_recipe.lock().unwrap().clone();
         let changed = self.merged.load(Ordering::Relaxed) && merged_recipe.is_some();
@@ -524,8 +557,40 @@ impl Script {
             ["cat-file", "blob", SECOND_RECIPE] | ["show", "HEAD:units/second/recipe.toml"] => {
                 &self.recipe.replace("unit='demo'", "unit='second'")
             }
-            ["--literal-pathspecs", "ls-tree", _, "--", "units/second"] => {
-                "040000 tree second\tunits/second"
+            ["--literal-pathspecs", "ls-tree", _, "--", "units/second"]
+            | [
+                "--literal-pathspecs",
+                "ls-tree",
+                _,
+                "--",
+                "units/second",
+                "libs/second",
+            ] => "040000 tree second\tunits/second",
+            ["cat-file", "blob", spec]
+                if spec.contains(":libs/") && spec.ends_with("/lib.toml") =>
+            {
+                let (_, path) = spec.split_once(':').unwrap();
+                if let Some(body) = self.lib_manifests.lock().unwrap().get(path).cloned() {
+                    file = body;
+                    &file
+                } else {
+                    return Ok(Out {
+                        ok: false,
+                        code: Some(128),
+                        ..Default::default()
+                    });
+                }
+            }
+            ["cat-file", "blob", oid] if oid.starts_with("plan-file:") => {
+                let key = oid.strip_prefix("plan-file:").unwrap();
+                file = self
+                    .plan_files
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| HostError::Failed(format!("missing plan blob {key}")))?;
+                &file
             }
             ["rev-parse", path] if path.ends_with(&recipe_suffix) => {
                 if path.strip_suffix(&recipe_suffix) == Some(MAIN)
@@ -539,7 +604,9 @@ impl Script {
             ["cat-file", "blob", MAIN_RECIPE] => &self.main_recipe.lock().unwrap().clone().unwrap(),
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe && changed => merged_recipe.as_deref().unwrap(),
-            ["show", path] if *path == head_recipe => &self.recipe,
+            ["show", path] if *path == head_recipe || path.ends_with(&recipe_suffix) => {
+                &self.recipe
+            }
             ["ls-tree", "HEAD", "--", path] if *path == tests => {
                 if Path::new(src).join(&tests).is_file() {
                     "tests"
@@ -553,13 +620,34 @@ impl Script {
                 &file
             }
             ["show", path]
-                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
+                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path)
+                    || path.ends_with(&format!(":{tests}")) =>
             {
-                file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
+                let rel = path.split_once(':').map_or(*path, |(_, rel)| rel);
+                file = fs::read_to_string(Path::new(src).join(rel))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
-            ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            ["--literal-pathspecs", "ls-tree", "-z", rev, "--", path]
+                if *rev != "HEAD" && Path::new(src).join(path).is_file() =>
+            {
+                file = format!("100755 blob tracked\t{path}\0");
+                &file
+            }
+            ["--literal-pathspecs", "ls-tree", rev, "--", u, l] if *u == dir || *l == dir => {
+                if *rev == MAIN && self.not_on_main {
+                    ""
+                } else {
+                    &unit_tree
+                }
+            }
+            ["--literal-pathspecs", "ls-tree", rev, "--", path] if *path == dir => {
+                if *rev == MAIN && self.not_on_main {
+                    ""
+                } else {
+                    &unit_tree
+                }
+            }
             // A path in a directory that is named too: Git lists what the directory holds, and
             // not the directory.
             ["ls-tree", "HEAD", "--", "kit", path] if path.starts_with("kit/") => {
@@ -573,7 +661,7 @@ impl Script {
                 }
             }
             ["ls-tree", "HEAD", "--", "kit"] => "040000 tree kit\tkit",
-            // The reviewed plan of the kit or the contracts.
+            // The reviewed plan of the kit, the contracts, or a first unit/library.
             [
                 "--literal-pathspecs",
                 "ls-tree",
@@ -582,9 +670,45 @@ impl Script {
                 MAIN,
                 "--",
                 path,
-            ] if *path == plan => &format!(
-                "100644 blob plan-recipe\t{path}/recipe.toml\0100644 blob plan-tests\t{path}/tests.toml\0"
-            ),
+            ] if *path == plan => {
+                let custom = self.plan_files.lock().unwrap();
+                if !custom.is_empty() {
+                    file = custom
+                        .keys()
+                        .map(|k| format!("100644 blob plan-file:{k}\t{path}/{k}\0"))
+                        .collect();
+                    &file
+                } else {
+                    file = format!(
+                        "100644 blob plan-recipe\t{path}/recipe.toml\0100644 blob plan-tests\t{path}/tests.toml\0"
+                    );
+                    &file
+                }
+            }
+            [
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "-z",
+                "HEAD",
+                "--",
+                path,
+            ] if *path == dir && !self.head_files.lock().unwrap().is_empty() => {
+                let custom = self.head_files.lock().unwrap();
+                let plan_custom = self.plan_files.lock().unwrap();
+                file = custom
+                    .iter()
+                    .map(|(k, v)| {
+                        let oid = if plan_custom.get(k) == Some(v) {
+                            format!("plan-file:{k}")
+                        } else {
+                            format!("head-file:{k}")
+                        };
+                        format!("100644 blob {oid}\t{path}/{k}\0")
+                    })
+                    .collect();
+                &file
+            }
             ["rev-parse", path] if path.strip_prefix(MAIN) == Some(&format!(":{plan}")) => "plan",
             ["cat-file", "blob", "plan-recipe"] => &self.recipe,
             ["cat-file", "blob", "plan-tests"] => {

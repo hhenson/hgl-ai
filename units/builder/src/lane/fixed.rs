@@ -45,7 +45,13 @@ impl Settings {
 }
 
 fn manifest(path: &str) -> Option<&str> {
-    let name = path.strip_prefix("units/")?.strip_suffix("/unit.toml")?;
+    let name = path
+        .strip_prefix("units/")
+        .and_then(|rest| rest.strip_suffix("/unit.toml"))
+        .or_else(|| {
+            path.strip_prefix("libs/")
+                .and_then(|rest| rest.strip_suffix("/lib.toml"))
+        })?;
     (!name.contains('/')).then_some(name)
 }
 
@@ -92,8 +98,10 @@ impl Settings {
                 _ => (),
             }
         }
+        let mut seen = std::collections::BTreeSet::new();
         for (path, text) in manifests {
             let name = manifest(path).context("invalid unit path")?;
+            ensure!(seen.insert(name), "duplicate target {name}");
             add(name, unit_pairs(name, text)?);
         }
         ensure!(!targets.is_empty(), "no main targets at head");
@@ -117,7 +125,10 @@ impl Lane {
                 let pairs = if name == unit::REPOSITORY || unit::is_area(name) {
                     self.cfg.main_pairs(repo, name)?
                 } else {
-                    let path = unit::path(name, "unit.toml");
+                    let dir = self
+                        .dir_at(src, head, name)?
+                        .unwrap_or_else(|| unit::dir(name));
+                    let path = unit::path_in(&dir, unit::manifest_name(&dir));
                     unit_pairs(name, &self.git(src, &["show", &format!("{head}:{path}")])?)?
                 };
                 pairs
@@ -137,8 +148,9 @@ impl Lane {
                         unit::CONTRACTS,
                     ],
                 )?;
-                let manifests =
-                    self.read_tree_files(src, head, ["units"], |path| manifest(path).is_some())?;
+                let manifests = self.read_tree_files(src, head, ["units", "libs"], |path| {
+                    manifest(path).is_some()
+                })?;
                 self.cfg.repository_targets(repo, &root, &manifests)?
             };
             Ok((tip.into(), targets))
@@ -149,6 +161,7 @@ impl Lane {
         &self,
         src: &str,
         unit: &str,
+        dir: &str,
         recipe: &Recipe,
         reviewed: Option<&Reviewed>,
         left_out: &std::collections::BTreeSet<String>,
@@ -156,7 +169,7 @@ impl Lane {
         let text = if let Some(plan) = reviewed {
             Some(plan.tests.clone())
         } else {
-            let file = unit::path(unit, "tests.toml");
+            let file = unit::path_in(dir, "tests.toml");
             let found = self.git(src, &["ls-tree", "HEAD", "--", &file])?;
             (!found.is_empty())
                 .then(|| self.blob(src, &format!("HEAD:{file}")))
@@ -263,6 +276,48 @@ mod tests {
             cfg.repository_targets("demo", "", &BTreeMap::new())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn full_main_includes_library_manifests_and_refuses_name_collisions() {
+        let cfg: Settings = serde_json::from_value(json!({
+            "host":"host-a","root":"unused","tree":"unused","checks":"unused","toolchain":"fixture",
+            "main_platforms":{"demo":{"platforms":["linux"]}}
+        }))
+        .unwrap();
+        let files = BTreeMap::from([
+            (
+                "units/cli/unit.toml".into(),
+                "name='cli'\nplatforms=['linux-x86_64']".into(),
+            ),
+            (
+                "libs/recipe/lib.toml".into(),
+                "name='recipe'\njob='reads recipes'\nplatforms=['linux-x86_64','macos-arm64']\nusers=['cli']".into(),
+            ),
+        ]);
+        assert!(manifest("libs/recipe/nested/lib.toml").is_none());
+        let targets = cfg.repository_targets("demo", "", &files).unwrap();
+        assert_eq!(
+            targets,
+            [
+                ("cli", "linux", "x86_64"),
+                ("recipe", "linux", "x86_64"),
+                ("recipe", "macos", "aarch64"),
+            ]
+            .map(|(unit, os, arch)| (unit.into(), os.into(), arch.into()))
+            .into()
+        );
+        let dup = BTreeMap::from([
+            (
+                "units/recipe/unit.toml".into(),
+                "name='recipe'\nplatforms=['linux-x86_64']".into(),
+            ),
+            (
+                "libs/recipe/lib.toml".into(),
+                "name='recipe'\nplatforms=['linux-x86_64']".into(),
+            ),
+        ]);
+        assert!(cfg.repository_targets("demo", "", &dup).is_err());
     }
 
     #[test]

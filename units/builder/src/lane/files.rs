@@ -20,9 +20,10 @@ impl Lane {
         &self,
         src: &str,
         unit: &str,
+        dir: &str,
         head: &str,
     ) -> Result<BTreeMap<String, String>> {
-        let mut own = vec![format!("units/{unit}/unit.toml")];
+        let mut own = vec![crate::unit::path_in(dir, crate::unit::manifest_name(dir))];
         if unit == "release" {
             own.push("units/release/release.toml".into());
         }
