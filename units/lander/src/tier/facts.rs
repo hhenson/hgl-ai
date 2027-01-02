@@ -57,7 +57,7 @@ fn names(m: &Message, schema_id: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Visit {
     #[default]
     Initial,
@@ -311,6 +311,164 @@ pub(crate) fn bound(t: Target<'_>, originals: &[&Message]) -> Result<(Seen, bool
         after,
     };
     Ok((seen, pull.draft(t)?))
+}
+
+/// The active Ready head for `(repo, pr)` from deduplicated original events, if any.
+/// Reuses [Pull] so closed states, delayed reads, thread-snapshot excursions, and
+/// same-SHA higher-push returns match [bound]. Returns `(issue, head)`.
+pub(crate) fn ready_head(
+    repo: &str,
+    pr: u64,
+    task: Option<u64>,
+    originals: &[&Message],
+) -> Option<(u64, String)> {
+    let mut pull = Pull::default();
+    let mut retired = std::collections::BTreeSet::new();
+    let mut ready_after = 0;
+    let mut last_head_at = 0;
+    let mut returning = false;
+    for &m in originals {
+        let Some(a) = &m.env.about else { continue };
+        if m.env.sender != "forge"
+            || m.env.v != 1
+            || a.repo.as_deref() != Some(repo)
+            || a.pr != Some(pr)
+        {
+            continue;
+        }
+        if m.env.kind != "evt.forge.pr"
+            && !(m.env.kind == "evt.forge.review" && m.body["kind"] == "review-threads")
+        {
+            continue;
+        }
+        let prev_head = pull.head;
+        let prev_visit = pull.visit;
+        let prev_after = pull.after;
+        if pull.event(m).is_err() {
+            return None;
+        }
+        if pull.visit == Visit::Closed {
+            if let Some(old) = prev_head {
+                retired.insert(old);
+            }
+            ready_after = m.place.seq;
+            last_head_at = m.place.seq;
+            returning = false;
+            continue;
+        }
+        if prev_visit == Visit::Closed {
+            if let Some(old) = prev_head
+                && Some(old) != pull.head
+            {
+                retired.insert(old);
+            }
+            ready_after = m.place.seq;
+            last_head_at = m.place.seq;
+            returning = true;
+            continue;
+        }
+        if pull.visit == Visit::UnknownPush {
+            if let Some(old) = prev_head {
+                retired.insert(old);
+            }
+            ready_after = m.place.seq;
+            last_head_at = m.place.seq;
+            returning = false;
+            continue;
+        }
+        if pull.head != prev_head {
+            if let Some(old) = prev_head {
+                retired.insert(old);
+            }
+            let was_retired = pull.head.is_some_and(|h| retired.contains(h));
+            if pull.visit == Visit::Established && pull.after > prev_after {
+                if let Some(h) = pull.head {
+                    retired.remove(h);
+                }
+                ready_after = if was_retired {
+                    m.place.seq
+                } else {
+                    last_head_at
+                };
+                returning = false;
+            } else if was_retired {
+                returning = true;
+                ready_after = m.place.seq;
+            } else if prev_head.is_some() {
+                ready_after = last_head_at;
+                returning = false;
+            } else {
+                ready_after = 0;
+                returning = false;
+            }
+        } else if pull.visit == Visit::Established
+            && pull.after > prev_after
+            && (prev_visit == Visit::Established || returning || prev_visit == Visit::UnknownPush)
+        {
+            if let Some(h) = pull.head {
+                retired.remove(h);
+            }
+            ready_after = m.place.seq;
+            returning = false;
+        }
+        if pull.head != prev_head
+            || pull.after > prev_after
+            || matches!(
+                m.body["kind"].as_str(),
+                Some("pull-request-opened" | "pull-request-synchronized")
+            )
+        {
+            last_head_at = m.place.seq;
+        }
+    }
+    if pull.visit == Visit::Closed || (pull.visit == Visit::Initial && pull.head.is_none()) {
+        return None;
+    }
+    let pr_head = pull.head;
+    let mut best: Option<(u64, u64, &str, bool)> = None;
+    for &m in originals {
+        if m.env.kind != "evt.roles.ready" {
+            continue;
+        }
+        let Some(a) = &m.env.about else { continue };
+        let Some(head) = a.head.as_deref().filter(|s| super::full_head(s)) else {
+            continue;
+        };
+        let Some(ready_issue) = a.issue.filter(|&i| i > 0) else {
+            continue;
+        };
+        let named_pr = a.pr == Some(pr);
+        let issue = match task {
+            Some(t) if t != ready_issue => continue,
+            Some(t) => t,
+            None if named_pr => ready_issue,
+            None => continue,
+        };
+        if !named_pr && pr_head != Some(head) {
+            continue;
+        }
+        let target = Target {
+            repo,
+            issue,
+            pr,
+            head,
+            main: "",
+        };
+        if !crate::evidence::ready(m, target) {
+            continue;
+        }
+        best = Some((m.place.seq, issue, head, named_pr));
+    }
+    let (ready_seq, issue, head, named_pr) = best?;
+    match pr_head {
+        Some(current) if current == head => {
+            if returning || ready_seq <= ready_after {
+                return None;
+            }
+            Some((issue, head.to_owned()))
+        }
+        _ => (named_pr && ready_seq > last_head_at).then(|| (issue, head.to_owned())),
+    }
 }
 
 // Reuse the same head observations as the tier check. A read or label can

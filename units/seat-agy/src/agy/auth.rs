@@ -63,14 +63,16 @@ pub(super) fn nonblank(path: &Path) -> bool {
 }
 
 /// Login, where and usage must all agree with the layout exposed to run.
-pub async fn active(cfg: &super::Config) -> Result<Option<&'static str>, super::NoVersion> {
+pub async fn active(
+    cfg: &super::Config,
+) -> Result<Option<&'static str>, hgl_ai_kit::adaptor::frame::NotInstalled> {
     let dir = cfg.home.join(NATIVE);
     let version = if has_candidate(&dir) {
         Some(super::version(cfg).await?)
     } else {
         None
     };
-    token(&dir, version.as_deref()).map_err(|e| super::NoVersion::other(e.to_string()))
+    token(&dir, version.as_deref()).map_err(|e| super::version_error(e.to_string()))
 }
 
 // Even a sole remaining token can belong to an older or newer CLI.

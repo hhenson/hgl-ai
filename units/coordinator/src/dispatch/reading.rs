@@ -266,6 +266,23 @@ impl Kept {
         Some(keys.map(|key| kept.rows[key].clone()).collect())
     }
 
+    async fn refresh_rows(&self, hub: &dyn Hub, reads: usize) -> Result<Option<Revision>> {
+        let Some(doc) = hub.doc_get(KEY).await? else {
+            return Ok(None);
+        };
+        let at = doc.revision;
+        {
+            let kept = lock(&self.rows);
+            if kept.whole && kept.at == Some(at) {
+                return Ok(Some(at));
+            }
+        }
+        let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+        let archived = archived(hub, reads, journal.open_archives.as_ref()).await?;
+        self.fill(at, journal.row.saved(doc.created), Some(archived));
+        Ok(Some(at))
+    }
+
     /// The row of each task that has not ended, and the pool revision that they are
     /// of.
     pub(super) async fn rows(
@@ -273,18 +290,29 @@ impl Kept {
         hub: &dyn Hub,
         reads: usize,
     ) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
-        let Some(doc) = hub.doc_get(KEY).await? else {
+        let Some(at) = self.refresh_rows(hub, reads).await? else {
             return Ok(None);
         };
-        let at = doc.revision;
-        if let Some(rows) = self.open(at) {
-            return Ok(Some((rows, at)));
-        }
-        let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-        let archived = archived(hub, reads, journal.open_archives.as_ref()).await?;
-        self.fill(at, journal.row.saved(doc.created), Some(archived));
         let rows = self.open(at).context("pool moved during selection")?;
         Ok(Some((rows, at)))
+    }
+
+    /// The open tasks waiting on `keys`, and the pool revision that they are of.
+    pub(super) async fn waiters(
+        &self,
+        hub: &dyn Hub,
+        reads: usize,
+        keys: &BTreeSet<super::touch::Key>,
+    ) -> Result<Option<(BTreeSet<Task>, Revision)>> {
+        let Some(at) = self.refresh_rows(hub, reads).await? else {
+            return Ok(None);
+        };
+        let kept = lock(&self.rows);
+        ensure!(
+            kept.whole && kept.at == Some(at),
+            "pool moved during selection"
+        );
+        Ok(Some((kept.waiters.of(keys), at)))
     }
 
     /// The row of a task, as the pool read or saved last has it.
@@ -515,6 +543,19 @@ impl Reading {
 
     pub(super) fn selected(&self, keys: &BTreeSet<super::touch::Key>) -> BTreeSet<Task> {
         self.kept.selected(keys)
+    }
+
+    /// The open tasks waiting on `keys`, and the pool revision that they are of.
+    pub(super) async fn waiters(
+        &self,
+        hub: &dyn Hub,
+        keys: &BTreeSet<super::touch::Key>,
+    ) -> Result<Option<(BTreeSet<Task>, Revision)>> {
+        let read = self.kept.waiters(hub, self.document_reads(), keys).await?;
+        if let Some((_, at)) = &read {
+            self.pool_at(*at);
+        }
+        Ok(read)
     }
 
     /// The row of each task that has not ended, and the pool revision that they are

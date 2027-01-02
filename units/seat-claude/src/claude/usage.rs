@@ -289,7 +289,7 @@ pub struct Sources<'a> {
     pub claude: &'a Path,
     pub dir: &'a Path,
     pub timeout: Duration,
-    pub cleanup: super::child::Cleanup,
+    pub cleanup: hgl_ai_kit::adaptor::child::Cleanup,
 }
 
 /// `usage`: the login's record. A login with no saved credentials is not signed in,
@@ -331,14 +331,14 @@ pub(super) fn home(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<&
 /// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
 /// credential.
 pub(super) async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
-    use super::child::{Failure, output};
+    use hgl_ai_kit::adaptor::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
     let mut cmd = super::keychain::command(src.claude, src.env, home(src.env))
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;
     cmd.env(super::VARIABLE, src.dir)
         .args(args)
         .stderr(std::process::Stdio::null());
-    let (ok, bytes) = output(cmd, LIMIT, src.timeout, src.cleanup)
+    let out = output(cmd, LIMIT, src.timeout, src.cleanup)
         .await
         .map_err(|e| {
             Skipped::new(match e {
@@ -352,14 +352,14 @@ pub(super) async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<Strin
                 Failure::TimedOut => "CLI check timed out",
             })
         })?;
-    if !ok {
+    if !out.ok {
         return Err(Skipped::new(if args == ["auth", "status"] {
             "not signed in"
         } else {
             "CLI usage check failed"
         }));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]

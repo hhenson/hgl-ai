@@ -18,7 +18,7 @@ use std::{
 
 mod facts;
 pub(crate) use facts::{
-    LabelHistory, Labels, Seen, bound, carry_visit, from_originals, require_ready,
+    LabelHistory, Labels, Seen, bound, carry_visit, from_originals, ready_head, require_ready,
 };
 #[cfg(test)]
 mod tests;

@@ -848,106 +848,6 @@ fn fact_key(subject: &str, seq: u64) -> String {
     format!("{FACT}{subject}!{seq:020}")
 }
 
-/// The active Ready head for `(repo, pr)` from deduplicated original events, if any.
-/// Returns `(issue, head)`.
-pub(crate) fn ready_head(
-    repo: &str,
-    pr: u64,
-    task: Option<u64>,
-    originals: &[&Message],
-) -> Option<(u64, String)> {
-    let mut closed_at = 0;
-    let mut pr_head: Option<&str> = None;
-    let mut pr_seq = 0;
-    let mut last_push = 0;
-    for &m in originals {
-        let Some(a) = &m.env.about else { continue };
-        if m.env.sender != "forge"
-            || m.env.v != 1
-            || m.env.kind != "evt.forge.pr"
-            || a.repo.as_deref() != Some(repo)
-            || a.pr != Some(pr)
-        {
-            continue;
-        }
-        let head = a.head.as_deref().filter(|s| crate::git::full_head(s));
-        match m.body["kind"].as_str() {
-            Some("pull-request-closed" | "pull-request-merged") => {
-                closed_at = m.place.seq;
-                pr_head = None;
-                pr_seq = m.place.seq;
-            }
-            Some("pull-request-synchronized") => {
-                let push = m.body["push"].as_u64().unwrap_or(0);
-                if push > 0 && push < last_push {
-                    continue;
-                }
-                if push > last_push {
-                    last_push = push;
-                }
-                if let Some(h) = head {
-                    pr_head = Some(h);
-                    pr_seq = m.place.seq;
-                }
-            }
-            Some("pull-request-opened" | "pull-request-read") => {
-                if let Some(h) = head
-                    && pr_head != Some(h)
-                {
-                    pr_head = Some(h);
-                    pr_seq = m.place.seq;
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut best: Option<(u64, u64, &str, bool)> = None;
-    for &m in originals {
-        if m.place.seq <= closed_at || m.env.kind != "evt.roles.ready" {
-            continue;
-        }
-        let Some(a) = &m.env.about else { continue };
-        let Some(head) = a.head.as_deref().filter(|s| crate::git::full_head(s)) else {
-            continue;
-        };
-        let Some(ready_issue) = a.issue.filter(|&i| i > 0) else {
-            continue;
-        };
-        let named_pr = a.pr == Some(pr);
-        let issue = match task {
-            Some(t) if t != ready_issue => continue,
-            Some(t) => t,
-            None if named_pr => ready_issue,
-            None => continue,
-        };
-        if !named_pr && pr_head != Some(head) {
-            continue;
-        }
-        let target = Target {
-            repo,
-            issue,
-            pr,
-            head,
-            main: "",
-        };
-        if !crate::evidence::ready(m, target) {
-            continue;
-        }
-        best = Some((m.place.seq, issue, head, named_pr));
-    }
-    let (ready_seq, issue, head, named_pr) = best?;
-    match pr_head {
-        Some(current) if current == head => {
-            if crate::visits::came_back(originals.iter().copied(), (repo, pr, head), ready_seq) {
-                return None;
-            }
-            Some((issue, head.to_owned()))
-        }
-        Some(_) => (named_pr && ready_seq > pr_seq).then(|| (issue, head.to_owned())),
-        None => (closed_at == 0 && named_pr).then(|| (issue, head.to_owned())),
-    }
-}
-
 /// The rows of the index for these facts, each with its page.
 fn fact_rows<'a>(facts: impl Iterator<Item = (&'a str, &'a Message)>) -> Changes {
     let mut changes = Changes::new();
@@ -1531,15 +1431,6 @@ impl Snapshot {
         for (key, _) in self.index.under(self.head.root.as_ref(), &open).await? {
             prs.insert(number(&key, '#')?);
         }
-        for (_, m) in self.recent.values() {
-            if m.env.kind == "evt.roles.ready"
-                && let Some(a) = &m.env.about
-                && a.repo.as_deref() == Some(repo)
-                && let Some(pr) = a.pr.filter(|&pr| pr > 0)
-            {
-                prs.insert(pr);
-            }
-        }
         prs.retain(|pr| !skip.contains(pr));
         if prs.is_empty() {
             return Ok(Vec::new());
@@ -1583,7 +1474,7 @@ impl Snapshot {
             let Ok(originals) = crate::evidence::originals(&events) else {
                 continue;
             };
-            if let Some((issue, head)) = ready_head(repo, pr, task, &originals) {
+            if let Some((issue, head)) = crate::tier::ready_head(repo, pr, task, &originals) {
                 ready.push((pr, issue, head));
             }
         }
