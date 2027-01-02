@@ -3476,11 +3476,133 @@ async fn a_held_train_is_told_with_its_command() {
         fleet.inject_stall(&event);
         let want = format!(
             "stall: demo train held by the red build limit since 20270101T082300Z: \
-             20 spent, next step 43, limit {limit}\nTo go on: {}",
+             20 spent, next step 43, limit {limit} (#34, #36, #41)\nTo go on: {}",
             event["body"]["command"].as_str().unwrap()
         );
         assert_eq!(fleet.attempts.recv().await.unwrap().title, want);
     }
+}
+
+/// `next == 0` with a non-zero `figure` is refused even when `spent > figure`, matching State.
+#[tokio::test]
+async fn a_held_train_with_zero_next_and_nonzero_figure_is_refused() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+
+    let mut bad = v9_example("train-held", "held-zero-next");
+    bad["body"]["spent"] = json!(25);
+    bad["body"]["next"] = json!(0);
+    bad["body"]["figure"] = json!(24);
+    fleet.inject_stall(&bad);
+    let outcome = handled(&mut up, "held-zero-next").await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    assert_eq!(fleet.item("held-zero-next").await, None);
+
+    // Zero next is allowed when figure is 0 (`ok/no-extra-builds-allowed.json`).
+    let mut zero = v9_example("train-held", "held-zero-figure");
+    zero["body"]["spent"] = json!(0);
+    zero["body"]["next"] = json!(0);
+    zero["body"]["figure"] = json!(0);
+    fleet.inject_stall(&zero);
+    assert_eq!(handled(&mut up, "held-zero-figure").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+}
+
+/// Before reminding of a held train, `doc.lander.held.<repo>` is read: fresh `members` and
+/// `command` come from the document; a failed or invalid read ends nothing; a changed hold
+/// figure/since or deleted document resolves the stall and sends no reminder.
+#[tokio::test]
+async fn a_held_train_reminds_from_doc_lander_held_with_fresh_members_and_command() {
+    let mut fleet = Fleet::new(&[]).await;
+    let unreadable = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+    let hub: Arc<dyn Hub> = Arc::new(test_hub::FaultHub::wrap(
+        Arc::new(fleet.notifier()),
+        InvalidDocHooks(unreadable.clone()),
+    ));
+    let lander = fleet.bus.connect("lander");
+    let mut held: Value =
+        serde_json::from_str(&CONTRACTS["lander/doc.lander.held.v1.examples/ok/hold.json"])
+            .unwrap();
+    let rev = lander
+        .doc_create("doc.lander.held.demo", held.clone())
+        .await
+        .unwrap();
+
+    let mut up = fleet.start_with(hub).await;
+    let event = v9_example("train-held", "held-1");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "held-1").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+
+    // Update only `members` and `command` (e.g. a new `--at` revision): Watcher sends no new
+    // event, so the reminder takes both from `doc.lander.held.demo`.
+    let updated_cmd = "hgl-ai land override drop demo#34 --at 9 --reason 'red  build'";
+    held["members"] = json!([34, 41]);
+    held["command"] = json!(updated_cmd);
+    let rev = lander
+        .doc_update("doc.lander.held.demo", held.clone(), rev)
+        .await
+        .unwrap();
+
+    // A failed read of `doc.lander.held.demo` ends nothing and sends no reminder.
+    fleet.after(3600);
+    unreadable
+        .lock()
+        .unwrap()
+        .insert("doc.lander.held.demo".into());
+    fleet.watched(&mut up, 1, TRACKED).await;
+    assert!(fleet.attempts.try_recv().is_err());
+    unreadable.lock().unwrap().clear();
+
+    // An invalid document (`next == 0` with non-zero `figure`) also ends nothing.
+    let mut corrupt = held.clone();
+    corrupt["spent"] = json!(25);
+    corrupt["next"] = json!(0);
+    let rev = lander
+        .doc_update("doc.lander.held.demo", corrupt, rev)
+        .await
+        .unwrap();
+    fleet.watched(&mut up, 2, TRACKED).await;
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // Restore valid document with the updated `members` and `command`: next tick reminds with both.
+    let rev = lander
+        .doc_update("doc.lander.held.demo", held.clone(), rev)
+        .await
+        .unwrap();
+    fleet.watched(&mut up, 3, TRACKED).await;
+    let reminder = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        reminder.title,
+        format!(
+            "stall still open: demo train held by the red build limit since 20270101T082300Z: \
+             20 spent, next step 43, limit 24 (#34, #41)\nTo go on: {updated_cmd}"
+        )
+    );
+
+    // Changing `figure` (or `since`/`spent`/`next`) ends the old hold without reminding.
+    let mut raised = held.clone();
+    raised["figure"] = json!(40);
+    let rev = lander
+        .doc_update("doc.lander.held.demo", raised, rev)
+        .await
+        .unwrap();
+    fleet.after(7200);
+    fleet.watched(&mut up, 4, "no active stall").await;
+    assert!(fleet.attempts.try_recv().is_err());
+
+    // A second hold whose document is deleted when the train goes on also resolves cleanly.
+    let second = v9_example("train-held-figure-raised-too-little", "held-2");
+    fleet.inject_stall(&second);
+    assert_eq!(handled(&mut up, "held-2").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+    lander
+        .doc_delete("doc.lander.held.demo", rev)
+        .await
+        .unwrap();
+    fleet.after(3600);
+    fleet.watched(&mut up, 5, "no active stall").await;
+    assert!(fleet.attempts.try_recv().is_err());
 }
 
 /// The checks are of v6: v4 lets a further field of a disk stall be anything.

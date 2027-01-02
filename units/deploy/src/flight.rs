@@ -112,13 +112,11 @@ pub(crate) async fn current(h: &dyn Hub) -> Result<Option<Flight>> {
 
 pub(crate) async fn before_set_save(h: &dyn Hub, current: Option<&Flight>) -> Result<()> {
     let wanted = current.map(Key::of);
+    let value = current.map(serde_json::to_value).transpose()?;
     for (key, flight, revision) in read(h, PREFIX).await? {
-        if wanted.as_ref() == Some(&key) {
-            ensure!(
-                serde_json::to_value(flight)? == serde_json::to_value(current.unwrap())?,
-                "the open flight document names another order"
-            );
-        } else {
+        let unchanged =
+            wanted.as_ref() == Some(&key) && value.as_ref() == Some(&serde_json::to_value(flight)?);
+        if !unchanged {
             end(h, &key, revision).await?;
         }
     }
@@ -184,28 +182,45 @@ mod tests {
             ..Plan::default()
         };
         let mut revision = plan.save(&hub, Revision(0)).await.unwrap();
-        let key = Key::of(plan.flight.as_ref().unwrap());
 
-        for save in 0..2 {
+        for save in 0..3 {
+            let key = Key::of(plan.flight.as_ref().unwrap());
             let set = hub.doc_get(SET).await.unwrap().unwrap();
             let document = hub.doc_get(&key.name().unwrap()).await.unwrap().unwrap();
             assert_eq!(document.value, set.value["flight"], "save {save}");
-            if save == 0 {
-                revision = plan.save(&hub, revision).await.unwrap();
+            match save {
+                0 => plan.flight.as_mut().unwrap().blocked = Some("waiting for health".into()),
+                1 => plan.flight = Some(order("host/c", "unit/d")),
+                _ => {}
             }
+            revision = plan.save(&hub, revision).await.unwrap();
         }
 
+        let old = Key::of(&order("host/a", "unit/b"));
+        assert!(hub.doc_get(&old.name().unwrap()).await.unwrap().is_none());
         plan.flight = None;
         plan.save(&hub, revision).await.unwrap();
         let set = hub.doc_get(SET).await.unwrap().unwrap();
         assert_eq!(set.value["flight"], Value::Null);
-        assert!(hub.doc_get(&key.name().unwrap()).await.unwrap().is_none());
+        let current = Key::of(&order("host/c", "unit/d"));
+        assert!(
+            hub.doc_get(&current.name().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn loads_prefer_the_open_flight_and_read_escaped_key_parts() {
         let (memory, _) = MemoryHub::scripted();
         let hub = memory.connect("deploy");
+        let in_set = order("set/host", "set/unit");
+        let plan = Plan {
+            flight: Some(in_set.clone()),
+            ..Plan::default()
+        };
+        put(&hub, SET, json!(plan), Revision(0)).await.unwrap();
         let flight = order("host/a", "unit/b");
         let key = Key::of(&flight);
         let revision = open(&hub, &key, &flight).await.unwrap().unwrap();
@@ -216,11 +231,13 @@ mod tests {
         assert_eq!(found[0].0, key);
         assert_eq!(found[0].1.id(), flight.id());
         let (plan, _) = Plan::load(&hub).await.unwrap();
+        assert_eq!(plan.flight.unwrap().id(), in_set.id());
+        let (plan, _) = Plan::load_agent(&hub).await.unwrap();
         assert_eq!(plan.flight.unwrap().id(), flight.id());
 
         end(&hub, &key, revision).await.unwrap();
         assert!(of_host(&hub, "host/a").await.unwrap().is_empty());
-        let (plan, _) = Plan::load(&hub).await.unwrap();
-        assert!(plan.flight.is_none());
+        let (plan, _) = Plan::load_agent(&hub).await.unwrap();
+        assert_eq!(plan.flight.unwrap().id(), in_set.id());
     }
 }

@@ -361,6 +361,10 @@ impl Plan {
         p.fence_legacy();
         p.place_legacy();
         p.finish_legacy();
+        Ok((p, revision))
+    }
+    pub(crate) async fn load_agent(h: &dyn Hub) -> Result<(Self, Revision)> {
+        let (mut p, revision) = Self::load(h).await?;
         if let Some(flight) = flight::current(h).await? {
             p.flight = Some(flight);
         }
