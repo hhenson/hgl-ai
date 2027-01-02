@@ -21,6 +21,7 @@ build=@BUILD_USER@
 build_uid=@BUILD_UID@
 build_home=@BUILD_HOME@
 units=@UNITS@
+shares=${units%/*}/cap-shares
 helper=@HELPER@
 helper_sha=@HELPER_SHA@
 reboot=@REBOOT@
@@ -170,6 +171,30 @@ known_reboot() {
     protected_file "$units/deploy/hgl-ai-reboot" 755
     sum=$(shasum -a 256 < "$units/deploy/hgl-ai-reboot")
     [ "${sum%% *}" = "$reboot_sha" ] || fail "$units/deploy/hgl-ai-reboot is another helper"
+}
+
+shares_expect() {
+    seat_gid=$(id -g "$user")
+    case "$seat_gid" in ''|0*|*[!0-9]*) fail "cannot tell the group of $user" ;; esac
+    if [ -n "$build" ]; then
+        build_gid=$(id -g "$build")
+        case "$build_gid" in ''|0*|*[!0-9]*) fail "cannot tell the group of $build" ;; esac
+    else
+        build_gid=$seat_gid
+    fi
+    if [ "$seat_gid" = "$build_gid" ]; then
+        shares_gid=$seat_gid shares_mode=1770
+    else
+        shares_gid=0 shares_mode=1777
+    fi
+}
+
+known_shares() {
+    shares_expect
+    [ -d "$shares" ] && [ ! -L "$shares" ] &&
+        [ "$(stat -f '%u %g %Lp' "$shares")" = "0 $shares_gid $shares_mode" ] ||
+        fail "$shares is no cap shares directory of root with group $shares_gid and mode $shares_mode"
+    no_acl "$shares"
 }
 
 # The agent's report on the hub outlives `back`, and the agent halts a roll from any other
@@ -449,6 +474,7 @@ known() {
         fi
     done
     if there "$units/deploy/hgl-ai-reboot"; then known_reboot; fi
+    if there "$shares"; then known_shares; fi
 }
 
 # No roll of $1 is half done, and a service has the definition of its selected slot at boot, or
@@ -688,6 +714,15 @@ if [ "$fresh_install" = yes ] && [ -n "$lane" ]; then stop_retired; fi
 if ! there "$units"; then mkdir -m 755 "$units"; fi
 protected_dir "$units"
 tmp=$(mktemp -d "$units/.tmp.XXXXXXXX")
+if ! there "$shares"; then
+    shares_expect
+    mkdir "$tmp/cap-shares"
+    chown "0:$shares_gid" "$tmp/cap-shares"
+    chmod "$shares_mode" "$tmp/cap-shares"
+    mv "$tmp/cap-shares" "$shares"
+    echo "made $shares"
+fi
+known_shares
 
 text rules > "$tmp/rules"
 visudo -cf "$tmp/rules" >/dev/null || fail 'sudo does not take the rules'

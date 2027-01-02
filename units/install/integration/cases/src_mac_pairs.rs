@@ -17,6 +17,8 @@ id)
     -u) cat "$state/me" ;;
     '-u _seat') echo 471 ;;
     '-u _build') echo 472 ;;
+    '-g _seat') cat "$state/seat-gid" 2>/dev/null || echo 20 ;;
+    '-g _build') cat "$state/build-gid" 2>/dev/null || echo 20 ;;
     '-Gn _seat') cat "$state/groups" ;;
     '-Gn _build') echo staff ;;
     *) exit 1 ;;
@@ -26,6 +28,7 @@ stat)
     %u) echo 0 ;;
     %Lp) real %a %Lp "$3" ;;
     '%u %Lp') echo "$(cat "$state/owner") $(real %a %Lp "$3")" ;;
+    '%u %g %Lp') echo "$(cat "$state/shares-owner" 2>/dev/null || echo 0) $(cat "$state/shares-gid" 2>/dev/null || echo 20) $(real %a %Lp "$3")" ;;
     *) echo "0 $(real '%a %h' '%Lp %l' "$3")" ;;
     esac ;;
 ls)
@@ -46,7 +49,11 @@ lockf)
     if [ -x /usr/bin/flock ]; then exec /usr/bin/flock -n "$3"; fi
     exec /usr/bin/lockf -t 0 "$3" ;;
 sysctl) echo this-boot ;;
-visudo | chown | sync) ;;
+visudo | sync) ;;
+chown)
+    case "$1" in
+        0:*) echo "${1#0:}" > "$state/shares-gid" ;;
+    esac ;;
 launchctl)
     for label; do :; done
     label=${label##*/}
@@ -1150,5 +1157,59 @@ fi
         let e = mac.run().unwrap_err().to_string();
         assert!(e.contains("deploy-agent does not keep running"), "{e}");
         assert_eq!(count(&mac.calls(), "kickstart deploy-agent"), 1);
+    }
+
+    #[test]
+    fn cap_shares_is_made_checked_and_kept_across_back() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let mac = Mac::of(true);
+        let shares = mac.root.join("cap-shares");
+        assert!(!shares.exists());
+        let said = mac.run().unwrap();
+        assert!(
+            said.contains("made ") && said.contains("cap-shares"),
+            "{said}"
+        );
+        assert!(shares.is_dir());
+        assert_eq!(shares.metadata().unwrap().mode() & 0o7777, 0o1770);
+        mac.call(&["check"]).unwrap();
+
+        // Wrong mode, wrong group, ACL or symlink is refused before changes.
+        fs::set_permissions(&shares, fs::Permissions::from_mode(0o770)).unwrap();
+        let e = mac.call(&["check"]).unwrap_err().to_string();
+        assert!(e.contains("cap shares directory"), "{e}");
+        fs::set_permissions(&shares, fs::Permissions::from_mode(0o1770)).unwrap();
+
+        fs::write(mac.root.join("state/shares-gid"), "99").unwrap();
+        let e = mac.call(&["check"]).unwrap_err().to_string();
+        assert!(e.contains("cap shares directory"), "{e}");
+        fs::write(mac.root.join("state/shares-gid"), "20").unwrap();
+
+        fs::write(mac.root.join("state/acl"), shares.to_str().unwrap()).unwrap();
+        let e = mac.call(&["check"]).unwrap_err().to_string();
+        assert!(e.contains("has an ACL"), "{e}");
+        fs::write(mac.root.join("state/acl"), "").unwrap();
+
+        // Way back keeps cap-shares in place for running bootstrap services.
+        mac.call(&["back"]).unwrap();
+        assert!(shares.is_dir());
+        assert_eq!(shares.metadata().unwrap().mode() & 0o7777, 0o1770);
+
+        // Distinct primary GIDs between seat and build get 0:0 mode 1777.
+        let split = Mac::of(true);
+        fs::write(split.root.join("state/seat-gid"), "77").unwrap();
+        fs::write(split.root.join("state/build-gid"), "88").unwrap();
+        split.run().unwrap();
+        let split_shares = split.root.join("cap-shares");
+        assert!(split_shares.is_dir());
+        assert_eq!(split_shares.metadata().unwrap().mode() & 0o7777, 0o1777);
+        assert_eq!(
+            fs::read_to_string(split.root.join("state/shares-gid"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        split.call(&["check"]).unwrap();
     }
 }

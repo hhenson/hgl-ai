@@ -1029,6 +1029,49 @@ pub(crate) fn units(home: &Path) -> Result<PathBuf> {
         .join("units"))
 }
 
+/// Where cap keeps its lock-file shares on this Mac: beside the homes of a dedicated Mac,
+/// or inside the private stack of a single-user Mac. Linux uses abstract sockets.
+pub(crate) fn shares_dir(home: &Path, role: Role) -> Result<Option<PathBuf>> {
+    match role {
+        Role::Hub => Ok(None),
+        Role::Seat | Role::Build => Ok(Some(
+            home.parent()
+                .context("no parent of this home")?
+                .join("cap-shares"),
+        )),
+        Role::Single => Ok(Some(home.join("cap-shares"))),
+    }
+}
+
+/// Doctor's row for the shared `cap-shares` directory of a dedicated Mac.
+pub(crate) fn shares_row(host: &Host) -> Check {
+    let name = "cap shares";
+    let fix = "run the Mac bootstrap or install mac-pairs as root";
+    let path = match shares_dir(&host.home, host.role) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Check::ok(name, "not used on this role"),
+        Err(e) => return Check::fail(name, format!("{e:#}"), fix),
+    };
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Check::warn(name, format!("{} is missing", path.display()), fix);
+        }
+        Err(e) => {
+            return Check::fail(name, format!("cannot inspect {}: {e}", path.display()), fix);
+        }
+    };
+    let mode = meta.mode() & 0o7777;
+    let found = Found::new(&meta).folder().owner(host.root.uid).also(
+        matches!(mode, 0o1770 | 0o1777),
+        format!("its mode is {mode:04o}, not 1770 or 1777"),
+    );
+    match found.accept("unsafe cap shares", &path) {
+        Ok(()) => Check::ok(name, format!("{} ({mode:04o})", path.display())),
+        Err(e) => Check::fail(name, format!("{e:#}"), fix),
+    }
+}
+
 /// Whether root's step has moved `app` there.
 pub(super) fn handed_over(host: &Host, app: &str) -> Result<bool> {
     match units(&host.home)?.join(app).symlink_metadata() {
@@ -1553,8 +1596,7 @@ pub(crate) mod home {
         "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
 
     /// Those of `install prepare --single-user`, and the person's own toolchain.
-    pub const SINGLE_DIRS: &str =
-        "single-user work logs cache credentials bin cargo logins toolchain toolchain/bin";
+    pub const SINGLE_DIRS: &str = "single-user work logs cache credentials bin cargo logins cap-shares toolchain toolchain/bin";
 
     pub struct Home {
         pub dir: OwnedDir,
@@ -2604,6 +2646,57 @@ mod tests {
             );
             assert!(!script.contains("hdiutil"), "{unsupported}: {script}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shares_dir_is_beside_dedicated_mac_homes_inside_single_user_and_absent_on_linux() {
+        let dedicated = Path::new("/Library/hgl-v3/build");
+        let seat = Path::new("/Library/hgl-v3/deploy");
+        let single = Path::new("/srv/single/.hgl-v3-single-user");
+        let linux = Path::new("/var/lib/hgl-v3");
+        assert_eq!(shares_dir(linux, Role::Hub).unwrap(), None);
+        assert_eq!(
+            shares_dir(dedicated, Role::Build).unwrap(),
+            Some(PathBuf::from("/Library/hgl-v3/cap-shares"))
+        );
+        assert_eq!(
+            shares_dir(seat, Role::Seat).unwrap(),
+            Some(PathBuf::from("/Library/hgl-v3/cap-shares"))
+        );
+        assert_eq!(
+            shares_dir(single, Role::Single).unwrap(),
+            Some(single.join("cap-shares"))
+        );
+    }
+
+    #[test]
+    fn doctor_checks_the_dedicated_mac_cap_shares_directory() -> Result<()> {
+        let home = Home::new(BUILD_DIRS)?;
+        let host = home.open()?;
+        let path = shares_dir(&host.home, host.role)?.context("shares_dir")?;
+
+        // Missing is a warning until root runs the Mac bootstrap or mac-pairs.
+        let row = shares_row(&host);
+        assert_eq!(row.name, "cap shares");
+        assert_eq!(row.level, Level::Warn);
+
+        // Symlink or file is refused.
+        std::os::unix::fs::symlink(&home.path, &path)?;
+        assert_eq!(shares_row(&host).level, Level::Fail);
+        fs::remove_file(&path)?;
+
+        // Sticky 1770 and 1777 pass; non-sticky 0770 fails.
+        fs::create_dir(&path)?;
+        for mode in [0o1770, 0o1777] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            let row = shares_row(&host);
+            assert_eq!(row.level, Level::Ok, "{mode:04o}: {row:?}");
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o770))?;
+        let row = shares_row(&host);
+        assert_eq!(row.level, Level::Fail);
+        assert!(row.detail.contains("not 1770 or 1777"), "{}", row.detail);
         Ok(())
     }
 }
