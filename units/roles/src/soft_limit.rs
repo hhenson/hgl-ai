@@ -7,7 +7,7 @@ use crate::{
     job::Job,
     prepared::{Answer, Bridge},
 };
-use hgl_ai_kit::clock::host_monotonic;
+use hgl_ai_kit::{cap, clock::host_monotonic};
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use serde_json::{Value, json};
 use std::os::fd::BorrowedFd;
@@ -54,19 +54,22 @@ pub struct Passed {
     hard: Option<Duration>,
 }
 impl Passed {
-    /// Reads a line of cap's as it arrives. None for any other than a soft line.
-    pub fn read(line: &Value) -> Option<Self> {
-        Self::read_at(line, Sample::now())
+    /// Records a parsed soft-limit line from `cap` as it arrives.
+    pub fn from_soft(soft: &cap::Soft) -> Self {
+        Self::from_soft_at(soft, Sample::now())
     }
 
-    fn read_at(line: &Value, now: Sample) -> Option<Self> {
-        let own = line["limit"] == "time" && line["soft"] == format!("{SOFT_MINS}m");
-        let hard = line["hard_at_ms"].as_u64().map(Duration::from_millis);
-        (line["cap"] == "soft").then(|| Self {
-            progress: format!("soft {} limit {} passed", line["limit"], line["soft"]),
+    fn from_soft_at(soft: &cap::Soft, now: Sample) -> Self {
+        let own = soft.limit == cap::SoftLimit::Time && soft.soft == format!("{SOFT_MINS}m");
+        let limit = match soft.limit {
+            cap::SoftLimit::Memory => "memory",
+            cap::SoftLimit::Time => "time",
+        };
+        Self {
+            progress: format!("soft {limit} limit {} passed", soft.soft),
             timed: own.then_some(now),
-            hard: hard.filter(|_| own),
-        })
+            hard: soft.hard_at_ms.filter(|_| own).map(Duration::from_millis),
+        }
     }
 }
 
@@ -547,8 +550,11 @@ mod tests {
             at(self.t0, SOFT_AT).await;
             tokio::time::advance(Duration::from_millis(late)).await;
             let now = Instant::now();
-            let passed = Passed::read_at(&line, sample(self.t0, now, self.pause));
-            self.lines.try_send(passed.unwrap()).unwrap();
+            let Some(cap::Line::Soft(soft)) = cap::read_line(&line.to_string()) else {
+                panic!("invalid soft line: {line}");
+            };
+            let passed = Passed::from_soft_at(&soft, sample(self.t0, now, self.pause));
+            self.lines.try_send(passed).unwrap();
             assert!(polled(run).await.is_pending());
             self.warnings.try_recv().unwrap()
         }
@@ -849,7 +855,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_the_first_time_line_of_cap_itself_moves_the_hard_limit() {
         let j = Job::parse(&example("assign")).unwrap();
-        assert!(Passed::read(&json!({"cap":"result"})).is_none());
+        assert!(!matches!(
+            cap::read_line(&json!({"cap":"result"}).to_string()),
+            Some(cap::Line::Soft(_))
+        ));
         let own = ("time", "90m");
         // The lines of one run, in order, and the hard limit after them.
         for (lines, hard) in [
@@ -872,8 +881,11 @@ mod tests {
                 assert!(polled(run.as_mut()).await.is_pending());
                 for (secs, (limit, soft)) in &lines {
                     at(t0, *secs).await;
-                    let line = json!({"cap":"soft","limit":limit,"soft":soft});
-                    cross.try_send(Passed::read(&line).unwrap()).unwrap();
+                    let line = json!({"cap":"soft","limit":limit,"soft":soft}).to_string();
+                    let Some(cap::Line::Soft(soft)) = cap::read_line(&line) else {
+                        panic!("invalid soft line: {line}");
+                    };
+                    cross.try_send(Passed::from_soft(&soft)).unwrap();
                     assert!(polled(run.as_mut()).await.is_pending());
                 }
             }

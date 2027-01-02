@@ -1411,6 +1411,76 @@ impl Snapshot {
         Ok(pull.task())
     }
 
+    /// Open pull requests of `repo` (excluding `skip`) that have an active Ready
+    /// at their current head: `(pr, issue, head)` in ascending PR order.
+    pub(crate) async fn ready_pulls(
+        &mut self,
+        repo: &str,
+        skip: &BTreeSet<u64>,
+    ) -> Result<Vec<(u64, u64, String)>> {
+        if !self.head.writer_decisions {
+            return Ok(Vec::new());
+        }
+        let mut prs = BTreeSet::new();
+        for (r, pr) in self.lookup.pulls.keys() {
+            if r == repo {
+                prs.insert(*pr);
+            }
+        }
+        let open = pull_key(OPEN, repo, None);
+        for (key, _) in self.index.under(self.head.root.as_ref(), &open).await? {
+            prs.insert(number(&key, '#')?);
+        }
+        prs.retain(|pr| !skip.contains(pr));
+        if prs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut candidates = Vec::new();
+        let mut keys = BTreeSet::new();
+        for pr in prs {
+            let mut pull = self.indexed_pull(repo, pr).await?;
+            if let Some(new) = self.lookup.pulls.get(&(repo.to_owned(), pr)) {
+                pull.add(new);
+            }
+            if pull.told() == Some(None) {
+                continue;
+            }
+            let task = pull.task();
+            keys.insert(subject(Some(repo), Some(pr)));
+            if let Some(task) = task {
+                keys.insert(subject(Some(repo), Some(task)));
+            }
+            candidates.push((pr, task));
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (selected, failed) = self.select_most(keys).await;
+        if let Some(e) = failed {
+            let why = crate::redact::redact(&format!("{e:#}"));
+            tracing::warn!(repo, %why, "evidence of ready pull requests not selected");
+        }
+        let mut ready = Vec::new();
+        for (pr, task) in candidates {
+            let mut wanted = BTreeSet::from([subject(Some(repo), Some(pr))]);
+            if let Some(task) = task {
+                wanted.insert(subject(Some(repo), Some(task)));
+            }
+            if !wanted.iter().all(|k| selected.subjects.contains_key(k)) {
+                continue;
+            }
+            let found = self.find_selected(&wanted, Some(&selected)).await?;
+            let events: Vec<&Message> = found.values().map(Arc::as_ref).collect();
+            let Ok(originals) = crate::evidence::originals(&events) else {
+                continue;
+            };
+            if let Some((issue, head)) = crate::tier::ready_head(repo, pr, task, &originals) {
+                ready.push((pr, issue, head));
+            }
+        }
+        Ok(ready)
+    }
+
     #[cfg(test)]
     pub(crate) fn read_counts(&self) -> (usize, usize) {
         (self.page_reads, self.index.reads)

@@ -95,6 +95,8 @@ pub struct Needed {
 pub enum Need {
     /// The chain of turns is to be whole again from this head on.
     Chain { breaks_at: String },
+    /// No landing ask is in force yet.
+    Ask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,8 +338,15 @@ impl Judgement {
         if !told.units.is_empty() {
             body["units"] = json!(told.units);
         }
-        let breaks = self.lines.iter().flat_map(|l| &l.needs).next();
-        if let Some(Need::Chain { breaks_at }) = breaks {
+        let breaks = self
+            .lines
+            .iter()
+            .flat_map(|l| &l.needs)
+            .find_map(|need| match need {
+                Need::Chain { breaks_at } => Some(breaks_at),
+                _ => None,
+            });
+        if let Some(breaks_at) = breaks {
             body["review"] = json!({"breaks_at":breaks_at});
         } else if let Some(wrote) = &self.wrote {
             body["review"] = json!({"wrote":wrote});
@@ -499,5 +508,37 @@ mod tests {
             json!([{"chain": {"breaks_at": "d".repeat(40)}}])
         );
         assert_eq!(doc["lines"][2]["status"], "unjudged");
+    }
+
+    #[test]
+    fn unasked_ready_judgement_sets_ask_null_and_ask_need() {
+        let mut st = judged([1, 2, 3, 4, 6, 7]);
+        st.take::<()>(5, Err(on(5, "the gate has not been asked")));
+        st.mark_no_ask();
+        let doc = st
+            .judgement_at(HEAD, 105, Some(MAIN))
+            .document("demo", 40, Some(12), None, 1);
+        assert!(crate::schema::accepts("doc.lander.judgement.v1", &doc));
+        assert_eq!(doc["ask"], Value::Null);
+        assert_eq!(doc["answer"], "waits");
+        assert_eq!(doc["lines"][4]["status"], "missing");
+        assert_eq!(doc["lines"][7]["name"], "batch");
+        assert_eq!(doc["lines"][7]["status"], "missing");
+        assert_eq!(doc["lines"][7]["record"], "land ask: missing");
+        assert_eq!(doc["lines"][7]["needs"], json!(["ask"]));
+
+        // When all seven prerequisites hold (e.g. testing not required), batch alone
+        // does not change `answer`, while `ask` is still null and `batch` needs `"ask"`.
+        let mut ungated = judged(1..=7);
+        ungated.mark_no_ask();
+        let doc =
+            ungated
+                .judgement_at(HEAD, 106, Some(MAIN))
+                .document("demo", 40, Some(12), None, 2);
+        assert!(crate::schema::accepts("doc.lander.judgement.v1", &doc));
+        assert_eq!(doc["ask"], Value::Null);
+        assert_eq!(doc["answer"], "lands");
+        assert_eq!(doc["lines"][7]["status"], "missing");
+        assert_eq!(doc["lines"][7]["needs"], json!(["ask"]));
     }
 }

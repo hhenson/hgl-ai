@@ -394,89 +394,104 @@ impl Lander {
             let why = "the forge's receiver does not answer about it";
             unseen = Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"));
         }
+        let skip: BTreeSet<u64> = asks
+            .iter()
+            .map(|(ask, _)| ask.pr)
+            .chain(refusing.iter().map(|ask| ask.pr))
+            .collect();
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
-        if live && !enabled {
-            let finished =
-                if selected && lane.batch == Batch::Unavailable && lane.train_tip.is_some() {
-                    // A failed read cannot revoke a saved gate or its reservation.
-                    trouble.get_or_insert_with(|| lane.batch.held().into());
-                    false
-                } else {
-                    let mut slot = r.slot.lock().await;
-                    let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-                    self.drain_train(journal, &lane.repo).await?
-                };
-            if selected {
-                self.hold_train(lane, &r, &s, &asks, lane.batch.held())
-                    .await?;
+        let (mut again, mut why) = 'asked: {
+            if live && !enabled {
+                let finished =
+                    if selected && lane.batch == Batch::Unavailable && lane.train_tip.is_some() {
+                        // A failed read cannot revoke a saved gate or its reservation.
+                        trouble.get_or_insert_with(|| lane.batch.held().into());
+                        false
+                    } else {
+                        let mut slot = r.slot.lock().await;
+                        let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                        self.drain_train(journal, &lane.repo).await?
+                    };
+                if selected {
+                    self.hold_train(lane, &r, &s, &asks, lane.batch.held())
+                        .await?;
+                }
+                break 'asked self
+                    .finish_round(lane, finished, more, trouble, unseen, behind, unrecorded);
             }
-            return Ok(self.finish_round(lane, finished, more, trouble, unseen, behind, unrecorded));
-        }
-        if lane.train.is_none() && lane.train_tip.is_none() {
-            // Only journals with an admission in progress touch the roster.
-            let mut slot = r.slot.lock().await;
-            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-            train::capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
-        }
-        if live {
-            // Visit uncertainty forbids admission and dispatch. It need
-            // not reserve a place for a gate that nobody can still use.
-            if unseen.is_err() && lane.train_tip.is_some() {
+            if lane.train.is_none() && lane.train_tip.is_none() {
+                // Only journals with an admission in progress touch the roster.
                 let mut slot = r.slot.lock().await;
                 let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-                let queued = journal.queue().asks();
-                if let Some(gate) = journal.train_gate()
-                    && gate.members.iter().all(|m| {
-                        refused_visits.contains(&m.staged.pr)
-                            || !queued.iter().any(|a| a.request == m.request)
-                    })
-                {
-                    self.drain_train(journal, &lane.repo).await?;
+                train::capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
+            }
+            if live {
+                // Visit uncertainty forbids admission and dispatch. It need
+                // not reserve a place for a gate that nobody can still use.
+                if unseen.is_err() && lane.train_tip.is_some() {
+                    let mut slot = r.slot.lock().await;
+                    let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                    let queued = journal.queue().asks();
+                    if let Some(gate) = journal.train_gate()
+                        && gate.members.iter().all(|m| {
+                            refused_visits.contains(&m.staged.pr)
+                                || !queued.iter().any(|a| a.request == m.request)
+                        })
+                    {
+                        self.drain_train(journal, &lane.repo).await?;
+                    }
+                }
+                file?;
+                if lane.train_tip.is_none() && !asks.is_empty() {
+                    self.flush_pending_gates(lane, &r, &s).await?;
+                    if let Some(wait) = self
+                        .cancellations
+                        .gate_wait(self.hub.as_ref(), &lane.repo)
+                        .await?
+                    {
+                        self.hold_train(lane, &r, &s, &asks, &wait).await?;
+                        lane.gate_wait = Some(wait);
+                        break 'asked self
+                            .finish_round(lane, false, more, trouble, unseen, behind, unrecorded);
+                    }
                 }
             }
-            file?;
-            if lane.train_tip.is_none() && !asks.is_empty() {
-                self.flush_pending_gates(lane, &r, &s).await?;
-                if let Some(wait) = self
-                    .cancellations
-                    .gate_wait(self.hub.as_ref(), &lane.repo)
-                    .await?
-                {
-                    self.hold_train(lane, &r, &s, &asks, &wait).await?;
-                    lane.gate_wait = Some(wait);
-                    return Ok(
-                        self.finish_round(lane, false, more, trouble, unseen, behind, unrecorded)
-                    );
-                }
+            if lane.train.is_some() || (live && (!asks.is_empty() || lane.train_tip.is_some())) {
+                unseen?;
+                ensure!(
+                    trouble.is_none() && unrecorded.is_none(),
+                    "cannot form a train while settlement or merge recording is incomplete"
+                );
+                break 'asked self
+                    .round_train(
+                        lane,
+                        &r,
+                        &s,
+                        &mut asks,
+                        &mut conflicts,
+                        &mut refused_visits,
+                        pinned_gate,
+                        pinned_pulls.as_ref(),
+                        live,
+                        more,
+                        behind,
+                    )
+                    .await?;
+            }
+            ensure!(lane.train_tip.is_none(), "a train still owns the gate");
+            self.round_individual(
+                lane, &r, &s, asks, more, trouble, unseen, behind, unrecorded,
+            )
+            .await?
+        };
+        if !again {
+            self.judge_ready(lane, &r, &s, &skip, &mut why).await?;
+            if lane.unread {
+                again = true;
+                self.note(&lane.repo, lane.with_stop(why.clone()));
             }
         }
-        if lane.train.is_some() || (live && (!asks.is_empty() || lane.train_tip.is_some())) {
-            unseen?;
-            ensure!(
-                trouble.is_none() && unrecorded.is_none(),
-                "cannot form a train while settlement or merge recording is incomplete"
-            );
-            return self
-                .round_train(
-                    lane,
-                    &r,
-                    &s,
-                    &mut asks,
-                    &mut conflicts,
-                    &mut refused_visits,
-                    pinned_gate,
-                    pinned_pulls.as_ref(),
-                    live,
-                    more,
-                    behind,
-                )
-                .await;
-        }
-        ensure!(lane.train_tip.is_none(), "a train still owns the gate");
-        self.round_individual(
-            lane, &r, &s, asks, more, trouble, unseen, behind, unrecorded,
-        )
-        .await
+        Ok((again, why))
     }
 
     #[inline(never)]

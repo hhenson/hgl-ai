@@ -335,16 +335,29 @@ impl Intake {
                 }
             };
             let steps = row["steps"].as_array().context("no steps")?;
+            let mut verify_inventory = false;
             let path = if artifact {
                 let path = field(b, "step")?;
+                let any_cut = crate::build::check_artifacts_total(&row["steps"])?;
+                let rel = path
+                    .strip_prefix("artifacts/")
+                    .context("unknown artifact")?;
                 ensure!(
                     row["status"] == "pass"
-                        && steps.iter().any(|s| s["status"] == "pass"
-                            && s["artifacts"]
-                                .as_array()
-                                .is_some_and(|a| a.iter().any(|v| v == path))),
+                        && !path.contains(['\n', '\r'])
+                        && rel.split('/').all(|s| !matches!(s, "" | "." | "..")),
                     "unknown artifact"
                 );
+                let listed = steps.iter().any(|s| {
+                    s["status"] == "pass"
+                        && s["artifacts"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|v| v == path))
+                });
+                if path != crate::build::ARTIFACT_INVENTORY && !listed {
+                    ensure!(any_cut, "unknown artifact");
+                    verify_inventory = true;
+                }
                 path
             } else {
                 ensure!(m.env.sender == "operator", "operator log only");
@@ -361,6 +374,18 @@ impl Intake {
             let path = path.to_owned();
             let bytes = b["bytes"].as_str().map(str::to_owned);
             let value = tokio::task::spawn_blocking(move || {
+                if verify_inventory {
+                    use std::io::Read;
+                    const MAX_INV: u64 = 64 << 20;
+                    let inv = backend
+                        .read(&row, crate::build::ARTIFACT_INVENTORY)
+                        .context("artifact inventory unavailable")?;
+                    let mut raw = Vec::new();
+                    inv.take(MAX_INV + 1).read_to_end(&mut raw)?;
+                    ensure!(raw.len() as u64 <= MAX_INV, "artifact inventory too large");
+                    let text = String::from_utf8(raw).context("invalid artifact inventory")?;
+                    ensure!(text.lines().any(|line| line == path), "unknown artifact");
+                }
                 let file = backend.read(&row, &path).context("output unavailable")?;
                 crate::pieces::reply(
                     file,
@@ -490,6 +515,7 @@ fn result(h: &dyn Hub, row: &Value, local: &Value) -> Result<Value> {
                 out["reason"] = "missing artifacts/pack/tests.toml".into();
             }
         }
+        bound_step_artifacts(&mut out["steps"], crate::build::DEFAULT_ARTIFACTS_LISTED);
     }
     if out["status"] == "not-run" && out["reason"].is_null() {
         let cause = local["reason"]
@@ -507,6 +533,25 @@ fn result(h: &dyn Hub, row: &Value, local: &Value) -> Result<Value> {
         bound_inventory(h, &mut out)?;
     }
     Ok(out)
+}
+
+fn bound_step_artifacts(steps: &mut Value, limit: usize) {
+    if limit == 0 || limit == usize::MAX {
+        return;
+    }
+    for step in steps.as_array_mut().into_iter().flatten() {
+        let Some(obj) = step.as_object_mut() else {
+            continue;
+        };
+        let Some(list) = obj.get_mut("artifacts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let total = list.len();
+        if total > limit {
+            list.truncate(limit);
+            obj.insert("artifacts_total".into(), json!(total));
+        }
+    }
 }
 
 fn bound_inventory(h: &dyn Hub, row: &mut Value) -> Result<()> {
@@ -1366,6 +1411,14 @@ pub(crate) mod tests {
                 && reason.len() <= 240
         );
         local["steps"][0]["artifacts"] = json!(vec!["a".repeat(120); 10000]);
+        let cut = result(h.as_ref(), &row, &local).unwrap();
+        assert_eq!(
+            cut["steps"][0]["artifacts"].as_array().unwrap().len(),
+            crate::build::DEFAULT_ARTIFACTS_LISTED
+        );
+        assert_eq!(cut["steps"][0]["artifacts_total"], 10000);
+        assert!(fits(h.as_ref(), &cut).unwrap());
+        local["steps"][0]["artifacts"] = json!(vec!["a".repeat(100_000); 20]);
         let small = result(h.as_ref(), &row, &local).unwrap();
         assert_eq!(small["status"], "not-run");
         assert_eq!(small["steps"], json!([]));
@@ -1382,6 +1435,114 @@ pub(crate) mod tests {
         h.doc_update(&key, row, doc.revision).await.unwrap();
         assert!(worker.finish(&key, &mut None).await.is_err());
         assert_eq!(backend.1.load(Ordering::SeqCst), 1);
+        service.stop().await.unwrap();
+    }
+
+    /// hgl-ai#8916: Windows hub cuts long step artifact lists while keeping test handoff
+    /// when `tests.toml` is past the cut, and serves `@artifacts.txt` and cut paths.
+    #[tokio::test(start_paused = true)]
+    async fn windows_hub_cuts_step_artifacts_and_serves_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("artifacts/pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let mut paths: Vec<String> = (0..25)
+            .map(|i| {
+                let name = format!("f{i:02}.txt");
+                std::fs::write(pack_dir.join(&name), format!("body-{i}")).unwrap();
+                format!("artifacts/pack/{name}")
+            })
+            .collect();
+        std::fs::write(pack_dir.join("tests.toml"), b"repo = 'demo'\n").unwrap();
+        paths.push(TESTS.into());
+        std::fs::write(
+            dir.path().join("artifacts/@artifacts.txt"),
+            format!("{}\n", paths.join("\n")),
+        )
+        .unwrap();
+
+        struct CutBackend {
+            root: std::path::PathBuf,
+            paths: Vec<String>,
+        }
+        impl Backend for CutBackend {
+            fn build(&self, id: &str, head: &str, repo: &str, unit: &str) -> Result<Value> {
+                Ok(json!({
+                    "id": id, "head": head, "verified": true, "version": "a".repeat(40),
+                    "status": "pass", "log": "build.log",
+                    "recipe": {"repo": repo, "unit": unit, "rev": 1},
+                    "steps": [{"name": "pack", "status": "pass", "log": "step-0.log", "artifacts": self.paths}],
+                    "artifacts": self.paths,
+                }))
+            }
+            fn read(&self, _row: &Value, path: &str) -> Result<std::fs::File> {
+                Ok(std::fs::File::open(self.root.join(path))?)
+            }
+        }
+
+        let (bus, _, h) = hub();
+        let operator = bus.connect("operator");
+        let (service, worker) = start(
+            h.clone(),
+            HOST,
+            "demo",
+            "sample",
+            CutBackend {
+                root: dir.path().to_owned(),
+                paths: paths.clone(),
+            },
+            h.clock().now(),
+            crate::waits::Live::default(),
+        )
+        .await
+        .unwrap();
+        worker.site.activate();
+        let reply = ask(
+            &operator,
+            "run",
+            json!({
+                "id": ID, "repo": "demo", "unit": "sample", "purpose": "artifact",
+                "head": "a".repeat(40), "platform": "windows", "arch": "x86_64"
+            }),
+        )
+        .await;
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        let key = format!("{PREFIX}{ID}");
+        worker.finish(&key, &mut None).await.unwrap();
+        let saved = h.doc_get(&key).await.unwrap().unwrap().value;
+        assert_eq!(saved["status"], "pass");
+        assert_eq!(saved["test"], json!({"release": true}));
+        assert_eq!(
+            saved["steps"][0]["artifacts"].as_array().unwrap().len(),
+            crate::build::DEFAULT_ARTIFACTS_LISTED
+        );
+        assert_eq!(saved["steps"][0]["artifacts_total"], 26);
+
+        // Serve @artifacts.txt and a path past the cut (tests.toml).
+        let inv = ask(
+            &operator,
+            "artifact",
+            json!({"id": ID, "step": crate::build::ARTIFACT_INVENTORY}),
+        )
+        .await;
+        assert_eq!(inv.state, State::Done, "{inv:?}");
+        let decoded = STANDARD
+            .decode(inv.value.unwrap()["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap().lines().count(), 26);
+        let past = ask(&operator, "artifact", json!({"id": ID, "step": TESTS})).await;
+        assert_eq!(past.state, State::Done, "{past:?}");
+        let decoded = STANDARD
+            .decode(past.value.unwrap()["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, b"repo = 'demo'\n");
+        let missing = ask(
+            &operator,
+            "artifact",
+            json!({"id": ID, "step": "artifacts/pack/nonexistent"}),
+        )
+        .await;
+        assert_eq!(missing.state, State::Refused, "{missing:?}");
+
         service.stop().await.unwrap();
     }
 }

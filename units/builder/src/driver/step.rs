@@ -661,6 +661,7 @@ impl StepContext<'_> {
             errors: first.parsed.errors.len() as u64,
             warnings: first.parsed.warnings.len() as u64,
             artifacts: std::mem::take(&mut failed.artifacts),
+            artifacts_total: None,
         }));
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
         done.summary.flaky = done.summary.status == StepStatus::Pass;

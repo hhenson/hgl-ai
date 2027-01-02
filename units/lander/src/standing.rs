@@ -304,6 +304,8 @@ pub struct Standing {
     pub(crate) word: Option<String>,
     /// No override lands this head now, so none is named.
     pub(crate) gone: bool,
+    /// Judged from Ready without an open land ask.
+    no_ask: bool,
 }
 
 /// Classify the original proof before a join-only failure moves to line 9.
@@ -500,6 +502,12 @@ impl Standing {
         self.take::<()>(item, Err(unmet));
     }
 
+    /// Record that this judgement was made from Ready without an open land ask.
+    pub(crate) fn mark_no_ask(&mut self) {
+        self.no_ask = true;
+        self.take::<()>(9, Err(on(9, "land ask: missing")));
+    }
+
     fn row(&self, item: usize) -> Row {
         self.rows.get(&item).cloned().unwrap_or(Row {
             stale: false,
@@ -583,7 +591,11 @@ impl Standing {
             },
             record: batch.map_or("land singly".into(), |row| row.record.clone()),
             exception: None,
-            needs: Vec::new(),
+            needs: if self.no_ask {
+                vec![Need::Ask]
+            } else {
+                Vec::new()
+            },
         };
         let wrote = match &self.against {
             Some(Against::Writers(wrote)) => Some(wrote.clone()),

@@ -256,21 +256,39 @@ impl Worker {
         tokio::task::spawn_blocking(move || {
             let mut hash = Sha256::new();
             let bytes = size(&dir, &mut hash)?;
-            let artifacts = inventory["steps"]
+            let steps = inventory["steps"]
                 .as_array()
-                .context("missing pack inventory")?
+                .context("missing pack inventory")?;
+            let any_cut = crate::build::check_artifacts_total(&inventory["steps"])?;
+            let step_artifacts: Vec<&str> = steps
                 .iter()
-                .flat_map(|step| step["artifacts"].as_array().into_iter().flatten());
-            let resources = inventory["resources"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|resource| resource.get("artifact"));
+                .flat_map(|step| step["artifacts"].as_array().into_iter().flatten())
+                .map(|item| item.as_str().context("invalid pack inventory"))
+                .collect::<Result<Vec<_>>>()?;
+            let first_attempt_artifacts: Vec<&str> = steps
+                .iter()
+                .flat_map(|step| {
+                    step.get("first_attempt")
+                        .and_then(|f| f.get("artifacts"))
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .map(|item| item.as_str().context("invalid pack inventory"))
+                .collect::<Result<Vec<_>>>()?;
+            let dir_fd = crate::log::open_dir(&dir)?;
+            let file_inventory = match crate::log::open_file(&dir_fd, Path::new("@artifacts.txt")) {
+                Ok(mut file) => Some(crate::log::parse_inventory_file(&mut file)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if any_cut {
+                ensure!(file_inventory.is_some(), "missing artifact inventory");
+            }
             let mut manifest = false;
-            for item in artifacts.chain(resources) {
+            let mut check_item = |item: &str, count_manifest: bool| -> Result<()> {
                 let relative = item
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("artifacts/"))
+                    .strip_prefix("artifacts/")
                     .context("invalid pack inventory")?;
                 ensure!(
                     relative
@@ -279,7 +297,32 @@ impl Worker {
                         && dir.join(relative).is_file(),
                     "missing pack file {relative}"
                 );
-                manifest |= relative == "pack/tests.toml";
+                if count_manifest {
+                    manifest |= relative == "pack/tests.toml";
+                }
+                Ok(())
+            };
+            if let Some(paths) = &file_inventory {
+                for item in step_artifacts.iter().chain(&first_attempt_artifacts) {
+                    ensure!(paths.contains(*item), "missing pack file {item}");
+                }
+                for item in paths {
+                    check_item(item, true)?;
+                }
+            } else {
+                // Pre-upgrade builds did not copy `first_attempt.artifacts` into the pack.
+                for item in &step_artifacts {
+                    check_item(item, true)?;
+                }
+            }
+            for resource in inventory["resources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|resource| resource.get("artifact"))
+            {
+                let item = resource.as_str().context("invalid pack inventory")?;
+                check_item(item, false)?;
             }
             ensure!(manifest, "missing test pack");
             if let Some(expected) = inventory["pack_bytes"].as_u64() {
@@ -551,5 +594,88 @@ impl Worker {
                 .pause(h.clock().as_ref(), |w| w.keep_sweep)
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#8916, hgl-ai#8918: `verify_pack` reads `@artifacts.txt` for cut records
+    /// (finding `pack/tests.toml` past the cut), refuses missing `@artifacts.txt` on a cut
+    /// record and invalid `artifacts_total`, and keeps working on old uncut builds.
+    #[tokio::test(start_paused = true)]
+    async fn verify_pack_uses_complete_inventory_for_cut_records_and_keeps_legacy_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+            "toolchain":"example","resources":{"concurrency":0}});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+            .await
+            .unwrap();
+        let worker = Worker::new(lane);
+        let clock = Arc::new(hgl_ai_kit::clock::ScriptedClock::new(
+            hgl_ai_kit::Time::UNIX_EPOCH,
+        ));
+        let h = hgl_ai_kit::hub::memory::MemoryHub::new(clock).connect("builder.build-a");
+        let id = "20270102-104346-20f2be";
+        let dir = root.path().join("artifacts").join(id);
+        std::fs::create_dir_all(dir.join("pack")).unwrap();
+        std::fs::create_dir_all(dir.join("check@first")).unwrap();
+        std::fs::write(dir.join("pack/a.json"), b"a").unwrap();
+        std::fs::write(dir.join("pack/tests.toml"), b"repo = 'hgl-ai'\n").unwrap();
+        std::fs::write(dir.join("check@first/partial"), b"p").unwrap();
+        std::fs::write(
+            dir.join("@artifacts.txt"),
+            "artifacts/check@first/partial\nartifacts/pack/a.json\nartifacts/pack/tests.toml\n",
+        )
+        .unwrap();
+
+        let cut = json!({
+            "id": id,
+            "steps": [{
+                "name": "pack",
+                "status": "pass",
+                "artifacts": ["artifacts/pack/a.json"],
+                "artifacts_total": 2,
+                "first_attempt": {
+                    "exit": 1, "reason": null, "wall_ms": 1, "log_bytes": 0,
+                    "errors": 1, "warnings": 0,
+                    "artifacts": [],
+                    "artifacts_total": 1
+                }
+            }]
+        });
+        assert!(worker.verify_pack(&h, &cut).await.is_ok());
+
+        // Reject reader-bad artifacts_total (not greater than listed length).
+        let bad: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/builder/summary.v1.examples/reader-bad/artifacts-total-not-greater.json"
+        ))
+        .unwrap();
+        let mut bad_for_id = bad;
+        bad_for_id["id"] = id.into();
+        assert!(worker.verify_pack(&h, &bad_for_id).await.is_err());
+
+        // Missing @artifacts.txt on a cut record fails.
+        std::fs::remove_file(dir.join("@artifacts.txt")).unwrap();
+        assert!(worker.verify_pack(&h, &cut).await.is_err());
+
+        // Old uncut record without @artifacts.txt still passes, even when a flaky
+        // first attempt listed artifacts that pre-upgrade packs did not copy.
+        std::fs::remove_file(dir.join("check@first/partial")).unwrap();
+        let legacy = json!({
+            "id": id,
+            "steps": [{
+                "name": "pack",
+                "status": "pass",
+                "artifacts": ["artifacts/pack/a.json", "artifacts/pack/tests.toml"],
+                "first_attempt": {
+                    "exit": 1, "reason": null, "wall_ms": 1, "log_bytes": 0,
+                    "errors": 1, "warnings": 0,
+                    "artifacts": ["artifacts/check@first/partial"]
+                }
+            }]
+        });
+        assert!(worker.verify_pack(&h, &legacy).await.is_ok());
     }
 }

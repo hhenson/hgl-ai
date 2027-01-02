@@ -259,6 +259,10 @@ pub(crate) fn pack(
         );
         for path in &row.artifacts {
             check()?;
+            ensure!(
+                !path.contains(['\n', '\r']),
+                "artifact name has a line break"
+            );
             let relative = path
                 .strip_prefix("artifacts/")
                 .context("invalid artifact name")?;
@@ -272,6 +276,26 @@ pub(crate) fn pack(
             // Deploy can start a declared file too.
             let name = relative.rsplit('/').next().unwrap();
             check_stamp(service.as_ref(), name, &dest)?;
+        }
+        if let Some(first) = &row.first_attempt {
+            let prefix = format!("artifacts/{}@first/", row.name);
+            for path in &first.artifacts {
+                check()?;
+                ensure!(
+                    !path.contains(['\n', '\r']) && path.starts_with(&prefix),
+                    "invalid failed attempt artifact name"
+                );
+                let relative = path
+                    .strip_prefix("artifacts/")
+                    .context("invalid artifact name")?;
+                ensure!(
+                    relative.split('/').all(|s| !matches!(s, "" | "." | "..")),
+                    "unsafe artifact"
+                );
+                let dest = tmp.path().join(relative);
+                fs::create_dir_all(dest.parent().unwrap())?;
+                fs::copy(job.opts.log_dir.join(path), &dest)?;
+            }
         }
         // Cargo's compiler-artifact messages give exact names, including
         // the hashed test programs. Never search an old target directory.
@@ -417,8 +441,8 @@ pub(crate) fn pack(
             continue;
         }
         ensure!(
-            rel.split('/')
-                .all(|p| !matches!(p, "." | ".." | "") && !p.contains(['*', '?', '\\'])),
+            rel.split('/').all(|p| !matches!(p, "." | ".." | "")
+                && !p.contains(['*', '?', '\\', '\n', '\r'])),
             "invalid script name"
         );
         let (base, name) = rel.rsplit_once('/').unwrap_or(("", rel));
@@ -551,6 +575,40 @@ pub(crate) fn pack(
             .saturating_add(started.elapsed().as_millis() as u64);
         s.ended_at = Some(crate::utc_now_stamp());
     }
+    let mut complete = BTreeSet::new();
+    for row in &s.steps {
+        if row.status != StepStatus::Pass {
+            continue;
+        }
+        for path in row
+            .artifacts
+            .iter()
+            .chain(row.first_attempt.iter().flat_map(|f| f.artifacts.iter()))
+        {
+            ensure!(
+                !path.contains(['\n', '\r'])
+                    && path != crate::build::ARTIFACT_INVENTORY
+                    && !path.starts_with("artifacts/@resource/"),
+                "invalid artifact inventory entry"
+            );
+            complete.insert(path.clone());
+        }
+    }
+    for path in &names {
+        ensure!(
+            !path.contains(['\n', '\r'])
+                && path != crate::build::ARTIFACT_INVENTORY
+                && !path.starts_with("artifacts/@resource/"),
+            "invalid artifact inventory entry"
+        );
+        complete.insert(path.clone());
+    }
+    let mut inventory_text = String::new();
+    for path in &complete {
+        inventory_text.push_str(path);
+        inventory_text.push('\n');
+    }
+    fs::write(tmp.path().join("@artifacts.txt"), inventory_text)?;
     check()?;
     fs::rename(tmp.path(), root.join(&s.id))?;
     s.resources = resources;

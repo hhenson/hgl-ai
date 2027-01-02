@@ -4,6 +4,7 @@ use crate::parse::xml;
 use crate::pieces::{byte_range, masked, readable};
 use hgl_ai_kit::failure_log::{self, CheckoutPaths};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
@@ -348,8 +349,65 @@ pub(crate) fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std
     Ok(current)
 }
 
+/// Upper bound on reading `artifacts/@artifacts.txt` into memory.
+pub const MAX_INVENTORY_BYTES: u64 = 64 << 20;
+
+/// Parse an open `@artifacts.txt` file into the exact set of listed artifact paths.
+pub(crate) fn parse_inventory_file(file: &mut std::fs::File) -> anyhow::Result<HashSet<String>> {
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "artifact inventory is not a regular file");
+    anyhow::ensure!(
+        meta.len() <= MAX_INVENTORY_BYTES,
+        "artifact inventory exceeds size limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_INVENTORY_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_INVENTORY_BYTES,
+        "artifact inventory exceeds size limit"
+    );
+    let text =
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("artifact inventory is not UTF-8"))?;
+    let mut paths = HashSet::new();
+    for line in text.lines() {
+        anyhow::ensure!(
+            !line.is_empty() && !line.contains('\r'),
+            "invalid artifact inventory line"
+        );
+        paths.insert(line.to_owned());
+    }
+    Ok(paths)
+}
+
+/// Read `<root>/artifacts/<id>/@artifacts.txt` without following symlinks.
+/// Returns `Ok(None)` when the file is absent (older build without inventory file).
+pub fn read_artifact_inventory(root: &Path, id: &str) -> anyhow::Result<Option<HashSet<String>>> {
+    crate::build::check_build_id(id)?;
+    let dir = match open_dir(root.components().as_path()) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let relative = Path::new("artifacts").join(id).join("@artifacts.txt");
+    let Some(mut file) = optional_file(open_file(&dir, &relative))? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_inventory_file(&mut file)?))
+}
+
+fn summary_has_cut_artifacts(s: &Summary) -> bool {
+    s.steps.iter().any(|row| {
+        row.artifacts_total.is_some()
+            || row
+                .first_attempt
+                .as_ref()
+                .is_some_and(|first| first.artifacts_total.is_some())
+    })
+}
+
 /// Both forms of req.builder.artifact walk from the configured builder root.
-/// Only the final declared inventory can be fetched.
+/// Serves `artifacts/@artifacts.txt`, any path standing in it (or in the summary
+/// for an older build without the inventory file), and any made/taken resource.
 pub fn artifact(
     root: &Path,
     s: &Summary,
@@ -359,26 +417,68 @@ pub fn artifact(
     large: bool,
     #[cfg(test)] before_read: Option<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<serde_json::Value> {
+    let inventory = if s.status == crate::build::BuildStatus::Pass {
+        read_artifact_inventory(root, &s.id)?
+    } else {
+        None
+    };
+    artifact_with_inventory(
+        root,
+        s,
+        inventory.as_ref(),
+        step,
+        bytes,
+        local,
+        large,
+        #[cfg(test)]
+        before_read,
+    )
+}
+
+/// Like [`artifact`], reusing a previously loaded `@artifacts.txt` set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn artifact_with_inventory(
+    root: &Path,
+    s: &Summary,
+    inventory: Option<&HashSet<String>>,
+    step: &str,
+    bytes: Option<&str>,
+    local: bool,
+    large: bool,
+    #[cfg(test)] before_read: Option<Box<dyn FnOnce() + Send>>,
+) -> anyhow::Result<serde_json::Value> {
     use std::os::unix::fs::MetadataExt;
     anyhow::ensure!(
-        s.status == crate::build::BuildStatus::Pass
-            && (s
-                .steps
-                .iter()
-                .any(|row| row.artifacts.iter().any(|a| a == step))
-                || s.resources.iter().any(|row| match &row.result {
-                    crate::build::ResourceResult::Made { artifact, .. }
-                    | crate::build::ResourceResult::Taken { artifact, .. } => artifact == step,
-                    crate::build::ResourceResult::Missing => false,
-                })),
+        s.status == crate::build::BuildStatus::Pass,
         "no such artifact"
     );
     let path = step
         .strip_prefix("artifacts/")
         .ok_or_else(|| anyhow::anyhow!("invalid artifact"))?;
     anyhow::ensure!(
-        path.split('/').all(|s| !matches!(s, "" | "." | "..")),
+        !step.contains(['\n', '\r']) && path.split('/').all(|s| !matches!(s, "" | "." | "..")),
         "invalid artifact"
+    );
+    let is_inventory = step == crate::build::ARTIFACT_INVENTORY;
+    let is_resource = s.resources.iter().any(|row| match &row.result {
+        crate::build::ResourceResult::Made { artifact, .. }
+        | crate::build::ResourceResult::Taken { artifact, .. } => artifact == step,
+        crate::build::ResourceResult::Missing => false,
+    });
+    let in_inventory = match inventory {
+        Some(paths) => paths.contains(step),
+        None if summary_has_cut_artifacts(s) => false,
+        None => s.steps.iter().any(|row| {
+            row.artifacts.iter().any(|a| a == step)
+                || row
+                    .first_attempt
+                    .as_ref()
+                    .is_some_and(|first| first.artifacts.iter().any(|a| a == step))
+        }),
+    };
+    anyhow::ensure!(
+        is_inventory || is_resource || in_inventory,
+        "no such artifact"
     );
     crate::build::check_build_id(&s.id)?;
     let relative = Path::new("artifacts").join(&s.id).join(path);
@@ -759,5 +859,160 @@ mod tests {
         assert!(read_status(&fd).unwrap().is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
         assert!(read_status(&fd).unwrap().is_some());
+    }
+
+    /// hgl-ai#8916, hgl-ai#8918: req.builder.artifact serves `artifacts/@artifacts.txt`,
+    /// any path listed in it (including past-the-cut and `@first/`), refuses unlisted files,
+    /// and falls back to the summary for old builds without `@artifacts.txt`.
+    #[test]
+    fn artifact_serves_complete_inventory_cut_paths_and_failed_attempts() {
+        use crate::build::{ARTIFACT_INVENTORY, FailedAttempt};
+        use base64::Engine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = summary();
+        s.id = "20270102-104346-20f2be".into();
+        let base = dir.path().join("artifacts").join(&s.id);
+        std::fs::create_dir_all(base.join("pack")).unwrap();
+        std::fs::create_dir_all(base.join("check@first")).unwrap();
+        std::fs::write(base.join("pack/a.txt"), b"first").unwrap();
+        std::fs::write(base.join("pack/tests.toml"), b"recipe").unwrap();
+        std::fs::write(base.join("check@first/partial.xml"), b"failed-attempt").unwrap();
+        std::fs::write(base.join("pack/secret"), b"unlisted").unwrap();
+
+        let listed = [
+            "artifacts/check@first/partial.xml",
+            "artifacts/pack/a.txt",
+            "artifacts/pack/tests.toml",
+        ];
+        let inv_text = format!("{}\n", listed.join("\n"));
+        std::fs::write(base.join("@artifacts.txt"), &inv_text).unwrap();
+
+        let mut step = StepSummary::new("pack", StepStatus::Pass);
+        step.artifacts = vec!["artifacts/pack/a.txt".into()];
+        step.artifacts_total = Some(2);
+        step.first_attempt = Some(Box::new(FailedAttempt {
+            exit: Some(1),
+            reason: None,
+            wall_ms: 1,
+            log_bytes: 0,
+            errors: 1,
+            warnings: 0,
+            artifacts: Vec::new(),
+            artifacts_total: Some(1),
+        }));
+        s.steps.push(step);
+
+        let decode = |reply: &Value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(reply["data"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // Serves @artifacts.txt both as bytes and as a local offer.
+        let inv_reply = artifact(
+            dir.path(),
+            &s,
+            ARTIFACT_INVENTORY,
+            Some("0-65536"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decode(&inv_reply), inv_text.as_bytes());
+        let offer = artifact(
+            dir.path(),
+            &s,
+            ARTIFACT_INVENTORY,
+            Some("0-65536"),
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(offer["path"], base.join("@artifacts.txt").to_str().unwrap());
+
+        // Serves a path past the cut and a failed attempt's @first/ artifact.
+        let past_cut = artifact(
+            dir.path(),
+            &s,
+            "artifacts/pack/tests.toml",
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decode(&past_cut), b"recipe");
+        let failed = artifact(
+            dir.path(),
+            &s,
+            "artifacts/check@first/partial.xml",
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decode(&failed), b"failed-attempt");
+
+        // Refuses an unlisted file that exists on disk.
+        assert!(
+            artifact(
+                dir.path(),
+                &s,
+                "artifacts/pack/secret",
+                None,
+                false,
+                false,
+                None
+            )
+            .is_err()
+        );
+
+        // If @artifacts.txt is missing on a cut build, refuse requests.
+        std::fs::remove_file(base.join("@artifacts.txt")).unwrap();
+        assert!(artifact(dir.path(), &s, ARTIFACT_INVENTORY, None, false, false, None).is_err());
+        assert!(
+            artifact(
+                dir.path(),
+                &s,
+                "artifacts/pack/a.txt",
+                None,
+                false,
+                false,
+                None
+            )
+            .is_err()
+        );
+
+        // Old build without @artifacts.txt and without artifacts_total falls back to summary.
+        s.steps[0].artifacts_total = None;
+        s.steps[0].first_attempt = None;
+        let legacy = artifact(
+            dir.path(),
+            &s,
+            "artifacts/pack/a.txt",
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decode(&legacy), b"first");
+        assert!(
+            artifact(
+                dir.path(),
+                &s,
+                "artifacts/pack/tests.toml",
+                None,
+                false,
+                false,
+                None
+            )
+            .is_err()
+        );
+        assert!(artifact(dir.path(), &s, ARTIFACT_INVENTORY, None, false, false, None).is_err());
     }
 }

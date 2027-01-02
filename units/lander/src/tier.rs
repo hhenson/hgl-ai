@@ -18,7 +18,7 @@ use std::{
 
 mod facts;
 pub(crate) use facts::{
-    LabelHistory, Labels, Seen, bound, carry_visit, from_originals, require_ready,
+    LabelHistory, Labels, Seen, bound, carry_visit, from_originals, ready_head, require_ready,
 };
 #[cfg(test)]
 mod tests;
@@ -343,7 +343,7 @@ pub(crate) fn check_target_refs(
 ) -> Result<()> {
     let pull = pull_ref(t.pr);
     let main = match stage {
-        Stage::Single => t.main,
+        Stage::Single | Stage::Unasked { .. } => t.main,
         Stage::Member { base, .. } => base,
     };
     let targets = [(MAIN, Some(main)), (&pull, Some(t.head)), (MARK, mark)];
@@ -373,7 +373,7 @@ impl Remotes {
             )
             .await?;
         check_target_refs(t, mark, stage, |name| parse_ls_remote_head(&refs, name))?;
-        if let Stage::Member { merge, .. } = stage {
+        if let Stage::Member { merge, .. } | Stage::Unasked { merge } = stage {
             return Ok(merge.to_owned());
         }
         self.ws
@@ -414,7 +414,7 @@ impl Remotes {
     ) -> Result<(String, MemberPaths)> {
         let (fork, branch) = carry::comparison(&self.ws, main, head).await?;
         let tree = match stage {
-            Stage::Single => self.ws.merge_tree(main, head).await?,
+            Stage::Single | Stage::Unasked { .. } => self.ws.merge_tree(main, head).await?,
             Stage::Member { .. } => self.ws.batch_tree(main, head).await?,
         }
         .context("the head conflicts with main")?;
