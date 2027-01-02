@@ -633,10 +633,11 @@ keeps and serves them too, and a reader that fetches the pack leaves them out.
 An old record stays valid. An old reader of a cut record sees the listed prefix but
 misses the other names. Only where `artifacts_total` is present does a reader that
 needs a path outside the short list read the inventory first; without the field the
-list is whole and no file is read. Install those readers in Tester, Deploy, Builder
-(including pack verification) and Roles (including prompt shortening) before the
-builder starts cutting lists. Writing the inventory without cutting is safe at any
-time.
+list is whole and no file is read. A reader that shortens a list further takes the
+full number from `artifacts_total` where it is present. Install those readers in
+Tester, Deploy, Builder (including pack verification), Roles (including prompt
+shortening) and Bridge (including the shortening of earlier notes) before the builder
+starts cutting lists. Writing the inventory without cutting is safe at any time.
 
 ## An author's own build that did not run
 
