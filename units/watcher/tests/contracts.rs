@@ -64,7 +64,6 @@ fn example(path: &str) -> Value {
 fn service_rules() -> Value {
     let mut rules = example("rules/doc.rules.v2.examples/ok/fleet.json");
     for key in [
-        "not_run_wait",
         "forge_aside",
         "restart_hold",
         "reboot_pending",
@@ -343,11 +342,11 @@ async fn old_stall_events_are_byte_equal_plus_key_and_cleared_ends_them() {
         );
     }
 
-    // Clear the gate not-run PR (which has `about`) and refresh the heartbeat.
-    let gate_stall = stalls
+    // Clear the stalled PR (which has `about`) and refresh the heartbeat.
+    let pr_stall = stalls
         .iter()
-        .find(|m| m.body["kind"] == "not_run_wait" && m.body["target"] == "gate")
-        .expect("gate stall published");
+        .find(|m| m.body["kind"] == "ready_stalled")
+        .expect("stall of the PR published");
     state
         .doc_delete("doc.state.pr.demo.2420", pr_rev)
         .await
@@ -386,13 +385,13 @@ async fn old_stall_events_are_byte_equal_plus_key_and_cleared_ends_them() {
             msg.body
         );
     }
-    let gate_cleared = cleared
+    let pr_cleared = cleared
         .iter()
-        .find(|m| m.body["key"] == gate_stall.body["key"])
-        .expect("cleared event for gate stall");
-    assert_eq!(gate_cleared.body["event"], gate_stall.env.id);
-    assert_eq!(gate_cleared.body["at"], utc_stamp(clock.now()));
-    assert_eq!(gate_cleared.env.about, gate_stall.env.about);
+        .find(|m| m.body["key"] == pr_stall.body["key"])
+        .expect("cleared event for the stall of the PR");
+    assert_eq!(pr_cleared.body["event"], pr_stall.env.id);
+    assert_eq!(pr_cleared.body["at"], utc_stamp(clock.now()));
+    assert_eq!(pr_cleared.env.about, pr_stall.env.about);
 }
 
 #[test]

@@ -7,6 +7,6 @@ consumes = [
   "evt.scheduler.tick.v1", "doc.scheduler.heartbeat.v1", "doc.rules.v2",
   "doc.state.task.v1", "doc.state.pr.v1", "doc.state.seat.v2",
   "doc.deploy.host.v1", "doc.state.host.v1", "doc.state.host.v2",
-  "doc.state.unit.v1", "doc.tester.resources.v1", "alive.v1",
+  "doc.state.unit.v1", "doc.tester.resources.v1", "alive.v1", "wait.v1",
 ]
 commands = ["watcher"]
