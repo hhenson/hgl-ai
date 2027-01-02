@@ -112,8 +112,10 @@ fn shared_json(words: &[OsString]) -> bool {
             });
         match flag.to_str() {
             Some("--json") if !inline => return true,
-            Some("--host-file" | "--request") if !inline => {
-                args.next();
+            Some("--host-file" | "--request") => {
+                if !inline {
+                    args.next();
+                }
             }
             _ if message_way => {
                 if value_of.take().is_none() {

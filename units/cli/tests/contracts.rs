@@ -214,6 +214,25 @@ fn a_literal_json_reason_does_not_change_front_diagnostics() {
 }
 
 #[test]
+fn an_inline_host_file_does_not_expose_a_literal_json_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let args = [
+        "missing",
+        "override",
+        "skip",
+        "m-1",
+        "--host-file=FILE",
+        "--reason",
+        "--json",
+    ]
+    .map(OsString::from);
+    let reply = dispatch(root.path(), &args, |_| panic!("unknown group ran")).unwrap();
+    assert_eq!(reply.code, 1);
+    assert!(reply.stdout.is_empty());
+    assert!(reply.stderr.contains("missing"));
+}
+
+#[test]
 fn malformed_manifest_returns_a_help_diagnostic_without_partial_groups() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
