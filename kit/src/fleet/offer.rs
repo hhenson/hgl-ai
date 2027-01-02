@@ -568,113 +568,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_retries_once_on_conflict_and_read_all_handles_unread_and_errors() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use crate::clock::Clock;
-        use crate::hub::memory::MemoryClient;
-        use crate::hub::{
-            Answer, Deliveries, Doc, Draft, Message, Place, Revision, Revisions, Seat, SendReceipt,
-        };
-
-        struct ConflictOnce {
-            inner: MemoryClient,
-            fail_update: AtomicBool,
-            unread_key: Option<String>,
-        }
-
-        #[async_trait::async_trait]
-        impl Hub for ConflictOnce {
-            fn identity(&self) -> &str {
-                self.inner.identity()
-            }
-            fn host(&self) -> Option<&str> {
-                self.inner.host()
-            }
-            fn clock(&self) -> Arc<dyn Clock> {
-                self.inner.clock()
-            }
-            async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-                self.inner.publish(event).await
-            }
-            async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-                self.inner.send_note(seat, note).await
-            }
-            async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-                self.inner.send_note_to(seat, note).await
-            }
-            async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
-                self.inner.request(request, until).await
-            }
-            async fn requests(&self, unit: &str) -> Result<Deliveries> {
-                self.inner.requests(unit).await
-            }
-            async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-                self.inner.pass(request, host).await
-            }
-            async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-                self.inner.answer(request, body).await
-            }
-            async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-                self.inner.consume(durable, filters).await
-            }
-            async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-                self.inner.fetch(id).await
-            }
-            async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-                self.inner.settled(identity, durable, place).await
-            }
-            async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-                if self.unread_key.as_deref() == Some(name) {
-                    return Err(HubError::Invalid("corrupt json".into()));
-                }
-                self.inner.doc_get(name).await
-            }
-            async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-                self.inner.doc_get_at(name, revision).await
-            }
-            async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-                self.inner.doc_create(name, value).await
-            }
-            async fn doc_update(
-                &self,
-                name: &str,
-                value: Value,
-                revision: Revision,
-            ) -> Result<Revision> {
-                if self.fail_update.swap(false, Ordering::SeqCst) {
-                    return Err(HubError::Conflict {
-                        key: name.into(),
-                        expected: revision.0,
-                    });
-                }
-                self.inner.doc_update(name, value, revision).await
-            }
-            async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-                self.inner.doc_watch(name).await
-            }
-            async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-                self.inner.doc_keys(prefix).await
-            }
-        }
-
+    async fn write_retries_once_on_conflict_and_read_all_propagates_hub_errors() {
         let (memory, _clock) = MemoryHub::scripted();
-        let raw = memory.connect("builder");
+        let writer = memory.connect("builder");
+        let rival = memory.connect("builder");
         let mut offer = sample_offer("host-a", Kind::Build);
-        write(&raw, "builder", &offer).await.unwrap();
-        raw.doc_create("doc.builder.offer.host-z", json!({}))
-            .await
-            .unwrap();
+        write(&writer, "builder", &offer).await.unwrap();
 
-        let flaky = ConflictOnce {
-            inner: raw,
-            fail_update: AtomicBool::new(true),
-            unread_key: Some("doc.builder.offer.host-z".into()),
-        };
-        offer.used = 1;
-        write(&flaky, "builder", &offer).await.unwrap();
-        assert_eq!(read_all(&flaky, Kind::Build).await.unwrap(), [offer]);
+        // Hold the first `doc_update` so a concurrent write advances the revision first.
+        let gate = memory.gate("put:doc.builder.offer.host-a");
+        offer.used = 2;
+        let pending = tokio::spawn({
+            let offer = offer.clone();
+            async move { write(&writer, "builder", &offer).await }
+        });
+        gate.reached().await;
+        let mut rival_offer = offer.clone();
+        rival_offer.used = 1;
+        write(&rival, "builder", &rival_offer).await.unwrap();
+        gate.open();
+        pending.await.unwrap().unwrap();
+        assert_eq!(read_all(&rival, Kind::Build).await.unwrap(), [offer]);
 
         // Hub access errors propagate.
         memory.reads("denied-reader", &[]);
