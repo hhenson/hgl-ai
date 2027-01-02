@@ -37,6 +37,9 @@ fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=gen/src");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
     let out = Path::new(&out);
+    let vendors = root.join("contracts/seat/vendors.toml");
+    println!("cargo:rerun-if-changed={}", vendors.display());
+    std::fs::write(out.join("seat-vendors.toml"), std::fs::read(vendors)?)?;
     let contracts_dir = root.join("contracts");
     let generated = out.join("generated_contracts.rs");
     if contracts_dir.is_dir() {

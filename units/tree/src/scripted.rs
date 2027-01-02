@@ -591,3 +591,134 @@ fn advertised_fetch_distinguishes_storage_and_authentication_errors() {
         assert!(!detail.contains("private.invalid") && !detail.contains("xxx"));
     }
 }
+
+#[test]
+fn set_branch_request_allows_active_holder_and_keeps_claim() {
+    let f = fixture();
+    let dir = place(&f.trees, 12);
+    let clone = f.trees.layout.clone_dir("demo").unwrap();
+    let git_dir = clone.join("worktrees/demo-12");
+    let link = dir.join("src/.git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/v3/q12-task\n").unwrap();
+    std::fs::write(git_dir.join("gitdir"), format!("{}\n", link.display())).unwrap();
+    std::fs::write(&link, format!("gitdir: {}\n", git_dir.display())).unwrap();
+    let mut file = read_task(&dir).unwrap();
+    file.branch = Some("q12-assign".into());
+    write_task(&dir, &file).unwrap();
+
+    let holder = serde_json::json!({
+        "kind": "turn",
+        "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+        "turn": "20270102T101500Z-test-impl-demo-12-1-2"
+    });
+    let other = serde_json::json!({
+        "kind": "turn",
+        "seat": {"kind": "worker", "role": "review", "repo": "demo", "issue": 12},
+        "turn": "20270102T101400Z-test-review-demo-12-1-1"
+    });
+    std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
+
+    // Omitted user or different user is refused as InUse with the structured holder.
+    for req in [
+        serde_json::json!({"key": "test=demo=12", "branch": "v3/q12-task"}),
+        serde_json::json!({"key": "test=demo=12", "branch": "v3/q12-task", "user": other}),
+    ] {
+        let err = f.trees.change_branch_request(&req).unwrap_err();
+        match err {
+            TreeError::InUse(_, actual) => assert_eq!(*actual, holder),
+            other => panic!("expected InUse, got {other:?}"),
+        }
+        assert_eq!(
+            read_task(&dir).unwrap().branch.as_deref(),
+            Some("q12-assign")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("user.json")).unwrap(),
+            holder.to_string()
+        );
+    }
+
+    // Matching active holder succeeds and keeps user.json intact.
+    let head = "b".repeat(40);
+    f.script.expect(&[
+        ("rev-parse --absolute-git-dir", 0, git_dir.to_str().unwrap()),
+        ("rev-parse HEAD", 0, &head),
+        ("ls-files -v -z", 0, ""),
+        ("status --porcelain=v2", 0, ""),
+        ("ls-files --stage -z", 0, ""),
+        ("rev-parse --absolute-git-dir", 0, git_dir.to_str().unwrap()),
+        ("rev-parse HEAD", 0, &head),
+        ("symbolic-ref --quiet HEAD", 0, "refs/heads/v3/q12-task"),
+        ("symbolic-ref --quiet --short HEAD", 0, "v3/q12-task"),
+        ("init --quiet --bare", 0, ""),
+        ("config --type=bool --get core.bare", 0, "true"),
+        ("remote get-url", 1, ""),
+        ("remote add origin", 0, ""),
+        ("fetch --quiet origin", 0, ""),
+        ("fetch --quiet origin +refs/heads/v3/q12-task", 0, ""),
+        (
+            "rev-parse --verify refs/remotes/origin/v3/q12-task",
+            0,
+            &head,
+        ),
+        ("status --porcelain=v1", 0, ""),
+        ("rev-parse --verify HEAD", 0, &head),
+        (
+            "branch --set-upstream-to=refs/remotes/origin/v3/q12-task",
+            0,
+            "",
+        ),
+    ]);
+    let res = f
+        .trees
+        .change_branch_request(&serde_json::json!({
+            "key": "test=demo=12",
+            "branch": "v3/q12-task",
+            "user": holder,
+        }))
+        .unwrap();
+    f.script.done();
+    assert_eq!(
+        res,
+        serde_json::json!({"key": "test=demo=12", "branch": "v3/q12-task"})
+    );
+    assert_eq!(
+        read_task(&dir).unwrap().branch.as_deref(),
+        Some("v3/q12-task")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("user.json")).unwrap(),
+        holder.to_string()
+    );
+
+    // Dirty checkout still refuses with BranchBlocked (not-clean) and keeps the claim.
+    f.script.expect(&[
+        ("rev-parse --absolute-git-dir", 0, git_dir.to_str().unwrap()),
+        ("rev-parse HEAD", 0, &head),
+        ("ls-files -v -z", 0, ""),
+        ("status --porcelain=v2", 0, "? dirty\0"),
+    ]);
+    let dirty = f
+        .trees
+        .change_branch_request(&serde_json::json!({
+            "key": "test=demo=12",
+            "branch": "v3/q12-other",
+            "user": holder,
+        }))
+        .unwrap_err();
+    f.script.done();
+    let inner = match &dirty {
+        TreeError::Stalled(e, _) => e.as_ref(),
+        e => e,
+    };
+    assert!(matches!(inner, TreeError::BranchBlocked(_)), "{dirty:?}");
+    assert_eq!(
+        read_task(&dir).unwrap().branch.as_deref(),
+        Some("v3/q12-task")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("user.json")).unwrap(),
+        holder.to_string()
+    );
+}
