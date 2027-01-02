@@ -164,13 +164,16 @@ impl Clock for GateClock {
     }
 }
 
-struct PausedClockHub {
-    inner: MemoryClient,
-    clock: Arc<GateClock>,
+/// Shared `Hub` wrapper for journal tests: optionally substitutes a clock (for pausing
+/// between `wait()`'s `select!` and its write) or serves a restored document snapshot.
+pub(super) struct WrappedHub {
+    pub(super) inner: MemoryClient,
+    pub(super) clock: Option<Arc<dyn Clock>>,
+    pub(super) restored: Option<(Doc, StreamState)>,
 }
 
 #[async_trait]
-impl Hub for PausedClockHub {
+impl Hub for WrappedHub {
     fn identity(&self) -> &str {
         self.inner.identity()
     }
@@ -178,7 +181,7 @@ impl Hub for PausedClockHub {
         self.inner.host()
     }
     fn clock(&self) -> Arc<dyn Clock> {
-        self.clock.clone()
+        self.clock.clone().unwrap_or_else(|| self.inner.clock())
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         self.inner.publish(event).await
@@ -208,12 +211,22 @@ impl Hub for PausedClockHub {
         self.inner.fetch(id).await
     }
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        if let Some((doc, stream)) = &self.restored
+            && of == doc.name
+        {
+            return Ok(stream.clone());
+        }
         self.inner.stream_state(of).await
     }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.inner.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        if let Some((doc, _)) = &self.restored
+            && name == doc.name
+        {
+            return Ok(Some(doc.clone()));
+        }
         self.inner.doc_get(name).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
@@ -232,6 +245,14 @@ impl Hub for PausedClockHub {
         self.inner.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        if let Some((doc, _)) = &self.restored
+            && name == doc.name
+        {
+            let snapshot = doc.clone();
+            return Ok(futures::stream::once(async move { Ok(snapshot) })
+                .chain(futures::stream::pending())
+                .boxed());
+        }
         self.inner.doc_watch(name).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
@@ -256,9 +277,10 @@ async fn a_reply_from_a_closed_and_swept_lane_does_not_answer_the_next_ask() {
         paused: Mutex::new(Some(paused_tx)),
         resume: Mutex::new(Some(resume_rx)),
     });
-    let worker = Arc::new(PausedClockHub {
+    let worker = Arc::new(WrappedHub {
         inner: hub.connect("worker"),
-        clock: gate_clock.clone(),
+        clock: Some(gate_clock.clone()),
+        restored: None,
     });
     let a = Arc::new(Lane::open(worker.clone(), "worker", "a").await.unwrap());
 

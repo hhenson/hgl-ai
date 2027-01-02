@@ -4,14 +4,10 @@
 use std::sync::Arc;
 use std::task::Poll;
 
-use async_trait::async_trait;
-use futures::StreamExt as _;
 use serde_json::json;
 
+use super::regressions::WrappedHub;
 use super::*;
-use crate::clock::Time;
-use crate::hub::memory::MemoryClient;
-use crate::hub::{Deliveries, Doc, Revisions, SendReceipt, StreamState};
 
 /// Point 2: recreating the watched unit's bucket and writing a new value at revision 1
 /// while the lane is stopped must be reported on restart, not skipped as the same revision.
@@ -112,96 +108,6 @@ async fn a_deletion_after_a_recreate_delivered_by_cause_is_not_missed() {
     }
 }
 
-/// Hub wrapper serving a restored snapshot of one watched document at its original bucket
-/// creation time and revision (as after restoring NATS store files while stopped).
-struct RestoredDocHub {
-    inner: MemoryClient,
-    doc: Doc,
-    stream: StreamState,
-}
-
-#[async_trait]
-impl Hub for RestoredDocHub {
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn host(&self) -> Option<&str> {
-        self.inner.host()
-    }
-    fn clock(&self) -> Arc<dyn Clock> {
-        self.inner.clock()
-    }
-    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.inner.publish(event).await
-    }
-    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        self.inner.send_note(seat, note).await
-    }
-    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        self.inner.send_note_to(seat, note).await
-    }
-    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
-        self.inner.request(request, until).await
-    }
-    async fn requests(&self, unit: &str) -> Result<Deliveries> {
-        self.inner.requests(unit).await
-    }
-    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
-        self.inner.pass(request, host).await
-    }
-    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.inner.answer(request, body).await
-    }
-    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        self.inner.consume(durable, filters).await
-    }
-    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        self.inner.fetch(id).await
-    }
-    async fn stream_state(&self, of: &str) -> Result<StreamState> {
-        if of == self.doc.name {
-            return Ok(self.stream.clone());
-        }
-        self.inner.stream_state(of).await
-    }
-    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
-        self.inner.settled(identity, durable, place).await
-    }
-    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        if name == self.doc.name {
-            return Ok(Some(self.doc.clone()));
-        }
-        self.inner.doc_get(name).await
-    }
-    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
-        self.inner.doc_get_at(name, revision).await
-    }
-    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.inner.doc_create(name, value).await
-    }
-    async fn doc_create_new(&self, name: &str, value: Value) -> Result<Revision> {
-        self.inner.doc_create_new(name, value).await
-    }
-    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.inner.doc_update(name, value, revision).await
-    }
-    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
-        self.inner.doc_delete(name, revision).await
-    }
-    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        if name == self.doc.name {
-            let snapshot = self.doc.clone();
-            return Ok(futures::stream::once(async move { Ok(snapshot) })
-                .chain(futures::stream::pending())
-                .boxed());
-        }
-        self.inner.doc_watch(name).await
-    }
-    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.inner.doc_keys(prefix).await
-    }
-}
-
 /// If `other` updates A (rev 1) to B (rev 2) between `wait()` and `cause()`, `cause()`
 /// delivers B and must update `Watched.seen` to B so restoring the store to the rev-1 A
 /// snapshot while stopped is reported on restart, not skipped as already seen.
@@ -231,10 +137,10 @@ async fn a_store_restore_to_an_earlier_revision_after_cause_is_not_missed() {
     drop(a);
 
     // Restart against the store restored to the rev-1 A snapshot (same bucket creation time).
-    let restored = Arc::new(RestoredDocHub {
+    let restored = Arc::new(WrappedHub {
         inner: hub.connect("worker"),
-        doc: snapshot_doc,
-        stream: snapshot_stream,
+        clock: None,
+        restored: Some((snapshot_doc, snapshot_stream)),
     });
     let a = Lane::open(restored, "worker", "a").await.unwrap();
     let mut waiting = Box::pin(a.wait());
