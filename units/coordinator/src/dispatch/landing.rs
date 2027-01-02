@@ -1153,6 +1153,11 @@ impl routing::Routing {
         (entry == &land.request || seen).then_some(entry)
     }
 
+    /// Whether the land step of this visit waits for a moved `main`.
+    pub(super) fn land_waits_for_main(&self, now: &Visit) -> bool {
+        self.step(Some(now)).is_some_and(Land::ended_by_lander)
+    }
+
     /// The land step of this visit.
     fn step(&self, now: Option<&Visit>) -> Option<&Land> {
         self.land

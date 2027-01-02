@@ -7,13 +7,16 @@ use std::time::Duration;
 use super::ask::{BUSY, held};
 use super::entry::Entry;
 use super::names::{
-    Files, Name, Names, decode_stem, encode_file, existing_canonical, parse_sockets, peek_tmp,
+    Files, Name, Names, OLD_PREFIX, PREFIX, decode_stem, encode_file, existing_canonical,
+    parse_sockets, parse_sockets_with_legacy, peek_tmp,
 };
 use super::room::{Wait, tenths};
 use super::*;
 use crate::{Admitted, SLICED, cap_level};
+use hgl_ai_kit::cap::{Ask, DEFAULT_RANK};
 
 const G: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
 const SETTINGS: Settings = Settings {
     total: 70 * G,
     reserve: 20 * G,
@@ -23,6 +26,7 @@ const SETTINGS: Settings = Settings {
     recheck: Duration::from_secs(2),
     report_every: Duration::from_secs(60),
     slice_wait: Duration::from_secs(1),
+    held_step: DEFAULT_HELD_STEP,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -39,10 +43,10 @@ enum Backend {
 }
 
 impl Backend {
-    fn names(&self) -> Box<dyn Names> {
+    fn names(&self) -> Rc<dyn Names> {
         match self {
-            Backend::Memory(set) => Box::new(Memory(set.clone())),
-            Backend::Files(dir) => Box::new(Files::new(dir.path())),
+            Backend::Memory(set) => Rc::new(Memory(set.clone())),
+            Backend::Files(dir) => Rc::new(Files::new(dir.path())),
         }
     }
 }
@@ -111,10 +115,15 @@ impl Lab {
 
     /// A cap that asked `age` ago and still waits.
     fn waiter(&self, gib: u64, age: Duration) -> Share {
+        let bytes = gib * G;
         self.never()
             .hold(Entry {
                 running: false,
-                bytes: gib * G,
+                rank: DEFAULT_RANK,
+                limit: bytes,
+                expect: bytes,
+                held: 0,
+                most: 0,
                 pid: 1,
                 n: 0,
                 since: self.now.get() - age.as_millis() as u64,
@@ -160,7 +169,7 @@ fn a_cap_that_does_not_fit_beside_another_waits_until_it_ends() {
         });
         let mut said = Vec::new();
         let second = host.admit(40 * G, |l| said.push(l)).unwrap();
-        assert_eq!(second.entry.bytes, 40 * G);
+        assert_eq!(second.entry.limit, 40 * G);
         let me = std::process::id();
         assert_eq!(
             said,
@@ -202,7 +211,7 @@ fn caps_count_at_their_share_of_the_total() {
         };
         // 60 + 50 + 30 of 70, each at half: exactly full. The size itself stays the limit.
         let first = host().admit(60 * G, silent).unwrap();
-        assert_eq!(first.entry.bytes, 60 * G);
+        assert_eq!(first.entry.limit, 60 * G);
         let _second = host().admit(50 * G, silent).unwrap();
         let _third = host().admit(30 * G, silent).unwrap();
         let said = host().admit_now(2 * G, silent).unwrap_err().to_string();
@@ -302,17 +311,36 @@ fn a_cap_looks_again_by_its_place_in_the_line() {
     let recheck = Duration::from_secs(2);
     let first = Entry {
         running: false,
-        bytes: G,
+        rank: DEFAULT_RANK,
+        limit: G,
+        expect: G,
+        held: 0,
+        most: 0,
         pid: 1,
         n: 0,
         since: 0,
     };
-    let behind = |ahead| Wait::Behind { first, ahead }.pause(recheck);
+    let behind = |ahead| {
+        Wait::Behind {
+            first,
+            ahead,
+            available: 0,
+            counted: 0,
+        }
+        .pause(recheck)
+    };
     assert_eq!(behind(1), crate::POLL);
     assert_eq!(behind(10), crate::POLL * 10);
     assert_eq!(behind(1000), recheck);
     assert_eq!(behind(u32::MAX), recheck);
-    assert_eq!(Wait::Memory(0).pause(recheck), recheck);
+    assert_eq!(
+        Wait::Memory {
+            available: 0,
+            counted: 0
+        }
+        .pause(recheck),
+        recheck
+    );
     assert_eq!(Wait::Sum(Vec::new()).pause(recheck), recheck);
 }
 
@@ -516,7 +544,7 @@ fn caps_inside_one_without_a_slice_take_shares_of_their_own_or_are_refused() {
         let _second = host.admit_now(20 * G, silent).unwrap();
         // The two that outlive the outer cap both count.
         drop(outer);
-        let sizes: u64 = host.entries().unwrap().iter().map(|e| e.bytes).sum();
+        let sizes: u64 = host.entries().unwrap().iter().map(|e| e.limit).sum();
         assert_eq!(sizes, 50 * G);
     }
 }
@@ -653,7 +681,11 @@ fn a_waiting_cap_blocks_later_ones_for_the_time_set() {
         let lab = Lab::new(kind);
         let small = Entry {
             running: false,
-            bytes: G,
+            rank: DEFAULT_RANK,
+            limit: G,
+            expect: G,
+            held: 0,
+            most: 0,
             pid: 2,
             n: 0,
             since: lab.now.get(),
@@ -673,7 +705,7 @@ fn a_waiting_cap_blocks_later_ones_for_the_time_set() {
             });
             match host.check(small).unwrap() {
                 Ok(_) => false,
-                Err(Wait::Behind { first, ahead }) => first.bytes == 60 * G && ahead == 1,
+                Err(Wait::Behind { first, ahead, .. }) => first.limit == 60 * G && ahead == 1,
                 Err(why) => panic!("{why:?}"),
             }
         };
@@ -913,8 +945,10 @@ fn host_figures() {
         0: 00000002 00000000 00000000 0002 01 47 @other/\xff\xfe\n";
     assert_eq!(parse_sockets(table, "x/"), ["run/5/7/0/9", "gate"]);
     let entry = Entry::parse("run/5/7/0/9").unwrap();
-    assert_eq!((entry.running, entry.bytes, entry.pid), (true, 5, 7));
-    assert_eq!(entry.name(), "run/5/7/0/9");
+    assert_eq!((entry.running, entry.limit, entry.pid), (true, 5, 7));
+    assert_eq!(entry.held, 5);
+    assert_eq!(entry.most, 5);
+    assert_eq!(Entry::parse(&entry.name()), Some(entry));
     assert_eq!(Entry::parse("run/5/7/0"), None);
     for name in [
         "gate",
@@ -925,6 +959,11 @@ fn host_figures() {
     ] {
         let encoded = encode_file(name).unwrap();
         let stem = encoded.strip_suffix(".lock").unwrap();
+        assert_eq!(decode_stem(stem), name, "{name} -> {encoded}");
+    }
+    for name in [entry.name(), format!("in/{}/8/1", entry.base_name())] {
+        let encoded = encode_file(&name).unwrap();
+        let stem = encoded.strip_suffix(".share").unwrap();
         assert_eq!(decode_stem(stem), name, "{name} -> {encoded}");
     }
     assert!(encode_file("").is_err());
@@ -1241,4 +1280,323 @@ fn stale_cleanup_never_resurrects_dead_share_and_retries_temp_collisions() {
         existing_canonical(&missing).unwrap(),
         real.canonicalize().unwrap()
     );
+}
+
+#[test]
+fn share_holds_updates_held_and_most_without_losing_nested_joins() {
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let host = lab.never();
+        let ask = Ask {
+            limit: 40 * G,
+            expect: Some(12 * G),
+            rank: 20,
+            time: None,
+        };
+        let (mut outer, waited_ms) = host.admit_ask(ask, |_| panic!("waited")).unwrap();
+        assert_eq!(waited_ms, 0);
+        assert_eq!((outer.held(), outer.most()), (0, 0));
+        let base_name = outer.entry.base_name();
+        let (share_env, slice) = names(&outer);
+
+        // Publish held growth, then drop: `most` never shrinks and `_base` stays bound
+        // continuously alongside the replaceable held binding.
+        outer.holds(8 * G, 8 * G).unwrap();
+        assert_eq!((outer.held(), outer.most()), (8 * G, 8 * G));
+        let raw_names = host.names.list().unwrap();
+        assert!(raw_names.contains(&base_name), "{raw_names:?}");
+        assert!(raw_names.contains(&outer.entry.name()), "{raw_names:?}");
+        assert_eq!(raw_names.len(), 2, "{raw_names:?}");
+        let list = host.entries().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (
+                list[0].limit,
+                list[0].expect,
+                list[0].rank,
+                list[0].held,
+                list[0].most
+            ),
+            (40 * G, 12 * G, 20, 8 * G, 8 * G)
+        );
+
+        // Nested cap carrying the initial HGL_AI_CAP_SHARE still joins after `holds()`.
+        let inside = host
+            .join(Some(&share_env), Some(&slice), silent)
+            .unwrap()
+            .inside()
+            .expect("nested join survives holds()");
+        // One deduplicated share, preserving the outer cap's live held/most.
+        let list = host.entries().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].held, list[0].most), (8 * G, 8 * G));
+
+        outer.holds(3 * G, 5 * G).unwrap();
+        assert_eq!((outer.held(), outer.most()), (3 * G, 8 * G));
+        let raw_names = host.names.list().unwrap();
+        assert!(raw_names.contains(&base_name), "{raw_names:?}");
+        assert!(raw_names.contains(&outer.entry.name()), "{raw_names:?}");
+        let list = host.entries().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].held, list[0].most), (3 * G, 8 * G));
+
+        // Dropping the outer cap leaves only the inner holder keeping the share alive;
+        // dropping the inner holder clears all share names.
+        drop(outer);
+        let list = host.entries().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].limit, 40 * G);
+        drop(inside);
+        assert!(host.entries().unwrap().is_empty());
+        assert!(host.names.list().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn new_and_legacy_names_coexist_and_unknown_future_versions_count_at_full_limit() {
+    // Linux socket table with both new (`hgl-ai-cap2/`) and legacy (`hgl-ai-cap/`) entries.
+    let v2 = Entry {
+        running: true,
+        rank: 10,
+        limit: 16 * G,
+        expect: 6 * G,
+        held: 4 * G,
+        most: 5 * G,
+        pid: 42,
+        n: 0,
+        since: 1000,
+    };
+    let table = format!(
+        "Num RefCount Protocol Flags Type St Inode Path\n\
+         0: 00000002 00000000 00000000 0002 01 1 @{PREFIX}{}\n\
+         0: 00000002 00000000 00000000 0002 01 2 @{PREFIX}gate\n\
+         0: 00000002 00000000 00000000 0002 01 3 @{OLD_PREFIX}run/{}/99/0/500\n\
+         0: 00000002 00000000 00000000 0002 01 4 @{OLD_PREFIX}gate\n",
+        v2.name(),
+        20 * G
+    );
+    // An old cap reading only OLD_PREFIX never sees the new v2 share.
+    assert_eq!(
+        parse_sockets(table.as_bytes(), OLD_PREFIX),
+        [format!("run/{}/99/0/500", 20 * G), "gate".into()]
+    );
+    // A new cap reads both prefixes and counts them together.
+    let all = super::entry::entries(parse_sockets_with_legacy(
+        table.as_bytes(),
+        PREFIX,
+        OLD_PREFIX,
+    ))
+    .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], v2);
+    assert_eq!(
+        (all[1].limit, all[1].pid, all[1].held),
+        (20 * G, 99, 20 * G)
+    );
+
+    // macOS lock files: old `.lock` filter ignores `.share`, while `Files::list()` reads both.
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path());
+    let _legacy = files.bind(&format!("run/{}/7/0/10", 30 * G)).unwrap();
+    let _modern = files.bind(&v2.name()).unwrap();
+    let lock_only: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.') && n.ends_with(".lock"))
+        .collect();
+    assert_eq!(lock_only.len(), 1);
+    let listed = super::entry::entries(files.list().unwrap()).unwrap();
+    assert_eq!(listed.len(), 2);
+    let total_limit: u64 = listed.iter().map(|e| e.limit).sum();
+    assert_eq!(total_limit, 46 * G);
+
+    // Unknown future version (`v3/run/<limit_hex>/...`) counts at its whole limit instead of
+    // failing every cap on the host; distinct unknown shares are kept separate, while an `in/`
+    // wrapper of the same outer unknown share deduplicates.
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let _future_a = lab
+            .never()
+            .names
+            .bind(&format!("v3/run/{:x}/extra/fields/a", 40 * G))
+            .unwrap();
+        let _future_a_in = lab
+            .never()
+            .names
+            .bind(&format!("in/v3/run/{:x}/extra/fields/a/99/0", 40 * G))
+            .unwrap();
+        let _future_b = lab
+            .never()
+            .names
+            .bind(&format!("v3/run/{:x}/extra/fields/b", 10 * G))
+            .unwrap();
+        let entries = lab.never().entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        let limits: u64 = entries.iter().map(|e| e.limit).sum();
+        assert_eq!(limits, 50 * G);
+        // 50G running out of 70G total: 20G fits, 21G does not.
+        assert!(lab.never().admit_now(21 * G, silent).is_err());
+        let _ok = lab.never().admit_now(20 * G, silent).unwrap();
+    }
+
+    // Malformed v2 shares and leading-zero version tags fail closed instead of falling back.
+    for bad in [
+        format!("v2/run/{:x}/bad", 40 * G),
+        format!("in/v2/run/{:x}/bad/99/0", 40 * G),
+        format!("v02/run/{:x}/extra", 40 * G),
+        format!("v03/run/{:x}/extra", 40 * G),
+    ] {
+        assert!(
+            super::entry::entries(vec![bad.clone()]).is_err(),
+            "accepted malformed share {bad:?}"
+        );
+    }
+
+    // Legacy v1 running share in the same host counts against total for new caps.
+    for kind in BACKENDS {
+        let lab = Lab::new(kind);
+        let _old = lab
+            .never()
+            .names
+            .bind(&format!("run/{}/123/0/500", 50 * G))
+            .unwrap();
+        assert!(lab.never().admit_now(21 * G, silent).is_err());
+        let _ok = lab.never().admit_now(20 * G, silent).unwrap();
+    }
+
+    // v2 names (and `in/` wrappers) stay comfortably within Linux's 107-byte abstract socket cap.
+    let huge = Entry {
+        running: true,
+        rank: 255,
+        limit: 1024 * 1024 * MIB,
+        expect: 1024 * 1024 * MIB,
+        held: 1024 * 1024 * MIB,
+        most: 1024 * 1024 * MIB,
+        pid: 4_194_304,
+        n: 99,
+        since: 100_000_000_000,
+    };
+    assert!(PREFIX.len() + huge.name().len() <= 107);
+    let inside = format!("in/{}/4194304/99", huge.base_name());
+    assert!(PREFIX.len() + inside.len() <= 107);
+}
+
+#[test]
+fn v3_admit_ask_emits_structured_wait_notices_and_distinguishes_refusal_from_error() {
+    for kind in BACKENDS {
+        // 1. Waiting on total, then available, then line -> structured WaitNotice fields.
+        let lab = Lab::new(kind);
+        let first = lab.never().admit(50 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let waiter = RefCell::new(None);
+        let available = lab.available.clone();
+        let now_clock = lab.now.clone();
+        let lab_backend = lab.backend.names();
+        let host = lab.host(move |n| match n {
+            1 => {
+                // Free the 50G running cap, make available memory short.
+                first.borrow_mut().take();
+                available.set(25 * G);
+            }
+            2 => {
+                // Restore available memory, place an older waiter ahead.
+                available.set(90 * G);
+                let older = Entry {
+                    running: false,
+                    rank: DEFAULT_RANK,
+                    limit: 60 * G,
+                    expect: 60 * G,
+                    held: 0,
+                    most: 0,
+                    pid: 1,
+                    n: 0,
+                    since: now_clock.get() - 5000,
+                };
+                *waiter.borrow_mut() = Some(lab_backend.bind(&older.name()).unwrap());
+            }
+            3 => {
+                waiter.borrow_mut().take();
+            }
+            _ => panic!("unexpected pause {n}"),
+        });
+        host.settings.set(Settings {
+            report_every: Duration::from_millis(1),
+            ..SETTINGS
+        });
+        let ask = Ask {
+            limit: 40 * G,
+            expect: Some(60 * G), // exceeds limit -> capped at 40G in `ask`
+            rank: 15,
+            time: None,
+        };
+        let mut notices = Vec::new();
+        let (share, waited_ms) = host.admit_ask(ask, |n| notices.push(n.clone())).unwrap();
+        assert_eq!(share.entry.expect, 40 * G);
+        assert_eq!(share.entry.rank, 15);
+        assert!(waited_ms > 0);
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(notices[0].why, WaitWhy::Total);
+        assert_eq!(
+            (
+                notices[0].ask,
+                notices[0].counted,
+                notices[0].total,
+                notices[0].available,
+                notices[0].ahead
+            ),
+            (40 * G, 50 * G, 70 * G, 0, 0)
+        );
+        assert_eq!(notices[1].why, WaitWhy::Available);
+        assert_eq!(
+            (
+                notices[1].ask,
+                notices[1].counted,
+                notices[1].total,
+                notices[1].available,
+                notices[1].ahead
+            ),
+            (40 * G, 0, 70 * G, 25 * G, 0)
+        );
+        assert_eq!(notices[2].why, WaitWhy::Line);
+        assert_eq!(
+            (
+                notices[2].ask,
+                notices[2].counted,
+                notices[2].total,
+                notices[2].available,
+                notices[2].ahead
+            ),
+            (40 * G, 0, 70 * G, 90 * G, 1)
+        );
+        drop(share);
+
+        // 2. Never fits -> AdmitError::Refused (waited_ms = 0).
+        let err = lab
+            .never()
+            .admit_ask(Ask::new(80 * G), |_| panic!("waited"))
+            .unwrap_err();
+        assert!(
+            matches!(err, AdmitError::Refused { waited_ms: 0, .. }),
+            "{err:?}"
+        );
+
+        // 3. Loose cap with no room -> AdmitError::Refused.
+        let _full = lab.never().admit(60 * G, silent).unwrap();
+        let err = lab
+            .never()
+            .admit_ask_now(Ask::new(20 * G), |_| panic!("waited"))
+            .unwrap_err();
+        assert!(
+            matches!(err, AdmitError::Refused { waited_ms: 0, .. }),
+            "{err:?}"
+        );
+
+        // 4. Signal during wait -> AdmitError::Error (not Refused).
+        let signal = Rc::new(Cell::new(false));
+        let (sent, seen) = (signal.clone(), signal.clone());
+        let mut host = lab.host(move |n| sent.set(n == 1));
+        host.stopped = Box::new(move || seen.get());
+        let err = host.admit_ask(Ask::new(20 * G), |_| ()).unwrap_err();
+        assert!(matches!(err, AdmitError::Error(_)), "{err:?}");
+    }
 }

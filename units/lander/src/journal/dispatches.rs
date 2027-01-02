@@ -295,15 +295,15 @@ impl Journal {
             .await?;
         ensure!(current == decision, "landing decision changed");
         remote.ready(&record.staged, &record.mark).await?;
-        let tell = match ready_judgement {
-            Some(judgement) => self
-                .write_judgement(record.ask.pr, judgement)
-                .await?
-                .is_some(),
-            None => true,
-        };
-        if tell {
-            (gate.held)().await?;
+        match ready_judgement {
+            Some(judgement) => {
+                let written = self.write_judgement(record.ask.pr, judgement).await?;
+                if !self.judgement_told(record.ask.pr, written).await? {
+                    (gate.held)().await?;
+                    self.mark_judgement_told(record.ask.pr, written).await?;
+                }
+            }
+            None => (gate.held)().await?,
         }
         let hub = self.hub.clone();
         let rules = current

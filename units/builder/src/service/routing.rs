@@ -186,6 +186,14 @@ impl Worker {
         check_identity(h, &self.lane.cfg)
     }
 
+    #[cfg(test)]
+    pub(super) async fn local_inventory_row(&self, h: &dyn Hub) -> Result<BuilderRecord> {
+        let (rows, _, _) = self.inventory(h, &Target::Later).await?;
+        rows.into_iter()
+            .find(|r| r.label == self.lane.cfg.host)
+            .context("missing local builder row")
+    }
+
     /// The builders that `target` may mean, why each unreachable one is so, and which can
     /// make no new checkout now.
     async fn inventory(

@@ -5,7 +5,7 @@ pub mod dry_run;
 pub mod health;
 pub mod host;
 mod lines;
-pub use lines::SoftLimits;
+pub use lines::{SoftLimits, not_admitted_line, waiting_line};
 pub mod nofile;
 pub mod procs;
 #[cfg(target_os = "macos")]
@@ -1283,6 +1283,9 @@ pub struct CapOutcome {
     /// watchdog's highest sample.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_bytes: Option<u64>,
+    /// Peak held memory of the tree in bytes, excluding reclaimable page cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_peak_bytes: Option<u64>,
     /// `false` when `systemd-run` failed before the command started, or the scope could
     /// not record its start and so did not run it.
     pub started: bool,
@@ -1306,6 +1309,7 @@ impl CapOutcome {
             local_oom: false,
             scope_kills_reported: false,
             peak_bytes: None,
+            held_peak_bytes: None,
             started: true,
             forwarded: false,
         }
@@ -1511,6 +1515,29 @@ impl CapChild {
 
     #[cfg(target_os = "macos")]
     fn supervise_profile(
+        self,
+        signals: Option<&AtomicU32>,
+        expired: impl FnMut(Instant) -> bool,
+        sweep: impl FnMut(&procs::macos::StepTree, u32) -> procs::macos::Sample,
+        figures: impl FnMut() -> procs::macos::CensusFigures,
+        pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
+        retire: impl FnMut() -> bool,
+    ) -> io::Result<(CapOutcome, Duration)> {
+        self.supervise_profile_with(
+            signals,
+            expired,
+            sweep,
+            figures,
+            pause,
+            retire,
+            None,
+            host::DEFAULT_HELD_STEP,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn supervise_profile_with(
         mut self,
         signals: Option<&AtomicU32>,
         mut expired: impl FnMut(Instant) -> bool,
@@ -1518,6 +1545,8 @@ impl CapChild {
         mut figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
         mut retire: impl FnMut() -> bool,
+        mut share: Option<&mut host::Share>,
+        held_step: u64,
     ) -> io::Result<(CapOutcome, Duration)> {
         let pid = self.id();
         // Keep the leader unreaped until the last complete census. The
@@ -1535,9 +1564,11 @@ impl CapChild {
             local_oom: false,
             scope_kills_reported: false,
             peak_bytes: None,
+            held_peak_bytes: None,
             started: true,
             forwarded: false,
         };
+        let mut held = host::held::Held::for_share(held_step, share.as_deref());
         let mut term = None;
         // TERM goes to each process once: a repeat can interrupt its cleanup (hgl-ai#3005).
         let mut termed = procs::SentOnce::default();
@@ -1598,6 +1629,13 @@ impl CapChild {
             }
             if sample.rss > 0 {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
+                if sample.complete() {
+                    held.update(sample.rss, share.as_deref_mut());
+                } else {
+                    held.update_lower_bound(sample.rss, share.as_deref_mut());
+                }
+            } else if sample.complete() {
+                held.update(0, share.as_deref_mut());
             }
             if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
                 let elapsed = now - self.started;
@@ -1690,6 +1728,7 @@ impl CapChild {
         {
             return Err(io::Error::other(gap));
         }
+        out.held_peak_bytes = held.peak();
         out.forwarded = profile_signals.forwarded;
         let status = ExitStatus::from_raw(status);
         out.command_status = status_code(status);
@@ -1761,8 +1800,22 @@ impl CapChild {
     }
 
     fn wait_with_signals(self, signals: Option<&AtomicU32>) -> io::Result<CapOutcome> {
+        self.wait_with_share(signals, None, host::DEFAULT_HELD_STEP)
+    }
+
+    fn wait_with_share(
+        self,
+        signals: Option<&AtomicU32>,
+        share: Option<&mut host::Share>,
+        held_step: u64,
+    ) -> io::Result<CapOutcome> {
         let deadline = self.hard_deadline;
-        self.supervise(signals, |now| deadline.is_some_and(|at| at.expired(now)))
+        self.supervise_with(
+            signals,
+            |now| deadline.is_some_and(|at| at.expired(now)),
+            share,
+            held_step,
+        )
     }
 
     /// Wait using the caller's hard deadline for the time limit. The TERM grace
@@ -1787,16 +1840,26 @@ impl CapChild {
     }
 
     fn supervise(
+        self,
+        signals: Option<&AtomicU32>,
+        expired: impl FnMut(Instant) -> bool,
+    ) -> io::Result<CapOutcome> {
+        self.supervise_with(signals, expired, None, host::DEFAULT_HELD_STEP)
+    }
+
+    fn supervise_with(
         mut self,
         signals: Option<&AtomicU32>,
         mut expired: impl FnMut(Instant) -> bool,
+        mut share: Option<&mut host::Share>,
+        held_step: u64,
     ) -> io::Result<CapOutcome> {
         #[cfg(target_os = "macos")]
         if self.step_tree.is_some() {
             let file = hgl_ai_kit::settings::default_path().ok();
             let mut census = settings::Census::new(file);
             return self
-                .supervise_profile(
+                .supervise_profile_with(
                     signals,
                     expired,
                     procs::macos::StepTree::sample,
@@ -1806,6 +1869,8 @@ impl CapChild {
                     },
                     None,
                     || true,
+                    share,
+                    held_step,
                 )
                 .map(|(out, _)| out)
                 .map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref()) {
@@ -1827,6 +1892,7 @@ impl CapChild {
         let mut forwarded = false;
         let mut watchdog_kills = 0u64;
         let mut peak: Option<u64> = None;
+        let mut held = host::held::Held::for_share(held_step, share.as_deref());
         let mut next_sample = Instant::now();
         // The scope's cgroup, or the turn slice's that holds it and the tree's own caps.
         let mut scope_cg: Option<PathBuf> = None;
@@ -1930,13 +1996,19 @@ impl CapChild {
             }
             if matches!(phase, Phase::Running) && running {
                 self.soft.observe(elapsed, None, hard_at_ms, &mut output);
-                if self.soft.memory.is_some()
+                #[cfg(target_os = "linux")]
+                if self.method == Method::Scope
                     && now >= next_sample
                     && let Some(cg) = &scope_cg
                 {
                     next_sample = now + SAMPLE;
-                    peak = peak.max(scope_peak(cg));
-                    self.soft.observe(elapsed, peak, hard_at_ms, &mut output);
+                    if let Some(bytes) = host::held::cgroup_held(cg) {
+                        held.update(bytes, share.as_deref_mut());
+                    }
+                    if self.soft.memory.is_some() {
+                        peak = peak.max(scope_peak(cg));
+                        self.soft.observe(elapsed, peak, hard_at_ms, &mut output);
+                    }
                 }
             }
             match phase {
@@ -1955,6 +2027,7 @@ impl CapChild {
                             if rss > 0 {
                                 peak = Some(peak.unwrap_or(0).max(rss));
                             }
+                            held.update(rss, share.as_deref_mut());
                             self.soft.observe(elapsed, peak, hard_at_ms, &mut output);
                             if rss > self.spec.mem_bytes {
                                 // Like the kernel at a cgroup limit: KILL, no grace. The Kill
@@ -1994,6 +2067,7 @@ impl CapChild {
             killed: matches!(phase, Phase::Kill(_)) && (time_limit || stopped),
             oom_kills: watchdog_kills,
             peak_bytes: peak,
+            held_peak_bytes: held.peak(),
             forwarded,
             ..CapOutcome::from_wait(self.method, status)
         };
@@ -2702,18 +2776,30 @@ fn run_in(
         SoftLimits::default(),
         None,
         Place {
-            share,
+            admitted: share.cloned(),
+            share: None,
+            held_step: host::DEFAULT_HELD_STEP,
+            waited_ms: 0,
             record: None,
         },
         false,
     )
 }
 
+/// Host admission state carried into a supervised command run so the share can be updated
+/// with sampled held memory and `waited_ms` reported in the v3 `result` line.
+pub struct RunAdmission<'a> {
+    pub share: Option<&'a mut host::Share>,
+    pub waited_ms: u64,
+}
+
 /// Where a command runs: the share of the host its cap has, and the file that names its
 /// slice before it starts ([`run_recorded`]).
-#[derive(Clone, Copy)]
 struct Place<'a> {
-    share: Option<&'a Admitted>,
+    admitted: Option<Admitted>,
+    share: Option<&'a mut host::Share>,
+    held_step: u64,
+    waited_ms: u64,
     record: Option<&'a Path>,
 }
 
@@ -2729,7 +2815,10 @@ pub fn run_command(
     share: Option<&Admitted>,
 ) -> io::Result<i32> {
     let place = Place {
-        share,
+        admitted: share.cloned(),
+        share: None,
+        held_step: host::DEFAULT_HELD_STEP,
+        waited_ms: 0,
         record: None,
     };
     run_alone(spec, method, base, soft, sandbox, place)
@@ -2747,8 +2836,37 @@ pub fn run_recorded(
     record: &Path,
 ) -> io::Result<i32> {
     let place = Place {
-        share,
+        admitted: share.cloned(),
+        share: None,
+        held_step: host::DEFAULT_HELD_STEP,
+        waited_ms: 0,
         record: Some(record),
+    };
+    run_alone(spec, method, base, soft, sandbox, place)
+}
+
+/// [`run_command`] / [`run_recorded`] with a live [`host::Share`] updated with sampled held
+/// memory and `waited_ms` reported in the `cmd.cap.run.v3` result line.
+pub fn run_with_admission(
+    spec: &CapSpec,
+    method: Method,
+    base: &Command,
+    soft: SoftLimits,
+    sandbox: Option<&sandbox::Launch>,
+    admission: RunAdmission<'_>,
+    record: Option<&Path>,
+) -> io::Result<i32> {
+    let admitted = admission.share.as_deref().map(host::Share::admitted);
+    let held_step = admission
+        .share
+        .as_deref()
+        .map_or(host::DEFAULT_HELD_STEP, host::Share::held_step);
+    let place = Place {
+        admitted,
+        share: admission.share,
+        held_step,
+        waited_ms: admission.waited_ms,
+        record,
     };
     run_alone(spec, method, base, soft, sandbox, place)
 }
@@ -2791,10 +2909,10 @@ fn run_prepared(
     base: &Command,
     soft: SoftLimits,
     sandbox: Option<&sandbox::Launch>,
-    place: Place,
+    mut place: Place<'_>,
     subreaper: bool,
 ) -> io::Result<i32> {
-    let Place { share, record } = place;
+    let record = place.record;
     if record.is_some() && method != Method::Scope {
         return Err(not_run(
             "a slice record needs the user's systemd, which starts no scope here",
@@ -2811,7 +2929,7 @@ fn run_prepared(
     let forwarding = Forwarding::install();
     let mut cap_slice = None;
     let mut author = None;
-    let own = match (method, share) {
+    let own = match (method, place.admitted.as_ref()) {
         (Method::Scope, Some(s)) => Some((s.id.clone(), s.slice_wait)),
         // A cap inside another, or in an admitted step, has a slice only to be recorded.
         #[cfg(target_os = "linux")]
@@ -2841,7 +2959,7 @@ fn run_prepared(
     let mut command = CapCommand::new(*spec, base)
         .method(method)
         .container_session();
-    if let Some(s) = share {
+    if let Some(s) = &place.admitted {
         let sliced = if cap_slice.is_some() { SLICED } else { "" };
         let name = format!("{}{sliced}", s.share);
         command.envs.push((SHARE_ENV.into(), Some(name.into())));
@@ -2876,7 +2994,8 @@ fn run_prepared(
     child.author = author;
     #[cfg(target_os = "linux")]
     let refusal = child.refusal.take();
-    let outcome = child.wait_with_signals(Some(&RECEIVED))?;
+    let outcome =
+        child.wait_with_share(Some(&RECEIVED), place.share.as_deref_mut(), place.held_step)?;
     // A signal may have arrived after the supervisor's last check; any signal
     // received means the user ended the run.
     let interrupted = outcome.forwarded || RECEIVED.load(Ordering::SeqCst) != 0;
@@ -2904,7 +3023,11 @@ fn run_prepared(
         return run_prepared(spec, Method::Rlimit, base, soft, sandbox, place, subreaper);
     }
     use std::io::Write as _;
-    let _ = writeln!(io::stderr(), "{}", outcome.result_line(spec, refused));
+    let _ = writeln!(
+        io::stderr(),
+        "{}",
+        outcome.result_line(spec, place.waited_ms, refused)
+    );
     Ok(outcome.status)
 }
 

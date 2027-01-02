@@ -15,10 +15,11 @@ limits are compiled in. Cap operates under the calling login's existing OS
 privileges and sandbox constraints.
 
 ```
-hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
-    [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... [--grant-read FILE]... [--sockets DIR] [--terminal]
-    [--slice-record PATH] [--dry-run [--json]] -- CMD...
+hgl-ai cap SIZE [--expect SIZE] [--rank N] [--time DUR] [--kill-after DUR]
+    [--no-address-limit] [--soft SIZE] [--soft-time DUR] [--profile NAME]
+    [--writable DIR]... [--readable DIR]... [--grant-read FILE]...
+    [--sockets DIR] [--terminal] [--slice-record PATH] [--dry-run [--json]]
+    -- CMD...
 hgl-ai cap health [--json] [--host-file PATH] [--profile NAME]
 ```
 
@@ -52,17 +53,21 @@ already-confined macOS process where nested Seatbelt profiles are refused). With
 `health.v1` object on stdout; without it, human-readable check lines. It exits `0`
 when no check fails and `1` otherwise.
 
-`cmd.cap.run.v2` uses stderr. Each soft threshold emits one JSON warning.
-A run ends with one JSON result including the command status, limit flags
-and measured peak when available. A launch or usage error ends with an error
+`cmd.cap.run.v3` (also read by `cmd.cap.run.v2` clients when admitted) uses stderr.
+Waiting for host admission emits JSON `waiting` lines, and each soft threshold emits
+one JSON `soft` warning. A run ends with one JSON `result` including `admitted`,
+`waited_ms`, the command status, limit flags, and measured `peak_bytes` and
+`held_peak_bytes` when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 Soft warnings are queued in order. A slow stderr reader can delay the result
 after cleanup. While the command runs, limits and signal forwarding continue
 even if stderr blocks or a write fails.
 
 On Linux, and on macOS when `[cap] shares_dir` is set, a cap may wait until the host has
-room for it. Where the host refuses it, it ends with status 125 and an error line, and
-nothing ran: [When a cap starts](ADMISSION.md).
+room for it. Refusal by the admission rule ends with status 125 and a
+`{"cap":"result","admitted":false}` line, while an unreadable host or a signal during
+the wait ends with status 125 and an error line; in either case nothing ran:
+[When a cap starts](ADMISSION.md).
 
 All runs of author turns together have one share of the processors, below the builder's.
 `author_cpu_weight` in `[cap]` of the host file sets it, also for runs that have started:

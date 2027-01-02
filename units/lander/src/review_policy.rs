@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_kit::{Doc, Hub, Time, clock::parse_stamp, hub};
+use hgl_ai_kit::{Doc, Hub, Revision, Time, clock::parse_stamp, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -902,6 +902,19 @@ impl PolicyDoc {
         Self::retained(current, kept.as_ref().ok().and_then(Option::as_ref), limits)
     }
 
+    /// The retained rules as they were at `revision`, if the hub still has them.
+    pub async fn read_at(
+        hub: &dyn Hub,
+        revision: Revision,
+        limits: &Limits,
+    ) -> Result<Option<Self>, String> {
+        let kept = hub
+            .doc_get_at(Self::RULES, revision)
+            .await
+            .map_err(|_| format!("retained rules revision {} is unavailable", revision.0))?;
+        Ok(kept.map(|doc| Self::retained(&doc, Some(&doc), limits)))
+    }
+
     /// The live revision alone, to confirm an earlier [Self::read].
     pub(crate) async fn current_revision(hub: &dyn Hub) -> anyhow::Result<Option<u64>> {
         Ok(hub.doc_get(Self::RULES).await?.map(|d| d.revision.0))
@@ -1029,7 +1042,7 @@ mod retained_tests {
         review_facts::{Change, Fact},
         review_judge::{Outcome, judge},
     };
-    use hgl_ai_kit::{Revision, hub::memory::MemoryHub};
+    use hgl_ai_kit::hub::memory::MemoryHub;
     use serde_json::json;
 
     fn document() -> Doc {

@@ -710,6 +710,7 @@ impl Journal {
             owes: true,
             compact_batch: r.figures.dispatch_compact_batch.max(1),
             mended: r.mended.clone(),
+            told: Default::default(),
         };
         let done = journal.rewrite(raw, &held, r, key).await;
         if let Err(e) = journal.release().await {
