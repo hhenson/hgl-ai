@@ -294,6 +294,41 @@ pub(super) enum For {
     Resume,
 }
 
+/// Snapshot of the host's places, running gates, and asks waiting for a place alone
+/// (`doc.builder.offer.<host>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OfferLine {
+    pub places: u32,
+    pub used: u32,
+    pub running_gates: BTreeMap<String, u32>,
+    pub waiting: Vec<hgl_ai_kit::fleet::Asked>,
+    pub waiting_more: u32,
+}
+
+fn valid_offer_id(id: &str) -> bool {
+    (1..=160).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn offer_class(rank: &Rank, is_gate: bool) -> hgl_ai_kit::fleet::Class {
+    use hgl_ai_kit::fleet::Class;
+    if rank::is_main(rank) {
+        return Class::Other;
+    }
+    if is_gate {
+        return Class::Gate;
+    }
+    match rank.class.as_str() {
+        "gate" => Class::Gate,
+        "ready" => Class::Ready,
+        "iterate" => Class::Iterate,
+        "artifact" | "release" => Class::Artifact,
+        _ => Class::Other,
+    }
+}
+
 /// Positive numbers identify task checkouts. Zero serializes one landed
 /// unit while it borrows a checkout. None is a missing task identity.
 pub(super) type Tree = Option<(String, u64)>;
@@ -885,6 +920,59 @@ impl Places {
             (held.limit - held.free) as usize,
             held.line.len(),
         )
+    }
+
+    /// Snapshot of places, running gates and asks waiting for a place alone,
+    /// ordered first to start first (`offer.v1`).
+    pub(super) fn offer_line(&self, now: Time, max_waiting: usize) -> OfferLine {
+        let held = self.0.borrow();
+        let places = u32::try_from(held.limit).unwrap_or(0);
+        let used = u32::try_from(held.limit - held.free).unwrap_or(0);
+        let running_gates = held
+            .running_gates()
+            .into_iter()
+            .filter(|(repo, count)| !repo.is_empty() && *count > 0)
+            .map(|(repo, count)| (repo.to_owned(), u32::try_from(count).unwrap_or(u32::MAX)))
+            .collect();
+        let mut waiting = Vec::new();
+        let mut waiting_more = 0u32;
+        for (n, what) in held.order(Some(now)) {
+            if what != For::Slot {
+                continue;
+            }
+            let Some((rank, ask)) = held.line.get(&n) else {
+                continue;
+            };
+            if waiting.len() >= max_waiting {
+                waiting_more = waiting_more.saturating_add(1);
+                continue;
+            }
+            if let Ask::Build(_, build, _) = ask
+                && valid_offer_id(&build.id)
+            {
+                let class = offer_class(rank, held.is_gate(rank, build));
+                let priority = rank.priority && !rank::is_main(rank);
+                let repo = (!build.repo.is_empty() && hgl_ai_kit::hub::is_repo(&build.repo))
+                    .then(|| build.repo.clone());
+                let asked_at = rank.asked.unwrap_or(now);
+                waiting.push(hgl_ai_kit::fleet::Asked {
+                    id: build.id.clone(),
+                    class: hgl_ai_kit::contract::Open::Known(class),
+                    priority,
+                    repo,
+                    asked_at,
+                });
+            } else {
+                waiting_more = waiting_more.saturating_add(1);
+            }
+        }
+        OfferLine {
+            places,
+            used,
+            running_gates,
+            waiting,
+            waiting_more,
+        }
     }
 
     pub(super) fn changes(&self) -> watch::Receiver<Held> {

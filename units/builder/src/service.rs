@@ -78,6 +78,7 @@ pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod listed;
 use listed::listed;
+mod offer;
 mod owner;
 mod programs;
 pub(crate) use crate::waits::follow_waits;
