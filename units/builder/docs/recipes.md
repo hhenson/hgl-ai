@@ -48,7 +48,7 @@ installed `checks` knows the rules of its last update only.
   that main holds. If there is none, the installed one (`checks`, `remote.checks`).
   The installed one also judges where the commit in the `version` of its `health` is a newer version of main than that artifact.
   That `version` counts also where a check of its health fails, on this host and over SSH.
-- **A copy for each build** (#8601): the builder copies the installed program first and reads its digest and health from that copy, which the steps also run, so an update or rollback meanwhile reaches the next build only.
+- **A copy for each build** (#8601): the builder copies the installed program first and reads its digest and health from that copy, which the steps also run, so an update or rollback meanwhile reaches the next build only. When the installed program is absent, a usable landed artifact still judges.
 - **Why not built from the tree:** the artifact was built from main and is there already, and
   its change passed its tests. A build of it would add a compile of the kit to the first
   build after each landing, and could fail for a reason of the host.

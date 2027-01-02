@@ -310,7 +310,7 @@ async fn a_failed_health_reply_chooses_the_same_program_here_and_over_ssh() {
     let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
     // Without a version in health, the older landed candidate wins.
     let job = home
-        .prepare_with_programs("ready", "demo", &head, &landed)
+        .prepare_with("ready", "demo", &head, &landed, |_| {})
         .unwrap();
     let main = job.opts.main.as_ref().unwrap();
     assert_eq!(main.program.as_ref(), Some(&landed[0]));
@@ -324,7 +324,7 @@ async fn a_failed_health_reply_chooses_the_same_program_here_and_over_ssh() {
     install(&home.installed(), &text);
     let judged = |home: &Home| {
         let job = home
-            .prepare_with_programs("ready", "demo", &head, &landed)
+            .prepare_with("ready", "demo", &head, &landed, |_| {})
             .unwrap();
         let main = job.opts.main.as_ref().unwrap();
         assert_eq!(main.program, None, "{}", main.judge);
@@ -378,6 +378,9 @@ async fn an_update_during_health_or_a_missing_program_keeps_verdicts_tied_to_its
     let built = home.build("ready", "demo", &id(0), &head).await;
     assert_eq!(built["status"], "not-run", "{built}");
     assert_eq!(built["not_run_cause"], Value::Null, "{built}");
+    let built = home.build("gate", "demo", &id(4), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    assert_eq!(built["not_run_cause"], Value::Null, "{built}");
 
     // Outdated swaps live path to current during health: Ready 1 still runs its outdated
     // snapshot (not-run on exit 3), Ready 2 runs current (pass), and after rollback to
@@ -414,6 +417,31 @@ async fn an_update_during_health_or_a_missing_program_keeps_verdicts_tied_to_its
     fs::remove_file(&installed).unwrap();
     let why = home.prepare("ready", "demo", &head).err().unwrap();
     assert!(!why.is::<crate::lane::WrongTarget>(), "{why:#}");
+}
+
+/// hgl-ai#8601: when the installed checks program is absent, a current landed artifact still
+/// judges both Ready and gate, bypassing reuse cleanly.
+#[tokio::test]
+async fn a_current_landed_artifact_judges_ready_and_gate_without_an_installed_program() {
+    let home = Home::with_old_rules().await;
+    home.land(&[(PROGRAM, "allows the list\n")]);
+    home.built_checks(&id(0), LIST).await;
+    home.land(&[(LIST, "name\n")]);
+    fs::remove_file(home.installed()).unwrap();
+    let head = home.change(&[("units/demo/src/lib.rs", Some("ready"))]);
+    let (ready, step) = home.rows("ready", &id(1), &head).await;
+    assert_eq!(ready["status"], "pass", "{ready}");
+    assert_eq!(ready["ready_key"], Value::Null, "{ready}");
+    assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
+    // Gate at the same head bypasses early Ready lookup without failing on copy and passes.
+    let (gate, _) = home.rows("gate", &id(2), &head).await;
+    assert_eq!(gate["status"], "pass", "{gate}");
+    // Gate at a fresh head runs directly with the current landed artifact.
+    let fresh = home.change(&[("units/demo/src/lib.rs", Some("gate"))]);
+    let (gate, step) = home.rows("gate", &id(3), &fresh).await;
+    assert_eq!(gate["status"], "pass", "{gate}");
+    assert_eq!(gate["reused"], Value::Null, "{gate}");
+    assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
 }
 
 /// Later rules than those of its own main do not judge a tree.

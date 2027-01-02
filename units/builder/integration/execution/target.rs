@@ -172,36 +172,22 @@ impl Home {
         unit: &str,
         head: &str,
     ) -> anyhow::Result<Prepared> {
-        self.prepare_with(purpose, unit, head, |_| {})
+        self.prepare_with(purpose, unit, head, &[], |_| {})
     }
 
-    pub(super) fn prepare_with_programs(
+    pub(super) fn prepare_with(
         &self,
         purpose: &str,
         unit: &str,
         head: &str,
         programs: &[crate::lane::Landed],
-    ) -> anyhow::Result<Prepared> {
-        let asked = self.asked(purpose, unit, FIRST, head);
-        let worker = &self.site.worker;
-        let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
-        let job = worker.lane.prepare(&row, programs, &Default::default());
-        assert!(worker.lane.free_owned(FIRST).unwrap());
-        job
-    }
-
-    fn prepare_with(
-        &self,
-        purpose: &str,
-        unit: &str,
-        head: &str,
         edit: impl FnOnce(&mut Value),
     ) -> anyhow::Result<Prepared> {
         let mut asked = self.asked(purpose, unit, FIRST, head);
         edit(&mut asked["request"]["body"]);
         let worker = &self.site.worker;
         let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
-        let job = worker.lane.prepare(&row, &[], &Default::default());
+        let job = worker.lane.prepare(&row, programs, &Default::default());
         assert!(worker.lane.free_owned(FIRST).unwrap());
         job
     }
@@ -444,7 +430,8 @@ async fn the_kit_and_the_contracts_have_the_plan_of_the_pinned_main() {
             assert_eq!(job.reviewed.unwrap().tests, recipe(unit, &step("test")));
             assert_eq!(job.ready_key.is_some(), purpose == "ready");
             // No narrower proof, and no artifact.
-            let narrow = home.prepare_with(purpose, unit, &head, |b| b["steps"] = json!(["suite"]));
+            let narrow =
+                home.prepare_with(purpose, unit, &head, &[], |b| b["steps"] = json!(["suite"]));
             let why = narrow.err().unwrap().to_string();
             assert_eq!(
                 why,
@@ -516,7 +503,7 @@ async fn the_work_follows_the_plan_of_main_and_not_the_branch() {
     let job = home.prepare("ready", "kit", &head).unwrap();
     assert_eq!(job.recipe.steps[4].name, "other");
     // An older revision of the plan than main's cannot be asked for.
-    let stale = home.prepare_with("ready", "kit", &head, |b| b["recipe_rev"] = 1.into());
+    let stale = home.prepare_with("ready", "kit", &head, &[], |b| b["recipe_rev"] = 1.into());
     assert_eq!(stale.err().unwrap().to_string(), "stale recipe");
 }
 

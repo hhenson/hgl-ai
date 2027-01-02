@@ -312,3 +312,109 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     ssh.cleanup(&ws).unwrap();
     assert!(dir.join("src").exists() && !Path::new(&ws.tmp).exists());
 }
+
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+#[test]
+fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_removals() {
+    use crate::exec::{BUILD_STOP, BuildStop};
+    use std::fs;
+    let exe = Path::new("bin/hgl-ai-builder");
+    set_helper_source(if exe.is_file() {
+        exe.canonicalize().unwrap()
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-builder").into()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().canonicalize().unwrap().join("remote");
+    let proxy = tmp.path().canonicalize().unwrap().join("proxy");
+    fs::create_dir_all(&remote).unwrap();
+    fs::create_dir_all(&proxy).unwrap();
+    let support = Path::new("tests/support").canonicalize().unwrap();
+    let root = remote.to_str().unwrap();
+    let conn = Conn::direct(
+        "host-a",
+        root,
+        support.join("session-ssh"),
+        &proxy,
+        Dialect::Posix,
+    )
+    .unwrap();
+    assert!(conn.check());
+    let ssh = Ssh::new(
+        Platform::Linux,
+        Dialect::Posix,
+        root,
+        Default::default(),
+        conn,
+    )
+    .recorded();
+    ssh.set_owner(1, 1).unwrap();
+    ssh.take_over(&Cancel::default()).unwrap();
+
+    let never = remote.join("never");
+    crate::integration::mkfifo(&never);
+    let checks_dirs = || {
+        fs::read_dir(&remote)
+            .unwrap()
+            .filter_map(|e| {
+                let entry = e.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (entry.file_type().unwrap().is_dir() && name.starts_with("checks-")).then_some(name)
+            })
+            .collect::<Vec<_>>()
+    };
+    let make_checks = |name: &str, started: &Path| {
+        let path = remote.join(name);
+        crate::program::executable(
+            &path,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = health ]; then echo started > {}; cat < {}; fi\n",
+                Dialect::Posix.quote(started.to_str().unwrap()),
+                Dialect::Posix.quote(never.to_str().unwrap()),
+            ),
+        );
+        path.to_str().unwrap().to_owned()
+    };
+
+    // Cancelling a recorded lookup after copying stops health and removes work_dir/checks-*
+    // independently of the cancelled build stop.
+    let started = remote.join("started-1");
+    let checks = make_checks("prog-1", &started);
+    let build = BuildStop::default();
+    let (line, res) = crate::integration::during(
+        &started,
+        || BUILD_STOP.sync_scope(build.clone(), || ssh.inspect_program(&checks)),
+        |_| {
+            assert_eq!(checks_dirs().len(), 1);
+            build.stop.cancel();
+        },
+    );
+    assert_eq!(line, "started");
+    assert!(res.is_err(), "{res:?}");
+    assert!(checks_dirs().is_empty(), "{:?}", checks_dirs());
+    assert!(!ssh.unsettled());
+
+    // When cleanup fails after copying (host unreachable), both the unsettled writer and the
+    // scratch directory stay queued and settle removes the directory after stopping the writer.
+    let started2 = remote.join("started-2");
+    let checks2 = make_checks("prog-2", &started2);
+    let build2 = BuildStop::default();
+    let (line, res) = crate::integration::during(
+        &started2,
+        || BUILD_STOP.sync_scope(build2.clone(), || ssh.inspect_program(&checks2)),
+        |_| {
+            assert_eq!(checks_dirs().len(), 1);
+            ssh.conn().mark_down("lost");
+            build2.stop.cancel();
+        },
+    );
+    assert_eq!(line, "started");
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(checks_dirs().len(), 1);
+    assert!(ssh.unsettled());
+
+    assert!(ssh.conn().check());
+    ssh.settle(None).unwrap();
+    assert!(checks_dirs().is_empty(), "{:?}", checks_dirs());
+    assert!(!ssh.unsettled());
+}

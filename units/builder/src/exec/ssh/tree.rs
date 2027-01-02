@@ -34,21 +34,52 @@ fn summed(out: &Out) -> Option<String> {
 }
 
 impl ShellExecutor {
+    fn health_command(&self, path: &str) -> String {
+        let path = self.dialect.quote(path);
+        match self.dialect {
+            Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
+            Dialect::Posix => format!("{path} health --json"),
+        }
+    }
+
     /// Whether the program calls itself healthy, and its own answer on its health, which it
     /// gives in either case.
     fn health(&self, path: &str) -> Option<(bool, serde_json::Value)> {
-        let path = self.dialect.quote(path);
-        let command = match self.dialect {
-            Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
-            Dialect::Posix => format!("{path} health --json"),
-        };
-        let out = self.exec(&command, SHORT).ok()?;
+        let out = self.exec(&self.health_command(path), SHORT).ok()?;
         Some((out.ok, serde_json::from_str(&out.stdout).ok()?))
     }
 
     /// What the program says its version is, also where a check of its health fails.
+    /// Recorded under `roots` when the executor is recorded so a build stop cancels it and
+    /// settles it before any caller removes `roots`.
+    fn version_in(&self, path: &str, roots: &[String]) -> Result<Option<String>, HostError> {
+        let command = self.health_command(path);
+        let out = if self.recorded.is_some() {
+            self.exec_recorded("checks", roots, &command, SHORT)?
+        } else {
+            let stop = crate::exec::build_stop().stop;
+            let cmdline = self.dialect.command(&command).map_err(HostError::Failed)?;
+            self.exec_raw(&cmdline, None, SHORT, None, Until::stop(&stop))?
+        };
+        Ok(serde_json::from_str::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v["version"].as_str().map(String::from)))
+    }
+
+    /// What the program at `path` (inside `dir`) says its version is, also where a check of
+    /// its health fails. Propagates host reachability errors and build stops.
+    pub(crate) fn version_at(&self, path: &str, dir: &str) -> Result<Option<String>, HostError> {
+        match self.version_in(path, &[dir.to_owned()]) {
+            Ok(version) => Ok(version),
+            Err(e @ HostError::Unreachable(_)) => Err(e),
+            Err(e) if crate::exec::build_stop().stop.is_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// What the program says its version is, also where a check of its health fails.
     pub(crate) fn version(&self, path: &str) -> Option<String> {
-        Some(self.health(path)?.1["version"].as_str()?.to_owned())
+        self.version_in(path, &[]).ok().flatten()
     }
 
     pub(crate) fn check_commands(&self, tree: &str, checks: &str) -> anyhow::Result<()> {
@@ -217,7 +248,7 @@ impl ShellExecutor {
         }
     }
     /// Copy `from` to a temporary path on the remote, read its SHA-256 and health version
-    /// from that copy, and remove the copy.
+    /// from that copy, and remove the copy independently of any cancelled build stop.
     pub(crate) fn inspect_program(
         &self,
         from: &str,
@@ -226,16 +257,10 @@ impl ShellExecutor {
             crate::exec::launch::new_nonce().map_err(|e| HostError::Failed(e.to_string()))?;
         let dir = format!("{}/checks-{nonce}", self.work_dir);
         let copy = format!("{dir}/hgl-ai-checks");
-        let sha256 = self.copy_program(from, &dir, "hgl-ai-checks");
-        let result = sha256.map(|sum| (sum, self.version(&copy)));
-        if !matches!(result, Err(HostError::Unreachable(_))) {
-            let _ = self.exec_recorded(
-                "remove",
-                std::slice::from_ref(&dir),
-                &self.dialect.remove(&dir),
-                SHORT,
-            );
-        }
+        let result = self
+            .copy_program(from, &dir, "hgl-ai-checks")
+            .and_then(|sum| Ok((sum, self.version_at(&copy, &dir)?)));
+        self.clean_scratch(&dir, matches!(result, Err(HostError::Unreachable(_))));
         result
     }
     /// Copy the program `from` into `dir` as `name`, both on the remote. Returns the SHA-256

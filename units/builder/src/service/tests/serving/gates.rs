@@ -1430,6 +1430,59 @@ async fn an_update_of_the_installed_checks_does_not_reach_a_prepared_build() {
     assert!(!why.is::<crate::lane::WrongTarget>(), "{why:#}");
     assert!(why.to_string().contains("cannot copy"), "{why:#}");
     assert!(lane.installed_checks(HOME).is_err());
+    assert!(
+        site.worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .is_err()
+    );
+
+    // With a current landed artifact present and the installed file absent, both Ready and
+    // gate prepare with the landed artifact (bypassing reuse instead of failing on copy).
+    let landed = crate::lane::Landed {
+        version: HEAD.into(),
+        build: SECOND.into(),
+    };
+    let packed = lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(SECOND)
+        .join("pack/bin/hgl-ai-checks");
+    fs::create_dir_all(packed.parent().unwrap()).unwrap();
+    fs::write(&packed, &current).unwrap();
+    let mut artifact = record(SECOND, "pass");
+    artifact["repo"] = HOME.into();
+    artifact["unit"] = "checks".into();
+    artifact["purpose"] = "artifact".into();
+    artifact["version"] = HEAD.into();
+    site.h.doc_create(&key(SECOND), artifact).await.unwrap();
+    assert!(
+        site.worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    site.script
+        .kit
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut ready = gate.clone();
+    ready["purpose"] = "ready".into();
+    ready["asked"]["request"]["body"]["purpose"] = "ready".into();
+    for (req, expect_ready_key) in [(&ready, false), (&gate, false)] {
+        let job = lane
+            .prepare(req, std::slice::from_ref(&landed), &Cancel::default())
+            .unwrap();
+        let main = job.opts.main.as_ref().unwrap();
+        assert_eq!(main.program.as_ref(), Some(&landed));
+        assert_eq!(main.outdated, None);
+        assert_eq!(job.ready_key.is_some(), expect_ready_key);
+        let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), current);
+        assert!(lane.free(&job.tree_key, FIRST).unwrap());
+    }
+
     fs::write(&installed, &current).unwrap();
     let job = prepare().unwrap();
     assert!(lane.free(&job.tree_key, FIRST).unwrap());

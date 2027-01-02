@@ -2616,7 +2616,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             }
         }
         orphans.retain(pick);
-        for orphan in orphans {
+        // Settle running commands before removing scratch directories they may still write.
+        let (scratches, writers): (Vec<_>, Vec<_>) = orphans
+            .into_iter()
+            .partition(|o| matches!(o, Orphan::StepScratch(_)));
+        for orphan in writers {
             match self.kill_orphan(&orphan) {
                 Ok(()) => {
                     self.orphans().retain(|o| *o != orphan);
@@ -2625,6 +2629,29 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     {
                         tracing::warn!(%nonce, %error, "an ended command stays noted as lost");
                     }
+                }
+                Err(e) => {
+                    unproven.get_or_insert(e);
+                }
+            }
+        }
+        for orphan in scratches {
+            let Orphan::StepScratch(path) = &orphan else {
+                unreachable!()
+            };
+            let busy =
+                self.orphans().iter().any(|o| {
+                    !matches!(o, Orphan::StepScratch(_)) && o.touches(Some(path.as_str()))
+                }) || self.lost()?.iter().any(|o| o.touches(Some(path.as_str())));
+            if busy {
+                unproven.get_or_insert_with(|| {
+                    HostError::Failed(format!("scratch {path} still has unsettled writers"))
+                });
+                continue;
+            }
+            match self.kill_orphan(&orphan) {
+                Ok(()) => {
+                    self.orphans().retain(|o| *o != orphan);
                 }
                 Err(e) => {
                     unproven.get_or_insert(e);
@@ -2684,11 +2711,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     orphans.retain(|queued| queued != orphan);
                     orphans.push(scratch.clone());
                 }
-                self.remove(runner_tmp)?;
+                self.remove_scratch(runner_tmp)?;
                 self.orphans().retain(|queued| *queued != scratch);
                 Ok(())
             }
-            Orphan::StepScratch(path) => self.remove(path),
+            Orphan::StepScratch(path) => self.remove_scratch(path),
             Orphan::Recorded {
                 owner,
                 nonce,
@@ -2882,6 +2909,42 @@ impl Ssh {
                 "removing {path}: {}",
                 failure(&o)
             )))
+        }
+    }
+
+    /// Remove a temporary scratch path independently of any cancelled build stop.
+    fn remove_scratch(&self, path: &str) -> Result<(), HostError> {
+        let keep = Cancel::default();
+        let o = self.exec_until(
+            "remove",
+            &[path.to_string()],
+            None,
+            (&self.dialect.remove(path), None),
+            FILE_TREE_TIMEOUT,
+            &keep,
+        )?;
+        if o.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed(format!(
+                "removing {path}: {}",
+                failure(&o)
+            )))
+        }
+    }
+
+    /// Remove a temporary remote directory independently of the current build's stop,
+    /// retaining it for settlement if any writer in `dir` is still running or removal fails.
+    pub(super) fn clean_scratch(&self, dir: &str, unreachable: bool) {
+        let scratch = Orphan::StepScratch(dir.to_owned());
+        {
+            let mut orphans = self.orphans();
+            if !orphans.contains(&scratch) {
+                orphans.push(scratch);
+            }
+        }
+        if !unreachable && let Err(error) = self.settle(Some(dir)) {
+            tracing::warn!(%dir, ?error, "remote scratch cleanup is pending");
         }
     }
 }

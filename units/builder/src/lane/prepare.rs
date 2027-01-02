@@ -271,14 +271,13 @@ impl Lane {
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
         // A build of purpose `main` runs no built-in check.
-        let snapshot = match purpose {
-            "main" => None,
-            _ => self.snapshot_checks(repo, &ws)?,
+        let (judge, installed) = match purpose {
+            "main" => (None, None),
+            _ => match self.judge(repo, &ws, main, programs)? {
+                Some((judge, installed)) => (Some(judge), installed),
+                None => (None, None),
+            },
         };
-        let installed = snapshot.as_ref().map(|s| s.installed.clone());
-        let judge = snapshot
-            .map(|snapshot| self.judge(&ws, main, programs, snapshot))
-            .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
             self.check_target(
@@ -606,6 +605,7 @@ impl Lane {
         let screen_batch = repo == crate::unit::HOME || ready_can_answer_full_gate(b);
         let ready_key = if purpose == "ready"
             && !left_for_train
+            && (repo != crate::unit::HOME || installed.is_some())
             && (!screen_batch || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())

@@ -190,11 +190,8 @@ impl Lane {
     }
 
     /// Snapshot the installed program into `ws`'s judge directory and read its digest and
-    /// health from that copy. None for a repository that no such program judges.
-    pub(super) fn snapshot_checks(&self, repo: &str, ws: &Workspace) -> Result<Option<Snapshot>> {
-        if repo != HOME {
-            return Ok(None);
-        }
+    /// health from that copy.
+    fn snapshot_checks(&self, ws: &Workspace) -> Result<Snapshot> {
         let path = self.checks()?;
         // Beside the scratch of the steps, which can read it there and not write it.
         let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
@@ -203,21 +200,23 @@ impl Lane {
                 .copy_program(path, &dir, PROGRAM)
                 .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
             let copy = format!("{dir}/{PROGRAM}");
-            let version = ssh.version(&copy);
+            let version = ssh
+                .version_at(&copy, &dir)
+                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
             (copy, sha256, version)
         } else {
             let (copy, sha256) = self.snapshot_local(path, &dir)?;
             let version = self.installed_version(&copy);
             (copy, sha256, version)
         };
-        Ok(Some(Snapshot {
+        Ok(Snapshot {
             installed: Installed {
                 path: path.to_owned(),
                 sha256,
                 version,
             },
             path: copy,
-        }))
+        })
     }
 
     /// All that the choice of a program is made from, besides main itself. A gate has no
@@ -232,30 +231,45 @@ impl Lane {
 
     /// The newest program that `main` holds: one of `landed`, or the installed one where it
     /// says that it is newer. Without either, the installed one. A version that the operator
-    /// set aside counts as none, so the one before it is not outdated.
+    /// set aside counts as none, so the one before it is not outdated. When the installed
+    /// program is absent, a usable landed program still judges; otherwise preparation fails
+    /// with the host error from snapshotting it.
     pub(super) fn judge(
         &self,
+        repo: &str,
         ws: &Workspace,
         main: &str,
         landed: &[Landed],
-        snapshot: Snapshot,
-    ) -> Result<Judge> {
+    ) -> Result<Option<(Judge, Option<Installed>)>> {
+        if repo != HOME {
+            return Ok(None);
+        }
         let git = |args: &[&str]| self.git(&ws.src, args);
         let mut versions = crate::history::versions(&crate::unit::dir(UNIT), main, git)?;
         versions.retain(|version| !self.skips_checks(version));
-        let commit = snapshot.installed.version.as_deref().and_then(stamp);
+        let snapshot = match self.snapshot_checks(ws) {
+            Err(err) if crate::exec::build_stop().stop.is_cancelled() => return Err(err),
+            other => other,
+        };
+        let commit = snapshot
+            .as_ref()
+            .ok()
+            .and_then(|s| s.installed.version.as_deref())
+            .and_then(stamp);
         let (program, newest) = choose(&versions, landed, commit);
         let outdated = newest.map(String::from);
         let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
-        let path = snapshot.path;
+        let path = format!("{dir}/{PROGRAM}");
         let Some(program @ Landed { version, build }) = program else {
-            return Ok(Judge {
-                path,
+            let snapshot = snapshot?;
+            let judge = Judge {
+                path: snapshot.path,
                 identity: snapshot.installed.identity(),
                 name: snapshot.installed.name(),
                 program: None,
                 outdated,
-            });
+            };
+            return Ok(Some((judge, Some(snapshot.installed))));
         };
         let file = self.packed_checks(build);
         if let Some(ssh) = &self.ssh {
@@ -263,7 +277,8 @@ impl Lane {
             ssh.upload_tree(packed, &dir)
                 .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
         } else {
-            // Replace the installed snapshot; a former entry can be a link to a packed program.
+            fs::create_dir_all(&dir)?;
+            // Replace any installed snapshot; a former entry can be a link to a packed program.
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -274,13 +289,15 @@ impl Lane {
                 fs::copy(&file, &path)?;
             }
         }
-        Ok(Judge {
+        let installed = snapshot.ok().map(|s| s.installed);
+        let judge = Judge {
             path,
             identity: json!(program),
             name: format!("checks {version:.12} of build {build}"),
             program: Some(program.clone()),
             outdated,
-        })
+        };
+        Ok(Some((judge, installed)))
     }
 
     /// The commit of `main` that the change starts from, or `None` when `HEAD` has no
