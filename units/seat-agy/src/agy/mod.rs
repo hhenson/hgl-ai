@@ -99,6 +99,7 @@ pub struct Settings {
     /// The longest line of the CLI's output kept, in bytes.
     pub max_line: Option<usize>,
     /// Maximum prompt length in bytes (default 160 KiB, ceiling 16 MiB).
+    /// setting: 163840 bytes | file | move: prompt byte limit #7633
     pub max_prompt: Option<usize>,
     /// How long one usage probe may take (`2m`). Any value reads: a bad or zero
     /// one leaves the last good one in force.
