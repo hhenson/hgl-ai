@@ -1243,20 +1243,13 @@ mod tests {
         }
     }
 
-    fn base_fixture() -> (Train, Compile, FakeHub, Value, Value) {
-        let mut body = mark();
-        let land = body["land"].take();
+    fn parse_land(land: Value, doc_subject: &str) -> (Train, Compile, FakeHub) {
         let train: Train = serde_json::from_value(land.clone()).unwrap();
         let mut proof: Compile = serde_json::from_value(land).unwrap();
         proof.repo = "demo".into();
         proof.nightly = Some(false);
         let evt_created = bound(&train.evidence.hub, EVENT).unwrap().created;
-        let builder_created = bound(
-            &train.evidence.hub,
-            "$KV.doc_builder.compile.20261231-120000-ab7606",
-        )
-        .unwrap()
-        .created;
+        let builder_created = bound(&train.evidence.hub, doc_subject).unwrap().created;
         let mut hub = FakeHub::new(evt_created, builder_created);
         hub.rules.insert(
             32,
@@ -1267,6 +1260,14 @@ mod tests {
                 }
             }))
             .unwrap(),
+        );
+        (train, proof, hub)
+    }
+
+    fn base_fixture() -> (Train, Compile, FakeHub, Value, Value) {
+        let (train, proof, mut hub) = parse_land(
+            mark()["land"].take(),
+            "$KV.doc_builder.compile.20261231-120000-ab7606",
         );
         let doc: Value = serde_json::from_str(include_str!(
             "../../../../../contracts/builder/doc.builder.compile.v1.examples/ok/with-publish-bound.json"
@@ -1302,7 +1303,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_index_past_aged_out_evt_prefix_passes_with_proved_receipt() {
-        let (train, proof, mut hub, _, _) = base_fixture();
+        let (train, proof, mut hub, mut doc100, mut receipt100) = base_fixture();
         // Established hub whose earlier events aged out (first_seq = 7), fresh index.
         hub.first_seq = 7;
         let mut idx = MemIndex::new(&hub);
@@ -1324,19 +1325,15 @@ mod tests {
                 b["after"] = json!(105);
             }
         }
-        let land = body["land"].take();
-        let train100: Train = serde_json::from_value(land.clone()).unwrap();
-        let mut proof100: Compile = serde_json::from_value(land).unwrap();
-        proof100.repo = "demo".into();
-        proof100.nightly = Some(false);
-        let (_, _, mut hub100, mut doc100, mut receipt100) = base_fixture();
-        hub100.events.clear();
+        let (train100, proof100, mut hub100) = parse_land(
+            body["land"].take(),
+            "$KV.doc_builder.compile.20261231-120000-ab7606",
+        );
         hub100.first_seq = 7;
         hub100.last_seq = 105;
         doc100["publish_bound"]["after"] = json!(99);
         receipt100["seq"] = json!(100);
         hub100.put_evt(100, EVENT, &doc100["event"]);
-        hub100.kv.clear();
         hub100.put_kv(
             "$KV.doc_builder.compile.20261231-120000-ab7606",
             870,
@@ -1391,28 +1388,9 @@ mod tests {
                     b["after"] = json!(865);
                 }
             }
-            let land = body["land"].take();
-            let train: Train = serde_json::from_value(land.clone()).unwrap();
-            let mut proof: Compile = serde_json::from_value(land).unwrap();
-            proof.repo = "demo".into();
-            proof.nightly = Some(false);
-            let evt_created = bound(&train.evidence.hub, EVENT).unwrap().created;
-            let builder_created = bound(
-                &train.evidence.hub,
+            let (train, proof, mut hub) = parse_land(
+                body["land"].take(),
                 "$KV.doc_builder.compile.20261231-120000-aa0005",
-            )
-            .unwrap()
-            .created;
-            let mut hub = FakeHub::new(evt_created, builder_created);
-            hub.rules.insert(
-                32,
-                serde_json::to_vec(&json!({
-                    "lander": {
-                        "train_repositories": {"demo": true},
-                        "group_proof": {"demo": "compile"}
-                    }
-                }))
-                .unwrap(),
             );
             hub.first_seq = 7;
             hub.put_evt(7, EVENT, &fail7);
