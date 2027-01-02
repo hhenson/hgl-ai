@@ -671,7 +671,6 @@ impl StepContext<'_> {
     ) -> Completion {
         let exec = self.exec;
         let ws = self.ws;
-        let log_dir = &self.opts.log_dir;
         let log = self.log(step);
         st.start_offset_ms = r
             .launched
