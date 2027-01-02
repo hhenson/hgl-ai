@@ -188,9 +188,50 @@ impl Lane {
             let _one = self.writing.lock().await;
             self.reload().await?;
         }
-        let Some(entry) = self.kept().record.entries.front().cloned() else {
-            return Ok(None);
+        let (epoch, entry, watch_seen) = {
+            let kept = self.kept();
+            let Some(entry) = kept.record.entries.front().cloned() else {
+                return Ok(None);
+            };
+            let watch_seen = match &entry {
+                Entry::Changed { tag, doc } => kept
+                    .record
+                    .out
+                    .watches
+                    .iter()
+                    .find(|w| w.tag == *tag && w.doc == *doc)
+                    .map(|w| w.seen.clone()),
+                _ => None,
+            };
+            (kept.record.epoch.clone(), entry, watch_seen)
         };
+        if let (Entry::Changed { tag, doc: name }, Some(before_seen)) = (&entry, watch_seen) {
+            let (doc, delivered) = cause::watched_doc(&*self.hub, name).await?;
+            if delivered != before_seen {
+                let updated = self
+                    .write(false, |r| {
+                        if r.epoch != epoch {
+                            return false;
+                        }
+                        let of = |w: &&mut out::Watched| {
+                            w.tag == *tag && w.doc == *name && w.seen == before_seen
+                        };
+                        let Some(w) = r.out.watches.iter_mut().find(of) else {
+                            return false;
+                        };
+                        w.seen = delivered.clone();
+                        true
+                    })
+                    .await?;
+                if updated {
+                    self.more.notify_one();
+                }
+            }
+            return Ok(Some(Cause::Changed {
+                tag: tag.clone(),
+                doc,
+            }));
+        }
         entry.cause(&*self.hub).await.map(Some)
     }
 

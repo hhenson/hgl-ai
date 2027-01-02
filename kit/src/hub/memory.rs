@@ -805,7 +805,8 @@ impl MemoryHub {
 
     /// How long `REQ` knows a repeated request and `REPLY` keeps a reply when receipts are
     /// kept (`reply_age_seconds` on an installed hub). Defaults to [`DUPLICATE_WINDOW`].
-    pub fn reply_age(&self, age: Duration) {
+    #[cfg(test)]
+    pub(crate) fn reply_age(&self, age: Duration) {
         self.lock().reply_age = Some(age);
     }
 

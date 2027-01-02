@@ -9,6 +9,7 @@ mod aged;
 mod inputs;
 mod regressions;
 mod replay;
+mod watch;
 
 const NOTE: &str = "note.control.desk";
 

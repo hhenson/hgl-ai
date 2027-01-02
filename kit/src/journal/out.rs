@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Digest;
 
 use super::cause::Entry;
 use super::effect::Effect;
@@ -118,10 +117,7 @@ impl Seen {
             return Self::default();
         }
         let bytes = serde_json::to_vec(&doc.value).unwrap_or_default();
-        let digest: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let digest = crate::adaptor::stamp::sha256_hex(&bytes);
         Self {
             revision: doc.revision,
             bucket: Some(bucket),

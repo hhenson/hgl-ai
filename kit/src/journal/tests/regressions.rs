@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -135,51 +134,6 @@ async fn an_ask_never_runs_twice_after_the_hub_forgets_its_reply() {
     );
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     server.abort();
-}
-
-/// Point 2: recreating the watched unit's bucket and writing a new value at revision 1
-/// while the lane is stopped must be reported on restart, not skipped as the same revision.
-#[tokio::test]
-async fn a_watch_sees_a_change_at_the_same_revision_after_bucket_recreation() {
-    let (hub, _) = MemoryHub::scripted();
-    let other = hub.connect("other");
-    let name = "doc.other.seen";
-    let first = other.doc_create(name, json!("A")).await.unwrap();
-    assert_eq!(first, Revision(1));
-
-    let a = lane(&hub, "a").await;
-    let watch = Effect::Watch {
-        tag: "t".into(),
-        doc: name.into(),
-    };
-    a.commit(&(), vec![watch]).await.unwrap();
-    a.wait().await.unwrap();
-    let Some(Cause::Changed { doc, .. }) = a.cause().await.unwrap() else {
-        panic!("expected initial value A");
-    };
-    assert_eq!((doc.revision, doc.value), (Revision(1), json!("A")));
-    a.done().await.unwrap();
-    drop(a);
-
-    hub.remake_stream("KV_doc_other");
-    let second = other.doc_create(name, json!("B")).await.unwrap();
-    assert_eq!(second, Revision(1));
-
-    let a = lane(&hub, "a").await;
-    let mut waiting = Box::pin(a.wait());
-    assert!(
-        matches!(futures::poll!(&mut waiting), Poll::Ready(Ok(()))),
-        "watch skipped value B at revision 1 after bucket recreation"
-    );
-    let Some(Cause::Changed { doc, .. }) = a.cause().await.unwrap() else {
-        panic!("expected new value B");
-    };
-    assert_eq!((doc.revision, doc.value), (Revision(1), json!("B")));
-    a.done().await.unwrap();
-
-    assert!(futures::poll!(Box::pin(a.wait())).is_pending());
-    let a = lane(&hub, "a").await;
-    assert!(futures::poll!(Box::pin(a.wait())).is_pending());
 }
 
 /// A clock that pauses once when armed so a concurrent step can close, sweep, and reuse a lane
