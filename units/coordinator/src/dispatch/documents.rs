@@ -74,8 +74,13 @@ pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
 
 /// The rules of this document, which they keep.
 pub(super) fn rules_of(doc: &Doc) -> Result<Rules> {
+    rules_from(std::sync::Arc::new(doc.clone()))
+}
+
+/// The rules of this shared document, which they keep.
+pub(super) fn rules_from(doc: std::sync::Arc<Doc>) -> Result<Rules> {
     let mut rules: Rules = serde_json::from_value(doc.value.clone())?;
-    rules.doc = Some(std::sync::Arc::new(doc.clone()));
+    rules.doc = Some(doc);
     Ok(rules)
 }
 
@@ -236,7 +241,7 @@ pub(crate) async fn holding(
 
 /// What says which account can take a worker, as one step reads it.
 pub(super) struct Accounts {
-    pub(super) rules: Rules,
+    pub(super) rules: std::sync::Arc<Rules>,
     pub(super) usage: Vec<crate::UsageRecord>,
     pub(super) signed_out: BTreeSet<allowance::Login>,
     pub(super) now: Time,
