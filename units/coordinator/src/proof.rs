@@ -1252,6 +1252,12 @@ impl Proofs {
         }
     }
 
+    pub fn has_review_receipt(&self, pr: u64) -> bool {
+        self.seen
+            .values()
+            .any(|s| s.pr == pr && matches!(s.reviewer, Some(Seat::Worker { .. })))
+    }
+
     /// With `carry`, also judge what the lander may count (#2409): receipts
     /// after that place whatever `main` they saw, and those of the head
     /// reviewed before this one as if a merge carried them. No signoff through

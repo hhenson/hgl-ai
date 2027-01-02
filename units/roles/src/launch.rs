@@ -220,18 +220,38 @@ fn path(value: &Value) -> Result<PathBuf> {
     Ok(std::path::absolute(dir)?)
 }
 
+/// Optional `login_files` from a `cmd.seat.where.v1` reply: each is an absolute path on
+/// this host, passed verbatim to `cap` as `--grant-read`. Absent or empty grants none.
+fn login_files(value: &Value) -> Result<Vec<PathBuf>> {
+    let Some(files) = value.get("login_files") else {
+        return Ok(Vec::new());
+    };
+    let files = files.as_array().context("invalid login_files")?;
+    files
+        .iter()
+        .map(|entry| {
+            let file = entry
+                .as_str()
+                .filter(|s| s.starts_with('/') && !s.contains('\0'))
+                .context("invalid login_files entry")?;
+            Ok(PathBuf::from(file))
+        })
+        .collect()
+}
+
 pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` are directories beside the checkout that the run may read, and `record` the file
-/// for the slice of the run.
+/// `reads` are directories beside the checkout that the run may read, `login_files` are
+/// individual files from `where` granted read-only, and `record` the file for the slice of
+/// the run.
 fn cap(
     env: &Env,
     j: &Job,
     dir: &Path,
     (cwd, reads): (&Path, &[&Path]),
-    session: &Path,
+    (session, login_files): (&Path, &[PathBuf]),
     binding: &Path,
     record: Option<&Path>,
 ) -> Result<Command> {
@@ -271,6 +291,9 @@ fn cap(
         for dir in dirs {
             cmd.arg("--readable").arg(dir);
         }
+    }
+    for file in login_files {
+        cmd.arg("--grant-read").arg(file);
     }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
     // sandbox on Linux refuses it, and the agent can read but not run anything.
@@ -681,10 +704,11 @@ fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> 
     Ok(())
 }
 
-/// The binding's session directory and temporary binding file, resolved before the prompt
-/// so `programs` can reject any overlap with the real session directory.
+/// The binding's session directory, login files and temporary binding file, resolved before
+/// the prompt so `programs` can reject any overlap with the real session directory.
 pub struct Session {
     dir: PathBuf,
+    login_files: Vec<PathBuf>,
     binding: tempfile::NamedTempFile,
 }
 
@@ -725,7 +749,9 @@ pub async fn session(
         ))
         .await;
     unless_ended(control, run)?;
-    let mut session = path(&where_?)?;
+    let where_ = where_?;
+    let mut session = path(&where_)?;
+    let login_files = login_files(&where_)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
     if !j.edits() {
@@ -763,6 +789,7 @@ pub async fn session(
     }
     Ok(Session {
         dir: session,
+        login_files,
         binding,
     })
 }
@@ -816,7 +843,7 @@ pub async fn run_with(
         j,
         dir,
         (cwd.as_path(), &reads),
-        &session.dir,
+        (&session.dir, &session.login_files),
         session.binding.path(),
         record.as_deref(),
     )?;
@@ -948,6 +975,42 @@ pub async fn run_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_files_follows_the_seat_where_contract() {
+        let where_ok = |name: &str| {
+            crate::job::contract(&format!("seat/cmd.seat.where.v1.examples/ok/{name}.json"))
+                ["result"]
+                .take()
+        };
+        let where_bad = |name: &str| {
+            crate::job::contract(&format!("seat/cmd.seat.where.v1.examples/bad/{name}.json"))
+                ["result"]
+                .take()
+        };
+
+        assert!(login_files(&where_ok("where")).unwrap().is_empty());
+        assert!(login_files(&where_ok("no-login-files")).unwrap().is_empty());
+        let ok = where_ok("login-files");
+        let expected: Vec<PathBuf> = ok["login_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| PathBuf::from(v.as_str().unwrap()))
+            .collect();
+        assert_eq!(login_files(&ok).unwrap(), expected);
+
+        assert!(login_files(&where_bad("login-files-not-a-list")).is_err());
+        assert!(login_files(&where_bad("login-file-relative")).is_err());
+        for bad in [
+            json!({"dir":"d","login_files":null}),
+            json!({"dir":"d","login_files":[123]}),
+            json!({"dir":"d","login_files":[""]}),
+            json!({"dir":"d","login_files":["/a\0b"]}),
+        ] {
+            assert!(login_files(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn an_authors_kimi_prompt_uses_the_adaptors_limit() {

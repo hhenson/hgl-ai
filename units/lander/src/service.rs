@@ -50,6 +50,7 @@ mod check_rules;
 mod gates;
 mod intake;
 mod judge;
+mod needs;
 mod rounds;
 #[cfg(feature = "integration")]
 pub use rounds::{RISK_RETRY, ROUND_REST};
@@ -903,7 +904,7 @@ impl Lander {
             .consume(&["evt.>"])
             .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE, QUEUE_RENEW])
             .override_versions(&[1, 2, 3])
-            .read_only(&["check-rules"])
+            .read_only(&["check-rules", "needs"])
             .start(Front(self.clone()))
             .await
     }
@@ -1417,6 +1418,7 @@ impl Unit for Front {
         match (msg.env.kind.as_str(), msg.env.v) {
             ("req.lander.land", 1) => self.0.answer_ask(msg).await,
             ("req.lander.check-rules", 1) => self.0.check_rules(msg).await,
+            ("req.lander.needs", 1) => self.0.review_needs(msg).await,
             _ => Reply::refused("not a request of the lander"),
         }
     }
