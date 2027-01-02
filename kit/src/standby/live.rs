@@ -1,4 +1,3 @@
-// new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
 //! Which process of this host runs which build (hgl-ai#4955, before that hgl-ai#1122).
 //!
 //! A builder that has stopped finishes its builds while the next one runs new ones, and both
@@ -99,6 +98,7 @@ impl Left {
 }
 
 impl Held {
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     /// Wait until no process holds it. `None`: its process has let it go, and the file is
     /// removed.
     pub async fn released(self) -> io::Result<Option<Left>> {
@@ -146,6 +146,7 @@ fn look(path: &Path) -> io::Result<Found> {
     })
 }
 
+// new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
 /// The names of the files here. None before the first use.
 fn names(dir: &Path) -> io::Result<Vec<String>> {
     let entries = match std::fs::read_dir(dir) {
@@ -205,6 +206,7 @@ impl Live {
         self.take_locked(id, &mut self.own())
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     fn take_locked(&self, id: &str, own: &mut Own) -> io::Result<bool> {
         // The ID becomes a file name, and `others` sees no other names.
         check_job(id).map_err(io::Error::other)?;
@@ -357,6 +359,7 @@ mod tests {
     }
 
     /// Two registries on one root stand for two processes.
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     #[test]
     fn each_process_sees_only_what_the_others_hold() {
         let d = OwnedDir::new("kit-live").unwrap();
@@ -379,6 +382,7 @@ mod tests {
         assert!(builds(&new).is_empty() && new.take(A).unwrap());
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     #[test]
     fn a_build_file_that_nobody_holds_is_removed_and_any_other_stays() {
         let d = OwnedDir::new("kit-live").unwrap();
@@ -410,6 +414,7 @@ mod tests {
     }
 
     /// The look comes between the two files of a process that is being killed.
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     #[tokio::test]
     async fn a_build_counts_as_held_until_its_dying_process_is_gone() {
         let d = OwnedDir::new("kit-live").unwrap();
@@ -443,6 +448,7 @@ mod tests {
         assert_eq!(others.builds[0].build, B);
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     #[test]
     fn only_the_id_of_a_build_names_a_file() {
         let d = OwnedDir::new("kit-live").unwrap();
@@ -455,6 +461,7 @@ mod tests {
         assert!(!dir(d.path()).exists());
     }
 
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     #[test]
     fn only_the_whole_name_of_a_process_names_its_file() {
         let d = OwnedDir::new("kit-live").unwrap();
@@ -478,6 +485,7 @@ mod tests {
 
     /// The end of a process is told from a build that it let go, also by the second of two
     /// that wait: the first one removes the file.
+    // new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
     #[tokio::test]
     async fn a_wait_for_a_build_says_whether_its_process_let_it_go() {
         let d = OwnedDir::new("kit-live").unwrap();

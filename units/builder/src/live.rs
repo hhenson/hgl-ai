@@ -159,7 +159,7 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Whether a builder of another process has `root` too.
-pub fn shared(root: &Path) -> io::Result<bool> {
+pub(crate) fn shared(root: &Path) -> io::Result<bool> {
     let dir = dir(root);
     for name in names(&dir)? {
         let other = pid(&name).is_some_and(|pid| pid != std::process::id());
