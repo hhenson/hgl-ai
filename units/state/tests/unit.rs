@@ -10974,8 +10974,8 @@ async fn each_valid_v6_stall_is_recorded_whole() {
 }
 
 #[tokio::test]
-async fn each_valid_v8_stall_is_recorded_whole() {
-    records_each_valid_stall(8).await;
+async fn each_valid_v9_stall_is_recorded_whole() {
+    records_each_valid_stall(9).await;
 }
 
 #[tokio::test]
@@ -10985,33 +10985,22 @@ async fn each_v6_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() 
 }
 
 #[tokio::test]
-async fn each_v8_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
-    refuses_each_stall(8, "bad").await;
-    refuses_each_stall(8, "reader-bad").await;
-    // The reader-bad examples of v8 show bucket_size alone. The other kinds come from
-    // v7, whose schema v8 brings along.
-    refuses_each_stall(7, "reader-bad").await;
-    for (name, mut stall) in stalls(7, "reader-bad") {
-        stall["env"]["v"] = json!(8);
-        let (_, c) = context();
-        refuse(&Projector::default(), &c, stall, 1, name).await;
-    }
+async fn each_v9_stall_that_the_schema_or_the_reader_refuses_leaves_no_record() {
+    refuses_each_stall(9, "bad").await;
+    refuses_each_stall(9, "reader-bad").await;
 }
 
 #[tokio::test]
 async fn a_held_train_whose_next_step_takes_no_build_needs_a_figure_of_zero() {
-    for v in [7, 8] {
-        let (_, c) = context();
-        let p = Projector::default();
-        let mut held = example("evt.watcher.stall.v8", "train-held");
-        held["env"]["v"] = json!(v);
-        held["body"]["spent"] = json!(25);
-        held["body"]["figure"] = json!(24);
-        held["body"]["next"] = json!(0);
-        refuse(&p, &c, held.clone(), 1, "no next build").await;
-        held["body"]["next"] = json!(1);
-        apply(&p, &c, held, 2).await;
-    }
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut held = example("evt.watcher.stall.v9", "train-held");
+    held["body"]["spent"] = json!(25);
+    held["body"]["figure"] = json!(24);
+    held["body"]["next"] = json!(0);
+    refuse(&p, &c, held.clone(), 1, "no next build").await;
+    held["body"]["next"] = json!(1);
+    apply(&p, &c, held, 2).await;
 }
 
 #[tokio::test]
@@ -11021,12 +11010,24 @@ async fn a_bucket_one_past_its_limit_is_recorded() {
         ("bucket-size-gb", "bytes", 40_000_000_001),
     ] {
         let (_, c) = context();
-        let mut stall = example("evt.watcher.stall.v8", name);
+        let mut stall = example("evt.watcher.stall.v9", name);
         stall["body"][field] = json!(size);
         // As many messages as keys is the least that a bucket can hold.
         stall["body"]["messages"] = stall["body"]["keys"].clone();
         apply(&Projector::default(), &c, stall, 1).await;
     }
+}
+
+#[tokio::test]
+async fn streams_of_a_hub_store_that_hold_the_same_are_in_order() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut stall = example("evt.watcher.stall.v9", "hub-store-file-high");
+    let least = stall["body"]["largest"][2]["bytes"].as_u64().unwrap();
+    stall["body"]["largest"][1]["bytes"] = json!(least);
+    apply(&p, &c, stall.clone(), 1).await;
+    stall["body"]["largest"][2]["bytes"] = json!(least + 1);
+    refuse(&p, &c, stall, 2, "one byte more after a smaller one").await;
 }
 
 #[tokio::test]

@@ -478,18 +478,9 @@ impl Worker {
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
-        if let Target::Moved(here, _, r) = target {
+        if let Target::Moved(_, _, r) = target {
             // One that could not run it before does not take it again.
             rows.retain(|row| !absent::sdk_mismatch(r, &row.label));
-            if here.is_none() && by.author {
-                // Nor does one without a TEST slot. One that tells nothing may have none.
-                let rooms = self.rooms(h, b, &rows).await?;
-                let starts =
-                    |row: &BuilderRecord| rooms.get(&row.label).is_some_and(|room| room.tests > 0);
-                if rows.iter().any(|row| live(row) && starts(row)) {
-                    rows.retain(|row| !live(row) || starts(row));
-                }
-            }
         }
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
@@ -607,6 +598,27 @@ impl Worker {
         };
         let conflicts =
             |row: &BuilderRecord| checks && recipe.as_ref().is_some_and(|r| takes_reserved(r, row));
+        if let Target::Moved(None, ..) = target
+            && by.author
+        {
+            // A host without a TEST slot never takes the build, and one that tells nothing may
+            // have none. That one is left out only for a host that is fit in all else.
+            let fit = |r: &&BuilderRecord| live(r) && can_serve(r);
+            let mut fit: Vec<_> = rows.iter().filter(fit).cloned().collect();
+            let rooms = self.rooms(h, b, &fit).await?;
+            let tests = |r: &BuilderRecord| rooms.get(&r.label).map(|room| room.tests);
+            fit.retain(|r| tests(r) != Some(0));
+            if !fit.iter().all(conflicts) {
+                fit.retain(|r| !conflicts(r));
+            }
+            prefer_able(&mut fit, &refusing, None);
+            if fit.iter().any(|r| tests(r).is_some()) {
+                fit.retain(|r| tests(r).is_some());
+            }
+            if !fit.is_empty() {
+                rows.retain(|row| !live(row) || fit.iter().any(|r| r.label == row.label));
+            }
+        }
         // The sibling does not come first for an author whose steps it refuses or never
         // starts, where a peer does better that the looks below leave in.
         let yields = if let Some(own) = own

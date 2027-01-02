@@ -910,6 +910,11 @@ impl Places {
         });
     }
 
+    /// Wake whoever shows the line or waits in it.
+    pub(super) fn look_again(&self) {
+        self.0.send_modify(|_| {});
+    }
+
     /// Hold the checkout independently of the slot until synchronous work has returned.
     /// Recovery by ID alone also excludes a concurrent release of that build.
     pub(super) fn writer(&self, id: &str, tree: Option<Tree>) -> Option<Hold> {
@@ -1328,6 +1333,20 @@ impl Worker {
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
+    /// End the build of an author that has waited for a place too long. `false`: it has not.
+    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+        let Some(waited) = self.waited_out(h, &row.doc.value) else {
+            return Ok(false);
+        };
+        self.settle(h, row).await?;
+        let r = &mut row.doc.value;
+        waits_no_more(r);
+        let reason = authors::no_place(&self.lane.cfg.host, waited);
+        authors::answer(h, r, &reason);
+        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+        Ok(true)
+    }
+
     /// Take the checkout and a place for the queued build `d`, with its number `asked`.
     pub(super) async fn claim_as(
         &self,
@@ -1358,12 +1377,19 @@ impl Worker {
         }
         let turn = turn(&d.value);
         let mut peer_turn = None;
+        let _author = self.author_waits(&d.value);
+        // The record changes below, and neither who asked nor when does.
+        let asked_for = d.value.clone();
         let mut row = Row::of(d);
         // Before the first look at `starts_none`: see `Worker::claimed`.
         let _claiming = handover::Claiming::new(self);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
             if self.starts_none() {
+                return Ok(None);
+            }
+            // Before a free place is looked for: it may have waited while no builder ran.
+            if self.end_without_place(h, &mut row).await? {
                 return Ok(None);
             }
             if let Some(gate) = h.doc_get(&control).await? {
@@ -1378,6 +1404,7 @@ impl Worker {
                                 tokio::select! {
                                     _=stop.notified()=>return Ok(()),
                                     ()=self.slots.closed()=>return Ok(()),
+                                    ()=self.waits_out(h,&asked_for)=>return Ok(()),
                                     row=updates.next()=>{
                                         if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
                                     }
@@ -1401,6 +1428,7 @@ impl Worker {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
                         () = self.slots.closed() => Ok(()),
+                        () = self.waits_out(h, &asked_for) => Ok(()),
                     }
                 };
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
@@ -1413,12 +1441,25 @@ impl Worker {
                 &mut row,
                 asked,
                 cancel,
-                self.none_starts(),
+                async {
+                    tokio::select! {
+                        () = self.none_starts() => {}
+                        () = self.waits_out(h, &asked_for) => {}
+                    }
+                },
                 peer_turn.take(),
             );
             let Some((tree, slot)) = taken.await? else {
-                return Ok(None);
+                if self.starts_none() {
+                    return Ok(None);
+                }
+                continue;
             };
+            // A place can come free in the moment that the deadline is due, which goes first.
+            if self.waited_out(h, &asked_for).is_some() {
+                drop((tree, slot));
+                continue;
+            }
             deadline::start(h);
             if self.starts_none() {
                 return Ok(None);

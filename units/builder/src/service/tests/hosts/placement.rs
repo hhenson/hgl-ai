@@ -470,6 +470,16 @@ async fn a_build_moves_to_a_host_without_slots_for_named_steps_only_as_the_last_
     }
     in_force(&memory, &[&worker], LINUX, json!({"test_slots":0})).await;
     assert!(!here().await);
+
+    // One with a TEST slot that cannot serve the recipe hides no other one that may take it.
+    let snapshot = format!("doc.builder.placement.{}.demo", "a".repeat(40));
+    let recipe = json!({"recipe":format!("{RECIPE}needs=['sdk:compiler']\n")});
+    let h = linux.h.as_ref();
+    owner::replace(h, &snapshot, recipe).await.unwrap();
+    in_force(&memory, &[&worker], LINUX, json!({"test_slots":1})).await;
+    tells_nothing(&memory, MAC).await;
+    let best = worker.takeover(h, &row, None).await.unwrap();
+    assert_eq!(best.as_deref(), Some(MAC));
 }
 
 #[tokio::test(start_paused = true)]

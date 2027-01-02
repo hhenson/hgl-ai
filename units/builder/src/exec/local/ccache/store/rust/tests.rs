@@ -3,6 +3,7 @@ use super::*;
 use std::time::Duration;
 
 const ID: &str = "20270101-123541-0a1b2c";
+const LINKED: &str = "120000 ";
 
 /// Stands for the clone of a file, which not every file system has.
 fn copy(mut from: &File, mut to: &File) -> io::Result<()> {
@@ -23,11 +24,13 @@ fn modified(path: &Path) -> SystemTime {
     fs::symlink_metadata(path).unwrap().modified().unwrap()
 }
 
+/// A blob with [`LINKED`] before it is a link's.
 fn index(rows: &[(&str, &str)]) -> BTreeMap<String, Source> {
-    let text: String = rows
-        .iter()
-        .map(|(path, blob)| format!("100644 {blob} 0\t{path}\0"))
-        .collect();
+    let row = |(path, blob): &(&str, &str)| match blob.starts_with(LINKED) {
+        true => format!("{blob} 0\t{path}\0"),
+        false => format!("100644 {blob} 0\t{path}\0"),
+    };
+    let text: String = rows.iter().map(row).collect();
     listed(&text).unwrap()
 }
 
@@ -43,13 +46,17 @@ fn store(work: &Path) -> CxxStore {
 }
 
 /// Write each file of `files`, a path with its blob and text, and give the rows of the index.
+/// The text of a link is where it leads.
 fn checked_out<'a>(
     src: &Path,
     files: &[(&'a str, &'a str, &str)],
     time: SystemTime,
 ) -> Vec<(&'a str, &'a str)> {
     let file = |&(path, blob, text): &(&'a str, &'a str, &str)| {
-        write(&src.join(path), text, time);
+        match blob.starts_with(LINKED) {
+            true => std::os::unix::fs::symlink(text, src.join(path)).unwrap(),
+            false => write(&src.join(path), text, time),
+        }
         (path, blob)
     };
     files.iter().map(file).collect()
@@ -236,7 +243,8 @@ fn an_old_change_in_a_checkout_that_is_used_again_is_newer_than_the_seed() {
     let linked = listed("120000 9 0\ta.rs\0").unwrap();
     let other = tree_workspace(&work, "demo#3");
     let error = seed.fill(&other, &linked, copy, at(10_000), &Cancel::default());
-    assert_eq!(error.unwrap_err().to_string(), "the link a.rs changed");
+    let error = error.unwrap_err().to_string();
+    assert!(error.starts_with("the link a.rs changed"), "{error}");
     assert!(listed("100644 1 0\tb\u{fffd}\0").is_err());
 }
 
@@ -272,6 +280,57 @@ fn a_blob_that_the_checkout_holds_with_other_bytes_is_no_unchanged_source() {
     assert_eq!(modified(&src.join("sub/same.txt")), at(1_000));
 }
 
+/// hgl-ai#8509: what an unchanged link leads to can differ, and no source comparison sees it.
+#[test]
+fn a_link_to_an_untracked_input_takes_no_seed() {
+    for (target, taken) in [("a.rs", true), ("made.rs", false)] {
+        let disk = tempfile::tempdir().unwrap();
+        let work = disk.path().canonicalize().unwrap();
+        let tree = "a".repeat(40);
+        let files = [("a.rs", "1", "a"), ("link.rs", "120000 2", target)];
+        let first = saved_with(&work, &tree, &files);
+        write(&Path::new(&first.src).join("made.rs"), "old", at(900));
+        let seed = landed(&work, &tree).unwrap();
+        let ws = tree_workspace(&work, "demo#2");
+        let src = Path::new(&ws.src);
+        write(&src.join("made.rs"), "new", at(950));
+        let sources = read(&ws, &checked_out(src, &files, at(500)));
+        let filled = seed.fill(&ws, &sources, copy, at(10_000), &Cancel::default());
+        assert_eq!(filled.is_ok(), taken, "{target}: {filled:?}");
+        assert_eq!(Path::new(&ws.build).join("target").exists(), taken);
+    }
+}
+
+#[test]
+fn a_link_leads_to_a_source_only_over_tracked_ones() {
+    let disk = tempfile::tempdir().unwrap();
+    let work = disk.path().canonicalize().unwrap();
+    let ws = tree_workspace(&work, "demo#1");
+    let src = Path::new(&ws.src);
+    let inside = format!("{}/a.rs", src.display());
+    let links = [
+        ("sub/up", "../a.rs", true),
+        ("sub/dir", "./deep/", true),
+        ("sub/over", "dir/b.rs", true),
+        ("sub/twice", "over", true),
+        // Up from where the link leads, and not from the link.
+        ("sub/back", "dir/../up", true),
+        ("sub/loop", "loop", false),
+        ("sub/none", "none.rs", false),
+        ("sub/untracked", "deep/made.rs", false),
+        ("sub/onward", "untracked", false),
+        ("sub/out", "../../outside", false),
+        ("sub/absolute", inside.as_str(), false),
+    ];
+    let mut files = vec![("a.rs", "1", "a"), ("sub/deep/b.rs", "2", "b")];
+    files.extend(links.map(|(path, target, _)| (path, "120000 3", target)));
+    write(&src.join("sub/deep/made.rs"), "made", at(1));
+    let sources = read(&ws, &checked_out(src, &files, at(1)));
+    for (path, target, leads) in links {
+        assert_eq!(!sources[path].bytes.is_empty(), leads, "{path} to {target}");
+    }
+}
+
 /// hgl-ai#8509: a checkout that is used again can hold another thing than its index says.
 #[test]
 fn only_what_the_index_names_is_read_and_within_its_bounds() {
@@ -282,6 +341,7 @@ fn only_what_the_index_names_is_read_and_within_its_bounds() {
     write(&work.join("outside/a.rs"), "a", at(1));
     write(&src.join("sub/a.rs"), "a", at(1));
     write(&src.join("b.rs"), "b", at(1));
+    write(&src.join("c.rs"), "", at(1));
     let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, src.join(name)).unwrap();
     link("b.rs", "link.rs");
     link("b.rs", "was-a-file.rs");
@@ -289,6 +349,7 @@ fn only_what_the_index_names_is_read_and_within_its_bounds() {
     let rows = [
         "100644 1 0\tsub/a.rs",
         "100644 2 0\tb.rs",
+        "100644 6 0\tc.rs",
         "120000 3 0\tlink.rs",
         "100644 4 0\twas-a-file.rs",
         "100644 1 0\taway/a.rs",
@@ -330,9 +391,10 @@ fn only_what_the_index_names_is_read_and_within_its_bounds() {
     // It leads elsewhere, and its index is as before.
     let then = sources["link.rs"].clone();
     fs::remove_file(src.join("link.rs")).unwrap();
-    link("sub/a.rs", "link.rs");
+    link("c.rs", "link.rs");
     read_bytes(src, &mut sources, 2, &cancel).unwrap();
     assert_eq!(then.id, sources["link.rs"].id);
+    assert_eq!(sources["link.rs"].bytes, digest("c.rs"));
     assert!(!unchanged(&then, &sources["link.rs"]));
 
     // No time is read or set through a link on the way, and a link gets its own.
@@ -342,7 +404,7 @@ fn only_what_the_index_names_is_read_and_within_its_bounds() {
     assert_eq!(modified(&work.join("outside/a.rs")), at(1));
     checkout.set_modified("link.rs", at(9)).unwrap();
     assert_eq!(checkout.stat("link.rs").unwrap().1, at(9));
-    assert_eq!(modified(&src.join("sub/a.rs")), at(1));
+    assert_eq!(modified(&src.join("c.rs")), at(1));
 
     let error = read_bytes(src, &mut sources, 1, &cancel).unwrap_err();
     assert!(error.to_string().contains("too large"), "{error}");

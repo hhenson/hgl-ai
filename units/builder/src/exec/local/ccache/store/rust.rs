@@ -20,6 +20,8 @@ const INCOMING: &str = ".rust-seed";
 const DEPTH: usize = 64;
 /// In [`Source::bytes`], where no digest is needed.
 const DIRECTORY: &str = "directory";
+/// The most links on the way to a source, as Linux has it.
+const LINKS: usize = 40;
 /// The most bytes of sources that are compared, as for a source that is unpacked.
 const SOURCE_BYTES: u64 = crate::exec::source::LIMITS.bytes;
 
@@ -46,8 +48,8 @@ struct Source {
     size: u64,
     modified: SystemTime,
     /// The digest of a file in the checkout or of where a link leads, or [`DIRECTORY`]. Empty
-    /// where it is not what the index says or cannot be read, and in a seed from before this
-    /// was noted.
+    /// where it is not what the index says or cannot be read, for a link that leads to no
+    /// source, and in a seed from before this was noted.
     #[serde(default)]
     bytes: String,
 }
@@ -319,6 +321,7 @@ fn read_bytes(
     let mut checkout = Checkout::open(src)?;
     let mut left = most;
     let mut buffer = vec![0; 1 << 16];
+    let mut links = BTreeMap::new();
     for (path, source) in sources.iter_mut() {
         if cancel.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -332,6 +335,7 @@ fn read_bytes(
                 // It fails for anything else.
                 if let Ok(target) = rustix::fs::readlinkat(dir, &name, Vec::new()) {
                     source.bytes = hex::encode(Sha256::digest(target.to_bytes()));
+                    links.insert(path.clone(), target);
                 }
                 continue;
             }
@@ -364,7 +368,55 @@ fn read_bytes(
         }
         source.bytes = hex::encode(digest.finalize());
     }
+    // Nothing compares what another one leads to.
+    let stray = |link: &&String| !leads_to_source(link, &links, sources);
+    let stray: Vec<_> = links.keys().filter(stray).cloned().collect();
+    for link in stray {
+        if let Some(source) = sources.get_mut(&link) {
+            source.bytes.clear();
+        }
+    }
     Ok(())
+}
+
+/// Whether `link` leads to a tracked file or directory of the checkout, over tracked ones alone.
+/// `links` has the target of each link.
+fn leads_to_source(
+    link: &str,
+    links: &BTreeMap<String, CString>,
+    sources: &BTreeMap<String, Source>,
+) -> bool {
+    let (dir, name) = link.rsplit_once('/').unwrap_or(("", link));
+    let mut here: Vec<&str> = dir.split('/').filter(|name| !name.is_empty()).collect();
+    let mut ahead = vec![name];
+    let mut followed = 0;
+    while let Some(name) = ahead.pop() {
+        match name {
+            "" | "." => continue,
+            ".." => {
+                if here.pop().is_none() {
+                    return false;
+                }
+                continue;
+            }
+            name => here.push(name),
+        }
+        let path = here.join("/");
+        let Some(source) = sources.get(&path).filter(|s| !s.bytes.is_empty()) else {
+            return false;
+        };
+        if kind(source) == FileType::Symlink {
+            followed += 1;
+            // A tracked name is UTF-8.
+            let target = links.get(&path).and_then(|target| target.to_str().ok());
+            let Some(target) = target.filter(|t| followed <= LINKS && !t.starts_with('/')) else {
+                return false;
+            };
+            here.pop();
+            ahead.extend(target.split('/').rev());
+        }
+    }
+    true
 }
 
 /// Whether the checkout holds the source `now` as the saved build had it `then`.
@@ -402,7 +454,8 @@ impl Seed {
             .partition(|(path, now)| saved.get(*path).is_some_and(|then| unchanged(then, now)));
         // Cargo looks at the time of the file that a link leads to.
         if let Some((path, _)) = changed.iter().find(|(_, s)| s.id.starts_with("120000 ")) {
-            return Err(io::Error::other(format!("the link {path} changed")));
+            let why = format!("the link {path} changed or leads to no tracked source");
+            return Err(io::Error::other(why));
         }
         let build = Path::new(&ws.build);
         let incoming = build.join(INCOMING);

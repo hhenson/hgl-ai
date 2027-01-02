@@ -2,7 +2,8 @@
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
 //! A control seat's turn for the owner's words ([`crate::said`]) runs the same way, and so
-//! does the controller's for a failure of main ([`crate::main_failure`]).
+//! does the controller's for a failure of main ([`crate::main_failure`]) and for a seat's
+//! place ([`crate::place`]).
 use crate::{
     Env,
     bare::{Bare, stopped},
@@ -25,9 +26,19 @@ pub const NO_NOTE: &str = "a controller's turn sends no note. End with what you 
 /// The longest `text` of the coordinator's notes to the controller, in characters.
 pub const MAX_TEXT: usize = 8192;
 
-/// The one note of a controller's turn, where it is the coordinator's `kind` to this seat.
-/// What it is about, beyond that it names a decision, is for the caller to check.
+/// As [`given`], of a note that names a decision. What else it is about is for the caller to
+/// check.
 pub fn sent<'a>(j: &'a Job, kind: &str) -> Result<&'a Value> {
+    let note = given(j, kind)?;
+    ensure!(
+        note["env"]["about"]["step"].as_str().is_some_and(id),
+        "expected the coordinator's {kind} with its decision"
+    );
+    Ok(note)
+}
+
+/// The one note of a controller's turn, where it is the coordinator's `kind` to this seat.
+pub fn given<'a>(j: &'a Job, kind: &str) -> Result<&'a Value> {
     let [item] = j.items() else {
         anyhow::bail!("expected one {kind}")
     };
@@ -44,9 +55,8 @@ pub fn sent<'a>(j: &'a Job, kind: &str) -> Result<&'a Value> {
             && env["sender"] == "coordinator"
             && env["to"] == j.seat["name"]
             && env.get("to_parts").is_none()
-            && env["about"]["step"].as_str().is_some_and(id)
             && text.is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= MAX_TEXT),
-        "expected the coordinator's {kind} to this seat, with its decision and a text"
+        "expected the coordinator's {kind} to this seat, with a text"
     );
     Ok(&item.note)
 }
@@ -89,6 +99,8 @@ pub async fn turn(
         prompt::said(j, &limits, relay)
     } else if j.main_failed() {
         prompt::main_failure(j, &limits, relay)
+    } else if j.placed() {
+        prompt::place(j, &limits, relay)
     } else {
         prompt::escalate(j, &limits, relay)
     };

@@ -353,6 +353,8 @@ impl Peers {
             write_scoped: false,
             write_v9: &NO_REPOSITORIES,
             hold_labels: &|| HOLD_LABELS.to_vec(),
+            wait_labels: &[],
+            started: false,
             limits: Limits::default(),
             unit: "demo",
             rows: None,

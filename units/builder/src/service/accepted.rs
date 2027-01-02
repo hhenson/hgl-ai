@@ -226,6 +226,19 @@ impl Worker {
                 return Ok(true);
             }
         }
+        if let Some(waited) = self.waited_out(hub, &d.value) {
+            // A newer ask can have come since. The next look ends this build for it.
+            if !self.acts_for(hub, &d.value).await?
+                || self.superseded(hub, &d.value).await?.is_some()
+            {
+                return Ok(false);
+            }
+            let reason = authors::no_place("any host", waited);
+            authors::answer(hub, &mut d.value, &reason);
+            hub.doc_update(name, d.value, d.revision).await?;
+            self.try_publish_ended(hub, &id).await?;
+            return Ok(true);
+        }
         let asked = d.value["asked"].clone();
         let (request, wanted) = (&asked["request"], wanted(&d.value));
         let budget = self.budget_for(hub, &d.value).await?;
@@ -278,13 +291,23 @@ impl Worker {
 
     /// End the build `id` if it was accepted and has no builder. Any builder can. An end that
     /// is written is never answered as refused, so this waits for the hub. `None`: it is no
-    /// such build, or not any more.
-    pub(super) async fn end_accepted(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
-        self.insist(h, id, || Box::pin(self.try_end_accepted(h, id)))
+    /// such build, or not any more. `why`: the operator's reason.
+    pub(super) async fn end_accepted(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        why: Option<&str>,
+    ) -> Result<Option<Doc>> {
+        self.insist(h, id, || Box::pin(self.try_end_accepted(h, id, why)))
             .await
     }
 
-    async fn try_end_accepted(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+    async fn try_end_accepted(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        why: Option<&str>,
+    ) -> Result<Option<Doc>> {
         loop {
             let Some(mut d) = h.doc_get(&key(id)).await? else {
                 return Ok(None);
@@ -296,12 +319,20 @@ impl Worker {
                 return Ok(Some(d));
             }
             if pending(&d.value) {
-                let (reason, cause) = match self.over(h, &d.value).await? {
-                    Some(over) => over,
-                    None => ("ended before a builder took it".into(), Some("ended")),
-                };
+                let over = self.over(h, &d.value).await?;
+                // Else nobody waits for the answer, or another build gives it.
+                let answers = over.is_none() && self.retried(h, &d.value).await? == Other::None;
                 self.note_newer(h, &mut d.value).await?;
+                if over.is_none() && d.value["superseded_by"].is_string() {
+                    // The newer ask came after the look for one, and is the reason.
+                    continue;
+                }
+                let (reason, cause) = over
+                    .unwrap_or_else(|| ("ended before a builder took it".into(), Some("ended")));
                 not_run(h, &mut d.value, &reason, cause);
+                if let Some(why) = why.filter(|_| answers) {
+                    self.end_for(h, &mut d.value, why);
+                }
                 match h.doc_update(&d.name, d.value, d.revision).await {
                     Ok(_) => {}
                     Err(HubError::Conflict { .. }) => continue,
@@ -326,13 +357,17 @@ impl Worker {
     /// retry `r`. One that ended without a result has not. A retry that a seat or an operator
     /// asks for is made all the same.
     async fn retried(&self, h: &dyn Hub, r: &Value) -> Result<Other> {
-        let Some(old) = r["again_of"]
-            .as_str()
-            .filter(|_| wanted(r) == For::Recovery)
-        else {
+        if wanted(r) != For::Recovery {
             return Ok(Other::None);
+        }
+        let old = match r["again_of"].as_str() {
+            Some(old) => get(h, old).await?.value,
+            // Only a Ready's retry names what it repeats. That of an author's build has the
+            // same ask, and what it repeats ended without a result and so counts for nothing.
+            // Without `waits.author_wait` it is placed beside another build of the ask.
+            None if self.answers(r) => r.clone(),
+            None => return Ok(Other::None),
         };
-        let old = get(h, old).await?.value;
         self.built_since(h, &old, Some(r)).await
     }
 }

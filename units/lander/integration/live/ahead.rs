@@ -1760,7 +1760,7 @@ mod train {
     }
 
     #[tokio::test]
-    async fn withdrawing_the_routing_pr_waits_for_both_stops_before_restacking() -> Result<()> {
+    async fn withdrawing_the_routing_pr_stops_both_jobs_and_restacks_at_once() -> Result<()> {
         let (run, later) = repository(&["src/a", "src/b", "src/c", "src/d"], 3).await?;
         let (first, _) = run.lander.preview_train_gate("demo").await?;
         let old = stated(&run.hub, GATE);
@@ -1777,9 +1777,10 @@ mod train {
         assert!(!pass);
         assert_eq!(&survivors[..2], &first[..2]);
         assert_eq!(survivors[2].pr, 37);
-        assert_eq!(stated(&run.hub, GATE).len(), 2);
+        // Neither has ended (#8493).
+        assert_eq!(stated(&run.hub, GATE).len(), 4);
         let builder = run.fleet.hub("builder");
-        for (i, request) in old.iter().enumerate() {
+        for request in &old {
             let id = request.body["id"].as_str().unwrap();
             let stop = builder
                 .doc_get(&format!("doc.lander.cancel.{id}"))
@@ -1790,13 +1791,8 @@ mod train {
                 format!("ended: replaced by {}", first[1].merge)
             );
             let key = format!("doc.builder.build.{id}");
-            let mut doc = builder.doc_get(&key).await?.unwrap();
-            doc.value["status"] = json!("stopped");
-            builder.doc_update(&key, doc.value, doc.revision).await?;
-            if i == 0 {
-                assert!(!run.lander.exercise_train("demo").await?);
-                assert_eq!(stated(&run.hub, GATE).len(), 2);
-            }
+            let status = builder.doc_get(&key).await?.unwrap().value["status"].clone();
+            assert_eq!(status, "queued");
         }
         let run = run.restarted().await?;
         caught_up(&run).await?;

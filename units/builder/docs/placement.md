@@ -125,7 +125,7 @@ The coordinator ranks the same pairs, with these differences:
   With zero of these slots a host comes last, and the build waits there.
   Without `ready_placement` the author's own host gives way in the same two cases, to a live peer that by its limits in force takes the build.
   A live peer that does not tell its limits yet comes before a host that is known to refuse the steps, and after one where the build waits. It checks them itself.
-  A build of an absent host moves to one with zero of these slots only if no other builder is better. One without a TEST slot, or that could not run the build before, is not better.
+  A build of an absent host moves to one with zero of these slots only if no other builder is better. One without a TEST slot, or that cannot serve the recipe or could not run the build before, is not better.
 - A host that has compiled this unit of the task before, and still has the files, comes first, the last one before older ones.
   It gets the build without a question to the coordinator if the expected wait there is at most `waits.warm_wait`.
   That wait is how many builds have to end first, times the median time of the last 20 builds of the repository there, over the places.
