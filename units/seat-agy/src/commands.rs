@@ -97,7 +97,6 @@ impl Vendor for SeatAgy {
         runtime(run::check(cfg, &args)).map_err(|e| format!("the runtime: {e}"))?
     }
 
-    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     fn prompt(
         &self,
         cfg: &Self::Config,
@@ -107,6 +106,7 @@ impl Vendor for SeatAgy {
         run::read_prompt(input, cfg.max_prompt)
     }
 
+    // new-copy: exception: required Vendor trait implementation for seat-agy (shares trait shape with seat-codex).
     fn turn(
         &self,
         cfg: &Self::Config,
