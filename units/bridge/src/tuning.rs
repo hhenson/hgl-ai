@@ -483,6 +483,7 @@ pub(crate) mod tests {
             bound: BTreeMap::new(),
             astray: Default::default(),
             binds: Vec::new(),
+            unrouted_mends: VecDeque::new(),
             chores: Default::default(),
             turns: Turns::new(),
             bus,

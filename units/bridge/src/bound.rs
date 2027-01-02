@@ -235,6 +235,8 @@ pub(super) struct Bound {
     /// meanwhile that are not here.
     aside: bool,
     pub(super) pending: VecDeque<Delivery>,
+    /// Wrong-branch Ready refusals waiting for a no-model mend turn.
+    pub(super) mends: VecDeque<Delivery>,
     verification: resume::Verification,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
@@ -968,6 +970,7 @@ impl Bound {
             owed: Default::default(),
             aside: false,
             pending: VecDeque::new(),
+            mends: VecDeque::new(),
             verification: Default::default(),
             known: Default::default(),
             wrong: None,
@@ -1008,6 +1011,7 @@ impl Bound {
         !self.verifying()
             && !self.notes_wait(now)
             && !self.unresolved()
+            && self.mends.is_empty()
             && ways::readies(&self.seen).is_none()
     }
 
@@ -1470,6 +1474,9 @@ impl Bound {
         for d in self.pending.drain(..) {
             d.nak(std::time::Duration::ZERO).await?;
         }
+        for d in self.mends.drain(..) {
+            d.ack().await?;
+        }
         if self.inbox.take().is_some() {
             self.replays.abort_all();
             self.said = Value::Null;
@@ -1643,13 +1650,18 @@ impl Bound {
         self.reports.clear();
         self.inbox = None;
         let settling = self.settling.drain(..).map(|(_, d)| d);
-        self.pending.drain(..).chain(settling).collect()
+        self.pending
+            .drain(..)
+            .chain(self.mends.drain(..))
+            .chain(settling)
+            .collect()
     }
 
     /// The same with that of the running turn: every delivery that is held.
     pub fn give_up(&mut self) -> Vec<Delivery> {
         let mut held = self.close();
         held.extend(self.running.as_mut().and_then(|r| r.delivery.take()));
+        held.extend(self.running.as_mut().and_then(|r| r.mend.take()));
         held
     }
 
@@ -1758,7 +1770,8 @@ impl Bound {
         }
         let run = self.running.take().unwrap();
         let undo = self.done.take().and_then(|out| out.unstarted);
-        let open = matches!(decided, Ok(true)) && undo.is_some_and(|undo| !undo.notes.is_empty());
+        let unstarted = matches!(decided, Ok(true)) && undo.is_some();
+        let open = unstarted && undo.as_ref().is_some_and(|undo| !undo.notes.is_empty());
         self.activity.turn_ended(bus.hub.clock().now());
         // The note's end is durable, so a copy that comes again is only acked,
         // once the end is out: a bind's displacement may not be yet. It is
@@ -1767,6 +1780,13 @@ impl Bound {
         if let Some(d) = run.delivery {
             if open {
                 held::queue(&mut self.pending, d);
+            } else {
+                self.settling.push((Some(json!(run.id)), d));
+            }
+        }
+        if let Some(d) = run.mend {
+            if unstarted {
+                self.mends.push_front(d);
             } else {
                 self.settling.push((Some(json!(run.id)), d));
             }
@@ -1799,6 +1819,11 @@ impl Bound {
                 } else {
                     i += 1;
                 }
+            }
+        }
+        if self.cleared() || ways::over(&self.seen) {
+            for d in self.mends.drain(..) {
+                d.ack().await?;
             }
         }
         Ok(())
@@ -1888,8 +1913,9 @@ impl Bound {
             && tree == Tree::Free
             && !self.over()
             && self.seen.get("closing").is_none();
+        let mends = !self.mends.is_empty() && tree == Tree::Free && !ways::over(&self.seen);
         if (cut && self.seen["turn"]["round"] != true)
-            || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none())
+            || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none() && !mends)
         {
             return Ok(());
         }
@@ -1934,6 +1960,7 @@ impl Bound {
                 note: None,
                 owing: debt,
                 ready,
+                mend: None,
                 again: false,
                 rules,
                 document: &state.rules,
@@ -1971,6 +1998,7 @@ impl Bound {
                 note: Some((&msg, 1)),
                 owing: None,
                 ready: None,
+                mend: None,
                 again: true,
                 rules,
                 document: &state.rules,
@@ -1991,6 +2019,62 @@ impl Bound {
                 self.running = Some(work::run(bus, opts, cfg, doc, job, name, turns));
             }
             return self.look(bus).await;
+        }
+        if !held && mends {
+            while let Some(d) = self.mends.front() {
+                let Ok(msg) = &d.message else {
+                    self.mends.pop_front().unwrap().ack().await?;
+                    continue;
+                };
+                let prepared = match mend::prepare(bus, &self.seen, msg).await? {
+                    mend::Prepared::Ready(order) => order,
+                    mend::Prepared::Drop(why) => {
+                        tracing::debug!(
+                            "{}: skipping refused Ready {}: {why}",
+                            self.name,
+                            msg.env.id
+                        );
+                        self.mends.pop_front().unwrap().ack().await?;
+                        continue;
+                    }
+                };
+                let order = work::Order {
+                    cfg: &cfg,
+                    value: &self.seen,
+                    control: None,
+                    note: None,
+                    owing: None,
+                    ready: None,
+                    mend: Some(&prepared),
+                    again: false,
+                    rules,
+                    document: &state.rules,
+                };
+                let Some(mut job) = order.job(bus).await? else {
+                    return Ok(());
+                };
+                if !self.verification.ready(bus, opts, state, self.at, &job)? {
+                    return Ok(());
+                }
+                let Some(held) = admission.hold(bus).await else {
+                    return Ok(());
+                };
+                if follow::blocked(bus, &self.seat, None).await? {
+                    return Ok(());
+                }
+                job.tree = held.tree.clone();
+                if matches!(
+                    work::begin(bus, &self.doc, &mut job, None, rules, None, admission).await?,
+                    work::Begun::Started
+                ) {
+                    let (doc, name) = (self.doc.clone(), self.name.clone());
+                    let job = (job.id.clone(), job);
+                    let mut run = work::run(bus, opts, cfg, doc, job, name, turns);
+                    run.mend = self.mends.pop_front();
+                    self.running = Some(run);
+                }
+                return self.look(bus).await;
+            }
         }
         let journal = dispatch::journal(bus, &seat::document(&self.name), &self.seen).await?;
         let owing = bindings::owing(&self.seen, host).last();
@@ -2035,6 +2119,7 @@ impl Bound {
                 note: Some((msg, delivered)),
                 owing: if last { None } else { owing },
                 ready: None,
+                mend: None,
                 again: false,
                 rules,
                 document: &state.rules,
@@ -3088,6 +3173,70 @@ impl Bridge {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn on_refused(&mut self, d: Delivery) {
+        let Ok(msg) = &d.message else {
+            let _ = d.ack().await;
+            return;
+        };
+        let Some(target) = mend::target(&self.bus, msg) else {
+            let _ = d.ack().await;
+            return;
+        };
+        let host = self.opts.host.clone();
+        if let Some(bound) = self.bound.get_mut(&target.key)
+            && bound.here(&host)
+        {
+            if bound.cleared()
+                || ways::over(&bound.seen)
+                || mend::handled(&bound.seen, &json!(target.refusal_id))
+                || bound.mends.iter().any(|existing| {
+                    existing
+                        .message
+                        .as_ref()
+                        .is_ok_and(|m| m.env.id == target.refusal_id)
+                })
+            {
+                let _ = d.ack().await;
+                return;
+            }
+            bound.mends.push_back(d);
+            return;
+        }
+        match self.bus.hub.doc_get(&seat::document(&target.key)).await {
+            Ok(Some(doc))
+                if bindings::host(&doc.value) == Some(host.as_str())
+                    && !ways::over(&doc.value)
+                    && !mend::handled(&doc.value, &json!(target.refusal_id)) =>
+            {
+                self.track(&target.key).await;
+                if let Some(bound) = self.bound.get_mut(&target.key)
+                    && bound.here(&host)
+                {
+                    bound.mends.push_back(d);
+                } else {
+                    self.unrouted_mends.push_back(d);
+                }
+            }
+            Ok(_) => {
+                let _ = d.ack().await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "could not route refused Ready {} for {}: {error:#}",
+                    target.refusal_id,
+                    target.key
+                );
+                self.unrouted_mends.push_back(d);
+            }
+        }
+    }
+
+    pub(super) async fn route_mends(&mut self) {
+        for d in std::mem::take(&mut self.unrouted_mends) {
+            self.on_refused(d).await;
+        }
     }
 
     pub(super) async fn reconcile_bound(
