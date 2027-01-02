@@ -78,9 +78,7 @@ impl Handling<'_> {
             // Its stage is not on record. Any that its reviewer could have by the
             // rules that it was picked by counts, and so do rules that are gone.
             None => {
-                let doc = PolicyDoc::read_at(hub, order.revision)
-                    .await
-                    .map_err(anyhow::Error::msg)?;
+                let doc = PolicyDoc::read_at_hub(hub, order.revision).await?;
                 let rows = doc.as_ref().and_then(|d| d.rows().ok());
                 rows.is_none_or(|p| p.role_needs_effort(&w.role))
             }

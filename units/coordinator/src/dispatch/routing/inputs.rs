@@ -21,7 +21,6 @@ impl<'a> PolicyAt<'a> {
         self.policy
             .get_or_try_init(|| PolicyDoc::verified(hub, self.rules))
             .await
-            .map_err(anyhow::Error::msg)
     }
 }
 

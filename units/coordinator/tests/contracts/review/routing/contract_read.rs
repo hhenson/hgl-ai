@@ -1795,7 +1795,13 @@ impl Notes for LoseAck {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
         let read = note.kind == "note.assign";
         let seq = Inbox.send(hub, seat, note).await?;
-        anyhow::ensure!(!read, "lost note acknowledgement");
+        if read {
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: "lost note acknowledgement".into(),
+            }
+            .into());
+        }
         Ok(seq)
     }
 }

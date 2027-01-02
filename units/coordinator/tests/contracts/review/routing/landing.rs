@@ -1960,3 +1960,160 @@ async fn stale_open_land_does_not_mask_new_head_wait() {
     );
     keeps_contracts(&mut p, &unit);
 }
+
+/// Set up a tier-2 candidate for `demo#issue` (PR `pr_num`) ready to ask the lander.
+async fn tier2_candidate(p: &Player, ctx: &Ctx, base_seq: u64, issue: u64, pr_num: u64) -> Message {
+    labels(p, ctx, base_seq, "demo", issue, "ordinary").await;
+    let mut w = writer(base_seq + 1);
+    w.body["id"] = json!(format!("20261220T0900{issue:02}Z-w"));
+    for key in ["seat", "task"] {
+        w.body[key]["repo"] = json!("demo");
+        w.body[key]["issue"] = json!(issue);
+    }
+    w.env.about = None;
+    give(ctx, &w).await;
+    let at = |mut m: Message| {
+        let a = m.env.about.as_mut().unwrap();
+        a.repo = Some("demo".into());
+        a.pr = Some(pr_num);
+        m
+    };
+    give(ctx, &at(pr(base_seq + 2, "unlabelled", HEAD, None))).await;
+    give(
+        ctx,
+        &at(pr(base_seq + 3, "opened-with-files", HEAD, Some(issue))),
+    )
+    .await;
+    give(ctx, &at(pr(base_seq + 4, "read", HEAD, None))).await;
+    let mut r = ready(base_seq + 5, HEAD, Some(pr_num));
+    r.env.about.as_mut().unwrap().issue = Some(issue);
+    r.body = json!({"text": "Ready"});
+    r
+}
+
+/// A non-hub error out of `route` (here a land reply with a wrong id) holds only its
+/// own task (`demo#7`), writes `on: "fault"` owed by the operator (`Retry`, then `Alarm`
+/// after `step_tries` tries), and lets an event of `demo#8` proceed.
+#[tokio::test]
+async fn a_land_reply_with_a_wrong_id_holds_demo_7_and_handles_demo_8() {
+    use hgl_ai_kit::{
+        Clock, Level,
+        wait::{Debtor, Then},
+    };
+    let (mut p, unit, ctx) = prepared().await;
+    let ready_7 = tier2_candidate(&p, &ctx, 10, 7, 47).await;
+    let ready_8 = tier2_candidate(&p, &ctx, 20, 8, 48).await;
+
+    let wrong_reply = || {
+        let mut msg = event("lander/evt.lander.status.v1.examples/ok/ready", 1);
+        msg.env.kind = "reply.lander.land".into();
+        msg.env.sender = "lander".into();
+        msg.body = Reply::done().body("wrong-id");
+        let hub = altered::Altered::new(&ctx);
+        *hub.kept.lock().unwrap() = Some(msg);
+        let mut broken = ctx.clone();
+        broken.hub = Arc::new(hub);
+        broken
+    };
+
+    // 1. Lander replies with a wrong id for demo#7 -> holds demo#7 as `fault` (`Retry`).
+    let done_7 = lands().handle(&wrong_reply(), &ready_7).await;
+    assert_eq!(done_7, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+
+    let w7 = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+    assert_eq!(w7.on, "fault");
+    assert_eq!(w7.owed_by, Debtor::Operator);
+    assert_eq!(w7.then, Then::Retry);
+    assert_eq!(w7.tries, 0);
+    assert!(w7.says.contains("land reply id mismatch"), "{}", w7.says);
+    assert!(!w7.says.contains('\n'), "{}", w7.says);
+    assert!(w7.until > p.clock.now());
+    let (level, detail) = crate::open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("demo#7"), "{detail}");
+    assert!(detail.contains("land reply id mismatch"), "{detail}");
+
+    // 2. An event of demo#8 is handled normally while demo#7 stays held.
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(lands().handle(&ctx, &ready_8).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+    let w8 = crate::waiting::wait_of(&ctx, "demo", 8).await.unwrap();
+    assert_eq!(w8.on, "landing");
+    assert_eq!(
+        w8.owed_by,
+        Debtor::Unit {
+            name: "lander".into(),
+            host: None,
+        }
+    );
+    let w7_still = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+    assert_eq!(w7_still.on, "fault");
+    assert_eq!(w7_still.then, Then::Retry);
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    // 3. Second try still `Retry`; third try (`step_tries = 3`) switches to `Alarm`.
+    for (wake_n, want_then, want_tries) in [(1, Then::Retry, 1), (2, Then::Alarm, 2)] {
+        p.clock.advance(RETRY);
+        let due = crate::binds_due(&p, &ctx, wake_n).await.remove(wake_n - 1);
+        assert_eq!(lands().handle(&wrong_reply(), &due).await, Handled::Done);
+        assert_tasks_covered(&ctx).await;
+        let w = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+        assert_eq!(w.on, "fault");
+        assert_eq!(w.owed_by, Debtor::Operator);
+        assert_eq!(w.then, want_then);
+        assert_eq!(w.tries, want_tries);
+        assert_eq!(w.since, w7.since);
+        assert!(w.until > p.clock.now());
+    }
+
+    // 4. Once the lander replies with the right id, demo#7 recovers and clears its fault.
+    p.clock.advance(RETRY);
+    let due = crate::binds_due(&p, &ctx, 3).await.remove(2);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(lands().handle(&ctx, &due).await, Handled::Done);
+    assert_tasks_covered(&ctx).await;
+    let w7_done = crate::waiting::wait_of(&ctx, "demo", 7).await.unwrap();
+    assert_eq!(w7_done.on, "landing");
+    assert_eq!(crate::open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// A non-hub error on the retry list write at the end of `route` holds its own task as
+/// `fault`, while a `HubError` out of `route` stays `Stuck`.
+#[tokio::test]
+async fn a_malformed_land_list_holds_its_task_while_a_hub_error_stays_stuck() {
+    use hgl_ai_kit::{
+        Clock,
+        wait::{Debtor, Then},
+    };
+
+    // 1. Malformed `doc.coordinator.asks` written after `req.lander.land` goes out makes
+    //    `again::set(&LAND, ...)` fail with `serde_json::Error` (no `HubError`) -> held
+    //    as `fault`, returns `Done`.
+    let (p, _unit, ctx, m) = issue_12().await;
+    let d = lands();
+    let (done, ()) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub
+            .until(|h| h.stored().iter().any(|s| s.subject == "req.lander.land"))
+            .await;
+        p.connect("coordinator")
+            .doc_create("doc.coordinator.asks", json!({"asks": [{}]}))
+            .await
+            .unwrap();
+        p.clock.advance(chrono::Duration::seconds(31));
+    });
+    assert_eq!(done, Handled::Done);
+    let w = crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap();
+    assert_eq!(w.on, "fault");
+    assert_eq!(w.owed_by, Debtor::Operator);
+    assert_eq!(w.then, Then::Retry);
+    assert!(w.until > p.clock.now());
+
+    // 2. A `HubError` out of `route` stays `Stuck`.
+    let (p, _unit, ctx, m) = issue_12().await;
+    p.hub.cut("req.lander.land", 0);
+    assert!(matches!(lands().handle(&ctx, &m).await, Handled::Stuck(_)));
+}

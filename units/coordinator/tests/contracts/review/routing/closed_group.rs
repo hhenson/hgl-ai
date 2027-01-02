@@ -549,8 +549,13 @@ async fn a_round_passes_over_no_review_whose_queue_cannot_be_read() {
     for unreadable in [json!({"repo":"demo"}), json!({"repo":"other","asks":[]})] {
         revise(&open.p, "lander", queue, |q| *q = unreadable.clone()).await;
         for _ in 0..2 {
-            let done = open.d.handle(&open.ctx, &recheck(seq)).await;
-            assert_ne!(done, Handled::Done, "{unreadable}");
+            assert_eq!(
+                open.d.handle(&open.ctx, &recheck(seq)).await,
+                Handled::Done,
+                "{unreadable}"
+            );
+            assert!(open.judged()[1] > 0, "{unreadable}");
+            open.p.clock.advance(chrono::Duration::seconds(300));
             seq += 1;
         }
         revise(&open.p, "lander", queue, |q| *q = whole.clone()).await;

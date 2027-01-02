@@ -157,7 +157,12 @@ async fn no_review_goes_out_before_the_bridge_has_the_effort_on_record() {
             true
         })
         .await;
-        assert!(matches!(done, Handled::Stuck(_)), "{case} {done:?}");
+        assert_eq!(done, Handled::Done, "{case}");
+        assert_eq!(
+            crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap().on,
+            "fault",
+            "{case}"
+        );
         assert!(asks(&p).is_empty(), "{case}");
         assert!(decisions(&p, "review").is_empty(), "{case}");
         if case == "unwritten" {
@@ -212,9 +217,13 @@ async fn a_reviewer_bound_without_the_effort_gets_a_new_binding() {
             play(&ctx, &bound).await;
         }
         let _answering = p.answer_requests(&unit).await;
-        // This bridge writes nothing, so no review goes out.
+        // This bridge writes nothing, so no review goes out and the task holds as a fault.
         let done = service().handle(&ctx, &m).await;
-        assert!(matches!(done, Handled::Stuck(_)), "{done:?}");
+        assert_eq!(done, Handled::Done);
+        assert_eq!(
+            crate::waiting::wait_of(&ctx, "demo", 12).await.unwrap().on,
+            "fault"
+        );
         let binds = all(&p, "req.bridge.bind");
         assert_eq!(binds[0].body["number"], 2, "{said}");
         assert_eq!(binds[0].body["account"], "codex-b");

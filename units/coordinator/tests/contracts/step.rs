@@ -412,7 +412,11 @@ impl Notes for CutNote {
         if self.0 {
             Inbox.send(hub, seat, note).await?;
         }
-        anyhow::bail!("cut at the note")
+        Err(hgl_ai_kit::HubError::Unreachable {
+            url: "memory".into(),
+            reason: "cut at the note".into(),
+        }
+        .into())
     }
 }
 

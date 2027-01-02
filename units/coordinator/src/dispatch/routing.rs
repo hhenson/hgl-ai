@@ -1249,33 +1249,33 @@ impl Handling<'_> {
         task: &Task,
         trigger: u64,
     ) -> Result<bool> {
-        let routed = async {
-            loop {
+        let step = async {
+            let later = loop {
                 match self.boxed_routed(hub, task, trigger).await {
-                    Ok(ControlFlow::Break(later)) => return Ok(later),
+                    Ok(ControlFlow::Break(later)) => break later,
                     Ok(ControlFlow::Continue(())) => (),
                     Err(e) if e.is::<inputs::Changed>() => self.reading.end(),
                     Err(e) => return Err(e),
                 }
+            };
+            let whole = later.is_none();
+            boxed(|| self.settle_wait(hub, task, trigger)).await?;
+            let changed = crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
+            let synced = self.route_over(hub, task).await?;
+            if changed && !synced {
+                self.sync_wait(hub, task).await?;
             }
+            Ok(whole)
         };
-        let later = match Box::pin(routed).await {
-            Ok(later) => later,
-            // What was asked is saved. The rest of the route follows once the
-            // bind has an outcome.
+        match Box::pin(step).await {
+            Ok(whole) => Ok(whole),
+            // What was asked is saved. A bind or seat fault, or any non-hub
+            // error out of routing, holds this task alone until its next try.
             Err(e) => {
-                self.bind_later(hub, task, trigger, e).await?;
-                return Ok(false);
+                self.route_later(hub, task, trigger, e).await?;
+                Ok(false)
             }
-        };
-        let whole = later.is_none();
-        boxed(|| self.settle_wait(hub, task, trigger)).await?;
-        let changed = crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
-        self.bind_over(hub, task).await?;
-        if changed {
-            self.sync_wait(hub, task).await?;
         }
-        Ok(whole)
     }
 
     /// Look whether a question to the owner holds the task now.
