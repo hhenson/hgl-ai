@@ -610,8 +610,35 @@ async fn failed_checks_snapshot_does_not_fall_back_to_older_artifact() {
         .expect("SSH copy failure on an existing path must not fall back to an older artifact");
     assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
 
-    // 1c. SSH: once genuinely absent, the older landed artifact is chosen.
-    fs::remove_dir(&installed).unwrap();
+    // 1c. SSH: `checks` is a symlink whose target lies inside an unreadable directory
+    // (`EACCES`), or a symlink loop (`ELOOP`). Must fail rather than classify as absent.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = remote.root.join("locked-checks");
+        fs::create_dir(&locked).unwrap();
+        let target = locked.join("hgl-ai-checks");
+        crate::program::executable(&target, &installed_text);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_dir(&installed).unwrap();
+        std::os::unix::fs::symlink(&target, &installed).unwrap();
+        let res = lane.judge(HOME, &ws, main, std::slice::from_ref(&landed));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = res
+            .err()
+            .expect("SSH symlink to unreadable target must not fall back to an older artifact");
+        assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+
+        fs::remove_file(&installed).unwrap();
+        std::os::unix::fs::symlink(&installed, &installed).unwrap();
+        let err = lane
+            .judge(HOME, &ws, main, std::slice::from_ref(&landed))
+            .err()
+            .expect("SSH symlink loop must not fall back to an older artifact");
+        assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+        fs::remove_file(&installed).unwrap();
+    }
+
+    // 1d. SSH: once genuinely absent, the older landed artifact is chosen.
     let (judge, seen) = lane
         .judge(HOME, &ws, main, std::slice::from_ref(&landed))
         .unwrap()

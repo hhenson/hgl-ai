@@ -321,14 +321,16 @@ impl ShellExecutor {
              cp -- {source} {copy}\n\
              rc=$?\n\
              if [ \"$rc\" -ne 0 ]; then\n\
-               if [ \"$rc\" -lt 128 ] && [ ! -e {source} ]; then\n\
+               if [ \"$rc\" -lt 128 ] && [ ! -e {source} ] && [ ! -L {source} ]; then\n\
                  d=$(dirname -- {source})\n\
+                 ok=1\n\
                  while [ ! -e \"$d\" ] && [ \"$d\" != / ] && [ \"$d\" != . ]; do\n\
+                   if [ -L \"$d\" ]; then ok=0; break; fi\n\
                    p=$(dirname -- \"$d\")\n\
                    [ \"$p\" = \"$d\" ] && break\n\
                    d=$p\n\
                  done\n\
-                 if [ -d \"$d\" ] && [ -x \"$d\" ]; then\n\
+                 if [ \"$ok\" -eq 1 ] && [ -d \"$d\" ] && [ -x \"$d\" ]; then\n\
                    printf '%s\\n' '{ABSENT_MARK}'\n\
                    exit {ABSENT_EXIT}\n\
                  fi\n\
