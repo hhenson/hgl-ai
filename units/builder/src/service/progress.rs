@@ -255,7 +255,7 @@ impl Worker {
         Ok(())
     }
     /// The record `name` of a pending build of this worker, as the hub has it.
-    async fn stated(&self, h: &dyn Hub, name: &str) -> Result<Doc> {
+    pub(super) async fn stated(&self, h: &dyn Hub, name: &str) -> Result<Doc> {
         let now = h.doc_get(name).await?.context("lost build record")?;
         self.check_owner(&now.value)?;
         ensure!(pending(&now.value), "the build has ended");

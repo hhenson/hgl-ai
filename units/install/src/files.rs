@@ -1,4 +1,4 @@
-use crate::refusal::Found;
+use crate::refusal::{Cause, Found, Told};
 use anyhow::{Context, Result};
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use std::ffi::OsStr;
@@ -58,15 +58,10 @@ pub(super) fn read_private(file: File, at: &Path, limit: u64) -> Result<Vec<u8>>
     found.accept("unsafe private file", at)?;
     let bytes = read_bounded(file, limit);
     let bytes = bytes.with_context(|| format!("cannot read {}", at.display()))?;
-    let bytes = bytes.with_context(|| {
-        let at = at.display();
-        format!("unsafe private file {at}: it has more than {limit} bytes")
-    })?;
-    anyhow::ensure!(
-        !bytes.is_empty(),
-        "unsafe private file {}: it is empty",
-        at.display()
-    );
+    let wrong = |wrong: &str, cause| Told::of("unsafe private file", at, wrong, cause);
+    let bytes =
+        bytes.ok_or_else(|| wrong(&format!("it has more than {limit} bytes"), Cause::Large))?;
+    anyhow::ensure!(!bytes.is_empty(), wrong("it is empty", Cause::Empty));
     Ok(bytes)
 }
 

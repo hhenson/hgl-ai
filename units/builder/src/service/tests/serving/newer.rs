@@ -13,7 +13,7 @@ fn other_head() -> String {
 }
 
 /// The hub has [`OLD`], [`OTHER`] and [`NEW`] in this order.
-fn ask(id: &str, head: &str, set: impl FnOnce(&mut Value)) -> Message {
+pub(super) fn ask(id: &str, head: &str, set: impl FnOnce(&mut Value)) -> Message {
     let seq = match id {
         OLD => 1,
         OTHER => 2,
@@ -48,7 +48,7 @@ fn again(id: &str, sender: &str) -> Message {
 
 impl Site {
     /// `tests`: the TEST slots, without which no build of an author starts.
-    async fn of_authors(tests: u32) -> Self {
+    pub(super) async fn of_authors(tests: u32) -> Self {
         let site = Self::with(LINT, |r| r.slots = Some(2)).await;
         site.test_slots(tests);
         site
@@ -60,7 +60,7 @@ impl Site {
     }
 
     /// The record of a build that `m` asks for, which nobody has taken up.
-    async fn row(&self, m: &Message) -> Value {
+    pub(super) async fn row(&self, m: &Message) -> Value {
         let (h, id) = (self.h.as_ref(), m.body["id"].as_str().unwrap());
         let mut r = self.worker.initial(h, id, json!({"request":m.to_json()}));
         self.worker.stamp(h, &mut r).await.unwrap();

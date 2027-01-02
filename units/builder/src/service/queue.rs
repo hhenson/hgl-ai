@@ -1427,7 +1427,7 @@ impl Worker {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
     /// End the build of an author that has waited for a place too long. `false`: it has not.
-    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+    pub(super) async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
         let Some(waited) = self.waited_out(h, &row.doc.value) else {
             return Ok(false);
         };
@@ -1585,8 +1585,11 @@ impl Worker {
                 row.doc.value["starting_unit"] = true.into();
                 self.save(h, row.doc).await?;
             }
+            // Whether the record says more than a queued build's may.
+            let mut stated = fleet;
             if fleet || row.doc.value["landing"].is_u64() {
-                let decision = listed!(self, h, row.doc, cancel, self.unit_turn(h, row.doc));
+                let (decision, waited) = self.listed_unit_turn(h, row.doc, cancel).await?;
+                stated |= waited;
                 row.doc
                     .value
                     .as_object_mut()
@@ -1630,7 +1633,7 @@ impl Worker {
                 }
             }
             if self.starts_none() {
-                if fleet {
+                if stated {
                     self.save(h, row.doc).await?;
                 }
                 return Ok(None);
@@ -1640,7 +1643,7 @@ impl Worker {
             let id = field(&row.doc.value, "id")?;
             if !self.live.take(id).context("cannot hold the build")? {
                 tracing::error!(%id, "another process of this host runs this queued build");
-                if fleet {
+                if stated {
                     self.save(h, row.doc).await?;
                 }
                 return Ok(None);

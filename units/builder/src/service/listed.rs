@@ -22,10 +22,43 @@ impl Unlisted {
     }
 }
 
-/// This builder stops, and the queued build that waited stays for the next one.
+/// The `reason` of a build that waits, for `error`.
+pub(super) fn waits_for(error: &anyhow::Error) -> String {
+    format!("{error}; it is read again")
+}
+
+/// The held copy of every build record.
+#[derive(Default)]
+pub(super) struct Builds {
+    held: tokio::sync::OnceCell<hgl_ai_kit::Held>,
+    /// For each next read, whether the hub gives it incomplete as it does on NATS: the
+    /// scripted hub has no such read.
+    #[cfg(test)]
+    pub(super) incomplete: Mutex<std::collections::VecDeque<bool>>,
+}
+
+impl Builds {
+    pub(super) async fn newest(
+        &self,
+        h: &dyn Hub,
+    ) -> std::result::Result<hgl_ai_kit::HeldDocs, HubError> {
+        let held = self.held.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+        let docs = held.newest().await;
+        #[cfg(test)]
+        if self.incomplete.lock().unwrap().pop_front() == Some(true) {
+            return Err(HubError::Unreachable {
+                url: "nats://hub".into(),
+                reason: "reading $KV.doc_builder.build.>: no read of it was whole".into(),
+            });
+        }
+        docs
+    }
+}
+
+/// The job has no more to do with the build: it has ended, or stays queued for the next builder.
 #[derive(Debug, thiserror::Error)]
-#[error("the build stays queued")]
-pub(super) struct LeftQueued;
+#[error("the build is left")]
+pub(super) struct Left;
 
 /// What the record of a waiting build says on the hub beyond its [`Doc`] here.
 #[derive(Default)]
@@ -34,6 +67,8 @@ pub(super) struct ListWait {
     sent: Option<Value>,
     /// Its write failed, so the hub may have it or not.
     unsure: bool,
+    /// The build has its place already, so its author's wait for one is over.
+    placed: bool,
 }
 
 /// Do the read `$read` of a starting build until the list of builds is there.
@@ -41,10 +76,17 @@ macro_rules! listed {
     ($worker:expr, $h:expr, $doc:expr, $cancel:expr, $read:expr) => {{
         let mut wait = listed::ListWait::default();
         loop {
-            let read = $worker.unless_ended($cancel, $read).await;
-            let read = $worker.listed($h, $doc, $cancel, &mut wait, read);
-            if let Some(got) = read.await? {
-                break got;
+            match $worker.unless_ended($cancel, $read).await {
+                Err(error) if error.is::<listed::Unlisted>() => {
+                    let pause = $worker.wait_for_list($h, $doc, $cancel, &mut wait, error);
+                    pause.await?;
+                }
+                read => {
+                    let got = read?;
+                    let end = $worker.end_list_wait($h, $doc, &mut wait);
+                    $worker.unless_ended($cancel, end).await?;
+                    break got;
+                }
             }
         }
     }};
@@ -66,42 +108,83 @@ impl Worker {
         }
     }
 
-    /// The answer of `read`. `None`: it lacked the list, the pause is over, and it is to be
-    /// done again. The statement is only on the hub: what `d` has unsaved stays as it is.
-    pub(super) async fn listed<T>(
+    /// [`Self::unit_turn`] of the announced build `d`, and whether its record says that it
+    /// waited. The caller's next write clears that: one between the decision and that write
+    /// would make the announcement newer than a peer's that came after the decision, and both
+    /// would start.
+    pub(super) async fn listed_unit_turn(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        cancel: &Cancel,
+    ) -> Result<(landing::UnitTurn, bool)> {
+        let mut wait = ListWait {
+            placed: true,
+            ..Default::default()
+        };
+        loop {
+            match self.unless_ended(cancel, self.unit_turn(h, d)).await {
+                Err(error) if error.is::<Unlisted>() => {
+                    self.wait_for_list(h, d, cancel, &mut wait, error).await?;
+                }
+                turn => return Ok((turn?, wait.sent.is_some())),
+            }
+        }
+    }
+
+    /// A read of the starting build `d` lacked the list, for `error`: say so and wait until it
+    /// is to be done again. The statement is only on the hub: what `d` has unsaved stays as it
+    /// is. Afterwards `d` has the revision of the statement.
+    pub(super) async fn wait_for_list(
         &self,
         h: &dyn Hub,
         d: &mut Doc,
         cancel: &Cancel,
         wait: &mut ListWait,
-        read: Result<T>,
-    ) -> Result<Option<T>> {
-        let error = match read {
-            Err(error) if error.is::<Unlisted>() => error,
-            Err(error) => return Err(error),
-            Ok(got) => {
-                self.unless_ended(cancel, self.end_list_wait(h, d, wait))
-                    .await?;
-                return Ok(Some(got));
-            }
-        };
+        error: anyhow::Error,
+    ) -> Result<()> {
         tracing::warn!(build = %d.name, %error, "a build waits for the list of builds");
         let queued = d.value["status"] == "queued";
+        let (row, placed) = (d.value.clone(), wait.placed);
         let pause = async {
             self.state_list_wait(h, d, wait, &error).await;
             self.result_pause(h).await;
-            anyhow::Ok(())
+            while let Err(error) = self.settle_list_wait(h, d, wait).await {
+                if !is_away(&error) {
+                    return Err(error);
+                }
+                self.result_pause(h).await;
+            }
+            Ok(())
         };
-        let left = async {
+        let stops = async {
             match queued {
                 true => self.none_starts().await,
                 false => std::future::pending().await,
             }
         };
+        let waited_out = async {
+            match queued && !placed {
+                true => self.waits_out(h, &row).await,
+                false => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
-            () = left => {}
-            paused = self.unless_ended(cancel, pause) => return paused.map(|()| None),
+            () = stops => {}
+            () = waited_out => {
+                let id = field(&row, "id")?;
+                let name = key(id);
+                let mut doc = self.insist(h, id, || self.stated(h, &name)).await?;
+                // The setting can have changed since. Then the build is looked at again.
+                let ended = self.end_without_place(h, &mut Row::of(&mut doc)).await?;
+                if !ended {
+                    (d.revision, wait.unsure) = (doc.revision, false);
+                    return Ok(());
+                }
+                return Err(Left.into());
+            }
+            paused = self.unless_ended(cancel, pause) => return paused,
         }
         // No peer may wait for a start that does not come.
         let announced = d.value.as_object_mut().unwrap().remove("starting_unit");
@@ -110,7 +193,7 @@ impl Worker {
         {
             tracing::warn!(build = %d.name, %error, "the next builder clears what it waited for");
         }
-        Err(LeftQueued.into())
+        Err(Left.into())
     }
 
     /// Nothing acts on the statement, so a failed write ends no build.
@@ -132,7 +215,7 @@ impl Worker {
         if shown["status"] == "running" {
             deadline::progress(h, &mut shown, "read: list of builds");
         }
-        shown["reason"] = format!("{error}; it is read again").into();
+        shown["reason"] = waits_for(error).into();
         // Before the write: this can be dropped while the hub has not answered.
         (wait.sent, wait.unsure) = (Some(shown.clone()), true);
         match h.doc_update(&d.name, shown, d.revision).await {
@@ -142,7 +225,7 @@ impl Worker {
             }
             Err(error) => {
                 if matches!(error, HubError::Conflict { .. }) {
-                    *wait = ListWait::default();
+                    (wait.sent, wait.unsure) = (None, false);
                 }
                 tracing::warn!(build = %d.name, %error, "could not state what a build waits for");
             }
@@ -154,8 +237,12 @@ impl Worker {
     async fn settle_list_wait(&self, h: &dyn Hub, d: &mut Doc, wait: &mut ListWait) -> Result<()> {
         if wait.unsure {
             let now = h.doc_get(&d.name).await?.context("lost build record")?;
-            if Some(&now.value) == wait.sent.as_ref() || now.value == d.value {
+            if Some(&now.value) == wait.sent.as_ref() {
                 d.revision = now.revision;
+            } else if now.value == d.value {
+                // The hub did not get it, so the next try states it again.
+                d.revision = now.revision;
+                wait.sent = None;
             }
             wait.unsure = false;
         }
@@ -166,12 +253,17 @@ impl Worker {
         self.settle_list_wait(h, d, wait).await?;
         (wait.sent, wait.unsure) = (Some(d.value.clone()), true);
         self.save(h, d).await?;
-        *wait = ListWait::default();
+        (wait.sent, wait.unsure) = (None, false);
         Ok(())
     }
 
     /// The build goes on, and its next write needs the revision: so this one is made sure.
-    async fn end_list_wait(&self, h: &dyn Hub, d: &mut Doc, wait: &mut ListWait) -> Result<()> {
+    pub(super) async fn end_list_wait(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        wait: &mut ListWait,
+    ) -> Result<()> {
         while wait.sent.is_some() {
             match self.clear_list_wait(h, d, wait).await {
                 Err(error) if is_away(&error) => {

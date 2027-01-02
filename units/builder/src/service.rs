@@ -309,7 +309,7 @@ pub struct Worker {
     missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
     verifying: Arc<Mutex<HashMap<String, fixed::Verification>>>,
-    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    history: Arc<listed::Builds>,
     placement_faults: Arc<Mutex<BTreeMap<&'static str, String>>>,
     retirements: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     tester_runs: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -453,15 +453,11 @@ impl Worker {
     /// and one that cannot go on in the same bucket, reads them all in one stream. A change
     /// copies the map while a caller still has the last one.
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
-        let read = async {
-            let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
-            held.newest().await
-        };
-        read.await
-            .map_err(|error| match listed::Unlisted::of(&error) {
-                Some(unlisted) => anyhow::Error::new(error).context(unlisted),
-                None => error.into(),
-            })
+        let read = self.history.newest(h).await;
+        read.map_err(|error| match listed::Unlisted::of(&error) {
+            Some(unlisted) => anyhow::Error::new(error).context(unlisted),
+            None => error.into(),
+        })
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
         self.admin = admin;

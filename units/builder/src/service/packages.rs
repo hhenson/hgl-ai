@@ -86,18 +86,21 @@ impl Worker {
         r: &Value,
         mut job: Prepared,
         cancel: &Cancel,
-        told: &tokio::sync::mpsc::UnboundedSender<String>,
+        told: &tokio::sync::mpsc::UnboundedSender<Part>,
     ) -> Result<Prepared> {
         const PART: &str = "prepare: packages of the release";
         let history = loop {
-            let _ = told.send(PART.into());
+            let _ = told.send(Part::new(PART));
             let read = async {
                 self.refresh_inputs(h, r).await?;
                 self.history(h).await
             };
             match self.unless_ended(cancel, read).await {
                 Err(error) if error.is::<listed::Unlisted>() => {
-                    let _ = told.send(format!("{PART}: {error}; it is read again"));
+                    let _ = told.send(Part {
+                        phase: PART.into(),
+                        waits_for: Some(listed::waits_for(&error)),
+                    });
                     let pause = async {
                         self.result_pause(h).await;
                         Ok(())

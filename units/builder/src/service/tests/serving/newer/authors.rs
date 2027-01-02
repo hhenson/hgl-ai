@@ -99,6 +99,29 @@ impl Site {
     }
 }
 
+/// hgl-ai#8747
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_list_of_builds_counts_as_one_for_a_place() {
+    let mut site = Site::answering(WAIT).await;
+    site.queued(&ask(OLD, HEAD, |_| {})).await;
+    site.unlist(0, 1000);
+    let (worker, h) = (site.worker.clone(), site.h.clone());
+    worker.start_queued(site.h.clone(), OLD).await.unwrap();
+    site.waits(OLD, "its list of builds could not be read whole")
+        .await;
+    site.pauses().await;
+    site.clock.advance(minutes(20));
+    tokio::select! {
+        () = worker.drained() => {}
+        () = site.pauses() => panic!("it waits for the list past its limit"),
+    }
+    let row = get(h.as_ref(), OLD).await.unwrap().value;
+    let reason = no_place("host-a", WAIT);
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], reason, "{row}");
+    site.check_note(OLD, &reason);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_build_without_a_place_ends_with_an_answer() {
     for drained in [false, true] {

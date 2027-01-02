@@ -243,7 +243,7 @@ impl Login {
             self.root.symlink_metadata().is_ok(),
             "no single-user stack is here yet: run install prepare --single-user"
         );
-        let host = Host::open_with(self.root.clone(), true, lock_as)?;
+        let host = Host::open_with(self.root.clone(), true, lock_as, mac::Queues::Checked)?;
         ensure!(
             host.role == Role::Single,
             "{} is no single-user stack",

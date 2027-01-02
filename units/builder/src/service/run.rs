@@ -201,11 +201,23 @@ impl Worker {
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
         // The program's health is a process: the build's end has to stop it too.
         let checks = self.blocking(self.writing(r)?, move || {
-            let installed = lane.installed_checks(&repo)?;
-            anyhow::Ok(lane.checks_choice(installed.as_ref(), &landed))
+            let installed = match lane.installed_checks(&repo) {
+                Ok(installed) => installed,
+                Err(error)
+                    if !crate::exec::build_stop().stop.is_cancelled() && !landed.is_empty() =>
+                {
+                    tracing::warn!(%repo, %error, "bypassing ready reuse: installed checks unavailable");
+                    return anyhow::Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            anyhow::Ok(Some(lane.checks_choice(installed.as_ref(), &landed)))
         });
+        let Some(checks) = checks.await?? else {
+            return Ok(None);
+        };
         let base = field(r, "base")?;
-        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
+        let Some(k) = self.lane.ready_key(b, base, &checks) else {
             return Ok(None);
         };
         let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
@@ -260,7 +272,7 @@ impl Worker {
         loop {
             match self.run_queued(h.clone(), id, cancel, asked).await {
                 Err(error) if error.is::<QueuedAgain>() => deadline::queued(),
-                Err(error) if error.is::<listed::LeftQueued>() => return Ok(()),
+                Err(error) if error.is::<listed::Left>() => return Ok(()),
                 result => return result,
             }
         }
@@ -403,7 +415,9 @@ impl Worker {
             return Ok(Some(reason));
         }
         if let Some(by) = self.superseded(h, r).await? {
-            return Ok(Some(superseded::reason(&by)));
+            let reason = superseded::reason(&by);
+            r["superseded_by"] = by.into();
+            return Ok(Some(reason));
         }
         if r["status"] == "queued"
             && let Some(by) = self.replaced_landing(h, r).await?
@@ -930,11 +944,20 @@ impl Worker {
                     while let Ok(next) = parts.try_recv() {
                         part = next;
                     }
-                    self.state(h, &mut row, |r| deadline::progress(h, r, &part)).await;
+                    self.state(h, &mut row, |r| {
+                        deadline::progress(h, r, &part.phase);
+                        match part.waits_for {
+                            Some(reason) => r["reason"] = reason.into(),
+                            None => drop(r.as_object_mut().unwrap().remove("reason")),
+                        }
+                    })
+                    .await;
                 }
             }
         };
         self.settle_done(h, id, &mut row).await?;
+        // The last part may not have been stated. The next write clears this.
+        row.doc.value.as_object_mut().unwrap().remove("reason");
         Ok(prepared)
     }
 
@@ -956,7 +979,7 @@ impl Worker {
         r: &Value,
         landed: &[crate::lane::Landed],
         cancel: &Cancel,
-        told: tokio::sync::mpsc::UnboundedSender<String>,
+        told: tokio::sync::mpsc::UnboundedSender<Part>,
     ) -> Result<Prepared> {
         let reader = self
             .reserved
@@ -971,7 +994,7 @@ impl Worker {
         let tell = told.clone();
         let job = self
             .blocking(writing, move || {
-                let told = |part: &str| drop(tell.send(part.into()));
+                let told = |part: &str| drop(tell.send(Part::new(part)));
                 lane.prepare_as(&input, &landed, &stop, reader, &told)
             })
             .await??;
@@ -1057,6 +1080,23 @@ pub(super) async fn cancelled(cancel: &Cancel) {
     let wake = stop.clone();
     let _hook = cancel.hook(move || wake.notify_one());
     stop.notified().await;
+}
+
+/// A part of the preparation that begins.
+#[derive(Debug, PartialEq)]
+pub(super) struct Part {
+    pub(super) phase: String,
+    /// What keeps it from going on.
+    pub(super) waits_for: Option<String>,
+}
+
+impl Part {
+    pub(super) fn new(phase: &str) -> Self {
+        Self {
+            phase: phase.into(),
+            waits_for: None,
+        }
+    }
 }
 
 /// How a build stands to the others of its fingerprint.

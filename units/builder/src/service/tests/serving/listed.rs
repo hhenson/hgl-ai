@@ -1,16 +1,22 @@
-//! hgl-ai#8747: a start whose list of builds cannot be read waits for it. Each cut fails one
-//! read of the held copy, as the hub's incomplete list does, and not the making of the copy.
+//! hgl-ai#8747: a start whose list of builds cannot be read waits for it. Each fault is of one
+//! read of the held copy, and not of the making of the copy.
 use super::*;
+use crate::service::landing::UnitTurn;
 
 const LINT: &str = "[[step]]\nname='lint'\nrun='true'\n";
 const LIST: &str = "newest:doc.builder.build.";
 
 impl Site {
-    /// The next `n` reads of the list fail.
-    fn unlist(&self, n: usize) {
-        for _ in 0..n {
-            self.memory.cut(LIST, 0);
-        }
+    /// After `whole` more reads of the list the next `n` are incomplete, as NATS gives them.
+    pub(super) fn unlist(&self, whole: usize, n: usize) {
+        let mut reads = self.worker.history.incomplete.lock().unwrap();
+        reads.extend(std::iter::repeat_n(false, whole));
+        reads.extend(std::iter::repeat_n(true, n));
+    }
+
+    /// The next pause before another read or write has begun.
+    pub(super) async fn pauses(&mut self) {
+        while self.armed.recv().await.unwrap() != retry() {}
     }
 
     /// The record once it says that the build waits for the list.
@@ -26,17 +32,27 @@ impl Site {
     }
 }
 
+fn retry() -> chrono::Duration {
+    chrono::Duration::from_std(crate::waits::Waits::default().result_retry).unwrap()
+}
+
+const INCOMPLETE: &str =
+    "the hub answered, but its list of builds could not be read whole; it is read again";
+
 fn says_wait(row: &Value) -> bool {
     let reason = row["reason"].as_str().unwrap_or_default();
-    reason.contains("the list of builds could not be read") && reason.ends_with("it is read again")
+    reason == INCOMPLETE
+        || reason.starts_with("the list of builds could not be read: ")
+            && reason.ends_with("; it is read again")
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_build_says_that_it_waits_for_the_list_and_then_runs() {
     let mut site = Site::new(LINT).await;
-    site.unlist(3);
+    site.unlist(0, 3);
     site.submit(FIRST).await;
     let row = site.waits_for_list(FIRST).await;
+    assert_eq!(row["reason"], INCOMPLETE);
     assert_eq!(row["status"], "running", "{row}");
     assert_eq!(row["phase"], "read: list of builds", "{row}");
     assert!(site.script.tree.lock().unwrap().makes.is_empty());
@@ -50,7 +66,7 @@ async fn a_build_says_that_it_waits_for_the_list_and_then_runs() {
 /// The build passes whichever of its reads finds no list.
 async fn passes_without_any_read(site: impl AsyncFn() -> Site, ask: impl Fn(&Site) -> Value) {
     let mut waited = 0;
-    for after in 0..8 {
+    for (after, incomplete) in (0..8).flat_map(|n| [(n, false), (n, true)]) {
         let mut site = site().await;
         let wait = Arc::new(Mutex::new(false));
         let seen = wait.clone();
@@ -58,7 +74,10 @@ async fn passes_without_any_read(site: impl AsyncFn() -> Site, ask: impl Fn(&Sit
             *seen.lock().unwrap() |= says_wait(value);
             Fault::No
         });
-        site.memory.cut(LIST, after);
+        match incomplete {
+            true => site.unlist(after, 1),
+            false => site.memory.cut(LIST, after),
+        }
         let ask = ask(&site);
         site.worker.submit(h, ask).await.unwrap();
         let row = site.ended_after_tries(FIRST).await;
@@ -126,30 +145,36 @@ async fn a_release_waits_for_the_list_of_its_packages() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    site.unlist(1);
+    site.unlist(0, 1);
     let (told, mut parts) = tokio::sync::mpsc::unbounded_channel();
     let cancel = Cancel::default();
-    let prepared = worker.prepare_packages(site.h.as_ref(), &input, job, &cancel, &told);
-    let retry = crate::waits::Waits::default().result_retry;
-    let retry = chrono::Duration::from_std(retry).unwrap();
-    let due = async {
-        while site.armed.recv().await.unwrap() != retry {}
-        site.clock.advance(retry);
+    let h = site.h.clone();
+    let prepared = worker.prepare_packages(h.as_ref(), &input, job, &cancel, &told);
+    tokio::pin!(prepared);
+    tokio::select! {
+        biased;
+        ended = &mut prepared => panic!("ended before it waited: {:?}", ended.err()),
+        () = site.pauses() => site.clock.advance(retry()),
+    }
+    let error = tokio::select! {
+        biased;
+        ended = &mut prepared => ended.err().expect("no release list"),
+        () = site.pauses() => panic!("the list is whole now"),
     };
-    let (prepared, ()) = tokio::join!(prepared, due);
     // The scripted checkout has no list of a release, which is read after the builds.
-    let error = prepared.err().expect("no release list");
     assert!(!error.is::<crate::service::listed::Unlisted>(), "{error}");
     let part = "prepare: packages of the release";
-    assert_eq!(parts.try_recv().unwrap(), part);
+    assert_eq!(parts.try_recv().unwrap(), Part::new(part));
     let waits = parts.try_recv().unwrap();
-    assert!(waits.starts_with(part) && waits.ends_with("it is read again"));
-    assert_eq!(parts.try_recv().unwrap(), part);
+    assert_eq!(waits.phase, part);
+    assert_eq!(waits.waits_for.as_deref(), Some(INCOMPLETE));
+    assert_eq!(parts.try_recv().unwrap(), Part::new(part));
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_answer_to_the_statement_does_not_end_the_build() {
-    for clearing in [false, true] {
+async fn a_failed_write_of_the_statement_does_not_end_the_build() {
+    let cases = [Fault::Lost, Fault::Away].map(|fault| [(false, fault), (true, fault)]);
+    for (clearing, fault) in cases.into_iter().flatten() {
         let mut site = Site::new(LINT).await;
         let (waited, lost) = (Mutex::new(false), Mutex::new(false));
         let h = Faulty::picked(&site.h, move |call, name, value| {
@@ -163,11 +188,11 @@ async fn a_lost_answer_to_the_statement_does_not_end_the_build() {
             };
             *waited.lock().unwrap() |= waiting;
             match due && !std::mem::replace(&mut *lost.lock().unwrap(), due) {
-                true => Fault::Lost,
+                true => fault,
                 false => Fault::No,
             }
         });
-        site.unlist(2);
+        site.unlist(0, 2);
         site.worker.submit(h, site.ask(FIRST)).await.unwrap();
         let row = site.ended_after_tries(FIRST).await;
         assert_eq!(row["status"], "pass", "{clearing}: {row}");
@@ -175,20 +200,94 @@ async fn a_lost_answer_to_the_statement_does_not_end_the_build() {
     }
 }
 
+/// Also where the end itself finds no list, which could name a build that replaces this one.
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_wait_and_frees_the_place() {
-    let site = Site::new(LINT).await;
-    site.unlist(1);
-    site.submit(FIRST).await;
-    site.waits_for_list(FIRST).await;
-    // The clock stands still, so no try comes.
-    let (row, _) = site.worker.stop(site.h.as_ref(), FIRST).await.unwrap();
-    assert_eq!(row.value["status"], "not-run", "{}", row.value);
-    assert_eq!(row.value["not_run_cause"], "ended", "{}", row.value);
-    site.worker.drained().await;
-    site.submit(SECOND).await;
-    let next = site.ended(SECOND).await;
-    assert_eq!(next["status"], "pass", "{next}");
+    for (purpose, by) in [
+        ("ready", None),
+        ("iterate", None),
+        ("iterate", Some(THIRD)),
+        ("artifact", None),
+        ("artifact", Some(THIRD)),
+    ] {
+        let mut site = match purpose {
+            "iterate" => Site::of_authors(1).await,
+            "artifact" => Site::of_landings().await,
+            _ => Site::new(LINT).await,
+        };
+        let ask = match purpose {
+            "iterate" => site.row(&newer::ask(FIRST, HEAD, |_| {})).await,
+            "artifact" => site.packaging(FIRST, 1),
+            _ => site.ask(FIRST),
+        };
+        site.h.doc_create(&key(FIRST), ask).await.unwrap();
+        site.unlist(0, 1000);
+        let (worker, h) = (site.worker.clone(), site.h.clone());
+        worker.start_queued(h.clone(), FIRST).await.unwrap();
+        site.waits_for_list(FIRST).await;
+        site.pauses().await;
+        if let Some(by) = by {
+            let cancel = worker.active.lock().unwrap()[FIRST].clone();
+            cancel.cancel_for(by);
+        }
+        let (row, _) = tokio::select! {
+            ended = worker.stop(h.as_ref(), FIRST) => ended.unwrap(),
+            () = site.pauses() => panic!("{purpose}: the stop waits for the list"),
+        };
+        let row = row.value;
+        assert_eq!(row["status"], "not-run", "{purpose}: {row}");
+        // A newer landing is told by its reason alone.
+        let cause = (purpose != "artifact" || by.is_none()).then_some("ended");
+        assert_eq!(row["not_run_cause"].as_str(), cause, "{purpose}: {row}");
+        assert_eq!(row["superseded_by"].as_str(), by, "{purpose}: {row}");
+        worker.drained().await;
+        worker.history.incomplete.lock().unwrap().clear();
+        if purpose == "ready" {
+            site.submit(SECOND).await;
+            let next = site.ended(SECOND).await;
+            assert_eq!(next["status"], "pass", "{next}");
+        }
+    }
+}
+
+/// A peer that announces itself after this build has decided sees it ahead, or running.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_wait_does_not_put_the_announcement_behind_a_peers() {
+    let mut site = Site::of_landings().await;
+    let name = key(FIRST);
+    site.h
+        .doc_create(&name, site.packaging(FIRST, 1))
+        .await
+        .unwrap();
+    // The first read is for a newer landing in the queue.
+    site.unlist(1, 1);
+    let (worker, h) = (site.worker.clone(), site.h.clone());
+    worker.start_queued(h.clone(), FIRST).await.unwrap();
+    let row = site.waits_for_list(FIRST).await;
+    assert_eq!(row["starting_unit"], true, "{row}");
+    site.pauses().await;
+    let decided = site.memory.gate(&format!("put:{name}"));
+    site.clock.advance(retry());
+    decided.reached().await;
+
+    let mut peer = site.packaging(SECOND, 1);
+    peer["host"] = "host-b".into();
+    peer["starting_unit"] = true.into();
+    h.doc_create(&key(SECOND), peer).await.unwrap();
+    let peer = get(h.as_ref(), SECOND).await.unwrap();
+    let mut rows = h.doc_watch(&name).await.unwrap();
+    rows.next().await.unwrap().unwrap();
+    // Any write after the one that is held waits for the peer's look.
+    let later = site.memory.gate(&format!("put:{name}"));
+    decided.open();
+    let row = rows.next().await.unwrap().unwrap().value;
+    let turn = worker.unit_turn(h.as_ref(), &peer).await.unwrap();
+    assert!(matches!(turn, UnitTurn::Wait(id) if id == FIRST), "{row}");
+    later.open();
+    h.doc_delete(&key(SECOND), peer.revision).await.unwrap();
+    let row = site.ended_after_tries(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(row["reason"].is_null(), "{row}");
 }
 
 /// The next builder takes it from the queue.
@@ -197,7 +296,7 @@ async fn a_queued_build_that_waits_stays_queued_when_the_builder_stops() {
     let site = Site::new(LINT).await;
     let ask = site.packaging(FIRST, 1);
     site.h.doc_create(&key(FIRST), ask).await.unwrap();
-    site.unlist(1);
+    site.unlist(0, 1);
     site.worker
         .start_queued(site.h.clone(), FIRST)
         .await
@@ -218,13 +317,18 @@ async fn a_build_that_cannot_run_here_does_not_wait_for_the_list() {
     other["asked"]["request"]["body"]["host"] = "host-b".into();
     let mut unmatched = site.ask(SECOND);
     unmatched["for"] = THIRD.into();
-    site.unlist(1);
+    site.unlist(0, 1);
     for (id, ask) in [(FIRST, other), (SECOND, unmatched)] {
         site.worker.submit(site.h.clone(), ask).await.unwrap();
-        // No try is due: the clock stands still.
-        let row = site.ended(id).await;
+        let mut rows = site.h.doc_watch(&key(id)).await.unwrap();
+        let row = loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            assert!(!says_wait(&row), "{row}");
+            if !pending(&row) {
+                break row;
+            }
+        };
         assert_eq!(row["status"], "not-run", "{row}");
-        assert!(!says_wait(&row), "{row}");
         site.worker.drained().await;
     }
 }

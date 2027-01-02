@@ -184,10 +184,8 @@ impl Worker {
             let cancel = self.active.lock().unwrap().get(id).cloned();
             if let Some(cancel) = cancel {
                 tracing::info!(%id, %by, "a newer build replaces this one");
-                match landed {
-                    true => cancel.cancel_for(&by),
-                    false => cancel.cancel(),
-                }
+                // Its end can come while the list of builds cannot be read again.
+                cancel.cancel_for(&by);
             } else if self.held_beside(id) && !self.end_asked(h, id).await? {
                 self.ask_end(h, id, landed.then_some(by.as_str())).await?;
             }
