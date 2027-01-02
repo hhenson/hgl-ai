@@ -556,6 +556,85 @@ async fn a_read_alert_that_had_no_controller_is_told_once_there_is_one() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// The designer's turn on this request fails.
+fn failed(note: &Message, seq: u64) -> Message {
+    let mut end = ended(note, seq);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    end
+}
+
+#[tokio::test]
+async fn the_end_of_a_hold_repeats_only_the_reason_that_stands() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &failed(&note, 41)).await;
+    let drop_designer = async || {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let seats = r["seat"].as_array_mut().unwrap();
+            seats.retain(|s| s["role"] != "designer");
+        })
+        .await;
+    };
+    drop_designer().await;
+    give(&ctx, &changed(42)).await;
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].contains("turn ended failed"), "{shown:?}");
+    assert!(shown[1].contains("no single designer"), "{shown:?}");
+
+    hold_label(&p, &ctx, 43, true).await;
+    seat_designer(&p).await;
+    give(&ctx, &changed(44)).await;
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+    hold_label(&p, &ctx, 45, false).await;
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert!(shown[2].contains("turn ended failed"), "{shown:?}");
+
+    // Both are known now, whichever the rules give.
+    drop_designer().await;
+    give(&ctx, &changed(46)).await;
+    seat_designer(&p).await;
+    give(&ctx, &changed(47)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 3);
+    assert_eq!(all(&p, "note.escalate").len(), 3);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_read_alert_that_is_out_without_its_checkpoint_goes_to_no_other_controller() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &failed(&note, 41)).await;
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+    // The coordinator stopped between the note and the save.
+    row::edit(&p, |row| {
+        row["routing"]["review"]["sent"] = json!(false);
+        let routing = row["routing"].as_object_mut().unwrap();
+        routing.remove("read_alerts").unwrap();
+    })
+    .await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        change_controllers(r, "renamed")
+    })
+    .await;
+    for seq in [42, 43] {
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(reasons(&p, "contract-read").len(), 1);
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+    }
+    assert_eq!(row::saved(&ctx).await["routing"]["review"]["sent"], true);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 #[tokio::test]
 async fn hold_release_supersedes_an_escalation_whose_note_was_pending() {
     let (mut p, unit, ctx, m) = contract(14).await;

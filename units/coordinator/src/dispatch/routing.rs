@@ -1266,6 +1266,17 @@ impl Handling<'_> {
         if j.row.routing.retire_review_retry() || recovered {
             rev = j.save(hub, Some(rev)).await?;
         }
+        // So is an alert, before another controller can take its place.
+        if let Some(order) = j.row.routing.unsent_read_alert()
+            && let Some(to) = &order.intent.recipient
+            && published(hub, &order.decision(task), None).await?.is_some()
+            && let Some(note) = order.note(task, self.notes.as_ref())
+            && published(hub, &note, Some(to)).await?.is_some()
+        {
+            order.sent = true;
+            j.row.routing.keep_read_alert();
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if let Some(order) = &mut j.row.routing.signoff
             && !order.sent
             && order.intent.action == "signoff"
@@ -2031,7 +2042,7 @@ impl Handling<'_> {
                     } else {
                         visit.as_ref().is_some_and(|v| v.holds(o.visit()))
                     }) && (unrun_alert || !(unread || reviewing && early))
-                        && !(i.refuses_read() && j.row.routing.read_alerts.renew)
+                        && !j.row.routing.renews(i)
                         && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
@@ -2194,8 +2205,8 @@ impl Handling<'_> {
                 {
                     j.row.routing.last_review = Some(Box::new(previous));
                 }
-                if next.as_ref().is_some_and(|o| o.intent.refuses_read()) {
-                    j.row.routing.read_alerts.renew = false;
+                if let Some(order) = &next {
+                    j.row.routing.ordered(&order.intent);
                 }
                 j.row.routing.set_slot(slot, next.clone());
                 let Some(order) = next else {

@@ -107,7 +107,7 @@ pub(super) struct Alerts {
     /// The turn that gives no new alert while the hold lasts.
     before: Option<String>,
     /// A hold has ended, so what still stands is told once more.
-    pub(super) renew: bool,
+    renew: bool,
 }
 
 impl Alerts {
@@ -590,20 +590,37 @@ impl Routing {
         alerts.before = turn
             .filter(|(_, seq)| held && *seq != trigger)
             .map(|(id, _)| id.to_owned());
-        if !held {
-            alerts.told.clear();
-            alerts.renew = true;
-        }
+        alerts.renew |= !held;
         true
+    }
+
+    /// Whether the end of a hold has this refusal told once more.
+    pub(super) fn renews(&self, want: &Intent) -> bool {
+        self.read_alerts.renew && want.refuses_read()
+    }
+
+    /// An order for this refusal takes the slot. Until it is sent nobody was
+    /// told by it. What was told of the turn's other reasons stays.
+    pub(super) fn ordered(&mut self, intent: &Intent) {
+        if intent.refuses_read() {
+            let refusal = Refusal::of(intent);
+            self.read_alerts.told.retain(|old| *old != refusal);
+            self.read_alerts.renew = false;
+        }
+    }
+
+    /// An alert whose note may be out with no checkpoint of it.
+    pub(super) fn unsent_read_alert(&mut self) -> Option<&mut Order> {
+        let order = self.review.as_mut();
+        order.filter(|o| !o.sent && o.intent.refuses_read())
     }
 
     /// Put the sent alert of the review's slot on record. True if it was not there.
     pub(super) fn keep_read_alert(&mut self) -> bool {
         let order = self.review.as_ref();
         // Without a controller nobody was told.
-        let Some(order) = order
-            .filter(|o| o.sent && o.intent.refuses_read() && o.intent.recipient.is_some())
-            .filter(|_| !self.read_alerts.renew)
+        let Some(order) =
+            order.filter(|o| o.sent && o.intent.refuses_read() && o.intent.recipient.is_some())
         else {
             return false;
         };
@@ -634,7 +651,7 @@ impl Routing {
     pub(super) fn mutes(&self, want: &Intent) -> bool {
         let alerts = &self.read_alerts;
         let kept_back = alerts.held && (want.cause.is_none() || want.cause == alerts.before);
-        kept_back || alerts.told.contains(&Refusal::of(want))
+        kept_back || (!alerts.renew && alerts.told.contains(&Refusal::of(want)))
     }
 
     /// Whether the order in the review's slot stays while a refusal is muted.
