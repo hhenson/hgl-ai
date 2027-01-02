@@ -3,7 +3,8 @@
 //! gains none; an example is never changed; an addition has an example; a major version's
 //! files go only when no `unit.toml` names it, and a file that a remaining schema
 //! references, also through a link, stays; an existing `Level:` declaration is kept and a
-//! new task- or worker-state contract names its level. Without a base only the files are
+//! new task- or worker-state contract names its level; a new schema, or a new reference in an
+//! old one, refers to no other version of its own id. Without a base only the files are
 //! judged: every JSON file under
 //! `contracts/` parses, each schema has an `ok` and a `bad` example, an open list is written
 //! as one with an `ok` example of an unknown value, and any top-level `Level:` declaration
@@ -33,6 +34,7 @@ use crate::{
     options::Options,
     schema,
     source::{Input, Source, checkout_path, git_bytes, nul_byte_fields},
+    versions::{self, Manifests},
 };
 
 const DIR: &str = "contracts/";
@@ -418,33 +420,6 @@ pub fn lost_new_kept<'a>(
     groups
 }
 
-/// The ids that the `unit.toml` files of the head name, in `provides` or `consumes`.
-fn named_ids(head: &dyn Source) -> Result<BTreeSet<String>> {
-    let mut ids = BTreeSet::new();
-    for path in head.paths()? {
-        let is_unit = path
-            .strip_prefix("units/")
-            .and_then(|p| p.strip_suffix("/unit.toml"))
-            .is_some_and(|name| !name.contains('/'));
-        if !is_unit {
-            continue;
-        }
-        let Some(text) = head.read(&path)? else {
-            continue;
-        };
-        // A unit.toml that does not parse is the units rules' to report.
-        let Ok(doc) = text.parse::<toml::Table>() else {
-            continue;
-        };
-        for key in ["provides", "consumes"] {
-            if let Some(list) = doc.get(key).and_then(toml::Value::as_array) {
-                ids.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-            }
-        }
-    }
-    Ok(ids)
-}
-
 /// The file checks of `ci v3-contracts`, and with a base the comparison.
 pub fn check(input: &Input) -> Result<Report> {
     let diff = if input.base.is_some() {
@@ -539,7 +514,8 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         base_paths.iter().map(String::as_str),
         head_paths.iter().map(String::as_str),
     );
-    let named = named_ids(head)?;
+    let manifests = Manifests::read(head)?;
+    let named = manifests.ids();
     // Files that are gone: an example of a contract that stays is a changed example; a
     // contract that is gone, with its files, is a major version that went.
     for path in &lost {
@@ -658,6 +634,21 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
             format!("references removed file {target}"),
         ));
     }
+    // A reference to another version of the schema's own id, unless the base has it.
+    for (&path, schema) in &head_schemas {
+        let old = before.get(path);
+        if was.contains(path) && (!touched.contains(path) || old == Some(schema)) {
+            continue;
+        }
+        let kept = old.map(|old| own_versions(path, old)).unwrap_or_default();
+        for other in own_versions(path, schema).difference(&kept) {
+            report.push(Finding::new(
+                "own-version",
+                path,
+                format!("refers to {other}, another version of its own id: a version stands alone"),
+            ));
+        }
+    }
     for path in &added {
         if !classify(path).is_some_and(|(_, kind)| kind == "schema") {
             continue;
@@ -733,6 +724,29 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// The other versions of its own id that the schema at `path` refers to.
+fn own_versions(path: &str, schema: &Value) -> BTreeSet<String> {
+    let id = |path: &str| -> Option<String> {
+        let file = path.rsplit('/').next()?;
+        Some(file.strip_suffix(SCHEMA)?.to_owned())
+    };
+    let mut found = BTreeSet::new();
+    let Some(own) = id(path) else {
+        return found;
+    };
+    let Some((family, version)) = versions::split(&own) else {
+        return found;
+    };
+    schema::referenced_files(path, schema, &mut |_, file| {
+        if let Some(other) = id(file)
+            && versions::split(&other).is_some_and(|(f, v)| f == family && v != version)
+        {
+            found.insert(other);
+        }
+    });
+    found
 }
 
 /// The contract family prefix before `.v<digits>.schema.json`, e.g.
@@ -844,6 +858,60 @@ fn changed_schema(
 mod tests {
     use super::*;
     use crate::source::Mem;
+
+    /// hgl-ai#8619: a new version stands alone, and the references of the base stay.
+    #[test]
+    fn a_schema_gains_no_reference_to_another_version_of_its_own_id() {
+        let version = |v: u32, target: &str| {
+            let extra = match target {
+                "" => String::new(),
+                target => format!(r#","old":{{"$ref":"{target}"}}"#),
+            };
+            let id = ID.replace(".v1", &format!(".v{v}"));
+            let mut files = contract(&schema(&extra));
+            for (path, text) in &mut files {
+                *path = path.replace(ID, &id);
+                // The example carries the field, which `no-example` asks of an addition.
+                if path.contains("/ok/") && !target.is_empty() {
+                    *text = r#"{"id":"a","old":{"id":"b"}}"#.into();
+                }
+            }
+            files
+        };
+        let found = |base: &[Vec<(String, String)>], head: &[Vec<(String, String)>]| {
+            let found = found(head.concat(), Some(base.concat()));
+            let own = found.into_iter().filter(|(rule, _)| rule == "own-version");
+            own.map(|(_, file)| file).collect::<Vec<_>>()
+        };
+        let (v1, v2) = (version(1, ""), version(2, ""));
+        let old = "evt.demo.done.v2.schema.json";
+        let third = ID.replace(".v1", ".v3") + SCHEMA;
+        let both = [v1.clone(), v2.clone()];
+        for target in [old, "./evt.demo.done.v2.schema.json#/properties/id"] {
+            let v3 = version(3, target);
+            let head = [v1.clone(), v2.clone(), v3.clone()];
+            assert_eq!(found(&both, &head), [third.as_str()], "{target}");
+            // What the base has stays, also where the schema changes beside it.
+            assert_eq!(found(&head, &head), [""; 0], "{target}");
+            let mut more = head.clone();
+            more[2][0].1 = more[2][0].1.replace(r#""minimum":0"#, r#""minimum":-1"#);
+            assert_ne!(more, head);
+            assert_eq!(found(&head, &more), [""; 0], "{target}");
+            // A schema of the base gains none.
+            let plain = [v1.clone(), v2.clone(), version(3, "")];
+            assert_eq!(found(&plain, &head), [third.as_str()], "{target}");
+            // Replacing non-JSON text (malformed JSON or a non-JSON link target) at base
+            // with a schema that refers to another version of its own id is also refused.
+            let mut malformed = plain;
+            malformed[2][0].1 = "{".into();
+            assert_eq!(found(&malformed, &head), [third.as_str()], "{target}");
+        }
+        // Itself, and another id that only starts alike.
+        for target in ["#/properties/id", "evt.demo.done-late.v2.schema.json"] {
+            let head = [v1.clone(), v2.clone(), version(3, target)];
+            assert_eq!(found(&both, &head), [""; 0], "{target}");
+        }
+    }
 
     #[test]
     fn a_kept_file_that_git_shows_as_a_rename_target_is_still_compared() {
