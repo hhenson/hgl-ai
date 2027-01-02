@@ -86,8 +86,12 @@ pub struct Owed {
 }
 
 /// A field that is there names something: null is not the same as absent.
-fn named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+pub(crate) fn named<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 /// The operator's way past a release test or a check that is itself at fault.

@@ -1331,7 +1331,9 @@ async fn queued_records_say_what_they_wait_for() {
     let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = format!("waits for the checkout of {FIRST} (queue order: ready)");
+    let tree = format!(
+        "waits for the checkout of {FIRST} (queue order: ready) (ahead: ready 1; first by age at 20261218T173500Z)"
+    );
     assert_eq!(says(SECOND).await, (Some(2), tree.clone()));
     // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
@@ -1339,7 +1341,15 @@ async fn queued_records_say_what_they_wait_for() {
     assert!(three.as_mut().now_or_never().is_none());
     assert_eq!(says(THIRD).await, (None, String::new()));
     assert!(two.as_mut().now_or_never().is_none());
-    assert_eq!(says(SECOND).await, (Some(3), tree));
+    assert_eq!(
+        says(SECOND).await,
+        (
+            Some(3),
+            format!(
+                "waits for the checkout of {FIRST} (queue order: ready) (ahead: ready 2; first by age at 20261218T173500Z)"
+            )
+        )
+    );
     ends[0].cancel();
     assert!(one.await.is_err());
     assert!(three.as_mut().now_or_never().is_none());
@@ -1348,7 +1358,13 @@ async fn queued_records_say_what_they_wait_for() {
     assert!(reason.contains("host-a"), "{reason}");
     // The checkout of SECOND is free now, and it asked before THIRD.
     assert!(two.as_mut().now_or_never().is_none());
-    assert_eq!(says(SECOND).await, (Some(1), reason));
+    assert_eq!(
+        says(SECOND).await,
+        (
+            Some(1),
+            "waits for its turn on host-a, which runs one build at a time (queue order: ready) (first by age at 20261218T173500Z)".to_owned()
+        )
+    );
     drop(busy);
     assert!(three.as_mut().now_or_never().is_none());
     drop(two.await.unwrap().unwrap());
@@ -1437,7 +1453,10 @@ async fn a_gate_gets_the_first_free_place() {
         // No build has the checkout yet. THIRD asked later, but gets it first.
         let reason = r["reason"].as_str().unwrap();
         assert_eq!(
-            reason == format!("waits for the checkout of {THIRD} (queue order: iterate)"),
+            reason
+                == format!(
+                    "waits for the checkout of {THIRD} (queue order: iterate) (ahead: gate 2, iterate 1; first by age at 20261218T173500Z)"
+                ),
             i == 0,
             "{reason}"
         );

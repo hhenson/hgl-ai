@@ -1388,7 +1388,12 @@ struct ReviewReceipt {
     model: String,
     verdict: Verdict,
     /// The worst finding. Absent with findings: the coordinator counts it as P1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The contract has no null, so one is refused.
+    #[serde(
+        default,
+        deserialize_with = "crate::job::named",
+        skip_serializing_if = "Option::is_none"
+    )]
     worst: Option<Severity>,
     evidence: String,
     #[serde(default)]
@@ -2488,6 +2493,7 @@ pub(crate) mod tests {
             ("verdict", json!("maybe")),
             ("worst", json!("P4")),
             ("worst", json!("p2")),
+            ("worst", Value::Null),
             ("evidence", json!(" \n")),
             ("receipt_checkout", json!({})),
             ("receipt_identity", json!([])),

@@ -6,11 +6,12 @@ use super::weights::Weights;
 use crate::Step;
 use crate::build::{AdmissionBlock, AdmissionWait, StepStatus, StepSummary};
 use crate::exec::HostError;
-use crate::rank::{self, Order, Place};
+use crate::rank::{self, Order};
 use hgl_ai_kit::admission::{
     LEDGER_PREFIX, Predecessors, StartToken, ledger_path, publish, sidecar, waiter,
 };
 use hgl_ai_kit::clock::{Clock as WallClock, Time};
+use hgl_ai_kit::fleet::Asked;
 use hgl_ai_kit::peaks::{Figures as PeakFigures, Measured as PeakMeasured, Peaks as KitPeaks};
 use hgl_ai_kit::rank::Rank;
 use std::collections::{BTreeMap, VecDeque};
@@ -888,15 +889,18 @@ impl State {
 
     /// The place of a build's steps in the line, as the line of builds gives it. The gates
     /// of a repository count while they run, also between two steps.
-    fn places(&self, now: Option<Time>) -> impl Fn(&str, &Rank, &str) -> Place {
+    fn places(&self, now: Option<Time>) -> impl Fn(&str, &Rank, &str) -> rank::Place {
         let gates: std::collections::BTreeSet<(&str, &str)> = (self.builds.values())
             .filter(|b| self.is_gate(&b.run, &b.rank))
             .map(|b| (b.repo.as_str(), b.run.as_str()))
             .collect();
+        let running: Vec<Asked> = gates
+            .into_iter()
+            .map(|(repo, run)| rank::asked(run, &rank::of("gate"), repo, false))
+            .collect();
         move |run, rank, repo| {
-            let running = gates.iter().filter(|(of, _)| *of == repo).count();
             let joined = self.attached.contains(run);
-            self.order.place(rank, joined, running, now)
+            self.order.place(run, rank, repo, joined, &running, now)
         }
     }
 
@@ -2457,11 +2461,11 @@ impl Client {
         // Whoever can run now goes first. What cannot is passed until the backfill bound, but
         // for a gate, and nothing passes for main. A small request passes what cannot run,
         // and another one as small for one more interval, by the shared byte limit.
-        for (place, _, w) in &line {
+        for (_, _, w) in &line {
             let ahead = w.ask.minimum;
             let gate = !is_gate && state.is_gate(&w.run, &w.rank);
             let fits = w.ask.fits(view, free.bytes, &rules);
-            if (own.main && !place.main)
+            if (rank::is_main(&self.rank) && !rank::is_main(&w.rank))
                 || (gate && !ask.small)
                 || (fits && (gate || !passed || may_pass(ahead)))
             {
