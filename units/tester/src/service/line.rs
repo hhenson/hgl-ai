@@ -4,6 +4,10 @@
 //! line: it needs no place.
 use super::*;
 use crate::{config::Builder, driver::figures};
+use hgl_ai_kit::{
+    contract::Open,
+    fleet::{Asked, Class, Takes},
+};
 
 const PLACE_WAIT: &str = "place_wait";
 
@@ -73,6 +77,8 @@ struct Entry {
     checking_recipe: bool,
     /// A fixed main, which stands behind every gate, Ready and other run.
     last: bool,
+    /// Not known of a run that an earlier tester has. Such a one does not wait.
+    ask: Option<offer::Ask>,
 }
 
 impl Entry {
@@ -136,6 +142,7 @@ impl Line {
             checking_recipe: false,
             // It waits for no place, so it yields to none.
             last: false,
+            ask: None,
         });
         self.held.insert(id.to_owned());
         self.seat_held();
@@ -298,6 +305,64 @@ impl Line {
         self.entries.retain(|e| e.id != id);
         self.held.remove(id);
         self.seat_held();
+    }
+
+    /// What this host offers now. Extra places for short runs are not counted, as in `used`
+    /// of the resource row. Nor is a run listed whose recipe is still read: it waits for more
+    /// than a place.
+    pub(super) fn offer(&self) -> offer::Work {
+        let running = self.running_gates();
+        let mut waiting: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.at == At::Place && !e.checking_recipe)
+            .collect();
+        // Stable, so those alike keep their order in the line.
+        waiting.sort_by_key(|e| Self::priority(e, &running));
+        let all = waiting.len() + self.returned.len();
+        let waiting: Vec<_> = waiting
+            .into_iter()
+            .filter_map(|e| {
+                let ask = e.ask?;
+                // A leader that a gate waits for goes as a gate.
+                let class = if e.gate { Class::Gate } else { ask.class };
+                Some(Asked {
+                    id: e.id.clone(),
+                    class: Open::Known(class),
+                    // No record of a run or a build tells it.
+                    priority: false,
+                    repo: offer::repo(&e.repo),
+                    asked_at: ask.at,
+                })
+            })
+            .take(offer::MOST)
+            .collect();
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        offer::Work {
+            takes: self.takes(),
+            places: self.limits.slots,
+            used: count(self.count(At::Runs)),
+            running_gates: running
+                .iter()
+                .filter_map(|(repo, n)| Some((offer::repo(repo)?, count(*n))))
+                .collect(),
+            waiting_more: count(all - waiting.len()),
+            waiting,
+        }
+    }
+
+    /// Whether a run that comes now can start here once a place is free ([`Line::take`]).
+    fn takes(&self) -> Takes {
+        let why = if self.draining {
+            "drain: the tester is stopping and starts no run"
+        } else if self.fenced {
+            "stopped: a command of an earlier run may still run"
+        } else if self.held_back() {
+            "handover: an earlier tester still runs its tests"
+        } else {
+            return Takes::Yes;
+        };
+        Takes::No { why: why.into() }
     }
 
     /// The position of a run that waits for an ordinary place, from 1, and why.
@@ -483,8 +548,11 @@ impl Worker {
         self.enter_run(id, "", false)
     }
 
+    #[cfg(test)]
     pub(super) fn enter_run(&self, id: &str, repo: &str, gate: bool) -> Turn {
-        self.enter_run_checking(id, repo, gate, false, false)
+        let class = if gate { Class::Gate } else { Class::Other };
+        let at = hgl_ai_kit::Time::UNIX_EPOCH;
+        self.enter_run_checking(id, repo, gate, false, false, offer::Ask { class, at })
     }
 
     pub(super) fn enter_run_checking(
@@ -494,6 +562,7 @@ impl Worker {
         gate: bool,
         checking_recipe: bool,
         last: bool,
+        ask: offer::Ask,
     ) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
@@ -504,6 +573,7 @@ impl Worker {
             usual: Usual::Pending,
             checking_recipe,
             last,
+            ask: Some(ask),
         };
         self.line.send_modify(|line| line.insert(entry));
         Turn {
@@ -794,6 +864,7 @@ fn queue_times_with_and_without_the_task_lock() {
                 usual: Usual::Unknown,
                 checking_recipe: false,
                 last: false,
+                ask: None,
             });
             loop {
                 ends.retain(|_, end| *end > start);
@@ -847,6 +918,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
             usual: Usual::Unknown,
             checking_recipe: false,
             last: false,
+            ask: None,
         });
     }
     assert!(line.take("a"));
@@ -875,6 +947,7 @@ fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
             usual: Usual::Unknown,
             checking_recipe: false,
             last: false,
+            ask: None,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -899,6 +972,7 @@ fn gates_and_promoted_leaders_take_free_places_in_order() {
             usual: Usual::Unknown,
             checking_recipe: false,
             last: false,
+            ask: None,
         });
         if id == "used" {
             assert!(line.take(id));
@@ -931,6 +1005,7 @@ fn promoting_a_running_leader_keeps_its_place() {
             usual: Usual::Unknown,
             checking_recipe: false,
             last: false,
+            ask: None,
         });
         if id == "leader" {
             assert!(line.take(id));
@@ -962,6 +1037,7 @@ fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
             checking_recipe: false,
             last: false,
+            ask: None,
         });
     }
     line
@@ -986,6 +1062,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
             usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
             checking_recipe: false,
             last: false,
+            ask: None,
         });
     }
     for id in ["long-gate", "older", "newer"] {
@@ -1018,6 +1095,7 @@ fn a_gate_in_an_extra_place_counts_toward_its_repository() {
             usual: Usual::Known(60_000),
             checking_recipe: false,
             last: false,
+            ask: None,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -1048,6 +1126,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         usual: Usual::Unknown,
         checking_recipe: false,
         last: false,
+        ask: None,
     });
     assert!(line.take("c"));
     line.draining = true;
@@ -1060,6 +1139,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         usual: Usual::Known(60_000),
         checking_recipe: false,
         last: false,
+        ask: None,
     });
     assert!(!line.take("d"));
 }
@@ -1077,6 +1157,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
             usual: Usual::Pending,
             checking_recipe: false,
             last: false,
+            ask: None,
         });
     }
     // The answer for the second comes first.
@@ -1098,6 +1179,7 @@ fn no_run_passes_one_whose_usual_time_is_looked_up() {
         usual: Usual::Pending,
         checking_recipe: false,
         last: false,
+        ask: None,
     });
     line.leave("gate");
     line.leave("long");
@@ -1122,6 +1204,7 @@ fn a_fixed_main_stands_behind_all_other_runs_and_a_ready_whose_recipe_is_read() 
             usual: Usual::Unknown,
             checking_recipe,
             last: id.ends_with("main"),
+            ask: None,
         });
     }
     assert_eq!(line.of("main", "test-a", 1).unwrap().0, 3);
@@ -1166,6 +1249,7 @@ fn without_a_pool_no_run_starts_beside_a_held_one_whatever_the_places() {
         usual: Usual::Unknown,
         checking_recipe: false,
         last: false,
+        ask: None,
     });
     line.resize(Limits {
         slots: 3,
