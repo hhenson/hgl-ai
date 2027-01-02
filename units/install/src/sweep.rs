@@ -95,7 +95,9 @@ impl Settings {
     }
 
     fn read(managed: &Managed, base: &Path) -> Result<Self> {
-        Self::of(managed.read(&base.join("nats").join(FILE))?.as_deref())
+        let settings = Self::of(managed.read(&base.join("nats").join(FILE))?.as_deref())?;
+        settings.validate()?;
+        Ok(settings)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -113,13 +115,15 @@ impl Settings {
                 range.end()
             );
         }
-        let layout = crate::hub::contracts()?;
-        let known: BTreeSet<_> = plan::with_buckets(&layout).collect();
-        for unit in &self.leave_out {
-            ensure!(
-                known.contains(unit),
-                "leave_out of [sweep] names {unit}, which has no bucket"
-            );
+        if !self.leave_out.is_empty() {
+            let layout = crate::hub::contracts()?;
+            let known: BTreeSet<_> = plan::with_buckets(&layout).collect();
+            for unit in &self.leave_out {
+                ensure!(
+                    known.contains(unit),
+                    "leave_out of [sweep] names {unit}, which has no bucket"
+                );
+            }
         }
         Ok(())
     }
@@ -261,6 +265,12 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
         })
     }
 
+    fn settings(&self) -> Result<Settings> {
+        let settings = self.hub.settings()?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
     async fn run(&mut self) -> Result<()> {
         loop {
             match self.round().await {
@@ -272,7 +282,7 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
                 Err(End::Asked) => return Ok(()),
                 Err(End::Failed(e)) => return Err(e),
             }
-            let pause = self.hub.settings()?.pause_seconds;
+            let pause = self.settings()?.pause_seconds;
             if self.wait(Duration::from_secs(pause.into())).await.is_err() {
                 return Ok(());
             }
@@ -347,7 +357,7 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
     }
 
     async fn round(&mut self) -> Result<(), End> {
-        let settings = self.hub.settings()?;
+        let settings = self.settings()?;
         self.track(&settings);
         // The one that waits longest comes first, so a service that is often started again
         // gets to each.
@@ -356,7 +366,7 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
             .sort_by_key(|turn| record.get(turn.unit).and_then(|b| b.swept));
         for i in 0..self.turns.len() {
             // Read at each bucket, so that a change does not wait for a long round.
-            let settings = self.hub.settings()?;
+            let settings = self.settings()?;
             self.track(&settings);
             let unit = self.turns[i].unit;
             if settings.leave_out.contains(unit) {
@@ -397,7 +407,9 @@ impl<'a, B: Buckets, S: Future<Output = ()> + Unpin> Service<'a, B, S> {
             let how = Sweep {
                 min_age: Duration::from_secs(u64::from(settings.marker_hours) * 3600),
                 recover_after: RECOVER,
-                records: (records as usize).try_into().expect("at least one"),
+                records: (records as usize)
+                    .try_into()
+                    .context("sweep allowance was zero")?,
             };
             let page = match self.hub.sweep(unit, how, self.turns[i].place).await {
                 Err(e) if in_use(&e) => {
