@@ -467,12 +467,24 @@ fn removed(key: &str) -> TreeError {
 impl Trees {
     /// Let a request in by the life that it names, under the place lock. A late one of
     /// an earlier life finds the place removed, whether or not a later life has it now.
-    pub(crate) fn admit(&self, p: &Place, life: Option<u64>, user: &User) -> Result<()> {
+    /// `check` can still refuse one that would be let in, by the record of the place as it
+    /// stands: it comes before anything is written, a stopped release's record included.
+    pub(crate) fn admit(
+        &self,
+        p: &Place,
+        life: Option<u64>,
+        user: &User,
+        check: &dyn Fn(&Life) -> Result<()>,
+    ) -> Result<()> {
         if p.removed()? {
             let Some(life) = life else {
                 return Err(removed(&p.key));
             };
             if real_dir(&p.retired())? {
+                let left = p.life_left();
+                if !left.unknown && life > left.life {
+                    check(&left)?;
+                }
                 let _guard = self.lock_clone(&p.repo)?;
                 // `p` can be a copy. What was removed is the whole place.
                 self.finish_place(&Place::parse(self, &p.place_key())?)?;
@@ -481,12 +493,14 @@ impl Trees {
             if ended.unknown || life <= ended.life {
                 return Err(removed(&p.key));
             }
+            check(&ended)?;
             p.open(Some(life), json!({"at":utc_now_stamp(),"life":life}))?;
             return Ok(());
         }
         let mut now = p.life()?;
         match life {
             Some(life) if life > now.life => {
+                check(&now)?;
                 p.check_user(Some(user))?;
                 now.life = life;
                 // One record has both: no stop leaves the later life under the old id.
@@ -496,9 +510,14 @@ impl Trees {
             Some(life) if life < now.life => Err(removed(&p.key)),
             // Builds and test runs name no life yet. A turn without one is of the first.
             None if now.life > 0 && matches!(user, User::Turn { .. }) => Err(removed(&p.key)),
-            // An earlier version numbered it, or a stop came between the two records.
-            _ if p.opened()? && !there(&p.numbered()) => p.keep_number(now.life),
-            _ => Ok(()),
+            _ => {
+                check(&now)?;
+                // An earlier version numbered it, or a stop came between the two records.
+                if p.opened()? && !there(&p.numbered()) {
+                    p.keep_number(now.life)?;
+                }
+                Ok(())
+            }
         }
     }
 

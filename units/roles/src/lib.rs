@@ -349,10 +349,23 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         }
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
-            if let Some(result) = unknown::result(request) {
-                return Ok(hgl_ai_kit::command::Done::new(result, ""));
+            let unknown = unknown::kind(request);
+            if let Some(kind) = unknown
+                && !unknown::owes(request)
+            {
+                return Ok(hgl_ai_kit::command::Done::new(
+                    unknown::result(request, kind),
+                    "",
+                ));
             }
-            let (closing, j) = parse_turn(request)?;
+            let alone;
+            let parsed = if unknown.is_some() {
+                alone = unknown::without_notes(request);
+                &alone
+            } else {
+                request
+            };
+            let (closing, j) = parse_turn(parsed)?;
             let env = host_env;
             // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
             // prepares nothing, but all that it does goes through its bridge.
@@ -380,7 +393,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             } else {
                 bridge
             };
-            let result = rt.block_on(async {
+            let mut result = rt.block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 let turn = turn::turn(&env, &j, out, rx, bridge);
                 tokio::pin!(turn);
@@ -389,6 +402,9 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                     () = soft_limit::input(input, self.input_fd, tx) => turn.await,
                 }
             });
+            if let Some(kind) = unknown {
+                unknown::finish(request, kind, &mut result);
+            }
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
             rt.block_on(note_send::send_in_turn(env, &args[2..], ctx.json, input))

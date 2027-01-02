@@ -29,7 +29,7 @@ use super::remote_owner::{self, RemoteCmd};
 pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
-    Cancel, Checkout, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec, Takeover,
+    Cancel, Checkout, Executor, HostError, Out, Prep, Probe, RawOut, StepRun, StepSpec, Takeover,
     Workspace, expand_vars,
 };
 
@@ -2035,20 +2035,25 @@ impl ShellExecutor {
         self.check_guarded(self.exec_raw(&cmd.cmdline, stdin, timeout, None, until)?)
     }
 
-    fn check_guarded(&self, out: Out) -> Result<Out, HostError> {
-        if let Some(why) = remote_owner::parse_fenced(out.code, &out.stderr) {
+    fn check_guarded_status(&self, code: Option<i32>, stderr: &str) -> Result<(), HostError> {
+        if let Some(why) = remote_owner::parse_fenced(code, stderr) {
             if let Ok((rec, owner)) = self.require_owner()
-                && remote_owner::superseded(owner, out.code, &out.stderr)
+                && remote_owner::superseded(owner, code, stderr)
             {
                 rec.superseded.store(true, Ordering::SeqCst);
             }
             return Err(HostError::Failed(format!("remote ownership lost: {why}")));
         }
-        if let Some(why) = remote_owner::parse_owner_exists(out.code, &out.stderr) {
+        if let Some(why) = remote_owner::parse_owner_exists(code, stderr) {
             return Err(HostError::Failed(format!(
                 "remote owner marker conflict: {why}"
             )));
         }
+        Ok(())
+    }
+
+    fn check_guarded(&self, out: Out) -> Result<Out, HostError> {
+        self.check_guarded_status(out.code, &out.stderr)?;
         Ok(out)
     }
 
@@ -2090,8 +2095,19 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
+        self.exec_recorded_bytes(what, roots, script, timeout)
+            .map(Out::from)
+    }
+
+    fn exec_recorded_bytes(
+        &self,
+        what: &str,
+        roots: &[String],
+        script: &str,
+        timeout: Duration,
+    ) -> Result<RawOut, HostError> {
         let stop = &super::build_stop().stop;
-        self.exec_until(what, roots, None, (script, None), timeout, stop)
+        self.exec_until_bytes(what, roots, None, (script, None), timeout, stop)
     }
 
     /// [`Ssh::exec_recorded`] of a POSIX script that reads `input`. A command line takes at
@@ -2124,9 +2140,22 @@ impl ShellExecutor {
         timeout: Duration,
         cancel: &Cancel,
     ) -> Result<Out, HostError> {
+        self.exec_until_bytes(what, roots, clone, (script, input), timeout, cancel)
+            .map(Out::from)
+    }
+
+    fn exec_until_bytes(
+        &self,
+        what: &str,
+        roots: &[String],
+        clone: Option<&str>,
+        (script, input): (&str, Option<&[u8]>),
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<RawOut, HostError> {
         if self.recorded.is_none() {
             let cmdline = self.dialect.command(script).map_err(HostError::Failed)?;
-            return self.exec_raw(&cmdline, input, timeout, None, Until::default());
+            return self.exec_raw_bytes(&cmdline, input, timeout, None, Until::default());
         }
         let until = Until::stop(cancel);
         self.fence_windows_starts(None, until)?;
@@ -2159,7 +2188,7 @@ impl ShellExecutor {
                 }
             }
         }
-        let out = self.exec_raw(
+        let out = self.exec_raw_bytes(
             &cmd.cmdline,
             // PowerShell reads its script there, and `input` is for a POSIX one.
             cmd.stdin.as_deref().or(input),
@@ -2168,7 +2197,8 @@ impl ShellExecutor {
             until,
         )?;
         tracked.answered(out.code);
-        self.check_guarded(out)
+        self.check_guarded_status(out.code, &out.stderr)?;
+        Ok(out)
     }
 
     /// Track a recorded command from its start. A PowerShell start has its own list,
@@ -2424,6 +2454,18 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         start: Option<(OwnerMarker, &str)>,
         until: Until<'_>,
     ) -> Result<Out, HostError> {
+        self.exec_raw_bytes(cmdline, stdin, timeout, start, until)
+            .map(Out::from)
+    }
+
+    fn exec_raw_bytes(
+        &self,
+        cmdline: &str,
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        start: Option<(OwnerMarker, &str)>,
+        until: Until<'_>,
+    ) -> Result<RawOut, HostError> {
         until.check()?;
         let timeout = until.left(timeout);
         let ended = || until.check().is_err() || self.expired.load(Ordering::SeqCst);
@@ -2438,10 +2480,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
             // A workspace's Git config, hooks and helpers can write arbitrary
             // diagnostics. Preserve the stderr indicator used for path filters.
-            return Ok(Out {
+            return Ok(RawOut {
                 ok: code == 0,
                 code: Some(code),
-                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stdout: out,
                 stderr: if err.is_empty() {
                     String::new()
                 } else {
@@ -2494,10 +2536,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             None => Err(HostError::Failed(format!(
                 "a remote command took longer than {timeout:?}"
             ))),
-            Some(code) => Ok(Out {
+            Some(code) => Ok(RawOut {
                 ok: code == 0,
                 code: Some(code),
-                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stdout: out,
                 stderr: String::from_utf8_lossy(&err).into_owned(),
             }),
         }
@@ -2993,6 +3035,11 @@ impl Executor for Ssh {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
         let roots = [cwd.to_owned()];
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
+    }
+
+    fn git_bytes(&self, cwd: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        let roots = [cwd.to_owned()];
+        self.exec_recorded_bytes("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
     }
 
     fn git_input(
@@ -3659,6 +3706,10 @@ impl Executor for Ssh {
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
+                if let Some(why) = target.taken(Path::new(f), &dest.join(name)) {
+                    out.leave(name, why);
+                    continue;
+                }
                 if target.keeps(&dest.join(name)) {
                     continue;
                 }
@@ -3707,7 +3758,7 @@ impl Executor for Ssh {
                 match copied {
                     Ok(Some(n)) => {
                         target.again.copied();
-                        target.spent.add(n);
+                        target.spent.add(n, Path::new(f), &to);
                         out.files.push(to);
                     }
                     _ if cancel.is_cancelled() => return out,
@@ -4827,6 +4878,7 @@ mod tests {
             );
         }
         assert!(prod.contains("self.exec_recorded(\"git\""));
+        assert!(prod.contains("self.exec_recorded_bytes(\"git\""));
         assert!(prod.contains("self.exec_recorded(\n            \"mkdirs\""));
         assert!(prod.contains("self.exec_recorded(\n            \"remove\""));
         assert!(prod.contains("remote_owner::recorded_command("));

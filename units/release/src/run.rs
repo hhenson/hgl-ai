@@ -292,6 +292,28 @@ impl Run {
     }
 }
 
+/// Whether a raw run document explicitly names another repository than `repo`.
+pub fn is_foreign(repo: &str, value: &Value) -> bool {
+    value["repo"].as_str().is_some_and(|of| of != repo)
+}
+
+/// The state of the `forge-tag` step in a run document of `repo`, if it has begun.
+/// A document naming another repository says nothing of `repo`.
+pub fn forge_tag_step<'a>(repo: &str, value: &'a Value) -> Option<&'a str> {
+    if is_foreign(repo, value) {
+        return None;
+    }
+    let steps = value["steps"].as_array()?;
+    let step = steps.iter().find(|s| s["name"] == "forge-tag")?;
+    Some(step["state"].as_str().unwrap_or_default())
+}
+
+/// Whether the run document of `repo` already records `forge-tag` as `done` (so the release is
+/// already out on the forge and cannot be withdrawn or abandoned).
+pub fn is_tagged_on_forge(repo: &str, value: &Value) -> bool {
+    forge_tag_step(repo, value) == Some("done")
+}
+
 /// Whether the tag of the run can be there, by its document as it is, also where that cannot be
 /// read. Such a run is abandoned and not withdrawn.
 ///

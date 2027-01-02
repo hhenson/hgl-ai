@@ -27,7 +27,7 @@ use tokio::{
     sync::mpsc,
 };
 
-mod author;
+pub(crate) mod author;
 pub(crate) use author::cargo_home as author_cargo_home;
 
 const HOST_OOM: &str = "host out of memory";
@@ -219,13 +219,13 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// `reads` are directories beside the checkout that the run may read, and `record` the file
 /// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     dir: &Path,
-    (cwd, reads): (&Path, Option<&Path>),
+    (cwd, reads): (&Path, &[&Path]),
     session: &Path,
     binding: &Path,
     record: Option<&Path>,
@@ -257,7 +257,7 @@ fn cap(
     if j.role == "implementor" && j.author_cargo(&limits) {
         author::grant(&mut cmd, env, j, &limits, dir, cwd)?;
     }
-    if let Some(dir) = reads {
+    for dir in reads {
         cmd.arg("--readable").arg(dir);
     }
     if let Some((dirs, path)) = j.runnable.get().and_then(|p| p.sandbox()) {
@@ -636,6 +636,17 @@ impl Session {
     }
 }
 
+fn check_prompt_size(env: &Env, j: &Job, prompt: &str) -> Result<()> {
+    let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+    let size = crate::review::PromptSize::of(prompt);
+    ensure!(
+        limit.accepts(size),
+        "The prompt is too large for {} at {size}, over the limit of {limit}.",
+        j.binding.runtime
+    );
+    Ok(())
+}
+
 pub async fn session(
     env: &Env,
     handler: &TurnHandler<'_>,
@@ -709,6 +720,7 @@ pub async fn launch(
     control: &mut soft_limit::Control<'_>,
     run: &mut Run,
 ) -> Result<()> {
+    check_prompt_size(env, handler.job, &prompt)?;
     let session = session(env, handler, dir, control, run).await?;
     run_with(env, handler, dir, session, prompt, idle, out, control, run).await
 }
@@ -726,8 +738,17 @@ pub async fn run_with(
     run: &mut Run,
 ) -> Result<()> {
     let j = handler.job;
+    check_prompt_size(env, j, &prompt)?;
     let cwd = &handler.trees.checkout;
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    let history = crate::prompt::existing_history_dir(dir, &j.seat);
+    let mut reads: Vec<&Path> = Vec::new();
+    if let Some(dir) = output.as_deref() {
+        reads.push(dir);
+    }
+    if let Some(dir) = history.as_deref() {
+        reads.push(dir);
+    }
     #[cfg(target_os = "linux")]
     let record = Some(idle.slice_record()?);
     #[cfg(not(target_os = "linux"))]
@@ -736,7 +757,7 @@ pub async fn run_with(
         env,
         j,
         dir,
-        (cwd.as_path(), output.as_deref()),
+        (cwd.as_path(), &reads),
         &session.dir,
         session.binding.path(),
         record.as_deref(),

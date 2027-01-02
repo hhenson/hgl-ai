@@ -989,17 +989,37 @@ async fn run_in(
         dropped: work.dropped.as_deref(),
     };
     let limits = Limits::read(env);
-    let prompt =
-        prompt::start(&base) + &prompt::debug(j, asked, start, &trial, build.as_deref(), &limits);
-    probe::begin(j, &branch, root.clone(), start, control)?;
-    // From here a crash leaves edits, and the next turn commits them.
-    tree.change(|w| {
-        w.owes = Some(start.clone());
-        w.dropped = None;
-    })?;
-    let launched = launch::launch(env, &handler, &root, prompt, idle, out, control, run);
-    if let Err(e) = launched.await {
-        run.failed(e);
+    let fitted = crate::review::prompt_limit(env, &j.binding.runtime).and_then(|limit| {
+        prompt::debug_fitted(
+            j,
+            asked,
+            start,
+            &trial,
+            build.as_deref(),
+            &limits,
+            &prompt::start(&base),
+            &root,
+            limit,
+        )
+    });
+    match fitted {
+        Ok(fitted) => {
+            probe::begin(j, &branch, root.clone(), start, control)?;
+            // From here a crash leaves edits, and the next turn commits them.
+            tree.change(|w| {
+                w.owes = Some(start.clone());
+                w.dropped = None;
+            })?;
+            let launched =
+                launch::launch(env, &handler, &root, fitted.prompt, idle, out, control, run);
+            if let Err(e) = launched.await {
+                run.failed(e);
+            }
+        }
+        Err(e) => {
+            drop(idle);
+            run.failed(e);
+        }
     }
     let events = handler.out.into_inner();
     let mut messages = events.messages;

@@ -1028,8 +1028,10 @@ fn reassignment_preserves_tree_busy_and_removed_handling() {
     }
 }
 
-#[test]
-fn a_restarted_bridge_pushes_the_owed_commit_once() {
+/// Reject the initial implementor push, run `retry` before and after reopening the forge,
+/// verify the owed commit is pushed once with no second model run, and return
+/// `(head, refused_retry, paid_retry)`.
+fn retry_owed_push(retry: impl FnOnce(&Value, &str) -> Value) -> (String, Value, Value) {
     let f = Fixture::new();
     let hook = f.forge.join("hooks/pre-receive");
     script(&hook, "exit 1");
@@ -1042,9 +1044,7 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     let first = f.head();
     assert_eq!(r["record"]["end_head"], first);
     assert_eq!(r["run"]["result_ok"], true);
-    let mut retry =
-        contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
-    retry["owed"]["turn"] = json!("evt-first");
+    let retry = retry(&req, &first);
     let blocked = f.turn(&retry);
     assert_eq!(blocked["record"]["from_turn"], "evt-first");
     assert_eq!(blocked["record"]["end_head"], first);
@@ -1056,7 +1056,6 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     assert_eq!(result["record"]["end_head"], first);
     assert_eq!(result["record"]["forge_has"], true);
     assert!(result["record"].get("owed_host").is_none());
-    assert_eq!(result["outcome"], "clean", "{result}");
     assert_eq!(result["owed_end"]["turn"], "evt-first");
     assert_eq!(result["owed_end"]["head"], first);
     assert_eq!(result["owed_end"]["commits"], json!([first]));
@@ -1072,6 +1071,18 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
             .trim(),
         first
     );
+    (first, blocked, result)
+}
+
+#[test]
+fn a_restarted_bridge_pushes_the_owed_commit_once() {
+    let (_, _, result) = retry_owed_push(|_, _| {
+        let mut retry =
+            contract("roles/cmd.roles.turn.v3.examples/ok/round-end-alone.json")["request"].take();
+        retry["owed"]["turn"] = json!("evt-first");
+        retry
+    });
+    assert_eq!(result["outcome"], "clean", "{result}");
 }
 
 /// hgl-ai#4523: state folds a comment after the turn began that it was made before.

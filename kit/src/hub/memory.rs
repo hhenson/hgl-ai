@@ -1832,7 +1832,8 @@ impl MemoryClient {
                 return Err(State::denied(&self.identity, name));
             }
             let current = state.docs.get(name).map(|&i| state.writes[i].revision);
-            if current != expected {
+            let used = matches!(change, DocWrite::New(_)) && state.purged.contains_key(name);
+            if current != expected || used {
                 return Err(HubError::Conflict {
                     key: name.to_owned(),
                     expected: expected.map_or(0, |r| r.0),
@@ -1843,7 +1844,7 @@ impl MemoryClient {
             *last += 1;
             let created = self.hub.clock.now();
             let (value, revision) = match change {
-                DocWrite::Create(value) | DocWrite::Update(value, _) => {
+                DocWrite::Create(value) | DocWrite::New(value) | DocWrite::Update(value, _) => {
                     let revision = Revision(*last);
                     state.docs.insert(name.to_owned(), at);
                     (value, revision)
@@ -2637,6 +2638,11 @@ impl Hub for MemoryClient {
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         self.hub.pass(&format!("create:{name}")).await;
         self.write(name, DocWrite::Create(value))
+    }
+
+    async fn doc_create_new(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.pass(&format!("create:{name}")).await;
+        self.write(name, DocWrite::New(value))
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {

@@ -436,7 +436,9 @@ takes minutes on a host with many trees.
 Even the quick listing waits for each place that another command of tree has. So until a
 listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
 in the name of a turn that never was frees nothing, and its `in-use` names who is there.
-A turn there that runs no more is freed as one from the listing. Where tree does not say,
+A turn there that runs no more is freed as one from the listing. A reader can have two
+trees under one key (the task's and its own), so after freeing what the probe named it
+asks again until no ended turn remains (#8711). Where tree does not say,
 the turn waits, the check `claims` warns, and tree is asked again at each beat until it
 says or a listing has told. An answer that comes after the listing counts for nothing.
 Where tree refuses the question itself (`bad-request`), asking again would not help: that
