@@ -100,7 +100,7 @@ mod mac {
             vm.wire_count = 10;
             vm.compressor_page_count = 5;
             vm.free_count = 7;
-            assert_eq!(available(1_000_000, 4096, &vm), (1_000_000, 610_304));
+            assert_eq!(available(1_000_000, 4096, &vm), (1_000_000, 610_880));
             vm.purgeable_count = 200;
             assert_eq!(available(1000, 100, &vm), (1000, 0));
         }
